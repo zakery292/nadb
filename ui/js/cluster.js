@@ -1,0 +1,175 @@
+// Polls every node's /api/status and keeps a client-side picture of the
+// cluster: per-node state, the write-rate history and an event log.
+import { getJson, shortAddr } from './util.js';
+
+const POLL_MS = 1000;
+const TIMEOUT_MS = 1500;
+const HISTORY = 300;   // samples kept for the write-rate graph (about five minutes)
+const MAX_EVENTS = 300;
+
+export class Cluster {
+  constructor(bases) {
+    this.listeners = new Set();
+    this.history = [];          // {t, commit, rate}
+    this.events = [];           // newest first: {t, level, text}
+    // Cluster-wide state survives edits to the address list.
+    this.pk = undefined;       // undefined = not known yet; null = none; else node id
+    this.pkTerm = null;
+    this.maxTerm = null;
+    this.lostAt = null;        // when the cluster was first seen without a settled Peacekeeper
+    this.prevCommit = null;
+    this.prevT = null;
+    this.setNodes(bases);
+    this.timer = null;
+    this.running = false;
+  }
+
+  setNodes(bases) {
+    this.nodes = bases.map((base) => ({
+      base, label: shortAddr(base),
+      status: null,     // last good /api/status body
+      up: null,         // null = not asked yet, true/false afterwards
+      error: null,
+      changedAt: null,  // when up/down last flipped
+      lastSeen: null,
+    }));
+    this.round = 0;
+  }
+
+  on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  emit() { for (const fn of this.listeners) fn(this); }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    const tick = async () => {
+      if (!this.running) return;
+      const started = performance.now();
+      await this.pollOnce();
+      if (!this.running) return;
+      this.timer = setTimeout(tick, Math.max(50, POLL_MS - (performance.now() - started)));
+    };
+    tick();
+  }
+
+  stop() { this.running = false; clearTimeout(this.timer); }
+
+  async pollOnce() {
+    const nodes = this.nodes;
+    const results = await Promise.all(nodes.map((n) => getJson(n.base + '/api/status', TIMEOUT_MS)));
+    if (nodes !== this.nodes) return; // node list changed while we waited
+    const now = Date.now();
+    this.round++;
+    results.forEach((r, i) => this.absorb(nodes[i], r, now));
+    this.derive(now);
+    this.emit();
+  }
+
+  absorb(n, r, now) {
+    const wasUp = n.up;
+    const prevRole = n.status && n.status.role;
+    if (r.ok) {
+      n.up = true; n.error = null; n.lastSeen = now;
+      n.status = r;
+      if (wasUp === false) this.log(now, 'good', `${this.name(n)} is answering again (${r.role}).`);
+      else if (prevRole && prevRole !== r.role) this.log(now, r.role === 'recovering' || r.role === 'candidate' ? 'warn' : 'info', `${this.name(n)}: ${prevRole} → ${r.role}.`);
+    } else {
+      n.up = false; n.error = r.error || 'error';
+      if (wasUp !== false) this.log(now, 'bad', `${this.name(n)} is down: ${n.error}.`);
+    }
+    if (wasUp !== n.up) n.changedAt = now;
+  }
+
+  name(n) {
+    return n.status ? `Node ${n.status.node}` : n.label;
+  }
+
+  /** Reachable node claiming Peacekeeper with the highest term, or null. */
+  peacekeeper() {
+    let best = null;
+    for (const n of this.nodes) {
+      if (n.up && n.status.role === 'peacekeeper' && (!best || n.status.term > best.status.term)) best = n;
+    }
+    return best;
+  }
+
+  derive(now) {
+    const up = this.nodes.filter((n) => n.up);
+    // Terms.
+    const maxTerm = up.length ? Math.max(...up.map((n) => n.status.term)) : null;
+    if (maxTerm != null && this.maxTerm != null && maxTerm > this.maxTerm) {
+      this.log(now, 'warn', `Term ${this.maxTerm} → ${maxTerm}.`);
+      if (this.lostAt == null) this.lostAt = now;
+    }
+    if (maxTerm != null) this.maxTerm = Math.max(this.maxTerm ?? 0, maxTerm);
+
+    // Peacekeeper.
+    const pkNode = this.peacekeeper();
+    const pk = pkNode ? pkNode.status.node : null;
+    const pkTerm = pkNode ? pkNode.status.term : null;
+    if (up.length === 0) {
+      // Nothing answers: say nothing about the Peacekeeper beyond the down events.
+    } else if (this.pk === undefined) {
+      if (pk != null) this.log(now, 'info', `Peacekeeper is node ${pk} (term ${pkTerm}).`);
+      else { this.log(now, 'warn', 'No Peacekeeper.'); this.lostAt = now; }
+    } else if (pk == null) {
+      if (this.pk != null) { this.log(now, 'bad', `No Peacekeeper (node ${this.pk} no longer leads).`); }
+      if (this.lostAt == null) this.lostAt = now;
+    } else if (pk !== this.pk || pkTerm !== this.pkTerm) {
+      const took = this.lostAt != null ? `took ${formatTook(now - this.lostAt)}` : 'within one poll';
+      const what = pk === this.pk ? `Node ${pk} is Peacekeeper again in term ${pkTerm}` : `Peacekeeper is now node ${pk} (term ${pkTerm})`;
+      this.log(now, 'good', `${what}; the election ${took}.`);
+      this.lostAt = null;
+    }
+    if (up.length) { this.pk = pk; this.pkTerm = pkTerm; }
+
+    // Write rate from the commit index (global, so any reachable node will do; prefer the Peacekeeper).
+    const commit = pkNode ? pkNode.status.commit : (up.length ? Math.max(...up.map((n) => n.status.commit)) : null);
+    if (commit != null) {
+      let rate = 0;
+      if (this.prevCommit != null && this.prevT != null && commit >= this.prevCommit) {
+        rate = (commit - this.prevCommit) / Math.max(0.001, (now - this.prevT) / 1000);
+      }
+      this.history.push({ t: now, commit, rate: this.prevCommit == null ? null : rate });
+      this.prevCommit = commit; this.prevT = now;
+    } else {
+      this.history.push({ t: now, commit: null, rate: null });
+    }
+    if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
+  }
+
+  log(t, level, text) {
+    this.events.unshift({ t, level, text });
+    if (this.events.length > MAX_EVENTS) this.events.length = MAX_EVENTS;
+  }
+
+  /** One-line summary for the header. */
+  summary() {
+    const total = this.nodes.length;
+    const up = this.nodes.filter((n) => n.up).length;
+    const asked = this.nodes.some((n) => n.up !== null);
+    const pkNode = this.peacekeeper();
+    let state;
+    if (!asked) state = 'wait';
+    else if (up === 0) state = 'bad';
+    else if (!pkNode) state = 'bad';
+    else if (up < total || this.nodes.some((n) => n.up && n.status.role === 'recovering')) state = 'warn';
+    else state = 'good';
+    return { total, up, pk: pkNode ? pkNode.status : null, state, asked };
+  }
+
+  /** A reachable data node to read tables from: a follower if there is one, so the Peacekeeper is spared. */
+  readNode(preferId) {
+    const data = this.nodes.filter((n) => n.up && n.status.kind === 'data');
+    if (preferId != null) {
+      const p = data.find((n) => n.base === preferId);
+      if (p) return p;
+    }
+    return data.find((n) => n.status.role !== 'peacekeeper') || data[0] || null;
+  }
+}
+
+function formatTook(ms) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
