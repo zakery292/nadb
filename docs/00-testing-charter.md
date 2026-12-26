@@ -1,0 +1,46 @@
+# 00 — Testing charter
+
+Status: DRAFT 1, 2026-12-26. This charter comes **before** the design, because it changes how the code must be written.
+
+The owner's bar: test the way SQLite does. SQLite is trusted because:
+- it has three independent test harnesses, including TH3 with 100% MC/DC branch coverage
+- `sqllogictest` runs millions of queries against other engines as the oracle
+- it has continuous fuzzing
+- it simulates out-of-memory, I/O errors and power loss at every point
+- every bug becomes a permanent test
+
+Its test code is hundreds of times bigger than the library.
+
+A replicated database has one more enemy than SQLite: **other machines.** Messages are lost, reordered and delayed, nodes crash, and clocks drift. Most of the bugs live there, and they show up once in millions of runs. So our core tool is deterministic simulation, as used by FoundationDB and TigerBeetle. The other layers sit on top of it.
+
+## The architectural rule this forces (decided now, not later)
+
+**All non-determinism goes through interfaces that the simulator can replace:** time, network, disk, randomness and thread scheduling.
+
+The consensus and storage core never calls `std::time`, `std::net`, `std::fs`, a random source or a thread spawn directly. It runs as a state machine driven by events. Production plugs in real I/O; the simulator plugs in seeded fake I/O.
+
+Retrofitting this later is close to impossible, which is why it is rule zero.
+
+## The layers
+
+| Id | Layer | What it catches | How | Gate |
+|---|---|---|---|---|
+| T1 | **Deterministic simulation** | Consensus and recovery bugs that need rare timing | The whole cluster runs in one process with a seeded scheduler. Simulated network: drop, delay, reorder, duplicate, partition, asymmetric links. Simulated disk: latency, stalls, torn writes, lost unsynced writes on crash. Simulated clocks: drift and jumps. Crash and restart any node at any step. Every failure reproduces from its seed. | Every PR: 10k seeds. Nightly: millions. |
+| T2 | **Correctness checkers** | Wrong answers that do not crash anything | Every simulated run records the client history and checks it: linearizability for single keys (Porcupine-style), transaction isolation anomalies (Elle-style: G0, G1, G2 cycles), and "no confirmed write lost". Invariants are asserted after every step: one leader per term, logs agree up to the commit index, the commit index never goes back. | Runs inside every T1 and T3 run. |
+| T3 | **Real-cluster fault tests** (Jepsen-style) | Bugs in the real I/O layer that the simulator abstracts away | Real processes in containers. `tc netem` delay and loss, iptables partitions, `kill -9`, `SIGSTOP` pauses, libfaketime clock skew, disk filled to ENOSPC, cgroup I/O throttling. Includes a UK–USA latency profile (75–140 ms RTT). | Nightly, and before every release. |
+| T4 | **Storage fault injection** | Silent corruption, fsync that lies, disk-full handling | A checksum on every log entry and every page; a bit flip anywhere must be detected, never applied. Fault-injecting file layer: EIO, ENOSPC, short writes, torn sectors, fsync failure. Crash at every write point, then a recovery check (SQLite's crash test, made systematic). | Every PR (simulated), nightly (real files). |
+| T5 | **SQL conformance against MySQL as the oracle** | Different answers from MySQL | `sqllogictest`-format suites run against MySQL 8 and against nadb, and the results must match. Also: all the reference application migrations apply cleanly, and recorded dev query traffic is replayed and diffed. | Every PR. |
+| T6 | **Fuzzing** | Crashes and panics on hostile or odd input | `cargo-fuzz` targets: MySQL wire packets, SQL parser, log entry decode, snapshot decode, network message decode. Differential SQL fuzzing against MySQL (SQLancer-style: generated queries, compare results). | Continuous on a separate build box; the corpus is kept in the repo. |
+| T7 | **Protocol model** | Design errors, before code | A TLA+ spec of our Raft variant: witness, leases, membership change, region groups. Checked with TLC. The Rust state machine mirrors the spec's actions, and the simulator checks the same invariants. | Before any protocol change merges. |
+| T8 | **Concurrency** | Data races and lock bugs inside one node | `loom` on every lock-free or multi-threaded structure; Miri on `unsafe` code (target: no `unsafe` in core). | Every PR. |
+| T9 | **Coverage** | Untested code | Branch coverage with `cargo-llvm-cov`. Target 100% branches in consensus, log and storage core, measured under T1+T4. MC/DC where the toolchain supports it. Uncovered branches are listed in CI, never hidden. | Every PR; coverage may not drop. |
+| T10 | **Regression** | The same bug twice | Every bug found gets a permanent test: the seed for T1 bugs, the input for T6 bugs. | Always. |
+| T11 | **Performance regression** | Slow creep | A fixed benchmark (commit latency p50/p99, throughput, failover time, catch-up time) on a separate build box, compared against the last release. | Nightly; a drop of more than 10% fails. |
+
+## Rules
+
+1. Nothing merges in consensus, log or storage without T1 coverage of the new paths.
+2. Asserts stay on in production for safety invariants: a node that detects a broken invariant stops, it does not continue. Cheap checks only on hot paths.
+3. A failing seed is never "flaky". It is a bug until proven otherwise.
+4. Test code lives beside the code it tests, and the simulator is part of the product, not an add-on.
+5. A separate build box runs the long jobs: nightly simulation, fuzzing, Jepsen-style runs, benchmarks.

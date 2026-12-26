@@ -1,0 +1,222 @@
+//! `nadb restore`: stream a mysqldump into the cluster, then print the
+//! parity report (doc 08 step B): every table with its row count in the dump
+//! and in nadb, and what each table uses, in nadb's terms.
+
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::time::Instant;
+
+use nadb_sql::ast::Stmt;
+use nadb_sql::split::Statements;
+
+use crate::cluster::Member;
+use crate::{die, field, simple_request, SqlConn};
+
+#[derive(Default)]
+struct TableTally {
+    rows_in_dump: u64,
+    rows_loaded: u64,
+    errors: u64,
+    first_error: Option<String>,
+    created: bool,
+    /// Has a primary key or unique key: an unsure INSERT can be retried safely.
+    keyed: bool,
+    retried: u64,
+}
+
+pub fn run(members: Vec<Member>, file: &str, db: &str) {
+    let f = std::fs::File::open(file).unwrap_or_else(|e| die(&format!("{}: {}", file, e)));
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut stmts = Statements::new(BufReader::with_capacity(4 << 20, f));
+    // Allow for an election in progress (normally ~300 ms) before giving up.
+    let wait = Instant::now();
+    while crate::find_leader(&members).is_none() {
+        if wait.elapsed().as_secs() >= 10 {
+            die("no Peacekeeper reachable for 10 s: is the cluster running? (nadb status)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let mut conn = SqlConn::new(members.clone());
+    let mut tally: BTreeMap<String, TableTally> = BTreeMap::new();
+    let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
+    let mut other_errors: Vec<String> = Vec::new();
+    let t0 = Instant::now();
+    let mut last = Instant::now();
+    let mut sent = 0u64;
+    eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
+    while let Some(stmt) = stmts.next() {
+        let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
+        // Parse here too: to count rows per table, and to skip what nadb ignores without a round trip.
+        let parsed = match nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()) {
+            Ok(Some(p)) => p.stmt,
+            Ok(None) => continue,
+            Err(e) => {
+                other_errors.push(format!("unreadable statement: {} — {}", e, text.chars().take(80).collect::<String>()));
+                continue;
+            }
+        };
+        let (table, rows) = match &parsed {
+            Stmt::Other(w) => {
+                *skipped.entry(w.clone()).or_default() += 1;
+                continue;
+            }
+            Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
+            Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
+            Stmt::DropTable { .. } => (None, 0),
+        };
+        if let Some(t) = &table {
+            tally.entry(t.clone()).or_default().rows_in_dump += rows;
+        }
+        let mut r = conn.run(db, &text);
+        sent += 1;
+        // "Indeterminate" (leadership changed mid-statement) or a dropped
+        // connection: the statement may or may not have committed. Statements
+        // are atomic, so on a keyed table a retry settles it: it succeeds
+        // (the first did not commit) or hits a duplicate key on its first row
+        // (it did). Either way the rows are then there exactly once.
+        if let (Stmt::Insert(ins), Some(t)) = (&parsed, &table) {
+            let unsure = |r: &str| matches!(field(r, "error"), Some("indeterminate") | Some("connection_lost"));
+            let keyed = tally.get(t).is_some_and(|e| e.keyed);
+            let mut tries = 0;
+            while unsure(&r) && keyed && tries < 5 {
+                tries += 1;
+                let again = conn.run(db, &text);
+                if field(&again, "ok") != Some("true") && detail(&again).contains("duplicate") {
+                    r = format!("{{\"ok\":true,\"affected\":{}}}", ins.rows.len());
+                } else {
+                    r = again;
+                }
+                tally.get_mut(t).unwrap().retried += 1;
+            }
+        }
+        if field(&r, "error") == Some("no_peacekeeper") {
+            die(&format!("lost the cluster after {} statements (no Peacekeeper for 10 s); the dump is only partly loaded", sent));
+        }
+        let ok = field(&r, "ok") == Some("true");
+        match (&table, &parsed) {
+            (Some(t), Stmt::CreateTable(ct)) => {
+                let e = tally.get_mut(t).unwrap();
+                e.created = ok;
+                e.keyed = ct.primary_key().is_some() || ct.indexes.iter().any(|i| matches!(i.kind, nadb_sql::ast::IndexKind::Unique));
+                if !ok {
+                    e.errors += 1;
+                    e.first_error.get_or_insert(detail(&r));
+                }
+            }
+            (Some(t), _) => {
+                let e = tally.get_mut(t).unwrap();
+                if ok {
+                    e.rows_loaded += field(&r, "affected").and_then(|a| a.parse().ok()).unwrap_or(0);
+                } else {
+                    e.errors += 1;
+                    e.first_error.get_or_insert(detail(&r));
+                }
+            }
+            (None, _) if !ok => other_errors.push(detail(&r)),
+            _ => {}
+        }
+        if last.elapsed().as_secs() >= 2 {
+            last = Instant::now();
+            let done = stmts.bytes_read as f64;
+            let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
+            eprintln!(
+                "  {:5.1}%  {:.1} MB  {} statements  {} rows  {:.0} rows/s",
+                if total > 0 { done * 100.0 / total as f64 } else { 0.0 },
+                done / 1e6,
+                sent,
+                rows,
+                rows as f64 / t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
+    eprintln!("restore: {} statements, {} rows in {:.1} s ({:.0} rows/s)", sent, rows, secs, rows as f64 / secs);
+    report(&members, db, &tally, &skipped, &other_errors);
+}
+
+fn detail(r: &str) -> String {
+    field(r, "detail").or(field(r, "error")).unwrap_or(r).to_string()
+}
+
+fn num(json: &str, key: &str) -> u64 {
+    field(json, key).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String]) {
+    let tables = simple_request(members, "TABLES").unwrap_or_default();
+    // Split the TABLES reply into one JSON object per table.
+    let mut info: BTreeMap<String, String> = BTreeMap::new();
+    for obj in tables.split("{\"name\":").skip(1) {
+        let obj = format!("{{\"name\":{}", obj);
+        if let Some(n) = field(&obj, "name") {
+            info.insert(n.to_string(), obj.clone());
+        }
+    }
+    println!();
+    println!("PARITY REPORT — database '{}'", db);
+    println!("{:<44} {:>10} {:>10}  {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  notes", "table", "dump rows", "nadb rows", "match", "idx", "uniq", "fk", "gen", "ai");
+    let (mut ok_tables, mut bad_tables) = (0, 0);
+    let mut totals = [0u64; 9];
+    for (name, t) in tally {
+        let full = format!("{}.{}", db, name);
+        let i = info.get(&full).cloned().unwrap_or_default();
+        let count = simple_request(members, &format!("COUNT {}", full)).filter(|r| field(r, "ok") == Some("true"));
+        let nrows = count.as_ref().map(|r| num(r, "rows"));
+        // A statement reported "indeterminate" may still have committed: the
+        // row count settles it.
+        let only_indeterminate = t.first_error.as_deref().is_some_and(|e| e.contains("may or may not"));
+        let matched = t.created && nrows == Some(t.rows_in_dump) && (t.errors == 0 || only_indeterminate);
+        let nrows_s = nrows.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
+        if matched {
+            ok_tables += 1;
+        } else {
+            bad_tables += 1;
+        }
+        for (k, key) in ["indexes", "unique", "foreign_keys", "generated", "folded_text", "choice", "json", "auto_timestamps"].iter().enumerate() {
+            totals[k] += num(&i, key);
+        }
+        totals[8] += (field(&i, "auto_increment") == Some("true")) as u64;
+        let note = match (&t.first_error, t.created) {
+            (_, false) if i.is_empty() => format!("NOT CREATED: {}", t.first_error.clone().unwrap_or_default()),
+            (Some(_), _) if matched => format!("{} statement(s) answered 'indeterminate'; row count shows they committed", t.errors),
+            (Some(e), _) => format!("{} failed statement(s): {}", t.errors, e),
+            (None, _) if nrows.is_none() => "could not count rows".to_string(),
+            (None, _) if matched && t.retried > 0 => format!("{} unsure statement(s) retried and settled", t.retried),
+            (None, _) if !matched => "row count differs".to_string(),
+            _ => String::new(),
+        };
+        println!(
+            "{:<44} {:>10} {:>10}  {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  {}",
+            name.chars().take(44).collect::<String>(),
+            t.rows_in_dump,
+            nrows_s,
+            if matched { "yes" } else { "NO" },
+            num(&i, "indexes"),
+            num(&i, "unique"),
+            num(&i, "foreign_keys"),
+            num(&i, "generated"),
+            if field(&i, "auto_increment") == Some("true") { "yes" } else { "" },
+            note.chars().take(110).collect::<String>()
+        );
+    }
+    println!();
+    println!("{} of {} tables restored with identical row counts{}", ok_tables, ok_tables + bad_tables, if bad_tables > 0 { format!(", {} with differences (see notes)", bad_tables) } else { String::new() });
+    println!("Feature parity (MySQL → nadb):");
+    println!("  {:>5} secondary indexes  → ordered index ranges in the engine", totals[0]);
+    println!("  {:>5} unique keys        → enforced on every write (case-insensitive where MySQL was)", totals[1]);
+    println!("  {:>5} foreign keys       → stored with their rules; enforcement on writes not built yet", totals[2]);
+    println!("  {:>5} generated columns  → computed on the Peacekeeper, identical on every node", totals[3]);
+    println!("  {:>5} auto-increment     → counters in the catalog, decided by the Peacekeeper", totals[8]);
+    println!("  {:>5} auto timestamps    → time decided once per statement, shipped in the log", totals[7]);
+    println!("  {:>5} *_ci text columns  → 'folded' text (case and accent blind)", totals[4]);
+    println!("  {:>5} ENUM/SET columns   → 'choice' columns, members checked", totals[5]);
+    println!("  {:>5} JSON columns       → json text (path queries come with the query layer)", totals[6]);
+    if !skipped.is_empty() {
+        let s: Vec<String> = skipped.iter().map(|(k, v)| format!("{} ×{}", k, v)).collect();
+        println!("Dump statements not needed by nadb (session settings, locks): {}", s.join(", "));
+    }
+    for e in other.iter().take(10) {
+        println!("other error: {}", e);
+    }
+}

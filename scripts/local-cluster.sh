@@ -1,0 +1,32 @@
+#!/bin/bash
+# Run a 3-node nadb cluster on one machine (two data nodes + a witness).
+#   scripts/local-cluster.sh start | stop | kill N | start-node N | status
+# Data in $NADB_DATA (default /tmp/nadb), logs in $NADB_DATA/N.log.
+set -u
+BIN="$(dirname "$0")/../target/release/nadb"
+DATA=${NADB_DATA:-/tmp/nadb}
+export NADB_CLUSTER=${NADB_CLUSTER:-"0=D@127.0.0.1:7100:7200,1=D@127.0.0.1:7101:7201,2=W@127.0.0.1:7102:7202"}
+
+start_node() {
+  mkdir -p "$DATA"
+  if [ -f "$DATA/$1.pid" ] && kill -0 "$(cat "$DATA/$1.pid")" 2>/dev/null; then echo "node $1 already running"; return; fi
+  nohup "$BIN" serve --id "$1" --dir "$DATA/$1" >>"$DATA/$1.log" 2>&1 &
+  echo $! >"$DATA/$1.pid"
+  echo "node $1 started (pid $!)"
+}
+
+case "${1:-}" in
+  start) for n in 0 1 2; do start_node $n; done ;;
+  start-node) start_node "$2" ;;
+  kill) kill -9 "$(cat "$DATA/$2.pid")" && echo "node $2 killed (SIGKILL)" ;;
+  stop) for n in 0 1 2; do
+          if [ -f "$DATA/$n.pid" ]; then
+            pid=$(cat "$DATA/$n.pid"); kill -9 "$pid" 2>/dev/null
+            # wait until it is gone, so its ports are free for the next start
+            for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+            rm -f "$DATA/$n.pid"
+          fi
+        done; echo stopped ;;
+  status) "$BIN" status ;;
+  *) echo "usage: $0 start | stop | kill N | start-node N | status"; exit 2 ;;
+esac

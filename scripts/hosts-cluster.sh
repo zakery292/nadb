@@ -1,0 +1,38 @@
+#!/bin/bash
+# Run a nadb cluster across machines over ssh. One node per host.
+#   scripts/hosts-cluster.sh deploy | start | stop | wipe | kill N | start-node N | status | logs N
+# NADB_CLUSTER names every node: "id=D|W@host:peerport:clientport,..." (the same
+# string every node is given). The binary is copied from $NADB_BIN (default:
+# this checkout's release build) to ~/nadb-run/nadb on each host; data and log
+# live in ~/nadb-run/data and ~/nadb-run/node.log there. Extra serve flags
+# (e.g. --http 0.0.0.0:7300) come from $NADB_SERVE_ARGS.
+set -u
+BIN=${NADB_BIN:-"$(dirname "$0")/../target/release/nadb"}
+: "${NADB_CLUSTER:?set NADB_CLUSTER, e.g. 0=D@10.0.0.1:7100:7200,1=D@10.0.0.2:7100:7200,2=W@10.0.0.3:7100:7200}"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
+
+host_of() { echo "$NADB_CLUSTER" | tr ',' '\n' | awk -F'[=@:]' -v id="$1" '$1==id {print $3}'; }
+ids() { echo "$NADB_CLUSTER" | tr ',' '\n' | cut -d= -f1; }
+
+start_node() {
+  local h; h=$(host_of "$1")
+  $SSH "$h" "cd ~/nadb-run && if [ -f node.pid ] && kill -0 \$(cat node.pid) 2>/dev/null; then echo 'node $1 already running'; else
+    NADB_CLUSTER='$NADB_CLUSTER' nohup ./nadb serve --id $1 --dir data ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
+}
+
+stop_node() {
+  local h; h=$(host_of "$1")
+  $SSH "$h" 'cd ~/nadb-run 2>/dev/null && [ -f node.pid ] && { p=$(cat node.pid); kill -9 $p 2>/dev/null; for _ in $(seq 50); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; rm -f node.pid; }; true'
+}
+
+case "${1:-}" in
+  deploy) for i in $(ids); do h=$(host_of "$i"); $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && echo "deployed to $h"; done ;;
+  start) for i in $(ids); do start_node "$i"; done ;;
+  start-node) start_node "$2" ;;
+  stop) for i in $(ids); do stop_node "$i"; done; echo stopped ;;
+  kill) h=$(host_of "$2"); $SSH "$h" 'kill -9 $(cat ~/nadb-run/node.pid) && rm -f ~/nadb-run/node.pid' && echo "node $2 on $h killed (SIGKILL)" ;;
+  wipe) for i in $(ids); do stop_node "$i"; $SSH "$(host_of "$i")" 'rm -rf ~/nadb-run/data ~/nadb-run/node.log'; done; echo wiped ;;
+  status) "$BIN" status ;;
+  logs) $SSH "$(host_of "$2")" 'tail -n 30 ~/nadb-run/node.log' ;;
+  *) echo "usage: $0 deploy | start | stop | wipe | kill N | start-node N | status | logs N"; exit 2 ;;
+esac

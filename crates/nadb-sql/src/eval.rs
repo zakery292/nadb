@@ -1,0 +1,502 @@
+//! Expression evaluation (defaults, generated columns; queries next).
+//! NULL follows SQL's three-valued logic.
+
+use std::cmp::Ordering;
+
+use crate::ast::{Expr, Lit};
+use crate::value::{fold, parse_number, Value};
+
+/// Per-statement context, decided on the Peacekeeper and shipped in the
+/// change batch, so every node holds the same bytes (doc 08 §4).
+pub struct Ctx {
+    /// UTC "YYYY-MM-DD HH:MM:SS.ffffff"
+    pub now: String,
+    pub rng: u64,
+}
+
+impl Ctx {
+    pub fn new(unix_micros: u64, seed: u64) -> Ctx {
+        Ctx { now: format_utc(unix_micros), rng: seed | 1 }
+    }
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+    pub fn uuid(&mut self) -> String {
+        let a = self.next();
+        let b = self.next();
+        let a = (a & 0xffff_ffff_ffff_0fff) | 0x4000; // version 4
+        let b = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+        format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xffff, a & 0xffff, b >> 48, b & 0xffff_ffff_ffff)
+    }
+    /// CURRENT_TIMESTAMP at the column's precision.
+    pub fn now_at(&self, fsp: u8) -> String {
+        if fsp == 0 {
+            self.now[..19].to_string()
+        } else {
+            self.now[..20 + fsp as usize].to_string()
+        }
+    }
+}
+
+pub fn format_utc(unix_micros: u64) -> String {
+    let secs = (unix_micros / 1_000_000) as i64;
+    let micros = unix_micros % 1_000_000;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}", y, m, d, sod / 3600, sod / 60 % 60, sod % 60, micros)
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xffff_ffffu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+pub fn lit_value(l: &Lit) -> Value {
+    match l {
+        Lit::Null => Value::Null,
+        Lit::Bool(b) => Value::Int(*b as i64),
+        Lit::Num(n) if n.starts_with("0x") || n.starts_with("0X") => {
+            // mysqldump --hex-blob: binary data as 0x... literals.
+            let h = &n[2..];
+            Value::Bytes((0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect())
+        }
+        Lit::Num(n) => parse_number(n).unwrap_or(Value::Text(n.clone())),
+        Lit::Str(s) => Value::Text(s.clone()),
+    }
+}
+
+fn truth(v: &Value) -> Option<bool> {
+    match v {
+        Value::Null => None,
+        Value::Text(t) => Some(parse_number(t).and_then(|n| n.as_f64()).unwrap_or(0.0) != 0.0),
+        other => Some(other.as_f64().unwrap_or(0.0) != 0.0),
+    }
+}
+
+fn boolv(b: Option<bool>) -> Value {
+    match b {
+        None => Value::Null,
+        Some(b) => Value::Int(b as i64),
+    }
+}
+
+fn is_numeric(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))
+}
+
+/// SQL comparison; text compares folded (most the reference application text is case-insensitive).
+pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
+    let int = |v: &Value| matches!(v, Value::Int(_) | Value::UInt(_));
+    if int(a) && int(b) {
+        return Some(a.as_i128()?.cmp(&b.as_i128()?));
+    }
+    if is_numeric(a) || is_numeric(b) {
+        return a.as_f64()?.partial_cmp(&b.as_f64()?);
+    }
+    let (x, y) = (a.to_text()?, b.to_text()?);
+    Some(fold(x.trim_end_matches(' ')).cmp(&fold(y.trim_end_matches(' '))))
+}
+
+fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
+    if a.is_null() || b.is_null() {
+        return Ok(Value::Null);
+    }
+    let ints = |v: &Value| matches!(v, Value::Int(_) | Value::UInt(_));
+    if ints(&a) && ints(&b) && op != "/" {
+        let (x, y) = (a.as_i128().unwrap(), b.as_i128().unwrap());
+        let r = match op {
+            "+" => x + y,
+            "-" => x - y,
+            "*" => x * y,
+            "div" => {
+                if y == 0 {
+                    return Ok(Value::Null);
+                }
+                x / y
+            }
+            "%" | "mod" => {
+                if y == 0 {
+                    return Ok(Value::Null);
+                }
+                x % y
+            }
+            _ => return Err(format!("unknown operator {}", op)),
+        };
+        return Ok(if r >= i64::MIN as i128 && r <= i64::MAX as i128 { Value::Int(r as i64) } else { Value::UInt(r as u64) });
+    }
+    if let (Value::Dec(x, s), Value::Dec(..) | Value::Int(_) | Value::UInt(_)) | (Value::Int(_) | Value::UInt(_), Value::Dec(x, s)) = (&a, &b) {
+        let _ = (x, s);
+        if matches!(op, "+" | "-") {
+            let (sa, sb) = (dec_scale(&a), dec_scale(&b));
+            let s = sa.max(sb);
+            let (x, y) = (dec_at(&a, s), dec_at(&b, s));
+            return Ok(Value::Dec(if op == "+" { x + y } else { x - y }, s));
+        }
+        if op == "*" {
+            let (sa, sb) = (dec_scale(&a), dec_scale(&b));
+            return Ok(Value::Dec(dec_at(&a, sa) * dec_at(&b, sb), sa + sb));
+        }
+    }
+    let (x, y) = (a.as_f64().ok_or("not a number")?, b.as_f64().ok_or("not a number")?);
+    Ok(match op {
+        "+" => Value::Float(x + y),
+        "-" => Value::Float(x - y),
+        "*" => Value::Float(x * y),
+        "/" => {
+            if y == 0.0 {
+                Value::Null
+            } else {
+                Value::Float(x / y)
+            }
+        }
+        "div" => {
+            if y == 0.0 {
+                Value::Null
+            } else {
+                Value::Int((x / y).trunc() as i64)
+            }
+        }
+        "%" | "mod" => {
+            if y == 0.0 {
+                Value::Null
+            } else {
+                Value::Float(x % y)
+            }
+        }
+        _ => return Err(format!("unknown operator {}", op)),
+    })
+}
+
+fn dec_scale(v: &Value) -> u8 {
+    match v {
+        Value::Dec(_, s) => *s,
+        _ => 0,
+    }
+}
+fn dec_at(v: &Value, s: u8) -> i128 {
+    match v {
+        Value::Dec(x, vs) => x * 10i128.pow((s - vs) as u32),
+        other => other.as_i128().unwrap_or(0) * 10i128.pow(s as u32),
+    }
+}
+
+fn like(text: &str, pat: &str) -> bool {
+    // % = any run, _ = one character, \ escapes; folded like the column.
+    let t: Vec<char> = fold(text).chars().collect();
+    let p: Vec<char> = fold(pat).chars().collect();
+    fn m(t: &[char], p: &[char]) -> bool {
+        match p.first() {
+            None => t.is_empty(),
+            Some('%') => (0..=t.len()).any(|i| m(&t[i..], &p[1..])),
+            Some('_') => !t.is_empty() && m(&t[1..], &p[1..]),
+            Some('\\') if p.len() > 1 => !t.is_empty() && t[0] == p[1] && m(&t[1..], &p[2..]),
+            Some(c) => !t.is_empty() && t[0] == *c && m(&t[1..], &p[1..]),
+        }
+    }
+    m(&t, &p)
+}
+
+pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
+    Ok(match e {
+        Expr::Lit(l) => lit_value(l),
+        Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?,
+        Expr::Keyword(k, p) => match k.as_str() {
+            "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),
+            "CURRENT_DATE" | "CURDATE" => Value::Text(ctx.now[..10].to_string()),
+            "CURRENT_TIME" => Value::Text(ctx.now[11..19].to_string()),
+            "DISTINCT" => return Err("DISTINCT is not valid here".into()),
+            other => return Err(format!("unknown keyword {}", other)),
+        },
+        Expr::Unary(op, x) => {
+            let v = ev(x, ctx)?;
+            match *op {
+                "-" => arith("-", Value::Int(0), v)?,
+                "not" => boolv(truth(&v).map(|b| !b)),
+                "~" => match v.as_i128() {
+                    Some(i) => Value::UInt(!(i as u64)),
+                    None => Value::Null,
+                },
+                _ => return Err(format!("unknown operator {}", op)),
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            match op.as_str() {
+                "and" => {
+                    let x = truth(&ev(a, ctx)?);
+                    if x == Some(false) {
+                        return Ok(Value::Int(0));
+                    }
+                    let y = truth(&ev(b, ctx)?);
+                    return Ok(boolv(match (x, y) {
+                        (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    }));
+                }
+                "or" => {
+                    let x = truth(&ev(a, ctx)?);
+                    if x == Some(true) {
+                        return Ok(Value::Int(1));
+                    }
+                    let y = truth(&ev(b, ctx)?);
+                    return Ok(boolv(match (x, y) {
+                        (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    }));
+                }
+                "xor" => {
+                    let (x, y) = (truth(&ev(a, ctx)?), truth(&ev(b, ctx)?));
+                    return Ok(boolv(x.zip(y).map(|(x, y)| x != y)));
+                }
+                _ => {}
+            }
+            let (x, y) = (ev(a, ctx)?, ev(b, ctx)?);
+            match op.as_str() {
+                "=" => boolv(compare(&x, &y).map(|o| o == Ordering::Equal)),
+                "<>" => boolv(compare(&x, &y).map(|o| o != Ordering::Equal)),
+                "<" => boolv(compare(&x, &y).map(|o| o == Ordering::Less)),
+                "<=" => boolv(compare(&x, &y).map(|o| o != Ordering::Greater)),
+                ">" => boolv(compare(&x, &y).map(|o| o == Ordering::Greater)),
+                ">=" => boolv(compare(&x, &y).map(|o| o != Ordering::Less)),
+                "<=>" => Value::Int(match (x.is_null(), y.is_null()) {
+                    (true, true) => 1,
+                    (false, false) => (compare(&x, &y) == Some(Ordering::Equal)) as i64,
+                    _ => 0,
+                }),
+                "|" | "&" | "^" | "<<" | ">>" => match (x.as_i128(), y.as_i128()) {
+                    (Some(p), Some(q)) => {
+                        let (p, q) = (p as u64, q as u64);
+                        Value::UInt(match op.as_str() {
+                            "|" => p | q,
+                            "&" => p & q,
+                            "^" => p ^ q,
+                            "<<" => p.checked_shl(q as u32).unwrap_or(0),
+                            _ => p.checked_shr(q as u32).unwrap_or(0),
+                        })
+                    }
+                    _ => Value::Null,
+                },
+                _ => arith(op, x, y)?,
+            }
+        }
+        Expr::In { e, list, not } => {
+            let v = ev(e, ctx)?;
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            for item in list {
+                let w = ev(item, ctx)?;
+                match compare(&v, &w) {
+                    Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
+                    None => saw_null = true,
+                    _ => {}
+                }
+            }
+            if saw_null {
+                Value::Null
+            } else {
+                Value::Int(*not as i64)
+            }
+        }
+        Expr::Between { e, lo, hi, not } => {
+            let (v, l, h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
+            let r = match (compare(&v, &l), compare(&v, &h)) {
+                (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
+                _ => None,
+            };
+            boolv(r.map(|r| r != *not))
+        }
+        Expr::Like { e, pat, not } => {
+            let (v, p) = (ev(e, ctx)?, ev(pat, ctx)?);
+            match (v.to_text(), p.to_text()) {
+                (Some(t), Some(p)) => Value::Int((like(&t, &p) != *not) as i64),
+                _ => Value::Null,
+            }
+        }
+        Expr::Is { e, what, not } => {
+            let v = ev(e, ctx)?;
+            let r = match what {
+                Lit::Null => v.is_null(),
+                Lit::Bool(b) => truth(&v) == Some(*b),
+                _ => false,
+            };
+            Value::Int((r != *not) as i64)
+        }
+        Expr::Case { operand, arms, otherwise } => {
+            let base = match operand {
+                Some(o) => Some(ev(o, ctx)?),
+                None => None,
+            };
+            for (w, t) in arms {
+                let hit = match &base {
+                    Some(b) => compare(b, &ev(w, ctx)?) == Some(Ordering::Equal),
+                    None => truth(&ev(w, ctx)?) == Some(true),
+                };
+                if hit {
+                    return ev(t, ctx);
+                }
+            }
+            match otherwise {
+                Some(o) => ev(o, ctx)?,
+                None => Value::Null,
+            }
+        }
+        Expr::Cast { e, ty } => {
+            let v = ev(e, ctx)?;
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            if ty.starts_with("signed") || ty.starts_with("unsigned") || ty.starts_with("int") {
+                v.as_i128().map(|i| Value::Int(i as i64)).unwrap_or(Value::Int(0))
+            } else if ty.starts_with("decimal") || ty.starts_with("double") || ty.starts_with("float") {
+                v.as_f64().map(Value::Float).unwrap_or(Value::Float(0.0))
+            } else {
+                Value::Text(v.to_text().unwrap_or_default())
+            }
+        }
+        Expr::Json { .. } => return Err("JSON paths are not evaluated yet".into()),
+        Expr::Star => return Err("* is not a value".into()),
+        Expr::Func(name, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(ev(a, ctx)?);
+            }
+            func(name, vals, ctx)?
+        }
+    })
+}
+
+fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
+    Ok(match name {
+        "coalesce" => a.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null),
+        "ifnull" => {
+            if arg(0).is_null() {
+                arg(1)
+            } else {
+                arg(0)
+            }
+        }
+        "nullif" => {
+            if compare(&arg(0), &arg(1)) == Some(Ordering::Equal) {
+                Value::Null
+            } else {
+                arg(0)
+            }
+        }
+        "if" => {
+            if truth(&arg(0)) == Some(true) {
+                arg(1)
+            } else {
+                arg(2)
+            }
+        }
+        "crc32" => match arg(0).to_text() {
+            Some(t) => Value::UInt(crc32(t.as_bytes()) as u64),
+            None => Value::Null,
+        },
+        "concat" => {
+            let mut s = String::new();
+            for v in &a {
+                match v.to_text() {
+                    Some(t) => s += &t,
+                    None => return Ok(Value::Null),
+                }
+            }
+            Value::Text(s)
+        }
+        "lower" | "lcase" => arg(0).to_text().map(|t| Value::Text(t.to_lowercase())).unwrap_or(Value::Null),
+        "upper" | "ucase" => arg(0).to_text().map(|t| Value::Text(t.to_uppercase())).unwrap_or(Value::Null),
+        "length" | "octet_length" => arg(0).to_text().map(|t| Value::Int(t.len() as i64)).unwrap_or(Value::Null),
+        "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),
+        "abs" => match arg(0) {
+            Value::Int(i) => Value::Int(i.abs()),
+            Value::Dec(d, s) => Value::Dec(d.abs(), s),
+            Value::Null => Value::Null,
+            v => Value::Float(v.as_f64().unwrap_or(0.0).abs()),
+        },
+        "floor" => arg(0).as_f64().map(|f| Value::Int(f.floor() as i64)).unwrap_or(Value::Null),
+        "ceil" | "ceiling" => arg(0).as_f64().map(|f| Value::Int(f.ceil() as i64)).unwrap_or(Value::Null),
+        "round" => {
+            let d = arg(1).as_i128().unwrap_or(0) as i32;
+            arg(0).as_f64().map(|f| Value::Float((f * 10f64.powi(d)).round() / 10f64.powi(d))).unwrap_or(Value::Null)
+        }
+        "uuid" => Value::Text(ctx.uuid()),
+        "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
+            Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
+        }
+        "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
+        "json_object" | "json_array" => return Err(format!("{}() is not evaluated yet", name)),
+        other => return Err(format!("function {}() is not supported yet", other)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Parser;
+
+    fn run(s: &str) -> Value {
+        let e = Parser::new(s).unwrap().expr().unwrap();
+        let row = |_: Option<&str>, n: &str| match n {
+            "a" => Some(Value::Int(10)),
+            "b" => Some(Value::Null),
+            "d" => Some(Value::Int(6)),
+            "sn" => Some(Value::Text("ABC123".into())),
+            _ => None,
+        };
+        eval(&e, &row, &mut Ctx::new(1_798_329_600_000_000, 7)).unwrap()
+    }
+
+    #[test]
+    fn app_generated_columns() {
+        assert_eq!(run("(`a` - coalesce(`b`,0))"), Value::Int(10));
+        assert_eq!(run("(`d` in (0,6))"), Value::Int(1));
+        assert_eq!(run("crc32(`sn`)"), Value::UInt(crc32(b"ABC123") as u64));
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926); // standard CRC-32 check value
+    }
+
+    #[test]
+    fn three_valued_logic_and_misc() {
+        assert_eq!(run("b = 1"), Value::Null);
+        assert_eq!(run("b = 1 OR a = 10"), Value::Int(1));
+        assert_eq!(run("b = 1 AND a = 11"), Value::Int(0));
+        assert_eq!(run("b IS NULL"), Value::Int(1));
+        assert_eq!(run("'Hello' = 'hello'"), Value::Int(1));
+        assert_eq!(run("'abc' LIKE 'A%'"), Value::Int(1));
+        assert_eq!(run("1.5 + 2"), Value::Dec(35, 1));
+        assert_eq!(run("CASE WHEN a > 5 THEN 'big' ELSE 'small' END"), Value::Text("big".into()));
+    }
+
+    #[test]
+    fn time_format() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00.000000");
+        assert_eq!(format_utc(1_798_329_600_123_456), "2026-12-27 00:00:00.123456");
+    }
+}

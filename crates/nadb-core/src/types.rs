@@ -1,0 +1,195 @@
+//! Wire and storage types shared by the core and its drivers.
+
+pub type NodeId = u32;
+pub type Term = u64;
+/// Log position, counted from 1. 0 means "before the first entry".
+pub type Index = u64;
+/// Monotonic time in microseconds, supplied by the driver.
+pub type Micros = u64;
+pub type RequestId = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NodeKind {
+    /// Holds the buffer and the rows; can become Peacekeeper.
+    Data,
+    /// Votes and stores positions, terms and checksums only. Never holds row
+    /// data and never becomes Peacekeeper (doc 03).
+    Witness,
+}
+
+/// Per-write durability level (doc 02 §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Durability {
+    /// Acked once the Peacekeeper has it in memory. May be lost.
+    Fast,
+    /// Acked once a majority of voters have it in memory (and two data nodes,
+    /// or one data node on disk in degraded mode). Survives one node failure.
+    Default,
+    /// Acked once a majority of voters have it on disk (including a data node).
+    Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub term: Term,
+    pub index: Index,
+    /// Checksum over (term, index, payload). Witness copies keep it, so the
+    /// witness can prove what was committed without holding it.
+    pub checksum: u64,
+    /// Row changes. `None` on a witness copy. An empty payload is a no-op.
+    pub payload: Option<Vec<u8>>,
+}
+
+impl Entry {
+    pub fn new(term: Term, index: Index, payload: Vec<u8>) -> Self {
+        let checksum = entry_checksum(term, index, &payload);
+        Entry { term, index, checksum, payload: Some(payload) }
+    }
+
+    /// The copy sent to a witness: everything except the row data.
+    pub fn metadata(&self) -> Self {
+        Entry { term: self.term, index: self.index, checksum: self.checksum, payload: None }
+    }
+
+    /// True when the payload is present and matches the checksum.
+    pub fn verify(&self) -> bool {
+        match &self.payload {
+            Some(p) => entry_checksum(self.term, self.index, p) == self.checksum,
+            None => true,
+        }
+    }
+}
+
+/// FNV-1a 64. Placeholder until the storage format picks a real CRC; it only
+/// has to detect corruption, not resist an attacker.
+pub fn entry_checksum(term: Term, index: Index, payload: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for b in term.to_le_bytes() {
+        eat(b);
+    }
+    for b in index.to_le_bytes() {
+        eat(b);
+    }
+    for &b in payload {
+        eat(b);
+    }
+    h
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HardState {
+    pub term: Term,
+    pub voted_for: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    RequestVote { term: Term, last_index: Index, last_term: Term },
+    Vote { term: Term, granted: bool },
+    Append {
+        term: Term,
+        prev_index: Index,
+        prev_term: Term,
+        entries: Vec<Entry>,
+        commit: Index,
+        /// The Peacekeeper's last index when it sent this. A recovering node
+        /// may vote again once it has caught up to this point.
+        leader_last: Index,
+    },
+    AppendResp {
+        term: Term,
+        success: bool,
+        /// On success: last index known to match the Peacekeeper's log (held in
+        /// memory). On failure: a hint where to resume.
+        received: Index,
+        /// Last matching index that is on disk.
+        flushed: Index,
+        /// On failure: the `prev_index` of the Append that was refused, so the
+        /// Peacekeeper can ignore stale or duplicated refusals.
+        rejected: Index,
+    },
+    /// "Would you vote for me in `term`?" — asked before a real election and
+    /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
+    /// live Peacekeeper within the election timeout, so a node coming back
+    /// from a stall or a partition cannot depose a working Peacekeeper.
+    PreVote { term: Term, last_index: Index, last_term: Term },
+    /// `term` echoes the PreVote's; `current` is the responder's own term.
+    PreVoteResp { term: Term, granted: bool, current: Term },
+    RecoveryProbe { term: Term, nonce: u64 },
+    RecoveryResp { term: Term, nonce: u64, recovering: bool, last_index: Index, last_term: Term },
+}
+
+impl Message {
+    pub fn term(&self) -> Term {
+        match self {
+            Message::RequestVote { term, .. }
+            | Message::Vote { term, .. }
+            | Message::Append { term, .. }
+            | Message::AppendResp { term, .. }
+            | Message::PreVote { term, .. }
+            | Message::PreVoteResp { term, .. }
+            | Message::RecoveryProbe { term, .. }
+            | Message::RecoveryResp { term, .. } => *term,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// Time has passed; the node checks its timers.
+    Tick,
+    Receive { from: NodeId, msg: Message },
+    Write { req: RequestId, payload: Vec<u8>, level: Durability },
+    /// The driver finished the flush requested by `Output::Flush { seq }`.
+    FlushDone { seq: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    NotLeader { hint: Option<NodeId> },
+    /// Leadership was lost before the write was confirmed. It may or may not
+    /// have committed; the client must treat the outcome as unknown.
+    Indeterminate,
+}
+
+/// Everything the core wants done. The driver executes outputs **in order**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    Send { to: NodeId, msg: Message },
+    /// Must be durable before any later output is executed.
+    SaveHardState(HardState),
+    /// Write entries to the log (volatile until a flush covers them).
+    AppendLog { entries: Vec<Entry> },
+    /// Remove log entries from `from` onwards.
+    TruncateLog { from: Index },
+    /// Make every log write issued so far durable, then report `FlushDone`.
+    Flush { seq: u64 },
+    Ack { req: RequestId, index: Index, level: Durability, degraded: bool },
+    Reject { req: RequestId, reason: RejectReason },
+    /// Apply a committed entry to the storage engine (data nodes only).
+    Apply { entry: Entry },
+    /// The engine must undo every applied entry after `to`. Only possible after
+    /// failures beyond the guarantee of the levels involved.
+    Rollback { to: Index },
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub election_timeout: Micros,
+    pub heartbeat: Micros,
+    pub max_batch: usize,
+    /// Stop adding entries to one Append past this many payload bytes (at least one entry is sent).
+    pub max_batch_bytes: usize,
+    /// Send no new entries to a peer while this many payload bytes are unacknowledged.
+    pub max_inflight_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { election_timeout: 150_000, heartbeat: 30_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20 }
+    }
+}

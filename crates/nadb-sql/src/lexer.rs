@@ -1,0 +1,236 @@
+//! MySQL-dialect tokenizer.
+//!
+//! Comments (`-- `, `#`, `/* */`) are skipped. Versioned comments
+//! `/*!40101 SET ... */` are read as ordinary SQL, as MySQL does.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    /// Bare identifier or keyword (case kept; compare with `is_kw`).
+    Word(String),
+    /// `backtick` identifier.
+    Quoted(String),
+    /// 'string' or "string", escapes resolved.
+    Str(String),
+    /// Number as written.
+    Num(String),
+    Sym(&'static str),
+    End,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub tok: Tok,
+    /// Byte offsets into the source.
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LexError {
+    pub pos: usize,
+    pub msg: String,
+}
+
+const SYMS: [&str; 30] = [
+    "->>", "<=>", "->", "<>", "!=", ">=", "<=", "||", "&&", "<<", ">>", ":=", "(", ")", ",", ";", ".", "=", ">", "<", "+", "-", "*", "/", "%", "^", "&", "|", "~", "!",
+];
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // Depth of open versioned comments: their closing */ is skipped.
+    let mut versioned = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'#' || (c == b'-' && b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace())) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            if b.get(i + 2) == Some(&b'!') {
+                i += 3;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                versioned += 1;
+                continue;
+            }
+            let start = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= b.len() {
+                return Err(LexError { pos: start, msg: "unterminated comment".into() });
+            }
+            i += 2;
+            continue;
+        }
+        if versioned > 0 && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            versioned -= 1;
+            i += 2;
+            continue;
+        }
+        let start = i;
+        if c == b'`' {
+            let mut s = Vec::new();
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None => return Err(LexError { pos: start, msg: "unterminated `identifier`".into() }),
+                    Some(b'`') if b.get(i + 1) == Some(&b'`') => {
+                        s.push(b'`');
+                        i += 2;
+                    }
+                    Some(b'`') => {
+                        i += 1;
+                        break;
+                    }
+                    Some(&x) => {
+                        s.push(x);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(Token { tok: Tok::Quoted(String::from_utf8_lossy(&s).into_owned()), start, end: i });
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let q = c;
+            let mut s = Vec::new();
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None => return Err(LexError { pos: start, msg: "unterminated string".into() }),
+                    Some(&x) if x == q && b.get(i + 1) == Some(&q) => {
+                        s.push(q);
+                        i += 2;
+                    }
+                    Some(&x) if x == q => {
+                        i += 1;
+                        break;
+                    }
+                    Some(b'\\') => {
+                        let e = *b.get(i + 1).ok_or(LexError { pos: start, msg: "unterminated string".into() })?;
+                        match e {
+                            b'n' => s.push(b'\n'),
+                            b't' => s.push(b'\t'),
+                            b'r' => s.push(b'\r'),
+                            b'0' => s.push(0),
+                            b'b' => s.push(8),
+                            b'Z' => s.push(26),
+                            b'%' | b'_' => {
+                                s.push(b'\\');
+                                s.push(e);
+                            }
+                            other => s.push(other),
+                        }
+                        i += 2;
+                    }
+                    Some(&x) => {
+                        s.push(x);
+                        i += 1;
+                    }
+                }
+            }
+            out.push(Token { tok: Tok::Str(String::from_utf8_lossy(&s).into_owned()), start, end: i });
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|x| x.is_ascii_digit())) {
+            if c == b'0' && matches!(b.get(i + 1), Some(b'x') | Some(b'X')) {
+                i += 2;
+                while i < b.len() && b[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                    i += 1;
+                }
+                if i < b.len() && (b[i] == b'e' || b[i] == b'E') && b.get(i + 1).is_some_and(|x| x.is_ascii_digit() || *x == b'-' || *x == b'+') {
+                    i += 2;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            // A digit run followed by letters is an identifier (e.g. 1abc).
+            if i < b.len() && (b[i].is_ascii_alphabetic() || b[i] == b'_') && !src[start..i].contains('.') {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                    i += 1;
+                }
+                out.push(Token { tok: Tok::Word(src[start..i].to_string()), start, end: i });
+            } else {
+                out.push(Token { tok: Tok::Num(src[start..i].to_string()), start, end: i });
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
+            // X'1F' / B'01' / _utf8mb4'x' style literals: keep the prefix as a word; the string follows.
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80) {
+                i += 1;
+            }
+            out.push(Token { tok: Tok::Word(src[start..i].to_string()), start, end: i });
+            continue;
+        }
+        if c == b'@' {
+            // @var / @@sys.var: a word including the @s.
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'@' || b[i] == b'.') {
+                i += 1;
+            }
+            out.push(Token { tok: Tok::Word(src[start..i].to_string()), start, end: i });
+            continue;
+        }
+        match SYMS.iter().find(|s| src[i..].starts_with(*s)) {
+            Some(s) => {
+                i += s.len();
+                out.push(Token { tok: Tok::Sym(s), start, end: i });
+            }
+            None => return Err(LexError { pos: i, msg: format!("unexpected character {:?}", c as char) }),
+        }
+    }
+    out.push(Token { tok: Tok::End, start: b.len(), end: b.len() });
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<Tok> {
+        tokenize(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn basics() {
+        assert_eq!(
+            toks("SELECT `a``b`, 'it''s\\n' FROM t -- x\nWHERE a>=1.5e3 /* c */ #y\n;"),
+            vec![
+                Tok::Word("SELECT".into()),
+                Tok::Quoted("a`b".into()),
+                Tok::Sym(","),
+                Tok::Str("it's\n".into()),
+                Tok::Word("FROM".into()),
+                Tok::Word("t".into()),
+                Tok::Word("WHERE".into()),
+                Tok::Word("a".into()),
+                Tok::Sym(">="),
+                Tok::Num("1.5e3".into()),
+                Tok::Sym(";"),
+                Tok::End
+            ]
+        );
+    }
+
+    #[test]
+    fn versioned_comment_is_sql() {
+        assert_eq!(toks("/*!40101 SET x=1 */;"), vec![Tok::Word("SET".into()), Tok::Word("x".into()), Tok::Sym("="), Tok::Num("1".into()), Tok::Sym(";"), Tok::End]);
+    }
+}

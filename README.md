@@ -1,0 +1,111 @@
+# nadb — Not Another Database (experimental)
+
+A small, true-quorum, high-availability SQL database, started for a production IoT monitoring platform ("the reference application"). The design has four parts:
+- one Raft group per placement, with consensus and failover built into the server
+- data nodes plus witness voters
+- row-change replication with per-write durability (`fast`, default, `--instant`)
+- the MySQL wire protocol (planned)
+
+Design: `docs/00-testing-charter.md` (read it first), `01-landscape.md`, `02-write-path.md`, `03-placement.md`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/nadb-core` | The replication state machine. Sans-IO: no clock, socket, file or OS randomness of its own. |
+| `crates/nadb-sim` | Deterministic simulator and checkers (charter T1 + T2). |
+| `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
+| `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |
+
+## Running
+
+**On the shared dev box, always run under a resource limit.** An unbounded run used up all memory on 2026-12-26.
+
+```bash
+LIM="systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p CPUQuota=300%"
+$LIM cargo test --release                                   # PR gate, a few seconds
+$LIM ./target/release/nadb-sim --seeds 1000 --threads 3   # batch (ask before long runs)
+./target/release/nadb-sim --seed 42 --verbose --mode chaos # replay one seed exactly
+```
+
+Modes:
+- `single`: at most one node impaired at a time. Default and instant writes must never be lost.
+- `chaos`: any number of crashes, including a site-wide power cut. Only instant writes must survive.
+
+Topologies: `2d1w` (two data nodes and a witness), `3d`, `4d1w`.
+
+A run fails on any of: two Peacekeepers in one term, a confirmed write lost or replaced, two nodes applying different entries, applied entries rolled back under single fault, no progress after faults heal, an event storm, or a panic in the core.
+
+## Real cluster (crates/nadb)
+
+The same core, driven by real TCP and a real write-ahead log, behind a
+`nadb` binary that is both server and CLI. Membership is fixed at start-up
+for now.
+
+```bash
+cargo build --release
+scripts/local-cluster.sh start          # 2 data nodes + witness on 127.0.0.1
+export NADB_CLUSTER="0=D@127.0.0.1:7100:7200,1=D@127.0.0.1:7101:7201,2=W@127.0.0.1:7102:7202"
+nadb status
+nadb put order-1 paid --instant         # --fast | (default) | --instant
+nadb get order-1                        # from the Peacekeeper; --node N for a local read
+nadb bench --n 20000 --conc 16 --level default --verify
+nadb top                                # live dashboard; --once prints one frame
+scripts/local-cluster.sh kill 1         # SIGKILL a node; start-node 1 brings it back
+```
+
+First numbers (sim box, one machine, 16 connections, 100 B values):
+fast 27k writes/s (p50 0.53 ms), default 20k/s (p50 0.76 ms),
+instant 5.3k/s (p50 2.9 ms). Failover after `kill -9` of the Peacekeeper:
+writes accepted again in ~300 ms (bench reconnects: longest stall 261 ms,
+150,000/150,000 writes verified). Eight kill rounds under load with
+`--verify`: every acknowledged write present on the new Peacekeeper.
+
+Caveat: `kill -9` keeps the OS page cache, so it does not test power loss.
+That needs a fault-injecting filesystem or VM power-off (to do).
+
+## Storage engine (crates/nadb-store, doc 07)
+
+Versioned and log-structured: every change is stored under (key, log index),
+so reads at an index are identical on every replica, `get --at` reads the
+past, and a restart replays only the log above the engine's checkpoint.
+Flushes and compactions run on a background thread.
+
+```bash
+nadb get job:17 --at 2          # time travel, back to the history horizon
+nadb scan job: --limit 50       # prefix scan; '*' for everything
+scripts/store-mutants.sh        # planted engine bugs the model test must catch (4/4)
+```
+
+Model test: 200 seeds × 600 random steps (writes, deletes, flushes,
+compactions, crashes mid-job, reopen + replay, rollbacks) against a plain
+in-memory reference. Cluster: 400k writes at 28k/s with flushes and
+compactions; `kill -9` of all three nodes; both data nodes return identical
+scans at the same index before and after.
+
+## Status (2026-12-26)
+
+- Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a restarted node does not vote until it has caught up, or until f+1 healthy peers have set its voting bar).
+- Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
+- **12,000 seeds pass** (2,000 each for single/chaos × 2d1w/3d/4d1w) on a dedicated simulation box.
+- **Mutation check: every planted bug is caught.** At 100 seeds 7 of 9 are caught; the two 4d1w ones are rare (1–2 per 1,000 seeds, before and after pre-vote) — a known weak spot of the scenarios.
+- Bugs found by the simulator, all fixed: duplicated refusals caused unbounded resends; Peacekeeper–witness empty-Append ping-pong; a checker false positive (a cut-off old Peacekeeper may still ack `fast` writes, which its level allows to be lost).
+- Since then: pre-vote, flow control, a stall fault in the simulator, the storage engine (doc 07), SQL tables and the reference application restore (doc 08: 113 of 113 dev tables restored on three machines, Peacekeeper killed mid-load without loss).
+- Not built yet: leases and reads, log compaction and snapshots, membership changes, TLS (doc 09), queries (doc 08 step C), the TLA+ spec.
+
+## Scale-out path (how far one cluster goes)
+
+One cluster is one replicated log, so all its writes are ordered by one
+Peacekeeper on one machine: tens of thousands of statements per second
+today, an estimated 100–300 k small writes/s once tuned. That is far above
+what the reference application writes. Beyond it, in order of cost:
+
+1. **Faster single group**: group many statements per log entry, pipeline
+   instead of one statement at a time.
+2. **One group per database** (doc 03): each database has its own
+   Peacekeeper, placed on different machines, so total writes grow with
+   the number of machines. A single table still lives on one machine.
+3. **Ranges: one table split across many groups** (the CockroachDB / TiKV
+   model). The only way to millions of writes per second into one table;
+   needs transactions across groups. Years of work; nothing built so far
+   blocks it (a group is an instance of the core).

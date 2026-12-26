@@ -1,0 +1,179 @@
+//! Correctness checks run during and after every simulated run (charter T2).
+
+use std::collections::BTreeMap;
+
+use nadb_core::{entry_checksum, Durability, Entry, Index, NodeId, Term};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// At most one node is impaired (crashed, or restarted and still
+    /// recovering) at any moment. Network faults are unlimited. Default and
+    /// instant writes must never be lost.
+    SingleFault,
+    /// Any number of nodes may crash at once, including all of them. Only
+    /// instant writes must survive; fast and default losses are counted.
+    Chaos,
+}
+
+#[derive(Clone, Debug)]
+pub struct Acked {
+    pub req: u64,
+    pub checksum: u64,
+    pub term: Term,
+    pub level: Durability,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Stats {
+    pub acks_fast: u64,
+    pub acks_default: u64,
+    pub acks_instant: u64,
+    pub acks_degraded: u64,
+    pub rejects: u64,
+    pub crashes: u64,
+    pub lost_unflushed_ops: u64,
+    pub rollbacks: u64,
+    pub overwritten_default: u64,
+    pub overwritten_fast: u64,
+    pub max_term: Term,
+    pub events: u64,
+}
+
+pub struct Checker {
+    pub mode: Mode,
+    pub violations: Vec<String>,
+    pub stats: Stats,
+    leaders: BTreeMap<Term, NodeId>,
+    /// First applied entry seen at each index: (term, checksum).
+    applied: BTreeMap<Index, (Term, u64)>,
+    /// Acked writes by index.
+    pub acked: BTreeMap<Index, Acked>,
+}
+
+impl Checker {
+    pub fn new(mode: Mode) -> Self {
+        Checker {
+            mode,
+            violations: Vec::new(),
+            stats: Stats::default(),
+            leaders: BTreeMap::new(),
+            applied: BTreeMap::new(),
+            acked: BTreeMap::new(),
+        }
+    }
+
+    pub fn fail(&mut self, now: u64, msg: String) {
+        if self.violations.len() < 20 {
+            self.violations.push(format!("t={}us: {}", now, msg));
+        }
+    }
+
+    fn strict(&self, level: Durability) -> bool {
+        match level {
+            Durability::Instant => true,
+            Durability::Default => self.mode == Mode::SingleFault,
+            Durability::Fast => false,
+        }
+    }
+
+    pub fn on_leader(&mut self, now: u64, node: NodeId, term: Term) {
+        self.stats.max_term = self.stats.max_term.max(term);
+        match self.leaders.get(&term) {
+            Some(&other) if other != node => {
+                self.fail(now, format!("ELECTION SAFETY: nodes {} and {} both lead term {}", other, node, term))
+            }
+            Some(_) => {}
+            None => {
+                self.leaders.insert(term, node);
+            }
+        }
+    }
+
+    /// `entry` is the Peacekeeper's log entry at the acked index.
+    pub fn on_ack(
+        &mut self,
+        now: u64,
+        req: u64,
+        index: Index,
+        level: Durability,
+        degraded: bool,
+        payload: &[u8],
+        entry: Option<&Entry>,
+    ) {
+        match level {
+            Durability::Fast => self.stats.acks_fast += 1,
+            Durability::Default => self.stats.acks_default += 1,
+            Durability::Instant => self.stats.acks_instant += 1,
+        }
+        if degraded {
+            self.stats.acks_degraded += 1;
+        }
+        let Some(e) = entry else {
+            self.fail(now, format!("ACK req {} at index {} but the Peacekeeper has no such entry", req, index));
+            return;
+        };
+        if e.payload.as_deref() != Some(payload) || e.checksum != entry_checksum(e.term, e.index, payload) {
+            self.fail(now, format!("ACK req {} at index {} points at a different entry", req, index));
+            return;
+        }
+        if let Some(&(t, c)) = self.applied.get(&index) {
+            if (t, c) != (e.term, e.checksum) && self.strict(level) {
+                self.fail(now, format!("ACK {:?} req {} at index {} after another entry was applied there", level, req, index));
+            }
+        }
+        // Two acks at one index with different entries is only wrong when both
+        // promised durability. A cut-off old Peacekeeper may still ack `fast`
+        // writes at positions the new one has already confirmed: those fast
+        // writes are lost, as their level allows.
+        let new_strict = self.strict(level);
+        if let Some(prev) = self.acked.get(&index).cloned() {
+            if prev.checksum != e.checksum {
+                if self.strict(prev.level) && new_strict {
+                    self.fail(now, format!("index {} acked twice with different entries ({:?} req {} then {:?} req {})", index, prev.level, prev.req, level, req));
+                }
+                if self.strict(prev.level) && !new_strict {
+                    return; // keep the guaranteed one on record
+                }
+            }
+        }
+        self.acked.insert(index, Acked { req, checksum: e.checksum, term: e.term, level });
+    }
+
+    pub fn on_apply(&mut self, now: u64, node: NodeId, e: &Entry) {
+        let key = (e.term, e.checksum);
+        match self.applied.get(&e.index).copied() {
+            None => {
+                self.applied.insert(e.index, key);
+            }
+            Some(prev) if prev == key => {}
+            Some(prev) => {
+                if let Some(a) = self.acked.get(&e.index).cloned() {
+                    if a.checksum != e.checksum {
+                        if self.strict(a.level) {
+                            self.fail(now, format!(
+                                "LOST {:?} WRITE: req {} at index {} replaced on node {} (term {} -> {})",
+                                a.level, a.req, e.index, node, a.term, e.term));
+                        } else if a.level == Durability::Default {
+                            self.stats.overwritten_default += 1;
+                        } else {
+                            self.stats.overwritten_fast += 1;
+                        }
+                    }
+                }
+                if self.mode == Mode::SingleFault {
+                    self.fail(now, format!(
+                        "STATE MACHINE SAFETY: node {} applied {:?} at index {} where {:?} was applied before",
+                        node, key, e.index, prev));
+                }
+                self.applied.insert(e.index, key);
+            }
+        }
+    }
+
+    pub fn on_rollback(&mut self, now: u64, node: NodeId, to: Index) {
+        self.stats.rollbacks += 1;
+        if self.mode == Mode::SingleFault {
+            self.fail(now, format!("ROLLBACK of applied entries on node {} back to {} under single fault", node, to));
+        }
+    }
+}

@@ -1,0 +1,942 @@
+//! `nadb serve`: one node, driving the replication core with real I/O.
+//!
+//! Threads:
+//! - the event loop owns the `Node` and the key/value state; nothing else touches them
+//! - one disk thread owns the write-ahead log and executes log writes and flushes in order
+//! - one outbound thread per peer (bounded queue; messages are dropped while the
+//!   peer is unreachable, which the protocol tolerates)
+//! - a peer listener and a client listener, with a thread per connection
+//!
+//! Every queue is bounded, so a slow or dead peer cannot grow memory.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role};
+
+use crate::cluster::Member;
+use crate::codec::{decode_message, encode_message, read_frame, write_frame};
+use crate::kv;
+use nadb_store::{Done, Job, Store};
+use nadb_sql::ast::Stmt;
+use nadb_sql::catalog::{Catalog, Reader};
+use nadb_sql::eval::Ctx;
+use nadb_sql::exec::{self, Batch, Session};
+use crate::wal::{self, Wal};
+
+pub(crate) enum Ev {
+    Peer { from: NodeId, msg: Message },
+    Client { line: String, reply: mpsc::Sender<String> },
+    Flushed { seq: u64 },
+    Store(Done),
+    /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, reply: mpsc::Sender<String> },
+}
+
+enum DiskOp {
+    Append(Vec<Entry>),
+    Truncate(Index),
+    Flush(u64),
+}
+
+pub struct ServeOpts {
+    pub id: NodeId,
+    pub dir: PathBuf,
+    pub cluster: Vec<Member>,
+    /// Read-only HTTP JSON API (and the console's files) on this address.
+    pub http: Option<String>,
+    /// Directory of static files served at / by the HTTP listener.
+    pub ui: Option<PathBuf>,
+}
+
+pub fn serve(opts: ServeOpts) -> ! {
+    let me = opts.cluster.iter().find(|m| m.id == opts.id).cloned().unwrap_or_else(|| {
+        eprintln!("nadb: node {} is not in --cluster", opts.id);
+        std::process::exit(2)
+    });
+    let members: Vec<(NodeId, NodeKind)> = opts.cluster.iter().map(|m| (m.id, m.kind)).collect();
+    let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
+
+    std::fs::create_dir_all(&opts.dir).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
+    let (wal, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
+    let start = Instant::now();
+    let now = || start.elapsed().as_micros() as u64;
+    let seed = random_seed();
+    let fresh = hard.is_none() && log.is_empty();
+    let mut node = if fresh {
+        Node::new(opts.id, members.clone(), Config::default(), now(), seed)
+    } else {
+        Node::restore(opts.id, members.clone(), Config::default(), now(), seed, hard.unwrap_or_default(), log)
+    };
+    eprintln!(
+        "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
+        me.id, me.kind, me.peer_addr(), me.client_addr(), opts.dir.display(),
+        if fresh { "fresh start".to_string() } else { format!("restored {} log entries, recovering", node.last_index()) }
+    );
+
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
+
+    // Disk thread.
+    let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskOp>(65_536);
+    {
+        let ev_tx = ev_tx.clone();
+        thread::Builder::new().name("disk".into()).spawn(move || disk_loop(wal, disk_rx, ev_tx)).unwrap();
+    }
+
+    // Outbound peer threads.
+    let mut peers: BTreeMap<NodeId, SyncSender<Vec<u8>>> = BTreeMap::new();
+    for m in opts.cluster.iter().filter(|m| m.id != me.id) {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8_192);
+        let (addr, my_id, to) = (m.peer_addr(), me.id, m.id);
+        thread::Builder::new().name(format!("out-{}", to)).spawn(move || outbound(addr, my_id, rx)).unwrap();
+        peers.insert(m.id, tx);
+    }
+
+    // Listeners.
+    {
+        let ev_tx = ev_tx.clone();
+        let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
+        let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
+        thread::Builder::new().name("peer-listen".into()).spawn(move || peer_listener(l, ev_tx, ids)).unwrap();
+    }
+    {
+        let ev_tx = ev_tx.clone();
+        let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
+        thread::Builder::new().name("client-listen".into()).spawn(move || client_listener(l, ev_tx)).unwrap();
+    }
+    if let Some(addr) = &opts.http {
+        let ev_tx = ev_tx.clone();
+        let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
+        eprintln!("nadb: HTTP API on http://{}/api/status{}", addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
+        let ui = opts.ui.clone();
+        thread::Builder::new().name("http-listen".into()).spawn(move || crate::http::listen(l, ev_tx, ui)).unwrap();
+    }
+
+    // Storage engine, with one background thread for its flushes and compactions.
+    let mut store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store: {}", e)));
+    if store.checkpoint() > 0 {
+        eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
+    }
+    // Two threads: flushes never wait behind a long compaction (a waiting
+    // flush lets the live memtable grow without bound during a big load).
+    let mut job_txs = Vec::new();
+    // A third, in order, makes MANIFEST versions durable (never on the event loop).
+    for name in ["store-flush", "store-compact", "store-manifest"] {
+        let (job_tx, job_rx) = mpsc::sync_channel::<Job>(16);
+        let (ev_tx, dir) = (ev_tx.clone(), opts.dir.join("store"));
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
+                        return;
+                    }
+                }
+            })
+            .unwrap();
+        job_txs.push(job_tx);
+    }
+
+    // Event loop.
+    let mut pending: BTreeMap<u64, mpsc::Sender<String>> = BTreeMap::new();
+    let mut next_req: u64 = 1;
+    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    let mut sql_inflight: Option<(u64, String, mpsc::Sender<String>)> = None;
+    let mut sql_running: Option<Running> = None;
+    // Row counts run a page per loop turn at a fixed version: exact, and the loop keeps beating.
+    let mut counts: std::collections::VecDeque<CountJob> = std::collections::VecDeque::new();
+    let mut catalog: Option<Catalog> = None;
+    let mut next_tick = now();
+    let mut turn = Instant::now();
+    let mut what = "idle";
+    loop {
+        let ms = turn.elapsed().as_millis();
+        if ms >= 50 {
+            eprintln!("nadb: slow loop turn: {} ms, last step: {} (an election can start after 150 ms)", ms, what);
+        }
+        turn = Instant::now();
+        what = "idle";
+        let wait = next_tick.saturating_sub(now());
+        let ev = match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
+            Ok(ev) => Some(ev),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
+        };
+        let mut outs = Vec::new();
+        if ev.is_some() {
+            turn = Instant::now();
+        }
+        what = match &ev {
+            Some(Ev::Peer { .. }) => "peer message",
+            Some(Ev::Flushed { .. }) => "flush done",
+            Some(Ev::Store(_)) => "store job done",
+            Some(Ev::Sql { .. }) => "sql received",
+            Some(Ev::Client { .. }) => "client command",
+            None => what,
+        };
+        match ev {
+            Some(Ev::Peer { from, msg }) => outs = node.step(now(), Input::Receive { from, msg }),
+            Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
+            Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
+            Some(Ev::Sql { db, text, stmt, reply }) => {
+                match stmt {
+                    Err(e) => {
+                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"syntax\",\"detail\":\"{}\"}}", esc(&e)));
+                    }
+                    Ok(None) => {
+                        let _ = reply.send("{\"ok\":true,\"note\":\"empty statement\"}".into());
+                    }
+                    Ok(Some(stmt)) => match stmt {
+                        Stmt::Other(w) => {
+                            let _ = reply.send(format!("{{\"ok\":true,\"ignored\":\"{}\"}}", esc(&w)));
+                        }
+                        stmt => {
+                            if node.role() != Role::Leader {
+                                let _ = reply.send(not_leader_json(&node, &client_addr));
+                            } else if sql_queue.len() >= 1024 {
+                                let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                            } else {
+                                sql_queue.push_back((db, text, stmt, reply));
+                            }
+                        }
+                    },
+                }
+            }
+            Some(Ev::Client { line, reply }) => {
+                match parse_command(&line) {
+                    Cmd::Write { op, level } => {
+                        let req = next_req;
+                        next_req += 1;
+                        pending.insert(req, reply);
+                        outs = node.step(now(), Input::Write { req, payload: kv::encode(&op), level });
+                    }
+                    Cmd::Get { key, at } => {
+                        let at = at.unwrap_or(store.applied());
+                        let tail = format!("\"at\":{},\"node\":{},\"role\":\"{}\"", at, node.id(), role_name(&node));
+                        let _ = reply.send(match store.get(key.as_bytes(), at) {
+                            Ok(Some((ver, v))) => format!("{{\"ok\":true,\"found\":true,\"value\":\"{}\",\"version\":{},{}}}", esc(&String::from_utf8_lossy(&v)), ver, tail),
+                            Ok(None) => format!("{{\"ok\":true,\"found\":false,{}}}", tail),
+                            Err(t) => too_old(t.horizon),
+                        });
+                    }
+                    Cmd::Scan { prefix, limit, at } => {
+                        let at = at.unwrap_or(store.applied());
+                        let end = prefix_end(prefix.as_bytes());
+                        let _ = reply.send(match store.scan(prefix.as_bytes(), end.as_deref(), at, limit) {
+                            Ok(rows) => {
+                                let rows: Vec<String> = rows
+                                    .iter()
+                                    .map(|(k, ver, v)| format!("[\"{}\",\"{}\",{}]", esc(&String::from_utf8_lossy(k)), esc(&String::from_utf8_lossy(v)), ver))
+                                    .collect();
+                                format!("{{\"ok\":true,\"at\":{},\"count\":{},\"rows\":[{}]}}", at, rows.len(), rows.join(","))
+                            }
+                            Err(t) => too_old(t.horizon),
+                        });
+                    }
+                    Cmd::Tables => {
+                        let rd = StoreReader { store: &store, at: store.applied() };
+                        if catalog.is_none() {
+                            catalog = Catalog::load(&rd).ok();
+                        }
+                        let _ = reply.send(match &catalog {
+                            Some(c) => tables_json(c),
+                            None => "{\"ok\":false,\"error\":\"catalog unreadable\"}".into(),
+                        });
+                    }
+                    Cmd::Rows { table, limit, after } => {
+                        let rd = StoreReader { store: &store, at: store.applied() };
+                        if catalog.is_none() {
+                            catalog = Catalog::load(&rd).ok();
+                        }
+                        let _ = reply.send(match catalog.as_ref().and_then(|c| c.get(&table)) {
+                            Some(t) => rows_json(t, &rd, limit, after),
+                            None => format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&table)),
+                        });
+                    }
+                    Cmd::Count(name) => {
+                        let rd = StoreReader { store: &store, at: store.applied() };
+                        if catalog.is_none() {
+                            catalog = Catalog::load(&rd).ok();
+                        }
+                        match catalog.as_ref().and_then(|c| c.get(&name)) {
+                            Some(t) if counts.len() < 64 => counts.push_back(CountJob {
+                                name: name.clone(),
+                                from: nadb_sql::catalog::prefix(t.id, 0),
+                                end: nadb_sql::catalog::prefix(t.id, 1),
+                                at: rd.at,
+                                rows: 0,
+                                reply: reply.clone(),
+                            }),
+                            Some(_) => {
+                                let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                            }
+                            None => {
+                                let _ = reply.send(format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&name)));
+                            }
+                        }
+                    }
+                    Cmd::Status => {
+                        let _ = reply.send(status_json(&node, &store, &client_addr));
+                    }
+                    Cmd::Bad(why) => {
+                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
+                    }
+                }
+            }
+            None => {}
+        }
+        // SQL writes run one at a time on the Peacekeeper, against a fully
+        // applied log, so each statement sees every earlier one (doc 08 §4).
+        if node.role() != Role::Leader {
+            if let Some(r) = sql_running.take() {
+                let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
+            }
+            while let Some((_, _, _, reply)) = sql_queue.pop_front() {
+                let _ = reply.send(not_leader_json(&node, &client_addr));
+            }
+        } else if sql_inflight.is_none() && !store.backlogged() && !node.is_recovering() && node.applied_index() == node.last_index() && store.applied() == node.last_index() {
+            let rd = StoreReader { store: &store, at: store.applied() };
+            if catalog.is_none() {
+                catalog = Some(Catalog::load(&rd).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+            }
+            if sql_running.is_none() {
+                if let Some((db, text, stmt, reply)) = sql_queue.pop_front() {
+                    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+                    sql_running = Some(Running { db, text, stmt, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply });
+                }
+            }
+            if let Some(mut r) = sql_running.take() {
+                what = "executing a statement slice";
+                let cat = catalog.as_ref().unwrap();
+                let session = Session { database: r.db.clone() };
+                // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
+                let budget = Instant::now();
+                let step: Result<bool, String> = match &r.stmt {
+                    Stmt::Insert(ins) => {
+                        let mut res = Ok(false);
+                        while r.next_row < ins.rows.len() {
+                            let end = (r.next_row + 200).min(ins.rows.len());
+                            match exec::insert_rows(ins, &ins.rows[r.next_row..end], cat, &rd, &mut r.ctx, &session, &mut r.batch) {
+                                Ok(o) => {
+                                    r.out.affected += o.affected;
+                                    if o.last_insert_id > 0 {
+                                        r.out.last_insert_id = o.last_insert_id;
+                                    }
+                                    r.next_row = end;
+                                }
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            }
+                            if budget.elapsed() > Duration::from_millis(5) {
+                                break;
+                            }
+                        }
+                        res.map(|_| r.next_row >= ins.rows.len())
+                    }
+                    other => exec::execute(other, &r.text, cat, &rd, &mut r.ctx, &session).map(|(b, o)| {
+                        r.batch = b;
+                        r.out = o;
+                        true
+                    }),
+                };
+                match step {
+                    Err(e) => {
+                        let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                    }
+                    Ok(false) => sql_running = Some(r), // more slices next turn
+                    Ok(true) if r.batch.is_empty() => {
+                        let _ = r.reply.send(outcome_json(&r.out, None));
+                    }
+                    Ok(true) => {
+                        let req = next_req;
+                        next_req += 1;
+                        outs.extend(node.step(now(), Input::Write { req, payload: r.batch.encode(), level: Durability::Default }));
+                        sql_inflight = Some((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
+                    }
+                }
+            }
+        }
+        if let Some(job) = counts.front_mut() {
+            what = "row count page";
+            match store.scan(&job.from, Some(&job.end), job.at, 10_000) {
+                Err(e) => {
+                    let _ = job.reply.send(format!("{{\"ok\":false,\"error\":\"too_old\",\"horizon\":{}}}", e.horizon));
+                    counts.pop_front();
+                }
+                Ok(page) => {
+                    job.rows += page.len() as u64;
+                    match page.last() {
+                        Some((k, _, _)) if page.len() == 10_000 => {
+                            job.from = k.clone();
+                            job.from.push(0);
+                        }
+                        _ => {
+                            let _ = job.reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{}}}", esc(&job.name), job.rows, job.at));
+                            counts.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        if now() >= next_tick {
+            outs.extend(node.step(now(), Input::Tick));
+            next_tick = now() + 1_000;
+        }
+        for out in outs {
+            match out {
+                Output::Send { to, msg } => {
+                    if let Some(tx) = peers.get(&to) {
+                        let _ = tx.try_send(encode_message(&msg)); // full or down: drop, the protocol retries
+                    }
+                }
+                Output::SaveHardState(h) => {
+                    wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)))
+                }
+                Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
+                Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
+                Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
+                Output::Ack { req, .. } if sql_inflight.as_ref().is_some_and(|f| f.0 == req) => {
+                    let (_, ok, reply) = sql_inflight.take().unwrap();
+                    let _ = reply.send(ok);
+                }
+                Output::Reject { req, .. } if sql_inflight.as_ref().is_some_and(|f| f.0 == req) => {
+                    let (_, _, reply) = sql_inflight.take().unwrap();
+                    let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
+                }
+                Output::Ack { req, index, level, degraded } => {
+                    if let Some(r) = pending.remove(&req) {
+                        let _ = r.send(format!(
+                            "{{\"ok\":true,\"index\":{},\"level\":\"{:?}\",\"degraded\":{},\"node\":{}}}",
+                            index, level, degraded, node.id()));
+                    }
+                }
+                Output::Reject { req, reason } => {
+                    if let Some(r) = pending.remove(&req) {
+                        let _ = r.send(match reason {
+                            RejectReason::NotLeader { hint } => format!(
+                                "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
+                                hint.and_then(|h| client_addr.get(&h)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into())),
+                            RejectReason::Indeterminate => {
+                                "{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the write was confirmed; it may or may not have committed\"}".to_string()
+                            }
+                        });
+                    }
+                }
+                Output::Apply { entry } => {
+                    what = "applying log entries";
+                    // After a restart the core replays from the start; the
+                    // store already holds everything up to its checkpoint.
+                    if entry.index > store.applied() {
+                        match entry.payload.as_deref() {
+                            Some(p) if p.first() == Some(&Batch::TAG) => {
+                                let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
+                                if b.touches_catalog() {
+                                    catalog = None;
+                                }
+                                for (k, v) in b.changes {
+                                    store.write(k, entry.index, v);
+                                }
+                            }
+                            Some(p) => {
+                                if let Some((k, v)) = kv::decode(p) {
+                                    store.write(k, entry.index, v);
+                                }
+                            }
+                            None => {}
+                        }
+                        store.set_applied(entry.index);
+                    }
+                }
+                Output::Rollback { to } => {
+                    eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
+                    store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
+                    catalog = None;
+                }
+            }
+        }
+        for job in store.take_jobs() {
+            let tx = &job_txs[match job {
+                Job::Flush { .. } => 0,
+                Job::Compact { .. } => 1,
+                Job::Manifest { .. } => 2,
+            }];
+            if tx.send(job).is_err() {
+                die("store thread stopped");
+            }
+        }
+    }
+}
+
+fn too_old(horizon: u64) -> String {
+    format!("{{\"ok\":false,\"error\":\"too_old\",\"detail\":\"history before index {} has been collected\",\"horizon\":{}}}", horizon, horizon)
+}
+
+/// Smallest key greater than every key starting with `p` (None = no upper bound).
+fn prefix_end(p: &[u8]) -> Option<Vec<u8>> {
+    let mut e = p.to_vec();
+    while let Some(last) = e.pop() {
+        if last < 0xff {
+            e.push(last + 1);
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
+    if tx.send(op).is_err() {
+        die("disk thread stopped");
+    }
+}
+
+fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
+    while let Ok(op) = rx.recv() {
+        let r = match op {
+            DiskOp::Append(es) => wal.append(&es),
+            DiskOp::Truncate(from) => wal.truncate(from),
+            DiskOp::Flush(seq) => wal.sync().map(|_| {
+                let _ = ev.send(Ev::Flushed { seq });
+            }),
+        };
+        if let Err(e) = r {
+            // Fail-stop: a node that cannot trust its disk must not continue.
+            die(&format!("disk error: {}", e));
+        }
+    }
+}
+
+fn outbound(addr: String, my_id: NodeId, rx: Receiver<Vec<u8>>) {
+    loop {
+        let stream = addr
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(300)).ok());
+        let Some(stream) = stream else {
+            while rx.try_recv().is_ok() {} // drop what queued while the peer was away
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut w = BufWriter::with_capacity(256 * 1024, stream);
+        if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
+            continue;
+        }
+        'conn: loop {
+            let Ok(first) = rx.recv() else { return };
+            if write_frame(&mut w, &first).is_err() {
+                break 'conn;
+            }
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => {
+                        if write_frame(&mut w, &m).is_err() {
+                            break 'conn;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            if w.flush().is_err() {
+                break 'conn;
+            }
+        }
+    }
+}
+
+fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
+    for stream in l.incoming().flatten() {
+        let ev = ev.clone();
+        let ids = ids.clone();
+        thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let mut r = BufReader::with_capacity(256 * 1024, stream);
+            let Ok(hello) = read_frame(&mut r) else { return };
+            if hello.len() != 4 {
+                return;
+            }
+            let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
+            if !ids.contains(&from) {
+                return;
+            }
+            while let Ok(frame) = read_frame(&mut r) {
+                match decode_message(&frame) {
+                    Ok(msg) => {
+                        if ev.send(Ev::Peer { from, msg }).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("nadb: dropping connection from node {}: {}", from, e);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn client_listener(l: TcpListener, ev: SyncSender<Ev>) {
+    for stream in l.incoming().flatten() {
+        let ev = ev.clone();
+        thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let Ok(write_half) = stream.try_clone() else { return };
+            let mut w = BufWriter::new(write_half);
+            let mut r = BufReader::with_capacity(1 << 20, stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let l = line.trim_end().to_string();
+                if l.trim().is_empty() {
+                    continue;
+                }
+                let (tx, rx) = mpsc::channel();
+                // "SQL <bytes> <database>" then exactly <bytes> of statement text.
+                let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("SQL ") {
+                    let mut it = rest.split_whitespace();
+                    let n: usize = match it.next().and_then(|n| n.parse().ok()) {
+                        Some(n) if n <= 64 << 20 => n,
+                        _ => return,
+                    };
+                    let db = it.next().unwrap_or("main").to_string();
+                    let mut body = vec![0u8; n];
+                    if std::io::Read::read_exact(&mut r, &mut body).is_err() {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+                    (Ev::Sql { db, text, stmt, reply: tx }, Duration::from_secs(120))
+                } else {
+                    (Ev::Client { line: l, reply: tx }, Duration::from_secs(10))
+                };
+                if ev.send(ev_msg).is_err() {
+                    return;
+                }
+                let resp = rx
+                    .recv_timeout(wait)
+                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
+                if writeln!(w, "{}", resp).and_then(|_| w.flush()).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+enum Cmd {
+    Write { op: kv::Op, level: Durability },
+    Get { key: String, at: Option<u64> },
+    Scan { prefix: String, limit: usize, at: Option<u64> },
+    Status,
+    Tables,
+    Count(String),
+    Rows { table: String, limit: usize, after: Option<Vec<u8>> },
+    Bad(String),
+}
+
+/// Client protocol (one line each way, for now; MySQL wire comes later):
+///   PUT <fast|default|instant> <key> <value...>
+///   DEL <fast|default|instant> <key>
+///   GET <key> [AT <index>]
+///   SCAN <prefix> [LIMIT <n>] [AT <index>]   (prefix \"*\" = everything)
+///   STATUS
+fn parse_command(line: &str) -> Cmd {
+    let mut it = line.trim().splitn(4, ' ');
+    let cmd = it.next().unwrap_or("").to_ascii_uppercase();
+    let level = |s: Option<&str>| match s.map(|x| x.to_ascii_lowercase()).as_deref() {
+        Some("fast") => Ok(Durability::Fast),
+        Some("default") => Ok(Durability::Default),
+        Some("instant") => Ok(Durability::Instant),
+        other => Err(format!("unknown durability level {:?}", other)),
+    };
+    match cmd.as_str() {
+        "PUT" => {
+            let lvl = level(it.next());
+            match (lvl, it.next(), it.next()) {
+                (Ok(level), Some(k), Some(v)) => Cmd::Write { op: kv::Op::Put(k.into(), v.into()), level },
+                (Err(e), _, _) => Cmd::Bad(e),
+                _ => Cmd::Bad("usage: PUT <fast|default|instant> <key> <value>".into()),
+            }
+        }
+        "DEL" => match (level(it.next()), it.next()) {
+            (Ok(level), Some(k)) => Cmd::Write { op: kv::Op::Del(k.into()), level },
+            (Err(e), _) => Cmd::Bad(e),
+            _ => Cmd::Bad("usage: DEL <fast|default|instant> <key>".into()),
+        },
+        "GET" | "SCAN" => {
+            let rest: Vec<&str> = line.split_whitespace().skip(1).collect();
+            let Some(first) = rest.first() else { return Cmd::Bad(format!("usage: {} <key> ...", cmd)) };
+            let (mut at, mut limit) = (None, 100usize);
+            let mut i = 1;
+            while i < rest.len() {
+                let v = rest.get(i + 1).and_then(|v| v.parse::<u64>().ok());
+                match (rest[i].to_ascii_uppercase().as_str(), v) {
+                    ("AT", Some(v)) => at = Some(v),
+                    ("LIMIT", Some(v)) => limit = (v as usize).clamp(1, 10_000),
+                    _ => return Cmd::Bad(format!("unexpected {:?}", rest[i])),
+                }
+                i += 2;
+            }
+            if cmd == "GET" {
+                Cmd::Get { key: first.to_string(), at }
+            } else {
+                Cmd::Scan { prefix: if *first == "*" { String::new() } else { first.to_string() }, limit, at }
+            }
+        }
+        "STATUS" => Cmd::Status,
+        "TABLES" => Cmd::Tables,
+        // ROWS <database.table> <limit> <after-key hex or ->: one page of rows in key order.
+        "ROWS" => {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            match w.as_slice() {
+                [_, t, n, after] => match (n.parse::<usize>(), *after) {
+                    (Ok(n), "-") => Cmd::Rows { table: t.to_string(), limit: n.clamp(1, 1000), after: None },
+                    (Ok(n), h) => match unhex(h) {
+                        Some(k) => Cmd::Rows { table: t.to_string(), limit: n.clamp(1, 1000), after: Some(k) },
+                        None => Cmd::Bad("ROWS: after must be hex".into()),
+                    },
+                    _ => Cmd::Bad("usage: ROWS <database.table> <limit> <after-hex|->".into()),
+                },
+                _ => Cmd::Bad("usage: ROWS <database.table> <limit> <after-hex|->".into()),
+            }
+        }
+        "COUNT" => match line.split_whitespace().nth(1) {
+            Some(t) => Cmd::Count(t.to_string()),
+            None => Cmd::Bad("usage: COUNT <database.table>".into()),
+        },
+        _ => Cmd::Bad(format!("unknown command {:?}", cmd)),
+    }
+}
+
+fn role_name(n: &Node) -> &'static str {
+    if n.is_recovering() {
+        "recovering"
+    } else {
+        match n.role() {
+            Role::Leader => "peacekeeper",
+            Role::Candidate => "candidate",
+            Role::Follower => {
+                if n.kind() == NodeKind::Witness {
+                    "witness"
+                } else {
+                    "follower"
+                }
+            }
+        }
+    }
+}
+
+fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>) -> String {
+    let peers: Vec<String> = n
+        .peer_progress()
+        .iter()
+        .map(|(id, r, f)| format!("{{\"id\":{},\"received\":{},\"flushed\":{}}}", id, r, f))
+        .collect();
+    let st = store.stats();
+    format!(
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"peers\":[{}]}}",
+        n.id(),
+        if n.kind() == NodeKind::Data { "data" } else { "witness" },
+        role_name(n),
+        n.term(),
+        n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),
+        n.leader_hint().and_then(|l| client_addr.get(&l)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into()),
+        n.last_index(),
+        n.flushed_index(),
+        n.commit_index(),
+        n.applied_index(),
+        st.tables,
+        st.table_bytes,
+        st.mem_bytes,
+        st.checkpoint,
+        st.horizon,
+        peers.join(",")
+    )
+}
+
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+fn random_seed() -> u64 {
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut b).is_ok() {
+            return u64::from_le_bytes(b);
+        }
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("nadb: {}", msg);
+    std::process::exit(1)
+}
+
+struct StoreReader<'a> {
+    store: &'a Store,
+    at: u64,
+}
+
+impl Reader for StoreReader<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.store.get(key, self.at).ok().flatten().map(|(_, v)| v)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect()
+    }
+}
+
+fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> String {
+    format!(
+        "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
+        node.leader_hint().and_then(|h| client_addr.get(&h)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into())
+    )
+}
+
+fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
+    format!(
+        "{{\"ok\":true,\"affected\":{},\"last_insert_id\":{},\"index\":{}{}}}",
+        o.affected,
+        o.last_insert_id,
+        index.map(|i| i.to_string()).unwrap_or("null".into()),
+        o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default()
+    )
+}
+
+/// What each table holds, in nadb's terms (for the parity report).
+fn tables_json(c: &Catalog) -> String {
+    use nadb_sql::value::{Kind, TextMode};
+    let rows: Vec<String> = c
+        .tables
+        .values()
+        .map(|t| {
+            let folded = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { mode: TextMode::Folded { .. }, members: None, .. })).count();
+            let choice = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { members: Some(_), .. })).count();
+            let json = t.columns.iter().filter(|c| c.kind == Kind::Json).count();
+            format!(
+                "{{\"name\":\"{}\",\"id\":{},\"columns\":{},\"pk_columns\":{},\"indexes\":{},\"unique\":{},\"foreign_keys\":{},\"generated\":{},\"auto_increment\":{},\"auto_timestamps\":{},\"folded_text\":{},\"choice\":{},\"json\":{}}}",
+                esc(&t.name), t.id, t.columns.len(), t.pk.len(),
+                t.indexes.iter().filter(|i| !i.unique).count(),
+                t.indexes.iter().filter(|i| i.unique).count(),
+                t.foreign_keys.len(),
+                t.columns.iter().filter(|c| c.generated.is_some()).count(),
+                t.auto_inc_column().is_some(),
+                t.columns.iter().filter(|c| c.on_update_now || matches!(c.default, Some(nadb_sql::ast::Default::Keyword(..)))).count(),
+                folded, choice, json
+            )
+        })
+        .collect();
+    format!("{{\"ok\":true,\"tables\":[{}]}}", rows.join(","))
+}
+
+/// A write statement being executed in slices on the Peacekeeper.
+struct Running {
+    db: String,
+    text: String,
+    stmt: Stmt,
+    next_row: usize,
+    batch: Batch,
+    out: exec::Outcome,
+    ctx: Ctx,
+    reply: mpsc::Sender<String>,
+}
+
+struct CountJob {
+    name: String,
+    from: Vec<u8>,
+    end: Vec<u8>,
+    at: u64,
+    rows: u64,
+    reply: mpsc::Sender<String>,
+}
+
+fn unhex(h: &str) -> Option<Vec<u8>> {
+    if h.len() % 2 != 0 {
+        return None;
+    }
+    (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// A value as JSON. Integers beyond 2^53 and decimals are strings, so a
+/// browser does not round them.
+fn value_json(v: &nadb_sql::value::Value) -> String {
+    use nadb_sql::value::Value;
+    match v {
+        Value::Null => "null".into(),
+        Value::Int(i) if i.unsigned_abs() <= 1 << 53 => i.to_string(),
+        Value::UInt(u) if *u <= 1 << 53 => u.to_string(),
+        Value::Float(f) if f.is_finite() => format!("{}", f),
+        Value::Float(_) => "null".into(),
+        Value::Bytes(b) => match std::str::from_utf8(b) {
+            Ok(t) => format!("\"{}\"", esc(t)),
+            Err(_) => format!("{{\"hex\":\"{}\"}}", hex(b)),
+        },
+        other => format!("\"{}\"", esc(&other.to_text().unwrap_or_default())),
+    }
+}
+
+/// One page of a table's rows in primary-key order, with column metadata.
+fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, after: Option<Vec<u8>>) -> String {
+    let start = match after {
+        Some(mut k) => {
+            k.push(0);
+            k
+        }
+        None => nadb_sql::catalog::prefix(t.id, 0),
+    };
+    let end = nadb_sql::catalog::prefix(t.id, 1);
+    if start < nadb_sql::catalog::prefix(t.id, 0) || start >= end {
+        return "{\"ok\":false,\"error\":\"after key is not in this table\"}".into();
+    }
+    let page = rd.scan(&start, &end, limit);
+    let pk: Vec<usize> = t.pk.iter().map(|p| p.col).collect();
+    let cols: Vec<String> = t
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{{\"name\":\"{}\",\"type\":\"{}\",\"nullable\":{},\"pk\":{}}}", esc(&c.name), esc(&c.kind.describe()), c.nullable, pk.contains(&i)))
+        .collect();
+    let mut rows = Vec::with_capacity(page.len());
+    for (_, v) in &page {
+        match nadb_sql::value::row_decode(v, t.columns.len()) {
+            Ok(vals) => rows.push(format!("[{}]", vals.iter().map(value_json).collect::<Vec<_>>().join(","))),
+            Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&e)),
+        }
+    }
+    let next = if page.len() == limit { page.last().map(|(k, _)| format!("\"{}\"", hex(k))) } else { None };
+    format!(
+        "{{\"ok\":true,\"table\":\"{}\",\"at\":{},\"columns\":[{}],\"rows\":[{}],\"next\":{}}}",
+        esc(&t.name), rd.at, cols.join(","), rows.join(","), next.unwrap_or("null".into())
+    )
+}

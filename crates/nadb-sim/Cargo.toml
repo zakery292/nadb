@@ -1,0 +1,13 @@
+[package]
+name = "nadb-sim"
+description = "Deterministic simulator for nadb: seeded network, disk, clock and crash faults with correctness checkers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nadb-core = { path = "../nadb-core" }
+
+[[bin]]
+name = "nadb-sim"
+path = "src/main.rs"

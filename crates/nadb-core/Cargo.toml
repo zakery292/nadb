@@ -1,0 +1,8 @@
+[package]
+name = "nadb-core"
+description = "Replication state machine for nadb (sans-IO: no clock, network, disk or randomness of its own)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

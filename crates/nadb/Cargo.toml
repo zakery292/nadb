@@ -1,0 +1,16 @@
+[package]
+name = "nadb"
+description = "nadb server and CLI: the replication core over real TCP and a real write-ahead log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nadb-core = { path = "../nadb-core" }
+nadb-store = { path = "../nadb-store" }
+nadb-sql = { path = "../nadb-sql" }
+ratatui = "0.29"
+
+[[bin]]
+name = "nadb"
+path = "src/main.rs"

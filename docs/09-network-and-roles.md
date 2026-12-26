@@ -1,0 +1,110 @@
+# 09 — Network, encryption and node roles
+
+Status: DRAFT 1, 2026-12-26. The owner's question: two local nodes and one on a
+VPS (offsite backup and storage), and the same in the cloud: do we build
+tunnels between them, is data encrypted in flight?
+
+Answer: **no tunnels.** nadb encrypts and authenticates every connection
+itself, so a cluster works the same in a home lab, across a VPS and across
+cloud zones with nothing else to set up. (The prototype is plaintext today;
+this doc is the plan.)
+
+## 1. Encryption in flight: mutual TLS everywhere
+
+- `nadb init` creates a **cluster certificate authority** (an Ed25519 key
+  and self-signed certificate) and the first node's certificate.
+- `nadb join` gives a new node a certificate signed by that authority,
+  using a **one-time join token** (§5).
+- **Peer port**: TLS 1.3, both sides present certificates; a node accepts
+  only certificates signed by its own cluster's authority, and only for a
+  node id in the membership. A stranger cannot join, read or inject.
+- **Client port**: TLS 1.3; the client checks the server against the
+  cluster authority (or a public certificate if the operator provides
+  one); logins on top (doc 06).
+- Implementation: `rustls` (memory-safe, no OpenSSL). The simulator is
+  unaffected: TLS sits below the message layer the core sees.
+- `--insecure-lan` keeps plaintext for test rigs and says so loudly at start-up.
+- WireGuard or a cloud VPC still work underneath if an operator wants them;
+  nadb does not depend on them.
+
+## 2. Node roles
+
+| Role | Votes | Stores | Can lead | Serves reads | Use |
+|---|---|---|---|---|---|
+| **data** | yes | everything, readable | yes | yes | normal nodes |
+| **witness** (exists) | yes | metadata only (term, index, checksum) | no | no | cheap third vote |
+| **vault** (new) | yes | everything, **encrypted with a key it never has** | no | no | offsite copy on hardware you do not trust |
+
+Per node, a **leader preference**: `prefer` / `normal` / `avoid`. An
+`avoid` node (e.g. a data node on a VPS) only stands for election when no
+healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
+
+## 3. The vault role (offsite backup the provider cannot read)
+
+- Entries are encrypted **on the Peacekeeper before they leave it** for a
+  vault: AES-256-GCM (or ChaCha20-Poly1305) with a **cluster data key**
+  that data nodes hold and vaults never receive. Term, index and checksum
+  stay readable, so the vault takes part in the protocol like a witness.
+- A vault stores the encrypted log and, after log compaction, encrypted
+  table files (snapshots, doc 07 stage 2). Disk snapshots, provider staff
+  or a stolen VPS see only ciphertext.
+- **Commit rules** (doc 02): a vault counts as a voter. It counts toward
+  "data nodes that hold the entry" only for the **instant** level's
+  "survives the loss of every local node" option (§4), never for reads.
+  Like the witness today, it receives entries only once the Peacekeeper
+  has flushed them (option E), so it never blocks an election.
+- **Restore**: start a new data node, give it the data key, point it at
+  the vault: it downloads the encrypted snapshot + log and decrypts locally.
+- The data key lives on data nodes (in a file readable only by nadb, or
+  from a KMS in the cloud), and in the owner's encrypted backup of secrets.
+  Losing every data node *and* the key = the vault is unreadable, by design.
+
+## 4. Example layout: two local + one VPS
+
+```
+   local A (data, prefer) ── LAN ── local B (data, prefer)
+            \                          /
+             ─────── internet, mTLS ───
+                        |
+                 VPS (vault, or data + avoid)
+```
+
+- A write commits when a **majority** holds it; A and B are a majority, so
+  everyday commits run at LAN speed and never wait on the internet.
+- The VPS receives every write in order, typically tens of milliseconds
+  behind: a live offsite copy, not a nightly one.
+- One local box dies: the survivor and the VPS are a majority, writes
+  continue, each now waiting one internet round trip. Nothing is lost.
+- Both local boxes gone (fire, theft): the VPS holds everything committed
+  at **instant** level for certain, and nearly all default writes (all but
+  the last tens of milliseconds). Instant writes in this layout wait for
+  the VPS too if the operator sets `instant_offsite = true`.
+- VPS as **vault**: unreadable there, restore needs the key. VPS as
+  **data + avoid**: readable there (can serve reads for a remote office),
+  but the provider can read it too. The operator chooses.
+
+## 5. Joining and membership
+
+- Membership changes go through the log (joint consensus or one-at-a-time
+  changes; to be decided with simulator coverage before code).
+- `nadb join <address> --token <t>`: the token is single-use, short-lived
+  and names the role; the new node gets a certificate, then a snapshot,
+  then follows the log as a non-voter until it has caught up, then becomes
+  a voter. A half-synced node never counts toward a majority.
+- Removing a node revokes its certificate (the authority keeps a revoked list).
+
+## 6. Cloud
+
+Three availability zones: one data node per zone, mutual TLS between them.
+Nothing is trusted for being on the same network. A two-region setup uses
+doc 03 placement (each database lives in one group; another region holds a
+vault or witness, not a readable copy, where compliance needs that).
+
+## 7. Order of work
+
+1. Leader preference (`avoid`): small, core + simulator.
+2. Mutual TLS on peer and client ports, `nadb init` / certificates.
+3. Log compaction and snapshot transfer (doc 07 stage 2), needed anyway.
+4. Vault role: encryption on the Peacekeeper, commit-rule changes,
+   simulator scenarios (lose both local nodes; restore from the vault).
+5. Membership changes and `nadb join`.

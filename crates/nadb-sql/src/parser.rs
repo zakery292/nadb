@@ -1,0 +1,994 @@
+//! Parser for the MySQL dialect found in dumps, plus the expression grammar
+//! that queries will reuse. Unknown statements are skipped, not errors, so a
+//! whole dump can be read; `Stmt::Other` says what was skipped.
+
+use crate::ast::*;
+use crate::lexer::{tokenize, Tok, Token};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseError {
+    pub pos: usize,
+    pub msg: String,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "at byte {}: {}", self.pos, self.msg)
+    }
+}
+
+/// One statement plus where it sat in the source.
+#[derive(Debug, Clone)]
+pub struct Parsed {
+    pub stmt: Stmt,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Parser<'a> {
+    src: &'a str,
+    toks: Vec<Token>,
+    p: usize,
+}
+
+type R<T> = Result<T, ParseError>;
+
+impl<'a> Parser<'a> {
+    pub fn new(src: &'a str) -> R<Self> {
+        let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
+        Ok(Parser { src, toks, p: 0 })
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.toks[self.p].tok
+    }
+    fn peek_at(&self, n: usize) -> &Tok {
+        &self.toks[(self.p + n).min(self.toks.len() - 1)].tok
+    }
+    fn pos(&self) -> usize {
+        self.toks[self.p].start
+    }
+    fn bump(&mut self) -> Tok {
+        let t = self.toks[self.p].tok.clone();
+        if self.p < self.toks.len() - 1 {
+            self.p += 1;
+        }
+        t
+    }
+    fn err<T>(&self, msg: impl Into<String>) -> R<T> {
+        let near: String = self.src[self.pos()..].chars().take(40).collect();
+        Err(ParseError { pos: self.pos(), msg: format!("{} (near {:?})", msg.into(), near) })
+    }
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
+        matches!(self.peek_at(n), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_kw(&mut self, kw: &str) -> R<()> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            self.err(format!("expected {}", kw))
+        }
+    }
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if matches!(self.peek(), Tok::Sym(x) if *x == s) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_sym(&mut self, s: &str) -> R<()> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            self.err(format!("expected '{}'", s))
+        }
+    }
+    fn ident(&mut self) -> R<String> {
+        match self.bump() {
+            Tok::Quoted(s) | Tok::Word(s) => Ok(s),
+            _ => {
+                self.p -= 1;
+                self.err("expected a name")
+            }
+        }
+    }
+    /// `name` or `db`.`name` (the database part is dropped).
+    fn table_name(&mut self) -> R<String> {
+        let mut n = self.ident()?;
+        if self.eat_sym(".") {
+            n = self.ident()?;
+        }
+        Ok(n)
+    }
+    fn number(&mut self) -> R<u32> {
+        match self.bump() {
+            Tok::Num(n) => n.parse().or_else(|_| self.err("expected a whole number")),
+            _ => {
+                self.p -= 1;
+                self.err("expected a number")
+            }
+        }
+    }
+    fn string(&mut self) -> R<String> {
+        match self.bump() {
+            Tok::Str(s) => Ok(s),
+            _ => {
+                self.p -= 1;
+                self.err("expected a 'string'")
+            }
+        }
+    }
+    fn skip_to_semicolon(&mut self) {
+        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+            self.bump();
+        }
+    }
+
+    /// Next statement, or None at the end.
+    pub fn next_stmt(&mut self) -> R<Option<Parsed>> {
+        while self.eat_sym(";") {}
+        if *self.peek() == Tok::End {
+            return Ok(None);
+        }
+        let start = self.pos();
+        let stmt = if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(2, "TABLE")) {
+            self.bump();
+            self.eat_kw("TEMPORARY");
+            self.expect_kw("TABLE")?;
+            Stmt::CreateTable(self.create_table()?)
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "TABLE") {
+            self.bump();
+            self.bump();
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut names = vec![self.table_name()?];
+            while self.eat_sym(",") {
+                names.push(self.table_name()?);
+            }
+            Stmt::DropTable { names, if_exists }
+        } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
+            Stmt::Insert(self.insert()?)
+        } else {
+            let w = match self.peek() {
+                Tok::Word(w) => w.to_ascii_uppercase(),
+                other => format!("{:?}", other),
+            };
+            self.skip_to_semicolon();
+            Stmt::Other(w)
+        };
+        let end = self.toks[self.p.saturating_sub(1)].end;
+        if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+            return self.err("expected ';' after the statement");
+        }
+        Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    fn create_table(&mut self) -> R<CreateTable> {
+        let if_not_exists = if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.table_name()?;
+        let mut t = CreateTable { name, if_not_exists, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![] };
+        self.expect_sym("(")?;
+        loop {
+            self.table_element(&mut t)?;
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym(")")?;
+            break;
+        }
+        // Table options.
+        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+            self.eat_sym(",");
+            let mut key = self.ident()?.to_ascii_uppercase();
+            if key == "DEFAULT" {
+                key = format!("DEFAULT {}", self.ident()?.to_ascii_uppercase());
+            }
+            if key == "CHARACTER" || key == "DEFAULT CHARACTER" {
+                self.expect_kw("SET")?;
+                key = "DEFAULT CHARSET".into();
+            }
+            self.eat_sym("=");
+            let val = match self.bump() {
+                Tok::Str(s) => OptVal::Str(s),
+                Tok::Word(w) | Tok::Quoted(w) | Tok::Num(w) => OptVal::Word(w),
+                _ => {
+                    self.p -= 1;
+                    return self.err("expected a table option value");
+                }
+            };
+            t.options.push((key, val));
+        }
+        Ok(t)
+    }
+
+    fn name_list(&mut self) -> R<Vec<String>> {
+        self.expect_sym("(")?;
+        let mut v = vec![self.ident()?];
+        while self.eat_sym(",") {
+            v.push(self.ident()?);
+        }
+        self.expect_sym(")")?;
+        Ok(v)
+    }
+
+    fn table_element(&mut self, t: &mut CreateTable) -> R<()> {
+        let mut cname = None;
+        if self.is_kw("CONSTRAINT") {
+            self.bump();
+            if !self.is_kw("PRIMARY") && !self.is_kw("UNIQUE") && !self.is_kw("FOREIGN") && !self.is_kw("CHECK") {
+                cname = Some(self.ident()?);
+            }
+        }
+        let kind = if self.is_kw("PRIMARY") {
+            self.bump();
+            self.expect_kw("KEY")?;
+            Some(IndexKind::Primary)
+        } else if self.is_kw("UNIQUE") {
+            self.bump();
+            let _ = self.eat_kw("KEY") || self.eat_kw("INDEX");
+            Some(IndexKind::Unique)
+        } else if self.is_kw("FULLTEXT") || self.is_kw("SPATIAL") {
+            let k = if self.is_kw("FULLTEXT") { IndexKind::Fulltext } else { IndexKind::Spatial };
+            self.bump();
+            let _ = self.eat_kw("KEY") || self.eat_kw("INDEX");
+            Some(k)
+        } else if (self.is_kw("KEY") || self.is_kw("INDEX")) && !matches!(self.peek_at(1), Tok::Word(w) if is_type_word(w)) {
+            self.bump();
+            Some(IndexKind::Plain)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let mut idx = Index { kind, name: cname, parts: vec![], using: None, comment: None, invisible: false };
+            if kind != IndexKind::Primary && !matches!(self.peek(), Tok::Sym("(")) && !self.is_kw("USING") {
+                idx.name = Some(self.ident()?);
+            }
+            if self.eat_kw("USING") {
+                idx.using = Some(self.ident()?.to_ascii_uppercase());
+            }
+            self.expect_sym("(")?;
+            loop {
+                let mut part = IndexPart { column: None, expr: None, prefix: None, desc: false };
+                if self.eat_sym("(") {
+                    part.expr = Some(self.expr()?);
+                    self.expect_sym(")")?;
+                } else {
+                    part.column = Some(self.ident()?);
+                    if self.eat_sym("(") {
+                        part.prefix = Some(self.number()?);
+                        self.expect_sym(")")?;
+                    }
+                }
+                if self.eat_kw("DESC") {
+                    part.desc = true;
+                } else {
+                    self.eat_kw("ASC");
+                }
+                idx.parts.push(part);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            loop {
+                if self.eat_kw("USING") {
+                    idx.using = Some(self.ident()?.to_ascii_uppercase());
+                } else if self.eat_kw("COMMENT") {
+                    idx.comment = Some(self.string()?);
+                } else if self.eat_kw("INVISIBLE") {
+                    idx.invisible = true;
+                } else if self.eat_kw("VISIBLE") {
+                } else {
+                    break;
+                }
+            }
+            t.indexes.push(idx);
+            return Ok(());
+        }
+        if self.eat_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            if !matches!(self.peek(), Tok::Sym("(")) {
+                let n = self.ident()?;
+                cname = cname.or(Some(n));
+            }
+            let columns = self.name_list()?;
+            self.expect_kw("REFERENCES")?;
+            let ref_table = self.table_name()?;
+            let ref_columns = self.name_list()?;
+            let mut fk = ForeignKey { name: cname, columns, ref_table, ref_columns, on_delete: None, on_update: None };
+            while self.eat_kw("ON") {
+                let del = if self.eat_kw("DELETE") {
+                    true
+                } else {
+                    self.expect_kw("UPDATE")?;
+                    false
+                };
+                let a = self.fk_action()?;
+                if del {
+                    fk.on_delete = Some(a);
+                } else {
+                    fk.on_update = Some(a);
+                }
+            }
+            t.foreign_keys.push(fk);
+            return Ok(());
+        }
+        if self.eat_kw("CHECK") {
+            self.expect_sym("(")?;
+            let expr = self.expr()?;
+            self.expect_sym(")")?;
+            let mut enforced = true;
+            if self.eat_kw("NOT") {
+                self.expect_kw("ENFORCED")?;
+                enforced = false;
+            } else {
+                self.eat_kw("ENFORCED");
+            }
+            t.checks.push(Check { name: cname, expr, enforced });
+            return Ok(());
+        }
+        t.columns.push(self.column()?);
+        Ok(())
+    }
+
+    fn fk_action(&mut self) -> R<FkAction> {
+        Ok(if self.eat_kw("CASCADE") {
+            FkAction::Cascade
+        } else if self.eat_kw("RESTRICT") {
+            FkAction::Restrict
+        } else if self.eat_kw("SET") {
+            if self.eat_kw("NULL") {
+                FkAction::SetNull
+            } else {
+                self.expect_kw("DEFAULT")?;
+                FkAction::SetDefault
+            }
+        } else {
+            self.expect_kw("NO")?;
+            self.expect_kw("ACTION")?;
+            FkAction::NoAction
+        })
+    }
+
+    pub fn data_type(&mut self) -> R<Type> {
+        let word = match self.bump() {
+            Tok::Word(w) => w,
+            _ => {
+                self.p -= 1;
+                return self.err("expected a type");
+            }
+        };
+        let lw = word.to_ascii_lowercase();
+        let (base, name) = match lw.as_str() {
+            "tinyint" => (Base::TinyInt, lw.clone()),
+            "bool" | "boolean" => (Base::TinyInt, "tinyint".into()),
+            "smallint" => (Base::SmallInt, lw.clone()),
+            "mediumint" => (Base::MediumInt, lw.clone()),
+            "int" | "integer" => (Base::Int, "int".into()),
+            "bigint" => (Base::BigInt, lw.clone()),
+            "decimal" | "numeric" | "dec" | "fixed" => (Base::Decimal, "decimal".into()),
+            "float" => (Base::Float, lw.clone()),
+            "double" | "real" => {
+                self.eat_kw("PRECISION");
+                (Base::Double, "double".into())
+            }
+            "bit" => (Base::Bit, lw.clone()),
+            "char" => (Base::Char, lw.clone()),
+            "varchar" => (Base::Varchar, lw.clone()),
+            "binary" => (Base::Binary, lw.clone()),
+            "varbinary" => (Base::Varbinary, lw.clone()),
+            "tinytext" => (Base::TinyText, lw.clone()),
+            "text" => (Base::Text, lw.clone()),
+            "mediumtext" => (Base::MediumText, lw.clone()),
+            "longtext" => (Base::LongText, lw.clone()),
+            "tinyblob" => (Base::TinyBlob, lw.clone()),
+            "blob" => (Base::Blob, lw.clone()),
+            "mediumblob" => (Base::MediumBlob, lw.clone()),
+            "longblob" => (Base::LongBlob, lw.clone()),
+            "enum" => (Base::Enum, lw.clone()),
+            "set" => (Base::Set, lw.clone()),
+            "json" => (Base::Json, lw.clone()),
+            "date" => (Base::Date, lw.clone()),
+            "time" => (Base::Time, lw.clone()),
+            "datetime" => (Base::Datetime, lw.clone()),
+            "timestamp" => (Base::Timestamp, lw.clone()),
+            "year" => (Base::Year, lw.clone()),
+            _ => {
+                self.p -= 1;
+                return self.err(format!("unknown type {}", word));
+            }
+        };
+        let mut ty = Type { base, name, args: vec![], members: vec![], unsigned: false, zerofill: false };
+        if self.eat_sym("(") {
+            if matches!(base, Base::Enum | Base::Set) {
+                loop {
+                    ty.members.push(self.string()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+            } else {
+                loop {
+                    ty.args.push(self.number()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        loop {
+            if self.eat_kw("UNSIGNED") {
+                ty.unsigned = true;
+            } else if self.eat_kw("SIGNED") {
+            } else if self.eat_kw("ZEROFILL") {
+                ty.zerofill = true;
+            } else {
+                break;
+            }
+        }
+        Ok(ty)
+    }
+
+    fn column(&mut self) -> R<Column> {
+        let name = self.ident()?;
+        let ty = self.data_type()?;
+        let mut c = Column {
+            name,
+            ty,
+            charset: None,
+            collate: None,
+            generated: None,
+            null: None,
+            default: None,
+            on_update: None,
+            auto_increment: false,
+            comment: None,
+            inline_primary: false,
+            inline_unique: false,
+        };
+        loop {
+            if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
+                self.bump();
+                self.bump();
+                c.charset = Some(self.ident()?);
+            } else if self.eat_kw("CHARSET") {
+                c.charset = Some(self.ident()?);
+            } else if self.eat_kw("COLLATE") {
+                c.collate = Some(self.ident()?);
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                c.null = Some(false);
+            } else if self.eat_kw("NULL") {
+                c.null = Some(true);
+            } else if self.eat_kw("DEFAULT") {
+                c.default = Some(self.default_value()?);
+            } else if self.eat_kw("ON") {
+                self.expect_kw("UPDATE")?;
+                match self.default_value()? {
+                    Default::Keyword(k, p) => c.on_update = Some((k, p)),
+                    _ => return self.err("ON UPDATE must be CURRENT_TIMESTAMP"),
+                }
+            } else if self.eat_kw("AUTO_INCREMENT") {
+                c.auto_increment = true;
+            } else if self.eat_kw("COMMENT") {
+                c.comment = Some(self.string()?);
+            } else if self.is_kw("GENERATED") || (self.is_kw("AS") && matches!(self.peek_at(1), Tok::Sym("("))) {
+                if self.eat_kw("GENERATED") {
+                    self.expect_kw("ALWAYS")?;
+                }
+                self.expect_kw("AS")?;
+                self.expect_sym("(")?;
+                let e = self.expr()?;
+                self.expect_sym(")")?;
+                let stored = if self.eat_kw("STORED") || self.eat_kw("PERSISTENT") {
+                    true
+                } else {
+                    self.eat_kw("VIRTUAL");
+                    false
+                };
+                c.generated = Some((e, stored));
+            } else if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                c.inline_primary = true;
+            } else if self.eat_kw("UNIQUE") {
+                self.eat_kw("KEY");
+                c.inline_unique = true;
+            } else if self.eat_kw("KEY") {
+                c.inline_primary = true;
+            } else if self.eat_kw("INVISIBLE") || self.eat_kw("VISIBLE") || self.eat_kw("SERIAL") {
+            } else if self.eat_kw("SRID") {
+                self.number()?;
+            } else {
+                break;
+            }
+        }
+        Ok(c)
+    }
+
+    fn default_value(&mut self) -> R<Default> {
+        if self.eat_sym("(") {
+            let e = self.expr()?;
+            self.expect_sym(")")?;
+            return Ok(Default::Expr(e));
+        }
+        if let Tok::Word(w) = self.peek().clone() {
+            let u = w.to_ascii_uppercase();
+            if matches!(u.as_str(), "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_DATE" | "CURDATE") {
+                self.bump();
+                let mut prec = None;
+                if self.eat_sym("(") {
+                    if !matches!(self.peek(), Tok::Sym(")")) {
+                        prec = Some(self.number()?);
+                    }
+                    self.expect_sym(")")?;
+                }
+                return Ok(Default::Keyword(u, prec));
+            }
+        }
+        Ok(Default::Value(self.literal()?))
+    }
+
+    fn literal(&mut self) -> R<Lit> {
+        let neg = self.eat_sym("-");
+        if !neg {
+            self.eat_sym("+");
+        }
+        Ok(match self.bump() {
+            Tok::Num(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
+            Tok::Str(s) if !neg => Lit::Str(s),
+            Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
+            Tok::Word(w) if !neg && w.eq_ignore_ascii_case("TRUE") => Lit::Bool(true),
+            Tok::Word(w) if !neg && w.eq_ignore_ascii_case("FALSE") => Lit::Bool(false),
+            // _utf8mb4'text', X'0A0B', b'0101'
+            Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && (w.starts_with('_') || w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("b")) => {
+                let s = self.string()?;
+                if w.eq_ignore_ascii_case("x") {
+                    Lit::Str(hex_to_string(&s))
+                } else {
+                    Lit::Str(s)
+                }
+            }
+            _ => {
+                self.p -= 1;
+                return self.err("expected a value");
+            }
+        })
+    }
+
+    // ---- INSERT ----
+
+    fn insert(&mut self) -> R<Insert> {
+        let replace = self.eat_kw("REPLACE");
+        if !replace {
+            self.expect_kw("INSERT")?;
+        }
+        let mut ignore = false;
+        loop {
+            if self.eat_kw("IGNORE") {
+                ignore = true;
+            } else if self.eat_kw("LOW_PRIORITY") || self.eat_kw("DELAYED") || self.eat_kw("HIGH_PRIORITY") {
+            } else {
+                break;
+            }
+        }
+        self.eat_kw("INTO");
+        let table = self.table_name()?;
+        let columns = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
+        if !self.eat_kw("VALUES") {
+            self.expect_kw("VALUE")?;
+        }
+        let mut rows = Vec::new();
+        loop {
+            self.expect_sym("(")?;
+            let mut row = Vec::new();
+            if !matches!(self.peek(), Tok::Sym(")")) {
+                loop {
+                    row.push(self.expr()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+            }
+            self.expect_sym(")")?;
+            rows.push(row);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let mut on_duplicate = Vec::new();
+        if self.eat_kw("ON") {
+            self.expect_kw("DUPLICATE")?;
+            self.expect_kw("KEY")?;
+            self.expect_kw("UPDATE")?;
+            loop {
+                let c = self.ident()?;
+                self.expect_sym("=")?;
+                on_duplicate.push((c, self.expr()?));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate })
+    }
+
+    // ---- expressions (precedence climbing, MySQL order) ----
+
+    pub fn expr(&mut self) -> R<Expr> {
+        self.expr_or()
+    }
+    fn expr_or(&mut self) -> R<Expr> {
+        let mut l = self.expr_xor()?;
+        while self.eat_kw("OR") || self.eat_sym("||") {
+            let r = self.expr_xor()?;
+            l = Expr::Binary("or".into(), Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn expr_xor(&mut self) -> R<Expr> {
+        let mut l = self.expr_and()?;
+        while self.eat_kw("XOR") {
+            let r = self.expr_and()?;
+            l = Expr::Binary("xor".into(), Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn expr_and(&mut self) -> R<Expr> {
+        let mut l = self.expr_not()?;
+        while self.eat_kw("AND") || self.eat_sym("&&") {
+            let r = self.expr_not()?;
+            l = Expr::Binary("and".into(), Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn expr_not(&mut self) -> R<Expr> {
+        if self.eat_kw("NOT") {
+            return Ok(Expr::Unary("not", Box::new(self.expr_not()?)));
+        }
+        self.expr_cmp()
+    }
+    fn expr_cmp(&mut self) -> R<Expr> {
+        let mut l = self.expr_bitor()?;
+        loop {
+            if let Tok::Sym(s) = self.peek().clone() {
+                if matches!(s, "=" | "<=>" | ">=" | ">" | "<=" | "<" | "<>" | "!=") {
+                    self.bump();
+                    let r = self.expr_bitor()?;
+                    l = Expr::Binary(if s == "!=" { "<>".into() } else { s.into() }, Box::new(l), Box::new(r));
+                    continue;
+                }
+            }
+            if self.eat_kw("IS") {
+                let not = self.eat_kw("NOT");
+                let what = match self.bump() {
+                    Tok::Word(w) if w.eq_ignore_ascii_case("NULL") => Lit::Null,
+                    Tok::Word(w) if w.eq_ignore_ascii_case("TRUE") => Lit::Bool(true),
+                    Tok::Word(w) if w.eq_ignore_ascii_case("FALSE") => Lit::Bool(false),
+                    _ => {
+                        self.p -= 1;
+                        return self.err("expected NULL, TRUE or FALSE after IS");
+                    }
+                };
+                l = Expr::Is { e: Box::new(l), what, not };
+                continue;
+            }
+            let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE"));
+            if not {
+                self.bump();
+            }
+            if self.eat_kw("IN") {
+                self.expect_sym("(")?;
+                let mut list = vec![self.expr()?];
+                while self.eat_sym(",") {
+                    list.push(self.expr()?);
+                }
+                self.expect_sym(")")?;
+                l = Expr::In { e: Box::new(l), list, not };
+            } else if self.eat_kw("BETWEEN") {
+                let lo = self.expr_bitor()?;
+                self.expect_kw("AND")?;
+                let hi = self.expr_bitor()?;
+                l = Expr::Between { e: Box::new(l), lo: Box::new(lo), hi: Box::new(hi), not };
+            } else if self.eat_kw("LIKE") {
+                let pat = self.expr_bitor()?;
+                l = Expr::Like { e: Box::new(l), pat: Box::new(pat), not };
+            } else if not {
+                return self.err("expected IN, BETWEEN or LIKE after NOT");
+            } else {
+                return Ok(l);
+            }
+        }
+    }
+    fn binary_level(&mut self, ops: &[&'static str], words: &[&str], next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
+        let mut l = next(self)?;
+        loop {
+            let op = match self.peek().clone() {
+                Tok::Sym(s) if ops.contains(&s) => s.to_string(),
+                Tok::Word(w) if words.iter().any(|x| w.eq_ignore_ascii_case(x)) => w.to_ascii_lowercase(),
+                _ => return Ok(l),
+            };
+            self.bump();
+            let r = next(self)?;
+            l = Expr::Binary(op, Box::new(l), Box::new(r));
+        }
+    }
+    fn expr_bitor(&mut self) -> R<Expr> {
+        self.binary_level(&["|"], &[], Self::expr_bitand)
+    }
+    fn expr_bitand(&mut self) -> R<Expr> {
+        self.binary_level(&["&"], &[], Self::expr_shift)
+    }
+    fn expr_shift(&mut self) -> R<Expr> {
+        self.binary_level(&["<<", ">>"], &[], Self::expr_add)
+    }
+    fn expr_add(&mut self) -> R<Expr> {
+        self.binary_level(&["+", "-"], &[], Self::expr_mul)
+    }
+    fn expr_mul(&mut self) -> R<Expr> {
+        self.binary_level(&["*", "/", "%"], &["DIV", "MOD"], Self::expr_xorbit)
+    }
+    fn expr_xorbit(&mut self) -> R<Expr> {
+        self.binary_level(&["^"], &[], Self::expr_unary)
+    }
+    fn expr_unary(&mut self) -> R<Expr> {
+        if self.eat_sym("-") {
+            let e = self.expr_unary()?;
+            // Fold -number into a literal so values stay values.
+            if let Expr::Lit(Lit::Num(n)) = &e {
+                return Ok(Expr::Lit(Lit::Num(format!("-{}", n))));
+            }
+            return Ok(Expr::Unary("-", Box::new(e)));
+        }
+        if self.eat_sym("+") {
+            return self.expr_unary();
+        }
+        if self.eat_sym("~") {
+            return Ok(Expr::Unary("~", Box::new(self.expr_unary()?)));
+        }
+        if self.eat_sym("!") {
+            return Ok(Expr::Unary("not", Box::new(self.expr_unary()?)));
+        }
+        self.expr_postfix()
+    }
+    fn expr_postfix(&mut self) -> R<Expr> {
+        let mut e = self.primary()?;
+        loop {
+            if self.eat_sym("->") {
+                e = Expr::Json { e: Box::new(e), path: self.string()?, unquote: false };
+            } else if self.eat_sym("->>") {
+                e = Expr::Json { e: Box::new(e), path: self.string()?, unquote: true };
+            } else if self.eat_kw("COLLATE") {
+                self.ident()?; // collation override: accepted, comparison rules come from the column
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+    fn primary(&mut self) -> R<Expr> {
+        match self.peek().clone() {
+            Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
+            Tok::Sym("(") => {
+                self.bump();
+                let e = self.expr()?;
+                if self.eat_sym(",") {
+                    // Row constructor: (a, b) — kept as a function for now.
+                    let mut items = vec![e];
+                    loop {
+                        items.push(self.expr()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func("row".into(), items));
+                }
+                self.expect_sym(")")?;
+                Ok(e)
+            }
+            Tok::Sym("*") => {
+                self.bump();
+                Ok(Expr::Star)
+            }
+            Tok::Quoted(_) => self.column_ref(),
+            Tok::Word(w) => {
+                let u = w.to_ascii_uppercase();
+                match u.as_str() {
+                    "NULL" | "TRUE" | "FALSE" => return Ok(Expr::Lit(self.literal()?)),
+                    _ if (w.starts_with('_') || u == "X" || u == "B") && matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
+                    "CASE" => return self.case_expr(),
+                    "CAST" | "CONVERT" if matches!(self.peek_at(1), Tok::Sym("(")) => {
+                        self.bump();
+                        self.bump();
+                        let e = self.expr()?;
+                        let ty = if self.eat_kw("AS") || self.eat_sym(",") {
+                            let start = self.pos();
+                            let mut depth = 0;
+                            while !(depth == 0 && matches!(self.peek(), Tok::Sym(")"))) {
+                                match self.bump() {
+                                    Tok::Sym("(") => depth += 1,
+                                    Tok::Sym(")") => depth -= 1,
+                                    Tok::End => return self.err("unterminated CAST"),
+                                    _ => {}
+                                }
+                            }
+                            self.src[start..self.pos()].trim().to_ascii_lowercase()
+                        } else if self.eat_kw("USING") {
+                            format!("using {}", self.ident()?)
+                        } else {
+                            return self.err("expected AS in CAST");
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Cast { e: Box::new(e), ty });
+                    }
+                    "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP"
+                        if !matches!(self.peek_at(1), Tok::Sym("(")) =>
+                    {
+                        self.bump();
+                        return Ok(Expr::Keyword(u, None));
+                    }
+                    "INTERVAL" => {
+                        self.bump();
+                        let e = self.expr_add()?;
+                        let unit = self.ident()?.to_ascii_lowercase();
+                        return Ok(Expr::Func("interval".into(), vec![e, Expr::Lit(Lit::Str(unit))]));
+                    }
+                    _ => {}
+                }
+                if matches!(self.peek_at(1), Tok::Sym("(")) {
+                    self.bump();
+                    self.bump();
+                    let mut args = Vec::new();
+                    if self.eat_kw("DISTINCT") {
+                        args.push(Expr::Keyword("DISTINCT".into(), None));
+                    }
+                    if !matches!(self.peek(), Tok::Sym(")")) {
+                        loop {
+                            args.push(self.expr()?);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(w.to_ascii_lowercase(), args));
+                }
+                self.column_ref()
+            }
+            _ => self.err("expected an expression"),
+        }
+    }
+    fn column_ref(&mut self) -> R<Expr> {
+        let a = self.ident()?;
+        if self.eat_sym(".") {
+            if self.eat_sym("*") {
+                return Ok(Expr::Col(Some(a), "*".into()));
+            }
+            let b = self.ident()?;
+            return Ok(Expr::Col(Some(a), b));
+        }
+        Ok(Expr::Col(None, a))
+    }
+    fn case_expr(&mut self) -> R<Expr> {
+        self.expect_kw("CASE")?;
+        let operand = if self.is_kw("WHEN") { None } else { Some(Box::new(self.expr()?)) };
+        let mut arms = Vec::new();
+        while self.eat_kw("WHEN") {
+            let w = self.expr()?;
+            self.expect_kw("THEN")?;
+            arms.push((w, self.expr()?));
+        }
+        let otherwise = if self.eat_kw("ELSE") { Some(Box::new(self.expr()?)) } else { None };
+        self.expect_kw("END")?;
+        Ok(Expr::Case { operand, arms, otherwise })
+    }
+}
+
+fn is_type_word(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "int" | "integer" | "tinyint" | "smallint" | "mediumint" | "bigint" | "varchar" | "char" | "text" | "datetime" | "timestamp" | "date" | "json" | "decimal" | "float" | "double" | "enum" | "blob"
+    )
+}
+
+fn hex_to_string(h: &str) -> String {
+    let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Parse a whole script (e.g. a mysqldump file).
+pub fn parse_script(src: &str) -> Result<Vec<Parsed>, ParseError> {
+    let mut p = Parser::new(src)?;
+    let mut out = Vec::new();
+    while let Some(s) = p.next_stmt()? {
+        out.push(s);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_table_mysqldump_style() {
+        let sql = "CREATE TABLE `t` (
+  `id` char(36) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT (uuid()),
+  `n` int unsigned NOT NULL AUTO_INCREMENT,
+  `cost` decimal(10,4) GENERATED ALWAYS AS ((`a` - coalesce(`b`,0))) STORED COMMENT 'Net (GBP)',
+  `wk` tinyint(1) GENERATED ALWAYS AS ((`d` in (0,6))) STORED,
+  `sev` enum('info','warning') NOT NULL DEFAULT 'info',
+  `at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `p` int NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`,`n`),
+  UNIQUE KEY `u` (`sev`),
+  KEY `k` (`n`,`at` DESC),
+  KEY `pre` (`id`(10)),
+  CONSTRAINT `fk` FOREIGN KEY (`n`) REFERENCES `p` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='x';";
+        let s = parse_script(sql).unwrap();
+        let Stmt::CreateTable(t) = &s[0].stmt else { panic!() };
+        assert_eq!(t.columns.len(), 7);
+        assert_eq!(t.indexes.len(), 4);
+        assert_eq!(t.foreign_keys[0].on_delete, Some(FkAction::Cascade));
+        assert_eq!(t.option("ENGINE"), Some("InnoDB"));
+        assert_eq!(t.option("DEFAULT CHARSET"), Some("utf8mb4"));
+        assert!(matches!(t.columns[0].default, Some(Default::Expr(Expr::Func(ref f, _))) if f == "uuid"));
+        assert!(t.columns[2].generated.as_ref().unwrap().1);
+        assert_eq!(t.columns[5].on_update, Some(("CURRENT_TIMESTAMP".into(), None)));
+        assert!(t.indexes[2].parts[1].desc);
+        assert_eq!(t.indexes[3].parts[0].prefix, Some(10));
+    }
+
+    #[test]
+    fn dump_noise_and_inserts() {
+        let sql = "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+LOCK TABLES `t` WRITE;
+/*!40000 ALTER TABLE `t` DISABLE KEYS */;
+INSERT INTO `t` VALUES (1,'a\\'b',NULL,-2.5),(2,'',X'41',1e3);
+/*!40000 ALTER TABLE `t` ENABLE KEYS */;
+UNLOCK TABLES;";
+        let s = parse_script(sql).unwrap();
+        let kinds: Vec<String> = s.iter().map(|p| match &p.stmt {
+            Stmt::Other(w) => w.clone(),
+            Stmt::Insert(i) => format!("INSERT {} rows", i.rows.len()),
+            _ => "?".into(),
+        }).collect();
+        assert_eq!(kinds, ["SET", "LOCK", "ALTER", "INSERT 2 rows", "ALTER", "UNLOCK"]);
+        let Stmt::Insert(i) = &s[3].stmt else { panic!() };
+        assert_eq!(i.rows[0][1], Expr::Lit(Lit::Str("a'b".into())));
+        assert_eq!(i.rows[0][3], Expr::Lit(Lit::Num("-2.5".into())));
+        assert_eq!(i.rows[1][2], Expr::Lit(Lit::Str("A".into())));
+    }
+
+    #[test]
+    fn expression_precedence() {
+        let mut p = Parser::new("a = 1 OR b > 2 AND NOT c IS NULL").unwrap();
+        let e = p.expr().unwrap();
+        let Expr::Binary(op, _, r) = e else { panic!() };
+        assert_eq!(op, "or");
+        assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
+    }
+}

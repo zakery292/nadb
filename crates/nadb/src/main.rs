@@ -1,0 +1,467 @@
+//! nadb — Not Another Database (experimental).
+//!
+//!   nadb serve  --id N --dir PATH --cluster SPEC
+//!   nadb status [--cluster SPEC]
+//!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
+//!   nadb put KEY VALUE [--fast | --instant] [--cluster SPEC]
+//!   nadb get KEY [--at INDEX] [--node N] [--cluster SPEC]
+//!   nadb scan PREFIX|'*' [--limit N] [--at INDEX] [--node N] [--json]
+//!   nadb del KEY [--fast | --instant] [--cluster SPEC]
+//!   nadb serve ... [--http ADDR [--ui DIR]]   read-only HTTP JSON API (+ console files)
+//!   nadb sql "STATEMENT" [--db NAME]
+//!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
+//!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
+//!
+//! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
+//! Every command except serve also reads it from $NADB_CLUSTER.
+
+mod cluster;
+mod codec;
+mod kv;
+mod server;
+mod top;
+mod restore;
+mod http;
+mod wal;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use cluster::Member;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for a in args.iter().skip(1) {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a.starts_with("--") {
+                skip = !matches!(a.as_str(), "--fast" | "--instant" | "--default");
+                continue;
+            }
+            out.push(a);
+        }
+        out
+    };
+    let cluster = || -> Vec<Member> {
+        let spec = get("--cluster").or_else(|| std::env::var("NADB_CLUSTER").ok()).unwrap_or_else(|| die("no --cluster (or $NADB_CLUSTER)"));
+        cluster::parse(&spec).unwrap_or_else(|e| die(&format!("--cluster: {}", e)))
+    };
+    let level = || if flag("--instant") { "instant" } else if flag("--fast") { "fast" } else { "default" };
+
+    match args.first().map(String::as_str) {
+        Some("serve") => {
+            let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
+            let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), http: get("--http"), ui: get("--ui").map(Into::into) });
+        }
+        Some("status") => status(&cluster()),
+        Some("top") => top::run(cluster(), flag("--once")),
+        Some("put") => {
+            let (k, v) = match positional.as_slice() {
+                [k, v, ..] => (k.as_str(), v.as_str()),
+                _ => die("usage: nadb put KEY VALUE [--fast|--instant]"),
+            };
+            if k.contains(' ') {
+                die("keys cannot contain spaces (yet)");
+            }
+            let t = Instant::now();
+            let r = write_to_leader(&cluster(), &format!("PUT {} {} {}", level(), k, v));
+            println!("{}  ({:.2} ms)", r, t.elapsed().as_secs_f64() * 1000.0);
+        }
+        Some("del") => {
+            let k = positional.first().map(|s| s.as_str()).unwrap_or_else(|| die("usage: nadb del KEY"));
+            println!("{}", write_to_leader(&cluster(), &format!("DEL {} {}", level(), k)));
+        }
+        Some(cmd @ ("get" | "scan")) => {
+            let usage = "usage: nadb get KEY [--at INDEX] [--node N]  |  nadb scan PREFIX|'*' [--limit N] [--at INDEX] [--node N]";
+            let k = positional.first().map(|s| s.as_str()).unwrap_or_else(|| die(usage));
+            let c = cluster();
+            let target = match get("--node") {
+                Some(n) => c.iter().find(|m| m.id.to_string() == n).cloned().unwrap_or_else(|| die("no such node")),
+                None => find_leader(&c).unwrap_or_else(|| die("no Peacekeeper reachable; try --node N for a (possibly stale) local read")),
+            };
+            let mut line = format!("{} {}", cmd.to_ascii_uppercase(), k);
+            if let Some(at) = get("--at") {
+                line += &format!(" AT {}", at);
+            }
+            if let Some(l) = get("--limit") {
+                line += &format!(" LIMIT {}", l);
+            }
+            match request(&target.client_addr(), &line) {
+                Ok(r) if cmd == "scan" && !flag("--json") && field(&r, "ok") == Some("true") => print_scan(&r),
+                Ok(r) => println!("{}", r),
+                Err(e) => die(&format!("node {}: {}", target.id, e)),
+            }
+        }
+        Some("sql") => {
+            let text = positional.first().map(|s| s.as_str()).unwrap_or_else(|| die("usage: nadb sql \"STATEMENT\" [--db NAME]"));
+            let mut c = SqlConn::new(cluster());
+            println!("{}", c.run(&get("--db").unwrap_or_else(|| "main".into()), text));
+        }
+        Some("restore") => {
+            let file = positional.first().map(|s| s.to_string()).unwrap_or_else(|| die("usage: nadb restore DUMP.sql --db NAME"));
+            let db = get("--db").unwrap_or_else(|| die("restore needs --db NAME (the database the dump's tables go into)"));
+            restore::run(cluster(), &file, &db);
+        }
+        Some("bench") => bench(
+            &cluster(),
+            get("--n").and_then(|s| s.parse().ok()).unwrap_or(10_000),
+            get("--conc").and_then(|s| s.parse().ok()).unwrap_or(8),
+            get("--level").unwrap_or_else(|| "default".into()),
+            get("--size").and_then(|s| s.parse().ok()).unwrap_or(100),
+            flag("--verify"),
+        ),
+        _ => {
+            eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
+            std::process::exit(2);
+        }
+    }
+}
+
+fn request(addr: &str, line: &str) -> std::io::Result<String> {
+    let s = TcpStream::connect_timeout(
+        &addr.parse().or_else(|_| {
+            use std::net::ToSocketAddrs;
+            addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))
+        })?,
+        Duration::from_millis(500),
+    )?;
+    s.set_read_timeout(Some(Duration::from_secs(12)))?;
+    s.set_nodelay(true)?;
+    let mut w = s.try_clone()?;
+    w.write_all(format!("{}\n", line).as_bytes())?; // one write: no Nagle stall
+    let mut resp = String::new();
+    BufReader::new(s).read_line(&mut resp)?;
+    Ok(resp.trim().to_string())
+}
+
+/// Tiny JSON field reader for our own flat replies (no dependency).
+pub fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\":", key);
+    let start = json.find(&pat)? + pat.len();
+    let rest = &json[start..];
+    if let Some(r) = rest.strip_prefix('"') {
+        let end = r.find('"')?;
+        Some(&r[..end])
+    } else {
+        let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+}
+
+/// The node that reports itself as Peacekeeper. Other nodes' hints can name a
+/// Peacekeeper that just died (until their election timeout), so they are not trusted.
+pub fn find_leader(c: &[Member]) -> Option<Member> {
+    let mut best: Option<(u64, Member)> = None;
+    for m in c {
+        if let Ok(r) = request(&m.client_addr(), "STATUS") {
+            if field(&r, "role") == Some("peacekeeper") {
+                let term = field(&r, "term").and_then(|t| t.parse().ok()).unwrap_or(0);
+                if best.as_ref().map_or(true, |(t, _)| term > *t) {
+                    best = Some((term, m.clone()));
+                }
+            }
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+fn write_to_leader(c: &[Member], line: &str) -> String {
+    let mut target = find_leader(c).map(|m| m.client_addr());
+    for _ in 0..5 {
+        let Some(addr) = target.clone() else {
+            std::thread::sleep(Duration::from_millis(300));
+            target = find_leader(c).map(|m| m.client_addr());
+            continue;
+        };
+        match request(&addr, line) {
+            Ok(r) if field(&r, "error") == Some("not_leader") => {
+                target = field(&r, "leader").filter(|l| *l != "null").map(String::from);
+                if target.is_none() {
+                    std::thread::sleep(Duration::from_millis(300));
+                    target = find_leader(c).map(|m| m.client_addr());
+                }
+            }
+            Ok(r) => return r,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(300));
+                target = find_leader(c).map(|m| m.client_addr());
+            }
+        }
+    }
+    die("could not reach a Peacekeeper (is a majority of nodes up?)")
+}
+
+fn status(c: &[Member]) {
+    println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
+    let mut leader_last = None;
+    let rows: Vec<(Member, Option<String>)> = c.iter().map(|m| (m.clone(), request(&m.client_addr(), "STATUS").ok())).collect();
+    for (_, r) in &rows {
+        if let Some(r) = r {
+            if field(r, "role") == Some("peacekeeper") {
+                leader_last = field(r, "last").and_then(|v| v.parse::<u64>().ok());
+            }
+        }
+    }
+    for (m, r) in rows {
+        match r {
+            Some(r) => {
+                let f = |k| field(&r, k).unwrap_or("-").to_string();
+                let lag = match (leader_last, field(&r, "applied").and_then(|v| v.parse::<u64>().ok())) {
+                    (Some(l), Some(a)) if l > a && field(&r, "kind") == Some("data") => format!("  (behind by {})", l - a),
+                    _ => String::new(),
+                };
+                println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);
+            }
+            None => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr()),
+        }
+    }
+}
+
+fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify: bool) {
+    let leader = find_leader(c).unwrap_or_else(|| die("no Peacekeeper reachable"));
+    let addr = leader.client_addr();
+    println!("bench: {} writes, {} connections, level {}, {} B values, against node {} ({})", n, conc, level, size, leader.id, addr);
+    let value: String = "x".repeat(size);
+    let per = n.div_ceil(conc);
+    // Unique keys per run, so --verify can check every acknowledged write.
+    let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 1_000_000_000;
+    let t0 = Instant::now();
+    let members = c.to_vec();
+    let handles: Vec<_> = (0..conc)
+        .map(|t| {
+            let (addr, level, value, members) = (addr.clone(), level.clone(), value.clone(), members.clone());
+            std::thread::spawn(move || -> (Vec<f64>, usize, Vec<String>, f64) {
+                // On a broken connection or a refusal, find the (new) Peacekeeper
+                // and carry on; the longest gap between acks is the failover stall.
+                let connect = |a: &str| -> Option<(TcpStream, BufReader<TcpStream>)> {
+                    let s = TcpStream::connect(a).ok()?;
+                    s.set_nodelay(true).ok();
+                    s.set_read_timeout(Some(Duration::from_secs(12))).ok();
+                    Some((s.try_clone().ok()?, BufReader::new(s)))
+                };
+                let mut conn = connect(&addr);
+                let mut lat = Vec::with_capacity(per);
+                let mut errors = 0;
+                let mut acked = Vec::new();
+                let mut line = String::new();
+                let mut last_ack = Instant::now();
+                let mut stall: f64 = 0.0;
+                let deadline_per_write = Duration::from_secs(10);
+                for i in 0..per {
+                    let key = format!("b{}-{}-{}", run, t, i);
+                    let first_try = Instant::now();
+                    loop {
+                        if conn.is_none() {
+                            std::thread::sleep(Duration::from_millis(20));
+                            conn = find_leader(&members).and_then(|m| connect(&m.client_addr()));
+                        }
+                        if let Some((w, r)) = conn.as_mut() {
+                            let started = Instant::now();
+                            line.clear();
+                            let ok = w.write_all(format!("PUT {} {} {}\n", level, key, value).as_bytes()).is_ok()
+                                && r.read_line(&mut line).map(|n| n > 0).unwrap_or(false);
+                            if ok && line.contains("\"ok\":true") {
+                                lat.push(started.elapsed().as_secs_f64() * 1000.0);
+                                stall = stall.max(last_ack.elapsed().as_secs_f64() * 1000.0);
+                                last_ack = Instant::now();
+                                acked.push(key);
+                                break;
+                            }
+                            errors += 1;
+                            // indeterminate = may have committed; not retried, not counted as acked
+                            if ok && line.contains("indeterminate") {
+                                break;
+                            }
+                            conn = None;
+                        }
+                        if first_try.elapsed() > deadline_per_write {
+                            errors += 1;
+                            break;
+                        }
+                    }
+                }
+                (lat, errors, acked, stall)
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    let mut errors = 0;
+    let mut acked = Vec::new();
+    let mut stall: f64 = 0.0;
+    for h in handles {
+        let (l, e, a, st) = h.join().unwrap();
+        all.extend(l);
+        errors += e;
+        acked.extend(a);
+        stall = stall.max(st);
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pct = |p: f64| all.get(((all.len() as f64 * p) as usize).min(all.len().saturating_sub(1))).copied().unwrap_or(0.0);
+    println!(
+        "  {} ok, {} errors in {:.2} s = {:.0} writes/s; latency ms p50 {:.2}  p90 {:.2}  p99 {:.2}  max {:.2}",
+        all.len(), errors, secs, all.len() as f64 / secs, pct(0.50), pct(0.90), pct(0.99), all.last().copied().unwrap_or(0.0)
+    );
+    println!("  longest gap between acks on one connection: {:.0} ms (a failover shows up here)", stall);
+    if verify {
+        // Every acknowledged write must be readable from the current
+        // Peacekeeper (fast writes may legitimately be lost after a failover).
+        let mut leader = None;
+        for _ in 0..100 {
+            leader = find_leader(c);
+            if leader.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let leader = leader.unwrap_or_else(|| die("verify: no Peacekeeper within 10 s"));
+        let s = TcpStream::connect(leader.client_addr()).unwrap_or_else(|e| die(&format!("verify: {}", e)));
+        s.set_nodelay(true).ok();
+        s.set_read_timeout(Some(Duration::from_secs(12))).ok();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let mut missing = 0;
+        let mut line = String::new();
+        for k in &acked {
+            w.write_all(format!("GET {}\n", k).as_bytes()).unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            if !line.contains("\"found\":true") {
+                missing += 1;
+                if missing <= 5 {
+                    eprintln!("  missing: {}", k);
+                }
+            }
+        }
+        println!("  verify on node {}: {} of {} acknowledged writes present, {} missing", leader.id, acked.len() - missing, acked.len(), missing);
+    }
+}
+
+pub fn die(msg: &str) -> ! {
+    eprintln!("nadb: {}", msg);
+    std::process::exit(1)
+}
+
+/// Pretty-print a SCAN reply: rows are ["key","value",version].
+fn print_scan(r: &str) {
+    let Some(start) = r.find("\"rows\":[") else { return println!("{}", r) };
+    let body = &r[start + 8..r.len().saturating_sub(2)];
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut fields: Vec<String> = Vec::new();
+    let (mut in_str, mut esc) = (false, false);
+    for ch in body.chars() {
+        if in_str {
+            if esc {
+                cur.push(match ch { 'n' => '\n', c => c });
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            ',' | ']' => {
+                if !cur.is_empty() || ch == ',' && !fields.is_empty() {
+                    fields.push(std::mem::take(&mut cur));
+                }
+                if ch == ']' && fields.len() == 3 {
+                    rows.push(std::mem::take(&mut fields));
+                }
+            }
+            '[' => fields.clear(),
+            c if c.is_ascii_digit() => cur.push(c),
+            _ => {}
+        }
+    }
+    let kw = rows.iter().map(|r| r[0].chars().count()).max().unwrap_or(3).clamp(3, 40);
+    println!("{:<kw$}  {:>9}  value", "key", "version", kw = kw);
+    for r in &rows {
+        println!("{:<kw$}  {:>9}  {}", r[0], r[2], r[1], kw = kw);
+    }
+    println!("({} rows as of index {})", rows.len(), field(r, "at").unwrap_or("?"));
+}
+
+/// A connection for SQL frames that follows the Peacekeeper across failovers.
+pub struct SqlConn {
+    members: Vec<Member>,
+    conn: Option<(TcpStream, BufReader<TcpStream>)>,
+}
+
+impl SqlConn {
+    pub fn new(members: Vec<Member>) -> SqlConn {
+        SqlConn { members, conn: None }
+    }
+
+    fn connect(&mut self, addr: Option<String>) {
+        let addr = addr.or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
+        self.conn = addr.and_then(|a| {
+            let s = TcpStream::connect(&a).ok()?;
+            s.set_nodelay(true).ok();
+            s.set_read_timeout(Some(Duration::from_secs(130))).ok();
+            Some((s.try_clone().ok()?, BufReader::new(s)))
+        });
+    }
+
+    fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
+        let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+        let mut frame = format!("SQL {} {}\n", text.len(), db).into_bytes();
+        frame.extend_from_slice(text.as_bytes());
+        w.write_all(&frame)?;
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::other("connection closed"));
+        }
+        Ok(line.trim().to_string())
+    }
+
+    /// Run one statement on the Peacekeeper. Retries only when the statement
+    /// certainly did not run (sent to a node that is not the Peacekeeper).
+    pub fn run(&mut self, db: &str, text: &str) -> String {
+        for attempt in 0..40 {
+            if self.conn.is_none() {
+                self.connect(None);
+                if self.conn.is_none() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+            match self.once(db, text) {
+                Ok(r) if field(&r, "error") == Some("not_leader") => {
+                    let hint = field(&r, "leader").filter(|l| *l != "null").map(String::from);
+                    self.conn = None;
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    self.connect(hint);
+                }
+                Ok(r) => return r,
+                Err(_) => {
+                    // It may have been received: retrying could apply it twice.
+                    self.conn = None;
+                    return "{\"ok\":false,\"error\":\"connection_lost\",\"detail\":\"connection to the Peacekeeper dropped; the statement may or may not have run\"}".into();
+                }
+            }
+        }
+        "{\"ok\":false,\"error\":\"no_peacekeeper\",\"detail\":\"no Peacekeeper reachable\"}".into()
+    }
+}
+
+pub fn simple_request(c: &[Member], line: &str) -> Option<String> {
+    let l = find_leader(c)?;
+    request(&l.client_addr(), line).ok()
+}

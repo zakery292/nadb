@@ -1,0 +1,618 @@
+//! Values, column kinds, conversion into a column, and the two encodings:
+//! memcomparable key bytes (byte order = value order) and row bytes.
+
+use std::cmp::Ordering;
+
+use crate::ast::{Base, Type};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Int(i64),
+    UInt(u64),
+    /// Scaled integer and scale: Dec(12345, 2) = 123.45
+    Dec(i128, u8),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// How text compares (doc 08 §5): parity of behaviour, under nadb's names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextMode {
+    /// Code point order (from *_bin).
+    Exact { pad: bool },
+    /// Case folded and accents removed (from every *_ci).
+    Folded { pad: bool },
+}
+
+impl TextMode {
+    pub fn from_collation(c: &str) -> TextMode {
+        let c = c.to_ascii_lowercase();
+        // MySQL's 0900 collations do not ignore trailing spaces; the older ones do.
+        let pad = !c.contains("0900");
+        if c.ends_with("_bin") {
+            TextMode::Exact { pad }
+        } else if c.contains("_ci") || c.contains("_ai") {
+            TextMode::Folded { pad }
+        } else {
+            TextMode::Exact { pad }
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            TextMode::Exact { .. } => "exact",
+            TextMode::Folded { .. } => "folded",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Int { bits: u8, unsigned: bool },
+    Dec { precision: u8, scale: u8 },
+    Float { single: bool },
+    /// max_chars None = unbounded text types (bounded by bytes).
+    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Vec<String>> },
+    Bytes { max: Option<u64> },
+    Json,
+    Date,
+    Time,
+    DateTime { fsp: u8 },
+    Year,
+    Bit { bits: u8 },
+}
+
+impl Kind {
+    pub fn from_type(t: &Type, mode: TextMode) -> Kind {
+        let a = |i: usize| t.args.get(i).copied();
+        match t.base {
+            Base::TinyInt => Kind::Int { bits: 8, unsigned: t.unsigned },
+            Base::SmallInt => Kind::Int { bits: 16, unsigned: t.unsigned },
+            Base::MediumInt => Kind::Int { bits: 24, unsigned: t.unsigned },
+            Base::Int => Kind::Int { bits: 32, unsigned: t.unsigned },
+            Base::BigInt => Kind::Int { bits: 64, unsigned: t.unsigned },
+            Base::Decimal => Kind::Dec { precision: a(0).unwrap_or(10).min(38) as u8, scale: a(1).unwrap_or(0).min(30) as u8 },
+            Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24) },
+            Base::Double => Kind::Float { single: false },
+            Base::Bit => Kind::Bit { bits: a(0).unwrap_or(1).min(64) as u8 },
+            Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None },
+            Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None },
+            Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None },
+            Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None },
+            Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None },
+            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(t.members.clone()) },
+            Base::Binary | Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64) },
+            Base::TinyBlob => Kind::Bytes { max: Some(255) },
+            Base::Blob => Kind::Bytes { max: Some(65_535) },
+            Base::MediumBlob => Kind::Bytes { max: Some(16_777_215) },
+            Base::LongBlob => Kind::Bytes { max: None },
+            Base::Json => Kind::Json,
+            Base::Date => Kind::Date,
+            Base::Time => Kind::Time,
+            Base::Datetime | Base::Timestamp => Kind::DateTime { fsp: a(0).unwrap_or(0).min(6) as u8 },
+            Base::Year => Kind::Year,
+        }
+    }
+
+    /// nadb's own name for the kind, for reports.
+    pub fn describe(&self) -> String {
+        match self {
+            Kind::Int { bits, unsigned } => format!("{}int{}", if *unsigned { "u" } else { "" }, bits),
+            Kind::Dec { precision, scale } => format!("decimal({},{})", precision, scale),
+            Kind::Float { single } => if *single { "float32".into() } else { "float64".into() },
+            Kind::Text { members: Some(m), .. } => format!("choice of {}", m.len()),
+            Kind::Text { mode, .. } => format!("text/{}", mode.name()),
+            Kind::Bytes { .. } => "bytes".into(),
+            Kind::Json => "json".into(),
+            Kind::Date => "date".into(),
+            Kind::Time => "time".into(),
+            Kind::DateTime { fsp } => format!("datetime/{}", fsp),
+            Kind::Year => "year".into(),
+            Kind::Bit { bits } => format!("bits{}", bits),
+        }
+    }
+}
+
+pub fn parse_number(s: &str) -> Option<Value> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(h, 16).ok().map(Value::UInt);
+    }
+    if t.contains(['e', 'E']) {
+        return t.parse::<f64>().ok().map(Value::Float);
+    }
+    if let Some((i, f)) = t.split_once('.') {
+        let neg = i.starts_with('-');
+        let digits = format!("{}{}", i.trim_start_matches(['-', '+']), f);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || f.len() > 30 {
+            return None;
+        }
+        let mut v: i128 = digits.parse().ok()?;
+        if neg {
+            v = -v;
+        }
+        return Some(Value::Dec(v, f.len() as u8));
+    }
+    if let Ok(v) = t.parse::<i64>() {
+        return Some(Value::Int(v));
+    }
+    if let Ok(v) = t.parse::<u64>() {
+        return Some(Value::UInt(v));
+    }
+    None
+}
+
+fn pow10(n: u32) -> i128 {
+    10i128.pow(n)
+}
+
+/// Rescale a decimal, rounding half away from zero (MySQL's rule).
+fn rescale(v: i128, from: u8, to: u8) -> i128 {
+    match from.cmp(&to) {
+        Ordering::Equal => v,
+        Ordering::Less => v * pow10((to - from) as u32),
+        Ordering::Greater => {
+            let d = pow10((from - to) as u32);
+            let q = v / d;
+            let r = (v % d).abs();
+            if r * 2 >= d {
+                q + v.signum()
+            } else {
+                q
+            }
+        }
+    }
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(v) => Some(*v as f64),
+            Value::UInt(v) => Some(*v as f64),
+            Value::Dec(v, s) => Some(*v as f64 / 10f64.powi(*s as i32)),
+            Value::Float(v) => Some(*v),
+            Value::Text(t) => Some(parse_number(t).and_then(|v| v.as_f64()).unwrap_or(0.0)),
+            _ => None,
+        }
+    }
+
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            Value::Int(v) => Some(*v as i128),
+            Value::UInt(v) => Some(*v as i128),
+            Value::Dec(v, s) => Some(rescale(*v, *s, 0)),
+            Value::Float(v) => Some(v.round() as i128),
+            Value::Text(t) => parse_number(t).and_then(|v| v.as_i128()),
+            _ => None,
+        }
+    }
+
+    pub fn to_text(&self) -> Option<String> {
+        Some(match self {
+            Value::Null => return None,
+            Value::Int(v) => v.to_string(),
+            Value::UInt(v) => v.to_string(),
+            Value::Dec(v, s) => {
+                if *s == 0 {
+                    v.to_string()
+                } else {
+                    let neg = *v < 0;
+                    let a = v.unsigned_abs().to_string();
+                    let a = format!("{:0>w$}", a, w = *s as usize + 1);
+                    let (i, f) = a.split_at(a.len() - *s as usize);
+                    format!("{}{}.{}", if neg { "-" } else { "" }, i, f)
+                }
+            }
+            Value::Float(v) => {
+                if v.fract() == 0.0 && v.abs() < 1e15 {
+                    format!("{}", *v as i64)
+                } else {
+                    format!("{}", v)
+                }
+            }
+            Value::Text(t) => t.clone(),
+            Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        })
+    }
+
+    /// Convert into a column of `kind` (strict: out-of-range and too-long are errors).
+    pub fn coerce(self, kind: &Kind) -> Result<Value, String> {
+        if self.is_null() {
+            return Ok(Value::Null);
+        }
+        match kind {
+            Kind::Int { .. } | Kind::Bit { .. } => {
+                let (bits, unsigned) = match kind {
+                    Kind::Int { bits, unsigned } => (*bits, *unsigned),
+                    Kind::Bit { bits } => (*bits, true),
+                    _ => unreachable!(),
+                };
+                let v = match &self {
+                    Value::Bytes(b) if matches!(kind, Kind::Bit { .. }) => b.iter().fold(0i128, |a, x| (a << 8) | *x as i128),
+                    _ => self.as_i128().ok_or_else(|| format!("{:?} is not a number", self.to_text().unwrap_or_default()))?,
+                };
+                let (lo, hi): (i128, i128) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
+                if v < lo || v > hi {
+                    return Err(format!("{} is out of range for {}", v, kind.describe()));
+                }
+                Ok(if unsigned { Value::UInt(v as u64) } else { Value::Int(v as i64) })
+            }
+            Kind::Dec { precision, scale } => {
+                let (v, s) = match self {
+                    Value::Dec(v, s) => (v, s),
+                    Value::Int(v) => (v as i128, 0),
+                    Value::UInt(v) => (v as i128, 0),
+                    Value::Float(f) => {
+                        let s = *scale;
+                        ((f * 10f64.powi(s as i32)).round() as i128, s)
+                    }
+                    Value::Text(t) => match parse_number(&t) {
+                        Some(n) => return n.coerce(kind),
+                        None => return Err(format!("{:?} is not a number", t)),
+                    },
+                    Value::Bytes(_) | Value::Null => return Err("not a number".into()),
+                };
+                let r = rescale(v, s, *scale);
+                if r.unsigned_abs() >= pow10(*precision as u32) as u128 {
+                    return Err(format!("{} is out of range for {}", Value::Dec(r, *scale).to_text().unwrap(), kind.describe()));
+                }
+                Ok(Value::Dec(r, *scale))
+            }
+            Kind::Float { single } => {
+                let f = self.as_f64().ok_or("not a number")?;
+                Ok(Value::Float(if *single { f as f32 as f64 } else { f }))
+            }
+            Kind::Text { max_chars, max_bytes, members, .. } => {
+                let t = match self {
+                    Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
+                    other => other.to_text().unwrap_or_default(),
+                };
+                if let Some(m) = members {
+                    // ENUM/SET: members compare without case, stored as declared.
+                    let pick = |x: &str| m.iter().find(|y| y.eq_ignore_ascii_case(x)).cloned();
+                    if t.is_empty() {
+                        return Ok(Value::Text(t));
+                    }
+                    if let Some(found) = pick(&t) {
+                        return Ok(Value::Text(found));
+                    }
+                    let parts: Vec<String> = t.split(',').filter_map(pick).collect();
+                    if !parts.is_empty() && parts.len() == t.split(',').count() {
+                        return Ok(Value::Text(parts.join(",")));
+                    }
+                    return Err(format!("{:?} is not one of the allowed values", t));
+                }
+                if let Some(mc) = max_chars {
+                    if t.chars().count() > *mc as usize {
+                        return Err(format!("text of {} characters is longer than {}", t.chars().count(), mc));
+                    }
+                }
+                if let Some(mb) = max_bytes {
+                    if t.len() as u64 > *mb {
+                        return Err(format!("text of {} bytes is longer than {}", t.len(), mb));
+                    }
+                }
+                Ok(Value::Text(t))
+            }
+            Kind::Bytes { max } => {
+                let b = match self {
+                    Value::Bytes(b) => b,
+                    other => other.to_text().unwrap_or_default().into_bytes(),
+                };
+                if max.is_some_and(|m| b.len() as u64 > m) {
+                    return Err(format!("{} bytes is longer than {}", b.len(), max.unwrap()));
+                }
+                Ok(Value::Bytes(b))
+            }
+            Kind::Json => Ok(Value::Text(self.to_text().unwrap_or_default())),
+            Kind::Date => norm_datetime(&self.to_text().unwrap_or_default(), None).map(Value::Text),
+            Kind::DateTime { fsp } => norm_datetime(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
+            Kind::Time => Ok(Value::Text(self.to_text().unwrap_or_default())),
+            Kind::Year => {
+                let v = self.as_i128().ok_or("not a year")?;
+                if v != 0 && !(1901..=2155).contains(&v) {
+                    return Err(format!("{} is not a valid year", v));
+                }
+                Ok(Value::UInt(v as u64))
+            }
+        }
+    }
+}
+
+/// 'YYYY-MM-DD[ HH:MM:SS[.ffffff]]' normalised to the column's precision
+/// (fixed width, so text order = time order). fsp None = DATE.
+pub fn norm_datetime(s: &str, fsp: Option<u8>) -> Result<String, String> {
+    let s = s.trim();
+    let bad = || format!("{:?} is not a valid date/time", s);
+    let (date, time) = match s.split_once([' ', 'T']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let d: Vec<&str> = date.split('-').collect();
+    if d.len() != 3 || d.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(bad());
+    }
+    let (y, m, dd): (u32, u32, u32) = (d[0].parse().map_err(|_| bad())?, d[1].parse().map_err(|_| bad())?, d[2].parse().map_err(|_| bad())?);
+    if y > 9999 || m > 12 || dd > 31 {
+        return Err(bad());
+    }
+    let date = format!("{:04}-{:02}-{:02}", y, m, dd);
+    let Some(fsp) = fsp else { return Ok(date) };
+    let (mut hh, mut mi, mut ss, mut frac) = (0u32, 0u32, 0u32, String::new());
+    if let Some(t) = time {
+        let (hms, f) = t.split_once('.').unwrap_or((t, ""));
+        let p: Vec<&str> = hms.split(':').collect();
+        if p.is_empty() || p.len() > 3 {
+            return Err(bad());
+        }
+        hh = p[0].parse().map_err(|_| bad())?;
+        mi = p.get(1).map_or(Ok(0), |x| x.parse()).map_err(|_| bad())?;
+        ss = p.get(2).map_or(Ok(0), |x| x.parse()).map_err(|_| bad())?;
+        if hh > 23 || mi > 59 || ss > 59 || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        frac = f.to_string();
+    }
+    let mut out = format!("{} {:02}:{:02}:{:02}", date, hh, mi, ss);
+    if fsp > 0 {
+        let mut f = frac;
+        f.truncate(fsp as usize);
+        out += &format!(".{:0<w$}", f, w = fsp as usize);
+    }
+    Ok(out)
+}
+
+/// Case folding plus removal of accents (Latin ranges), for `folded` text.
+pub fn fold(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let base = match ch {
+            'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => 'a',
+            'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
+            'Ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
+            'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
+            'Ì'..='Ï' | 'ì'..='ï' | 'Ī' | 'ī' | 'Į' | 'į' | 'İ' => 'i',
+            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
+            'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ő' | 'ő' => 'o',
+            'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű' => 'u',
+            'Ý' | 'ý' | 'ÿ' => 'y',
+            'Ś' | 'ś' | 'Š' | 'š' => 's',
+            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
+            'Ł' | 'ł' => 'l',
+            'Ř' | 'ř' => 'r',
+            'Ť' | 'ť' => 't',
+            'ß' => {
+                o.push_str("ss");
+                continue;
+            }
+            c => {
+                for l in c.to_lowercase() {
+                    o.push(l);
+                }
+                continue;
+            }
+        };
+        o.push(base);
+    }
+    o
+}
+
+fn push_escaped(out: &mut Vec<u8>, b: &[u8]) {
+    for &x in b {
+        out.push(x);
+        if x == 0 {
+            out.push(0xff);
+        }
+    }
+    out.push(0);
+    out.push(1);
+}
+
+/// Memcomparable key bytes for a (coerced) value: byte order = order under the column's rules.
+/// NULL sorts first. `prefix` = index prefix length in characters/bytes.
+pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>, desc: bool) {
+    let start = out.len();
+    match v {
+        Value::Null => out.push(0),
+        _ => {
+            out.push(1);
+            match v {
+                Value::Int(i) => out.extend_from_slice(&((*i as u64) ^ (1 << 63)).to_be_bytes()),
+                Value::UInt(u) => out.extend_from_slice(&u.to_be_bytes()),
+                Value::Dec(d, _) => out.extend_from_slice(&((*d as u128) ^ (1 << 127)).to_be_bytes()),
+                Value::Float(f) => {
+                    let f = if *f == 0.0 { 0.0 } else { *f }; // -0 == 0
+                    let b = f.to_bits();
+                    let k = if b >> 63 == 1 { !b } else { b ^ (1 << 63) };
+                    out.extend_from_slice(&k.to_be_bytes());
+                }
+                Value::Text(t) => {
+                    let mut t: &str = t;
+                    let owned;
+                    if let Some(p) = prefix {
+                        owned = t.chars().take(p as usize).collect::<String>();
+                        t = &owned;
+                    }
+                    let (form, pad) = match kind {
+                        Kind::Text { mode: TextMode::Folded { pad }, .. } => (fold(t), *pad),
+                        Kind::Text { mode: TextMode::Exact { pad }, .. } => (t.to_string(), *pad),
+                        _ => (t.to_string(), false),
+                    };
+                    let form = if pad { form.trim_end_matches(' ').to_string() } else { form };
+                    push_escaped(out, form.as_bytes());
+                }
+                Value::Bytes(b) => {
+                    let b = match prefix {
+                        Some(p) => &b[..b.len().min(p as usize)],
+                        None => &b[..],
+                    };
+                    push_escaped(out, b);
+                }
+                Value::Null => unreachable!(),
+            }
+        }
+    }
+    if desc {
+        for x in &mut out[start..] {
+            *x = !*x;
+        }
+    }
+}
+
+/// Row bytes: version, column count, then (column number, tag, payload) per non-null column.
+pub fn row_encode(vals: &[Value]) -> Vec<u8> {
+    let mut o = vec![1u8];
+    let present: Vec<(usize, &Value)> = vals.iter().enumerate().filter(|(_, v)| !v.is_null()).collect();
+    o.extend_from_slice(&(present.len() as u16).to_le_bytes());
+    for (i, v) in present {
+        o.extend_from_slice(&(i as u16).to_le_bytes());
+        match v {
+            Value::Int(x) => {
+                o.push(1);
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::UInt(x) => {
+                o.push(2);
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::Dec(x, s) => {
+                o.push(3);
+                o.extend_from_slice(&x.to_le_bytes());
+                o.push(*s);
+            }
+            Value::Float(x) => {
+                o.push(4);
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::Text(t) => {
+                o.push(5);
+                o.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                o.extend_from_slice(t.as_bytes());
+            }
+            Value::Bytes(b) => {
+                o.push(6);
+                o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                o.extend_from_slice(b);
+            }
+            Value::Null => unreachable!(),
+        }
+    }
+    o
+}
+
+pub fn row_decode(b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
+    let mut vals = vec![Value::Null; ncols];
+    let bad = || "corrupt row".to_string();
+    if b.first() != Some(&1) || b.len() < 3 {
+        return Err(bad());
+    }
+    let n = u16::from_le_bytes([b[1], b[2]]) as usize;
+    let mut p = 3;
+    let take = |p: &mut usize, k: usize| -> Result<&[u8], String> {
+        if *p + k > b.len() {
+            return Err(bad());
+        }
+        let s = &b[*p..*p + k];
+        *p += k;
+        Ok(s)
+    };
+    for _ in 0..n {
+        let i = u16::from_le_bytes(take(&mut p, 2)?.try_into().unwrap()) as usize;
+        let tag = take(&mut p, 1)?[0];
+        let v = match tag {
+            1 => Value::Int(i64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
+            2 => Value::UInt(u64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
+            3 => {
+                let x = i128::from_le_bytes(take(&mut p, 16)?.try_into().unwrap());
+                Value::Dec(x, take(&mut p, 1)?[0])
+            }
+            4 => Value::Float(f64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
+            5 | 6 => {
+                let l = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
+                let s = take(&mut p, l)?.to_vec();
+                if tag == 5 {
+                    Value::Text(String::from_utf8(s).map_err(|_| bad())?)
+                } else {
+                    Value::Bytes(s)
+                }
+            }
+            _ => return Err(bad()),
+        };
+        if i < ncols {
+            vals[i] = v; // columns beyond ncols were dropped from the table
+        }
+    }
+    Ok(vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(v: &Value, k: &Kind) -> Vec<u8> {
+        let mut o = Vec::new();
+        key_encode(&mut o, v, k, None, false);
+        o
+    }
+
+    #[test]
+    fn key_order_matches_value_order() {
+        let ik = Kind::Int { bits: 64, unsigned: false };
+        let ints = [i64::MIN, -5, -1, 0, 1, 7, i64::MAX];
+        for w in ints.windows(2) {
+            assert!(key(&Value::Int(w[0]), &ik) < key(&Value::Int(w[1]), &ik));
+        }
+        let fk = Kind::Float { single: false };
+        let fl = [-1e300, -2.5, -0.0, 0.5, 3.0, 1e300];
+        for w in fl.windows(2) {
+            assert!(key(&Value::Float(w[0]), &fk) <= key(&Value::Float(w[1]), &fk), "{} {}", w[0], w[1]);
+        }
+        let dk = Kind::Dec { precision: 10, scale: 2 };
+        assert!(key(&Value::Dec(-150, 2), &dk) < key(&Value::Dec(-1, 2), &dk));
+        assert!(key(&Value::Dec(-1, 2), &dk) < key(&Value::Dec(0, 2), &dk));
+        let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None };
+        let ts = ["", "a", "a\0", "a\0b", "ab", "b"];
+        for w in ts.windows(2) {
+            assert!(key(&Value::Text(w[0].into()), &tk) < key(&Value::Text(w[1].into()), &tk), "{:?} {:?}", w[0], w[1]);
+        }
+        assert!(key(&Value::Null, &ik) < key(&Value::Int(i64::MIN), &ik));
+    }
+
+    #[test]
+    fn folded_text_is_case_and_accent_blind() {
+        let k = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_unicode_ci"), members: None };
+        assert_eq!(key(&Value::Text("Bob@Example.com".into()), &k), key(&Value::Text("bob@example.com".into()), &k));
+        assert_eq!(key(&Value::Text("Café ".into()), &k), key(&Value::Text("cafe".into()), &k)); // PAD SPACE collation
+        let k9 = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_0900_ai_ci"), members: None };
+        assert_ne!(key(&Value::Text("cafe ".into()), &k9), key(&Value::Text("cafe".into()), &k9)); // NO PAD
+        let kb = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_bin"), members: None };
+        assert_ne!(key(&Value::Text("A".into()), &kb), key(&Value::Text("a".into()), &kb));
+    }
+
+    #[test]
+    fn coercion() {
+        let d = Kind::Dec { precision: 6, scale: 2 };
+        assert_eq!(Value::Text("1.005".into()).coerce(&d).unwrap(), Value::Dec(101, 2));
+        assert_eq!(Value::Int(-3).coerce(&d).unwrap().to_text().unwrap(), "-3.00");
+        assert!(Value::Int(10_000).coerce(&d).is_err());
+        assert!(Value::Int(300).coerce(&Kind::Int { bits: 8, unsigned: true }).is_err());
+        assert_eq!(Value::Text("2026-1-2 3:04:05.123456".into()).coerce(&Kind::DateTime { fsp: 3 }).unwrap(), Value::Text("2026-01-02 03:04:05.123".into()));
+        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(vec!["info".into(), "warning".into()]) };
+        assert_eq!(Value::Text("WARNING".into()).coerce(&e).unwrap(), Value::Text("warning".into()));
+        assert!(Value::Text("nope".into()).coerce(&e).is_err());
+    }
+
+    #[test]
+    fn row_round_trip() {
+        let vals = vec![Value::Int(-1), Value::Null, Value::Dec(12345, 2), Value::Text("héllo".into()), Value::Bytes(vec![0, 1]), Value::Float(2.5), Value::UInt(9)];
+        assert_eq!(row_decode(&row_encode(&vals), vals.len()).unwrap(), vals);
+    }
+}

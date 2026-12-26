@@ -1,0 +1,13 @@
+//! nadb-sql: reads the MySQL dialect (dumps first, queries next), keeps
+//! tables as rows and indexes on the storage engine — doc 08.
+
+pub mod ast;
+pub mod catalog;
+pub mod eval;
+pub mod exec;
+pub mod lexer;
+pub mod parser;
+pub mod split;
+pub mod value;
+
+pub use parser::{parse_script, ParseError, Parsed, Parser};

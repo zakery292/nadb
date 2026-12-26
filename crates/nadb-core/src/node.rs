@@ -1,0 +1,945 @@
+//! The replication state machine for one node in one group.
+//!
+//! Rule zero (doc 00): this module never reads a clock, opens a socket, touches
+//! a file or draws OS randomness. Time comes in with every `step`, randomness
+//! from a seed given at construction, and all I/O leaves as `Output`s.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::rng::SmallRng;
+use crate::types::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Peer {
+    next: Index,
+    /// After a refusal: send one Append at a time until the logs line up.
+    probing: bool,
+    /// Probing and an Append is in flight; wait for its answer or a heartbeat.
+    paused: bool,
+    match_received: Index,
+    match_flushed: Index,
+    last_heard: Micros,
+}
+
+/// State of a node that restarted and may have lost entries it had only in
+/// memory. While recovering it does not vote and does not start elections
+/// (doc 02 §5; this is what makes memory-acked writes safe).
+#[derive(Clone, Debug)]
+struct Recovery {
+    nonce: u64,
+    probe_due: Micros,
+    /// Probe replies for the current nonce: node -> (recovering, last_term, last_index).
+    replies: BTreeMap<NodeId, (bool, Term, Index)>,
+    /// Catch-up target learnt from the Peacekeeper (term, leader_last).
+    target: Option<(Term, Index)>,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    req: RequestId,
+    index: Index,
+    level: Durability,
+}
+
+pub struct Node {
+    id: NodeId,
+    kind: NodeKind,
+    members: Vec<(NodeId, NodeKind)>,
+    cfg: Config,
+    rng: SmallRng,
+    now: Micros,
+
+    term: Term,
+    voted_for: Option<NodeId>,
+    role: Role,
+    leader_hint: Option<NodeId>,
+
+    log: Vec<Entry>,
+    flushed: Index,
+    flush_in_flight: Option<(u64, Index)>,
+    next_flush_seq: u64,
+
+    commit: Index,
+    instant_commit: Index,
+    applied: Index,
+    /// Highest index known to match the current Peacekeeper's log, and the
+    /// term in which that was established.
+    verified: (Term, Index),
+
+    recovery: Option<Recovery>,
+    /// After recovering via probes: never vote for a log older than this.
+    vote_bar: (Term, Index),
+
+    election_due: Micros,
+    heartbeat_due: Micros,
+    leader_since: Micros,
+    /// Time of the previous Tick: a long gap means this node was stalled.
+    last_tick: Micros,
+    votes: BTreeSet<NodeId>,
+    /// Pre-vote round in progress: who said yes.
+    prevotes: Option<BTreeSet<NodeId>>,
+    /// When we last accepted an Append from a Peacekeeper.
+    leader_seen: Option<Micros>,
+    peers: BTreeMap<NodeId, Peer>,
+    pending: Vec<Pending>,
+
+    out: Vec<Output>,
+}
+
+impl Node {
+    /// First boot of a brand-new group: empty log, nothing to recover.
+    pub fn new(
+        id: NodeId,
+        members: Vec<(NodeId, NodeKind)>,
+        cfg: Config,
+        now: Micros,
+        seed: u64,
+    ) -> Self {
+        let mut n = Self::build(id, members, cfg, now, seed, HardState::default(), Vec::new());
+        n.recovery = None;
+        n
+    }
+
+    /// Restart from what survived on disk. The node starts recovering.
+    pub fn restore(
+        id: NodeId,
+        members: Vec<(NodeId, NodeKind)>,
+        cfg: Config,
+        now: Micros,
+        seed: u64,
+        hard: HardState,
+        log: Vec<Entry>,
+    ) -> Self {
+        Self::build(id, members, cfg, now, seed, hard, log)
+    }
+
+    fn build(
+        id: NodeId,
+        members: Vec<(NodeId, NodeKind)>,
+        cfg: Config,
+        now: Micros,
+        seed: u64,
+        hard: HardState,
+        log: Vec<Entry>,
+    ) -> Self {
+        let kind = members
+            .iter()
+            .find(|(m, _)| *m == id)
+            .map(|(_, k)| *k)
+            .expect("node must be a member of its group");
+        for (i, e) in log.iter().enumerate() {
+            assert_eq!(e.index, i as Index + 1, "restored log must be contiguous from 1");
+        }
+        let flushed = log.len() as Index;
+        let mut n = Node {
+            id,
+            kind,
+            members,
+            cfg,
+            rng: SmallRng::new(seed),
+            now,
+            term: hard.term,
+            voted_for: hard.voted_for,
+            role: Role::Follower,
+            leader_hint: None,
+            log,
+            flushed,
+            flush_in_flight: None,
+            next_flush_seq: 1,
+            commit: 0,
+            instant_commit: 0,
+            applied: 0,
+            verified: (0, 0),
+            recovery: Some(Recovery {
+                nonce: 0,
+                probe_due: now,
+                replies: BTreeMap::new(),
+                target: None,
+            }),
+            vote_bar: (0, 0),
+            election_due: 0,
+            heartbeat_due: 0,
+            leader_since: 0,
+            last_tick: 0,
+            votes: BTreeSet::new(),
+            prevotes: None,
+            leader_seen: None,
+            peers: BTreeMap::new(),
+            pending: Vec::new(),
+            out: Vec::new(),
+        };
+        n.reset_election_timer();
+        n
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+    pub fn kind(&self) -> NodeKind {
+        self.kind
+    }
+    pub fn term(&self) -> Term {
+        self.term
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+    pub fn is_leader(&self) -> bool {
+        self.role == Role::Leader
+    }
+    pub fn is_recovering(&self) -> bool {
+        self.recovery.is_some()
+    }
+    pub fn leader_hint(&self) -> Option<NodeId> {
+        self.leader_hint
+    }
+    pub fn commit_index(&self) -> Index {
+        self.commit
+    }
+    pub fn applied_index(&self) -> Index {
+        self.applied
+    }
+    pub fn last_index(&self) -> Index {
+        self.log.len() as Index
+    }
+    pub fn flushed_index(&self) -> Index {
+        self.flushed
+    }
+    /// Peacekeeper only: (peer, received, flushed) as last reported.
+    pub fn peer_progress(&self) -> Vec<(NodeId, Index, Index)> {
+        self.peers.iter().map(|(id, p)| (*id, p.match_received, p.match_flushed)).collect()
+    }
+    pub fn members(&self) -> &[(NodeId, NodeKind)] {
+        &self.members
+    }
+    pub fn entry(&self, index: Index) -> Option<&Entry> {
+        if index == 0 {
+            None
+        } else {
+            self.log.get(index as usize - 1)
+        }
+    }
+
+    // ------------------------------------------------------------------- step
+
+    pub fn step(&mut self, now: Micros, input: Input) -> Vec<Output> {
+        debug_assert!(now >= self.now, "time must not go backwards");
+        self.now = now;
+        match input {
+            Input::Tick => self.on_tick(),
+            Input::Receive { from, msg } => self.on_message(from, msg),
+            Input::Write { req, payload, level } => self.on_write(req, payload, level),
+            Input::FlushDone { seq } => self.on_flush_done(seq),
+        }
+        self.check_invariants();
+        std::mem::take(&mut self.out)
+    }
+
+    fn check_invariants(&self) {
+        assert!(self.applied <= self.commit, "applied past commit");
+        assert!(self.commit <= self.last_index(), "commit past log end");
+        assert!(self.flushed <= self.last_index(), "flushed past log end");
+        if self.role == Role::Leader {
+            assert_eq!(self.kind, NodeKind::Data, "a witness became Peacekeeper");
+            assert!(self.instant_commit <= self.commit, "instant commit past commit");
+        }
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    fn majority(&self) -> usize {
+        self.members.len() / 2 + 1
+    }
+
+    fn n_data(&self) -> usize {
+        self.members.iter().filter(|(_, k)| *k == NodeKind::Data).count()
+    }
+
+    fn others(&self) -> Vec<NodeId> {
+        self.members.iter().map(|(m, _)| *m).filter(|m| *m != self.id).collect()
+    }
+
+    fn kind_of(&self, id: NodeId) -> NodeKind {
+        self.members.iter().find(|(m, _)| *m == id).map(|(_, k)| *k).unwrap_or(NodeKind::Data)
+    }
+
+    fn last_term(&self) -> Term {
+        self.log.last().map(|e| e.term).unwrap_or(0)
+    }
+
+    fn term_at(&self, index: Index) -> Option<Term> {
+        if index == 0 {
+            Some(0)
+        } else {
+            self.entry(index).map(|e| e.term)
+        }
+    }
+
+    fn send(&mut self, to: NodeId, msg: Message) {
+        self.out.push(Output::Send { to, msg });
+    }
+
+    fn save_hard_state(&mut self) {
+        self.out.push(Output::SaveHardState(HardState { term: self.term, voted_for: self.voted_for }));
+    }
+
+    fn reset_election_timer(&mut self) {
+        let et = self.cfg.election_timeout;
+        self.election_due = self.now + et + self.rng.below(et);
+    }
+
+    fn maybe_flush(&mut self) {
+        if self.flush_in_flight.is_none() && self.flushed < self.last_index() {
+            let seq = self.next_flush_seq;
+            self.next_flush_seq += 1;
+            self.flush_in_flight = Some((seq, self.last_index()));
+            self.out.push(Output::Flush { seq });
+        }
+    }
+
+    /// Remove entries from `from` onwards (a conflicting tail).
+    fn truncate_from(&mut self, from: Index) {
+        debug_assert!(from >= 1);
+        if from > self.last_index() {
+            return;
+        }
+        assert_ne!(self.role, Role::Leader, "a Peacekeeper never truncates its own log");
+        self.log.truncate(from as usize - 1);
+        self.out.push(Output::TruncateLog { from });
+        let keep = from - 1;
+        self.flushed = self.flushed.min(keep);
+        if let Some((_, idx)) = &mut self.flush_in_flight {
+            *idx = (*idx).min(keep);
+        }
+        if self.commit > keep {
+            self.commit = keep;
+        }
+        if self.applied > keep {
+            self.applied = keep;
+            self.out.push(Output::Rollback { to: keep });
+        }
+        if self.verified.1 > keep {
+            self.verified.1 = keep;
+        }
+    }
+
+    fn up_to_date(&self, last_term: Term, last_index: Index) -> bool {
+        let mine = (self.last_term(), self.last_index()).max(self.vote_bar);
+        (last_term, last_index) >= mine
+    }
+
+    fn become_follower(&mut self, term: Term, leader: Option<NodeId>) {
+        if term > self.term {
+            self.term = term;
+            self.voted_for = None;
+            self.save_hard_state();
+        }
+        if self.role == Role::Leader {
+            for p in std::mem::take(&mut self.pending) {
+                self.out.push(Output::Reject { req: p.req, reason: RejectReason::Indeterminate });
+            }
+            self.peers.clear();
+        }
+        self.role = Role::Follower;
+        self.leader_hint = leader;
+        self.votes.clear();
+        self.prevotes = None;
+        self.reset_election_timer();
+    }
+
+    fn apply_committed(&mut self) {
+        while self.applied < self.commit {
+            self.applied += 1;
+            if self.kind == NodeKind::Data {
+                let e = self.log[self.applied as usize - 1].clone();
+                self.out.push(Output::Apply { entry: e });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ timers
+
+    fn on_tick(&mut self) {
+        // After a stall, what we "heard" is stale (replies are still queued,
+        // unread), so a quorum check now would depose a healthy Peacekeeper.
+        // Skip it for this one tick; it is a liveness rule, terms keep safety.
+        let stalled = self.last_tick > 0 && self.now > self.last_tick + self.cfg.election_timeout / 2;
+        self.last_tick = self.now;
+        match self.role {
+            Role::Leader => {
+                if self.now >= self.heartbeat_due {
+                    self.heartbeat_due = self.now + self.cfg.heartbeat;
+                    // A heartbeat continues from `next`; it does not resend what is in
+                    // flight. A lost Append shows up as a refusal of a later one, and
+                    // the probe path then resends from where the logs agree.
+                    for p in self.others() {
+                        if let Some(peer) = self.peers.get_mut(&p) {
+                            peer.paused = false;
+                        }
+                        self.send_append_inner(p, true);
+                    }
+                }
+                if !stalled {
+                    self.check_quorum();
+                }
+            }
+            Role::Follower | Role::Candidate => {
+                if let Some(rec) = &self.recovery {
+                    if self.now >= rec.probe_due {
+                        self.send_probes();
+                    }
+                } else if self.kind == NodeKind::Data && self.now >= self.election_due {
+                    self.start_pre_vote();
+                }
+            }
+        }
+    }
+
+    /// A Peacekeeper that cannot hear a majority for an election timeout steps
+    /// down, so clients stop waiting on it.
+    fn check_quorum(&mut self) {
+        if self.now < self.leader_since + self.cfg.election_timeout {
+            return;
+        }
+        let horizon = self.now.saturating_sub(self.cfg.election_timeout);
+        let heard = 1 + self.peers.values().filter(|p| p.last_heard >= horizon).count();
+        if heard < self.majority() {
+            let t = self.term;
+            self.become_follower(t, None);
+        }
+    }
+
+    fn send_probes(&mut self) {
+        let rec = self.recovery.as_mut().expect("recovering");
+        rec.nonce += 1;
+        rec.replies.clear();
+        rec.probe_due = self.now + self.cfg.election_timeout;
+        let nonce = rec.nonce;
+        let term = self.term;
+        for p in self.others() {
+            self.send(p, Message::RecoveryProbe { term, nonce });
+        }
+    }
+
+    fn start_pre_vote(&mut self) {
+        if (self.last_term(), self.last_index()) < self.vote_bar {
+            self.reset_election_timer();
+            return;
+        }
+        let mut yes = BTreeSet::new();
+        yes.insert(self.id);
+        self.prevotes = Some(yes);
+        self.reset_election_timer();
+        let (term, li, lt) = (self.term + 1, self.last_index(), self.last_term());
+        for p in self.others() {
+            self.send(p, Message::PreVote { term, last_index: li, last_term: lt });
+        }
+        if 1 >= self.majority() {
+            self.prevotes = None;
+            self.start_election();
+        }
+    }
+
+    /// Would we vote for this candidate if it started an election now?
+    fn pre_vote_ok(&self, term: Term, last_index: Index, last_term: Term) -> bool {
+        let leader_alive = self.role == Role::Leader
+            || self.leader_seen.is_some_and(|t| self.now < t + self.cfg.election_timeout);
+        term > self.term && !leader_alive && self.vote_rules_ok(last_term, last_index)
+    }
+
+    /// The rules a candidate must pass for our vote, real or pre-vote. Kept in
+    /// one place so the two can never drift apart (and so a planted bug here
+    /// is not masked by a second copy).
+    fn vote_rules_ok(&self, last_term: Term, last_index: Index) -> bool {
+        self.recovery.is_none()
+            && self.up_to_date(last_term, last_index)
+    }
+
+    fn start_election(&mut self) {
+        if (self.last_term(), self.last_index()) < self.vote_bar {
+            // Our log is behind what a majority reported; we cannot win and
+            // must not try. Wait for a Peacekeeper to catch us up.
+            self.reset_election_timer();
+            return;
+        }
+        self.term += 1;
+        self.voted_for = Some(self.id);
+        self.save_hard_state();
+        self.role = Role::Candidate;
+        self.leader_hint = None;
+        self.votes.clear();
+        self.votes.insert(self.id);
+        self.reset_election_timer();
+        let (term, li, lt) = (self.term, self.last_index(), self.last_term());
+        for p in self.others() {
+            self.send(p, Message::RequestVote { term, last_index: li, last_term: lt });
+        }
+        if self.votes.len() >= self.majority() {
+            self.become_leader();
+        }
+    }
+
+    fn become_leader(&mut self) {
+        debug_assert_eq!(self.kind, NodeKind::Data);
+        self.role = Role::Leader;
+        self.leader_hint = Some(self.id);
+        self.leader_since = self.now;
+        self.heartbeat_due = self.now + self.cfg.heartbeat;
+        self.instant_commit = self.instant_commit.min(self.commit);
+        let next = self.last_index() + 1;
+        self.peers = self
+            .others()
+            .into_iter()
+            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now }))
+            .collect();
+        // A no-op in our term lets earlier entries commit (Raft §5.4.2).
+        self.local_append(Vec::new());
+        for p in self.others() {
+            self.send_append(p);
+        }
+        self.advance_commit();
+    }
+
+    // ------------------------------------------------------------------ writes
+
+    fn local_append(&mut self, payload: Vec<u8>) -> Index {
+        let e = Entry::new(self.term, self.last_index() + 1, payload);
+        let idx = e.index;
+        self.log.push(e.clone());
+        self.out.push(Output::AppendLog { entries: vec![e] });
+        self.maybe_flush();
+        idx
+    }
+
+    fn on_write(&mut self, req: RequestId, payload: Vec<u8>, level: Durability) {
+        if self.role != Role::Leader {
+            let hint = self.leader_hint.filter(|h| *h != self.id);
+            self.out.push(Output::Reject { req, reason: RejectReason::NotLeader { hint } });
+            return;
+        }
+        let index = self.local_append(payload);
+        if level == Durability::Fast {
+            self.out.push(Output::Ack { req, index, level, degraded: false });
+        } else {
+            self.pending.push(Pending { req, index, level });
+        }
+        for p in self.others() {
+            self.send_append(p);
+        }
+        self.advance_commit();
+    }
+
+    /// Send what the peer is missing from `next`. Witnesses only get entries
+    /// the Peacekeeper has on disk: every entry a witness knows about then
+    /// exists durably on some data node, so a witness can never block an
+    /// election over an entry that is gone everywhere.
+    fn send_append(&mut self, to: NodeId) {
+        self.send_append_inner(to, false)
+    }
+
+    /// `heartbeat`: send even when there is nothing new (keeps leadership and
+    /// carries the commit index). Otherwise an Append that would carry no
+    /// entries is not sent: its reply would ask for another, endlessly.
+    fn send_append_inner(&mut self, to: NodeId, heartbeat: bool) {
+        let witness = self.kind_of(to) == NodeKind::Witness;
+        let limit = self.send_limit(to);
+        let Some(peer) = self.peers.get(&to) else { return };
+        if peer.paused {
+            return;
+        }
+        let start = peer.next.max(1);
+        let prev_index = start - 1;
+        let Some(prev_term) = self.term_at(prev_index) else { return };
+        let mut end = limit.min(prev_index + self.cfg.max_batch as Index);
+        // Flow control: nothing new while too much is unacknowledged.
+        let unacked: usize = if witness || peer.probing {
+            0
+        } else {
+            (peer.match_received + 1..start).filter_map(|i| self.log.get(i as usize - 1)).map(Self::payload_len).sum()
+        };
+        if unacked >= self.cfg.max_inflight_bytes {
+            if !heartbeat {
+                return;
+            }
+            end = prev_index;
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut bytes = 0usize;
+        let mut i = start;
+        while i <= end {
+            let e = &self.log[i as usize - 1];
+            if !entries.is_empty() && bytes + Self::payload_len(e) > self.cfg.max_batch_bytes {
+                break;
+            }
+            bytes += Self::payload_len(e);
+            entries.push(if witness { e.metadata() } else { e.clone() });
+            i += 1;
+        }
+        let sent_to = prev_index + entries.len() as Index;
+        let msg = Message::Append {
+            term: self.term,
+            prev_index,
+            prev_term,
+            entries,
+            commit: self.commit,
+            leader_last: self.last_index(),
+        };
+        self.send(to, msg);
+        if let Some(peer) = self.peers.get_mut(&to) {
+            if peer.probing {
+                peer.paused = true;
+            } else {
+                peer.next = sent_to + 1;
+            }
+        }
+    }
+
+    fn payload_len(e: &Entry) -> usize {
+        e.payload.as_ref().map_or(0, |p| p.len())
+    }
+
+    /// The last entry `to` may be sent: everything for a data node, only what
+    /// is on our disk for a witness.
+    fn send_limit(&self, to: NodeId) -> Index {
+        if self.kind_of(to) == NodeKind::Witness {
+            self.flushed
+        } else {
+            self.last_index()
+        }
+    }
+
+    fn advance_commit(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let maj = self.majority();
+        let need_data = self.n_data().min(2);
+        let mut received: Vec<(Index, NodeKind)> = vec![(self.last_index(), self.kind)];
+        let mut flushed: Vec<(Index, NodeKind)> = vec![(self.flushed, self.kind)];
+        for (id, p) in &self.peers {
+            let k = self.kind_of(*id);
+            received.push((p.match_received, k));
+            flushed.push((p.match_flushed, k));
+        }
+        let count = |v: &[(Index, NodeKind)], i: Index, data_only: bool| {
+            v.iter().filter(|(x, k)| *x >= i && (!data_only || *k == NodeKind::Data)).count()
+        };
+        let default_ok = |i: Index| {
+            count(&received, i, false) >= maj
+                && (count(&received, i, true) >= need_data || count(&flushed, i, true) >= 1)
+        };
+        let instant_ok =
+            |i: Index| count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1;
+
+        let mut i = self.last_index();
+        while i > self.commit {
+            if self.log[i as usize - 1].term == self.term && default_ok(i) {
+                self.commit = i;
+                break;
+            }
+            i -= 1;
+        }
+        let mut i = self.commit;
+        while i > self.instant_commit {
+            if self.log[i as usize - 1].term == self.term && instant_ok(i) {
+                self.instant_commit = i;
+                break;
+            }
+            i -= 1;
+        }
+        self.apply_committed();
+
+        let (commit, instant) = (self.commit, self.instant_commit);
+        let mut still = Vec::new();
+        for p in std::mem::take(&mut self.pending) {
+            let done = match p.level {
+                Durability::Default => p.index <= commit,
+                Durability::Instant => p.index <= instant,
+                Durability::Fast => true,
+            };
+            if done {
+                let degraded = match p.level {
+                    Durability::Instant => count(&flushed, p.index, true) < need_data,
+                    _ => count(&received, p.index, true) < need_data,
+                };
+                self.out.push(Output::Ack { req: p.req, index: p.index, level: p.level, degraded });
+            } else {
+                still.push(p);
+            }
+        }
+        self.pending = still;
+    }
+
+    fn on_flush_done(&mut self, seq: u64) {
+        let Some((s, idx)) = self.flush_in_flight else { return };
+        if s != seq {
+            return;
+        }
+        self.flush_in_flight = None;
+        self.flushed = self.flushed.max(idx).min(self.last_index());
+        self.maybe_flush();
+        match self.role {
+            Role::Leader => {
+                // Witnesses can now receive the newly flushed entries.
+                let witnesses: Vec<NodeId> = self
+                    .others()
+                    .into_iter()
+                    .filter(|p| self.kind_of(*p) == NodeKind::Witness)
+                    .collect();
+                for w in witnesses {
+                    self.send_append(w);
+                }
+                self.advance_commit();
+            }
+            _ => self.report_progress(),
+        }
+    }
+
+    fn report_progress(&mut self) {
+        if let Some(leader) = self.leader_hint {
+            if self.verified.0 == self.term && leader != self.id {
+                let received = self.verified.1;
+                let flushed = self.flushed.min(received);
+                let term = self.term;
+                self.send(leader, Message::AppendResp { term, success: true, received, flushed, rejected: 0 });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- messages
+
+    fn on_message(&mut self, from: NodeId, msg: Message) {
+        let mterm = msg.term();
+        // A pre-vote changes no terms: that is its whole point.
+        let prevote = matches!(msg, Message::PreVote { .. } | Message::PreVoteResp { .. });
+        if mterm > self.term && !prevote {
+            let leader = matches!(msg, Message::Append { .. }).then_some(from);
+            self.become_follower(mterm, leader);
+        }
+        match msg {
+            Message::RequestVote { term, last_index, last_term } => {
+                let grant = term == self.term
+                    && self.role != Role::Leader
+                    && self.voted_for.map_or(true, |v| v == from)
+                    && self.vote_rules_ok(last_term, last_index);
+                if grant {
+                    self.voted_for = Some(from);
+                    self.save_hard_state();
+                    self.reset_election_timer();
+                }
+                let t = self.term;
+                self.send(from, Message::Vote { term: t, granted: grant });
+            }
+            Message::PreVote { term, last_index, last_term } => {
+                let granted = self.pre_vote_ok(term, last_index, last_term);
+                let current = self.term;
+                self.send(from, Message::PreVoteResp { term, granted, current });
+            }
+            Message::PreVoteResp { term, granted, current } => {
+                if current > self.term && !granted {
+                    // We are behind on terms: catch up (no Peacekeeper is deposed by this).
+                    self.become_follower(current, None);
+                } else if granted && term == self.term + 1 && self.role != Role::Leader {
+                    let maj = self.majority();
+                    if let Some(yes) = self.prevotes.as_mut() {
+                        yes.insert(from);
+                        if yes.len() >= maj {
+                            self.prevotes = None;
+                            self.start_election();
+                        }
+                    }
+                }
+            }
+            Message::Vote { term, granted } => {
+                if self.role == Role::Candidate && term == self.term && granted {
+                    self.votes.insert(from);
+                    if self.votes.len() >= self.majority() {
+                        self.become_leader();
+                    }
+                }
+            }
+            Message::Append { term, prev_index, prev_term, entries, commit, leader_last } => {
+                self.on_append(from, term, prev_index, prev_term, entries, commit, leader_last)
+            }
+            Message::AppendResp { term, success, received, flushed, rejected } => {
+                self.on_append_resp(from, term, success, received, flushed, rejected)
+            }
+            Message::RecoveryProbe { nonce, .. } => {
+                let (t, li, lt) = (self.term, self.last_index(), self.last_term());
+                let recovering = self.recovery.is_some();
+                self.send(
+                    from,
+                    Message::RecoveryResp { term: t, nonce, recovering, last_index: li, last_term: lt },
+                );
+            }
+            Message::RecoveryResp { nonce, recovering, last_index, last_term, .. } => {
+                self.on_recovery_resp(from, nonce, recovering, last_term, last_index)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_append(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        prev_index: Index,
+        prev_term: Term,
+        entries: Vec<Entry>,
+        commit: Index,
+        leader_last: Index,
+    ) {
+        if term < self.term {
+            let t = self.term;
+            let li = self.last_index();
+            self.send(from, Message::AppendResp { term: t, success: false, received: li, flushed: 0, rejected: prev_index });
+            return;
+        }
+        // Same term: there is exactly one Peacekeeper for it.
+        assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
+        if self.role != Role::Follower || self.leader_hint != Some(from) {
+            self.become_follower(term, Some(from));
+        } else {
+            self.reset_election_timer();
+        }
+        self.leader_seen = Some(self.now);
+
+        let fail = |n: &mut Node, hint: Index| {
+            let t = n.term;
+            n.send(from, Message::AppendResp { term: t, success: false, received: hint, flushed: 0, rejected: prev_index });
+        };
+        if prev_index > self.last_index() {
+            let li = self.last_index();
+            fail(self, li);
+            return;
+        }
+        if self.term_at(prev_index) != Some(prev_term) {
+            fail(self, prev_index.saturating_sub(1));
+            return;
+        }
+
+        let sent = entries.len() as Index;
+        let mut new_entries = Vec::new();
+        for e in entries {
+            debug_assert!(e.verify(), "corrupt entry on the wire");
+            if e.index <= self.last_index() {
+                if self.term_at(e.index) == Some(e.term) {
+                    continue; // already have it (duplicate or reordered message)
+                }
+                self.truncate_from(e.index);
+            }
+            debug_assert_eq!(e.index, self.last_index() + 1);
+            let stored = if self.kind == NodeKind::Witness { e.metadata() } else { e };
+            self.log.push(stored.clone());
+            new_entries.push(stored);
+        }
+        if !new_entries.is_empty() {
+            self.out.push(Output::AppendLog { entries: new_entries });
+        }
+        self.maybe_flush();
+
+        // Everything up to prev_index + sent now matches this Peacekeeper's log.
+        let to = prev_index + sent;
+        self.verified = if self.verified.0 == term { (term, self.verified.1.max(to)) } else { (term, to) };
+        self.commit = self.commit.max(commit.min(self.verified.1));
+        self.apply_committed();
+
+        if let Some(rec) = self.recovery.as_mut() {
+            if rec.target.map_or(true, |(t, _)| t != term) {
+                rec.target = Some((term, leader_last));
+            }
+            let target = rec.target.map(|(_, i)| i).unwrap_or(0);
+            if self.verified.1 >= target {
+                // Caught up to a Peacekeeper that holds every committed entry.
+                self.recovery = None;
+            }
+        }
+
+        let received = self.verified.1;
+        let flushed = self.flushed.min(received);
+        self.send(from, Message::AppendResp { term, success: true, received, flushed, rejected: 0 });
+    }
+
+    fn on_append_resp(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        success: bool,
+        received: Index,
+        flushed: Index,
+        rejected: Index,
+    ) {
+        if self.role != Role::Leader || term != self.term {
+            return;
+        }
+        let last = self.last_index();
+        let limit = self.send_limit(from);
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        p.last_heard = self.now;
+        if success {
+            p.match_received = p.match_received.max(received.min(last));
+            p.match_flushed = p.match_flushed.max(flushed.min(p.match_received));
+            if p.probing {
+                p.probing = false;
+                p.paused = false;
+                p.next = p.match_received + 1;
+            } else {
+                p.next = p.next.max(p.match_received + 1);
+            }
+            // Only send again if there is something this peer may receive;
+            // comparing with the log end made the Peacekeeper and a lagging
+            // witness ping-pong empty Appends forever (simulator, seed 48).
+            let more = p.next <= limit;
+            self.advance_commit();
+            if more {
+                self.send_append(from);
+            }
+            return;
+        }
+        // A refusal. Ignore it unless it answers the Append we are waiting on:
+        // duplicated or reordered refusals must not trigger resends, or the
+        // traffic grows without bound (found by the simulator, seed 2).
+        let current = if p.probing { rejected + 1 == p.next } else { rejected >= p.match_received };
+        if !current {
+            return;
+        }
+        // The peer may have lost entries in a restart: believe its hint.
+        p.match_received = p.match_received.min(received);
+        p.match_flushed = p.match_flushed.min(received);
+        p.probing = true;
+        p.paused = false;
+        p.next = (received + 1).min(rejected.max(1)).max(1);
+        self.send_append(from);
+    }
+
+    fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
+        let maj = self.majority();
+        let f = (self.members.len() - 1) / 2;
+        let Some(rec) = self.recovery.as_mut() else { return };
+        if nonce != rec.nonce {
+            return;
+        }
+        rec.replies.insert(from, (recovering, lt, li));
+        let healthy = rec.replies.values().filter(|(r, _, _)| !r).count();
+        let recovering_total = 1 + rec.replies.values().filter(|(r, _, _)| *r).count();
+        // f+1 healthy replies (VR-style): with at most f failures, one of them
+        // holds every committed entry, so their best log is a safe voting bar.
+        // A majority recovering (cold start after a site-wide outage): nobody
+        // can know more than the logs on disk, so carry on from those.
+        if healthy >= f + 1 || recovering_total >= maj {
+            let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).max().unwrap_or((0, 0));
+            self.vote_bar = self.vote_bar.max(bar);
+            self.recovery = None;
+            self.reset_election_timer();
+        }
+    }
+}

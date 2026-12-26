@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nadb — simulation viewer</title>
+<meta name="claude:search" content="A playback viewer for nadb database simulations. Nodes of a replicated cluster appear as cards in a ring, showing their role, term and how far each has stored and applied the shared log, while messages travel between them. A timeline marks crashes, network cuts, elections and failed checks; play, pause, scrub or jump to the next event. It resembles a network animation or a distributed-systems visualiser, in a dark console style.">
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a21; --line: #262c36; --text: #d7dce3; --dim: #7d8794;
+    --leader: #f2b94b; --follower: #5aa9e6; --cand: #b48ef0; --witness: #9aa5b1;
+    --down: #e5534b; --rec: #f08a4b; --ok: #57c785; --viol: #ff4fd8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { display: flex; gap: 16px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  header .meta { color: var(--dim); }
+  button, select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 9px; font: inherit; cursor: pointer; }
+  button:hover { border-color: #3a4352; }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--follower); outline-offset: 1px; }
+  main { display: grid; grid-template-columns: 1fr 380px; height: calc(100% - 132px); }
+  #stage { position: relative; border-right: 1px solid var(--line); min-height: 300px; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  aside { display: flex; flex-direction: column; min-height: 0; }
+  aside h2 { font-size: 12px; color: var(--dim); font-weight: 600; margin: 10px 12px 4px; text-transform: uppercase; letter-spacing: .06em; }
+  #stats { padding: 0 12px; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; }
+  #stats .k { color: var(--dim); }
+  #log { flex: 1; overflow-y: auto; padding: 0 12px 12px; white-space: pre-wrap; word-break: break-word; }
+  #log div { padding: 1px 0; border-bottom: 1px solid #1b2029; }
+  #log .t { color: var(--dim); margin-right: 6px; }
+  #log .fault { color: var(--rec); } #log .viol { color: var(--viol); font-weight: 600; }
+  #log .ack { color: var(--ok); } #log .write { color: var(--dim); } #log .elect { color: var(--leader); }
+  footer { height: 84px; border-top: 1px solid var(--line); padding: 6px 14px; display: grid; grid-template-rows: auto 1fr; gap: 4px; }
+  #controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #now { min-width: 150px; color: var(--leader); }
+  #timeline { width: 100%; height: 44px; cursor: crosshair; display: block; }
+  #drop { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px;
+    background: var(--bg); z-index: 5; text-align: center; padding: 20px; }
+  #drop.hidden { display: none; }
+  #drop .box { border: 2px dashed var(--line); border-radius: 12px; padding: 40px 60px; max-width: 640px; }
+  #drop code { color: var(--leader); }
+  .legend { display: flex; gap: 12px; color: var(--dim); flex-wrap: wrap; }
+  .legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; background: var(--c); vertical-align: -1px; }
+</style>
+</head>
+<body>
+<div id="drop">
+  <div class="box">
+    <h1 style="margin-top:0">nadb simulation viewer</h1>
+    <p>Load a timeline made by the simulator:</p>
+    <p><code>nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl</code></p>
+    <p><input type="file" id="file" accept=".jsonl,.json,.txt"> or drop the file here.</p>
+    <p class="meta" id="loadmsg"></p>
+  </div>
+</div>
+
+<header>
+  <h1>nadb · simulation viewer</h1>
+  <span class="meta" id="meta"></span>
+  <div class="legend">
+    <span style="--c:var(--leader)">Peacekeeper</span><span style="--c:var(--follower)">follower</span>
+    <span style="--c:var(--cand)">candidate</span><span style="--c:var(--witness)">witness</span>
+    <span style="--c:var(--rec)">recovering</span><span style="--c:var(--down)">down</span>
+  </div>
+  <button id="open" title="Load another timeline">Open…</button>
+</header>
+
+<main>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <aside>
+    <h2>At this moment</h2>
+    <div id="stats"></div>
+    <h2>Events up to now</h2>
+    <div id="log" aria-live="polite"></div>
+  </aside>
+</main>
+
+<footer>
+  <div id="controls">
+    <button id="play" title="Space">▶ Play</button>
+    <label>speed <select id="speed">
+      <option value="1000">1 ms / s</option>
+      <option value="10000" selected>10 ms / s</option>
+      <option value="100000">100 ms / s</option>
+      <option value="1000000">1 s / s</option>
+    </select></label>
+    <button data-jump="fault" title="Next crash, restart, partition or disk fault">next fault ⏭</button>
+    <button data-jump="elect" title="Next new Peacekeeper">next election ⏭</button>
+    <button data-jump="viol" title="Next failed check">next violation ⏭</button>
+    <button id="back" title="Left arrow">−1 ms</button><button id="fwd" title="Right arrow">+1 ms</button>
+    <span id="now"></span>
+  </div>
+  <canvas id="timeline" aria-label="Timeline: click to jump"></canvas>
+</footer>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- state
+let T = null;            // parsed timeline
+let now = 0, playing = false, lastFrame = 0;
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const C = {};
+for (const k of ["bg","panel","line","text","dim","leader","follower","cand","witness","down","rec","ok","viol"]) C[k] = css("--" + k);
+
+// ---------------------------------------------------------------- loading
+function parse(text) {
+  const t = { meta: null, nodes: [], msgs: [], log: [], marks: [], acks: [] };
+  for (const raw of text.split("\n")) {
+    // Accepts JSON lines, or a JSON array with one record per line.
+    let line = raw.trim();
+    if (line.endsWith(",")) line = line.slice(0, -1);
+    if (!line || line === "[" || line === "]") continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    switch (e.k) {
+      case "meta": t.meta = e; t.nodes = e.topo.map(() => []); break;
+      case "node": t.nodes[e.n].push(e); break;
+      case "msg": t.msgs.push(e); break;
+      case "ack": t.acks.push(e); t.log.push({ t: e.t, cls: "ack", s: `ack req ${e.req} → index ${e.idx} ${e.lvl}${e.deg ? " (degraded)" : ""} from node ${e.n}` }); break;
+      case "write": t.log.push({ t: e.t, cls: "write", s: `client ${e.c} writes req ${e.req} (${e.lvl}) to node ${e.n}` }); break;
+      case "reject": t.log.push({ t: e.t, cls: "write", s: `req ${e.req} refused: ${e.why}` }); break;
+      case "violation": t.log.push({ t: e.t, cls: "viol", s: "✖ " + e.s }); t.marks.push({ t: e.t, kind: "viol" }); break;
+      case "info": {
+        if (/^client |^ack req /.test(e.s)) break;
+        const cls = /CRASH|RESTART|ISOLATE|BLOCK|HEAL|SLOW|NET|POWER|SCENARIO/.test(e.s) ? "fault" : "write";
+        t.log.push({ t: e.t, cls, s: e.s });
+        if (cls === "fault") t.marks.push({ t: e.t, kind: /HEAL/.test(e.s) ? "heal" : "fault" });
+        break;
+      }
+    }
+  }
+  if (!t.meta) throw new Error("not an nadb timeline (no meta line)");
+  // elections: a node becoming leader
+  t.nodes.forEach((arr, n) => {
+    let prev = "";
+    for (const s of arr) {
+      if (s.alive && s.role === "L" && prev !== "L" + s.term) {
+        t.marks.push({ t: s.t, kind: "elect" });
+        t.log.push({ t: s.t, cls: "elect", s: `node ${n} becomes Peacekeeper (term ${s.term})` });
+      }
+      prev = s.alive ? s.role + s.term : "";
+    }
+  });
+  t.log.sort((a, b) => a.t - b.t);
+  t.marks.sort((a, b) => a.t - b.t);
+  t.msgs.sort((a, b) => a.t - b.t);
+  t.acks.sort((a, b) => a.t - b.t);
+  return t;
+}
+
+function load(text, name) {
+  try {
+    T = parse(text);
+  } catch (err) {
+    $("loadmsg").textContent = "Could not read " + name + ": " + err.message;
+    return;
+  }
+  const m = T.meta;
+  $("meta").textContent = `${name} · seed ${m.seed} · ${m.mode} · ${m.topo.join("")} · ${(m.end / 1e6).toFixed(1)} s virtual · ${T.msgs.length.toLocaleString()} messages`;
+  $("drop").classList.add("hidden");
+  now = 0; setPlaying(false); resize(); render();
+}
+
+$("file").addEventListener("change", (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  f.text().then((txt) => load(txt, f.name));
+});
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0]; if (f) f.text().then((txt) => load(txt, f.name));
+});
+$("open").onclick = () => $("drop").classList.remove("hidden");
+const qp = new URLSearchParams(location.search).get("trace");
+if (qp) fetch(qp).then((r) => r.text()).then((txt) => load(txt, qp)).catch((e) => ($("loadmsg").textContent = String(e)));
+else fetch("sample-seed28.json").then((r) => (r.ok ? r.text() : Promise.reject())).then((txt) => load(txt, "sample: seed 28")).catch(() => {});
+
+// ---------------------------------------------------------------- lookups
+function stateAt(n, t) {
+  const arr = T.nodes[n]; let lo = 0, hi = arr.length - 1, best = null;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (arr[mid].t <= t) { best = arr[mid]; lo = mid + 1; } else hi = mid - 1; }
+  return best;
+}
+function firstAtOrAfter(arr, t) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid].t < t) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+// ---------------------------------------------------------------- drawing
+const cv = $("cv"), ctx = cv.getContext("2d");
+const tl = $("timeline"), tctx = tl.getContext("2d");
+let W = 0, H = 0, positions = [];
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const [c, x] of [[cv, ctx], [tl, tctx]]) {
+    const r = c.getBoundingClientRect();
+    c.width = r.width * dpr; c.height = r.height * dpr; x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  const r = cv.getBoundingClientRect(); W = r.width; H = r.height;
+  if (T) {
+    const n = T.meta.topo.length, cx = W / 2, cy = H / 2, rad = Math.min(W, H) * 0.33;
+    positions = T.meta.topo.map((_, i) => {
+      const a = -Math.PI / 2 + (i * 2 * Math.PI) / n;
+      return { x: cx + rad * Math.cos(a), y: cy + rad * Math.sin(a) };
+    });
+  }
+}
+window.addEventListener("resize", () => { resize(); render(); });
+
+function colourOf(s, kind) {
+  if (!s || !s.alive) return C.down;
+  if (s.rec) return C.rec;
+  if (s.role === "L") return C.leader;
+  if (s.role === "C") return C.cand;
+  return kind === "W" ? C.witness : C.follower;
+}
+
+function render() {
+  if (!T) return;
+  ctx.clearRect(0, 0, W, H);
+  const states = T.meta.topo.map((_, i) => stateAt(i, now));
+  const maxLast = Math.max(1, ...states.map((s) => (s && s.alive ? s.last : 0)));
+
+  // links
+  ctx.strokeStyle = C.line; ctx.lineWidth = 1;
+  for (let i = 0; i < positions.length; i++) for (let j = i + 1; j < positions.length; j++) {
+    ctx.beginPath(); ctx.moveTo(positions[i].x, positions[i].y); ctx.lineTo(positions[j].x, positions[j].y); ctx.stroke();
+  }
+
+  // messages in flight (sent at t, delivered at r); lost ones flash near the sender
+  const from = firstAtOrAfter(T.msgs, now - 60000), to = firstAtOrAfter(T.msgs, now + 1);
+  let inflight = 0;
+  for (let k = from; k < to; k++) {
+    const m = T.msgs[k]; const a = positions[m.f], b = positions[m.to];
+    if (m.r == null) {
+      if (now - m.t < 3000) { ctx.fillStyle = C.down; ctx.font = "12px monospace"; ctx.fillText("×", a.x + (b.x - a.x) * 0.15, a.y + (b.y - a.y) * 0.15); }
+      continue;
+    }
+    if (m.r <= now) continue;
+    inflight++;
+    const f = (now - m.t) / Math.max(1, m.r - m.t);
+    const x = a.x + (b.x - a.x) * f, y = a.y + (b.y - a.y) * f;
+    ctx.fillStyle = m.m === "Append" ? (m.e ? C.follower : "#3d6b8f") : m.m === "Ack" ? (m.ok ? C.ok : C.down)
+      : m.m.startsWith("Vote") ? C.cand : C.rec;
+    ctx.beginPath(); ctx.arc(x, y, m.m === "Append" && m.e ? 4 : 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // nodes
+  states.forEach((s, i) => {
+    const p = positions[i], kind = T.meta.topo[i], col = colourOf(s, kind);
+    const w = 200, h = 108, x = p.x - w / 2, y = p.y - h / 2;
+    ctx.fillStyle = C.panel; ctx.strokeStyle = col; ctx.lineWidth = s && s.role === "L" && s.alive ? 3 : 1.5;
+    roundRect(x, y, w, h, 10); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = col; ctx.font = "600 13px ui-monospace, monospace";
+    const label = !s || !s.alive ? "DOWN" : s.rec ? "recovering" : s.role === "L" ? "Peacekeeper" : s.role === "C" ? "candidate" : kind === "W" ? "witness" : "follower";
+    ctx.fillText(`node ${i} · ${kind === "W" ? "witness" : "data"}`, x + 10, y + 18);
+    ctx.fillStyle = C.text; ctx.font = "12px ui-monospace, monospace";
+    ctx.fillText(`${label}${s && s.alive ? "  term " + s.term : ""}`, x + 10, y + 34);
+    if (s && s.alive) {
+      bar(x + 10, y + 46, w - 20, s.last / maxLast, C.dim, `buffer   ${s.last}`);
+      bar(x + 10, y + 61, w - 20, s.fl / maxLast, C.follower, `on disk  ${s.fl}`);
+      bar(x + 10, y + 76, w - 20, s.cm / maxLast, C.leader, `committed ${s.cm}`);
+      bar(x + 10, y + 91, w - 20, s.ap / maxLast, C.ok, `applied  ${s.ap}`);
+    }
+  });
+
+  // side panel
+  const acks = T.acks.slice(0, firstAtOrAfter(T.acks, now + 1));
+  const by = { Fast: 0, Default: 0, Instant: 0 }; let deg = 0;
+  for (const a of acks) { by[a.lvl]++; if (a.deg) deg++; }
+  const leader = states.findIndex((s) => s && s.alive && s.role === "L");
+  $("stats").innerHTML = [
+    ["Peacekeeper", leader < 0 ? "none" : `node ${leader} (term ${states[leader].term})`],
+    ["messages in flight", inflight],
+    ["acks fast / default / instant", `${by.Fast} / ${by.Default} / ${by.Instant}`],
+    ["acked in degraded mode", deg],
+    ["phase", now >= T.meta.heal ? "healed (no new faults)" : "faults on"],
+  ].map(([k, v]) => `<span class="k">${k}</span><span>${v}</span>`).join("");
+
+  const upto = firstAtOrAfter(T.log, now + 1);
+  const lines = T.log.slice(Math.max(0, upto - 60), upto);
+  $("log").innerHTML = lines.map((l) => `<div class="${l.cls}"><span class="t">${fmt(l.t)}</span>${escapeHtml(l.s)}</div>`).join("");
+  $("log").scrollTop = $("log").scrollHeight;
+  $("now").textContent = fmt(now) + " / " + fmt(T.meta.end);
+  drawTimeline();
+}
+
+function bar(x, y, w, frac, col, label) {
+  ctx.fillStyle = "#222833"; ctx.fillRect(x + 92, y - 8, w - 92, 8);
+  ctx.fillStyle = col; ctx.fillRect(x + 92, y - 8, (w - 92) * Math.min(1, frac), 8);
+  ctx.fillStyle = C.dim; ctx.font = "11px ui-monospace, monospace"; ctx.fillText(label, x, y);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+let ackHist = null;
+function drawTimeline() {
+  const r = tl.getBoundingClientRect(), w = r.width, h = r.height, end = T.meta.end;
+  tctx.clearRect(0, 0, w, h);
+  if (!ackHist || ackHist.w !== Math.floor(w)) {
+    const bins = new Array(Math.floor(w)).fill(0);
+    for (const a of T.acks) bins[Math.min(bins.length - 1, Math.floor((a.t / end) * bins.length))]++;
+    ackHist = { w: Math.floor(w), bins, max: Math.max(1, ...bins) };
+  }
+  tctx.fillStyle = "#1d2a22";
+  ackHist.bins.forEach((v, i) => { const bh = (v / ackHist.max) * (h - 14); tctx.fillRect(i, h - bh, 1, bh); });
+  tctx.fillStyle = "rgba(87,199,133,.08)"; const hx = (T.meta.heal / end) * w; tctx.fillRect(hx, 0, w - hx, h);
+  for (const m of T.marks) {
+    const x = (m.t / end) * w;
+    tctx.fillStyle = m.kind === "viol" ? C.viol : m.kind === "elect" ? C.leader : m.kind === "heal" ? C.ok : C.rec;
+    tctx.fillRect(x, m.kind === "viol" ? 0 : 2, m.kind === "viol" ? 3 : 1, m.kind === "viol" ? h : 10);
+  }
+  const x = (now / end) * w; tctx.fillStyle = C.text; tctx.fillRect(x - 1, 0, 2, h);
+}
+function seekFromEvent(e) {
+  const r = tl.getBoundingClientRect();
+  now = Math.max(0, Math.min(T.meta.end, ((e.clientX - r.left) / r.width) * T.meta.end)); render();
+}
+let dragging = false;
+tl.addEventListener("pointerdown", (e) => { if (!T) return; dragging = true; tl.setPointerCapture(e.pointerId); seekFromEvent(e); });
+tl.addEventListener("pointermove", (e) => { if (dragging) seekFromEvent(e); });
+tl.addEventListener("pointerup", () => (dragging = false));
+
+// ---------------------------------------------------------------- playback
+function setPlaying(p) { playing = p; $("play").textContent = p ? "❚❚ Pause" : "▶ Play"; if (p) { lastFrame = performance.now(); requestAnimationFrame(tick); } }
+function tick(ts) {
+  if (!playing || !T) return;
+  const dt = (ts - lastFrame) / 1000; lastFrame = ts;
+  now = Math.min(T.meta.end, now + dt * Number($("speed").value));
+  render();
+  if (now >= T.meta.end) setPlaying(false); else requestAnimationFrame(tick);
+}
+$("play").onclick = () => T && setPlaying(!playing);
+$("back").onclick = () => { if (T) { now = Math.max(0, now - 1000); render(); } };
+$("fwd").onclick = () => { if (T) { now = Math.min(T.meta.end, now + 1000); render(); } };
+document.querySelectorAll("[data-jump]").forEach((b) => (b.onclick = () => {
+  if (!T) return;
+  const next = T.marks.find((m) => m.t > now + 1 && (m.kind === b.dataset.jump || (b.dataset.jump === "fault" && m.kind === "heal")));
+  if (next) { setPlaying(false); now = Math.max(0, next.t - 2000); render(); }
+}));
+document.addEventListener("keydown", (e) => {
+  if (!T || e.target.tagName === "SELECT") return;
+  if (e.code === "Space") { e.preventDefault(); setPlaying(!playing); }
+  if (e.code === "ArrowRight") $("fwd").click();
+  if (e.code === "ArrowLeft") $("back").click();
+});
+
+function fmt(us) { return (us / 1000).toFixed(3) + " ms"; }
+function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+</script>
+</body>
+</html>

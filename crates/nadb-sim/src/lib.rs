@@ -1,0 +1,962 @@
+//! Deterministic simulator for nadb (docs/00-testing-charter.md, T1 + T2).
+//!
+//! A whole group runs in one thread on virtual time. Every random choice
+//! (latency, loss, crashes, client mix) comes from one seed, so any failure
+//! replays exactly with `nadb-sim --seed N --verbose`.
+
+pub mod checker;
+pub mod disk;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use checker::{Checker, Mode, Stats};
+use disk::SimDisk;
+use nadb_core::{
+    Config, Durability, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
+    SmallRng, Term,
+};
+
+#[derive(Clone, Debug)]
+pub struct SimConfig {
+    pub seed: u64,
+    pub mode: Mode,
+    pub topology: Vec<NodeKind>,
+    pub clients: usize,
+    /// Virtual time with faults injected.
+    pub fault_time: Micros,
+    /// Virtual time after all faults are healed; the group must make progress.
+    pub heal_time: Micros,
+    pub verbose: bool,
+    /// Record a JSON-lines timeline for the viewer (viewer/index.html).
+    /// Recording never draws randomness, so a traced run is the same run.
+    pub trace: bool,
+}
+
+impl SimConfig {
+    pub fn new(seed: u64, mode: Mode, topology: Vec<NodeKind>) -> Self {
+        SimConfig {
+            seed,
+            mode,
+            topology,
+            clients: 3,
+            fault_time: 10_000_000,
+            heal_time: 5_000_000,
+            verbose: false,
+            trace: false,
+        }
+    }
+}
+
+/// Parse "2d1w", "3d", "4d1w" into node kinds.
+pub fn parse_topology(s: &str) -> Option<Vec<NodeKind>> {
+    let mut out = Vec::new();
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let n: usize = num.parse().ok()?;
+            num.clear();
+            let k = match ch {
+                'd' => NodeKind::Data,
+                'w' => NodeKind::Witness,
+                _ => return None,
+            };
+            out.extend(std::iter::repeat(k).take(n));
+        }
+    }
+    (num.is_empty() && !out.is_empty() && out.contains(&NodeKind::Data)).then_some(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub seed: u64,
+    pub violations: Vec<String>,
+    pub stats: Stats,
+    pub trace_hash: u64,
+    /// JSON lines, when `SimConfig::trace` was set.
+    pub timeline: Option<String>,
+}
+
+impl Report {
+    pub fn ok(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+#[derive(Debug)]
+enum Event {
+    Tick { node: NodeId, inc: u64 },
+    Deliver { from: NodeId, to: NodeId, msg: Message },
+    FlushDone { node: NodeId, inc: u64, seq: u64, mark: usize },
+    Restart { node: NodeId },
+    ClientGo { client: usize },
+    ClientTimeout { client: usize, req: u64 },
+    Fault,
+    /// Cut off whoever leads at that moment (targeted follow-up to a crash).
+    IsolateLeader,
+    /// A crash planned by a targeted scenario (still obeys the mode's limit).
+    Crash { node: NodeId },
+    /// Steps of the Raft "figure 8" scenario (see `Fig8`).
+    Fig8Heal,
+    Fig8Cut,
+    Fig8End,
+    Heal,
+}
+
+impl Event {
+    fn tag(&self) -> u64 {
+        match self {
+            Event::Tick { node, .. } => 1 + 16 * *node as u64,
+            Event::Deliver { to, .. } => 2 + 16 * *to as u64,
+            Event::FlushDone { node, .. } => 3 + 16 * *node as u64,
+            Event::Restart { node } => 4 + 16 * *node as u64,
+            Event::ClientGo { client } => 5 + 16 * *client as u64,
+            Event::ClientTimeout { client, .. } => 6 + 16 * *client as u64,
+            Event::Fault => 7,
+            Event::IsolateLeader => 9,
+            Event::Crash { node } => 10 + 16 * *node as u64,
+            Event::Fig8Heal => 11,
+            Event::Fig8Cut => 12,
+            Event::Fig8End => 13,
+            Event::Heal => 8,
+        }
+    }
+}
+
+struct SimNode {
+    node: Option<Node>,
+    disk: SimDisk,
+    inc: u64,
+    /// What this node's storage engine has applied: (term, checksum) per index.
+    applied: Vec<(Term, u64)>,
+    slow_disk_until: Micros,
+    /// The node's process is frozen until then (GC pause, swap, a long fsync
+    /// on its loop): its events wait and run when it wakes.
+    stalled_until: Micros,
+}
+
+/// Raft paper figure 8: an old-term entry copied to a majority by a later
+/// leader must not count as committed until an entry of that leader's own
+/// term is. The scenario: cut off leader A (it keeps appending), cut off the
+/// next leader B the moment it is elected, bring A back, cut A off again
+/// shortly after it is re-elected, then heal so B can win.
+#[derive(Clone, Copy, Debug)]
+struct Fig8 {
+    a: NodeId,
+    a_term: Term,
+    b: Option<NodeId>,
+    b_term: Term,
+    stage: u8,
+}
+
+struct Client {
+    busy: Option<(u64, Vec<u8>)>,
+    guess: Option<NodeId>,
+    counter: u64,
+}
+
+const TICK: Micros = 1_000;
+/// A healthy run uses well under 1M events; far more means a message storm.
+const MAX_EVENTS: u64 = 3_000_000;
+/// Caps memory: a storm fills the queue long before it burns the event budget.
+const MAX_QUEUE: usize = 100_000;
+const CLIENT_TIMEOUT: Micros = 500_000;
+
+pub struct Sim {
+    cfg: SimConfig,
+    core_cfg: Config,
+    members: Vec<(NodeId, NodeKind)>,
+    now: Micros,
+    rng: SmallRng,
+    seq: u64,
+    queue: BTreeMap<(Micros, u64), Event>,
+    nodes: Vec<SimNode>,
+    clients: Vec<Client>,
+    next_req: u64,
+    /// Payload of every write a client sent, by request id.
+    requests: BTreeMap<u64, Vec<u8>>,
+    blocked: BTreeSet<(NodeId, NodeId)>,
+    drop_ppm: u64,
+    dup_ppm: u64,
+    faults_on: bool,
+    heal_at: Micros,
+    last_progress: Micros,
+    checker: Checker,
+    trace: u64,
+    timeline: Option<RefCell<Vec<String>>>,
+    fig8: Option<Fig8>,
+    /// Last node state written to the timeline, to record changes only.
+    last_snap: Vec<String>,
+}
+
+impl Sim {
+    pub fn new(cfg: SimConfig) -> Self {
+        let mut rng = SmallRng::new(cfg.seed);
+        let members: Vec<(NodeId, NodeKind)> =
+            cfg.topology.iter().enumerate().map(|(i, k)| (i as NodeId, *k)).collect();
+        // Vary the protocol's knobs per seed: small batches copy logs in
+        // partial pieces, which some rare cases need.
+        let core_cfg = Config {
+            max_batch: [1, 2, 3, 8, 64][rng.below(5) as usize],
+            heartbeat: rng.between(10_000, 40_000),
+            election_timeout: rng.between(100_000, 200_000),
+            // Tiny limits on some seeds so flow control and split batches are exercised.
+            max_batch_bytes: [16, 64, 4 << 20][rng.below(3) as usize],
+            max_inflight_bytes: [8, 128, 16 << 20][rng.below(3) as usize],
+        };
+        let nodes = members
+            .iter()
+            .map(|(id, _)| SimNode {
+                node: Some(Node::new(*id, members.clone(), core_cfg.clone(), 0, rng.next_u64())),
+                disk: SimDisk::default(),
+                inc: 0,
+                applied: Vec::new(),
+                slow_disk_until: 0,
+                stalled_until: 0,
+            })
+            .collect();
+        let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
+        let mode = cfg.mode;
+        let heal_at = cfg.fault_time;
+        let mut sim = Sim {
+            cfg,
+            core_cfg,
+            members,
+            now: 0,
+            rng,
+            seq: 0,
+            queue: BTreeMap::new(),
+            nodes,
+            clients,
+            next_req: 1,
+            requests: BTreeMap::new(),
+            blocked: BTreeSet::new(),
+            drop_ppm: 0,
+            dup_ppm: 0,
+            faults_on: true,
+            heal_at,
+            last_progress: 0,
+            checker: Checker::new(mode),
+            trace: 0xcbf2_9ce4_8422_2325,
+            timeline: None,
+            fig8: None,
+            last_snap: Vec::new(),
+        };
+        if sim.cfg.trace {
+            sim.timeline = Some(RefCell::new(Vec::new()));
+            sim.last_snap = vec![String::new(); sim.nodes.len()];
+            let topo: Vec<String> = sim.members.iter().map(|(_, k)| format!("\"{}\"", if *k == NodeKind::Data { "D" } else { "W" })).collect();
+            let meta = format!(
+                "{{\"t\":0,\"k\":\"meta\",\"seed\":{},\"mode\":\"{:?}\",\"topo\":[{}],\"heal\":{},\"end\":{}}}",
+                sim.cfg.seed, sim.cfg.mode, topo.join(","), sim.cfg.fault_time, sim.cfg.fault_time + sim.cfg.heal_time);
+            sim.emit(meta);
+            for id in 0..sim.nodes.len() as NodeId {
+                sim.snapshot(id);
+            }
+        }
+        for id in 0..sim.nodes.len() as NodeId {
+            let at = sim.rng.below(TICK);
+            sim.schedule(at, Event::Tick { node: id, inc: 0 });
+        }
+        for c in 0..sim.clients.len() {
+            let at = 200_000 + sim.rng.below(50_000);
+            sim.schedule(at, Event::ClientGo { client: c });
+        }
+        let first_fault = 300_000 + sim.rng.below(300_000);
+        sim.schedule(first_fault, Event::Fault);
+        sim.schedule(heal_at, Event::Heal);
+        sim
+    }
+
+    fn schedule(&mut self, at: Micros, ev: Event) {
+        self.seq += 1;
+        self.queue.insert((at.max(self.now), self.seq), ev);
+    }
+
+    fn log(&self, s: impl FnOnce() -> String) {
+        if self.cfg.verbose || self.timeline.is_some() {
+            let text = s();
+            if self.cfg.verbose {
+                println!("{:>10} {}", self.now, text);
+            }
+            if self.timeline.is_some() {
+                self.emit(format!("{{\"t\":{},\"k\":\"info\",\"s\":\"{}\"}}", self.now, esc(&text)));
+            }
+        }
+    }
+
+    fn emit(&self, line: String) {
+        if let Some(t) = &self.timeline {
+            t.borrow_mut().push(line);
+        }
+    }
+
+    /// Write the node's visible state to the timeline if it changed.
+    fn snapshot(&mut self, id: NodeId) {
+        if self.timeline.is_none() {
+            return;
+        }
+        let state = match &self.nodes[id as usize].node {
+            None => "\"alive\":0".to_string(),
+            Some(n) => format!(
+                "\"alive\":1,\"role\":\"{}\",\"term\":{},\"last\":{},\"fl\":{},\"cm\":{},\"ap\":{},\"rec\":{}",
+                match n.role() { nadb_core::Role::Leader => "L", nadb_core::Role::Candidate => "C", nadb_core::Role::Follower => "F" },
+                n.term(), n.last_index(), n.flushed_index(), n.commit_index(), n.applied_index(), n.is_recovering() as u8),
+        };
+        if self.last_snap[id as usize] != state {
+            self.last_snap[id as usize] = state.clone();
+            self.emit(format!("{{\"t\":{},\"k\":\"node\",\"n\":{},{}}}", self.now, id, state));
+        }
+    }
+
+    fn alive(&self, id: NodeId) -> bool {
+        self.nodes[id as usize].node.is_some()
+    }
+
+    fn impaired_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.node.as_ref().map_or(true, |x| x.is_recovering()) || self.now < n.stalled_until)
+            .count()
+    }
+
+    fn data_nodes(&self) -> Vec<NodeId> {
+        self.members.iter().filter(|(_, k)| *k == NodeKind::Data).map(|(i, _)| *i).collect()
+    }
+
+    // ---------------------------------------------------------------- running
+
+    pub fn run(mut self) -> Report {
+        let end = self.cfg.fault_time + self.cfg.heal_time;
+        while let Some(((at, _), ev)) = self.queue.pop_first() {
+            if at > end {
+                break;
+            }
+            self.now = at;
+            self.checker.stats.events += 1;
+            self.trace = (self.trace ^ at ^ ev.tag().rotate_left(32)).wrapping_mul(0x0000_0100_0000_01b3);
+            self.handle(ev);
+            if self.checker.violations.len() >= 5 {
+                break;
+            }
+            if self.checker.stats.events > MAX_EVENTS || self.queue.len() > MAX_QUEUE {
+                let q = self.queue.len();
+                let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                for ev in self.queue.values() {
+                    let k = match ev {
+                        Event::Deliver { from, to, msg } => {
+                            let name = format!("{:?}", msg);
+                            let name = name.split(|c: char| c == ' ' || c == '{').next().unwrap_or("").to_string();
+                            format!("{} {}->{}", name, from, to)
+                        }
+                        other => format!("{:?}", other).split(' ').next().unwrap_or("").to_string(),
+                    };
+                    *kinds.entry(k).or_default() += 1;
+                }
+                let mut top: Vec<_> = kinds.into_iter().collect();
+                top.sort_by(|a, b| b.1.cmp(&a.1));
+                top.truncate(6);
+                self.checker.fail(at, format!("queue by kind: {:?}", top));
+                self.checker.fail(at, format!("EVENT STORM: {} events, {} queued (limits {} / {})", self.checker.stats.events, q, MAX_EVENTS, MAX_QUEUE));
+                break;
+            }
+        }
+        self.now = end;
+        self.final_checks();
+        for v in self.checker.violations.clone() {
+            let t = v
+                .strip_prefix("t=")
+                .and_then(|r| r.split("us:").next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(end);
+            self.emit(format!("{{\"t\":{},\"k\":\"violation\",\"s\":\"{}\"}}", t, esc(&v)));
+        }
+        let timeline = self.timeline.take().map(|t| {
+            let mut lines = t.into_inner();
+            lines.push(String::new());
+            lines.join("\n")
+        });
+        Report {
+            seed: self.cfg.seed,
+            violations: self.checker.violations,
+            stats: self.checker.stats,
+            trace_hash: self.trace,
+            timeline,
+        }
+    }
+
+    fn handle(&mut self, ev: Event) {
+        // A stalled node handles nothing until it wakes; its events pile up
+        // and then run in whatever order ties fall (a tick may come first).
+        let target = match &ev {
+            Event::Tick { node, .. } | Event::FlushDone { node, .. } => Some(*node),
+            Event::Deliver { to, .. } => Some(*to),
+            _ => None,
+        };
+        if let Some(t) = target {
+            let until = self.nodes[t as usize].stalled_until;
+            if self.now < until {
+                self.schedule(until, ev);
+                return;
+            }
+        }
+        match ev {
+            Event::Tick { node, inc } => {
+                if self.alive(node) && self.nodes[node as usize].inc == inc {
+                    self.step(node, Input::Tick);
+                    self.schedule(self.now + TICK, Event::Tick { node, inc });
+                }
+            }
+            Event::Deliver { from, to, msg } => {
+                if self.alive(to) && !self.blocked.contains(&(from, to)) {
+                    self.step(to, Input::Receive { from, msg });
+                }
+            }
+            Event::FlushDone { node, inc, seq, mark } => {
+                let n = &mut self.nodes[node as usize];
+                if n.node.is_some() && n.inc == inc {
+                    n.disk.complete_flush(mark);
+                    self.step(node, Input::FlushDone { seq });
+                }
+            }
+            Event::Restart { node } => self.restart(node),
+            Event::ClientGo { client } => self.client_go(client),
+            Event::ClientTimeout { client, req } => {
+                if self.clients[client].busy.as_ref().map(|b| b.0) == Some(req) {
+                    self.clients[client].busy = None;
+                    self.clients[client].guess = None;
+                    self.schedule(self.now + 1_000, Event::ClientGo { client });
+                }
+            }
+            Event::Fault => {
+                if self.faults_on {
+                    self.inject_fault();
+                    let next = self.now + self.rng.between(10_000, 150_000);
+                    self.schedule(next, Event::Fault);
+                }
+            }
+            Event::IsolateLeader => {
+                if self.faults_on {
+                    if let Some(l) = self.current_leader() {
+                        self.isolate(l);
+                    }
+                }
+            }
+            Event::Crash { node } => {
+                let allowed = self.cfg.mode == Mode::Chaos || self.impaired_count() == 0;
+                if self.faults_on && allowed {
+                    self.crash(node);
+                }
+            }
+            Event::Fig8Heal => {
+                if let Some(f) = self.fig8.as_mut().filter(|f| f.stage == 2) {
+                    f.stage = 3;
+                    let (a, b) = (f.a, f.b);
+                    self.blocked.retain(|&(x, y)| !((x == a || y == a) && Some(x) != b && Some(y) != b));
+                    self.log(|| format!("FIG8 heal node {} (node {:?} stays cut off)", a, b));
+                }
+            }
+            Event::Fig8Cut => {
+                if let Some(f) = self.fig8.as_mut().filter(|f| f.stage == 4) {
+                    f.stage = 5;
+                    let a = f.a;
+                    self.isolate(a);
+                    let end = self.now + self.rng.between(50_000, 300_000);
+                    self.schedule(end, Event::Fig8End);
+                }
+            }
+            Event::Fig8End => {
+                match self.fig8 {
+                    Some(mut f) if f.stage == 5 => {
+                        // Everyone but A reconnects, so B can win while A is away
+                        // (A crashes at this point in the paper's version).
+                        f.stage = 6;
+                        self.fig8 = Some(f);
+                        let a = f.a;
+                        self.blocked.retain(|&(x, y)| x == a || y == a);
+                        self.log(|| format!("FIG8 heal all but node {}", a));
+                        let at = self.now + self.rng.between(300_000, 800_000);
+                        self.schedule(at, Event::Fig8End);
+                    }
+                    Some(_) => {
+                        self.fig8 = None;
+                        self.log(|| "FIG8 end: HEAL network".to_string());
+                        self.blocked.clear();
+                    }
+                    None => {}
+                }
+            }
+            Event::Heal => self.heal(),
+        }
+    }
+
+    fn step(&mut self, id: NodeId, input: Input) {
+        let now = self.now;
+        let outs = {
+            let node = self.nodes[id as usize].node.as_mut().expect("step on a crashed node");
+            node.step(now, input)
+        };
+        self.execute(id, outs);
+        self.snapshot(id);
+        if let Some(n) = self.nodes[id as usize].node.as_ref() {
+            if n.is_leader() {
+                let t = n.term();
+                self.checker.on_leader(now, id, t);
+                self.fig8_on_leader(id, t);
+            }
+        }
+    }
+
+    fn execute(&mut self, id: NodeId, outs: Vec<Output>) {
+        for out in outs {
+            match out {
+                Output::Send { to, msg } => self.net_send(id, to, msg),
+                Output::SaveHardState(h) => self.nodes[id as usize].disk.hard = h,
+                Output::AppendLog { entries } => self.nodes[id as usize].disk.append(&entries),
+                Output::TruncateLog { from } => self.nodes[id as usize].disk.truncate(from),
+                Output::Flush { seq } => {
+                    let n = &self.nodes[id as usize];
+                    let mark = n.disk.flush_mark();
+                    let slow = self.now < n.slow_disk_until;
+                    let inc = n.inc;
+                    let lat = if slow {
+                        self.rng.between(5_000, 60_000)
+                    } else if self.rng.chance(150_000) {
+                        self.rng.between(2_000, 20_000) // a sluggish fsync keeps writes memory-only for longer
+                    } else {
+                        self.rng.between(50, 1_500)
+                    };
+                    self.schedule(self.now + lat, Event::FlushDone { node: id, inc, seq, mark });
+                }
+                Output::Ack { req, index, level, degraded } => self.on_ack(id, req, index, level, degraded),
+                Output::Reject { req, reason } => self.on_reject(req, reason),
+                Output::Apply { entry } => {
+                    let n = &mut self.nodes[id as usize];
+                    if entry.index as usize != n.applied.len() + 1 {
+                        let msg = format!("node {} applied index {} after {}", id, entry.index, n.applied.len());
+                        self.checker.fail(self.now, msg);
+                    }
+                    self.nodes[id as usize].applied.push((entry.term, entry.checksum));
+                    self.checker.on_apply(self.now, id, &entry);
+                }
+                Output::Rollback { to } => {
+                    self.nodes[id as usize].applied.truncate(to as usize);
+                    self.checker.on_rollback(self.now, id, to);
+                }
+            }
+        }
+    }
+
+    fn net_send(&mut self, from: NodeId, to: NodeId, msg: Message) {
+        let blocked = self.blocked.contains(&(from, to));
+        if blocked || self.rng.chance(self.drop_ppm) {
+            self.trace_msg(from, to, &msg, None);
+            return;
+        }
+        let copies = if self.rng.chance(self.dup_ppm) { 2 } else { 1 };
+        for _ in 0..copies {
+            let lat = if self.rng.chance(20_000) {
+                self.rng.between(5_000, 50_000) // occasional slow packet: reordering
+            } else {
+                self.rng.between(100, 600)
+            };
+            self.trace_msg(from, to, &msg, Some(self.now + lat));
+            self.schedule(self.now + lat, Event::Deliver { from, to, msg: msg.clone() });
+        }
+    }
+
+    fn trace_msg(&self, from: NodeId, to: NodeId, msg: &Message, recv: Option<Micros>) {
+        if self.timeline.is_none() {
+            return;
+        }
+        let (kind, extra) = match msg {
+            Message::RequestVote { .. } => ("Vote?", String::new()),
+            Message::Vote { granted, .. } => ("Vote", format!(",\"ok\":{}", *granted as u8)),
+            Message::Append { entries, .. } => ("Append", format!(",\"e\":{}", entries.len())),
+            Message::AppendResp { success, received, flushed, .. } => {
+                ("Ack", format!(",\"ok\":{},\"rc\":{},\"fl\":{}", *success as u8, received, flushed))
+            }
+            Message::PreVote { .. } => ("PreVote?", String::new()),
+            Message::PreVoteResp { granted, .. } => ("PreVote", format!(",\"ok\":{}", *granted as u8)),
+            Message::RecoveryProbe { .. } => ("Probe", String::new()),
+            Message::RecoveryResp { .. } => ("ProbeResp", String::new()),
+        };
+        let r = match recv {
+            Some(t) => format!("\"r\":{}", t),
+            None => "\"r\":null,\"lost\":1".to_string(),
+        };
+        self.emit(format!(
+            "{{\"t\":{},\"k\":\"msg\",\"f\":{},\"to\":{},\"m\":\"{}\",\"term\":{},{}{}}}",
+            self.now, from, to, kind, msg.term(), r, extra));
+    }
+
+    // ---------------------------------------------------------------- clients
+
+    fn client_go(&mut self, c: usize) {
+        if self.clients[c].busy.is_some() {
+            return;
+        }
+        let level = match self.rng.below(10) {
+            0 | 1 => Durability::Fast,
+            2..=7 => Durability::Default,
+            _ => Durability::Instant,
+        };
+        let data = self.data_nodes();
+        let target = match self.clients[c].guess {
+            Some(g) => g,
+            None => data[self.rng.below(data.len() as u64) as usize],
+        };
+        if !self.alive(target) {
+            self.clients[c].guess = None;
+            self.schedule(self.now + 5_000, Event::ClientGo { client: c });
+            return;
+        }
+        self.clients[c].counter += 1;
+        let payload = format!("c{}-{}", c, self.clients[c].counter).into_bytes();
+        let req = self.next_req;
+        self.next_req += 1;
+        self.requests.insert(req, payload.clone());
+        self.clients[c].busy = Some((req, payload.clone()));
+        self.schedule(self.now + CLIENT_TIMEOUT, Event::ClientTimeout { client: c, req });
+        self.log(|| format!("client {} -> node {} req {} {:?}", c, target, req, level));
+        self.emit(format!("{{\"t\":{},\"k\":\"write\",\"c\":{},\"req\":{},\"n\":{},\"lvl\":\"{:?}\"}}", self.now, c, req, target, level));
+        self.step(target, Input::Write { req, payload, level });
+    }
+
+    fn client_of(&self, req: u64) -> Option<usize> {
+        self.clients.iter().position(|c| c.busy.as_ref().map(|b| b.0) == Some(req))
+    }
+
+    fn on_ack(&mut self, node: NodeId, req: u64, index: Index, level: Durability, degraded: bool) {
+        let payload = self.requests.get(&req).cloned().unwrap_or_default();
+        let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
+        self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
+        self.checker.on_ack(self.now, req, index, level, degraded, &payload, entry.as_ref());
+        self.emit(format!(
+            "{{\"t\":{},\"k\":\"ack\",\"req\":{},\"n\":{},\"idx\":{},\"lvl\":\"{:?}\",\"deg\":{}}}",
+            self.now, req, node, index, level, degraded as u8));
+        if level != Durability::Fast && self.now >= self.heal_at {
+            self.last_progress = self.now;
+        }
+        if let Some(c) = self.client_of(req) {
+            self.clients[c].busy = None;
+            self.clients[c].guess = Some(node);
+            let think = self.rng.below(3_000);
+            self.schedule(self.now + think, Event::ClientGo { client: c });
+        }
+    }
+
+    fn on_reject(&mut self, req: u64, reason: RejectReason) {
+        self.checker.stats.rejects += 1;
+        self.emit(format!("{{\"t\":{},\"k\":\"reject\",\"req\":{},\"why\":\"{}\"}}", self.now, req,
+            match reason { RejectReason::NotLeader { .. } => "not-leader", RejectReason::Indeterminate => "indeterminate" }));
+        if let Some(c) = self.client_of(req) {
+            self.clients[c].busy = None;
+            self.clients[c].guess = match reason {
+                RejectReason::NotLeader { hint } => hint,
+                RejectReason::Indeterminate => None,
+            };
+            self.schedule(self.now + 2_000, Event::ClientGo { client: c });
+        }
+    }
+
+    // ----------------------------------------------------------------- faults
+
+    fn crash(&mut self, id: NodeId) {
+        let n = &mut self.nodes[id as usize];
+        if n.node.take().is_none() {
+            return;
+        }
+        n.inc += 1;
+        n.stalled_until = 0;
+        n.applied.clear(); // the engine rebuilds from the log on restart (no snapshots yet)
+        let (_, _, lost) = n.disk.crash(&mut self.rng);
+        self.checker.stats.crashes += 1;
+        self.checker.stats.lost_unflushed_ops += lost as u64;
+        self.log(|| format!("CRASH node {} (lost {} unflushed log ops)", id, lost));
+        self.snapshot(id);
+        let back = self.now + self.rng.between(20_000, 800_000);
+        self.schedule(back, Event::Restart { node: id });
+    }
+
+    fn restart(&mut self, id: NodeId) {
+        if self.alive(id) {
+            return;
+        }
+        let seed = self.rng.next_u64();
+        let n = &mut self.nodes[id as usize];
+        let (hard, log, _) = n.disk.crash(&mut self.rng); // no-op: disk is already in its crashed state
+        let node = Node::restore(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, hard, log);
+        n.node = Some(node);
+        let inc = n.inc;
+        self.log(|| format!("RESTART node {}", id));
+        self.snapshot(id);
+        self.schedule(self.now + 1, Event::Tick { node: id, inc });
+    }
+
+    fn fig8_on_leader(&mut self, id: NodeId, term: Term) {
+        let Some(mut f) = self.fig8 else { return };
+        if f.stage == 1 && id != f.a && term > f.a_term {
+            f.b = Some(id);
+            f.b_term = term;
+            f.stage = 2;
+            self.fig8 = Some(f);
+            self.isolate(id); // its first Appends are dropped at delivery
+            let at = self.now + self.rng.between(10_000, 200_000);
+            self.schedule(at, Event::Fig8Heal);
+        } else if f.stage == 3 && id == f.a && term > f.b_term {
+            f.stage = 4;
+            self.fig8 = Some(f);
+            let at = self.now + self.rng.between(0, 20_000);
+            self.schedule(at, Event::Fig8Cut);
+        }
+    }
+
+    fn current_leader(&self) -> Option<NodeId> {
+        let mut best: Option<(Term, NodeId)> = None;
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Some(x) = &n.node {
+                if x.is_leader() && best.map_or(true, |(t, _)| x.term() > t) {
+                    best = Some((x.term(), i as NodeId));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    fn isolate(&mut self, pick: NodeId) {
+        self.log(|| format!("ISOLATE node {}", pick));
+        for other in 0..self.nodes.len() as NodeId {
+            if other != pick {
+                self.blocked.insert((pick, other));
+                self.blocked.insert((other, pick));
+            }
+        }
+    }
+
+    fn inject_fault(&mut self) {
+        if self.fig8.is_some() {
+            return; // let the scenario play out undisturbed
+        }
+        if self.rng.chance(100_000) {
+            if let Some(a) = self.current_leader() {
+                let a_term = self.nodes[a as usize].node.as_ref().map(|n| n.term()).unwrap_or(0);
+                self.fig8 = Some(Fig8 { a, a_term, b: None, b_term: 0, stage: 1 });
+                self.log(|| format!("SCENARIO fig8: cut off leader {}", a));
+                self.isolate(a);
+                return;
+            }
+        }
+        let n = self.nodes.len() as u64;
+        let mut pick = self.rng.below(n) as NodeId;
+        if self.rng.chance(500_000) {
+            if let Some(l) = self.current_leader() {
+                pick = l; // half the faults go for the Peacekeeper
+            }
+        }
+        // Targeted combination: crash a follower, then cut off the Peacekeeper
+        // while that follower is still recovering.
+        if self.rng.chance(150_000) {
+            let leader = self.current_leader();
+            let followers: Vec<NodeId> = (0..n as NodeId).filter(|i| self.alive(*i) && Some(*i) != leader).collect();
+            let allowed = self.cfg.mode == Mode::Chaos || self.impaired_count() == 0;
+            if allowed && !followers.is_empty() {
+                let f = followers[self.rng.below(followers.len() as u64) as usize];
+                self.crash(f);
+                let at = self.now + self.rng.between(1_000, 300_000);
+                self.schedule(at, Event::IsolateLeader);
+                return;
+            }
+        }
+        // Targeted: the amnesia scenario. Follower B falls behind, follower A
+        // acks writes it holds only in memory and crashes, then the
+        // Peacekeeper is cut off. A must not help elect B over writes A forgot.
+        if self.rng.chance(150_000) {
+            if let Some(l) = self.current_leader() {
+                let fs: Vec<NodeId> = (0..n as NodeId)
+                    .filter(|i| *i != l && self.alive(*i) && self.members[*i as usize].1 == NodeKind::Data)
+                    .collect();
+                let others: Vec<NodeId> = (0..n as NodeId).filter(|i| *i != l && self.alive(*i)).collect();
+                if !fs.is_empty() && others.len() >= 2 {
+                    let a = fs[self.rng.below(fs.len() as u64) as usize];
+                    let bs: Vec<NodeId> = others.into_iter().filter(|i| *i != a).collect();
+                    let b = bs[self.rng.below(bs.len() as u64) as usize];
+                    self.log(|| format!("SCENARIO amnesia: leader {} behind {} crash {}", l, b, a));
+                    self.blocked.insert((l, b));
+                    self.nodes[a as usize].slow_disk_until = self.now + 400_000;
+                    let crash_at = self.now + self.rng.between(5_000, 60_000);
+                    self.schedule(crash_at, Event::Crash { node: a });
+                    let iso_at = crash_at + self.rng.between(1_000, 100_000);
+                    self.schedule(iso_at, Event::IsolateLeader);
+                    return;
+                }
+            }
+        }
+        match self.rng.below(107) {
+            0..=19 => {
+                let allowed = match self.cfg.mode {
+                    Mode::SingleFault => self.impaired_count() == 0,
+                    Mode::Chaos => true,
+                };
+                if allowed {
+                    self.crash(pick);
+                }
+            }
+            20..=39 => {
+                let crashed: Vec<NodeId> =
+                    (0..n as NodeId).filter(|i| !self.alive(*i)).collect();
+                if !crashed.is_empty() {
+                    let c = crashed[self.rng.below(crashed.len() as u64) as usize];
+                    self.restart(c);
+                }
+            }
+            40..=54 => self.isolate(pick),
+            55..=64 => {
+                let other = self.rng.below(n) as NodeId;
+                if other != pick {
+                    self.log(|| format!("BLOCK {} -> {}", pick, other));
+                    self.blocked.insert((pick, other));
+                }
+            }
+            65..=79 => {
+                self.log(|| "HEAL network".to_string());
+                self.blocked.clear();
+            }
+            80..=87 => {
+                let levels = [0, 0, 10_000, 100_000, 300_000];
+                self.drop_ppm = levels[self.rng.below(levels.len() as u64) as usize];
+                self.dup_ppm = levels[self.rng.below(levels.len() as u64) as usize];
+                let (d, u) = (self.drop_ppm, self.dup_ppm);
+                self.log(|| format!("NET drop={}ppm dup={}ppm", d, u));
+            }
+            88..=94 => {
+                let until = self.now + self.rng.between(50_000, 500_000);
+                self.nodes[pick as usize].slow_disk_until = until;
+                self.log(|| format!("SLOW DISK node {} until {}", pick, until));
+            }
+            95..=101 => {
+                let allowed = match self.cfg.mode {
+                    Mode::SingleFault => self.impaired_count() == 0,
+                    Mode::Chaos => true,
+                };
+                if allowed && self.alive(pick) {
+                    let until = self.now + self.rng.between(50_000, 600_000);
+                    self.nodes[pick as usize].stalled_until = until;
+                    self.log(|| format!("STALL node {} until {}", pick, until));
+                }
+            }
+            _ => {
+                if self.cfg.mode == Mode::Chaos {
+                    self.log(|| "POWER CUT: every node".to_string());
+                    for i in 0..n as NodeId {
+                        self.crash(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn heal(&mut self) {
+        self.log(|| "=== HEAL: faults off, network healed, every node restarting".to_string());
+        self.faults_on = false;
+        self.fig8 = None;
+        self.blocked.clear();
+        self.drop_ppm = 0;
+        self.dup_ppm = 0;
+        for n in &mut self.nodes {
+            n.slow_disk_until = 0;
+            n.stalled_until = 0;
+        }
+        for i in 0..self.nodes.len() as NodeId {
+            if !self.alive(i) {
+                self.restart(i);
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- final checks
+
+    fn final_checks(&mut self) {
+        let now = self.now;
+        // Liveness: once healed, the group must confirm writes again within 3 s
+        // (or 60% of a shorter heal phase).
+        let window = 3_000_000.min(self.cfg.heal_time * 6 / 10);
+        if self.last_progress < self.heal_at + window || self.last_progress == 0 {
+            let lp = self.last_progress;
+            self.checker.fail(now, format!("LIVENESS: no confirmed write in the last part of the heal phase (last at {})", lp));
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            match &n.node {
+                None => self.checker.violations.push(format!("node {} still down at the end", i)),
+                Some(x) if x.is_recovering() => {
+                    self.checker.violations.push(format!("node {} still recovering at the end", i))
+                }
+                _ => {}
+            }
+        }
+        // Every data node's engine must agree on the common prefix.
+        let data = self.data_nodes();
+        for w in data.windows(2) {
+            let (a, b) = (&self.nodes[w[0] as usize].applied, &self.nodes[w[1] as usize].applied);
+            let common = a.len().min(b.len());
+            if let Some(i) = (0..common).find(|&i| a[i] != b[i]) {
+                self.checker.violations.push(format!(
+                    "DIVERGENCE: nodes {} and {} applied different entries at index {}", w[0], w[1], i + 1));
+            }
+        }
+        // Every strictly acked write must be in the longest applied log.
+        let longest = data.iter().map(|d| &self.nodes[*d as usize].applied).max_by_key(|a| a.len()).cloned().unwrap_or_default();
+        let strict: Vec<(Index, checker::Acked)> = self
+            .checker
+            .acked
+            .iter()
+            .filter(|(_, a)| match a.level {
+                Durability::Instant => true,
+                Durability::Default => self.cfg.mode == Mode::SingleFault,
+                Durability::Fast => false,
+            })
+            .map(|(i, a)| (*i, a.clone()))
+            .collect();
+        for (i, a) in strict {
+            match longest.get(i as usize - 1) {
+                Some(&(_, c)) if c == a.checksum => {}
+                Some(_) => self.checker.violations.push(format!("LOST {:?} WRITE req {} at index {}: replaced", a.level, a.req, i)),
+                None => self.checker.violations.push(format!("LOST {:?} WRITE req {} at index {}: missing (longest applied {})", a.level, a.req, i, longest.len())),
+            }
+        }
+    }
+}
+
+/// Run one seed, turning a panic in the core (an internal invariant) into a
+/// reported violation.
+pub fn run_seed(cfg: SimConfig) -> Report {
+    let seed = cfg.seed;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Sim::new(cfg).run())) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Report { seed, violations: vec![format!("PANIC: {}", msg)], stats: Stats::default(), trace_hash: 0, timeline: None }
+        }
+    }
+}
+
+/// Escape a string for a JSON string literal.
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}

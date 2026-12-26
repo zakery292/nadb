@@ -1,0 +1,31 @@
+#!/bin/bash
+# Mutation check: each planted bug must be caught by some seed.
+cd "$(dirname "$0")/.."; source ~/.cargo/env 2>/dev/null || true
+N=${N:-30}
+GOOD=$(mktemp)
+cp crates/nadb-core/src/node.rs $GOOD
+try() {
+  python3 -c "import sys;p='crates/nadb-core/src/node.rs';s=open(p).read();assert sys.argv[1] in s;open(p,'w').write(s.replace(sys.argv[1],sys.argv[2],1))" "$2" "$3" || { echo "$1: PATTERN MISSING"; return; }
+  cargo build --release -q 2>&1 | grep -E "^error" -A5
+  caught=0; first=""; for s in $(seq 1 $N); do if timeout 15 ./target/release/nadb-sim --seed $s "${@:4}" 2>/dev/null | grep -q FAILED; then caught=$((caught+1)); [ -z "$first" ] && first=$s; fi; done
+  echo "MUTANT [$1]: caught in $caught/$N seeds (first $first)"
+  cp $GOOD crates/nadb-core/src/node.rs
+}
+try "default acks after leader memory only" "count(&received, i, false) >= maj" "count(&received, i, false) >= 1"
+try "witness gets unflushed entries" "            self.flushed
+        } else {
+            self.last_index()" "            self.last_index()
+        } else {
+            self.last_index()"
+try "instant ignores disk" "count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1" "count(&received, i, false) >= maj" --mode chaos
+try "vote ignores log freshness" "
+            && self.up_to_date(last_term, last_index)" ""
+try "recovering node may vote (3d)" "self.recovery.is_none()
+            && self.up_to_date" "self.up_to_date" --topology 3d
+try "recovering node may vote (4d1w)" "self.recovery.is_none()
+            && self.up_to_date" "self.up_to_date" --topology 4d1w
+try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
+                if self.kind == NodeKind::Data && self.now >= self.election_due {"
+try "no current-term commit rule (3d)" "if self.log[i as usize - 1].term == self.term && default_ok(i)" "if default_ok(i)" --topology 3d
+try "no current-term commit rule (4d1w)" "if self.log[i as usize - 1].term == self.term && default_ok(i)" "if default_ok(i)" --topology 4d1w
+cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored

@@ -1,0 +1,51 @@
+# 02 — The write path: buffer, Peacekeeper, durability levels
+
+Status: DRAFT 1, 2026-12-26. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
+
+## 1. Shape
+
+- A cluster (we call it a **group**) has one **Peacekeeper** (the leader), which puts every write in order.
+- Every write becomes an entry in the **buffer**: an ordered, append-only list. Each entry has a position, the term of the Peacekeeper that wrote it, a checksum, and the **row changes** the write produced (never the SQL text: `NOW()`, `UUID()` and AUTO_INCREMENT are evaluated once, by the Peacekeeper).
+- The Peacekeeper streams the buffer to every other node. Each node holds it in memory, writes it to its own disk in the background (that disk copy is the write-ahead log), and applies it to its storage engine.
+- Every node reports three positions: **received** (in memory), **flushed** (on disk) and **applied** (in the engine). The Peacekeeper always knows how far every node has got.
+
+## 2. Durability levels (chosen per write)
+
+| Level | The client is told "success" when | Survives | Rough cost on a LAN |
+|---|---|---|---|
+| `fast` | The Peacekeeper has it in memory | Nothing. If the Peacekeeper dies, the write may be gone | ~0.05 ms |
+| **default** | A majority of voters have **received** it (in memory) | Any one node dying | ~0.3 ms (one round trip) |
+| `--instant` | A majority of voters have **flushed** it to disk | A power cut across the whole site | ~1–5 ms (round trip + one shared fsync) |
+
+Rules:
+
+- **The order never changes.** `--instant` skips the *wait*, not the queue: it waits until everything up to and including its position is flushed on a majority. One fsync covers every entry queued behind it (group commit), so this stays cheap under load.
+- **No silent downgrade.** If a majority cannot be reached, default and `--instant` writes stall and then fail with a clear error. They never quietly become `fast` (flaw L1 in doc 01).
+- **Degraded mode.** When an ack counts on a node that holds no data (a witness, doc 03), only one data node really holds the write. In that state the default level is automatically raised to `flushed` on the remaining data node, so a confirmed write is never in only one machine's memory. Every write reports which state it committed in.
+- A connection or session can set its level once (`SET nadb_durability = instant`) or per statement.
+
+## 3. Peacekeeper election (correction 4)
+
+- Only a majority of voters can elect a Peacekeeper. Each election increases the **term**.
+- Every entry and every message carries the term, so a node refuses anything from an older term. An old Peacekeeper cut off by a network split can still *accept* writes into its buffer, but it can never get them acknowledged by a majority, so no client is ever told "success" for them, and they are thrown away when it rejoins.
+- **Lease.** The Peacekeeper holds a time-limited lease, renewed by majority heartbeats. It stops serving fresh reads the moment the lease could have expired. Leases use monotonic clocks plus a margin for clock drift (tested in T1 and T3).
+- Voters can have a **priority**, so the Peacekeeper role prefers nodes close to the writers. This is placement, not regions: the operator sets it.
+
+## 4. Reads (correction 6)
+
+- A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
+- A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
+- Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
+
+## 5. Recovery
+
+- A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
+- If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
+- A node whose log has entries from a dead term that never committed truncates them back to the point where its log agrees with the Peacekeeper's.
+
+## 6. Still to design
+
+- Snapshot and compaction format (it ties into the storage engine)
+- Membership changes (adding and removing nodes with joint consensus or one-at-a-time)
+- Batching and pipelining limits, and back-pressure when a node falls far behind
+- The TLA+ spec of all of the above (T7)
