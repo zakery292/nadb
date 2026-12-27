@@ -694,9 +694,22 @@ impl Store {
                     self.schedule();
                     return Ok(());
                 }
-                self.l0.retain(|t| !input_ids.contains(&t.id));
+                // The inputs leave the levels here, but are freed on another
+                // thread: a big table's block index and bloom filter are
+                // hundreds of thousands of allocations, and freeing them held
+                // a follower's event loop for up to 301 ms in an 8 M-row load.
+                let mut gone: Vec<Arc<Table>> = Vec::new();
+                let mut take = |v: &mut Vec<Arc<Table>>| {
+                    let (out, keep): (Vec<_>, Vec<_>) = std::mem::take(v).into_iter().partition(|t| input_ids.contains(&t.id));
+                    gone.extend(out);
+                    *v = keep;
+                };
+                take(&mut self.l0);
                 for lv in self.levels.iter_mut() {
-                    lv.retain(|t| !input_ids.contains(&t.id));
+                    take(lv);
+                }
+                if !gone.is_empty() {
+                    std::thread::spawn(move || drop(gone));
                 }
                 let dst = &mut self.levels[target - 1];
                 dst.extend(tables.into_iter().map(Arc::new));
