@@ -124,6 +124,13 @@ struct Source {
     short: String,
     left: bool,
     on: Option<Expr>,
+    /// Joins in brackets that start here, outermost first.
+    groups: Vec<JoinGroup>,
+    /// It may come back as NULLs: LEFT JOINed, itself or in a group.
+    outer: bool,
+    /// The ON conditions of the groups it is in that all its rows must meet:
+    /// they narrow the read (and are checked when the group is complete).
+    narrow: Vec<Expr>,
     /// The columns the statement reads, when known: the rest of a row is
     /// not decoded (and reads as NULL).
     need: Option<Vec<bool>>,
@@ -157,12 +164,28 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             (db, full)
         };
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
-        out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on, need: None });
+        out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
         Ok(())
     };
     add(sel_from, false, None)?;
     for j in joins {
         add(&j.table, j.kind == JoinKind::Left, j.on.clone())?;
+    }
+    for (at, g) in joins.iter().enumerate().flat_map(|(i, j)| j.groups.iter().map(move |g| (i + 1, g))) {
+        out[at].groups.push(g.clone());
+        let mut on = Vec::new();
+        g.on.iter().for_each(|e| conjuncts(e, &mut on));
+        for x in &mut out[at..at + g.len] {
+            if g.left {
+                // (Outer groups come first: what they asked of this table
+                // no longer holds for all its rows.)
+                x.outer = true;
+                x.narrow.clear();
+            }
+            if !x.left {
+                x.narrow.extend(on.iter().cloned());
+            }
+        }
     }
     Ok(Sources { list: out, found: Vec::new().into() })
 }
@@ -1208,80 +1231,117 @@ fn join_rows(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx,
     let at_level: Vec<Option<usize>> = filter
         .iter()
         .map(|c| match refs(c, sources) {
-            Some(r) if r.iter().all(|&x| !sources[x].left) => Some(r.into_iter().max().unwrap_or(0)),
+            Some(r) if r.iter().all(|&x| !sources[x].outer) => Some(r.into_iter().max().unwrap_or(0)),
             _ => None,
         })
         .collect();
     let mut row: Row = vec![None; sources.len()];
-    level(0, sources, filter, &at_level, rd, ctx, &mut row, emit).map(|_| ())
+    Joins { sources, filter, at_level: &at_level, rd }
+        .run(0, 0, sources.len(), &mut row, ctx, &mut |row, ctx| {
+            // Last, the conditions not checked on the way (on LEFT JOINed tables).
+            for (c, l) in filter.iter().zip(&at_level) {
+                if l.is_none() && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                    return Ok(true);
+                }
+            }
+            emit(row)
+        })
+        .map(|_| ())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn level(j: usize, sources: &Sources, filter: &[Expr], at_level: &[Option<usize>], rd: &dyn Reader, ctx: &mut Ctx, row: &mut Row, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<bool, String> {
-    if j == sources.len() {
-        // Last, the conditions not checked on the way (on LEFT JOINed tables).
-        for (c, l) in filter.iter().zip(at_level) {
-            if l.is_none() && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
-                return Ok(true);
-            }
+/// Nested loops over the tables of a FROM.
+struct Joins<'a> {
+    sources: &'a Sources,
+    filter: &'a [Expr],
+    at_level: &'a [Option<usize>],
+    rd: &'a dyn Reader,
+}
+
+/// Goes on with a row that has some more tables bound; false stops it all.
+type Then<'a> = &'a mut dyn FnMut(&mut Row, &mut Ctx) -> Result<bool, String>;
+
+impl Joins<'_> {
+    /// Bind tables j.. up to `stop` in every way that matches, and call
+    /// `then` for each. `opened`: the groups starting at j already entered.
+    fn run(&self, j: usize, opened: usize, stop: usize, row: &mut Row, ctx: &mut Ctx, then: Then) -> Result<bool, String> {
+        if j == stop {
+            return then(row, ctx);
         }
-        return emit(row);
-    }
-    let src = &sources[j];
-    let mut conds: Vec<Expr> = Vec::new();
-    if let Some(on) = &src.on {
-        conjuncts(on, &mut conds);
-    }
-    let on_conds = conds.clone();
-    if !src.left {
-        conds.extend(filter.iter().cloned());
-    }
-    let plan = plan_for(src, j, &conds, sources, row, ctx);
-    let mut matched = false;
-    let mut keep_going = true;
-    let mut err = None;
-    let here: Vec<&Expr> = on_conds.iter().chain(filter.iter().zip(at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect();
-    let (pick, tested) = Pick::new(j, here.iter().copied(), sources, ctx);
-    scan_rows(&src.def, plan.as_ref(), &pick, rd, &mut |_, vals| {
-        row[j] = Some(vals);
-        let ok = (|| -> Result<bool, String> {
-            for c in &here[tested..] {
-                if !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
-                    return Ok(false);
+        let sources = self.sources;
+        let src = &sources[j];
+        if let Some(g) = src.groups.get(opened) {
+            let end = j + g.len;
+            let mut matched = false;
+            let go = self.run(j, opened + 1, end, row, ctx, &mut |row, ctx| {
+                if let Some(on) = &g.on {
+                    if !truthy(&eval(on, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                        return Ok(true);
+                    }
                 }
-            }
-            Ok(true)
-        })();
-        match ok {
-            Ok(true) => {
                 matched = true;
-                match level(j + 1, sources, filter, at_level, rd, ctx, row, emit) {
-                    Ok(go) => {
-                        keep_going = go;
-                        Ok(go)
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                        Ok(false)
+                self.run(end, 0, stop, row, ctx, then)
+            })?;
+            if go && !matched && g.left {
+                // The whole group NULL-extended.
+                row[j..end].fill(None);
+                return self.run(end, 0, stop, row, ctx, then);
+            }
+            return Ok(go);
+        }
+        let mut conds: Vec<Expr> = Vec::new();
+        if let Some(on) = &src.on {
+            conjuncts(on, &mut conds);
+        }
+        let on_conds = conds.clone();
+        conds.extend(src.narrow.iter().cloned());
+        if !src.outer {
+            conds.extend(self.filter.iter().cloned());
+        }
+        let plan = plan_for(src, j, &conds, sources, row, ctx);
+        let mut matched = false;
+        let mut keep_going = true;
+        let mut err = None;
+        let here: Vec<&Expr> = on_conds.iter().chain(self.filter.iter().zip(self.at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect();
+        let (pick, tested) = Pick::new(j, here.iter().copied(), sources, ctx);
+        scan_rows(&src.def, plan.as_ref(), &pick, self.rd, &mut |_, vals| {
+            row[j] = Some(vals);
+            let ok = (|| -> Result<bool, String> {
+                for c in &here[tested..] {
+                    if !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                        return Ok(false);
                     }
                 }
+                Ok(true)
+            })();
+            let go = match ok {
+                Ok(true) => {
+                    matched = true;
+                    self.run(j + 1, 0, stop, row, ctx, then)
+                }
+                Ok(false) => return Ok(true),
+                Err(e) => Err(e),
+            };
+            match go {
+                Ok(go) => {
+                    keep_going = go;
+                    Ok(go)
+                }
+                Err(e) => {
+                    err = Some(e);
+                    Ok(false)
+                }
             }
-            Ok(false) => Ok(true),
-            Err(e) => {
-                err = Some(e);
-                Ok(false)
-            }
+        })?;
+        if let Some(e) = err {
+            return Err(e);
         }
-    })?;
-    if let Some(e) = err {
-        return Err(e);
+        row[j] = None;
+        if keep_going && !matched && src.left {
+            // NULL-extended row.
+            return self.run(j + 1, 0, stop, row, ctx, then);
+        }
+        Ok(keep_going)
     }
-    row[j] = None;
-    if keep_going && !matched && src.left {
-        // NULL-extended row.
-        return level(j + 1, sources, filter, at_level, rd, ctx, row, emit);
-    }
-    Ok(keep_going)
 }
 
 fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
@@ -1361,7 +1421,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
         }
     }
     for j in b.joins.iter_mut() {
-        j.on = j.on.as_ref().map(&mut fix);
+        j.ons_mut().for_each(|e| *e = fix(e));
     }
     b.filter = b.filter.as_ref().map(&mut fix);
     b.group_by = b.group_by.iter().map(&mut fix).collect();
@@ -1442,7 +1502,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
             look(e);
         }
     }
-    sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().filter_map(|j| j.on.as_ref())).for_each(&mut look);
+    sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())).for_each(&mut look);
     found
 }
 
@@ -1716,7 +1776,7 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
             tables_of_expr(e, out);
         }
     }
-    for e in sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().filter_map(|j| j.on.as_ref())) {
+    for e in sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())) {
         tables_of_expr(e, out);
     }
     for (_, m) in &sel.union {
@@ -1793,7 +1853,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     any = true;
                     for c in &src.def.columns {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.left });
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -1807,7 +1867,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.left }
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer }
                     }
                     // Titled as written, before session values were put in.
                     _ => Column::computed(match written {
@@ -1828,7 +1888,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
     let mut plain = true; // columns, values, operators and aggregates only
     let mut subquery = false;
-    let clauses = sources.iter().filter_map(|x| x.on.as_ref()).chain(&sel.filter).map(|e| (e, false));
+    let clauses = sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))).chain(&sel.filter).map(|e| (e, false));
     let clauses = clauses.chain(exprs.iter().map(|e| (e, false))).chain(sel.group_by.iter().chain(&sel.having).chain(sel.order_by.iter().map(|(e, _)| e)).map(|e| (e, true)));
     for (e, aliases) in clauses {
         let mut unknown = None;
@@ -2976,6 +3036,24 @@ mod tests {
         );
         assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE p.id IS NULL ORDER BY u.name"), vec![vec!["Cy"], vec!["Di"]]);
         assert_eq!(q(&db, "SELECT users.name, posts.title FROM users, posts WHERE posts.user_id = users.id AND posts.score > 2 ORDER BY 2"), vec![vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    #[test]
+    fn joins_in_brackets_match_or_miss_as_one() {
+        let db = setup();
+        // Bob's post p3 exists but its author row does not pass the inner ON,
+        // so both tables of the group are NULL (flat LEFT JOINs would keep p3).
+        let sql = "SELECT u.name, p.title, w.name FROM users u LEFT JOIN (posts p JOIN users w ON w.id = p.user_id AND w.name = 'Ann') ON p.user_id = u.id ORDER BY u.id, p.id";
+        assert_eq!(q(&db, sql), vec![vec!["Ann", "p1", "Ann"], vec!["Ann", "p2", "Ann"], vec!["Bob", "NULL", "NULL"], vec!["Cy", "NULL", "NULL"], vec!["Di", "NULL", "NULL"]]);
+        assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN (posts p JOIN users w ON w.id = p.user_id) ON p.user_id = u.id WHERE w.id IS NULL ORDER BY u.id"), vec![vec!["Cy"], vec!["Di"]]);
+        assert_eq!(q(&db, "SELECT u.name, p.title FROM users u JOIN (posts p LEFT JOIN users w ON w.id = 99) ON p.user_id = u.id ORDER BY p.id"), vec![vec!["Ann", "p1"], vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    #[test]
+    fn like_on_long_text_does_not_recurse() {
+        let db = setup();
+        let long = "a".repeat(200_000);
+        assert_eq!(q(&db, &format!("SELECT '{}' LIKE '%a%b', '{}b' LIKE '%a%b', 'a%c' LIKE 'a\\%_', 'abc' LIKE 'a\\%_', '' LIKE '%'", long, long)), vec![vec!["0", "1", "1", "0", "1"]]);
     }
 
     #[test]

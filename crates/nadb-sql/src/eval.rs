@@ -310,16 +310,33 @@ fn like(text: &str, pat: &str, exact: bool) -> bool {
     let f = |s: &str| if exact { s.to_string() } else { fold(s) };
     let t: Vec<char> = f(text).chars().collect();
     let p: Vec<char> = f(pat).chars().collect();
-    fn m(t: &[char], p: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('%') => (0..=t.len()).any(|i| m(&t[i..], &p[1..])),
-            Some('_') => !t.is_empty() && m(&t[1..], &p[1..]),
-            Some('\\') if p.len() > 1 => !t.is_empty() && t[0] == p[1] && m(&t[1..], &p[2..]),
-            Some(c) => !t.is_empty() && t[0] == *c && m(&t[1..], &p[1..]),
+    // A loop, not recursion: a text can be megabytes long. On a mismatch
+    // only the last % takes one more character (an earlier one never needs to).
+    let (mut i, mut j, mut any) = (0, 0, None);
+    loop {
+        if p.get(j) == Some(&'%') {
+            j += 1;
+            any = Some((i, j));
+            continue;
+        }
+        if i == t.len() {
+            return j == p.len();
+        }
+        let used = match p.get(j) {
+            Some('_') => 1,
+            Some('\\') if j + 1 < p.len() => 2 * usize::from(t[i] == p[j + 1]),
+            Some(c) => usize::from(t[i] == *c),
+            None => 0,
+        };
+        if used > 0 {
+            (i, j) = (i + 1, j + used);
+        } else if let Some((from, after)) = any {
+            any = Some((from + 1, after));
+            (i, j) = (from + 1, after);
+        } else {
+            return false;
         }
     }
-    m(&t, &p)
 }
 
 /// Runs a subquery for `eval`: (select, the outer row, exists-only) ->

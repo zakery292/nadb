@@ -207,6 +207,28 @@ check('mysql2', 'information_schema.TABLES lookup', async ({ c }) => {
   return rows.length;
 }, eq(1));
 
+check('mysql2', 'the statements around the rows of a mysqldump file', async ({ c }) => {
+  await c.query('/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */');
+  await c.query('DROP TABLE IF EXISTS m_dump');
+  await c.query('CREATE TABLE m_dump (id INT PRIMARY KEY)');
+  await c.query('LOCK TABLES `m_dump` WRITE');
+  await c.query('/*!40000 ALTER TABLE `m_dump` DISABLE KEYS */');
+  await c.query('INSERT INTO `m_dump` VALUES (1),(2)');
+  await c.query('/*!40000 ALTER TABLE `m_dump` ENABLE KEYS */');
+  await c.query('UNLOCK TABLES');
+  await c.query('/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */');
+  const [r] = await c.query('SELECT COUNT(*) AS n, @@foreign_key_checks AS fk FROM m_dump');
+  return [Number(r[0].n), Number(r[0].fk)];
+}, eq([2, 1]));
+
+check('mysql2', 'LEFT JOIN of joins in brackets', async ({ c }) => {
+  await c.query('DROP TABLE IF EXISTS m_ga'); await c.query('DROP TABLE IF EXISTS m_gb'); await c.query('DROP TABLE IF EXISTS m_gc');
+  await c.query('CREATE TABLE m_ga (id INT PRIMARY KEY)'); await c.query('CREATE TABLE m_gb (id INT PRIMARY KEY, a INT)'); await c.query('CREATE TABLE m_gc (id INT PRIMARY KEY, b INT)');
+  await c.query('INSERT INTO m_ga VALUES (1),(2)'); await c.query('INSERT INTO m_gb VALUES (1,1),(2,2)'); await c.query('INSERT INTO m_gc VALUES (1,1)');
+  const [r] = await c.query('SELECT m_ga.id AS a, m_gb.id AS b, m_gc.id AS c FROM m_ga LEFT JOIN (m_gb INNER JOIN m_gc ON m_gc.b = m_gb.id) ON m_gb.a = m_ga.id ORDER BY m_ga.id');
+  return r.map((x) => [x.a, x.b, x.c]);
+}, eq([[1, 1, 1], [2, null, null]]));
+
 // ---------- Sequelize ----------
 let User, Post;
 check('sequelize', 'authenticate()', async ({ s }) => { await s.authenticate(); return true; }, eq(true));

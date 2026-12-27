@@ -689,6 +689,12 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
+    if d.contains("the statement is nested too deeply") {
+        return (1436, "HY000");
+    }
+    if d.contains("too many tables; a join") {
+        return (1116, "HY000");
+    }
     match kind {
         "syntax" => (1064, "42000"),
         "busy" => (1040, "08004"),
@@ -773,6 +779,8 @@ struct Conn {
     last_insert_id: u64,
     in_tx: bool,
     autocommit: bool,
+    /// User variables holding a saved setting (see `session_sets`).
+    saved: HashMap<String, bool>,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
@@ -895,6 +903,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     last_insert_id: 0,
                     in_tx: false,
                     autocommit: true,
+                    saved: HashMap::new(),
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
@@ -1468,6 +1477,7 @@ impl Conn {
                     self.sql.nofk = false;
                     self.in_tx = false;
                     self.autocommit = true;
+                    self.saved.clear();
                     self.last_insert_id = 0;
                     self.stmts.clear();
                     self.ok(0, 0, false, "");
@@ -1729,7 +1739,8 @@ impl Conn {
                 // substring test let SET @note='autocommit=1' commit and
                 // '...foreign_key_checks=0' switch the checks off, while
                 // autocommit=FALSE was ignored).
-                let sets = match session_sets(sql) {
+                let now = [("autocommit", self.autocommit), ("foreign_key_checks", !self.sql.nofk)];
+                let sets = match session_sets(sql, now, &mut self.saved) {
                     Ok(s) => s,
                     Err(e) => {
                         self.err(1231, "42000", &e);
@@ -1798,7 +1809,9 @@ impl Conn {
             Ok(Some(Stmt::Other(w))) => {
                 let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
                 let w = w.as_str();
-                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
+                // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
+                // every table in a mysqldump file.)
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && crate::restore::harmless(w, sql)) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
                     // Databases exist as soon as a table names them; locks
                     // and savepoints have nothing to hold without transactions.
                     self.ok(0, 0, more, "");
@@ -2115,7 +2128,10 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
 /// (autocommit, foreign_key_checks), as (name, on). User variables,
 /// GLOBAL scope names and other settings are passed over; a value that is
 /// not a boolean for one of the kept ones is an error (1231, as MySQL).
-fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
+/// `SET @old = @@foreign_key_checks` is remembered in `saved` so that
+/// `SET foreign_key_checks = @old` can put it back: every mysqldump file
+/// starts with the one and ends with the other. `now`: the values before.
+fn session_sets(sql: &str, mut now: [(&str, bool); 2], saved: &mut HashMap<String, bool>) -> Result<Vec<(String, bool)>, String> {
     use nadb_sql::lexer::Tok;
     let toks = nadb_sql::lexer::tokenize(sql).map_err(|e| e.msg)?;
     let toks: Vec<&Tok> = toks.iter().map(|t| &t.tok).filter(|t| !matches!(t, Tok::End)).collect();
@@ -2159,7 +2175,21 @@ fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
                 None => r.to_string(),
             }
         } else if lower.starts_with('@') {
-            continue; // a user variable
+            // A user variable: kept only when it holds one of the settings.
+            let from: Vec<&Tok> = it.collect();
+            let value = match from[..] {
+                [Tok::Sym("=" | ":="), Tok::Word(w)] => {
+                    let w = w.to_ascii_lowercase();
+                    let w = w.strip_prefix("@@").map(|w| w.strip_prefix("session.").unwrap_or(w));
+                    now.iter().find(|(n, _)| w == Some(*n)).map(|(_, on)| *on)
+                }
+                _ => None,
+            };
+            saved.remove(&lower);
+            if let Some(on) = value.filter(|_| saved.len() < 64) {
+                saved.insert(lower, on);
+            }
+            continue;
         } else {
             lower
         };
@@ -2177,10 +2207,14 @@ fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
         let on = match v.as_str() {
             "1" | "ON" | "TRUE" | "DEFAULT" => true,
             "0" | "OFF" | "FALSE" => false,
+            _ if saved.contains_key(&v.to_ascii_lowercase()) => saved[&v.to_ascii_lowercase()],
             _ => return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v)),
         };
         if it.next().is_some() {
             return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v));
+        }
+        for n in now.iter_mut().filter(|n| n.0 == name) {
+            n.1 = on; // a later part of the statement reads the new value
         }
         out.push((name, on));
     }
@@ -2189,7 +2223,28 @@ fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
 
 #[cfg(test)]
 mod session_set_tests {
-    use super::session_sets;
+    use std::collections::HashMap;
+
+    const ON: [(&str, bool); 2] = [("autocommit", true), ("foreign_key_checks", true)];
+
+    fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
+        super::session_sets(sql, ON, &mut HashMap::new())
+    }
+
+    #[test]
+    fn a_dump_puts_the_foreign_key_setting_back() {
+        for before in [true, false] {
+            let now = [("autocommit", true), ("foreign_key_checks", before)];
+            let mut saved = HashMap::new();
+            let sets = super::session_sets("/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */", now, &mut saved).unwrap();
+            assert_eq!(sets, vec![("foreign_key_checks".into(), false)]);
+            let sets = super::session_sets("/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */", [ON[0], ("foreign_key_checks", false)], &mut saved).unwrap();
+            assert_eq!(sets, vec![("foreign_key_checks".into(), before)]);
+            // Overwritten with something else, or never set: refused.
+            assert!(super::session_sets("SET @old_foreign_key_checks = 'x'", ON, &mut saved).unwrap().is_empty());
+            assert!(super::session_sets("SET foreign_key_checks = @old_foreign_key_checks", ON, &mut saved).is_err());
+        }
+    }
 
     #[test]
     fn set_reads_assignments_not_substrings() {

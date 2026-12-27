@@ -329,6 +329,28 @@ pub struct Join {
     pub kind: JoinKind,
     pub table: TableRef,
     pub on: Option<Expr>,
+    /// Bracketed joins that start at this table, outermost first.
+    pub groups: Vec<JoinGroup>,
+}
+
+/// `[LEFT] JOIN (b JOIN c ON ...) ON on`: the next `len` tables, from the
+/// one that holds this, join as one; LEFT makes all of them NULL when no
+/// combination matches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinGroup {
+    pub len: usize,
+    pub left: bool,
+    pub on: Option<Expr>,
+}
+
+impl Join {
+    /// Every ON condition written at this table.
+    pub fn ons(&self) -> impl Iterator<Item = &Expr> {
+        self.on.iter().chain(self.groups.iter().filter_map(|g| g.on.as_ref()))
+    }
+    pub fn ons_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.on.iter_mut().chain(self.groups.iter_mut().filter_map(|g| g.on.as_mut()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

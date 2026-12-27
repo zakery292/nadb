@@ -19,7 +19,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
-| Session | `USE`, `SET` (assignments read token by token: `autocommit` and `foreign_key_checks` take 0/1/ON/OFF/TRUE/FALSE/DEFAULT and are kept per connection, other values are 1231; user variables, `GLOBAL` and other settings are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (`@@autocommit`, `@@foreign_key_checks` with its own values) |
+| Session | `USE`, `SET` (assignments read token by token: `autocommit` and `foreign_key_checks` take 0/1/ON/OFF/TRUE/FALSE/DEFAULT and are kept per connection, other values are 1231; a user variable set from one of those two (`SET @old = @@foreign_key_checks`) can put it back, which mysqldump files do; other user variables, `GLOBAL` and other settings are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (`@@autocommit`, `@@foreign_key_checks` with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1` |
 | Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
 | Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside (as MySQL without LATERAL); duplicate names 1060, no alias 1064 |
@@ -227,6 +227,9 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
   renaming or dropping a column a check or generated column names; adding
   an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
+- `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and
+  does nothing.
+- `USING` after joins in brackets (write it as `ON`).
 - Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

@@ -43,6 +43,21 @@ use std::time::{Duration, Instant};
 use cluster::Member;
 
 fn main() {
+    // Statements are parsed, run and dropped by recursion, up to the depth
+    // the parser allows (nadb-sql parser.rs MAX_DEPTH, MAX_HEIGHT). The
+    // default 2 MiB is not enough for that and overflowing a stack ends the
+    // process, so every thread gets 32 MiB (address space; only what is
+    // touched is memory), this one included.
+    std::env::set_var("RUST_MIN_STACK", STACK.to_string());
+    let main = std::thread::Builder::new().name("main".into()).stack_size(STACK).spawn(real_main).expect("start the main thread");
+    if main.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+const STACK: usize = 32 << 20;
+
+fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).

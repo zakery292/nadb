@@ -29,6 +29,30 @@ pub struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
     p: usize,
+    /// Brackets, subqueries and prefix operators open around this point.
+    depth: usize,
+    /// Height of the tallest expression finished since the enclosing one
+    /// began measuring (see `measured`).
+    height: usize,
+}
+
+/// Nesting a statement may have, and how tall an expression's tree may get
+/// (`1+1+1+...` grows one level per operator without nesting). Everything
+/// that walks a statement recurses along these, on a thread's stack: one
+/// 80 KB list of ORs used to end the process. Threads are given stacks that
+/// hold this much (main.rs).
+const MAX_DEPTH: usize = 200;
+const MAX_HEIGHT: usize = 2000;
+
+/// `parts` joined by an associative operator, as a balanced tree: as many
+/// ORs as fit in a statement are a few levels deep. Read left to right it
+/// is the list as written, so evaluation order is unchanged.
+fn balanced(op: &str, mut parts: Vec<Expr>) -> Expr {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
+    let right = parts.split_off(parts.len().div_ceil(2));
+    Expr::Binary(op.into(), Box::new(balanced(op, parts)), Box::new(balanced(op, right)))
 }
 
 type R<T> = Result<T, ParseError>;
@@ -36,7 +60,48 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0 })
+        Ok(Parser { src, toks, p: 0, depth: 0, height: 0 })
+    }
+
+    /// One level further in (an error ends the statement, so only success
+    /// comes back out).
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.err(format!("the statement is nested too deeply (more than {} levels)", MAX_DEPTH));
+        }
+        let r = f(self)?;
+        self.depth -= 1;
+        Ok(r)
+    }
+
+    /// Run `f` and say how tall the expressions it made are.
+    fn measured<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<(T, usize)> {
+        let outer = std::mem::replace(&mut self.height, 0);
+        let r = f(self)?;
+        Ok((r, std::mem::replace(&mut self.height, outer)))
+    }
+
+    /// An expression `h` levels tall is finished here.
+    fn tall(&mut self, h: usize) -> R<()> {
+        if h > MAX_HEIGHT {
+            return self.err(format!("the statement is nested too deeply (an expression of more than {} operators in a row)", MAX_HEIGHT));
+        }
+        self.height = self.height.max(h);
+        Ok(())
+    }
+
+    /// Operands of AND, OR or XOR.
+    fn chain(&mut self, op: &str, words: (&str, &'static str), next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
+        let (first, mut h) = self.measured(next)?;
+        let mut parts = vec![first];
+        while self.eat_kw(words.0) || (!words.1.is_empty() && self.eat_sym(words.1)) {
+            let (e, eh) = self.measured(next)?;
+            parts.push(e);
+            h = h.max(eh);
+        }
+        self.tall(h + parts.len().next_power_of_two().ilog2() as usize)?;
+        Ok(balanced(op, parts))
     }
 
     fn peek(&self) -> &Tok {
@@ -176,6 +241,78 @@ impl<'a> Parser<'a> {
         Ok(n)
     }
 
+    /// What stands where a table may: a table, or joins in brackets.
+    fn table_factor(&mut self) -> R<Vec<Join>> {
+        let sub = self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"));
+        if !matches!(self.peek(), Tok::Sym("(")) || sub {
+            return Ok(vec![Join { kind: JoinKind::Inner, table: self.from_ref()?, on: None, groups: Vec::new() }]);
+        }
+        self.bump();
+        let tables = self.nested(Self::table_list)?;
+        self.expect_sym(")")?;
+        Ok(tables)
+    }
+
+    /// The tables of a FROM with their joins, in written order (the first
+    /// one's kind means nothing).
+    fn table_list(&mut self) -> R<Vec<Join>> {
+        let mut out = self.table_factor()?;
+        loop {
+            let kind = if self.eat_sym(",") {
+                out.extend(self.table_factor()?);
+                continue;
+            } else if self.eat_kw("LEFT") {
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                JoinKind::Left
+            } else if self.is_kw("RIGHT") {
+                return self.err("RIGHT JOIN is not supported yet (write it as a LEFT JOIN)");
+            } else if self.eat_kw("INNER") || self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_kw("JOIN") || self.eat_kw("STRAIGHT_JOIN") {
+                JoinKind::Inner
+            } else {
+                return Ok(out);
+            };
+            let mut right = self.table_factor()?;
+            let on = if self.eat_kw("ON") {
+                Some(self.expr()?)
+            } else if self.eat_kw("USING") {
+                if right.len() > 1 {
+                    return self.err("USING after joins in brackets is not supported yet (write it as ON)");
+                }
+                // USING (a, b) = left.a = right.a AND ...
+                self.expect_sym("(")?;
+                let name = |t: &TableRef| t.alias.clone().unwrap_or(t.name.clone());
+                let (lq, rq) = (name(&out[out.len() - 1].table), name(&right[0].table));
+                let mut cond: Option<Expr> = None;
+                loop {
+                    let c = self.ident()?;
+                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(lq.clone()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
+                    cond = Some(match cond {
+                        None => eq,
+                        Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),
+                    });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                cond
+            } else {
+                None
+            };
+            let len = right.len();
+            if len == 1 {
+                (right[0].kind, right[0].on) = (kind, on);
+            } else {
+                right[0].groups.insert(0, JoinGroup { len, left: kind == JoinKind::Left, on });
+            }
+            out.extend(right);
+        }
+    }
+
     /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
     fn from_ref(&mut self) -> R<TableRef> {
         if matches!(self.peek(), Tok::Sym("(")) && (self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"))) {
@@ -202,6 +339,10 @@ impl<'a> Parser<'a> {
     /// LIMIT after an unparenthesized last member belong to the union (as
     /// MySQL): then the union is read as a derived table and they apply to it.
     fn select(&mut self) -> R<Select> {
+        self.nested(Self::select_here)
+    }
+
+    fn select_here(&mut self) -> R<Select> {
         let (mut head, _) = self.select_member()?;
         if !self.is_kw("UNION") {
             return Ok(head);
@@ -313,53 +454,12 @@ impl<'a> Parser<'a> {
             if self.is_kw("DUAL") {
                 self.bump();
             } else {
-                sel.from = Some(self.from_ref()?);
-                loop {
-                    let kind = if self.eat_sym(",") {
-                        sel.joins.push(Join { kind: JoinKind::Inner, table: self.from_ref()?, on: None });
-                        continue;
-                    } else if self.eat_kw("LEFT") {
-                        self.eat_kw("OUTER");
-                        self.expect_kw("JOIN")?;
-                        JoinKind::Left
-                    } else if self.is_kw("RIGHT") {
-                        return self.err("RIGHT JOIN is not supported yet (write it as a LEFT JOIN)");
-                    } else if self.eat_kw("INNER") || self.eat_kw("CROSS") {
-                        self.expect_kw("JOIN")?;
-                        JoinKind::Inner
-                    } else if self.eat_kw("JOIN") || self.eat_kw("STRAIGHT_JOIN") {
-                        JoinKind::Inner
-                    } else {
-                        break;
-                    };
-                    let table = self.from_ref()?;
-                    let on = if self.eat_kw("ON") {
-                        Some(self.expr()?)
-                    } else if self.eat_kw("USING") {
-                        // USING (a, b) = left.a = right.a AND ...
-                        self.expect_sym("(")?;
-                        let left = sel.joins.last().map(|j| &j.table).or(sel.from.as_ref()).cloned().unwrap();
-                        let lq = left.alias.clone().unwrap_or(left.name.clone());
-                        let rq = table.alias.clone().unwrap_or(table.name.clone());
-                        let mut cond: Option<Expr> = None;
-                        loop {
-                            let c = self.ident()?;
-                            let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(lq.clone()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
-                            cond = Some(match cond {
-                                None => eq,
-                                Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),
-                            });
-                            if !self.eat_sym(",") {
-                                break;
-                            }
-                        }
-                        self.expect_sym(")")?;
-                        cond
-                    } else {
-                        None
-                    };
-                    sel.joins.push(Join { kind, table, on });
+                let mut tables = self.table_list()?;
+                if tables.len() > 61 {
+                    return self.err("Too many tables; a join can have at most 61 (as MySQL)");
                 }
+                sel.from = Some(tables.remove(0).table);
+                sel.joins = tables;
             }
         }
         if self.eat_kw("WHERE") {
@@ -1228,41 +1328,39 @@ impl<'a> Parser<'a> {
     // ---- expressions (precedence climbing, MySQL order) ----
 
     pub fn expr(&mut self) -> R<Expr> {
-        self.expr_or()
+        let (e, h) = self.measured(|p| p.nested(Self::expr_or))?;
+        // One more for what it is an operand of (a function, IN, CASE, ...).
+        self.tall(h + 1)?;
+        Ok(e)
     }
     fn expr_or(&mut self) -> R<Expr> {
-        let mut l = self.expr_xor()?;
-        while self.eat_kw("OR") || self.eat_sym("||") {
-            let r = self.expr_xor()?;
-            l = Expr::Binary("or".into(), Box::new(l), Box::new(r));
-        }
-        Ok(l)
+        self.chain("or", ("OR", "||"), Self::expr_xor)
     }
     fn expr_xor(&mut self) -> R<Expr> {
-        let mut l = self.expr_and()?;
-        while self.eat_kw("XOR") {
-            let r = self.expr_and()?;
-            l = Expr::Binary("xor".into(), Box::new(l), Box::new(r));
-        }
-        Ok(l)
+        self.chain("xor", ("XOR", ""), Self::expr_and)
     }
     fn expr_and(&mut self) -> R<Expr> {
-        let mut l = self.expr_not()?;
-        while self.eat_kw("AND") || self.eat_sym("&&") {
-            let r = self.expr_not()?;
-            l = Expr::Binary("and".into(), Box::new(l), Box::new(r));
-        }
-        Ok(l)
+        self.chain("and", ("AND", "&&"), Self::expr_not)
     }
     fn expr_not(&mut self) -> R<Expr> {
         if self.eat_kw("NOT") {
-            return Ok(Expr::Unary("not", Box::new(self.expr_not()?)));
+            return Ok(Expr::Unary("not", Box::new(self.prefixed(Self::expr_not)?)));
         }
         self.expr_cmp()
     }
+    /// The operand of a prefix operator.
+    fn prefixed(&mut self, next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
+        let (e, h) = self.measured(|p| p.nested(next))?;
+        self.tall(h + 1)?;
+        Ok(e)
+    }
     fn expr_cmp(&mut self) -> R<Expr> {
         let mut l = self.expr_bitor()?;
+        let mut links = 0;
         loop {
+            // Each turn wraps `l` once more.
+            links += 1;
+            self.tall(self.height + usize::from(links > 1))?;
             if let Tok::Sym(s) = self.peek().clone() {
                 if matches!(s, "=" | "<=>" | ">=" | ">" | "<=" | "<" | "<>" | "!=") {
                     self.bump();
@@ -1319,15 +1417,22 @@ impl<'a> Parser<'a> {
         }
     }
     fn binary_level(&mut self, ops: &[&'static str], words: &[&str], next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
-        let mut l = next(self)?;
+        let (mut l, mut h) = self.measured(next)?;
         loop {
             let op = match self.peek().clone() {
                 Tok::Sym(s) if ops.contains(&s) => s.to_string(),
                 Tok::Word(w) if words.iter().any(|x| w.eq_ignore_ascii_case(x)) => w.to_ascii_lowercase(),
-                _ => return Ok(l),
+                _ => {
+                    self.tall(h)?;
+                    return Ok(l);
+                }
             };
             self.bump();
-            let r = next(self)?;
+            let (r, rh) = self.measured(next)?;
+            h = h.max(rh) + 1;
+            if h > MAX_HEIGHT {
+                self.tall(h)?;
+            }
             l = Expr::Binary(op, Box::new(l), Box::new(r));
         }
     }
@@ -1351,7 +1456,7 @@ impl<'a> Parser<'a> {
     }
     fn expr_unary(&mut self) -> R<Expr> {
         if self.eat_sym("-") {
-            let e = self.expr_unary()?;
+            let e = self.prefixed(Self::expr_unary)?;
             // Fold -number into a literal so values stay values.
             if let Expr::Lit(Lit::Num(n)) = &e {
                 return Ok(Expr::Lit(Lit::Num(format!("-{}", n))));
@@ -1359,19 +1464,22 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Unary("-", Box::new(e)));
         }
         if self.eat_sym("+") {
-            return self.expr_unary();
+            return self.prefixed(Self::expr_unary);
         }
         if self.eat_sym("~") {
-            return Ok(Expr::Unary("~", Box::new(self.expr_unary()?)));
+            return Ok(Expr::Unary("~", Box::new(self.prefixed(Self::expr_unary)?)));
         }
         if self.eat_sym("!") {
-            return Ok(Expr::Unary("not", Box::new(self.expr_unary()?)));
+            return Ok(Expr::Unary("not", Box::new(self.prefixed(Self::expr_unary)?)));
         }
         self.expr_postfix()
     }
     fn expr_postfix(&mut self) -> R<Expr> {
         let mut e = self.primary()?;
+        let mut links = 0;
         loop {
+            links += 1;
+            self.tall(self.height + usize::from(links > 1))?;
             if self.eat_sym("->") {
                 e = Expr::Json { e: Box::new(e), path: self.string()?, unquote: false };
             } else if self.eat_sym("->>") {
@@ -1606,6 +1714,26 @@ pub fn parse_script(src: &str) -> Result<Vec<Parsed>, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deep statements are refused, long ones are not (one list of 5,000 ORs
+    /// overflowed a thread's stack, which ends the process).
+    #[test]
+    fn nesting_is_limited_and_long_lists_are_not() {
+        // On a stack as the server's (main.rs); a test's own is 2 MiB.
+        let t = std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
+            let of = |a: &str, n: usize, mid: &str, z: &str| parse_script(&format!("SELECT {}{}{}", a.repeat(n), mid, z.repeat(n))).map(|_| ()).map_err(|e| e.msg);
+            for (a, mid, z) in [("(", "1", ")"), ("NOT ", "1", ""), ("- ", "a", ""), ("ABS(", "1", ")"), ("(SELECT ", "1", ")"), ("CASE WHEN 1 THEN ", "1", " END"), ("1 FROM (SELECT ", "1", ") x")] {
+                assert_eq!(of(a, 50, mid, z), Ok(()), "{}", a);
+                assert!(of(a, 100_000, mid, z).unwrap_err().contains("nested too deeply"), "{}", a);
+            }
+            assert_eq!(of("", 1500, "1", "+1"), Ok(()));
+            assert!(of("", 100_000, "1", "+1").unwrap_err().contains("nested too deeply"));
+            for op in [" OR a", " AND a", " XOR a"] {
+                assert_eq!(of("", 100_000, "a", op), Ok(()));
+            }
+        });
+        t.unwrap().join().unwrap();
+    }
 
     #[test]
     fn create_table_mysqldump_style() {

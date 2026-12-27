@@ -545,7 +545,7 @@ fn retry_settles(e: &TableTally, ins: &nadb_sql::ast::Insert) -> bool {
 /// Dump statements that change no data: session settings, table locks, the
 /// key toggles mysqldump wraps around each table's rows, and the database
 /// selection (the target database is named on the command line).
-fn harmless(word: &str, text: &str) -> bool {
+pub(crate) fn harmless(word: &str, text: &str) -> bool {
     let words: Vec<String> = text
         .split(|c: char| c.is_whitespace() || c == ';')
         .filter(|w| !w.is_empty() && !w.starts_with("/*") && *w != "*/")

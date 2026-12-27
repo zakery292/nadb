@@ -173,8 +173,21 @@ character) are not a goal; the parity report notes the mapping.
   of the table; the rows that pass come back in key order to the one thread
   that does the rest (grouping, sums, sorting). All reads together use at
   most the CPUs less one for this; with none free a read runs on its own
-  thread alone. In a transaction the rows are read in pages by one thread,
+  thread alone. Finished parts waiting for that thread are at most three
+  per helper, each about 1 MiB or one row if a row is larger, so rows of
+  megabytes can hold that much more memory than the budget counts. In a
+  transaction the rows are read in pages by one thread,
   and COMMIT checks them again.
+- **Joins in brackets** (`a LEFT JOIN (b JOIN c ON ...) ON ...`) join as one:
+  when no combination of the group matches, all its tables are NULL. Checked
+  against MySQL 8.0 with 30,000 random join trees, no difference.
+- **Nesting limits.** Parsing and running a statement recurse, and a stack
+  that overflows ends the process, so depth is bounded: 200 levels of
+  brackets, functions, subqueries and prefix operators (a subquery in
+  brackets counts for two), and 2,000 operators in one unbracketed row such
+  as `1+1+1...`. Past either is error 1436. Lists of `AND`, `OR` or `XOR`
+  have no limit: they are kept as a balanced tree. A FROM has at most 61
+  tables (1116, as MySQL). Threads have 32 MiB stacks to hold this.
 - Column names are checked before anything is read. `LIMIT 0` then reads
   nothing, unless a clause has a function or a subquery (they run, as they
   may be errors) or the FROM has a derived table (it is still built).
