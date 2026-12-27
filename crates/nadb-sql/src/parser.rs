@@ -42,7 +42,22 @@ pub struct Parser<'a> {
     /// The bindings of the last table factor read, in written order (a
     /// bracketed RIGHT JOIN inside it has its tables turned round).
     factor_order: Vec<String>,
+    /// The WITH names in scope, innermost last.
+    ctes: Vec<Cte>,
 }
+
+/// One `WITH` name: its columns' names, and its query (None while a
+/// RECURSIVE one's own query is read; `used` says it named itself).
+#[derive(Clone)]
+struct Cte {
+    name: String,
+    cols: Option<Vec<String>>,
+    body: Option<Select>,
+    used: bool,
+}
+
+/// What a recursive WITH query names itself as, inside: a held table.
+pub const CTE_SELF: &str = "\u{1}cte:";
 
 /// Nesting a statement may have, and how tall an expression's tree may get
 /// (`1+1+1+...` grows one level per operator without nesting). Everything
@@ -72,7 +87,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new() })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new() })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -141,6 +156,10 @@ impl<'a> Parser<'a> {
     }
     fn is_kw_at(&self, n: usize, kw: &str) -> bool {
         matches!(self.peek_at(n), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+    /// A query starts n tokens on: SELECT, or WITH.
+    fn sel_at(&self, n: usize) -> bool {
+        self.is_kw_at(n, "SELECT") || self.is_kw_at(n, "WITH")
     }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
@@ -255,7 +274,7 @@ impl<'a> Parser<'a> {
 
     /// What stands where a table may: a table, or joins in brackets.
     fn table_factor(&mut self) -> R<Vec<Join>> {
-        let sub = self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"));
+        let sub = self.sel_at(1) || (matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2));
         if !matches!(self.peek(), Tok::Sym("(")) || sub {
             let table = self.from_ref()?;
             self.factor_order = vec![table.alias.clone().unwrap_or_else(|| table.name.clone())];
@@ -361,7 +380,7 @@ impl<'a> Parser<'a> {
 
     /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
     fn from_ref(&mut self) -> R<TableRef> {
-        if matches!(self.peek(), Tok::Sym("(")) && (self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"))) {
+        if matches!(self.peek(), Tok::Sym("(")) && (self.sel_at(1) || (matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2))) {
             self.bump();
             let sub = self.select()?;
             self.expect_sym(")")?;
@@ -374,7 +393,21 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols: None });
         }
-        self.table_ref(true)
+        let t = self.table_ref(true)?;
+        // A WITH name: its query as a derived table (as a view's).
+        if t.db.is_none() {
+            if let Some(c) = self.ctes.iter_mut().rev().find(|c| c.name == t.name) {
+                let alias = t.alias.unwrap_or_else(|| t.name.clone());
+                return Ok(match &c.body {
+                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone() },
+                    None => {
+                        c.used = true;
+                        TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None }
+                    }
+                });
+            }
+        }
+        Ok(t)
     }
 
     fn select_paren(&mut self) -> R<Select> {
@@ -385,7 +418,47 @@ impl<'a> Parser<'a> {
     /// LIMIT after an unparenthesized last member belong to the union (as
     /// MySQL): then the union is read as a derived table and they apply to it.
     fn select(&mut self) -> R<Select> {
+        if self.is_kw("WITH") {
+            return self.nested(Self::with_select);
+        }
         self.nested(Self::select_here)
+    }
+
+    /// `WITH [RECURSIVE] name [(columns)] AS (query), ... query`: each
+    /// name, where the query after (and the later WITH queries) reads it,
+    /// is that query as a derived table.
+    fn with_select(&mut self) -> R<Select> {
+        self.expect_kw("WITH")?;
+        let recursive = self.eat_kw("RECURSIVE");
+        let base = self.ctes.len();
+        let r = (|| {
+            loop {
+                let name = self.ident()?;
+                if self.ctes[base..].iter().any(|c| c.name == name) {
+                    return self.err(format!("Not unique table/alias: '{}'", name));
+                }
+                let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
+                self.expect_kw("AS")?;
+                self.expect_sym("(")?;
+                if recursive {
+                    self.ctes.push(Cte { name: name.clone(), cols: cols.clone(), body: None, used: false });
+                }
+                let body = self.select();
+                let used = recursive && self.ctes.pop().is_some_and(|c| c.used);
+                let body = body?;
+                self.expect_sym(")")?;
+                if used && body.union.is_empty() {
+                    return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
+                }
+                self.ctes.push(Cte { name, cols, body: Some(body), used });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.select_here()
+        })();
+        self.ctes.truncate(base);
+        r
     }
 
     fn select_here(&mut self) -> R<Select> {
@@ -1064,7 +1137,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
             Stmt::Insert(self.insert()?)
-        } else if self.is_kw("SELECT") || (matches!(self.peek(), Tok::Sym("(")) && self.is_kw_at(1, "SELECT")) {
+        } else if self.sel_at(0) || (matches!(self.peek(), Tok::Sym("(")) && self.sel_at(1)) {
             Stmt::Select(self.select_paren()?)
         } else if self.is_kw("UPDATE") {
             Stmt::Update(self.update()?)
@@ -1282,8 +1355,8 @@ impl<'a> Parser<'a> {
         t.if_not_exists = if_not_exists;
         // CREATE TABLE t [(...)] [options] [AS] SELECT ...: where the query starts.
         let query_next = |p: &Self| {
-            p.is_kw("AS") || p.is_kw("SELECT") || (matches!(p.peek(), Tok::Sym("(")) && (p.is_kw_at(1, "SELECT") || matches!(p.peek_at(1), Tok::Sym("("))))
-                || ((p.is_kw("IGNORE") || p.is_kw("REPLACE")) && (p.is_kw_at(1, "SELECT") || p.is_kw_at(1, "AS") || matches!(p.peek_at(1), Tok::Sym("("))))
+            p.is_kw("AS") || p.sel_at(0) || (matches!(p.peek(), Tok::Sym("(")) && (p.sel_at(1) || matches!(p.peek_at(1), Tok::Sym("("))))
+                || ((p.is_kw("IGNORE") || p.is_kw("REPLACE")) && (p.sel_at(1) || p.is_kw_at(1, "AS") || matches!(p.peek_at(1), Tok::Sym("("))))
         };
         // (No body is allowed only before a query: checked at the end.)
         if !query_next(self) && matches!(self.peek(), Tok::Sym("(")) {
@@ -1869,11 +1942,11 @@ impl<'a> Parser<'a> {
         }
         self.eat_kw("INTO");
         let table = self.table_name()?;
-        let paren_select = |p: &Self| matches!(p.peek(), Tok::Sym("(")) && (p.is_kw_at(1, "SELECT") || matches!(p.peek_at(1), Tok::Sym("(")));
+        let paren_select = |p: &Self| matches!(p.peek(), Tok::Sym("(")) && (p.sel_at(1) || matches!(p.peek_at(1), Tok::Sym("(")));
         let columns = if matches!(self.peek(), Tok::Sym("(")) && !paren_select(self) { Some(self.name_list()?) } else { None };
         let mut rows = Vec::new();
         let mut select = None;
-        if self.is_kw("SELECT") || paren_select(self) {
+        if self.sel_at(0) || paren_select(self) {
             // INSERT ... SELECT (ON DUPLICATE KEY after it, as MySQL).
             select = Some(Box::new(self.select()?));
         } else if !self.eat_kw("VALUES") {
@@ -1995,7 +2068,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("IN") {
             self.expect_sym("(")?;
-            if self.is_kw("SELECT") {
+            if self.sel_at(0) {
                 let sel = self.select()?;
                 self.expect_sym(")")?;
                 return Ok(Expr::In { e: Box::new(l), list: vec![Expr::Subquery(Box::new(sel))], not });
@@ -2145,13 +2218,13 @@ impl<'a> Parser<'a> {
         }
         match self.peek().clone() {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
-            Tok::Sym("(") if self.is_kw_at(1, "SELECT") => {
+            Tok::Sym("(") if self.sel_at(1) => {
                 self.bump();
                 let sel = self.select()?;
                 self.expect_sym(")")?;
                 Ok(Expr::Subquery(Box::new(sel)))
             }
-            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT") => {
+            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2) => {
                 self.bump();
                 self.bump();
                 let sel = self.select()?;

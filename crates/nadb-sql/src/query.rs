@@ -2879,6 +2879,15 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         } else {
             (sel, cat, rd)
         };
+        // information_schema is built for it too, so binding sees its
+        // tables (EXISTS (SELECT ... FROM information_schema.TABLES) was 1146).
+        let info;
+        let (cat, rd): (&Catalog, &dyn Reader) = if sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_none() && crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database))) {
+            info = crate::infoschema::build(cat, rd);
+            (&info.cat, &info)
+        } else {
+            (cat, rd)
+        };
         let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
         explain::subquery(correlated, block);
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
@@ -3114,7 +3123,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     // `1` and '1' are one row where a later member makes the column text.
     let mut distinct = 0;
     let mut distinct_members = false;
-    let mut texts: Vec<bool> = columns.iter().map(|c| text_mode(c).is_some()).collect();
+    let mut texts: Vec<bool> = columns.iter().enumerate().map(|(i, c)| text_mode(c).is_some() || matches!(c.kind, Some(Kind::Text { .. })) || rows.iter().any(|r| matches!(r[i], Value::Text(_)))).collect();
     // The types a column has in its members.
     let mut kinds: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| vec![c.kind.clone()]).collect();
     for (op, m) in members {
@@ -3127,7 +3136,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             return Err("The used SELECT statements have a different number of columns".into());
         }
         for (i, (c, o)) in columns.iter_mut().zip(&r.columns).enumerate() {
-            texts[i] |= text_mode(o).is_some();
+            texts[i] |= text_mode(o).is_some() || matches!(o.kind, Some(Kind::Text { .. })) || r.rows.iter().any(|row| matches!(row[i], Value::Text(_)));
             if !kinds[i].contains(&o.kind) {
                 kinds[i].push(o.kind.clone());
             }
@@ -3231,6 +3240,16 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         } else if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &Expr::Star));
         }
+        // A number column next to a text one is text, also where only
+        // numbers are left (review of cfa5e0f: 1.50 EXCEPT '1.5' was a
+        // DECIMAL 1.50, MySQL's is the text '1.50').
+        if texts[i] && matches!(c.kind, Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year)) {
+            c.kind = None;
+            c.whole = None;
+        }
+        if texts[i] {
+            c.whole = None;
+        }
         // (A number next to a text is one.)
         if c.kind.is_none() && (texts[i] || rows.iter().any(|r| matches!(r[i], Value::Text(_)))) {
             rows.iter_mut().for_each(|r| as_text(&mut r[i]));
@@ -3269,7 +3288,7 @@ const DERIVED_BASE: u32 = 0xFFE0_0000;
 const DERIVED_END: u32 = 0xFFF0_0000;
 static DERIVED_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The database name derived tables are put under (cannot be typed).
-const DERIVED_DB: &str = "\u{0}derived";
+pub(crate) const DERIVED_DB: &str = "\u{0}derived";
 
 fn has_derived(sel: &Select) -> bool {
     sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_some())
@@ -3362,10 +3381,17 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let Some(sub) = t.sub.take() else { continue };
         let saved = ctx.modes.clone();
         let block = explain::derived(t);
-        let rs = select(&sub, cat, rd, ctx, s);
+        let names = t.cols.take();
+        let rs = match recursive_self(&sub) {
+            Some(own) => recursive(&sub, &own, names.as_deref(), cat, rd, ctx, s),
+            None => select(&sub, cat, rd, ctx, s),
+        };
         ctx.modes = saved;
         let mut rs = rs?;
-        for (c, n) in rs.columns.iter_mut().zip(t.cols.take().into_iter().flatten()) {
+        if names.as_ref().is_some_and(|n| n.len() != rs.columns.len()) {
+            return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
+        }
+        for (c, n) in rs.columns.iter_mut().zip(names.into_iter().flatten()) {
             c.name = n;
         }
         let mut seen: Vec<String> = Vec::new();
@@ -3376,20 +3402,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             }
             seen.push(l);
         }
-        let columns = rs
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(ci, c)| ColDef {
-                name: c.name.clone(),
-                kind: c.kind.clone().unwrap_or_else(|| if rs.rows.is_empty() { c.shown_kind() } else { guess_kind(rs.rows.iter().map(|r| &r[ci]), c.mode) }),
-                nullable: true,
-                default: None,
-                generated: None,
-                on_update_now: false,
-                auto_increment: false,
-            })
-            .collect();
+        let columns = held_columns(&rs.columns, &rs.rows);
         // (Each row is let go as it is held: never both in full.)
         ov._charges.extend(rs.charge);
         ov.hold(&t.name, columns, rs.rows.into_iter());
@@ -3397,6 +3410,100 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         t.db = Some(DERIVED_DB.to_string());
     }
     Ok((out, ov))
+}
+
+/// The columns of a held result: a computed one's type from its values.
+fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
+    cols.iter()
+        .enumerate()
+        .map(|(ci, c)| ColDef {
+            name: c.name.clone(),
+            kind: c.kind.clone().unwrap_or_else(|| if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) }),
+            nullable: true,
+            default: None,
+            generated: None,
+            on_update_now: false,
+            auto_increment: false,
+        })
+        .collect()
+}
+
+/// The held name a recursive WITH query reads itself by, if it does.
+fn recursive_self(sel: &Select) -> Option<String> {
+    let own = |m: &Select| m.from.iter().chain(m.joins.iter().map(|j| &j.table)).find(|t| t.sub.is_none() && t.db.as_deref() == Some(DERIVED_DB) && t.name.starts_with(crate::parser::CTE_SELF)).map(|t| t.name.clone());
+    std::iter::once(sel).chain(sel.union.iter().map(|(_, m)| m)).find_map(own)
+}
+
+/// How many rounds a recursive WITH query may take (MySQL's
+/// cte_max_recursion_depth, at its default).
+const CTE_MAX_DEPTH: usize = 1000;
+
+/// WITH RECURSIVE: the members that do not read the query itself first
+/// (they give the first rows), then the ones that do, run again on the
+/// rows the last round gave until a round gives none.
+fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let shown = own.trim_start_matches(crate::parser::CTE_SELF).to_string();
+    let reads = |m: &Select| recursive_self(&Select { union: Vec::new(), ..m.clone() }).is_some();
+    let mut head = sel.clone();
+    let members = std::mem::take(&mut head.union);
+    if reads(&head) {
+        return Err(format!("Recursive Common Table Expression '{}' should have one or more non-recursive query blocks followed by one or more recursive ones", shown));
+    }
+    let k = members.iter().position(|(_, m)| reads(m)).unwrap_or(members.len());
+    if members[k..].iter().any(|(op, m)| op.kind != SetKind::Union || !reads(m)) {
+        return Err(format!("Recursive Common Table Expression '{}' should have one or more non-recursive query blocks followed by one or more recursive ones", shown));
+    }
+    if sel.order_by.len() + sel.limit.iter().count() > 0 || members[k..].iter().any(|(_, m)| !m.order_by.is_empty() || m.limit.is_some() || m.group_by.len() + m.having.iter().count() > 0 || m.distinct) {
+        return Err(format!("ORDER BY / LIMIT / GROUP BY / DISTINCT in the recursive part of '{}' is not supported yet", shown));
+    }
+    let distinct = members[k..].iter().any(|(op, _)| !op.all);
+    head.union = members[..k].to_vec();
+    let saved = ctx.modes.clone();
+    let first = select(&head, cat, rd, ctx, s);
+    ctx.modes = saved.clone();
+    let mut first = first?;
+    for (c, n) in first.columns.iter_mut().zip(names.into_iter().flatten()) {
+        c.name = n.clone();
+    }
+    let n = first.columns.len();
+    let defs = held_columns(&first.columns, &first.rows);
+    let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
+    let charge = first.charge.take().unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = std::mem::take(&mut first.rows);
+    if distinct {
+        rows.retain(|r| seen.insert(distinct_key_in(r, &modes)));
+    }
+    let mut last = 0;
+    let mut round = 0;
+    while last < rows.len() {
+        round += 1;
+        if round > CTE_MAX_DEPTH {
+            return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
+        }
+        let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+        ov.hold(own, defs.clone(), rows[last..].iter());
+        last = rows.len();
+        for (_, m) in &members[k..] {
+            let r = select(m, &ov.cat, &ov, ctx, s);
+            ctx.modes = saved.clone();
+            let r = r?;
+            if r.columns.len() != n {
+                return Err("The used SELECT statements have a different number of columns".into());
+            }
+            for row in r.rows {
+                if distinct && !seen.insert(distinct_key_in(&row, &modes)) {
+                    continue;
+                }
+                charge.add(row_bytes(&row))?;
+                rows.push(row);
+            }
+            if rows.len() > MAX_RESULT_ROWS {
+                return Err(format!("the result has more than {} rows; add a LIMIT", MAX_RESULT_ROWS));
+            }
+        }
+    }
+    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge) })
 }
 
 /// A column type for a computed derived-table column, from its values.
@@ -3470,6 +3577,8 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
     for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
         match &t.sub {
             Some(s) => tables_of_select(s, out),
+            // (A recursive WITH query reading itself.)
+            None if t.db.as_deref() == Some(DERIVED_DB) => {}
             None => out.push(t),
         }
     }

@@ -1461,6 +1461,16 @@ mod tests {
         assert_eq!(r("SELECT 1 INTERSECT SELECT '1'"), vec!["1"]);
         assert!(r("SELECT 1 UNION ALL SELECT '1' EXCEPT SELECT '1'").is_empty());
         assert_eq!(r("SELECT 1 EXCEPT SELECT 1.0"), Vec::<String>::new());
+        // The result's types (review of cfa5e0f): text where a member is text.
+        let kinds = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let rs = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
+            (rs.columns.iter().map(|c| matches!(c.shown_kind(), Kind::Text { .. })).collect::<Vec<_>>(), rs.rows)
+        };
+        assert_eq!(kinds("SELECT 1.50 EXCEPT SELECT '1.5'"), (vec![true], vec![vec![Value::Text("1.50".into())]]));
+        assert_eq!(kinds("SELECT 1 EXCEPT ALL SELECT '01'"), (vec![true], vec![vec![Value::Text("1".into())]]));
+        assert_eq!(kinds("SELECT v FROM x EXCEPT SELECT '9'").0, vec![true]);
+        assert_eq!(kinds("SELECT 1 EXCEPT SELECT 1"), (vec![false], vec![]));
     }
 
     /// ROADMAP M3.3: GROUP BY ... WITH ROLLUP.
@@ -1489,5 +1499,51 @@ mod tests {
             r("SELECT g, h, GROUP_CONCAT(txt ORDER BY txt), SUM(DISTINCT v), GROUP_CONCAT(DISTINCT v ORDER BY v) FROM r GROUP BY g, h WITH ROLLUP"),
             vec!["NULL,NULL,a,1,1", "NULL,1,b,2,2", "NULL,NULL,a,b,3,1,2", "1,NULL,c,3,3", "1,1,d,e,4,4", "1,NULL,c,d,e,7,3,4", "2,1,f,5,5", "2,NULL,f,5,5", "NULL,NULL,a,b,c,d,e,f,15,1,2,3,4,5"]
         );
+    }
+
+    /// ROADMAP M3.2: WITH and WITH RECURSIVE.
+    #[test]
+    fn with_queries() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE emp (id INT PRIMARY KEY, name VARCHAR(10), boss INT)").unwrap();
+        run(&db, "INSERT INTO emp VALUES (1, 'ann', NULL), (2, 'bob', 1), (3, 'cat', 2), (4, 'dan', 1), (5, 'eve', 3)").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        let fails = |sql: &str| -> String {
+            match crate::parse_script(sql) {
+                Err(e) => e.to_string(),
+                Ok(mut st) => match st.remove(0).stmt {
+                    Stmt::Select(sel) => crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).err().expect(sql),
+                    _ => panic!("{}", sql),
+                },
+            }
+        };
+        assert_eq!(r("WITH t AS (SELECT id, name FROM emp WHERE boss = 1) SELECT name FROM t ORDER BY id"), vec!["bob", "dan"]);
+        // Column names, two names, the later reading the earlier, a name read twice.
+        assert_eq!(r("WITH a (x) AS (SELECT id FROM emp WHERE id < 3), b AS (SELECT x * 10 AS y FROM a) SELECT a.x, b.y FROM a JOIN b ON b.y = a.x * 10 ORDER BY 1"), vec!["1,10", "2,20"]);
+        assert_eq!(r("WITH a AS (SELECT id FROM emp) SELECT COUNT(*) FROM a JOIN a AS a2 ON a2.id = a.id + 1"), vec!["4"]);
+        // In a subquery, after INSERT, and shadowing a table.
+        assert_eq!(r("SELECT name FROM emp WHERE id IN (WITH t AS (SELECT boss FROM emp) SELECT boss FROM t) ORDER BY id"), vec!["ann", "bob", "cat"]);
+        assert_eq!(r("WITH emp AS (SELECT 7 AS id) SELECT id FROM emp"), vec!["7"]);
+        run(&db, "CREATE TABLE ids (id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO ids WITH t AS (SELECT id FROM emp WHERE id > 3) SELECT id FROM t").unwrap();
+        assert_eq!(r("SELECT id FROM ids ORDER BY id"), vec!["4", "5"]);
+        // RECURSIVE: a sequence, and a tree walk.
+        assert_eq!(r("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT SUM(i), COUNT(*) FROM n"), vec!["15,5"]);
+        assert_eq!(
+            r("WITH RECURSIVE chain AS (SELECT id, name, 0 AS depth FROM emp WHERE boss IS NULL UNION ALL SELECT e.id, e.name, c.depth + 1 FROM emp e JOIN chain c ON e.boss = c.id) SELECT name, depth FROM chain ORDER BY depth, id"),
+            vec!["ann,0", "bob,1", "dan,1", "cat,2", "eve,3"]
+        );
+        // UNION DISTINCT stops on a cycle; UNION ALL runs to the round limit.
+        assert_eq!(r("WITH RECURSIVE c (v) AS (SELECT 1 UNION SELECT (v % 3) + 1 FROM c) SELECT v FROM c ORDER BY v"), vec!["1", "2", "3"]);
+        let e = fails("WITH RECURSIVE c (v) AS (SELECT 1 UNION ALL SELECT v FROM c) SELECT v FROM c");
+        assert!(e.contains("Recursive query aborted after 1001 iterations"), "{}", e);
+        fails("WITH RECURSIVE c AS (SELECT 1 FROM c) SELECT 1");
+        assert!(fails("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1").contains("Not unique table/alias"));
+        assert!(fails("WITH a (x, y) AS (SELECT 1) SELECT * FROM a").contains("different column counts"));
+        assert_eq!(r("SELECT COUNT(*) > 0 FROM (SELECT TABLE_NAME FROM information_schema.TABLES) x"), vec!["1"]);
+        assert_eq!(r("WITH t AS (SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME = 'emp') SELECT * FROM t"), vec!["emp"]);
+        assert_eq!(r("SELECT 1 FROM emp WHERE id = 1 AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_NAME = 'emp')"), vec!["1"]);
+        // Out of scope after its query.
+        fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
     }
 }
