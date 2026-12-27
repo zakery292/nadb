@@ -202,6 +202,59 @@ pub trait Reader {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
+    /// How many keys are in [start, end). Readers over a store walk the
+    /// keys; others page through `scan` (so overlays see their own writes
+    /// and record what they read).
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        count_by_scan(self, start, end)
+    }
+}
+
+/// `Reader::count` by pages of `scan`.
+pub fn count_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8]) -> usize {
+    let mut from = start.to_vec();
+    let mut n = 0;
+    loop {
+        let page = r.scan(&from, end, 4096);
+        n += page.len();
+        match page.last() {
+            Some((k, _)) if page.len() == 4096 => {
+                from = k.clone();
+                from.push(0);
+            }
+            _ => return n,
+        }
+    }
+}
+
+/// Key range a whole-table count walks: every row has exactly one entry in
+/// every index (doc 08 §3), so the narrowest index gives the exact count
+/// with the fewest bytes read, as MySQL counts by its smallest index. The
+/// rows when there is none.
+pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
+    let width = |k: &Kind| -> u64 {
+        match k {
+            Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
+            Kind::Bit { .. } | Kind::Year => 9,
+            Kind::Dec { .. } | Kind::Float { .. } => 17,
+            Kind::Date | Kind::Time | Kind::DateTime { .. } => 27,
+            Kind::Text { max_chars: Some(n), .. } => (*n as u64).min(255) + 2,
+            _ => 300,
+        }
+    };
+    let pk: u64 = t.pk.iter().map(|p| width(&t.columns[p.col].kind)).sum();
+    // A row carries every column; an index entry its parts plus the primary key.
+    let row: u64 = pk + t.columns.iter().map(|c| width(&c.kind)).sum::<u64>();
+    let best = t
+        .indexes
+        .iter()
+        .map(|ix| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
+        .filter(|(w, _)| *w < row)
+        .min();
+    let ix = best.map_or(0, |(_, id)| id);
+    let from = prefix(t.id, ix);
+    let end = prefix_end(&from);
+    (from, end)
 }
 
 #[derive(Default, Clone)]

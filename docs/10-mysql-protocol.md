@@ -21,7 +21,10 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
 | Session | `USE`, `SET` (assignments read token by token: `autocommit` and `foreign_key_checks` take 0/1/ON/OFF/TRUE/FALSE/DEFAULT and are kept per connection, other values are 1231; user variables, `GLOBAL` and other settings are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (`@@autocommit`, `@@foreign_key_checks` with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1` |
-| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Not yet: subqueries in FROM (derived tables), correlation across two levels |
+| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
+| Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside (as MySQL without LATERAL); duplicate names 1060, no alias 1064 |
+| UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
+| COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
 
@@ -206,7 +209,6 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
   renaming or dropping a column a check or generated column names; adding
   an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
-- Views, derived tables (subqueries in FROM), `UNION`, `RIGHT JOIN`,
-  window functions.
+- Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

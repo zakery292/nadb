@@ -1145,9 +1145,20 @@ impl Conn {
         };
         let of = |t: &nadb_sql::ast::TableRef| (t.db.clone().unwrap_or_else(|| cur.clone()), t.name.clone());
         let mut needs: Vec<(&str, String, Option<String>)> = Vec::new();
+        // SELECT on each table a statement's subqueries read.
+        let sub_reads = |needs: &mut Vec<(&str, String, Option<String>)>, ts: Vec<&nadb_sql::ast::TableRef>| {
+            for t in ts {
+                let (d, n) = of(t);
+                if !d.eq_ignore_ascii_case("information_schema") {
+                    needs.push(("SELECT", d, Some(n)));
+                }
+            }
+        };
         match st {
             Stmt::Select(sel) => {
-                for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+                // Every table it reads, subqueries and derived tables too
+                // (4ac3204 checked only FROM and JOIN: a subquery read any table).
+                for t in nadb_sql::query::tables_read(sel) {
                     let (d, n) = of(t);
                     // information_schema: readable by every account (it is
                     // not filtered per grant yet: docs/10).
@@ -1157,6 +1168,7 @@ impl Conn {
                 }
             }
             Stmt::Insert(i) => {
+                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(i.rows.iter().flatten().chain(i.on_duplicate.iter().map(|(_, e)| e))));
                 let (d, n) = split(&i.table);
                 needs.push(("INSERT", d.clone(), Some(n.clone())));
                 if i.replace {
@@ -1167,6 +1179,7 @@ impl Conn {
                 }
             }
             Stmt::Update(u) => {
+                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(u.sets.iter().map(|(_, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e))));
                 let (d, n) = of(&u.table);
                 needs.push(("UPDATE", d.clone(), Some(n.clone())));
                 if u.filter.is_some() {
@@ -1174,6 +1187,7 @@ impl Conn {
                 }
             }
             Stmt::Delete(x) => {
+                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(x.filter.iter().chain(x.order_by.iter().map(|(e, _)| e))));
                 let (d, n) = of(&x.table);
                 needs.push(("DELETE", d.clone(), Some(n.clone())));
                 if x.filter.is_some() {

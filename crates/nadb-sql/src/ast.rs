@@ -314,6 +314,8 @@ pub struct TableRef {
     pub db: Option<String>,
     pub name: String,
     pub alias: Option<String>,
+    /// A derived table, `(SELECT ...) AS name`: `name` is its alias.
+    pub sub: Option<Box<Select>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -350,6 +352,9 @@ pub struct Select {
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
     pub offset: u64,
+    /// `UNION [ALL | DISTINCT]` members after this one (true = ALL). A
+    /// union's own ORDER BY / LIMIT wrap it as a derived table (parser).
+    pub union: Vec<(bool, Select)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

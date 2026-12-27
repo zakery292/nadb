@@ -1141,34 +1141,8 @@ fn checksum_json(t: &nadb_sql::catalog::TableDef, idx: &[usize], view: nadb_stor
     format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"sum\":\"{:016x}\",\"at\":{}}}", esc(name), sum.rows, sum.sum, at)
 }
 
-/// Key range COUNT walks: every row has exactly one entry in every index
-/// (doc 08 §3), so the narrowest index gives the exact count with the fewest
-/// bytes read, as MySQL counts by its smallest index. Rows when there is none.
 fn count_range(t: &nadb_sql::catalog::TableDef) -> (Vec<u8>, Vec<u8>) {
-    use nadb_sql::value::Kind;
-    let width = |k: &Kind| -> u64 {
-        match k {
-            Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
-            Kind::Bit { .. } | Kind::Year => 9,
-            Kind::Dec { .. } | Kind::Float { .. } => 17,
-            Kind::Date | Kind::Time | Kind::DateTime { .. } => 27,
-            Kind::Text { max_chars: Some(n), .. } => (*n as u64).min(255) + 2,
-            _ => 300,
-        }
-    };
-    let pk: u64 = t.pk.iter().map(|p| width(&t.columns[p.col].kind)).sum();
-    // A row carries every column; an index entry its parts plus the primary key.
-    let row: u64 = pk + t.columns.iter().map(|c| width(&c.kind)).sum::<u64>();
-    let best = t
-        .indexes
-        .iter()
-        .map(|ix| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
-        .filter(|(w, _)| *w < row)
-        .min();
-    let ix = best.map_or(0, |(_, id)| id);
-    let from = nadb_sql::catalog::prefix(t.id, ix);
-    let end = nadb_sql::catalog::prefix_end(&from);
-    (from, end)
+    nadb_sql::catalog::count_range(t)
 }
 
 /// Threads for preparing one INSERT: the cores but one (the loop's).
@@ -1856,6 +1830,9 @@ impl Reader for ViewReader {
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0.scan(start, end, limit)
+    }
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        self.0.clone().range(start, Some(end)).count()
     }
 }
 

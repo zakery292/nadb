@@ -162,19 +162,89 @@ impl<'a> Parser<'a> {
                 _ => None,
             }
         };
-        Ok(TableRef { db, name, alias })
+        Ok(TableRef { db, name, alias, sub: None })
+    }
+
+    /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
+    fn from_ref(&mut self) -> R<TableRef> {
+        if matches!(self.peek(), Tok::Sym("(")) && (self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"))) {
+            self.bump();
+            let sub = self.select()?;
+            self.expect_sym(")")?;
+            self.eat_kw("AS");
+            let name = match self.peek().clone() {
+                Tok::Quoted(a) => a,
+                Tok::Word(a) if !is_clause_word(&a) => a,
+                _ => return self.err("Every derived table must have its own alias".to_string()),
+            };
+            self.bump();
+            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)) });
+        }
+        self.table_ref(true)
     }
 
     fn select_paren(&mut self) -> R<Select> {
-        if self.eat_sym("(") {
-            let s = self.select_paren()?;
-            self.expect_sym(")")?;
-            return Ok(s);
-        }
         self.select()
     }
 
+    /// A SELECT, or several joined by UNION [ALL | DISTINCT]. ORDER BY and
+    /// LIMIT after an unparenthesized last member belong to the union (as
+    /// MySQL): then the union is read as a derived table and they apply to it.
     fn select(&mut self) -> R<Select> {
+        let (mut head, _) = self.select_member()?;
+        if !self.is_kw("UNION") {
+            return Ok(head);
+        }
+        let mut last_paren = false;
+        while self.eat_kw("UNION") {
+            let all = if self.eat_kw("ALL") {
+                true
+            } else {
+                self.eat_kw("DISTINCT");
+                false
+            };
+            let (m, p) = self.select_member()?;
+            head.union.push((all, m));
+            last_paren = p;
+        }
+        let (order_by, (limit, offset)) = if last_paren {
+            (self.order_by()?, self.limit()?)
+        } else {
+            let l = &mut head.union.last_mut().unwrap().1;
+            (std::mem::take(&mut l.order_by), (l.limit.take(), std::mem::take(&mut l.offset)))
+        };
+        if order_by.is_empty() && limit.is_none() && offset == 0 {
+            return Ok(head);
+        }
+        // Names in a union's ORDER BY are its result columns.
+        let order_by = order_by.into_iter().map(|(e, d)| (crate::query::unqualify(&e), d)).collect();
+        let name = "\u{0}union".to_string();
+        Ok(Select {
+            distinct: false,
+            items: vec![SelItem::Wild(None)],
+            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)) }),
+            joins: Vec::new(),
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by,
+            limit,
+            offset,
+            union: Vec::new(),
+        })
+    }
+
+    /// One union member: `SELECT ...` or `( SELECT ... )` (true).
+    fn select_member(&mut self) -> R<(Select, bool)> {
+        if self.eat_sym("(") {
+            let s = self.select()?;
+            self.expect_sym(")")?;
+            return Ok((s, true));
+        }
+        Ok((self.select_one()?, false))
+    }
+
+    fn select_one(&mut self) -> R<Select> {
         self.expect_kw("SELECT")?;
         let mut distinct = false;
         loop {
@@ -227,15 +297,15 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0 };
+        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new() };
         if self.eat_kw("FROM") {
             if self.is_kw("DUAL") {
                 self.bump();
             } else {
-                sel.from = Some(self.table_ref(true)?);
+                sel.from = Some(self.from_ref()?);
                 loop {
                     let kind = if self.eat_sym(",") {
-                        sel.joins.push(Join { kind: JoinKind::Inner, table: self.table_ref(true)?, on: None });
+                        sel.joins.push(Join { kind: JoinKind::Inner, table: self.from_ref()?, on: None });
                         continue;
                     } else if self.eat_kw("LEFT") {
                         self.eat_kw("OUTER");
@@ -251,7 +321,7 @@ impl<'a> Parser<'a> {
                     } else {
                         break;
                     };
-                    let table = self.table_ref(true)?;
+                    let table = self.from_ref()?;
                     let on = if self.eat_kw("ON") {
                         Some(self.expr()?)
                     } else if self.eat_kw("USING") {
@@ -315,9 +385,6 @@ impl<'a> Parser<'a> {
             self.expect_kw("IN")?;
             self.expect_kw("SHARE")?;
             self.expect_kw("MODE")?;
-        }
-        if self.is_kw("UNION") {
-            return self.err("UNION is not supported yet");
         }
         Ok(sel)
     }
