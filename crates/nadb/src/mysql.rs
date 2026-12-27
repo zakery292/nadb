@@ -862,6 +862,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
         _ if d.starts_with("access denied for user to database") => (1044, "42000"),
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
+        _ if d.contains("doesn't have a default value") => (1364, "HY000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),

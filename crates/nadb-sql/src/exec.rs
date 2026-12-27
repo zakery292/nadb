@@ -193,6 +193,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
             }
         }
         Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e, &Session::default()), &|_, _| None, ctx)?.coerce(&c.kind),
+        Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
         None => Ok(Value::Null),
     }
 }
@@ -1307,7 +1308,7 @@ mod tests {
         run(&db, "CREATE TABLE s (id INT PRIMARY KEY AUTO_INCREMENT) AUTO_INCREMENT = 100").unwrap();
         run(&db, "INSERT INTO s (id) VALUES (NULL), (NULL)").unwrap();
         run(&db, "TRUNCATE s").unwrap();
-        assert_eq!(run(&db, "INSERT INTO s (id) VALUES (NULL)").unwrap().last_insert_id, 100);
+        assert_eq!(run(&db, "INSERT INTO s (id) VALUES (NULL)").unwrap().last_insert_id, 1);
         // A parent of another table's foreign key is not truncated; its child is.
         run(&db, "CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
         run(&db, "CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))").unwrap();
@@ -1367,11 +1368,22 @@ mod tests {
         assert_eq!(rows(&db, "SELECT v, w FROM d ORDER BY id"), vec![vec!["5".to_string(), "NULL".to_string()], vec!["-7".to_string(), "x  y".to_string()]]);
         assert!(sql_of("app.d").contains("DEFAULT -7 COMMENT 'v'"), "{}", sql_of("app.d"));
         run(&db, "ALTER TABLE d ALTER w SET DEFAULT (CONCAT('a', 'b')), ALTER z DROP DEFAULT").unwrap();
-        run(&db, "INSERT INTO d (id) VALUES (3)").unwrap();
+        assert!(run(&db, "INSERT INTO d (id) VALUES (3)").unwrap_err().contains("Field 'z' doesn't have a default value"));
+        run(&db, "INSERT INTO d (id, z) VALUES (3, NULL)").unwrap();
         assert_eq!(rows(&db, "SELECT w, z FROM d WHERE id = 3"), vec![vec!["ab".to_string(), "NULL".to_string()]]);
         assert!(!sql_of("app.d").contains("CURRENT_TIMESTAMP"), "{}", sql_of("app.d"));
         run(&db, "ALTER TABLE d ALTER v DROP DEFAULT").unwrap();
         assert!(run(&db, "INSERT INTO d (id) VALUES (4)").is_err(), "NOT NULL without a default");
+        // A NULLable column without a default refuses an omitted value too
+        // (review of a9872a0: MySQL 1364), and a given value is fine.
+        run(&db, "ALTER TABLE d ALTER w DROP DEFAULT").unwrap();
+        assert!(sql_of("app.d").contains("/*!99999 NO DEFAULT */"), "{}", sql_of("app.d"));
+        assert!(run(&db, "INSERT INTO d (id, v, z) VALUES (5, 1, NULL)").unwrap_err().contains("Field 'w' doesn't have a default value"));
+        run(&db, "INSERT INTO d (id, v, w, z) VALUES (5, 1, NULL, NULL)").unwrap();
+        run(&db, "ALTER TABLE d ALTER w SET DEFAULT 'back'").unwrap();
+        assert!(sql_of("app.d").contains("`w` VARCHAR(10) DEFAULT 'back',"), "{}", sql_of("app.d"));
+        run(&db, "INSERT INTO d (id, v, z) VALUES (6, 1, NULL)").unwrap();
+        assert_eq!(rows(&db, "SELECT w FROM d WHERE id = 6"), vec![vec!["back".to_string()]]);
         assert!(run(&db, "ALTER TABLE d ALTER v SET DEFAULT 'abc'").is_err());
         assert!(run(&db, "ALTER TABLE d ALTER nope SET DEFAULT 1").unwrap_err().contains("Unknown column"));
     }

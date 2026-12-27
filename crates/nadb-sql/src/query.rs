@@ -4868,8 +4868,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                 .enumerate()
                 .map(|(ci, c)| {
                     let default = match &c.default {
-                        None => Value::Null,
+                        None | Some(Default::None) => Value::Null,
                         Some(d) => text(match d {
+                            Default::None => unreachable!(),
                             Default::Value(l) => lit_value(l).to_text().unwrap_or_default(),
                             Default::Keyword(k, _) => k.clone(),
                             Default::Expr(e) => expr_text(e),

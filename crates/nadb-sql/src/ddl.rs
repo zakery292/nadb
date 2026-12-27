@@ -48,7 +48,7 @@ pub(crate) fn delete_rows(rd: &dyn Reader, id: u32, batch: &mut Batch) {
 }
 
 /// TRUNCATE [TABLE] t: every row goes, the definition stays and the
-/// AUTO_INCREMENT counter starts again. Refused for a table another
+/// AUTO_INCREMENT counter starts again at 1. Refused for a table another
 /// table's foreign key points at (MySQL's 1701), unless the checks are off.
 pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<(Batch, Outcome), String> {
     let full = qualify(s, name);
@@ -61,10 +61,9 @@ pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
     }
     let mut batch = Batch::default();
     delete_rows(rd, t.id, &mut batch);
-    match t.auto_increment_start {
-        Some(start) => batch.put(catalog_autoinc_key(t.id), start.saturating_sub(1).to_le_bytes().to_vec()),
-        None => batch.del(catalog_autoinc_key(t.id)),
-    }
+    // The counter starts at 1 again, whatever the table's AUTO_INCREMENT=
+    // option: measured on MySQL 8.0.45 (review of a9872a0).
+    batch.del(catalog_autoinc_key(t.id));
     Ok((batch, Outcome::default()))
 }
 

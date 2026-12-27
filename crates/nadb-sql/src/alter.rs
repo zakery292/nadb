@@ -130,6 +130,8 @@ fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
 /// it had none, or removed (None). Only that clause changes.
 fn set_default(src: &str, value: Option<&str>) -> Result<String, String> {
     use crate::lexer::Tok;
+    const NONE: &str = " /*!99999 NO DEFAULT */";
+    let src = &src.replace(NONE, "");
     let toks = crate::lexer::tokenize(src).map_err(|e| format!("{:?}", e))?;
     let close = |mut j: usize| -> usize {
         // toks[j] is "(": the index of its ")".
@@ -177,9 +179,9 @@ fn set_default(src: &str, value: Option<&str>) -> Result<String, String> {
     });
     Ok(match (span, value) {
         (Some((_, v, end)), Some(x)) => format!("{}{}{}", &src[..v], x, &src[end..]),
-        (Some((d, _, end)), None) => format!("{}{}", src[..d].trim_end(), &src[end..]).trim_end().to_string(),
+        (Some((d, _, end)), None) => format!("{}{}{}", src[..d].trim_end(), &src[end..], NONE).trim_end().to_string(),
         (None, Some(x)) => format!("{} DEFAULT {}", src.trim_end(), x),
-        (None, None) => src.to_string(),
+        (None, None) => format!("{}{}", src.trim_end(), NONE),
     })
 }
 

@@ -99,6 +99,10 @@ pub enum Default {
     Keyword(String, Option<u32>),
     /// DEFAULT (expr)
     Expr(Expr),
+    /// No default at all, not even NULL: what ALTER ... DROP DEFAULT leaves
+    /// (an INSERT that omits the column is refused, MySQL's 1364). Written
+    /// `/*!99999 NO DEFAULT */`, which MySQL reads past and nadb reads.
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq)]

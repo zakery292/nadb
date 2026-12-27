@@ -1216,6 +1216,10 @@ impl<'a> Parser<'a> {
         };
         // A column's text without its name, so a rename can put a new one.
         let from = if matches!(elem, Elem::Column(_)) { self.toks[start + 1].start } else { self.toks[start].start };
+        // A /*! ... */ comment ending the element keeps its closer, which is
+        // no token (`x INT /*!99999 NO DEFAULT */` read back whole).
+        let rest = &self.src[end..];
+        let end = if rest.trim_start().starts_with("*/") { end + (rest.len() - rest.trim_start().len()) + 2 } else { end };
         t.elements.push((elem, self.src[from..end].to_string()));
         Ok(())
     }
@@ -1604,6 +1608,10 @@ impl<'a> Parser<'a> {
                 c.null = Some(true);
             } else if self.eat_kw("DEFAULT") {
                 c.default = Some(self.default_value()?);
+            } else if self.is_kw("NO") && self.is_kw_at(1, "DEFAULT") {
+                self.bump();
+                self.bump();
+                c.default = Some(Default::None);
             } else if self.eat_kw("ON") {
                 self.expect_kw("UPDATE")?;
                 match self.default_value()? {

@@ -177,7 +177,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 _ => (None, None, None, None),
             };
             let default = match &c.default {
-                None => Value::Null,
+                None | Some(crate::ast::Default::None) => Value::Null,
                 Some(crate::ast::Default::Value(l)) => crate::eval::lit_value(l),
                 Some(crate::ast::Default::Keyword(k, _)) => s(k),
                 Some(crate::ast::Default::Expr(e)) => s(&crate::query::expr_text(e)),
