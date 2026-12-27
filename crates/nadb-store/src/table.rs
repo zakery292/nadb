@@ -519,6 +519,31 @@ impl Table {
     }
 }
 
+/// Records of keys below `end` in one run of disjoint tables, last first.
+/// Blocks go through the cache as for `seek`: only the first is kept there.
+pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
+    let mut left = tables.partition_point(|t| t.first_key.as_slice() < end);
+    let end = end.to_vec();
+    let mut blocks = 0; // of tables[left], still to read
+    let mut blk: crate::cache::Block = Arc::new(Vec::new());
+    let mut i = 0;
+    let mut fill = Fill::Yes;
+    std::iter::from_fn(move || {
+        while i == 0 {
+            if blocks == 0 {
+                left = left.checked_sub(1)?;
+                blocks = tables[left].block_at(&end, Version::MAX) + 1;
+            }
+            blocks -= 1;
+            blk = tables[left].load(blocks, fill);
+            fill = Fill::No;
+            i = blk.partition_point(|r| r.key < end);
+        }
+        i -= 1;
+        Some(blk[i].clone())
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fill {
     Yes,

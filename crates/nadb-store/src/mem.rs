@@ -70,6 +70,21 @@ impl Mem {
         MemIter { chunks: self.chunks.clone(), c, i }
     }
 
+    /// Records of keys below `end`, last first (key and version reversed).
+    pub fn back(&self, end: &[u8]) -> impl Iterator<Item = Arc<Rec>> {
+        let chunks = self.chunks.clone();
+        let mut c = chunks.partition_point(|c| c[0].key.as_slice() < end);
+        let mut i = c.checked_sub(1).map_or(0, |c| chunks[c].partition_point(|r| r.key.as_slice() < end));
+        std::iter::from_fn(move || {
+            while i == 0 {
+                c = c.checked_sub(1).filter(|&c| c > 0)?;
+                i = chunks[c - 1].len();
+            }
+            i -= 1;
+            Some(chunks[c - 1][i].clone())
+        })
+    }
+
     pub fn iter(&self) -> MemIter {
         MemIter { chunks: self.chunks.clone(), c: 0, i: 0 }
     }
@@ -134,6 +149,10 @@ mod tests {
                 let want = model.range((k.clone(), Reverse(at))..).next().map(|((k, v), _)| (k.clone(), v.0));
                 assert_eq!(m.seek(&k, at).next().map(|r| (r.key.clone(), r.ver)), want);
                 assert_eq!(m.get(&k, at).map(|r| r.ver), want.filter(|w| w.0 == k).map(|w| w.1));
+                if n % 97 == 0 {
+                    let got: Vec<_> = m.back(&k).map(|r| (r.key.clone(), Reverse(r.ver))).collect();
+                    assert_eq!(got, model.range(..(k.clone(), Reverse(u64::MAX))).rev().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+                }
             }
             same(&m, &model);
             for (m, model) in &kept {

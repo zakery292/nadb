@@ -224,6 +224,29 @@ pub trait Reader {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
+    /// The last `limit` keys in [start, end), last first. Readers over a
+    /// store walk backwards; others read the range and keep its end.
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut keep = std::collections::VecDeque::new();
+        let mut from = start.to_vec();
+        loop {
+            let page = self.scan(&from, end, 4096);
+            let more = page.len() == 4096;
+            for kv in page {
+                keep.push_back(kv);
+                if keep.len() > limit {
+                    keep.pop_front();
+                }
+            }
+            match keep.back() {
+                Some((k, _)) if more => {
+                    from = k.clone();
+                    from.push(0);
+                }
+                _ => return keep.into_iter().rev().collect(),
+            }
+        }
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).

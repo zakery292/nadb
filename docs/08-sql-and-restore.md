@@ -158,6 +158,13 @@ character) are not a goal; the parity report notes the mapping.
   `COUNT` / `SUM` / `MIN` / `MAX` / `AVG` with `GROUP BY`; JSON `->`/`->>`.
   Then joins (inner and left, nested-loop over indexes), which the reference application needs
   (doc 01 measured its queries).
+- `ORDER BY ... LIMIT` on one table reads a key that is already in that
+  order, forwards or backwards, and stops: the primary key, or an index
+  whose leading columns are fixed by `=` and whose next columns are the
+  ORDER BY columns (an index entry ends with the primary key). Only number
+  and date columns order this way; ordering by text sorts. Not used with
+  GROUP BY, DISTINCT or joins. Otherwise every match is read, and only the
+  best LIMIT + OFFSET rows (at most about twice that) are held.
 - **Planner** (simple, honest): primary-key or index point/range when the
   `WHERE` allows it, otherwise a full scan; `EXPLAIN` says which.
 - **Access**: `nadb sql` (native protocol) for loading and tests first;

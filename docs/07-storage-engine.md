@@ -54,7 +54,10 @@ data/store/
   the sorted page directory. Writers use copy-on-write on the directory
   and changed pages (up to 128 record references each). The records are
   immutable. Reads still filter by snapshot version, including when
-  versions of one key span several pages.
+  versions of one key span several pages. A long read keeps the memtables
+  it started with in memory after they are flushed: up to 16 reads at once,
+  each about the flush limit or more under heavy writes. `mem_bytes` does
+  not include them.
 - **Flush**: when the memtable passes a size limit, it is written as a new
   table (temp file, fsync, rename, fsync directory). Then the manifest is
   rewritten with the new table and **checkpoint = the highest applied index

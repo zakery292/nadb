@@ -1868,6 +1868,9 @@ impl Reader for ViewReader {
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0.scan(start, end, limit)
     }
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.0.scan_rev(start, end, limit)
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -2304,6 +2307,18 @@ struct TxReader<'a> {
     log: Option<&'a std::cell::RefCell<TxLog>>,
 }
 
+/// Only the forward reads of a reader (so `scan_rev` is the default one).
+struct Forward<'a>(&'a dyn Reader);
+
+impl Reader for Forward<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.0.scan(start, end, limit)
+    }
+}
+
 impl Reader for TxReader<'_> {
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         // An AUTO_INCREMENT counter is past every id handed out: this
@@ -2340,6 +2355,23 @@ impl Reader for TxReader<'_> {
         }
         // Include staged changes and record the shared pages for COMMIT.
         nadb_sql::catalog::count_by_scan(self, start, end)
+    }
+
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if !self.batch.is_empty() {
+            // Its own writes lie over the range: read it forwards.
+            return Reader::scan_rev(&Forward(self), start, end, limit);
+        }
+        let mut page = self.base.scan_rev(start, end, limit);
+        if let Some(l) = self.log {
+            // Recorded as the forward read COMMIT can repeat: everything from
+            // the last key seen (or from the start) up to the end.
+            let from = if page.len() < limit { start.to_vec() } else { page.last().map_or(start.to_vec(), |(k, _)| k.clone()) };
+            page.reverse();
+            l.borrow_mut().note_scan(from, end.to_vec(), page.len() + 1, page_hash(&page));
+            page.reverse();
+        }
+        page
     }
 
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

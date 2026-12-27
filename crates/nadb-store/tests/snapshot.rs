@@ -279,6 +279,11 @@ fn key_counts_match_visible_rows_across_flushes_and_compactions() {
                     let (lo, hi) = (lo.as_bytes(), hi.as_bytes());
                     let expected = view.clone().range(lo, Some(hi)).count();
                     assert_eq!(view.count_range(lo, hi), expected, "v={v} at={at} {lo:?}..{hi:?}");
+                    let mut rows: Vec<_> = view.clone().range(lo, Some(hi)).collect();
+                    rows.reverse();
+                    assert_eq!(view.scan_rev(lo, hi, usize::MAX), rows, "v={v} at={at} {lo:?}..{hi:?}");
+                    rows.truncate(7);
+                    assert_eq!(view.scan_rev(lo, hi, 7), rows);
                 }
             }
         }

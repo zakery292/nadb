@@ -249,6 +249,41 @@ impl View {
         self.clone().range(start, Some(end)).take(limit).collect()
     }
 
+    /// The last `limit` live keys in [start, end), last first.
+    pub fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
+        for m in &self.mems {
+            srcs.push(Box::new(m.back(end).map(Arc::unwrap_or_clone)));
+        }
+        for t in &self.l0 {
+            srcs.push(Box::new(table::back(vec![t.clone()], end)));
+        }
+        for lv in &self.levels {
+            srcs.push(Box::new(table::back(lv.clone(), end)));
+        }
+        // Greatest key first, its versions oldest first; on a tie the newest
+        // source comes last, so the last visible record seen decides a key.
+        let entry = |r: Rec, i: usize| (r.key, Reverse(r.ver), i, r.val);
+        let mut heap = BinaryHeap::new();
+        for (i, s) in srcs.iter_mut().enumerate() {
+            heap.extend(s.next().map(|r| entry(r, i)));
+        }
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(key) = heap.peek().map(|h| h.0.clone()).filter(|k| k.as_slice() >= start) else { break };
+            let mut newest = None;
+            while heap.peek().is_some_and(|h| h.0 == key) {
+                let (_, Reverse(ver), i, val) = heap.pop().unwrap();
+                if ver <= self.at {
+                    newest = val;
+                }
+                heap.extend(srcs[i].next().map(|r| entry(r, i)));
+            }
+            out.extend(newest.map(|v| (key, v)));
+        }
+        out
+    }
+
     /// Exact live-key count for [start, end). Same ordering as range, but
     /// keep one reusable key per source and never materialize the values.
     pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
