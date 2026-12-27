@@ -414,6 +414,12 @@ impl<'a> Keys<'a> {
 }
 
 impl Table {
+    /// The first key of each block in (start, end), with its size on disk.
+    pub(super) fn block_keys<'a>(&'a self, start: &'a [u8], end: &'a [u8]) -> impl Iterator<Item = (&'a [u8], usize)> {
+        let from = self.index.partition_point(|e| e.key.as_slice() <= start);
+        self.index[from..].iter().map(|e| (e.key.as_slice(), e.len as usize)).take_while(move |(k, _)| *k < end)
+    }
+
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
         let h = fnv64(key);

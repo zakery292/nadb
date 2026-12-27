@@ -102,6 +102,13 @@ impl Reader for InfoSchema<'_> {
             self.base.visit(s, e, f)
         }
     }
+    fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if virtual_key(s) {
+            self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
+        } else {
+            self.base.visit_where(s, e, keep, f)
+        }
+    }
 }
 
 fn virtual_key(k: &[u8]) -> bool {

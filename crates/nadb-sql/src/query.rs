@@ -1067,26 +1067,32 @@ impl<'a> Pick<'a> {
     }
 
     fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
-        if !self.tests.is_empty() {
-            let mut i = 0; // the next test
-            let mut ok = true;
-            row_cells(b, &mut |c, v| {
-                while ok && i < self.tests.len() && self.tests[i].col <= c {
-                    ok = self.tests[i].passes((self.tests[i].col == c).then_some(v))?;
-                    i += 1;
-                }
-                Ok(ok && i < self.tests.len())
-            })?;
-            // Columns after the last stored one are NULL.
-            while ok && i < self.tests.len() {
-                ok = self.tests[i].passes(None)?;
+        if self.passes(b)? { self.decode(b, ncols).map(Some) } else { Ok(None) }
+    }
+
+    fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
+        row_decode_some(b, ncols, self.need)
+    }
+
+    fn passes(&self, b: &[u8]) -> Result<bool, String> {
+        if self.tests.is_empty() {
+            return Ok(true);
+        }
+        let mut i = 0; // the next test
+        let mut ok = true;
+        row_cells(b, &mut |c, v| {
+            while ok && i < self.tests.len() && self.tests[i].col <= c {
+                ok = self.tests[i].passes((self.tests[i].col == c).then_some(v))?;
                 i += 1;
             }
-            if !ok {
-                return Ok(None);
-            }
+            Ok(ok && i < self.tests.len())
+        })?;
+        // Columns after the last stored one are NULL.
+        while ok && i < self.tests.len() {
+            ok = self.tests[i].passes(None)?;
+            i += 1;
         }
-        row_decode_some(b, ncols, self.need).map(Some)
+        Ok(ok)
     }
 }
 
@@ -1157,8 +1163,16 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
                 // A long read of rows: the rest where they lie, not in pages
                 // of copies.
                 let mut go = Ok(true);
-                rd.visit(&from, end, &mut |k, v| {
-                    go = match pick.row(v, t.columns.len()) {
+                let bad = std::sync::atomic::AtomicBool::new(false);
+                let keep = |v: &[u8]| {
+                    pick.passes(v).unwrap_or_else(|_| {
+                        bad.store(true, Ordering::Release);
+                        true // its error is raised below, in its turn
+                    })
+                };
+                rd.visit_where(&from, end, &keep, &mut |k, v| {
+                    let row = if bad.load(Ordering::Acquire) { pick.row(v, t.columns.len()) } else { pick.decode(v, t.columns.len()).map(Some) };
+                    go = match row {
                         Ok(None) => Ok(true),
                         Ok(Some(vals)) => f(&k[6..], vals),
                         Err(e) => Err(e),
@@ -1589,6 +1603,13 @@ impl Reader for Derived<'_> {
             let _ = self.rows.range(s.to_vec()..e.to_vec()).all(|(k, v)| f(k, v));
         } else {
             self.base.visit(s, e, f)
+        }
+    }
+    fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if derived_key(s) {
+            self.visit(s, e, &mut |k, v| !keep(v) || f(k, v))
+        } else {
+            self.base.visit_where(s, e, keep, f)
         }
     }
 }

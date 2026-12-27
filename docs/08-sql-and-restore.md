@@ -168,8 +168,13 @@ character) are not a goal; the parity report notes the mapping.
 - A WHERE no key can narrow reads every row, but copies few: conditions of
   the form `column op constant` (also `IN`, `BETWEEN`, `IS [NOT] NULL`) are
   tested on the stored bytes, up to the first condition that is anything
-  else, and only the columns the statement uses are decoded. In a
-  transaction the rows are read in pages, which COMMIT checks again.
+  else, and only the columns the statement uses are decoded. A long
+  read is split over several threads, each unpacking and testing stretches
+  of the table; the rows that pass come back in key order to the one thread
+  that does the rest (grouping, sums, sorting). All reads together use at
+  most the CPUs less one for this; with none free a read runs on its own
+  thread alone. In a transaction the rows are read in pages by one thread,
+  and COMMIT checks them again.
 - Column names are checked before anything is read. `LIMIT 0` then reads
   nothing, unless a clause has a function or a subquery (they run, as they
   may be errors) or the FROM has a derived table (it is still built).

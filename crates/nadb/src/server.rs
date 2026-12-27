@@ -1874,6 +1874,9 @@ impl Reader for ViewReader {
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.0.visit(start, end, f)
     }
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.0.visit_where(start, end, keep, f)
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -2353,6 +2356,13 @@ impl Reader for TxReader<'_> {
             return self.base.visit(start, end, f);
         }
         nadb_sql::catalog::visit_by_scan(self, start, end, f)
+    }
+
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.visit_where(start, end, keep, f);
+        }
+        self.visit(start, end, &mut |k, v| !keep(v) || f(k, v))
     }
 
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

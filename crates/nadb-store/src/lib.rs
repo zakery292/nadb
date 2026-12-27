@@ -368,6 +368,81 @@ impl View {
         }
     }
 
+    /// `visit` of the rows whose value passes `keep`. A long range is read by
+    /// several threads: each unpacks and tests stretches of it and hands over
+    /// copies of what passed; `f` sees the rows here, in key order.
+    pub fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: impl FnMut(&[u8], &[u8]) -> bool) {
+        let free = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1);
+        self.visit_with(start, end, keep, f, free, 128)
+    }
+
+    /// `threads`: all such reads of the process together. `blocks`: per stretch.
+    fn visit_with(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), mut f: impl FnMut(&[u8], &[u8]) -> bool, threads: usize, blocks: usize) {
+        let runs = self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..]));
+        // Cut at block starts of the run with the most blocks in the range.
+        let cuts = runs.map(|r| r.iter().flat_map(|t| t.block_keys(start, end)).step_by(blocks).skip(1).map(|(k, _)| k).collect::<Vec<_>>()).max_by_key(|c| c.len()).unwrap_or_default();
+        let helpers = Helpers::take(threads.min(cuts.len() + 1));
+        if cuts.len() < 2 || helpers.0 < 2 {
+            return self.visit(start, end, |k, v| !keep(v) || f(k, v));
+        }
+        let mut edges = vec![start];
+        edges.extend(cuts);
+        edges.push(end);
+        edges.dedup(); // versions of one key can start several blocks
+        let (edges, n) = (&edges, helpers.0);
+        std::thread::scope(|s| {
+            // Worker w reads stretches w, w + n, ...; taking turns between
+            // their channels gives the rows back in order. The channels bound
+            // what is read ahead, and closing them (a stop, or an unwinding
+            // `f`) ends the workers.
+            let from: Vec<_> = (0..n)
+                .map(|w| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
+                    s.spawn(move || {
+                        let read = std::panic::AssertUnwindSafe(|| {
+                            for e in edges.windows(2).skip(w).step_by(n) {
+                                let mut rows = Rows::default();
+                                let mut open = true;
+                                self.visit(e[0], e[1], |k, v| {
+                                    if keep(v) {
+                                        rows.push(k, v);
+                                        if rows.bytes.len() >= 1 << 20 {
+                                            open = tx.send(Part::Rows(std::mem::take(&mut rows))).is_ok();
+                                        }
+                                    }
+                                    open
+                                });
+                                if !open || tx.send(Part::Last(rows)).is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        // A damaged block is the reader's panic, with its message.
+                        if let Err(p) = std::panic::catch_unwind(read) {
+                            let _ = tx.send(Part::Panic(p));
+                        }
+                    });
+                    rx
+                })
+                .collect();
+            for i in 0..edges.len() - 1 {
+                loop {
+                    let (rows, last) = match from[i % n].recv().expect("a scan worker ended early") {
+                        Part::Rows(r) => (r, false),
+                        Part::Last(r) => (r, true),
+                        Part::Panic(p) => std::panic::resume_unwind(p),
+                    };
+                    if !rows.each(&mut f) {
+                        return;
+                    }
+                    if last {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     /// Live keys in [start, end) at the view's version, in key order.
     pub fn range(self, start: &[u8], end: Option<&[u8]>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         let at = self.at;
@@ -390,6 +465,110 @@ impl View {
             decided = Some(r.key.clone());
             r.val.map(|v| (r.key, v))
         })
+    }
+}
+
+/// Threads helping long reads now, all reads together.
+static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// This read's share of them, given back on drop.
+struct Helpers(usize);
+
+impl Helpers {
+    fn take(limit: usize) -> Helpers {
+        let mut got = 0;
+        let _ = HELPERS.try_update(AtOrd::AcqRel, AtOrd::Acquire, |used| {
+            got = limit.saturating_sub(used);
+            Some(used + got)
+        });
+        Helpers(got)
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        HELPERS.fetch_sub(self.0, AtOrd::AcqRel);
+    }
+}
+
+/// Rows copied end to end, with where each key and value ends.
+#[derive(Default)]
+struct Rows {
+    bytes: Vec<u8>,
+    ends: Vec<(usize, usize)>,
+}
+
+impl Rows {
+    fn push(&mut self, k: &[u8], v: &[u8]) {
+        self.bytes.extend_from_slice(k);
+        let key = self.bytes.len();
+        self.bytes.extend_from_slice(v);
+        self.ends.push((key, self.bytes.len()));
+    }
+
+    fn each(&self, f: &mut impl FnMut(&[u8], &[u8]) -> bool) -> bool {
+        let mut at = 0;
+        self.ends.iter().all(|&(key, end)| {
+            let row = (&self.bytes[at..key], &self.bytes[key..end]);
+            at = end;
+            f(row.0, row.1)
+        })
+    }
+}
+
+enum Part {
+    Rows(Rows),
+    Last(Rows),
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// Read by several threads: the same rows in the same order as one,
+    /// at old versions, with deletes and unflushed writes, and stopping.
+    #[test]
+    fn threads_give_what_one_reader_gives() {
+        let dir = std::env::temp_dir().join(format!("nadb-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = Store::open(&dir, Options { mem_limit: 64 << 10, history: 1000, table_size: 200 << 10, ..Default::default() }).unwrap();
+        let mut x = 9u64;
+        for ver in 1..=60u64 {
+            for _ in 0..200 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let k = format!("k{:05}", (x >> 33) % 4000).into_bytes();
+                s.write(k, ver, ((x >> 20) % 5 > 0).then(|| vec![(x >> 40) as u8; (x >> 50) as usize % 400]));
+            }
+            // One key's versions fill several blocks.
+            s.write(b"k02000".to_vec(), ver, Some(vec![ver as u8; 3000]));
+            s.set_applied(ver);
+            if ver < 58 {
+                s.run_jobs_now().unwrap();
+            }
+        }
+        assert!(s.stats().mem_bytes > 0 && s.stats().tables > 1, "{:?}", s.stats());
+        let keep = |v: &[u8]| v.first().is_some_and(|b| b % 3 == 0);
+        for at in [60, 41, 7] {
+            let v = s.view(at).unwrap();
+            for (lo, hi) in [("a", "z"), ("k00500", "k03210"), ("k01000", "k01000"), ("x", "z")] {
+                let (lo, hi) = (lo.as_bytes(), hi.as_bytes());
+                let want: Vec<_> = v.scan(lo, hi, usize::MAX).into_iter().filter(|(_, v)| keep(v)).collect();
+                for threads in [0, 1, 2, 3, 7] {
+                    for stop in [usize::MAX, 1, 90] {
+                        let mut got = Vec::new();
+                        v.visit_with(lo, hi, &keep, |k, v| { got.push((k.to_vec(), v.to_vec())); got.len() < stop }, threads, 2);
+                        assert!(got == want[..want.len().min(stop)], "at {at} threads {threads} stop {stop}");
+                    }
+                }
+            }
+        }
+        // A worker's panic arrives with its message, and its share is returned.
+        let v = s.view(60).unwrap();
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", &|_| panic!("block checksum mismatch"), |_, _| true, 3, 2))).unwrap_err();
+        assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
+        assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 

@@ -252,6 +252,11 @@ pub trait Reader {
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         visit_by_scan(self, start, end, f)
     }
+    /// `visit` of the rows whose value passes `keep`; a store may test a long
+    /// range on several threads.
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.visit(start, end, &mut |k, v| !keep(v) || f(k, v))
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).
