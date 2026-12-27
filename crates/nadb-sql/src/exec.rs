@@ -1427,4 +1427,29 @@ mod tests {
         assert_eq!(r("SELECT REGEXP_REPLACE(t, '[aeiou]', '*') FROM r ORDER BY id"), vec!["*ppl*", "b*n*n*", "NULL"]);
         assert_eq!(r("SELECT REGEXP_SUBSTR('x12y345', '[0-9]+', 1, 2), REGEXP_INSTR('x12y345', '[0-9]+', 1, 2)"), vec!["345,5"]);
     }
+
+    /// ROADMAP M3.3: EXCEPT and INTERSECT [ALL | DISTINCT], INTERSECT first.
+    #[test]
+    fn except_intersect() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "CREATE TABLE y (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO x VALUES (1, 1), (2, 1), (3, 2), (4, 3)").unwrap();
+        run(&db, "INSERT INTO y VALUES (1, 1), (2, 3), (3, 4)").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        assert_eq!(r("SELECT v FROM x EXCEPT SELECT v FROM y ORDER BY v"), vec!["2"]);
+        assert_eq!(r("SELECT v FROM x INTERSECT SELECT v FROM y ORDER BY v"), vec!["1", "3"]);
+        assert_eq!(r("SELECT v FROM x EXCEPT ALL SELECT v FROM y ORDER BY v"), vec!["1", "2"]);
+        assert_eq!(r("SELECT v FROM x INTERSECT ALL SELECT v FROM y ORDER BY v"), vec!["1", "3"]);
+        assert_eq!(r("SELECT v FROM x EXCEPT DISTINCT SELECT 9 ORDER BY v"), vec!["1", "2", "3"]);
+        // INTERSECT binds tighter: 4 UNION ({1,1,2,3} INTERSECT {1,3,4}).
+        assert_eq!(r("SELECT 4 UNION SELECT v FROM x INTERSECT SELECT v FROM y ORDER BY 1"), vec!["1", "3", "4"]);
+        // Left to right otherwise: ({1,2,3} EXCEPT {1,3,4}) UNION 4.
+        assert_eq!(r("SELECT v FROM x EXCEPT SELECT v FROM y UNION SELECT 4 ORDER BY 1"), vec!["2", "4"]);
+        assert_eq!(r("(SELECT v FROM x UNION SELECT 4) INTERSECT SELECT v FROM y ORDER BY 1"), vec!["1", "3", "4"]);
+        // A DISTINCT UNION before it is applied first.
+        assert_eq!(r("SELECT v FROM x UNION SELECT 1 EXCEPT ALL SELECT 1 ORDER BY 1"), vec!["2", "3"]);
+        assert_eq!(r("SELECT COUNT(*) FROM (SELECT v FROM x INTERSECT SELECT v FROM y) t"), vec!["2"]);
+        assert!(r("SELECT v FROM x EXCEPT SELECT v FROM y").len() == 1);
+    }
 }

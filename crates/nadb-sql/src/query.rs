@@ -3082,7 +3082,8 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     let mut texts: Vec<bool> = columns.iter().map(|c| text_mode(c).is_some()).collect();
     // The types a column has in its members.
     let mut kinds: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| vec![c.kind.clone()]).collect();
-    for (all, m) in members {
+    for (op, m) in members {
+        let all = op.all;
         let r = select(&m, cat, rd, ctx, s);
         ctx.modes = saved.clone();
         let r = r?;
@@ -3105,6 +3106,41 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             }
             c.whole = c.whole.zip(o.whole).map(|(a, b)| a && b);
             c.nullable |= o.nullable;
+        }
+        if op.kind != SetKind::Union {
+            // EXCEPT / INTERSECT: what came before (its DISTINCT UNIONs
+            // applied first), set against this member, row by row under the
+            // columns' collations. ALL counts each row's copies; DISTINCT
+            // (the default) leaves one of each.
+            let modes: Vec<_> = columns.iter().map(text_mode).collect();
+            if distinct > 0 {
+                let mut seen = std::collections::HashSet::new();
+                let mut at = 0;
+                rows.retain(|r| {
+                    at += 1;
+                    at > distinct || seen.insert(distinct_key_in(r, &modes))
+                });
+                distinct = 0;
+            }
+            let mut have: HashMap<_, usize> = HashMap::new();
+            for row in &r.rows {
+                *have.entry(distinct_key_in(row, &modes)).or_default() += 1;
+            }
+            let except = op.kind == SetKind::Except;
+            rows.retain(|row| match have.get_mut(&distinct_key_in(row, &modes)) {
+                Some(n) if all && *n > 0 => {
+                    *n -= 1;
+                    !except
+                }
+                Some(_) if all => except,
+                Some(_) => !except,
+                None => except,
+            });
+            if !all {
+                let mut seen = std::collections::HashSet::new();
+                rows.retain(|r| seen.insert(distinct_key_in(r, &modes)));
+            }
+            continue;
         }
         charge.add(r.rows.iter().map(|r| row_bytes(r)).sum())?;
         rows.extend(r.rows);

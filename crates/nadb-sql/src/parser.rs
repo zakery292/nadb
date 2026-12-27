@@ -384,11 +384,27 @@ impl<'a> Parser<'a> {
 
     fn select_here(&mut self) -> R<Select> {
         let (mut head, _) = self.select_member()?;
-        if !self.is_kw("UNION") {
+        let set_word = |p: &Self| p.is_kw("UNION") || p.is_kw("EXCEPT") || p.is_kw("INTERSECT");
+        if !set_word(self) {
             return Ok(head);
         }
         let mut last_paren = false;
-        while self.eat_kw("UNION") {
+        // The last member went into the member before it (INTERSECT after
+        // a UNION or EXCEPT member: `a UNION b INTERSECT c` is a UNION (b
+        // INTERSECT c), as MySQL 8.0.31).
+        let mut nested = false;
+        // Members a bracketed first member brought with it: (a UNION b)
+        // INTERSECT c is no a UNION (b INTERSECT c).
+        let own = head.union.len();
+        while set_word(self) {
+            let kind = if self.eat_kw("UNION") {
+                SetKind::Union
+            } else if self.eat_kw("EXCEPT") {
+                SetKind::Except
+            } else {
+                self.bump();
+                SetKind::Intersect
+            };
             let all = if self.eat_kw("ALL") {
                 true
             } else {
@@ -396,13 +412,23 @@ impl<'a> Parser<'a> {
                 false
             };
             let (m, p) = self.select_member()?;
-            head.union.push((all, m));
+            let op = SetOp { kind, all };
+            let after_member = head.union.len() > own && head.union.last().is_some_and(|(o, _)| o.kind != SetKind::Intersect);
+            nested = kind == SetKind::Intersect && after_member;
+            if nested {
+                head.union.last_mut().unwrap().1.union.push((op, m));
+            } else {
+                head.union.push((op, m));
+            }
             last_paren = p;
         }
         let (order_by, (limit, offset)) = if last_paren {
             (self.order_by()?, self.limit()?)
         } else {
-            let l = &mut head.union.last_mut().unwrap().1;
+            let mut l = &mut head.union.last_mut().unwrap().1;
+            if nested {
+                l = &mut l.union.last_mut().unwrap().1;
+            }
             (std::mem::take(&mut l.order_by), (l.limit.take(), std::mem::take(&mut l.offset)))
         };
         if order_by.is_empty() && limit.is_none() && offset == 0 {
@@ -2405,7 +2431,7 @@ fn full_window(spec: &Expr, named: &[(String, Expr)], depth: usize) -> Result<Ex
 /// Words that end a select item or table name: never taken as a bare alias.
 fn is_clause_word(w: &str) -> bool {
     const W: &[&str] = &[
-        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW",
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW",
     ];
     W.iter().any(|k| k.eq_ignore_ascii_case(w))
 }

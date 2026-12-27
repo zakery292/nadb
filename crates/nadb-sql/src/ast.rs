@@ -424,11 +424,28 @@ pub struct Select {
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
     pub offset: u64,
-    /// `UNION [ALL | DISTINCT]` members after this one (true = ALL). A
-    /// union's own ORDER BY / LIMIT wrap it as a derived table (parser).
-    pub union: Vec<(bool, Select)>,
+    /// `UNION / EXCEPT / INTERSECT [ALL | DISTINCT]` members after this one,
+    /// run left to right (INTERSECT binds tighter: the parser puts it in
+    /// the member before it). A union's own ORDER BY / LIMIT wrap it as a
+    /// derived table (parser).
+    pub union: Vec<(SetOp, Select)>,
     /// FOR UPDATE, FOR SHARE.
     pub lock: Option<RowLock>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SetKind {
+    Union,
+    Except,
+    Intersect,
+}
+
+/// How a member joins what comes before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetOp {
+    pub kind: SetKind,
+    /// ALL: duplicates kept (DISTINCT, the default, removes them).
+    pub all: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
