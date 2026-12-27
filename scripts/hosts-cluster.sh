@@ -3,7 +3,7 @@
 #   scripts/hosts-cluster.sh deploy | start | stop | wipe | kill N | start-node N | status | logs N
 # NADB_CLUSTER names every node: "id=D|W@host:peerport:clientport,..." (the same
 # string every node is given). The binary is copied from $NADB_BIN (default:
-# this checkout's release build) to ~/nadb-run/nadb on each host; data and log
+# this checkout's release build) to ~/nadb-run/nadb on each host, the console to ~/nadb-run/ui; data and log
 # live in ~/nadb-run/data and ~/nadb-run/node.log there. Extra serve flags
 # (e.g. --http 0.0.0.0:7300) come from $NADB_SERVE_ARGS.
 set -u
@@ -31,7 +31,7 @@ note() { failed="$failed $1"; echo "FAILED on node $1 ($(host_of "$1"))" >&2; }
 finish() { [ -z "$failed" ] || { echo "$1 failed on node(s):$failed" >&2; exit 1; }; echo "$2"; }
 
 case "${1:-}" in
-  deploy) for i in $(ids); do h=$(host_of "$i"); { $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && echo "deployed to $h"; } || note "$i"; done; finish deploy deployed ;;
+  deploy) for i in $(ids); do h=$(host_of "$i"); { $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && scp -qr "$(dirname "$0")/../ui" "$h:nadb-run/" && echo "deployed to $h"; } || note "$i"; done; finish deploy deployed ;;
   start) for i in $(ids); do start_node "$i" || note "$i"; done; finish start started ;;
   start-node) start_node "$2" ;;
   stop) for i in $(ids); do stop_node "$i" || note "$i"; done; finish stop stopped ;;

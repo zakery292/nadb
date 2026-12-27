@@ -108,6 +108,7 @@ pub struct ServeOpts {
 }
 
 pub fn serve(opts: ServeOpts) -> ! {
+    crate::sysinfo::started();
     // Results being built share the memory-sized budget answers use.
     nadb_sql::query::set_result_limit(crate::answer::budget());
     eprintln!("nadb: result and answer budget {} MiB each", crate::answer::budget() >> 20);

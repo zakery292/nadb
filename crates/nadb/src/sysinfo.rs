@@ -126,16 +126,19 @@ pub fn snapshot(data_dir: &Path) -> String {
         u(dir_bytes),
         // Totals since the process started, for costing.
         stat.map(|s| format!("{:.2}", s.cpu_ticks as f64 / TICKS_PER_S)).unwrap_or("null".into()),
-        f0(stat.and_then(|s| Some(host_up()? - s.start_ticks as f64 / TICKS_PER_S)).map(|t| t.max(0.0))),
+        f0(Some(started().elapsed().as_secs_f64())),
         u(io.map(|i| i.1)),
         SENT_PEERS.load(Ordering::Relaxed),
         SENT_CLIENTS.load(Ordering::Relaxed),
     )
 }
 
-/// Seconds since the machine started.
-fn host_up() -> Option<f64> {
-    read("/proc/uptime")?.split_whitespace().next()?.parse().ok()
+/// When this process started: the server calls it first thing. (Not from
+/// /proc: in a container the uptime is the container's and the process's
+/// start time the host's.)
+pub fn started() -> Instant {
+    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(Instant::now)
 }
 
 fn measure_dir(dir: PathBuf) {
@@ -200,12 +203,9 @@ fn f1(v: Option<f64>) -> String {
 struct Stat {
     cpu_ticks: u64,
     threads: u64,
-    /// When it started, in ticks since the machine did.
-    start_ticks: u64,
 }
 
-/// `/proc/self/stat`: utime + stime (fields 14, 15), num_threads (20) and
-/// starttime (22).
+/// `/proc/self/stat`: utime + stime (fields 14, 15) and num_threads (20).
 /// The command name (field 2) is in parentheses and may hold spaces.
 fn parse_stat(s: &str) -> Option<Stat> {
     let rest = &s[s.rfind(')')? + 1..];
@@ -214,7 +214,7 @@ fn parse_stat(s: &str) -> Option<Stat> {
     let utime: u64 = f.get(11)?.parse().ok()?;
     let stime: u64 = f.get(12)?.parse().ok()?;
     let threads: u64 = f.get(17)?.parse().ok()?;
-    Some(Stat { cpu_ticks: utime + stime, threads, start_ticks: f.get(19)?.parse().ok()? })
+    Some(Stat { cpu_ticks: utime + stime, threads })
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn stat_fields_after_a_name_with_spaces_and_parens() {
         let s = "4242 (nadb (x) y) S 1 4242 4242 0 -1 4194560 1234 0 0 0 750 250 0 0 20 0 17 0 123456 987654321 2048 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
-        assert_eq!(parse_stat(s), Some(Stat { cpu_ticks: 1000, threads: 17, start_ticks: 123456 }));
+        assert_eq!(parse_stat(s), Some(Stat { cpu_ticks: 1000, threads: 17 }));
         assert_eq!(parse_stat("garbage"), None);
         assert_eq!(parse_stat("1 (x) S 1 2"), None);
     }
