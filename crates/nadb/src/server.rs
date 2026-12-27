@@ -444,6 +444,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                         pending.insert(req, reply);
                         outs = node.step(now(), Input::Write { req, payload: Vec::new(), level: Durability::Default });
                     }
+                    // A version this node's store has not reached yet (a
+                    // follower applies in slices behind the commit) is not
+                    // answered: absence there would be a false negative
+                    // (review of 4017f1b).
+                    Cmd::Get { at: Some(at), .. } | Cmd::Scan { at: Some(at), .. } if at > store.applied() => {
+                        let _ = reply.send(format!(
+                            "{{\"ok\":false,\"error\":\"retry\",\"detail\":\"this node has applied up to {}; ask again shortly or ask the Peacekeeper\",\"applied\":{}}}",
+                            store.applied(),
+                            store.applied()
+                        ));
+                    }
                     Cmd::Get { key, at } => {
                         let at = at.unwrap_or(store.applied());
                         let tail = format!("\"at\":{},\"node\":{},\"role\":\"{}\"", at, node.id(), role_name(&node));
@@ -1453,7 +1464,10 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         n.last_index(),
         n.flushed_index(),
         n.commit_index(),
-        n.applied_index(),
+        // What the store holds and reads see, not what the core has handed
+        // out to apply (a follower applies behind it): STATUS.applied is a
+        // read fence (review of 4017f1b).
+        store.applied(),
         st.tables,
         st.table_bytes,
         st.mem_bytes,
