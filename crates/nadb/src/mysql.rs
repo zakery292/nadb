@@ -690,6 +690,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
         _ if d.contains("duplicate entry") => (1062, "23000"),
         _ if d.contains("cannot add or update a child row") => (1452, "23000"),
+        _ if d.contains("failed to open the referenced table") => (1824, "HY000"),
+        _ if d.contains("referenced by a foreign key constraint") => (3730, "HY000"),
         _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),

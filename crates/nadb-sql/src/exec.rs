@@ -200,6 +200,9 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
             let def = TableDef::new(ct, id, &name)?; // validate before writing
+            if !s.no_fk_checks {
+                crate::fk::check_create(cat, &def)?;
+            }
             let mut v = id.to_be_bytes().to_vec();
             v.extend_from_slice(sql.trim().as_bytes());
             batch.put(catalog_table_key(&name), v);
@@ -219,6 +222,10 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                     }
                     return Err(format!("table {} does not exist", name));
                 };
+                if !s.no_fk_checks {
+                    let all: Vec<String> = names.iter().map(|n| qualify(s, n)).collect();
+                    crate::fk::check_drop(cat, t, &all)?;
+                }
                 batch.del(catalog_table_key(&name));
                 batch.del(catalog_autoinc_key(t.id));
                 let start = t.id.to_be_bytes().to_vec();

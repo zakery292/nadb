@@ -1752,8 +1752,21 @@ mod tests {
         run(&db, "REPLACE INTO org VALUES (5, 21)").unwrap();
         assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["3"]], "teams of the replaced org cascaded");
         // Checks off: anything goes, as MySQL with FOREIGN_KEY_CHECKS=0.
+        // Review (4a5d546): a missing parent table refused at CREATE, and on
+        // writes when the table was made with checks off.
+        assert!(run(&db, "CREATE TABLE app.orphan (id INT PRIMARY KEY, p INT, CONSTRAINT fk_x FOREIGN KEY (p) REFERENCES absent (id))").unwrap_err().contains("Failed to open the referenced table"));
+        assert!(run(&db, "DROP TABLE org").unwrap_err().contains("referenced by a foreign key"));
+        // Review (4a5d546): a binary child under a folded parent key; the
+        // child index must not hide 'ABC' from a delete of 'abc'.
+        run(&db, "CREATE TABLE app.p (code VARCHAR(16) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)").unwrap();
+        run(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code))").unwrap();
+        run(&db, "INSERT INTO p VALUES ('abc')").unwrap();
+        run(&db, "INSERT INTO c VALUES (1, 'ABC')").unwrap();
+        assert!(run(&db, "DELETE FROM p WHERE code = 'abc'").unwrap_err().contains("parent row"));
         let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
         run_as(&db, "INSERT INTO member VALUES (9, 999)", &off).unwrap();
+        run_as(&db, "CREATE TABLE app.orphan (id INT PRIMARY KEY, p INT, CONSTRAINT fk_x FOREIGN KEY (p) REFERENCES absent (id))", &off).unwrap();
+        assert!(run(&db, "INSERT INTO orphan VALUES (1, 5)").unwrap_err().contains("Failed to open the referenced table"));
         assert_eq!(q(&db, "SELECT team_id FROM member WHERE id = 9"), vec![vec!["999"]]);
     }
 

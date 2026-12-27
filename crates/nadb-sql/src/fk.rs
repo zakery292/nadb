@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::ast::FkAction;
 use crate::catalog::*;
-use crate::eval::{compare, Ctx};
+use crate::eval::Ctx;
 use crate::exec::{pk_bytes, row_key, Batch, Layered};
 use crate::value::*;
 
@@ -37,26 +37,73 @@ fn table_db(t: &TableDef) -> &str {
     t.name.split_once('.').map(|(d, _)| d).unwrap_or("")
 }
 
-fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Option<Link> {
+fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Result<Link, String> {
     let fk = &child.foreign_keys[i];
+    let name = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", child.name.rsplit('.').next().unwrap_or(""), i + 1));
     let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(child), fk.ref_table) };
-    let parent = cat.get(&full).or_else(|| cat.tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full)).map(|(_, v)| v))?.clone();
-    let cols: Option<Vec<usize>> = fk.columns.iter().map(|c| child.column(c)).collect();
-    let ref_cols: Option<Vec<usize>> = fk.ref_columns.iter().map(|c| parent.column(c)).collect();
-    Some(Link {
+    let parent = if full.eq_ignore_ascii_case(&child.name) {
+        child.clone()
+    } else {
+        cat.get(&full)
+            .or_else(|| cat.tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full)).map(|(_, v)| v))
+            .ok_or_else(|| format!("Failed to open the referenced table '{}' (foreign key {} of {})", fk.ref_table, name, child.name))?
+            .clone()
+    };
+    let cols: Vec<usize> = fk.columns.iter().map(|c| child.column(c).ok_or_else(|| format!("Key column '{}' doesn't exist in table (foreign key {})", c, name))).collect::<Result<_, _>>()?;
+    let ref_cols: Vec<usize> = fk.ref_columns.iter().map(|c| parent.column(c).ok_or_else(|| format!("Failed to add the foreign key constraint. Missing column '{}' for constraint '{}' in the referenced table '{}'", c, name, parent.name))).collect::<Result<_, _>>()?;
+    if cols.len() != ref_cols.len() {
+        return Err(format!("foreign key {} has {} columns but references {}", name, cols.len(), ref_cols.len()));
+    }
+    Ok(Link {
         child: child.clone(),
-        name: fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", child.name.rsplit('.').next().unwrap_or(""), i + 1)),
-        cols: cols?,
+        name,
+        cols,
         parent,
-        ref_cols: ref_cols?,
+        ref_cols,
         on_delete: fk.on_delete.clone().unwrap_or(FkAction::NoAction),
         on_update: fk.on_update.clone().unwrap_or(FkAction::NoAction),
     })
 }
 
-/// The keys `t` declares.
-fn outgoing(cat: &Catalog, t: &Arc<TableDef>) -> Vec<Link> {
-    (0..t.foreign_keys.len()).filter_map(|i| resolve(cat, t, i)).collect()
+/// The keys `t` declares. One that does not resolve (its table or a column
+/// is missing: created with checks off) refuses the write rather than
+/// letting rows through unchecked.
+fn outgoing(cat: &Catalog, t: &Arc<TableDef>) -> Result<Vec<Link>, String> {
+    (0..t.foreign_keys.len()).map(|i| resolve(cat, t, i)).collect()
+}
+
+/// CREATE TABLE with checks on: every key must resolve now, as MySQL.
+pub(crate) fn check_create(cat: &Catalog, t: &TableDef) -> Result<(), String> {
+    outgoing(cat, &Arc::new(t.clone())).map(|_| ())
+}
+
+/// DROP TABLE with checks on: refused while another table references it.
+pub(crate) fn check_drop(cat: &Catalog, t: &TableDef, dropping: &[String]) -> Result<(), String> {
+    for l in incoming(cat, t) {
+        if l.child.id != t.id && !dropping.iter().any(|d| d.eq_ignore_ascii_case(&l.child.name)) {
+            return Err(format!("Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.", t.name, l.name, l.child.name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether two column kinds agree on which values are equal (text: the
+/// same collation; numbers and times compare by value whatever the width).
+fn same_equality(a: &Kind, b: &Kind) -> bool {
+    match (a, b) {
+        (Kind::Text { mode: x, .. }, Kind::Text { mode: y, .. }) => x == y,
+        (Kind::Text { .. } | Kind::Bytes { .. } | Kind::Json, _) | (_, Kind::Text { .. } | Kind::Bytes { .. } | Kind::Json) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        _ => true,
+    }
+}
+
+/// Equal under `k`'s rules (its collation): the key encodings agree.
+fn equal_under(k: &Kind, a: &Value, b: &Value) -> bool {
+    let (Ok(a), Ok(b)) = (a.clone().coerce(k), b.clone().coerce(k)) else { return false };
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    key_encode(&mut x, &a, k, None, false);
+    key_encode(&mut y, &b, k, None, false);
+    x == y
 }
 
 /// Keys in other tables (or this one) that point at `t`.
@@ -64,7 +111,7 @@ fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
     let mut out = Vec::new();
     for c in cat.tables.values() {
         for i in 0..c.foreign_keys.len() {
-            if let Some(l) = resolve(cat, c, i) {
+            if let Ok(l) = resolve(cat, c, i) {
                 if l.parent.id == t.id {
                     out.push(l);
                 }
@@ -86,13 +133,22 @@ pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
 
 /// Rows of `t` whose columns `cols` equal `vals` (via an index whose
 /// leading parts are those columns when there is one, else a scan).
-fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rd: &dyn Reader, batch: &Batch, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>, String> {
+/// Equality is decided by `rule` (the referenced columns' kinds, so their
+/// collation): an index of `t` narrows the search only where `t`'s column
+/// agrees with it (review: a binary child index under a folded parent key
+/// missed 'ABC' when looking for 'abc').
+fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rule: &[&Kind], rd: &dyn Reader, batch: &Batch, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>, String> {
     let l = Layered { base: rd, batch };
     let mut out = Vec::new();
+    let narrow = cols.iter().zip(rule).all(|(c, k)| same_equality(&t.columns[*c].kind, k));
     let exact: Option<Vec<Value>> = cols.iter().zip(vals).map(|(c, v)| v.clone().coerce(&t.columns[*c].kind).ok()).collect();
-    let Some(exact) = exact else { return Ok(out) };
+    let exact = match exact {
+        Some(e) => e,
+        None if narrow => return Ok(out), // not representable in t: no row has it
+        None => vals.to_vec(),
+    };
     // The primary key itself.
-    if t.pk.len() == cols.len() && t.pk.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none()) {
+    if narrow && t.pk.len() == cols.len() && t.pk.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none()) {
         let mut row = vec![Value::Null; t.columns.len()];
         for (c, v) in cols.iter().zip(&exact) {
             row[*c] = v.clone();
@@ -103,8 +159,8 @@ fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rd: &dyn Reader, batc
         }
         return Ok(out);
     }
-    let matches = |row: &[Value]| cols.iter().zip(&exact).all(|(c, v)| compare(&row[*c], v) == Some(std::cmp::Ordering::Equal));
-    let ix = t.indexes.iter().find(|ix| ix.parts.len() >= cols.len() && ix.parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none()));
+    let matches = |row: &[Value]| cols.iter().zip(vals).zip(rule).all(|((c, v), k)| !row[*c].is_null() && equal_under(k, &row[*c], v));
+    let ix = if narrow { t.indexes.iter().find(|ix| ix.parts.len() >= cols.len() && ix.parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none())) } else { None };
     let (start, end, by_index) = match ix {
         Some(ix) => {
             let mut k = prefix(t.id, ix.id);
@@ -175,17 +231,18 @@ fn show_vals(vals: &[Value]) -> String {
 /// A child row about to be written: each of its keys must find a parent.
 /// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
 pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
-    for l in outgoing(cat, t) {
+    for l in outgoing(cat, t)? {
         let vals: Vec<Value> = l.cols.iter().map(|c| row[*c].clone()).collect();
         if vals.iter().any(|v| v.is_null()) {
             continue;
         }
+        let rule: Vec<&Kind> = l.ref_cols.iter().map(|c| &l.parent.columns[*c].kind).collect();
         if let Some(o) = old {
-            if l.cols.iter().all(|c| compare(&o[*c], &row[*c]) == Some(std::cmp::Ordering::Equal)) {
+            if l.cols.iter().zip(&rule).all(|(c, k)| !o[*c].is_null() && equal_under(k, &o[*c], &row[*c])) {
                 continue;
             }
         }
-        if rows_with(&l.parent, &l.ref_cols, &vals, rd, batch, 1)?.is_empty() {
+        if rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 1)?.is_empty() {
             return Err(format!(
                 "Cannot add or update a child row: a foreign key constraint fails ({} `{}` FOREIGN KEY ({}) REFERENCES {} ({}), value {})",
                 l.child.name, l.name,
@@ -215,15 +272,16 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
         if before.iter().any(|v| v.is_null()) {
             continue;
         }
+        let rule: Vec<&Kind> = l.ref_cols.iter().map(|c| &l.parent.columns[*c].kind).collect();
         let after: Option<Vec<Value>> = new.map(|n| l.ref_cols.iter().map(|c| n[*c].clone()).collect());
         if let Some(a) = &after {
-            if a.iter().zip(&before).all(|(x, y)| compare(x, y) == Some(std::cmp::Ordering::Equal)) {
+            if a.iter().zip(&before).zip(&rule).all(|((x, y), k)| !x.is_null() && equal_under(k, x, y)) {
                 continue; // the referenced values did not change
             }
         }
         let action = if after.is_some() { &l.on_update } else { &l.on_delete };
         let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault);
-        let children = rows_with(&l.child, &l.cols, &before, rd, batch, if restrict { 1 } else { usize::MAX })?;
+        let children = rows_with(&l.child, &l.cols, &before, &rule, rd, batch, if restrict { 1 } else { usize::MAX })?;
         // A row referencing itself, being deleted: not a child left behind.
         let children: Vec<_> = children.into_iter().filter(|(_, r)| !(l.child.id == t.id && new.is_none() && r.as_slice() == old)).collect();
         if children.is_empty() {
