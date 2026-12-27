@@ -191,7 +191,11 @@ fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<Strin
     let mut w = s.try_clone()?;
     w.write_all(format!("{}\n", line).as_bytes())?; // one write: no Nagle stall
     let mut resp = String::new();
-    BufReader::new(s).read_line(&mut resp)?;
+    // A connection closed without a reply is a failure, not an empty answer
+    // (review of 5b4bd77: callers took "" as a final reply).
+    if BufReader::new(s).read_line(&mut resp)? == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed without a reply"));
+    }
     Ok(resp.trim().to_string())
 }
 

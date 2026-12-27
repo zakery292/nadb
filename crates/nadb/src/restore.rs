@@ -581,7 +581,12 @@ fn read_after(members: &[Member], line: &str, wait: std::time::Duration, min_at:
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Some(r) if field(&r, "error") == Some("busy") => std::thread::sleep(std::time::Duration::from_millis(500)),
+            // Transient for a read: a busy node, a Peacekeeper change between
+            // finding it and asking (review of 5b4bd77), a version gone
+            // meanwhile; and an empty or unreadable answer.
+            Some(r) if matches!(field(&r, "error"), Some("busy" | "not_leader" | "retry" | "timeout" | "too_old")) || field(&r, "ok").is_none() => {
+                std::thread::sleep(std::time::Duration::from_millis(500))
+            }
             Some(_) => return None,
             None => std::thread::sleep(std::time::Duration::from_millis(500)),
         }
@@ -1167,24 +1172,29 @@ mod retry_tests {
 mod read_after_tests {
     use super::*;
 
-    /// A fake Peacekeeper that answers "busy" `busy` times, then the sum;
-    /// read_after must wait the busy answers out (it gave up on the first).
+    /// A fake Peacekeeper that answers busy, not_leader, closes without a
+    /// reply and sends an empty line before the sum: read_after must wait
+    /// all of them out (it gave up on the first).
     #[test]
     fn busy_answers_are_waited_out() {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            let mut busy = 3;
+            // Each transient answer once, then the sum.
+            let mut script = vec!["busy", "not_leader", "close", "", "busy"];
             for s in l.incoming() {
                 let mut s = s.unwrap();
                 let mut line = String::new();
                 BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
                 let r = if line.starts_with("STATUS") {
                     "{\"ok\":true,\"role\":\"peacekeeper\",\"term\":1}".to_string()
-                } else if busy > 0 {
-                    busy -= 1;
-                    "{\"ok\":false,\"error\":\"busy\"}".to_string()
+                } else if !script.is_empty() {
+                    match script.remove(0) {
+                        "close" => continue,
+                        "" => String::new(),
+                        e => format!("{{\"ok\":false,\"error\":\"{}\"}}", e),
+                    }
                 } else {
                     "{\"ok\":true,\"rows\":5,\"sum\":\"00000000000000ab\",\"at\":9}".to_string()
                 };
