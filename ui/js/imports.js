@@ -75,7 +75,7 @@ export function mountImports(root, cluster) {
     st.busy = true;
     const [imp, prog, drv] = await Promise.all([readAll(node.base, 'nadb_system.imports'), readAll(node.base, 'nadb_system.import_progress'), getJson(`${node.base}/compat.json`, TIMEOUT_MS)]);
     st.busy = false;
-    st.drivers = cleanDrivers(drv);
+    try { st.drivers = cleanDrivers(drv); } catch { st.drivers = { at: '', compared_with_mysql: false, results: [], groups: Object.create(null) }; }
     if (!imp.ok && imp.error === 'no_table') { st.data = { imports: [], progress: [] }; st.error = null; }
     else if (!imp.ok) { st.error = `Could not read the imports from ${node.label}: ${imp.error}.`; }
     else {
@@ -213,11 +213,14 @@ function doneText(r) {
  *  0739086: {"results":[null]} threw and stopped the screen). */
 function cleanDrivers(d) {
   if (!d || typeof d !== 'object' || !Array.isArray(d.results)) return null;
-  const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+  // Only primitives become text: an object may have no usable toString
+  // (review of bcdd7aa).
+  const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '');
   const results = d.results.filter((r) => r && typeof r === 'object').map((r) => ({
     group: str(r.group) || 'other', name: str(r.name) || '(unnamed check)', pass: r.pass === true, why: str(r.why), ms: typeof r.ms === 'number' ? r.ms : 0,
   }));
-  const groups = {};
+  // No prototype: a group called __proto__ is just a group.
+  const groups = Object.create(null);
   for (const r of results) {
     const g = (groups[r.group] ||= { passed: 0, total: 0 });
     g.total++; if (r.pass) g.passed++;
