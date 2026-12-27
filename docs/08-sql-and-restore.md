@@ -231,7 +231,7 @@ character) are not a goal; the parity report notes the mapping.
   nothing, unless a clause has a function or a subquery (they run, as they
   may be errors) or the FROM has a derived table (it is still built).
 - **Planner** (simple, honest): primary-key or index point/range when the
-  `WHERE` allows it, otherwise a full scan (`EXPLAIN` is not built).
+  `WHERE` allows it, otherwise a full scan. `EXPLAIN` tells which (doc 10).
 - **Access**: `nadb sql` (native protocol) for loading and tests first;
   the MySQL wire protocol (doc 10), so the `mysql` client, mysqldump replay and
   the reference application services' drivers connect unchanged. Grants and policies (doc 06)

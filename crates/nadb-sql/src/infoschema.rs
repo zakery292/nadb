@@ -66,7 +66,29 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     ("triggers", &[("TRIGGER_SCHEMA", false), ("TRIGGER_NAME", false), ("EVENT_OBJECT_TABLE", false)]),
     ("routines", &[("ROUTINE_SCHEMA", false), ("ROUTINE_NAME", false), ("ROUTINE_TYPE", false)]),
     ("engines", &[("ENGINE", false), ("SUPPORT", false), ("COMMENT", false), ("TRANSACTIONS", false), ("XA", false), ("SAVEPOINTS", false)]),
+    (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
+
+pub const PROCESSLIST: &str = "processlist";
+
+thread_local! {
+    static PROCESSES: std::cell::RefCell<Option<Vec<Vec<Value>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with these rows in PROCESSLIST. It is a table only then: the
+/// connections are known to the node they are made to, not where the other
+/// tables are read.
+pub fn with_processes<R>(rows: Vec<Vec<Value>>, body: impl FnOnce() -> R) -> R {
+    struct Gone;
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            PROCESSES.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    let _gone = Gone;
+    PROCESSES.with(|p| *p.borrow_mut() = Some(rows));
+    body()
+}
 
 /// Is this database name information_schema?
 pub fn is_info_schema(db: &str) -> bool {
@@ -240,7 +262,13 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             ]);
         }
     }
+    if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
+        data.insert(PROCESSLIST, rows);
+    }
     for (ti, (tname, cols)) in TABLES.iter().enumerate() {
+        if *tname == PROCESSLIST && !data.contains_key(tname) {
+            continue;
+        }
         let id = BASE + ti as u32;
         let def = TableDef {
             id,

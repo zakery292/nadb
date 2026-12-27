@@ -854,9 +854,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // In a transaction every read is checked again at COMMIT
                         // (serializable): a value read then written back stays right.
                         let log = std::cell::RefCell::new(TxLog::default());
-                        let rd = TxReader { base: &vr, batch: &tb, reserved: &none, log: tx.map(|_| &log) };
+                        let rd = TxReader { base: &vr, batch: &tb, reserved: &none, log: tx.filter(|_| !matches!(stmt, Stmt::Show(_))).map(|_| &log) };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
+                            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
                             _ => unreachable!(),
                         }))
@@ -2671,7 +2672,7 @@ fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<S
     if cat.views.is_empty() {
         return None;
     }
-    let list = nadb_sql::views::needs(&nadb_sql::query::tables_of_stmt(stmt), cat, &opts.session(db));
+    let list = nadb_sql::query::explain::needs(stmt, cat, &opts.session(db));
     if list.is_empty() || *right == needs_digest(&list) {
         return None;
     }

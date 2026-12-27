@@ -1,0 +1,158 @@
+//! The connections of this node's MySQL port, for SHOW PROCESSLIST and
+//! information_schema.PROCESSLIST. Each node knows its own only.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use nadb_sql::lexer::{tokenize, Tok};
+use nadb_sql::value::Value;
+
+/// A statement's text is kept up to here (MySQL shows as much).
+const MAX_INFO: usize = 65_535;
+
+struct Process {
+    user: String,
+    /// The account's host part: with the user, who this is.
+    account_host: String,
+    /// Where the client connects from.
+    peer: String,
+    db: String,
+    command: &'static str,
+    since: Instant,
+    info: Option<String>,
+}
+
+static ALL: Mutex<BTreeMap<u32, Arc<Mutex<Process>>>> = Mutex::new(BTreeMap::new());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One connection's entry; gone when dropped.
+pub struct Entry(u32, Arc<Mutex<Process>>);
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        lock(&ALL).remove(&self.0);
+    }
+}
+
+impl Entry {
+    pub fn new(id: u32, peer: String) -> Entry {
+        let p = Arc::new(Mutex::new(Process { user: "unauthenticated user".into(), account_host: String::new(), peer, db: String::new(), command: "Connect", since: Instant::now(), info: None }));
+        lock(&ALL).insert(id, p.clone());
+        Entry(id, p)
+    }
+
+    /// Logged in.
+    pub fn login(&self, user: &str, account_host: &str) {
+        let mut p = lock(&self.1);
+        (p.user, p.account_host) = (user.into(), account_host.into());
+    }
+
+    /// Busy with a statement.
+    pub fn runs(&self, command: &'static str, db: &str, sql: &str) {
+        let mut end = sql.len().min(MAX_INFO);
+        while !sql.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.set(command, db, Some(sql[..end].to_string()));
+    }
+
+    /// Waiting for its client.
+    pub fn sleeps(&self, db: &str) {
+        self.set("Sleep", db, None);
+    }
+
+    fn set(&self, command: &'static str, db: &str, info: Option<String>) {
+        let mut p = lock(&self.1);
+        if p.db != db {
+            p.db = db.into();
+        }
+        (p.command, p.since, p.info) = (command, Instant::now(), info);
+    }
+}
+
+/// The rows of information_schema.PROCESSLIST: all connections, or those of
+/// one account (user, host).
+pub fn rows(only: Option<(&str, &str)>) -> Vec<Vec<Value>> {
+    let all: Vec<_> = lock(&ALL).iter().map(|(id, p)| (*id, p.clone())).collect();
+    let text = |s: &str| Value::Text(s.into());
+    let mut out = Vec::new();
+    for (id, p) in all {
+        let p = lock(&p);
+        if only.is_some_and(|(u, h)| p.command == "Connect" || p.user != u || p.account_host != h) {
+            continue;
+        }
+        let state = match p.command {
+            "Sleep" => "",
+            "Connect" => "login",
+            _ => "executing",
+        };
+        out.push(vec![
+            Value::UInt(id.into()), text(&p.user), text(&p.peer), if p.db.is_empty() { Value::Null } else { text(&p.db) }, text(p.command), Value::Int(p.since.elapsed().as_secs() as i64), text(state),
+            p.info.as_ref().map_or(Value::Null, |i| Value::Text(without_secrets(i))),
+        ]);
+    }
+    out
+}
+
+/// A statement's text without the passwords in it (as MySQL's logs write it).
+fn without_secrets(sql: &str) -> String {
+    let word = |t: &Tok| matches!(t, Tok::Word(w) if ["IDENTIFIED", "PASSWORD"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+    let low = sql.to_ascii_uppercase();
+    let Some(first) = ["IDENTIFIED", "PASSWORD"].iter().filter_map(|k| low.find(k)).min() else { return sql.into() };
+    let toks = match tokenize(sql) {
+        Ok(t) => t,
+        // (Cut off in the middle, or no SQL at all.)
+        Err(_) => return format!("{}<secret>", &sql[..first]),
+    };
+    let (mut out, mut at, mut after) = (String::new(), 0, false);
+    for t in &toks {
+        after |= word(&t.tok);
+        if after && matches!(t.tok, Tok::Str(_)) {
+            out.push_str(&sql[at..t.start]);
+            out.push_str("<secret>");
+            at = t.end;
+        }
+    }
+    out + &sql[at..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_are_not_shown() {
+        for (sql, shown) in [
+            ("CREATE USER 'a'@'%' IDENTIFIED BY 'pw'", "CREATE USER 'a'@'%' IDENTIFIED BY <secret>"),
+            ("alter user a identified with mysql_native_password by 'it''s'", "alter user a identified with mysql_native_password by <secret>"),
+            ("SET PASSWORD FOR 'a' = 'pw'", "SET PASSWORD FOR <secret> = <secret>"),
+            ("CREATE USER a IDENTIFIED BY 'cut of", "CREATE USER a <secret>"),
+            ("SELECT 'x'", "SELECT 'x'"),
+        ] {
+            assert_eq!(without_secrets(sql), shown);
+        }
+    }
+
+    #[test]
+    fn an_account_sees_its_own_connections() {
+        let (a, b) = (Entry::new(4_000_000_001, "h:1".into()), Entry::new(4_000_000_002, "h:2".into()));
+        a.login("pl_a", "%");
+        a.runs("Query", "d", &"é".repeat(MAX_INFO));
+        let of = |u: Option<(&str, &str)>| rows(u).into_iter().filter(|r| matches!(r[0], Value::UInt(i) if i > 4_000_000_000)).collect::<Vec<_>>();
+        assert_eq!(of(None).len(), 2);
+        // (Not one that has not logged in, whatever it is called.)
+        assert_eq!(of(Some(("unauthenticated user", ""))).len(), 0);
+        b.login("pl_b", "%");
+        b.sleeps("");
+        let one = of(Some(("pl_a", "%")));
+        assert_eq!((one.len(), &one[0][0]), (1, &Value::UInt(4_000_000_001)));
+        assert!(of(Some(("pl_a", "10.%"))).is_empty());
+        assert_eq!(of(Some(("pl_b", "%")))[0][3..], [Value::Null, Value::Text("Sleep".into()), Value::Int(0), Value::Text("".into()), Value::Null]);
+        drop(a);
+        assert_eq!(of(None).len(), 1);
+    }
+}

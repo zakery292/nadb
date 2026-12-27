@@ -25,6 +25,8 @@ use crate::value::*;
 
 #[path = "window.rs"]
 pub(crate) mod window;
+#[path = "explain.rs"]
+pub mod explain;
 
 /// One column of a result.
 #[derive(Clone, Debug, PartialEq)]
@@ -2335,6 +2337,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(R
     let mut groups = Groups::default();
     let index = t.indexes.iter().find(|ix| ix.id == id);
     let covering = index.is_some() && parts[..=n].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
+    if explain::on() {
+        explain::seeks(sources, id, n, index.is_some() && !covering);
+        return Some(groups);
+    }
     let feed = |groups: &mut Groups, (key, bytes): (Vec<u8>, Vec<u8>), ctx: &mut Ctx| {
         let vals = if covering {
             let mut at = base;
@@ -2483,8 +2489,11 @@ fn join_rows(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx,
         .collect();
     let mut row: Row = vec![None; sources.len()];
     let held = std::cell::RefCell::new(sources.iter().map(|_| Held::Probed(0)).collect());
-    Joins { sources, filter, at_level: &at_level, rd, held: &held }
-        .run(0, 0, sources.len(), &mut row, ctx, &mut |row, ctx| {
+    let jn = Joins { sources, filter, at_level: &at_level, rd, held: &held };
+    if explain::on() {
+        return explain::joins(&jn, ctx);
+    }
+    jn.run(0, 0, sources.len(), &mut row, ctx, &mut |row, ctx| {
             // Last, the conditions not checked on the way (on LEFT JOINed tables).
             for (c, l) in filter.iter().zip(&at_level) {
                 if l.is_none() && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
@@ -2615,6 +2624,10 @@ impl Buffer {
         let limit = RESULT_LIMIT.load(Ordering::Acquire) / 4;
         let charge = Charge::default();
         let mut b = Buffer { rows: Vec::new(), like: vec![KeyKind::default(); mine.len()], probe, modes, by_key: HashMap::new(), here: here.iter().map(|e| (*e).clone()).collect(), _charge: charge };
+        if explain::on() {
+            explain::held(plan);
+            return Some(b);
+        }
         let (pick, tested) = Pick::new(j, own.iter(), sources, ctx);
         let mut row = alone;
         let mut held = 0;
@@ -2681,6 +2694,27 @@ impl Buffer {
 type Then<'a> = &'a mut dyn FnMut(&mut Row, &mut Ctx) -> Result<bool, String>;
 
 impl Joins<'_> {
+    /// The conditions that may narrow the read of table j, and those of its
+    /// ON alone.
+    fn conds(&self, j: usize) -> (Vec<Expr>, Vec<Expr>) {
+        let src = &self.sources[j];
+        let mut conds: Vec<Expr> = Vec::new();
+        if let Some(on) = &src.on {
+            conjuncts(on, &mut conds);
+        }
+        let on_conds = conds.clone();
+        conds.extend(src.narrow.iter().cloned());
+        if !src.outer {
+            conds.extend(self.filter.iter().cloned());
+        }
+        (conds, on_conds)
+    }
+
+    /// The conditions a row of table j is tested against as it is read.
+    fn here<'c>(&'c self, j: usize, on_conds: &'c [Expr]) -> Vec<&'c Expr> {
+        on_conds.iter().chain(self.filter.iter().zip(self.at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect()
+    }
+
     /// Bind tables j.. up to `stop` in every way that matches, and call
     /// `then` for each. `opened`: the groups starting at j already entered.
     fn run(&self, j: usize, opened: usize, stop: usize, row: &mut Row, ctx: &mut Ctx, then: Then) -> Result<bool, String> {
@@ -2715,20 +2749,12 @@ impl Joins<'_> {
         if let Some(b) = buffer {
             return self.run_held(&b, j, stop, row, ctx, then);
         }
-        let mut conds: Vec<Expr> = Vec::new();
-        if let Some(on) = &src.on {
-            conjuncts(on, &mut conds);
-        }
-        let on_conds = conds.clone();
-        conds.extend(src.narrow.iter().cloned());
-        if !src.outer {
-            conds.extend(self.filter.iter().cloned());
-        }
+        let (conds, on_conds) = self.conds(j);
         let plan = plan_for(src, j, &conds, sources, row, ctx);
         let mut matched = false;
         let mut keep_going = true;
         let mut err = None;
-        let here: Vec<&Expr> = on_conds.iter().chain(self.filter.iter().zip(self.at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect();
+        let here = self.here(j, &on_conds);
         // Asked for a second time: worth holding? (Not the first: a LIMIT
         // may be met by then.)
         let again = match &mut self.held.borrow_mut()[j] {
@@ -2830,6 +2856,10 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
 fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
     let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
     move |sel, outer, exists, ctx| {
+        if let Some(none) = explain::evaluates() {
+            return Ok(none);
+        }
+        let block = explain::number();
         // (A write's subqueries still name views.)
         let expanded;
         let sel = if crate::views::named(sel, cat, s) {
@@ -2850,6 +2880,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
             (sel, cat, rd)
         };
         let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
+        explain::subquery(correlated, block);
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
         }
@@ -3006,6 +3037,7 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     } else {
         sel
     };
+    let _block = explain::enter(sel);
     crate::eval::with_subqueries(&runner, || {
         if let Some(r) = count_whole_table(sel, cat, rd, s) {
             return r;
@@ -3052,6 +3084,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         Vec::new()
     } else {
         let (from, end) = count_range(&src[0].def);
+        explain::counts(&src, &from);
         vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
     };
     Some(Ok(ResultSet { columns: vec![col], rows, charge: None }))
@@ -3067,6 +3100,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     let mut head = sel.clone();
     let members = std::mem::take(&mut head.union);
     let saved = ctx.modes.clone();
+    let mut of: Vec<u32> = explain::member(&[]).into_iter().collect();
     let first = select(&head, cat, rd, ctx, s);
     ctx.modes = saved.clone();
     let first = first?;
@@ -3079,11 +3113,13 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     // Rows up to here are told apart: once every member's types are known, as
     // `1` and '1' are one row where a later member makes the column text.
     let mut distinct = 0;
+    let mut distinct_members = false;
     let mut texts: Vec<bool> = columns.iter().map(|c| text_mode(c).is_some()).collect();
     // The types a column has in its members.
     let mut kinds: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| vec![c.kind.clone()]).collect();
     for (op, m) in members {
         let all = op.all;
+        of.extend(explain::member(&of));
         let r = select(&m, cat, rd, ctx, s);
         ctx.modes = saved.clone();
         let r = r?;
@@ -3146,8 +3182,10 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         rows.extend(r.rows);
         if !all {
             distinct = rows.len();
+            distinct_members = true;
         }
     }
+    explain::united(of, distinct_members);
     for (i, c) in columns.iter_mut().enumerate() {
         // Numbers of several types: all as a float if there is one, else as
         // decimals of the most digits (1 and 1.50: 1.00 and 1.50).
@@ -3297,6 +3335,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
     for t in refs.iter_mut() {
         let Some(sub) = t.sub.take() else { continue };
         let saved = ctx.modes.clone();
+        let block = explain::derived(t);
         let rs = select(&sub, cat, rd, ctx, s);
         ctx.modes = saved;
         let mut rs = rs?;
@@ -3328,6 +3367,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         // (Each row is let go as it is held: never both in full.)
         ov._charges.extend(rs.charge);
         ov.hold(&t.name, columns, rs.rows.into_iter());
+        explain::holds(&ov.cat, &t.name, block);
         t.db = Some(DERIVED_DB.to_string());
     }
     Ok((out, ov))
@@ -3648,6 +3688,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         // Nothing to read, and nothing for a transaction to depend on.
         // (A function or subquery is evaluated all the same: it may be an
         // error. Review of 0f28e78.)
+        explain::nothing("Zero limit");
         return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
     }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
@@ -3689,6 +3730,9 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
     }
     let early = early || ordered.is_some();
+    if explain::block(sel, &sources, &exprs, &filter, ordered.as_ref().map(|(p, back, _)| (p, *back)), grouped, ctx)? {
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
+    }
     if !grouped {
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
         let mut fresh = 0; // bytes added since the last cut
@@ -4366,6 +4410,10 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         conjuncts(&typed(&with_session(f, s), &sources, true)?, &mut conds);
     }
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
+    if explain::on() {
+        explain::written(&sources, &conds, order_by, rd, ctx)?;
+        return Ok((sources[0].def.clone(), Vec::new()));
+    }
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
@@ -5069,6 +5117,8 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(v.to_text().unwrap_or_default())])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
+        Show::Processlist { .. } => return Err("SHOW PROCESSLIST is not supported here: a node's MySQL port answers it, for its own connections".into()),
+        Show::Explain { .. } => return Err("EXPLAIN runs by query::explain::explain".into()),
         Show::Other(w) => match w.as_str() {
             "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),
             "ENGINES" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),

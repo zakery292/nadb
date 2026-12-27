@@ -780,6 +780,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("select contains a variable or parameter", 1351, "HY000"),
         ("of the insert is not insertable-into", 1471, "HY000"),
         ("is not updatable", 1288, "HY000"),
+        ("unknown explain format name", 1791, "HY000"),
+        ("lacking privileges for underlying table", 1345, "HY000"),
         ("lock wait timeout exceeded", 1205, "HY000"),
         ("and nowait is set", 3572, "HY000"),
         ("you cannot use the window function '", 3593, "HY000"),
@@ -947,6 +949,7 @@ struct Conn {
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
+    process: crate::processes::Entry,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -1054,6 +1057,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                 let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default());
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
                     sql: SqlConn { via: Some(me), ..SqlConn::new(members) },
@@ -1076,6 +1080,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
+                    process,
                 };
                 if c.handshake().is_ok() {
                     let _ = c.serve();
@@ -1378,6 +1383,8 @@ impl Conn {
         } else {
             self.open_login = true;
         }
+        self.process.login(&self.user, &self.host);
+        self.process.sleeps(&self.db);
         self.ok(0, 0, false, "");
         self.io.flush()
     }
@@ -1548,6 +1555,10 @@ impl Conn {
             }
             let (db, t) = n.table.split_once('.').unwrap_or(("", &n.table));
             if rows[&n.account].as_ref().is_some_and(|r| !crate::auth::allows(r, "SELECT", db, Some(t))) {
+                if n.view.is_empty() {
+                    // (An EXPLAIN: explain::needs.)
+                    return Err((1345, "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table".into()));
+                }
                 return Err((1356, format!("View '{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", n.view)));
             }
         }
@@ -1574,6 +1585,8 @@ impl Conn {
             }
         };
         match st {
+            // What it tells is for those who may run the statement.
+            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, .. }) => return self.check_stmt(stmt),
             Stmt::Select(sel) => {
                 // Every table it reads, subqueries and derived tables too
                 // (4ac3204 checked only FROM and JOIN: a subquery read any table).
@@ -2085,6 +2098,8 @@ impl Conn {
                 0x11 => self.err(1047, "08S01", "COM_CHANGE_USER is not supported yet"),
                 other => self.err(1047, "08S01", &format!("command 0x{:02x} is not supported", other)),
             }
+            // (Before its answer is sent: a client that has it finds it so.)
+            self.process.sleeps(&self.db);
             self.io.flush()?;
             // (Its locks are gone with the Peacekeeper that gave them.)
             self.closing |= self.sql.dropped;
@@ -2148,8 +2163,80 @@ impl Conn {
         (text, long)
     }
 
+    /// The query SHOW TABLE STATUS stands for, on the tables this account
+    /// has a right to (as MySQL); None if `sql` is something else.
+    fn table_status(&mut self, sql: &str) -> Result<Option<String>, (u16, String)> {
+        let Some(mut ask) = nadb_sql::showstatus::TableStatus::of(sql) else { return Ok(None) };
+        if ask.db.is_none() && self.db.is_empty() {
+            return Err((1046, "No database selected".into()));
+        }
+        if let Some(rows) = self.my_grants()? {
+            let lit = |s: &str| format!("{} COLLATE utf8mb4_bin", crate::auth::lit(s));
+            let of = |(d, t, _): &crate::auth::GrantRow| match (d.as_str(), t.as_str()) {
+                ("*", _) => "1 = 1".to_string(),
+                (d, "*") => format!("TABLE_SCHEMA = {}", lit(d)),
+                (d, t) => format!("TABLE_SCHEMA = {} AND TABLE_NAME = {}", lit(d), lit(t)),
+            };
+            let seen: Vec<String> = rows.iter().filter(|r| !r.2.is_empty()).map(of).collect();
+            ask.visible = Some(if seen.is_empty() { "1 = 0".into() } else { seen.join(" OR ") });
+        }
+        Ok(Some(ask.sql()))
+    }
+
+    /// SHOW PROCESSLIST, or a query on information_schema.PROCESSLIST: from
+    /// this node's connections, here. An account sees its own; one that may
+    /// manage accounts (CREATE USER on *.*: nadb has no PROCESS) sees all.
+    /// None if `st` is something else.
+    fn processlist(&mut self, st: &nadb_sql::ast::Stmt) -> Option<Result<nadb_sql::query::ResultSet, String>> {
+        use nadb_sql::ast::{Show, Stmt};
+        use nadb_sql::infoschema::{is_info_schema, with_processes, PROCESSLIST};
+        let text;
+        let of = match st {
+            Stmt::Show(Show::Processlist { full }) => {
+                // (Without FULL: the first 100 characters.)
+                text = format!("SELECT ID AS Id, USER AS User, HOST AS Host, DB AS db, COMMAND AS Command, TIME AS Time, IF(ID = CONNECTION_ID(), 'init', STATE) AS State, {} AS Info FROM information_schema.PROCESSLIST ORDER BY ID", if *full { "INFO" } else { "LEFT(INFO, 100)" });
+                &nadb_sql::parse_script(&text).ok()?.pop()?.stmt
+            }
+            st => {
+                let inner = if let Stmt::Show(Show::Explain { stmt, .. }) = st { &**stmt } else { st };
+                let tables = nadb_sql::query::tables_of_stmt(inner);
+                let (mine, others): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| is_info_schema(t.db.as_deref().unwrap_or(&self.db)) && t.name.eq_ignore_ascii_case(PROCESSLIST));
+                if mine.is_empty() {
+                    return None;
+                }
+                if !others.is_empty() || !matches!(inner, Stmt::Select(_)) {
+                    return Some(Err("information_schema.PROCESSLIST together with other tables is not supported yet: it is each node's own".into()));
+                }
+                st
+            }
+        };
+        let who = (self.user.clone(), self.host.clone());
+        let all = self.need("CREATE USER", "*", None).is_ok();
+        let rows = crate::processes::rows((!all).then_some((&who.0, &who.1)));
+        let (cat, s, mut ctx) = (nadb_sql::catalog::Catalog::default(), self.session(), local_ctx());
+        let run = || match of {
+            Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s),
+            Stmt::Show(Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &Empty, &mut ctx, &s),
+            _ => Err("not a query".into()),
+        };
+        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_processes(rows, run))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
+        if let (Ok(rs), Stmt::Show(Show::Processlist { .. })) = (&mut res, st) {
+            // The types drivers get from MySQL.
+            use nadb_sql::value::{Kind, TextMode};
+            for (c, chars) in rs.columns.iter_mut().zip([0, 32, 255, 64, 16, 0, 30, if matches!(st, Stmt::Show(Show::Processlist { full: true })) { 65_535 } else { 100 }]) {
+                c.kind = Some(match c.name.as_str() {
+                    "Id" => Kind::Int { bits: 64, unsigned: true },
+                    "Time" => Kind::Int { bits: 32, unsigned: false },
+                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None },
+                });
+            }
+        }
+        Some(res)
+    }
+
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        self.process.runs(if binary { "Execute" } else { "Query" }, &self.db, sql);
         // Logged in while no account existed: valid only while that is
         // still so (review of 431126e: such a session could drop the first
         // account and reopen the port). Checked before every statement;
@@ -2212,6 +2299,34 @@ impl Conn {
             if let Err((code, msg)) = self.check_stmt(st) {
                 self.err(code, "42000", &msg);
                 return false;
+            }
+        }
+        let status;
+        let sql = match &parsed {
+            Ok(Some(Stmt::Select(_))) if contains_ci(sql, "STATUS") => match self.table_status(sql) {
+                Ok(Some(s)) => {
+                    status = s;
+                    &status
+                }
+                Ok(None) => sql,
+                Err((code, msg)) => {
+                    self.err(code, if code == 1046 { "3D000" } else { "42000" }, &msg);
+                    return false;
+                }
+            },
+            _ => sql,
+        };
+        // (Not in a bulk INSERT: it is long, and searched for nothing.)
+        if let Ok(Some(st)) = &parsed {
+            let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
+            match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
+                None => {}
+                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0), binary, more, false),
+                Some(Err(e)) => {
+                    let (code, state) = error_code("statement", &e);
+                    self.err(code, state, &e);
+                    return false;
+                }
             }
         }
         match &parsed {

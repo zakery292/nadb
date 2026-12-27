@@ -497,6 +497,10 @@ pub enum Show {
     CreateView(TableRef),
     Index(TableRef),
     Variables { like: Option<String> },
+    /// SHOW [FULL] PROCESSLIST: the MySQL port answers it.
+    Processlist { full: bool },
+    /// EXPLAIN stmt; `refused`: a form of it that is not supported.
+    Explain { stmt: Box<Stmt>, refused: Option<String> },
     /// SHOW WARNINGS / STATUS / ENGINES / ...: answered with an empty set.
     Other(String),
 }

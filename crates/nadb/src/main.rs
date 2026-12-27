@@ -33,6 +33,7 @@ mod locks;
 mod overlay;
 mod rowlocks;
 mod prio;
+mod processes;
 mod answer;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;

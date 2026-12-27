@@ -21,7 +21,7 @@ pub(crate) const ONLY: &[&str] = &["row_number", "rank", "dense_rank", "percent_
 /// Aggregates that also take it.
 pub(crate) const ALSO: &[&str] = &["count", "sum", "avg", "min", "max", "std", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "json_arrayagg", "json_objectagg"];
 
-const TABLE: &str = "\u{1}w";
+pub(super) const TABLE: &str = "\u{1}w";
 
 /// The name of the first window function in `e`.
 fn first(e: &Expr) -> Option<&str> {
@@ -220,6 +220,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
         ..sel.clone()
     };
     let rs = select_from(&first_step, cat, rd, ctx, s)?;
+    explain::windowed(plans.iter().any(|p| !p.keys.is_empty()));
     let charge = Arc::new(Charge::default());
     charge.add(rs.rows.len() * plans.len() * (std::mem::size_of::<Value>() + 8))?;
 

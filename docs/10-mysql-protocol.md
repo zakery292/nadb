@@ -200,6 +200,66 @@ The rewrite is the whole table in one batch, so ALTER is refused above
 `SHOW CREATE TABLE` shows the rebuilt statement. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 
+## EXPLAIN
+
+`crates/nadb-sql/src/explain.rs`. `EXPLAIN` (or `DESCRIBE`, `DESC`) before a
+SELECT, INSERT, REPLACE, UPDATE or DELETE answers MySQL's 12 columns. The
+statement goes through the code that runs it, up to where rows would be read;
+there the chosen plan is noted. Nothing is read, written or locked, and a
+transaction does not depend on it at COMMIT.
+
+What to know when reading it:
+
+- Tables come in the order they are joined, which is the order written.
+- `rows` is NULL unless it is known from whole unique keys (`const`, `eq_ref`,
+  a list of them): nadb keeps no statistics. `filtered` is 100 when `rows` is
+  known and no condition is left to test, otherwise NULL.
+- `type`: `const`, `eq_ref`, `ref`, `range`, `index` (a key walked in order
+  until the LIMIT is met, or counted) and `ALL`. A `ref` of `const` also
+  stands for a value of the outer row in a `DEPENDENT SUBQUERY`.
+- `key_len` counts the bytes MySQL would, so it tells how many parts of the
+  key are used. (nadb does not keep CHAR apart from VARCHAR: 2 more.)
+- `Using join buffer (hash join)`: the table is read once, from the second row
+  before it on, and its rows are looked up in memory; `(Block Nested Loop)`:
+  the same without a column to look up by. The first row may be looked up by
+  another of the `possible_keys`. A table too large to hold is read for each
+  row instead: that is only found out when it runs.
+- `Using index for group-by`: one or two seeks per group. It is given up for a
+  full read when the groups turn out to be tiny.
+- `Range checked for each record`: whether a key serves depends on the values
+  of the row before it (a text compared with a date, a value in a document).
+- Not told: that a long read runs on several threads, foreign keys that are
+  checked or cascade.
+
+A unit test runs 4,000 random queries and compares the keys walked with those
+told. `FORMAT=JSON`, `FORMAT=TREE` and `EXPLAIN ANALYZE` are refused (1235),
+an unknown format is 1791.
+
+It takes the rights the statement takes. A view is told by the tables under
+it, so that takes SELECT on them for the one who asks, not for the view's
+definer (1345).
+
+## SHOW TABLE STATUS
+
+`SHOW TABLE STATUS [FROM db] [LIKE 'x' | WHERE ...]` is a query on
+`information_schema.TABLES`, so the two agree, also in what nadb does not
+count: `Rows` and the lengths are 0 and `Create_time` is NULL. It lists the
+tables the account has any right on.
+
+## SHOW PROCESSLIST
+
+`SHOW [FULL] PROCESSLIST` and `information_schema.PROCESSLIST` show the
+connections of **the node that is asked** (`crates/nadb/src/processes.rs`):
+ask each node for all of them. `Id` is `CONNECTION_ID()`, which is unique on
+one node only. `Host` is the client's address and port, `Time` the seconds
+since the statement started or ended, `Info` the statement (100 characters
+without FULL, 64 KiB with it), with `<secret>` for passwords.
+
+An account sees its own connections. nadb has no PROCESS privilege: who may
+manage accounts (CREATE USER on `*.*`) sees all, as does everyone while there
+are no accounts. The table cannot be joined with others yet (1235), and does
+not exist for `nadb sql` and the HTTP API. `KILL` is not supported.
+
 ## Measured compatibility
 
 `compat/check.js` runs a fixed list of things applications do through mysql2

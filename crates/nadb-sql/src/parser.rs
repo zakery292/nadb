@@ -967,6 +967,9 @@ impl<'a> Parser<'a> {
             self.skip_to_semicolon();
             return Ok(Show::Index(table));
         }
+        if self.eat_kw("PROCESSLIST") {
+            return Ok(Show::Processlist { full });
+        }
         if self.eat_kw("VARIABLES") {
             return Ok(Show::Variables { like: like(self)? });
         }
@@ -1067,9 +1070,22 @@ impl<'a> Parser<'a> {
             Stmt::Update(self.update()?)
         } else if self.is_kw("DELETE") {
             Stmt::Delete(self.delete()?)
+        } else if self.is_kw("SHOW") && self.is_kw_at(1, "TABLE") && self.is_kw_at(2, "STATUS") {
+            Stmt::Select(self.table_status()?.select()?)
         } else if self.is_kw("SHOW") {
             Stmt::Show(self.show()?)
-        } else if self.is_kw("DESCRIBE") || self.is_kw("DESC") || (self.is_kw("EXPLAIN") && !self.is_kw_at(1, "SELECT")) {
+        } else if let Some((skip, refused)) = self.explained() {
+            (0..skip).for_each(|_| { self.bump(); });
+            if self.is_kw("FOR") {
+                return self.err("EXPLAIN FOR CONNECTION is not supported yet");
+            }
+            let at = self.pos();
+            let Some(p) = self.next_stmt()? else { return self.err("expected a statement to explain") };
+            if !matches!(p.stmt, Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) || p.start != at {
+                return self.err("only SELECT, INSERT, REPLACE, UPDATE and DELETE can be explained");
+            }
+            Stmt::Show(Show::Explain { stmt: Box::new(p.stmt), refused })
+        } else if self.is_kw("DESCRIBE") || self.is_kw("DESC") || self.is_kw("EXPLAIN") {
             self.bump();
             Stmt::Show(Show::Columns { table: self.table_ref(false)?, full: false })
         } else if self.is_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
@@ -1110,6 +1126,53 @@ impl<'a> Parser<'a> {
             return self.err("expected ';' after the statement");
         }
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// EXPLAIN | DESCRIBE | DESC before a statement (not a table): the words
+    /// before it, and what is not supported of them.
+    fn explained(&self) -> Option<(usize, Option<String>)> {
+        if !["EXPLAIN", "DESCRIBE", "DESC"].iter().any(|k| self.is_kw(k)) {
+            return None;
+        }
+        if self.is_kw_at(1, "FOR") && self.is_kw_at(2, "CONNECTION") {
+            return Some((1, None));
+        }
+        let (mut i, mut refused) = (1, None);
+        if self.is_kw_at(i, "ANALYZE") {
+            refused = Some("EXPLAIN ANALYZE is not supported: it would run the statement".to_string());
+            i += 1;
+        }
+        if self.is_kw_at(i, "FORMAT") && matches!(self.peek_at(i + 1), Tok::Sym("=")) {
+            let (Tok::Word(f) | Tok::Str(f)) = self.peek_at(i + 2) else { return None };
+            if f.eq_ignore_ascii_case("JSON") || f.eq_ignore_ascii_case("TREE") {
+                refused = refused.or(Some(format!("EXPLAIN FORMAT={} is not supported yet: only FORMAT=TRADITIONAL", f.to_ascii_uppercase())));
+            } else if !f.eq_ignore_ascii_case("TRADITIONAL") {
+                refused = Some(format!("Unknown EXPLAIN format name: '{}'", f));
+            }
+            i += 3;
+        }
+        let stmt = ["SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"].iter().any(|k| self.is_kw_at(i, k)) || matches!(self.peek_at(i), Tok::Sym("("));
+        (stmt || i > 1).then_some((i, refused))
+    }
+
+    /// The one statement read, if it is SHOW TABLE STATUS.
+    pub(crate) fn table_status_only(&mut self) -> Option<crate::showstatus::TableStatus> {
+        while self.eat_sym(";") {}
+        (self.is_kw("SHOW") && self.is_kw_at(1, "TABLE") && self.is_kw_at(2, "STATUS")).then(|| self.table_status().ok())?
+    }
+
+    /// `SHOW TABLE STATUS [FROM db] [LIKE 'x' | WHERE ...]`.
+    fn table_status(&mut self) -> R<crate::showstatus::TableStatus> {
+        (0..3).for_each(|_| { self.bump(); });
+        let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+        let like = if self.eat_kw("LIKE") { Some(self.string()?) } else { None };
+        let mut cond = None;
+        if like.is_none() && self.eat_kw("WHERE") {
+            let from = self.pos();
+            self.expr()?;
+            cond = Some(self.src[from..self.toks[self.p - 1].end].to_string());
+        }
+        Ok(crate::showstatus::TableStatus { db, like, cond, visible: None })
     }
 
     /// CREATE or ALTER, and VIEW after what may stand before it?

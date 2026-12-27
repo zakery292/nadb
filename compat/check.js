@@ -142,6 +142,20 @@ check('mysql2', 'LAST_INSERT_ID() after an insert', async ({ c }) => {
   await c.query("INSERT INTO m_items (sku) VALUES ('lid')");
   return (await c.query('SELECT LAST_INSERT_ID() AS id'))[0][0].id;
 }, eq(4));
+check('mysql2', 'EXPLAIN: columns and a key look-up', async ({ c }) => {
+  const [r, f] = await c.query("EXPLAIN SELECT note FROM m_items WHERE sku = 'a'");
+  return [f.map((x) => x.name).join(), r.length, r[0].id, r[0].select_type, r[0].type, r[0].key, r[0].key_len, r[0].ref, r[0].rows, r[0].Extra];
+}, eq(['id,select_type,table,partitions,type,possible_keys,key,key_len,ref,rows,filtered,Extra', 1, 1, 'SIMPLE', 'const', 'u_sku', '162', 'const', 1, null]));
+check('mysql2', 'SHOW TABLE STATUS LIKE and WHERE', async ({ c }) => {
+  const [a] = await c.query("SHOW TABLE STATUS LIKE 'm\\_item%'");
+  const [b] = await c.query("SHOW TABLE STATUS WHERE Name = 'm_items'");
+  return [a.map((r) => r.Name), b.map((r) => r.Name), Object.keys(b[0]).join()];
+}, eq([['m_items'], ['m_items'], 'Name,Engine,Version,Row_format,Rows,Avg_row_length,Data_length,Max_data_length,Index_length,Data_free,Auto_increment,Create_time,Update_time,Check_time,Collation,Checksum,Create_options,Comment']));
+check('mysql2', 'SHOW PROCESSLIST: this connection', async ({ c }) => {
+  const mine = (await c.query('SHOW PROCESSLIST'))[0].find((r) => r.Id === c.threadId);
+  const [i] = await c.query('SELECT COMMAND, INFO FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID()');
+  return [Object.keys(mine).join(), mine.Command, mine.Info, i];
+}, eq(['Id,User,Host,db,Command,Time,State,Info', 'Query', 'SHOW PROCESSLIST', [{ COMMAND: 'Query', INFO: 'SELECT COMMAND, INFO FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID()' }]]));
 check('mysql2', 'SHOW TABLES and DESCRIBE', async ({ c }) => {
   const [t] = await c.query('SHOW TABLES');
   const [d] = await c.query('DESCRIBE m_items');
