@@ -186,6 +186,18 @@ pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {
     parts.iter().map(|p| vals[p.col].to_text().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("-")
 }
 
+/// A DEFAULT the column cannot hold: 1067, as MySQL, when the table is
+/// made or the default set (not at the first INSERT).
+pub(crate) fn check_default(c: &ColDef) -> Result<(), String> {
+    if let Some(Dflt::Value(l)) = &c.default {
+        let v = lit_value(l);
+        if (v.is_null() && !c.nullable) || (!v.is_null() && v.coerce(&c.kind).is_err()) {
+            return Err(format!("Invalid default value for '{}'", c.name));
+        }
+    }
+    Ok(())
+}
+
 /// A NOT NULL column with no DEFAULT that an INSERT leaves out: 1364, as
 /// MySQL in strict mode (it was 1048, "cannot be NULL").
 fn omitted_required(c: &ColDef) -> Result<(), String> {
@@ -262,6 +274,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             crate::checks::validate(&def, cat)?;
             if s.offset != 0 {
                 crate::zone::refuse_default(&def, None)?;
+            }
+            for c in &def.columns {
+                check_default(c)?;
             }
             if !s.no_fk_checks {
                 crate::fk::check_create(cat, &def)?;
@@ -1874,5 +1889,23 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(r("SELECT t < '5:0:0', (SELECT b.t < '5:0:0'), (SELECT (SELECT b.t < '5:0:0') FROM (SELECT 1 j) y) FROM bx b ORDER BY id"), vec!["0,0,0", "1,1,1"]);
         assert_eq!(r("SELECT FIND_IN_SET('w', s), FIND_IN_SET('y', s), FIND_IN_SET('x', s) FROM bx ORDER BY id"), vec!["0,3,2", "1,0,0"]);
         assert_eq!(r("SELECT dt + 0 FROM bx WHERE id = 1"), vec!["20200102030405.678"]);
+    }
+
+    /// ROADMAP M3.7: CREATE TABLE refuses a DEFAULT the column cannot hold.
+    #[test]
+    fn create_table_bad_default() {
+        let db = Mem::default();
+        for (sql, col) in [
+            ("CREATE TABLE d1 (id INT PRIMARY KEY, a INT DEFAULT 'abc')", "a"),
+            ("CREATE TABLE d2 (id INT PRIMARY KEY, s VARCHAR(3) DEFAULT 'toolong')", "s"),
+            ("CREATE TABLE d3 (id INT PRIMARY KEY, n INT NOT NULL DEFAULT NULL)", "n"),
+            ("CREATE TABLE d4 (id INT PRIMARY KEY, t TINYINT DEFAULT 300)", "t"),
+            ("CREATE TABLE d5 (id INT PRIMARY KEY, e ENUM('a','b') DEFAULT 'c')", "e"),
+            ("CREATE TABLE d6 (id INT PRIMARY KEY, d DATE DEFAULT '2020-13-01')", "d"),
+        ] {
+            let e = run(&db, sql).unwrap_err();
+            assert_eq!(e, format!("Invalid default value for '{}'", col), "{}", sql);
+        }
+        run(&db, "CREATE TABLE ok (id INT PRIMARY KEY, a INT DEFAULT '5', b DECIMAL(5,2) DEFAULT '0.00', c VARCHAR(3) DEFAULT 'abc', e ENUM('a','b') DEFAULT 'b', f BOOLEAN DEFAULT FALSE, g DATETIME DEFAULT CURRENT_TIMESTAMP, h INT NULL DEFAULT NULL)").unwrap();
     }
 }

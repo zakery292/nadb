@@ -631,16 +631,11 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     // changes no row either), so a table of any size takes it at once.
     if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. })) {
         // A value the column cannot hold is refused now, not at the next
-        // INSERT (MySQL's 1067). (CREATE TABLE does not check this yet.)
+        // INSERT (MySQL's 1067).
         for act in &a.actions {
             let AlterAction::Default { column, value: Some(_) } = act else { continue };
             let Some(c) = new.column(column).map(|i| &new.columns[i]) else { continue };
-            if let Some(crate::ast::Default::Value(l)) = &c.default {
-                let v = crate::eval::lit_value(l);
-                if (v.is_null() && !c.nullable) || (!v.is_null() && v.coerce(&c.kind).is_err()) {
-                    return Err(format!("Invalid default value for '{}'", c.name));
-                }
-            }
+            crate::exec::check_default(c)?;
         }
         let mut batch = Batch::default();
         let mut v = old.id.to_be_bytes().to_vec();
