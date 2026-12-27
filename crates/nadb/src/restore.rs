@@ -19,8 +19,7 @@ struct TableTally {
     /// Statements that failed for certain.
     errors: u64,
     /// Statements whose fate was unknown (indeterminate, dropped, timed out)
-    /// and could not be settled by a retry. Only the final checks after a
-    /// commit barrier decide those.
+    /// and could not be settled by a retry. Such a table fails parity.
     unsure: u64,
     first_error: Option<String>,
     created: bool,
@@ -239,11 +238,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             );
         }
     }
+    drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
     let secs = t0.elapsed().as_secs_f64();
     let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
     eprintln!("restore: {} statements, {} rows in {:.1} s ({:.0} rows/s)", sent, rows, secs, rows as f64 / secs);
-    drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
-    report(&members, db, &tally, &skipped, &other_errors);
+    report(&members, db, &tally, &skipped, &other_errors, verify_only);
 }
 
 fn detail(r: &str) -> String {
@@ -481,12 +480,12 @@ fn read_after(members: &[Member], line: &str, wait: std::time::Duration, min_at:
     None
 }
 
-fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String]) {
-    // Everything this restore sent must be settled before it is checked:
-    // a statement still pending could commit after a check that passed.
-    let settled = barrier(members);
+fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String], verify_only: bool) {
+    // Let what this restore sent settle before checking (a verify writes
+    // nothing, not even the barrier). Unsure statements are failed anyway.
+    let settled = if verify_only { Some(0) } else { barrier(members) };
     if settled.is_none() {
-        eprintln!("restore: could not confirm a commit barrier; tables with unsure statements cannot be checked");
+        eprintln!("restore: could not confirm a commit barrier; the checks may not see the last statements");
     }
     let min_at = settled.unwrap_or(0);
     let tables = simple_request(members, "TABLES").unwrap_or_default();
@@ -533,7 +532,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         let shape_ok = c.shape.is_some() && field(&i, "shape") == c.shape.as_deref();
         // Unsure statements are decided by the checks, but only after the
         // barrier: before it they could still commit.
-        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && shape_ok && t.errors == 0 && (t.unsure == 0 || settled.is_some());
+        // An unsure statement that no retry settled fails the table: it may
+        // still be queued on the Peacekeeper (a barrier can overtake it) and
+        // commit after these checks, so no later read can prove it.
+        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && shape_ok && t.errors == 0 && t.unsure == 0;
         let nrows_s = nrows.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
         if matched {
             ok_tables += 1;
@@ -553,9 +555,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             }
             (Some(e), _) if t.unsure > 0 => format!("{} failed statement(s): {}; and {} unsure", t.errors, e, t.unsure),
             (Some(e), _) => format!("{} failed statement(s): {}", t.errors, e),
-            (None, _) if t.unsure > 0 && matched => format!("{} unsure statement(s); after a commit barrier the content matches", t.unsure),
-            (None, _) if t.unsure > 0 && settled.is_none() => format!("{} unsure statement(s) not settled (no commit barrier)", t.unsure),
-            (None, _) if t.unsure > 0 => format!("{} unsure statement(s); content does not match", t.unsure),
+            (None, _) if t.unsure > 0 => format!(
+                "{} statement(s) of unknown outcome that a retry cannot settle (rows without their own key); they may still commit: check again later with --verify-only",
+                t.unsure
+            ),
             (None, _) if nrows.is_none() => "could not count rows".to_string(),
             (None, _) if matched && t.retried > 0 => {
                 format!("{} unsure statement(s) retried and settled", t.retried)

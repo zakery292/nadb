@@ -39,9 +39,20 @@ fn main() {
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
     const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--http", "--id", "--level", "--limit", "--n", "--node", "--size", "--ui"];
     {
+        // Options each command takes (anything else is refused: `restore
+        // --verify` must not run a restore because bench knows --verify).
+        let cmd_takes: &[&str] = match args.first().map(String::as_str) {
+            Some("restore") => &["--cluster", "--db", "--verify-only"],
+            Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
+            Some("serve") => &["--cluster", "--id", "--dir", "--http", "--ui"],
+            _ => &[],
+        };
         let mut i = 1;
         while i < args.len() {
             let a = args[i].as_str();
+            if a.starts_with("--") && !cmd_takes.is_empty() && !cmd_takes.contains(&a) {
+                die(&format!("{} does not take {} (it takes: {})", args[0], a, cmd_takes.join(" ")));
+            }
             if a.starts_with("--") {
                 if VALUED.contains(&a) {
                     if args.get(i + 1).is_none_or(|v| v.starts_with("--")) {
