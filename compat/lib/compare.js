@@ -24,7 +24,7 @@ const bare = (v) => (/^-?[\d:. -]*\.\d+$/.test(v) ? String(v).replace(/\.?0+$/, 
 const sameButDigits = (c) => c.nadb !== null && c.mysql !== null && bare(c.nadb) === bare(c.mysql);
 
 /** null when both gave the same, else { kind, nadb, mysql } as text, with the
- *  cells that differ when only values do, or the lengths when those do. */
+ *  cells that differ and the number of rows when only values do, or the lengths when those do. */
 function compare(a, b, { tol = {}, names = false } = {}) {
   if (a.error || b.error) {
     if (a.error && b.error) return a.error === b.error && a.error !== 'no answer' ? null : diff('code', a, b);
@@ -39,7 +39,7 @@ function compare(a, b, { tol = {}, names = false } = {}) {
   const cells = [];
   a.rows.forEach((x, i) => x.forEach((v, k) => { if (!equal(v, b.rows[i][k])) cells.push({ row: i, column: a.names[k], nadb: v, mysql: b.rows[i][k] }); }));
   for (const c of cells) c.digits = sameButDigits(c);
-  if (cells.length) return { ...diff(cells.every((c) => c.digits) ? 'digits' : 'wrong', a, b, cells[0].row), cells };
+  if (cells.length) return { ...diff(cells.every((c) => c.digits) ? 'digits' : 'wrong', a, b, cells[0].row), cells, rows: a.rows.length };
   if (a.types.join() !== b.types.join()) return { kind: 'type', nadb: types(a, b), mysql: types(b, a) };
   if (names && a.names.join('\n') !== b.names.join('\n')) return { kind: 'name', nadb: a.names.join(' | '), mysql: b.names.join(' | ') };
   return null;

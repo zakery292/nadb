@@ -6,7 +6,7 @@
 //   sql, nadb, mysql   the statement and the two answers, as patterns
 //   when    a test of the difference itself: d.cells has the cells that differ
 //           ({ column, nadb, mysql, digits: true when only the digits do }),
-//           d.lengths the numbers of rows when those do, and d.otherPlan is true
+//           d.rows the number of rows, d.lengths both numbers when those differ, and d.otherPlan is true
 //           when MySQL gives nadb's answer itself once its optimizer is held back
 //
 // Without `open` the difference is accepted: it is in docs/10 or the roadmap,
@@ -50,6 +50,7 @@ module.exports = [
     when: (d) => d.lengths && d.lengths.nadb > d.lengths.mysql,
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },
   { id: 'mysql-keeps-first-outer-row-in-nested-with', kind: 'wrong', sql: /\(WITH \w+ AS \(SELECT \w+\.\w+( AS \w+)?\) SELECT \(SELECT /i,
+    when: (d) => every(d, (c) => c.mysql === d.cells[0].mysql) && new Set(d.cells.map((c) => c.row)).size < d.rows,
     reason: 'P178: a WITH query reading the outer row, read again one subquery further in: MySQL keeps the first outer row\'s value for every row (its answer changes with the rows\' order); nadb reads each row\'s' },
   { id: 'mysql-range-checked-before-analyze', part: 'nesting', kind: 'wrong', sql: /\(SELECT SUM\([^]*\bFROM ns2 q1\b[^]*\bq1\.y >= q0\.x\b/,
     when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),

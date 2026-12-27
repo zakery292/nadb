@@ -46,6 +46,11 @@ test('a known difference is excused only as it is described', () => {
   assert.ok(reason('numbers', sql, minusZero));
   assert.equal(reason('joins', sql, minusZero), undefined);
   assert.equal(reason('numbers', sql, compare(rows([['7']], ['text']), rows([['-7']], ['text']))), undefined);
+  // MySQL gives the first outer row's value in every row, so that row agrees (P204).
+  const nested = 'SELECT (WITH w AS (SELECT p.id) SELECT (SELECT id FROM w)) FROM p ORDER BY p.id', ones = rows([[1], [1], [1]]);
+  assert.ok(reason('joins', nested, compare(rows([[1], [2], [4]]), ones)));
+  assert.equal(reason('joins', nested, compare(rows([[911], [922], [933]]), ones)), undefined);
+  assert.equal(reason('joins', nested, compare(rows([[1], [2], [4]]), rows([[1], [1], [3]]))), undefined);
   assert.equal(new Set(known.map((k) => k.id)).size, known.length, 'two entries with one name');
   for (const k of known) assert.ok(k.kind && k.reason && (k.part || k.nadb || k.mysql || k.when), `${k.id} is too wide`);
 });
