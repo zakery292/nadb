@@ -239,6 +239,8 @@ pub enum Elem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlterTable {
     pub name: String,
+    /// Written as CREATE INDEX or DROP INDEX (another privilege).
+    pub index_stmt: bool,
     pub actions: Vec<AlterAction>,
 }
 
@@ -503,4 +505,13 @@ pub enum Show {
     Explain { stmt: Box<Stmt>, refused: Option<String> },
     /// SHOW WARNINGS / STATUS / ENGINES / ...: answered with an empty set.
     Other(String),
+    /// Any of the above with LIKE or WHERE after it: only the rows it keeps.
+    Only { show: Box<Show>, keep: Keep },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Keep {
+    /// Of the first column.
+    Like(String),
+    Where(Expr),
 }

@@ -5281,8 +5281,32 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                 "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "version", "version_comment", "wait_timeout",
             ];
-            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(v.to_text().unwrap_or_default())])).collect();
+            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(if *n == "autocommit" { if truthy(&v) { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
+        }
+        Show::Only { show, keep } => {
+            let mut rs = show_stmt(show, cat, s)?;
+            let names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
+            // With no row, the condition is still looked at: an unknown column
+            // is an error then too.
+            let none = vec![Value::Null; names.len()];
+            let test = |r: &[Value]| -> Result<bool, String> {
+                match keep {
+                    Keep::Like(p) => Ok(r[0].to_text().is_some_and(|n| like_match(&Some(p.clone()), &n))),
+                    Keep::Where(e) => eval(e, &|_, n| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| r[i].clone()), &mut Ctx::default()).map(|v| truthy(&v)),
+                }
+            };
+            if rs.rows.is_empty() {
+                test(&none)?;
+            }
+            let mut kept = Vec::new();
+            for r in std::mem::take(&mut rs.rows) {
+                if test(&r)? {
+                    kept.push(r);
+                }
+            }
+            rs.rows = kept;
+            rs
         }
         Show::Processlist { .. } => return Err("SHOW PROCESSLIST is not supported here: a node's MySQL port answers it, for its own connections".into()),
         Show::Explain { .. } => return Err("EXPLAIN runs by query::explain::explain".into()),
@@ -6976,5 +7000,35 @@ mod tests {
                 assert!((x - y).abs() <= 1e-9 * x.abs().max(1.0), "{} vs {}", x, y);
             }
         }
+    }
+
+    /// Migrations ask with SHOW whether a column is there: a filter that is
+    /// not applied answers "yes" to all of them, and they change nothing.
+    #[test]
+    fn show_applies_its_filter() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE u (id INT PRIMARY KEY, name CHAR(9) BINARY, age INT)").unwrap();
+        run(&db, "CREATE UNIQUE INDEX u_name ON u (name(4), age DESC) ALGORITHM=INPLACE").unwrap();
+        let show = |q: &str| -> Result<Vec<String>, String> {
+            let Stmt::Show(sh) = crate::parse_script(q).unwrap().remove(0).stmt else { panic!() };
+            Ok(show_stmt(&sh, &Catalog::load(&db).unwrap(), &sess())?.rows.into_iter().map(|r| r[0].to_text().unwrap()).collect())
+        };
+        for (q, want) in [
+            ("SHOW COLUMNS FROM u LIKE 'nope'", vec![]),
+            ("SHOW COLUMNS FROM u LIKE 'A%'", vec!["age"]),
+            ("SHOW FULL COLUMNS FROM u WHERE Field = 'name' OR `Key` = 'PRI'", vec!["id", "name"]),
+            ("DESCRIBE u age", vec!["age"]),
+            ("SHOW INDEX FROM u WHERE Column_name = 'name' AND Non_unique = 1", vec![]),
+            ("SHOW INDEX FROM u WHERE Key_name = 'u_name'", vec!["u", "u"]),
+            ("SHOW TABLES WHERE Tables_in_app = 'x'", vec![]),
+            ("SHOW DATABASES LIKE 'ap_'", vec!["app"]),
+        ] {
+            assert_eq!(show(q).unwrap(), want, "{}", q);
+        }
+        assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("unknown column"));
+        assert!(show("SHOW TABLES WHERE nope = 1").is_err());
+        run(&db, "DROP INDEX u_name ON u").unwrap();
+        assert_eq!(show("SHOW INDEX FROM u").unwrap().len(), 1);
+        assert!(run(&db, "DROP INDEX u_name ON u").is_err());
     }
 }

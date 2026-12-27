@@ -295,9 +295,9 @@ few statements each, on both servers. 2026-12-27, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 10 | 1 | 10 |
-| Joins | 3 | 1 | 3 |
-| Subqueries and sets | 3 | 0 | 6 |
+| Queries | 13 | 1 | 7 |
+| Joins | 4 | 1 | 2 |
+| Subqueries and sets | 6 | 0 | 3 |
 | Window functions | 3 | 0 | 0 |
 | JSON | 6 | 0 | 4 |
 | Numbers | 8 | 2 | 3 |
@@ -305,12 +305,12 @@ few statements each, on both servers. 2026-12-27, against MySQL 8.0.45:
 | Dates and times | 6 | 2 | 0 |
 | Writes | 12 | 1 | 3 |
 | Transactions and locks | 5 | 1 | 1 |
-| Schema | 12 | 0 | 15 |
-| Session and information | 8 | 5 | 6 |
-| All 153 | 84 | 13 | 56 |
+| Schema | 13 | 0 | 14 |
+| Session and information | 12 | 3 | 4 |
+| All 153 | 96 | 11 | 46 |
 
 The list was chosen by hand and its features weigh the same, common or rare,
-so 84 of 153 is no measure of how many applications run.
+so 96 of 153 is no measure of how many applications run.
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
@@ -415,3 +415,18 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 - Whole features that are missing: `ROADMAP.md` M2 and M3.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.
+
+## Statements by name, and SHOW with a filter
+
+`PREPARE name FROM 'text' | @v`, `EXECUTE name [USING @a, ...]` and
+`DEALLOCATE | DROP PREPARE name` are kept per connection (`named_stmt` in
+`mysql.rs`) and count towards the same limits as a driver's prepared
+statements. The text is read at PREPARE (1064 there, as MySQL) and runs as
+if it had been sent, with every check. PREPARE inside PREPARE: 1295.
+
+`SET @v = (SELECT ...)` reads its tables as any SELECT, with the account's
+grants. `CREATE [UNIQUE] INDEX` and `DROP INDEX` run as the ALTER TABLE they
+are, and need the INDEX privilege.
+
+`LIKE` and `WHERE` apply to every SHOW (`Show::Only`): LIKE to the first
+column, WHERE to the columns of the answer; an unknown one is 1054.

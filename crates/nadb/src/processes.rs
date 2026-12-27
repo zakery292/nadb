@@ -116,7 +116,9 @@ fn without_secrets(sql: &str) -> String {
             return format!("{}{}<secret>", out, &sql[at..t.end]);
         }
         after |= password;
-        if after && matches!(t.tok, Tok::Str(_)) {
+        // (Also a whole statement in a text: PREPARE, SET @a = '...'.)
+        let holds = |s: &str| ["IDENTIFIED", "PASSWORD"].iter().any(|k| s.to_ascii_uppercase().contains(k));
+        if matches!(&t.tok, Tok::Str(s) if after || holds(s)) {
             out.push_str(&sql[at..t.start]);
             out.push_str("<secret>");
             at = t.end;
@@ -139,6 +141,7 @@ mod tests {
             ("SET PASSWORD FOR 'a' = pw", "SET PASSWORD<secret>"),
             ("set /* x */ password = 'pw'", "set /* x */ password<secret>"),
             ("UPDATE u SET a = 1, password = 'pw' WHERE id = 2", "UPDATE u SET a = 1, password = <secret> WHERE id = 2"),
+            ("PREPARE s FROM 'CREATE USER a IDENTIFIED BY \"pw\"'", "PREPARE s FROM <secret>"),
             ("UPDATE u SET password = 'pw'", "UPDATE u SET password<secret>"),
             ("CREATE USER a IDENTIFIED BY 'cut of", "CREATE USER a <secret>"),
             ("SELECT 'x'", "SELECT 'x'"),

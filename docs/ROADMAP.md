@@ -79,8 +79,9 @@ by counting what the reference application's code uses.
 | Id | What |
 |---|---|
 | ✅ M4.1 | `node compat/compare.js NADB MYSQL`: random and fixed comparisons (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, grouping, writes, row locks), about a minute and a half; differences are new, open (26 causes today, see doc 10) or accepted |
-| ✅ M4.2 | `compat/check.js` also measures 153 features next to MySQL: 84 the same, 13 different, 56 refused (doc 10) |
-| ⬜ M4.3 | The application's migrations run from an empty database |
+| ✅ M4.2 | `compat/check.js` also measures 153 features next to MySQL: 96 the same, 11 different, 46 refused (doc 10) |
+| ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
+| ⬜ M4.4 | A schema describes itself as on MySQL: `SHOW COLUMNS`, `SHOW CREATE TABLE` and `information_schema` give the declared type (`char`, `timestamp`, `tinyint(1)`), character set, collation and comment |
 
 M is done when M1 and M2 are empty, M4 passes, and what remains of M3 is
 refused with a clear error.

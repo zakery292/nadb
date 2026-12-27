@@ -724,7 +724,8 @@ pub fn places(sql: &str, at: &[usize]) -> Vec<Place> {
 fn fit(lit: &str, place: Place) -> &str {
     match place {
         Place::Item => "NULL",
-        Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
+        // ('5' bound as a text, (5) out of a variable.)
+        Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| lit.strip_prefix('(').and_then(|l| l.strip_suffix(')'))).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
         Place::Plain => lit,
     }
 }
@@ -869,6 +870,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("index out of bounds in regular expression search") => (3686, "HY000"),
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
+        _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
@@ -909,6 +911,8 @@ struct Prepared {
 }
 
 /// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
+/// First words of MySQL's statements that nadb does not run (all of them).
+const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "KILL", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
 const MAX_STMTS: usize = 1024;
 const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
@@ -949,6 +953,8 @@ struct Conn {
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
+    /// PREPARE name FROM '...', by lower-case name.
+    named: HashMap<String, String>,
     process: crate::processes::Entry,
 }
 
@@ -1080,6 +1086,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
+                    named: HashMap::new(),
                     process,
                 };
                 if c.handshake().is_ok() {
@@ -1126,6 +1133,123 @@ impl Conn {
                 nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, ctx, &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
+        }
+    }
+
+    /// The value of an expression that reads tables, as a literal; or the
+    /// answer that says why not.
+    fn value_read(&mut self, text: &str) -> Result<String, String> {
+        let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
+        let sql = format!("SELECT ({})", text);
+        match nadb_sql::parse_script(&sql).map(|mut s| s.remove(0).stmt) {
+            Ok(st) => self.check_stmt(&st).map_err(|(c, m)| refuse(c, &m))?,
+            Err(e) => return Err(refuse(1064, &e.to_string())),
+        }
+        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        self.sql.who = self.asks(&sql);
+        let ans = self.run_checked(&db, &sql);
+        self.sql.who.clear();
+        let j = parse_json(&ans).filter(|j| j.get("ok") == Some(&J::Bool(true)));
+        let row = j.as_ref().and_then(|j| if let Some(J::Arr(r)) = j.get("rows") { r.first() } else { None });
+        let Some(J::Arr(row)) = row else { return Err(ans) };
+        let kind = j.as_ref().and_then(|j| if let Some(J::Arr(c)) = j.get("columns") { c.first()?.get("type")?.str().map(String::from) } else { None }).unwrap_or_default();
+        Ok(match row.first() {
+            None | Some(J::Null) => "NULL".into(),
+            Some(J::Bool(b)) => (*b as u8).to_string(),
+            Some(J::Num(n)) => format!("({})", n),
+            Some(J::Str(n)) if kind.starts_with("decimal") => format!("({})", n),
+            Some(v @ J::Obj(_)) => format!("0x{}", v.get("hex").and_then(|h| h.str()).unwrap_or("")),
+            Some(v) => quote(&text_bytes(v).unwrap_or_default()),
+        })
+    }
+
+    /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
+    /// DEALLOCATE | DROP PREPARE name. Some(text): run this. None: not one.
+    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<String>>, (u16, &'static str, String)> {
+        use nadb_sql::lexer::Tok;
+        let syntax = || (1064, "42000", format!("You have an error in your SQL syntax: {} name{}", if w == "DROP" { "DROP PREPARE" } else if w == "DEALLOCATE" { "DEALLOCATE PREPARE" } else { w }, match w { "PREPARE" => " FROM 'statement' | @variable", "EXECUTE" => " [USING @variable, ...]", _ => "" }));
+        let toks = nadb_sql::lexer::tokenize(sql).map_err(|_| syntax())?;
+        let mut t = toks.iter().map(|t| &t.tok).filter(|t| !matches!(t, Tok::End | Tok::Sym(";")));
+        let is = |t: Option<&Tok>, k: &str| matches!(t, Some(Tok::Word(x)) if x.eq_ignore_ascii_case(k));
+        t.next();
+        if matches!(w, "DROP" | "DEALLOCATE") && !is(t.next(), "PREPARE") {
+            return if w == "DROP" { Ok(None) } else { Err(syntax()) };
+        }
+        let name = match t.next() {
+            Some(Tok::Word(n) | Tok::Quoted(n)) if !n.starts_with('@') => n.clone(),
+            _ => return Err(syntax()),
+        };
+        let key = name.to_lowercase();
+        let unknown = |to: &str| (1243, "HY000", format!("Unknown prepared statement handler ({}) given to {}", name, to));
+        let var = |t: Option<&Tok>| match t {
+            Some(Tok::Word(v)) if v.starts_with('@') && !v.starts_with("@@") => Ok(self.vars.get(&v.to_ascii_lowercase()).cloned().unwrap_or("NULL".into())),
+            _ => Err(syntax()),
+        };
+        match w {
+            "PREPARE" => {
+                if !is(t.next(), "FROM") {
+                    return Err(syntax());
+                }
+                let text = match t.next() {
+                    Some(Tok::Str(s)) => s.clone(),
+                    v => match nadb_sql::lexer::tokenize(&var(v)?).ok().and_then(|l| l.into_iter().find(|t| !matches!(t.tok, Tok::Sym(_)))).map(|t| t.tok) {
+                        Some(Tok::Str(s) | Tok::Num(s) | Tok::Word(s)) => s,
+                        _ => return Err(syntax()),
+                    },
+                };
+                if t.next().is_some() {
+                    return Err(syntax());
+                }
+                // The name is free from here on, also if the new text is refused.
+                self.named.remove(&key);
+                // Read with a value in each place, as EXECUTE will send it.
+                let at = placeholders(&text);
+                let filled = bind(&text, &at, &[], &vec!["1".to_string(); at.len()]);
+                let first = filled.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+                if matches!(first.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE" | "USE" | "BEGIN" | "START" | "LOCK" | "UNLOCK") {
+                    return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
+                }
+                match nadb_sql::parse_script(&filled) {
+                    Ok(s) if s.len() == 1 && !matches!(&s[0].stmt, nadb_sql::ast::Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "SET" | "FLUSH")) => {}
+                    Ok(s) if s.len() == 1 => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
+                    Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
+                    // (An account statement is read elsewhere.)
+                    Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => {}
+                    Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
+                }
+                if self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
+                    return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
+                }
+                self.named.insert(key, text);
+                Ok(Some(None))
+            }
+            "EXECUTE" => {
+                let mut vals = Vec::new();
+                match t.next() {
+                    None => {}
+                    u if is(u, "USING") => loop {
+                        vals.push(var(t.next())?);
+                        match t.next() {
+                            None => break,
+                            Some(Tok::Sym(",")) => {}
+                            _ => return Err(syntax()),
+                        }
+                    },
+                    _ => return Err(syntax()),
+                }
+                let text = self.named.get(&key).ok_or_else(|| unknown("EXECUTE"))?;
+                let at = placeholders(text);
+                if at.len() != vals.len() {
+                    return Err((1210, "HY000", "Incorrect arguments to EXECUTE".into()));
+                }
+                Ok(Some(Some(bind(text, &at, &places(text, &at), &vals))))
+            }
+            _ => {
+                if t.next().is_some() {
+                    return Err(syntax());
+                }
+                self.named.remove(&key).map(|_| Some(None)).ok_or_else(|| unknown("DEALLOCATE PREPARE"))
+            }
         }
     }
 
@@ -1716,7 +1840,7 @@ impl Conn {
             Stmt::DropDatabase { name, .. } => needs.push(("DROP", name.clone(), None)),
             Stmt::AlterTable(a) => {
                 let (d, n) = split(&a.name);
-                needs.push(("ALTER", d.clone(), Some(n.clone())));
+                needs.push((if a.index_stmt { "INDEX" } else { "ALTER" }, d.clone(), Some(n.clone())));
                 for act in &a.actions {
                     if let nadb_sql::ast::AlterAction::RenameTable(to) = act {
                         let (td, t_) = split(to);
@@ -1972,6 +2096,7 @@ impl Conn {
                     self.vars_held = Default::default();
                     self.last_insert_id = 0;
                     self.stmts.clear();
+                    self.named.clear();
                     self.ok(0, 0, false, "");
                 }
                 0x02 => {
@@ -2158,7 +2283,7 @@ impl Conn {
 
     /// Bytes this connection holds in prepared statements (text and long data).
     fn prepared_bytes(&self) -> (usize, usize) {
-        let text = self.stmts.values().map(|p| p.sql.len()).sum();
+        let text = self.stmts.values().map(|p| p.sql.len()).chain(self.named.values().map(|t| t.len())).sum();
         let long = self.stmts.values().flat_map(|p| p.long.values()).map(|v| v.len()).sum();
         (text, long)
     }
@@ -2254,6 +2379,20 @@ impl Conn {
         let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
         if !self.open_still(due, true) {
             return false;
+        }
+        if let Some(w) = ["PREPARE", "EXECUTE", "DEALLOCATE", "DROP"].into_iter().find(|w| first == *w) {
+            match self.named_stmt(w, sql) {
+                Ok(None) => {}
+                Ok(Some(None)) => {
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                Ok(Some(Some(text))) => return self.one(&text, binary, more),
+                Err((code, state, msg)) => {
+                    self.err(code, state, &msg);
+                    return false;
+                }
+            }
         }
         let with_vars = if acct.is_some() { None } else { put_vars(sql, &self.vars) };
         let sql = with_vars.as_deref().unwrap_or(sql);
@@ -2371,9 +2510,15 @@ impl Conn {
                 let mut ctx = local_ctx();
                 for (name, text) in var_sets(sql) {
                     let text = put_vars(&text, &self.vars).unwrap_or(text);
-                    let local = self.value_of(&text, &mut ctx);
+                    let local = match self.value_of(&text, &mut ctx) {
+                        Err(e) if e.starts_with("only an expression") => match self.value_read(&text) {
+                            Ok(v) => Ok(v),
+                            Err(ans) => return self.answer(&ans, false, more, false),
+                        },
+                        v => v.map(|v| nadb_sql::query::literal_text(&v)),
+                    };
                     match local {
-                        Ok(v) => set.push((name, nadb_sql::query::literal_text(&v))),
+                        Ok(v) => set.push((name, v)),
                         // (A dump saves settings nadb may not have.)
                         Err(e) if e.starts_with("unknown column @@") => set.push((name, "NULL".into())),
                         Err(e) => {
@@ -2483,7 +2628,6 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "KILL", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
                 if KNOWN.contains(&w) {
                     self.err(1235, "42000", &format!("nadb does not run {} {} statements yet", w, if w == "CREATE" || w == "DROP" || w == "ALTER" { second.as_str() } else { "" }).replace("  ", " "));
                 } else {

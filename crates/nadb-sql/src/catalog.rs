@@ -153,7 +153,7 @@ impl TableDef {
                 auto_increment: c.auto_increment,
             });
         }
-        let col = |n: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(n)).ok_or(format!("index names unknown column {}", n));
+        let col = |n: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(n)).ok_or(format!("Key column '{}' doesn't exist in table", n));
         let parts = |ix: &ast::Index| -> Result<Vec<Part>, String> {
             ix.parts
                 .iter()

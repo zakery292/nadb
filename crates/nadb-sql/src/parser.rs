@@ -985,6 +985,19 @@ impl<'a> Parser<'a> {
     }
 
     fn show(&mut self) -> R<Show> {
+        let show = self.show_what()?;
+        let keep = if self.eat_kw("LIKE") {
+            Keep::Like(self.string()?)
+        } else if self.eat_kw("WHERE") {
+            Keep::Where(self.expr()?)
+        } else {
+            return Ok(show);
+        };
+        Ok(Show::Only { show: Box::new(show), keep })
+    }
+
+    /// SHOW up to its LIKE or WHERE.
+    fn show_what(&mut self) -> R<Show> {
         self.expect_kw("SHOW")?;
         let full = self.eat_kw("FULL");
         self.eat_kw("SESSION");
@@ -992,15 +1005,11 @@ impl<'a> Parser<'a> {
         let like = |p: &mut Self| -> R<Option<String>> {
             if p.eat_kw("LIKE") {
                 Ok(Some(p.string()?))
-            } else if p.eat_kw("WHERE") {
-                p.skip_to_semicolon();
-                Ok(None)
             } else {
                 Ok(None)
             }
         };
         if self.eat_kw("DATABASES") || self.eat_kw("SCHEMAS") {
-            like(self)?;
             return Ok(Show::Databases);
         }
         if self.eat_kw("TABLES") {
@@ -1016,7 +1025,6 @@ impl<'a> Parser<'a> {
             if self.eat_kw("FROM") || self.eat_kw("IN") {
                 table.db = Some(self.ident()?);
             }
-            like(self)?;
             return Ok(Show::Columns { table, full });
         }
         if self.is_kw("CREATE") && self.is_kw_at(1, "VIEW") {
@@ -1037,7 +1045,6 @@ impl<'a> Parser<'a> {
             if self.eat_kw("FROM") || self.eat_kw("IN") {
                 table.db = Some(self.ident()?);
             }
-            self.skip_to_semicolon();
             return Ok(Show::Index(table));
         }
         if self.eat_kw("PROCESSLIST") {
@@ -1050,7 +1057,9 @@ impl<'a> Parser<'a> {
             Tok::Word(w) => w.to_ascii_uppercase(),
             _ => String::new(),
         };
-        self.skip_to_semicolon();
+        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) && !self.is_kw("LIKE") && !self.is_kw("WHERE") {
+            self.bump();
+        }
         Ok(Show::Other(w))
     }
 
@@ -1061,7 +1070,9 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         let start = self.pos();
-        let stmt = if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(2, "TABLE")) {
+        let stmt = if let Some(a) = self.index_stmt()? {
+            Stmt::AlterTable(a)
+        } else if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(2, "TABLE")) {
             self.bump();
             self.eat_kw("TEMPORARY");
             self.expect_kw("TABLE")?;
@@ -1160,7 +1171,15 @@ impl<'a> Parser<'a> {
             Stmt::Show(Show::Explain { stmt: Box::new(p.stmt), refused })
         } else if self.is_kw("DESCRIBE") || self.is_kw("DESC") || self.is_kw("EXPLAIN") {
             self.bump();
-            Stmt::Show(Show::Columns { table: self.table_ref(false)?, full: false })
+            let show = Show::Columns { table: self.table_ref(false)?, full: false };
+            // DESCRIBE t col | 'pattern'
+            Stmt::Show(match self.peek().clone() {
+                Tok::Word(w) | Tok::Quoted(w) | Tok::Str(w) => {
+                    self.bump();
+                    Show::Only { show: Box::new(show), keep: Keep::Like(w) }
+                }
+                _ => show,
+            })
         } else if self.is_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
             self.skip_to_semicolon();
             Stmt::Begin
@@ -1545,7 +1564,55 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return Ok(None);
         }
-        Ok(Some(AlterTable { name, actions }))
+        Ok(Some(AlterTable { name, index_stmt: false, actions }))
+    }
+
+    /// CREATE [UNIQUE] INDEX n ON t (...) and DROP INDEX n ON t, as the ALTER
+    /// TABLE they are. None: not such a statement.
+    fn index_stmt(&mut self) -> R<Option<AlterTable>> {
+        let drop = self.is_kw("DROP");
+        let kind = ["UNIQUE", "FULLTEXT", "SPATIAL"].into_iter().find(|k| !drop && self.is_kw_at(1, k));
+        if !(drop || self.is_kw("CREATE")) || !self.is_kw_at(1 + kind.is_some() as usize, "INDEX") {
+            return Ok(None);
+        }
+        (0..2 + kind.is_some() as usize).for_each(|_| { self.bump(); });
+        let index = self.ident()?;
+        let mut using = String::new();
+        if !drop && self.eat_kw("USING") {
+            using = format!(" USING {}", self.ident()?);
+        }
+        self.expect_kw("ON")?;
+        let name = self.table_name()?;
+        let from = self.pos();
+        let mut end = from;
+        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+            // ALGORITHM and LOCK say how, not what.
+            if self.is_kw("ALGORITHM") || self.is_kw("LOCK") {
+                self.bump();
+                self.eat_sym("=");
+                self.ident()?;
+                continue;
+            }
+            self.bump();
+            end = self.toks[self.p - 1].end;
+        }
+        let rest = &self.src[from..end];
+        let action = if drop {
+            if !rest.is_empty() {
+                return self.err("DROP INDEX name ON table");
+            }
+            AlterAction::DropIndex(index)
+        } else {
+            let text = format!("{} INDEX `{}` {}{}", kind.unwrap_or(""), index.replace('`', "``"), rest, using);
+            let mut p = Parser::new(text.trim_start())?;
+            let mut def = CreateTable::empty(name.clone());
+            p.element(&mut def)?;
+            if def.indexes.len() != 1 || !matches!(p.peek(), Tok::End) {
+                return self.err("CREATE INDEX name ON table (columns)");
+            }
+            AlterAction::Add(Box::new(def))
+        };
+        Ok(Some(AlterTable { name, index_stmt: true, actions: vec![action] }))
     }
 
     fn place(&mut self) -> R<Place> {
@@ -1804,6 +1871,7 @@ impl<'a> Parser<'a> {
             inline_primary: false,
             inline_unique: false,
         };
+        let mut binary = false;
         loop {
             if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
                 self.bump();
@@ -1858,11 +1926,17 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("KEY") {
                 c.inline_primary = true;
             } else if self.eat_kw("INVISIBLE") || self.eat_kw("VISIBLE") || self.eat_kw("SERIAL") {
+            } else if self.eat_kw("BINARY") {
+                // CHAR(36) BINARY: the _bin collation of its character set.
+                binary = true;
             } else if self.eat_kw("SRID") {
                 self.number()?;
             } else {
                 break;
             }
+        }
+        if binary && c.collate.is_none() {
+            c.collate = Some(format!("{}_bin", c.charset.as_deref().unwrap_or("utf8mb4")));
         }
         Ok(c)
     }
