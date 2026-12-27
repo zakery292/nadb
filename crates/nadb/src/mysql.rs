@@ -820,6 +820,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
         thread::Builder::new()
             .name("mysql-conn".into())
             .spawn(move || {
+                crate::prio::background();
                 let _ = s.set_nodelay(true);
                 let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);

@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -146,11 +148,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Outbound peer threads.
-    let mut peers: BTreeMap<NodeId, SyncSender<(Instant, Vec<u8>)>> = BTreeMap::new();
+    let keep = Arc::new(Keepalive::default());
+    let mut peers: BTreeMap<NodeId, SyncSender<Outgoing>> = BTreeMap::new();
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
-        let (tx, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(8_192);
-        let (addr, my_id, to) = (m.peer_addr(), me.id, m.id);
-        thread::Builder::new().name(format!("out-{}", to)).spawn(move || outbound(addr, my_id, rx)).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
+        let (addr, my_id, to, keep) = (m.peer_addr(), me.id, m.id, keep.clone());
+        thread::Builder::new().name(format!("out-{}", to)).spawn(move || outbound(addr, my_id, rx, keep)).unwrap();
         peers.insert(m.id, tx);
     }
 
@@ -205,6 +208,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                crate::prio::background();
                 while let Ok(job) = job_rx.recv() {
                     if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
                         return;
@@ -309,6 +313,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         turn = Instant::now();
         what = "idle";
+        keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+        keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
         // Entries left to apply: look for events, but do not sleep.
         let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
@@ -391,6 +397,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         thread::Builder::new()
                             .name("snapshot-send".into())
                             .spawn(move || {
+                                crate::prio::background();
                                 match crate::snapshot::send(view, term, &tx) {
                                     Ok(rows) => eprintln!("nadb: snapshot at index {} sent ({} rows)", at, rows),
                                     Err(()) => eprintln!("nadb: snapshot at index {}: the receiver went away", at),
@@ -548,6 +555,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     thread::Builder::new()
                                         .name("count".into())
                                         .spawn(move || {
+                                            crate::prio::background();
                                             let t0 = Instant::now();
                                             let rows = view.range(&from, Some(&end)).count();
                                             let ms = t0.elapsed().as_millis();
@@ -593,6 +601,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     thread::Builder::new()
                                         .name("checksum".into())
                                         .spawn(move || {
+                                            crate::prio::background();
                                             let _ = reply.send(checksum_json(&t, &idx, view, &name, at));
                                             busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                                         })
@@ -672,6 +681,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 thread::Builder::new()
                     .name("query".into())
                     .spawn(move || {
+                        crate::prio::background();
                         let t0 = Instant::now();
                         let at = view.at;
                         let session = Session { database: db, ..Default::default() };
@@ -906,7 +916,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             match out {
                 Output::Send { to, msg } => {
                     if let Some(tx) = peers.get(&to) {
-                        let _ = tx.try_send((Instant::now(), encode_message(&msg))); // full or down: drop, the protocol retries
+                        // An empty Append is a heartbeat: the send thread may repeat it.
+                        let hb = match &msg {
+                            Message::Append { term, entries, .. } if entries.is_empty() => *term,
+                            _ => 0,
+                        };
+                        let _ = tx.try_send((Instant::now(), encode_message(&msg), hb)); // full or down: drop, the protocol retries
                     }
                 }
                 Output::SaveHardState(h) => {
@@ -1152,7 +1167,50 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
     }
 }
 
-fn outbound(addr: String, my_id: NodeId, rx: Receiver<(Instant, Vec<u8>)>) {
+/// A frame for a peer: when it was queued, its bytes, and the term if it is
+/// a heartbeat (an empty Append), else 0.
+type Outgoing = (Instant, Vec<u8>, u64);
+
+/// What the send threads know of the event loop, to repeat heartbeats while
+/// it is busy for a moment.
+///
+/// A Peacekeeper whose loop is stuck in one long turn sends nothing, and
+/// followers start an election after 150-300 ms although nothing is wrong:
+/// eight concurrent 10,000-row INSERTs under a 1-CPU cap stretched turns to
+/// 200+ ms and the cluster changed leader during the load (and every write
+/// in flight failed with it). The send thread repeats the last heartbeat of
+/// the current term when nothing went out for a heartbeat interval. Raft
+/// takes a duplicated Append as it is (everything is max-merged; stale
+/// refusals are ignored). It stops when the node is no longer Peacekeeper
+/// in that term (a Peacekeeper that loses its quorum steps down in the same
+/// term, and its followers must then be free to elect), and when the loop
+/// has not started a turn for a second, so a hung node is still replaced.
+#[derive(Default)]
+struct Keepalive {
+    since: StartInstant,
+    /// `since`-relative time the loop last started a turn.
+    loop_ms: AtomicU64,
+    /// The term while this node is Peacekeeper, 0 otherwise.
+    leader_term: AtomicU64,
+}
+
+struct StartInstant(Instant);
+impl Default for StartInstant {
+    fn default() -> Self {
+        StartInstant(Instant::now())
+    }
+}
+impl StartInstant {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
+const KEEPALIVE_FOR: u64 = 1_000;
+
+fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>) {
+    let mut last_hb: Option<(u64, Vec<u8>)> = None;
     // How long a message sat in this queue before it went out (logged at
     // most once a second, over 100 ms): heartbeats behind log entries.
     let mut noted = Instant::now() - Duration::from_secs(10);
@@ -1180,15 +1238,42 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<(Instant, Vec<u8>)>) {
         if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
             continue;
         }
+        let mut wrote = Instant::now();
         'conn: loop {
-            let Ok((q, first)) = rx.recv() else { return };
+            let (q, first, hb) = match rx.recv_timeout(KEEPALIVE_EVERY) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    let loop_age = (keep.since.elapsed().as_millis() as u64).saturating_sub(keep.loop_ms.load(Ordering::Relaxed));
+                    match &last_hb {
+                        Some((t, frame))
+                            if wrote.elapsed() >= KEEPALIVE_EVERY
+                                && *t == keep.leader_term.load(Ordering::Relaxed)
+                                && loop_age < KEEPALIVE_FOR =>
+                        {
+                            if write_frame(&mut w, frame).is_err() || w.flush().is_err() {
+                                break 'conn;
+                            }
+                            wrote = Instant::now();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            };
+            if hb != 0 {
+                last_hb = Some((hb, first.clone()));
+            }
             note(q, 0, first.len());
             if write_frame(&mut w, &first).is_err() {
                 break 'conn;
             }
             loop {
                 match rx.try_recv() {
-                    Ok((q, m)) => {
+                    Ok((q, m, hb)) => {
+                        if hb != 0 {
+                            last_hb = Some((hb, m.clone()));
+                        }
                         note(q, 0, m.len());
                         if write_frame(&mut w, &m).is_err() {
                             break 'conn;
@@ -1201,6 +1286,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<(Instant, Vec<u8>)>) {
             if w.flush().is_err() {
                 break 'conn;
             }
+            wrote = Instant::now();
         }
     }
 }
@@ -1270,6 +1356,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
         let ev = ev.clone();
         let shared = shared.clone();
         thread::spawn(move || {
+            crate::prio::background();
             let _ = stream.set_nodelay(true);
             let Ok(write_half) = stream.try_clone() else { return };
             let mut w = BufWriter::new(write_half);

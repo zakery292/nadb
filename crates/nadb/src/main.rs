@@ -28,6 +28,7 @@ mod auth;
 mod snapshot;
 mod sysinfo;
 mod wal;
+mod prio;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
