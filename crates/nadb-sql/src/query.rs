@@ -1781,6 +1781,13 @@ mod tests {
         run(&db, "ALTER TABLE solo CHANGE code newcode BIGINT").unwrap();
         assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().to_lowercase().contains("duplicate entry"));
         assert!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").is_ok(), "restating the same inline key is fine");
+        // Review (cf94b03): quoted text keeps its spacing through a rebuild.
+        run(&db, "CREATE TABLE app.spaces (id INT PRIMARY KEY, txt VARCHAR(40) DEFAULT 'hello   world' COMMENT 'keep   gaps', u INT  UNIQUE  DEFAULT 7 COMMENT 'a  b')").unwrap();
+        run(&db, "ALTER TABLE spaces ADD COLUMN n INT").unwrap();
+        run(&db, "INSERT INTO spaces (id) VALUES (2)").unwrap();
+        assert_eq!(q(&db, "SELECT txt, u FROM spaces"), vec![vec!["hello   world", "7"]]);
+        let create = q(&db, "SHOW CREATE TABLE spaces")[0][1].clone();
+        assert!(create.contains("'keep   gaps'") && create.contains("'a  b'") && create.contains("UNIQUE KEY `u`"), "{}", create);
         // The rebuilt CREATE reads back, and DISABLE KEYS stays a no-op.
         let create = q(&db, "SHOW CREATE TABLE u")[0][1].clone();
         assert!(create.contains("`points` INT NOT NULL") || create.contains("`points` int NOT NULL"), "{}", create);

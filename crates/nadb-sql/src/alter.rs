@@ -110,14 +110,20 @@ fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
             i += 1;
         }
     }
+    if cut.is_empty() {
+        return Ok((src.to_string(), false, false));
+    }
+    // Only the removed words go, with the blank run after each (between
+    // tokens, so never inside a quoted literal: review of cf94b03, where
+    // collapsing all whitespace changed DEFAULT 'hello   world').
     let mut out = String::new();
     let mut at = 0;
     for (a, b) in cut {
         out.push_str(&src[at..a]);
-        at = b;
+        at = b + src[b..].len() - src[b..].trim_start().len();
     }
     out.push_str(&src[at..]);
-    Ok((out.split_whitespace().collect::<Vec<_>>().join(" "), primary, unique))
+    Ok((out.trim_end().to_string(), primary, unique))
 }
 
 fn single(kind: IndexKind, col: &str) -> Index {
