@@ -196,6 +196,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     let mut batch = Batch::default();
     let out = match stmt {
         Stmt::AlterTable(a) => return crate::alter::alter(a, cat, rd, ctx, s),
+        Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
             let name = qualify(s, &ct.name);
             if cat.get(&name).is_some() {
@@ -757,6 +758,164 @@ pub fn count_rows(t: &TableDef, rd: &dyn Reader) -> u64 {
     }
 }
 
+/// CREATE TABLE ... [AS] SELECT (M3.1). The catalog keeps a table as its
+/// CREATE TABLE text, so the table is written out as a plain one: the
+/// columns defined, then one for each column of the query not among them,
+/// of the type it has (a table column's, else one fitted to the values);
+/// then the rows go in, by name, in the same batch (one entry, as MySQL 8:
+/// a failed row leaves no table). As MySQL, no keys are copied.
+fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let name = qualify(s, &ct.name);
+    if cat.get(&name).is_some() {
+        if ct.if_not_exists {
+            return Ok((Batch::default(), Outcome { note: Some(format!("table {} already exists", name)), ..Default::default() }));
+        }
+        return Err(format!("table {} already exists", name));
+    }
+    let sel = ct.select.as_ref().unwrap();
+    let rs = crate::query::select(sel, cat, rd, ctx, s)?;
+    let q = |n: &str| format!("`{}`", n.replace('`', "``"));
+    let mut seen: Vec<String> = Vec::new();
+    for c in &rs.columns {
+        if seen.iter().any(|x| x.eq_ignore_ascii_case(&c.name)) {
+            return Err(format!("Duplicate column name '{}'", c.name));
+        }
+        seen.push(c.name.clone());
+    }
+    let mut parts: Vec<String> = ct
+        .elements
+        .iter()
+        .map(|(e, text)| match e {
+            ast::Elem::Column(n) => format!("{} {}", q(n), text),
+            _ => text.clone(),
+        })
+        .collect();
+    for (i, c) in rs.columns.iter().enumerate() {
+        if ct.columns.iter().any(|d| d.name.eq_ignore_ascii_case(&c.name)) {
+            continue;
+        }
+        let ty = match &c.kind {
+            Some(k) => ddl_type(k),
+            None => fitted_type(rs.rows.iter().map(|r| &r[i])),
+        };
+        parts.push(format!("{} {}{}", q(&c.name), ty, if c.kind.is_some() && !c.nullable { " NOT NULL" } else { "" }));
+    }
+    if parts.is_empty() {
+        return Err("A table must have at least 1 column".into());
+    }
+    let (db, short) = name.split_once('.').unwrap_or(("", &name));
+    let text = format!("CREATE TABLE {}.{} ({}) {}", q(db), q(short), parts.join(", "), ct.options_src).trim().to_string();
+    let plain = match crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... SELECT: {}", e.msg))?.remove(0).stmt {
+        Stmt::CreateTable(c) => c,
+        _ => return Err("CREATE TABLE ... SELECT: not a table".into()),
+    };
+    let plain = Stmt::CreateTable(plain);
+    let (mut batch, _) = execute(&plain, &text, cat, rd, ctx, s).map_err(|e| {
+        if e.contains("without a primary key") {
+            format!("{}: name one, as in CREATE TABLE {} (PRIMARY KEY (col)) AS SELECT ...", e, ct.name)
+        } else {
+            e
+        }
+    })?;
+    if rs.rows.is_empty() {
+        return Ok((batch, Outcome::default()));
+    }
+    // The table as the batch made it (its id is in its catalog entry).
+    let Stmt::CreateTable(plain) = plain else { unreachable!() };
+    let entry = (Layered { base: rd, batch: &batch }).get(&catalog_table_key(&name)).ok_or("CREATE TABLE ... SELECT: the new table is missing")?;
+    let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
+    let mut cat2 = cat.clone();
+    cat2.tables.insert(name.clone(), std::sync::Arc::new(TableDef::new(&plain, id, &name)?));
+    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None };
+    let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
+    let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
+    Ok((batch, Outcome { affected: out.affected, ..Default::default() }))
+}
+
+/// A column type as CREATE TABLE writes it, collation and SET included
+/// (value::type_name is for drivers: it gives neither).
+fn ddl_type(k: &Kind) -> String {
+    use crate::value::TextMode;
+    let coll = |m: &TextMode| match m {
+        TextMode::Exact { pad: true } => " COLLATE utf8mb4_bin",
+        TextMode::Exact { pad: false } => " COLLATE utf8mb4_0900_bin",
+        TextMode::Folded { pad: true } => " COLLATE utf8mb4_general_ci",
+        TextMode::Folded { pad: false } => " COLLATE utf8mb4_0900_ai_ci",
+    };
+    match k {
+        Kind::Text { members: Some(m), mode, .. } => {
+            let list = m.iter().map(|x| format!("'{}'", x.replace('\\', "\\\\").replace('\'', "''"))).collect::<Vec<_>>().join(",");
+            format!("{}({}){}", if m.set { "set" } else { "enum" }, list, coll(mode))
+        }
+        Kind::Text { mode, .. } => format!("{}{}", crate::value::type_name(k), coll(mode)),
+        k => crate::value::type_name(k),
+    }
+}
+
+/// The type for a computed column of CREATE TABLE ... SELECT, from what it
+/// holds: whole numbers BIGINT, exact ones DECIMAL(38, its places),
+/// floating DOUBLE, text TEXT (LONGTEXT past 16383 characters), bytes BLOB
+/// or LONGBLOB. Wide on purpose: MySQL sizes a computed column from its
+/// expression (CONCAT(varchar(10), '!') is varchar(11)), and a column sized
+/// to the rows copied would refuse a longer value later.
+fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
+    let (mut int, mut uint, mut dec, mut float, mut text, mut bytes, mut json) = (false, false, false, false, false, false, false);
+    let (mut scale, mut chars, mut len) = (0u8, 0usize, 0usize);
+    for v in vals {
+        match v {
+            Value::Null => {}
+            Value::Int(_) => int = true,
+            Value::UInt(u) => {
+                if *u > i64::MAX as u64 {
+                    uint = true
+                } else {
+                    int = true
+                }
+            }
+            Value::Dec(_, s) => {
+                dec = true;
+                scale = scale.max(*s);
+            }
+            Value::Float(_) => float = true,
+            Value::Text(t) => {
+                text = true;
+                chars = chars.max(t.chars().count());
+            }
+            Value::Bytes(b) => {
+                bytes = true;
+                len = len.max(b.len());
+            }
+            Value::Json(_) => json = true,
+        }
+    }
+    if text || (bytes && (int || uint || dec || float)) || (json && (text || bytes || int || uint || dec || float)) {
+        return if chars.max(len) <= 16_383 { "text".into() } else { "longtext".into() };
+    }
+    if json {
+        return "json".into();
+    }
+    if bytes {
+        return if len <= 65_535 { "blob".into() } else { "longblob".into() };
+    }
+    if float {
+        return "double".into();
+    }
+    if dec {
+        return format!("decimal(38,{})", scale.min(30));
+    }
+    if uint && !int {
+        return "bigint unsigned".into();
+    }
+    if uint {
+        return "decimal(20,0)".into();
+    }
+    if int {
+        return "bigint".into();
+    }
+    // Only NULLs (or no rows): MySQL makes NULL a BINARY(0).
+    "varbinary(1)".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -987,5 +1146,39 @@ mod tests {
         run(&db, "INSERT INTO a (id, v) VALUES (3, 5) AS n (i, vv) ON DUPLICATE KEY UPDATE v = vv + v").unwrap();
         assert_eq!(rows(&db, "SELECT id, v, t FROM a WHERE id < 4 ORDER BY id"), [["1", "99", "n"], ["2", "154", "y"], ["3", "35", "NULL"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
         assert!(run(&db, "INSERT INTO a VALUES (1, 1, 'q') AS n (i, vv) ON DUPLICATE KEY UPDATE v = n.nope").is_err());
+    }
+
+    /// ROADMAP M3.1: CREATE TABLE ... [AS] SELECT.
+    #[test]
+    fn create_table_as_select() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT NOT NULL, t VARCHAR(10) COLLATE utf8mb4_bin, e ENUM('x','y'), st SET('p','q'), d DECIMAL(8,2))").unwrap();
+        run(&db, "INSERT INTO a (v, t, e, st, d) VALUES (10, 'A', 'x', 'p,q', 1.5), (20, 'b', 'y', '', 2.25)").unwrap();
+        // nadb needs a primary key; the error says how to name one.
+        assert!(run(&db, "CREATE TABLE c AS SELECT * FROM a").unwrap_err().contains("PRIMARY KEY (col)"));
+        assert_eq!(run(&db, "CREATE TABLE c (PRIMARY KEY (id)) AS SELECT * FROM a").unwrap().affected, 2);
+        let cat = Catalog::load(&db).unwrap();
+        let c = cat.get("app.c").unwrap();
+        let kinds: Vec<String> = c.columns.iter().map(|c| ddl_type(&c.kind)).collect();
+        assert_eq!(kinds, ["int", "int", "varchar(10) COLLATE utf8mb4_bin", "enum('x','y') COLLATE utf8mb4_0900_ai_ci", "set('p','q') COLLATE utf8mb4_0900_ai_ci", "decimal(8,2)"]);
+        // The binary collation came across: 'a' is not 'A'.
+        assert_eq!(rows(&db, "SELECT COUNT(*) FROM c WHERE t = 'a'"), vec![vec!["0".to_string()]]);
+        assert_eq!(rows(&db, "SELECT st, d FROM c WHERE id = 1"), vec![vec!["p,q".to_string(), "1.50".into()]]);
+        // Columns defined first, then the query's; the rows go in by name.
+        run(&db, "CREATE TABLE e (id INT PRIMARY KEY, extra INT DEFAULT 7) SELECT id, v FROM a").unwrap();
+        assert_eq!(rows(&db, "SELECT * FROM e ORDER BY id"), [["1", "7", "10"], ["2", "7", "20"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
+        // Computed columns get wide types (no later value is refused).
+        run(&db, "CREATE TABLE d (PRIMARY KEY (id)) SELECT id, CONCAT(t, '!') AS s, v * 2 AS dbl, 0.1e0 AS f, UNHEX('ff') AS b FROM a").unwrap();
+        run(&db, "INSERT INTO d VALUES (3, REPEAT('z', 500), 1, 1, UNHEX(REPEAT('ab', 300)))").unwrap();
+        // An empty result still makes the table; options after the body.
+        run(&db, "CREATE TABLE h (PRIMARY KEY (id)) ENGINE=InnoDB AS SELECT * FROM a WHERE 1 = 0").unwrap();
+        assert_eq!(Catalog::load(&db).unwrap().get("app.h").unwrap().columns.len(), 6);
+        // One batch: a row that fails leaves no table (as MySQL 8).
+        assert!(run(&db, "CREATE TABLE g (id INT PRIMARY KEY) AS SELECT 1 AS id UNION ALL SELECT 1").unwrap_err().contains("duplicate"));
+        assert!(Catalog::load(&db).unwrap().get("app.g").is_none());
+        assert!(run(&db, "CREATE TABLE f (PRIMARY KEY (id)) AS SELECT id, id FROM a").unwrap_err().contains("Duplicate column name"));
+        assert!(run(&db, "CREATE TABLE e AS SELECT 1").unwrap_err().contains("already exists"));
+        assert!(run(&db, "CREATE TABLE IF NOT EXISTS e AS SELECT 1").unwrap().note.is_some());
+        assert!(crate::parse_script("CREATE TABLE k ENGINE=InnoDB").is_err());
     }
 }

@@ -811,18 +811,26 @@ impl<'a> Parser<'a> {
         let name = self.table_name()?;
         let mut t = CreateTable::empty(name);
         t.if_not_exists = if_not_exists;
-        self.expect_sym("(")?;
-        loop {
-            self.element(&mut t)?;
-            if self.eat_sym(",") {
-                continue;
+        // CREATE TABLE t [(...)] [options] [AS] SELECT ...: where the query starts.
+        let query_next = |p: &Self| {
+            p.is_kw("AS") || p.is_kw("SELECT") || (matches!(p.peek(), Tok::Sym("(")) && (p.is_kw_at(1, "SELECT") || matches!(p.peek_at(1), Tok::Sym("("))))
+                || ((p.is_kw("IGNORE") || p.is_kw("REPLACE")) && (p.is_kw_at(1, "SELECT") || p.is_kw_at(1, "AS") || matches!(p.peek_at(1), Tok::Sym("("))))
+        };
+        // (No body is allowed only before a query: checked at the end.)
+        if !query_next(self) && matches!(self.peek(), Tok::Sym("(")) {
+            self.expect_sym("(")?;
+            loop {
+                self.element(&mut t)?;
+                if self.eat_sym(",") {
+                    continue;
+                }
+                self.expect_sym(")")?;
+                break;
             }
-            self.expect_sym(")")?;
-            break;
         }
         // Table options.
         let opt_start = self.p;
-        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+        while !matches!(self.peek(), Tok::Sym(";") | Tok::End) && !query_next(self) {
             self.eat_sym(",");
             let mut key = self.ident()?.to_ascii_uppercase();
             if key == "DEFAULT" {
@@ -845,6 +853,16 @@ impl<'a> Parser<'a> {
         }
         if self.p > opt_start {
             t.options_src = self.src[self.toks[opt_start].start..self.toks[self.p - 1].end].to_string();
+        }
+        if query_next(self) {
+            if self.is_kw("IGNORE") || self.is_kw("REPLACE") {
+                return self.err("CREATE TABLE ... IGNORE | REPLACE SELECT is not supported yet");
+            }
+            self.eat_kw("AS");
+            t.select = Some(Box::new(self.select()?));
+        }
+        if t.select.is_none() && t.elements.is_empty() {
+            return self.err("expected '(' and the table's columns");
         }
         Ok(t)
     }

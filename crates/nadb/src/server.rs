@@ -929,7 +929,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && (matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_)) || matches!(&r.stmt, Stmt::Insert(i) if i.select.is_some()))) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && (matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_)) || matches!(&r.stmt, Stmt::Insert(i) if i.select.is_some()) || matches!(&r.stmt, Stmt::CreateTable(c) if c.select.is_some()))) {
                 let cat = catalog.as_ref().unwrap();
                 let session = r.opts.session(&r.db);
                 if !nadb_sql::query::is_point_write(&r.stmt, cat, &session) {

@@ -1531,7 +1531,18 @@ impl Conn {
             }
             Stmt::CreateTable(ct) => {
                 let (d, n) = split(&ct.name);
-                needs.push(("CREATE", d.clone(), Some(n)));
+                needs.push(("CREATE", d.clone(), Some(n.clone())));
+                // CREATE TABLE ... SELECT: INSERT on the new table, SELECT on
+                // every table the query reads (as MySQL).
+                if let Some(sel) = &ct.select {
+                    needs.push(("INSERT", d.clone(), Some(n)));
+                    for t in nadb_sql::query::tables_read(sel) {
+                        let (sd, sn) = of(t);
+                        if !sd.eq_ignore_ascii_case("information_schema") {
+                            needs.push(("SELECT", sd, Some(sn)));
+                        }
+                    }
+                }
                 // A foreign key reads its parent (a refused child row says
                 // whether a parent row exists) and blocks deletes there:
                 // REFERENCES on every parent (review of 322f967).

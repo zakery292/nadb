@@ -65,7 +65,7 @@ by counting what the reference application's code uses.
 
 | Id | What |
 |---|---|
-| ⬜ M3.1 | `CREATE TABLE ... AS` (done: `INSERT ... SELECT`, on a write thread with SELECT checked on every table it reads, and `INSERT ... AS new [(cols)] ON DUPLICATE KEY`) |
+| ✅ M3.1 | `INSERT ... SELECT` (on a write thread, SELECT checked on every table it reads), `CREATE TABLE ... [AS] SELECT` (one batch; a primary key must be named, e.g. `(PRIMARY KEY (id))`, as nadb needs one; computed columns get wide types), `INSERT ... AS new [(cols)] ON DUPLICATE KEY` |
 | ⬜ M3.2 | `WITH`, `WITH RECURSIVE` |
 | ⬜ M3.3 | `RIGHT JOIN`, `REGEXP`, `WITH ROLLUP`, `EXCEPT` / `INTERSECT` |
 | ✅ M3.4 | Functions: `MOD`, `POW`/`POWER`, `SQRT`, `SIGN`, `TRUNCATE`, `RAND()` (a seed is refused), `FIELD`, `ELT`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `FORMAT` (en_US), `MD5`, `SHA1`, `SHA2`, `TO_BASE64`/`FROM_BASE64`, `CONV`/`BIN`/`OCT`, `EXP`/`LN`/`LOG*`/`PI`; aggregates `STD`/`STDDEV`/`VARIANCE` + `_POP`/`_SAMP` (merged across threads) |
