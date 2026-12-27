@@ -165,6 +165,17 @@ impl<'a> Parser<'a> {
         Ok(TableRef { db, name, alias, sub: None })
     }
 
+    /// A savepoint's name: an identifier of at most 64 characters, as MySQL
+    /// (review of e51ef46: 4 MiB names, kept per savepoint, OOM'd a leader).
+    fn savepoint_name(&mut self) -> R<String> {
+        let n = self.ident()?;
+        if n.chars().count() > 64 {
+            let short: String = n.chars().take(64).collect();
+            return self.err(format!("Identifier name '{}' is too long", short));
+        }
+        Ok(n)
+    }
+
     /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
     fn from_ref(&mut self) -> R<TableRef> {
         if matches!(self.peek(), Tok::Sym("(")) && (self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"))) {
@@ -608,17 +619,17 @@ impl<'a> Parser<'a> {
             Stmt::Commit
         } else if self.is_kw("SAVEPOINT") {
             self.bump();
-            Stmt::Savepoint(self.ident()?)
+            Stmt::Savepoint(self.savepoint_name()?)
         } else if self.is_kw("ROLLBACK") && (self.is_kw_at(1, "TO") || (self.is_kw_at(1, "WORK") && self.is_kw_at(2, "TO"))) {
             self.bump();
             self.eat_kw("WORK");
             self.expect_kw("TO")?;
             self.eat_kw("SAVEPOINT");
-            Stmt::RollbackTo(self.ident()?)
+            Stmt::RollbackTo(self.savepoint_name()?)
         } else if self.is_kw("RELEASE") && self.is_kw_at(1, "SAVEPOINT") {
             self.bump();
             self.bump();
-            Stmt::ReleaseSavepoint(self.ident()?)
+            Stmt::ReleaseSavepoint(self.savepoint_name()?)
         } else if self.is_kw("ROLLBACK") && !self.is_kw_at(1, "TO") {
             self.skip_to_semicolon();
             Stmt::Rollback

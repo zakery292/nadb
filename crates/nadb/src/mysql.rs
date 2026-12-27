@@ -683,6 +683,9 @@ pub fn bind(sql: &str, at: &[usize], lits: &[String]) -> String {
 /// MySQL error code and SQLSTATE for one of nadb's error answers.
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     let d = detail.to_ascii_lowercase();
+    if d.contains("identifier name '") && d.contains("is too long") {
+        return (1059, "42000");
+    }
     match kind {
         "syntax" => (1064, "42000"),
         "busy" => (1040, "08004"),

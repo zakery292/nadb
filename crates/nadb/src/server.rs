@@ -760,12 +760,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (review of dee7926: SAVEPOINT was accepted and did
                         // nothing, ROLLBACK TO was a syntax error).
                         (Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_), Some(id)) => {
+                            let txs_bytes_now: usize = txs.values().map(|t| t.bytes).sum();
                             let ans = match txs.get_mut(&id) {
                                 None => TX_LOST.to_string(),
                                 Some(t) => {
                                     t.used = Instant::now();
                                     let find = |t: &Tx, n: &str| t.savepoints.iter().rposition(|(m, _)| m.eq_ignore_ascii_case(n));
                                     match &stmt {
+                                        Stmt::Savepoint(_) if savepoint_over_budget(&txs_bytes_now, id) => {
+                                            format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or set fewer savepoints\"}}", crate::answer::budget() >> 20)
+                                        }
                                         Stmt::Savepoint(n) => {
                                             // Only a position in the undo log: writes after it
                                             // save what they replace (review of 146589d: a full
@@ -775,6 +779,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                                 t.savepoints.remove(i);
                                             }
                                             t.savepoints.push((n.clone(), t.undo.len()));
+                                            t.recount();
                                             t.undo_seen.clear();
                                             "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
                                         }
@@ -2063,6 +2068,11 @@ fn change_bytes(k: &[u8], v: &Option<Vec<u8>>) -> usize {
     k.len() + v.as_ref().map_or(0, |v| v.len()) + 48
 }
 
+/// Would one more savepoint take the node's open transactions past the budget?
+fn savepoint_over_budget(held: &usize, _id: u64) -> bool {
+    held + 128 > crate::answer::budget()
+}
+
 /// Would these writes take the node's open transactions past the budget?
 fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch) -> bool {
     let add: usize = add.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() * if txs.get(&id).is_some_and(|t| !t.savepoints.is_empty()) { 2 } else { 1 };
@@ -2117,7 +2127,7 @@ impl Tx {
     }
 
     fn recount(&mut self) {
-        self.bytes = self.batch.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() + self.undo.iter().map(|(k, p)| k.len() + p.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48).sum::<usize>();
+        self.bytes = self.savepoints.iter().map(|(n, _)| n.len() + 64).sum::<usize>() + self.batch.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() + self.undo.iter().map(|(k, p)| k.len() + p.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48).sum::<usize>();
     }
 }
 
