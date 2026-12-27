@@ -131,9 +131,6 @@ impl Dt {
             if let Some(f) = rest.strip_prefix(b".") {
                 let (us, n, r) = fraction(f);
                 (x.t, x.fsp, rest) = (x.t + us, n, r);
-                if x.t >= DAY {
-                    return Dt::at(x.days()? * DAY + x.t, true, n).map(|x| (x, r.trim_ascii().is_empty()));
-                }
             }
             // An offset, +hh:mm: the time in UTC.
             if let [s @ (b'+' | b'-'), h1, h2, b':', m1, m2] = rest {
@@ -143,6 +140,10 @@ impl Dt {
                     return Dt::at(x.micros()? - off, true, x.fsp).map(|x| (x, true));
                 }
             }
+        }
+        // (The seventh digit can carry into the next day.)
+        if x.t >= DAY {
+            x = Dt::at(x.micros()?, true, x.fsp)?;
         }
         Some((x, rest.trim_ascii().is_empty()))
     }
@@ -211,7 +212,7 @@ fn time_all(v: &Value) -> Option<(i64, usize, bool)> {
     let (mut n, mut r) = number(b, 9)?;
     let mut hours = 0;
     if r.first() == Some(&b' ') {
-        hours = n * 24;
+        hours = n.min(1_000_000) * 24; // far out of range already
         (n, r) = number(r.trim_ascii_start(), 9)?;
     }
     let mut secs = if r.first() == Some(&b':') {

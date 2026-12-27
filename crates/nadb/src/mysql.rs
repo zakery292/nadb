@@ -800,6 +800,8 @@ struct Conn {
     autocommit: bool,
     /// User variables holding a saved setting (see `session_sets`).
     saved: HashMap<String, bool>,
+    /// User variables, as SQL literals.
+    vars: HashMap<String, String>,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
@@ -926,6 +928,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     in_tx: false,
                     autocommit: true,
                     saved: HashMap::new(),
+                    vars: HashMap::new(),
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
@@ -1504,6 +1507,7 @@ impl Conn {
                     self.in_tx = false;
                     self.autocommit = true;
                     self.saved.clear();
+                    self.vars.clear();
                     self.last_insert_id = 0;
                     self.stmts.clear();
                     self.ok(0, 0, false, "");
@@ -1713,6 +1717,8 @@ impl Conn {
         if !self.open_still(due, true) {
             return false;
         }
+        let with_vars = if acct.is_some() { None } else { put_vars(sql, &self.vars) };
+        let sql = with_vars.as_deref().unwrap_or(sql);
         if let Some(st) = acct {
             self.open_checked = None; // it may create the first account
             return self.account_stmt(st, more);
@@ -1785,6 +1791,31 @@ impl Conn {
                             }
                         }
                         _ => {}
+                    }
+                }
+                for (name, text) in var_sets(sql) {
+                    let text = put_vars(&text, &self.vars).unwrap_or(text);
+                    let ask = format!("SELECT ({})", text);
+                    let local = match nadb_sql::parse_script(&ask).map(|mut s| s.remove(0).stmt) {
+                        Ok(Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
+                            let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit };
+                            nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &s).map(|r| r.rows[0][0].clone())
+                        }
+                        _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
+                    };
+                    match local {
+                        Ok(v) if self.vars.len() < 1000 || self.vars.contains_key(&name) => {
+                            self.vars.insert(name, nadb_sql::query::literal_text(&v));
+                        }
+                        Ok(_) => {}
+                        // (A dump saves settings nadb may not have.)
+                        Err(e) if e.starts_with("unknown column @@") => {
+                            self.vars.insert(name, "NULL".into());
+                        }
+                        Err(e) => {
+                            self.err(1235, "42000", &e);
+                            return false;
+                        }
                     }
                 }
                 self.ok(0, 0, more, "");
@@ -2001,6 +2032,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_variables() {
+        let vars: HashMap<String, String> = [("@a".into(), "(5)".into()), ("@b".into(), "'x'".into())].into();
+        let put = |s: &str| put_vars(s, &vars);
+        assert_eq!(put("SELECT @a, id FROM t WHERE n = @A AND s = '@a'").unwrap(), "SELECT (5) AS `@a`, id FROM t WHERE n = (5) AND s = '@a'");
+        assert_eq!(put("SELECT @a + 1, f(@b)").unwrap(), "SELECT (5) + 1, f('x')");
+        assert_eq!(put("SELECT @other"), None);
+        assert_eq!(put("/*!40014 SET FOREIGN_KEY_CHECKS=@a */"), None);
+        assert_eq!(var_sets("SET @a = 1 + 2, autocommit = 0, @B := CONCAT('x', 'y');"), vec![("@a".to_string(), "1 + 2".to_string()), ("@b".to_string(), "CONCAT('x', 'y')".to_string())]);
+        assert!(var_sets("SET @@session.autocommit = 1").is_empty());
+    }
+
+    #[test]
     fn json_reads_our_answers() {
         let j = parse_json(r#"{"ok":true,"columns":[{"name":"a\"b","table":"t","type":"int"}],"rows":[[1,"x\u00e9",null,{"hex":"00ff"}]],"n":-1.5e3}"#).unwrap();
         assert_eq!(j.get("ok"), Some(&J::Bool(true)));
@@ -2123,6 +2166,67 @@ mod tests {
 fn contains_ci(hay: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     !n.is_empty() && hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// `sql` with the user variables that are set put in as literals. One that
+/// is selected keeps its name as the column's title.
+fn put_vars(sql: &str, vars: &HashMap<String, String>) -> Option<String> {
+    use nadb_sql::lexer::Tok;
+    if vars.is_empty() || !sql.contains('@') {
+        return None;
+    }
+    let toks = nadb_sql::lexer::tokenize(sql).ok()?;
+    // (SET names the variables themselves, also in a dump's /*!40014 SET ...*/.)
+    if matches!(&toks[0].tok, Tok::Word(w) if w.eq_ignore_ascii_case("SET")) {
+        return None;
+    }
+    let (mut out, mut at, mut depth) = (String::with_capacity(sql.len()), 0, 0i32);
+    for (i, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            Tok::Word(w) => {
+                let Some(v) = vars.get(&w.to_ascii_lowercase()) else { continue };
+                let word = |t: &Tok, x: &str| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(x));
+                let first = i > 0 && word(&toks[i - 1].tok, "SELECT");
+                let item = depth == 0 && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
+                let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
+                out.push_str(&sql[at..t.start]);
+                out.push_str(v);
+                if item && last {
+                    out.push_str(&format!(" AS `{}`", w));
+                }
+                at = t.end;
+            }
+            _ => {}
+        }
+    }
+    (at > 0).then(|| out + &sql[at..])
+}
+
+/// `SET @a = <text>, ...`: the user variables and what each is set to.
+fn var_sets(sql: &str) -> Vec<(String, String)> {
+    use nadb_sql::lexer::Tok;
+    let Ok(toks) = nadb_sql::lexer::tokenize(sql) else { return Vec::new() };
+    let (mut out, mut i) = (Vec::new(), 1);
+    while i < toks.len() {
+        let (mut j, mut depth) = (i, 0i32);
+        while !matches!(toks[j].tok, Tok::End) && !(depth == 0 && matches!(toks[j].tok, Tok::Sym("," | ";"))) {
+            match toks[j].tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if let (Tok::Word(w), Some(Tok::Sym("=" | ":="))) = (&toks[i].tok, toks.get(i + 1).map(|t| &t.tok)) {
+            if w.starts_with('@') && !w.starts_with("@@") && j > i + 2 {
+                out.push((w.to_ascii_lowercase(), sql[toks[i + 2].start..toks[j - 1].end].to_string()));
+            }
+        }
+        i = j + 1;
+    }
+    out
 }
 
 /// The session settings a SET statement assigns that this layer keeps

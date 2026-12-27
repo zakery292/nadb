@@ -45,6 +45,14 @@ fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<TextMode>, 
 /// neither the order of the operands nor an early match changes the
 /// outcome (review of cb7b738).
 fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
+    // An explicit COLLATE decides; two different ones are an error.
+    let mut named = es.iter().filter_map(|e| if let Expr::Func(n, _) = e { (n == "collate").then(|| expr_mode(e, ctx)).flatten() } else { None });
+    if let Some(m) = named.next() {
+        return match named.find(|x| *x != m) {
+            Some(x) => Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", m.describe(), x.describe(), op)),
+            None => Ok(Some(m)),
+        };
+    }
     let Some(f) = &ctx.modes.0 else { return Ok(None) };
     let mut got: Option<TextMode> = None;
     for e in es {
@@ -64,6 +72,10 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
 /// anything else (literals, functions), which compare folded as before.
 pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
     match (e, &ctx.modes.0) {
+        (Expr::Func(n, a), _) if n == "collate" => match a.get(1) {
+            Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
+            _ => None,
+        },
         (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
         _ => None,
     }
@@ -169,8 +181,7 @@ pub fn lit_value(l: &Lit) -> Value {
 fn truth(v: &Value) -> Option<bool> {
     match v {
         Value::Null => None,
-        Value::Text(t) => Some(parse_number(t).and_then(|n| n.as_f64()).unwrap_or(0.0) != 0.0),
-        other => Some(other.as_f64().unwrap_or(0.0) != 0.0),
+        other => Some(as_float(other).unwrap_or(0.0) != 0.0),
     }
 }
 
@@ -215,7 +226,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         }
     }
     if is_numeric(a) || is_numeric(b) {
-        return a.as_f64()?.partial_cmp(&b.as_f64()?);
+        return as_float(a)?.partial_cmp(&as_float(b)?);
     }
     let (x, y) = (a.to_text()?, b.to_text()?);
     Some(fold(x.trim_end_matches(' ')).cmp(&fold(y.trim_end_matches(' '))))
@@ -248,20 +259,12 @@ pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
         };
         return Ok(if r >= i64::MIN as i128 && r <= i64::MAX as i128 { Value::Int(r as i64) } else { Value::UInt(r as u64) });
     }
-    if let (Value::Dec(x, s), Value::Dec(..) | Value::Int(_) | Value::UInt(_)) | (Value::Int(_) | Value::UInt(_), Value::Dec(x, s)) = (&a, &b) {
-        let _ = (x, s);
-        if matches!(op, "+" | "-") {
-            let (sa, sb) = (dec_scale(&a), dec_scale(&b));
-            let s = sa.max(sb);
-            let (x, y) = (dec_at(&a, s), dec_at(&b, s));
-            return Ok(Value::Dec(if op == "+" { x + y } else { x - y }, s));
-        }
-        if op == "*" {
-            let (sa, sb) = (dec_scale(&a), dec_scale(&b));
-            return Ok(Value::Dec(dec_at(&a, sa) * dec_at(&b, sb), sa + sb));
+    if let (Some(x), Some(y)) = (exact(&a), exact(&b)) {
+        if let Some(v) = exact_arith(op, x, y) {
+            return Ok(v);
         }
     }
-    let (x, y) = (a.as_f64().ok_or("not a number")?, b.as_f64().ok_or("not a number")?);
+    let (x, y) = (as_float(&a).ok_or("not a number")?, as_float(&b).ok_or("not a number")?);
     Ok(match op {
         "+" => Value::Float(x + y),
         "-" => Value::Float(x - y),
@@ -291,16 +294,59 @@ pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
     })
 }
 
-fn dec_scale(v: &Value) -> u8 {
-    match v {
-        Value::Dec(_, s) => *s,
-        _ => 0,
+/// Arithmetic on integers and decimals without rounding to a float; None
+/// where 38 digits do not hold it (then it is done in floats).
+fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Value> {
+    let up = |v: i128, by: u8| 10i128.checked_pow(u32::from(by)).and_then(|m| v.checked_mul(m));
+    if matches!(op, "/" | "div" | "%" | "mod") && y == 0 {
+        return Some(Value::Null);
     }
-}
-fn dec_at(v: &Value, s: u8) -> i128 {
-    match v {
-        Value::Dec(x, vs) => x * 10i128.pow((s - vs) as u32),
-        other => other.as_i128().unwrap_or(0) * 10i128.pow(s as u32),
+    let s = xs.max(ys);
+    match op {
+        "*" => {
+            // Digits beyond 30 are dropped first where they do not fit.
+            let (mut x, mut xs, mut y, mut ys) = (x, xs, y, ys);
+            loop {
+                if let Some(v) = x.checked_mul(y) {
+                    return Some(Value::Dec(v, xs + ys));
+                }
+                if xs.max(ys) <= 9 {
+                    return None;
+                }
+                if xs >= ys {
+                    (x, xs) = (crate::value::rescale(x, xs, xs - 1), xs - 1);
+                } else {
+                    (y, ys) = (crate::value::rescale(y, ys, ys - 1), ys - 1);
+                }
+            }
+        }
+        // MySQL divides in groups of nine digits and keeps them all: 1/3 is
+        // 0.333333333 to go on with ((1/3)*3 = 1.0000) and shows as 0.3333.
+        "/" => {
+            let words = |s: u8| s.div_ceil(9) * 9;
+            let more = 4u8.saturating_sub(words(xs) - xs + words(ys) - ys);
+            let mut s = words(words(xs) + words(ys) + more);
+            loop {
+                // x/10^xs / (y/10^ys) at scale s
+                if let Some(n) = up(x, s + ys - xs.min(s + ys)) {
+                    return Some(Value::Dec(n / y, s));
+                }
+                if s <= xs + 4 {
+                    return None;
+                }
+                s -= 1;
+            }
+        }
+        _ => {
+            let (x, y) = (up(x, s - xs)?, up(y, s - ys)?);
+            Some(match op {
+                "+" => Value::Dec(x.checked_add(y)?, s),
+                "-" => Value::Dec(x.checked_sub(y)?, s),
+                "div" => Value::Int(i64::try_from(x / y).ok()?),
+                "%" | "mod" => Value::Dec(x % y, s),
+                _ => return None,
+            })
+        }
     }
 }
 
@@ -581,6 +627,19 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
     })
 }
 
+/// A value as a number where one is needed: a text counts as the number it
+/// starts with ('3.5x' is 3.5, 'abc' 0).
+pub fn as_float(v: &Value) -> Option<f64> {
+    match v {
+        Value::Text(t) => leading_number(t).as_f64(),
+        v => v.as_f64(),
+    }
+}
+
+/// What the query layer puts around a decimal that becomes text: the digits
+/// its type has (a quotient holds more).
+pub const SCALE: &str = "as scale";
+
 /// `IN (SELECT ...)`: the subquery, and the function its rows go through.
 #[allow(clippy::type_complexity)]
 fn sub_list(list: &[Expr]) -> Option<(&crate::ast::Select, Option<(&String, &[Expr])>)> {
@@ -616,7 +675,7 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
 }
 
 /// The number a text starts with ("12.5kg" is 12.5, "x" is 0).
-fn leading_number(t: &str) -> Value {
+pub(crate) fn leading_number(t: &str) -> Value {
     let t = t.trim_start();
     let b = t.as_bytes();
     let mut n = usize::from(b.first().is_some_and(|c| matches!(c, b'-' | b'+')));
@@ -813,9 +872,41 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         "floor" => arg(0).as_f64().map(|f| Value::Int(f.floor() as i64)).unwrap_or(Value::Null),
         "ceil" | "ceiling" => arg(0).as_f64().map(|f| Value::Int(f.ceil() as i64)).unwrap_or(Value::Null),
         "round" => {
-            let d = arg(1).as_i128().unwrap_or(0) as i32;
-            arg(0).as_f64().map(|f| Value::Float((f * 10f64.powi(d)).round() / 10f64.powi(d))).unwrap_or(Value::Null)
+            let d = arg(1).as_i128().unwrap_or(0).clamp(-38, 30) as i32;
+            if a.len() > 1 && arg(1).is_null() {
+                return Ok(Value::Null);
+            }
+            match (exact(&arg(0)), arg(0)) {
+                (Some((v, s)), was) => {
+                    let whole = matches!(was, Value::Int(_) | Value::UInt(_));
+                    let v = if d >= 0 {
+                        if whole || i32::from(s) <= d {
+                            return Ok(was);
+                        }
+                        return Ok(Value::Dec(crate::value::rescale(v, s, d as u8), d as u8));
+                    } else if s as i32 - d > 38 {
+                        0
+                    } else {
+                        crate::value::rescale(v, (s as i32 - d) as u8, 0).checked_mul(10i128.pow(-d as u32)).unwrap_or(0)
+                    };
+                    match (whole, i64::try_from(v)) {
+                        (true, Ok(i)) => Value::Int(i),
+                        _ => Value::Dec(v, 0),
+                    }
+                }
+                (None, v) => as_float(&v).map(|f| {
+                    let m = 10f64.powi(d.abs());
+                    let r = if d >= 0 { (f * m).round_ties_even() / m } else { (f / m).round_ties_even() * m };
+                    Value::Float(if r.is_finite() { r } else { f })
+                }).unwrap_or(Value::Null),
+            }
         }
+        "collate" => arg(0),
+        SCALE => match (arg(0), arg(1).as_i128()) {
+            (Value::Dec(v, s), Some(d)) if s as i128 != d => Value::Dec(crate::value::rescale(v, s, d as u8), d as u8),
+            (Value::Int(v), Some(d)) => Value::Dec(crate::value::rescale(v as i128, 0, d as u8), d as u8),
+            (v, _) => v,
+        },
         "uuid" => Value::Text(ctx.uuid()),
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
             Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))

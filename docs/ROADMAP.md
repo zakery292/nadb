@@ -45,10 +45,10 @@ by counting what the reference application's code uses.
 |---|---|
 | ✅ M1.1 | `HAVING` without `GROUP BY` is ignored |
 | ✅ M1.2 | `TIME` columns are compared and sorted as text (`'9:30'`, negative, 100 hours and more) |
-| ⬜ M1.3 | `expr COLLATE name` is ignored in a query |
-| ⬜ M1.4 | Number types: `AVG`, `ROUND`, and `/` give a float where MySQL gives a DECIMAL (`5` for `5.0000`); result columns of `SUM`, `MIN`, `MAX` lack their type |
+| ✅ M1.3 | `expr COLLATE name` is ignored in a query |
+| ✅ M1.4 | Number types: `AVG`, `ROUND`, and `/` give a float where MySQL gives a DECIMAL (`5` for `5.0000`); result columns of `SUM`, `MIN`, `MAX` lack their type |
 | ✅ M1.5 | `CAST(... AS DATE / DATETIME / JSON)` gives the text back |
-| ⬜ M1.6 | User variables read as NULL |
+| ✅ M1.6 | User variables read as NULL |
 
 **M2. Missing, and used by the application's code**
 
@@ -101,6 +101,7 @@ refused with a clear error.
 | ⬜ R2 | Backup of nadb itself, and a restore drill | 08 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
+| ⬜ R6 | Under a shortage of threads or address space the leader still changes and new connections can time out (nothing is lost): keep the lead, answer busy at once | 09 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
 ## S — Real use

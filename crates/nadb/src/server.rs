@@ -107,6 +107,11 @@ pub struct ServeOpts {
     pub mysql: Option<String>,
 }
 
+/// For threads that only move bytes and never parse or run a statement
+/// (those get 32 MiB, see main.rs): a node limited in address space ran out
+/// of it for stacks nobody used.
+pub const SMALL_STACK: usize = 1 << 20;
+
 pub fn serve(opts: ServeOpts) -> ! {
     crate::sysinfo::started();
     // Results being built share the memory-sized budget answers use.
@@ -149,7 +154,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskOp>(65_536);
     {
         let ev_tx = ev_tx.clone();
-        thread::Builder::new().name("disk".into()).spawn(move || disk_loop(wal, disk_rx, ev_tx)).unwrap();
+        thread::Builder::new().name("disk".into()).stack_size(SMALL_STACK).spawn(move || disk_loop(wal, disk_rx, ev_tx)).unwrap();
     }
 
     answer_pool();
@@ -164,7 +169,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
         let (addr, my_id, to, keep) = (m.peer_addr(), me.id, m.id, keep.clone());
-        thread::Builder::new().name(format!("out-{}", to)).spawn(move || outbound(addr, my_id, rx, keep)).unwrap();
+        thread::Builder::new().name(format!("out-{}", to)).stack_size(SMALL_STACK).spawn(move || outbound(addr, my_id, rx, keep)).unwrap();
         peers.insert(m.id, tx);
     }
 
@@ -174,26 +179,26 @@ pub fn serve(opts: ServeOpts) -> ! {
         let ev_tx = peer_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
-        thread::Builder::new().name("peer-listen".into()).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, ids, keep) }).unwrap();
+        thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, ids, keep) }).unwrap();
     }
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
         let shared = shared_catalog.clone();
-        thread::Builder::new().name("client-listen".into()).spawn(move || client_listener(l, ev_tx, shared)).unwrap();
+        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
         eprintln!("nadb: HTTP API on http://{}/api/status{}", addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let ui = opts.ui.clone();
-        thread::Builder::new().name("http-listen".into()).spawn(move || crate::http::listen(l, ev_tx, ui)).unwrap();
+        thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui)).unwrap();
     }
     if let Some(addr) = &opts.mysql {
         let l = TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("binding the MySQL port {}: {}", addr, e)));
         eprintln!("nadb: MySQL protocol on {}", addr);
         let members = opts.cluster.clone();
-        thread::Builder::new().name("mysql-listen".into()).spawn(move || crate::mysql::listen(l, members)).unwrap();
+        thread::Builder::new().name("mysql-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::mysql::listen(l, members)).unwrap();
     }
 
     // Storage engine, with one background thread for its flushes and compactions.
@@ -1470,7 +1475,7 @@ fn answer_pool() -> &'static std::sync::Mutex<mpsc::Sender<AnswerWork>> {
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let rx = rx.clone();
-            thread::Builder::new().name("answer".into()).spawn(move || {
+            thread::Builder::new().name("answer".into()).stack_size(SMALL_STACK).spawn(move || {
                 crate::prio::background();
                 loop {
                     let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
@@ -1495,7 +1500,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
         let ev = ev.clone();
         let ids = ids.clone();
         let keep = keep.clone();
-        let started = thread::Builder::new().name("peer".into()).spawn(move || {
+        let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
             let _ = stream.set_nodelay(true);
             let mut r = BufReader::with_capacity(256 * 1024, stream);
             let Ok(hello) = read_frame(&mut r) else { return };
@@ -1666,9 +1671,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
                     (Ev::Client { line: l, reply: tx_reply }, Duration::from_secs(if slow { 1800 } else { 10 }))
                 };
-                if ev.send(ev_msg).is_err() {
-                    break;
-                }
+                // (Started before the first request is handed over: if it cannot
+                // start, nothing has been done that the client is not told of.)
                 if writer.is_none() {
                     let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<crate::answer::Answer>, Duration)>(16);
                     let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
@@ -1676,7 +1680,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         Err(_) => return,
                     }));
                     let owed = owed.clone();
-                    let h = thread::Builder::new().name("client-writer".into()).spawn(move || {
+                    let h = thread::Builder::new().name("client-writer".into()).stack_size(SMALL_STACK).spawn(move || {
                         for (rx, wait) in wrx {
                             let _settle = Owed(&owed);
                             let resp = rx
@@ -1694,6 +1698,9 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         Ok(h) => writer = Some((wtx, h)),
                         Err(e) => return no_thread("client-writer", &e),
                     }
+                }
+                if ev.send(ev_msg).is_err() {
+                    break;
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if writer.as_ref().unwrap().0.send((rx, wait)).is_err() {

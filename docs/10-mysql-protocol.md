@@ -30,6 +30,9 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<` ..., as in MySQL. The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
+| Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
+| `COLLATE` in a query | Decides the comparison or the order; no index then |
+| User variables | `SET @x = <expression without a subquery>`, read in any statement; `:=` inside a query is not supported |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
 | `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected. A column that is not grouped is not refused (no 1140 / 1055) |
 | `GREATEST`, `LEAST` | Numbers, texts and dates |

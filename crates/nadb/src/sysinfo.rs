@@ -102,7 +102,7 @@ pub fn snapshot(data_dir: &Path) -> String {
         if !d.busy && d.at.is_none_or(|t| now.duration_since(t) >= DIR_EVERY) {
             d.busy = true;
             let dir = data_dir.to_path_buf();
-            if std::thread::Builder::new().name("sysinfo".into()).spawn(move || measure_dir(dir)).is_err() {
+            if std::thread::Builder::new().name("sysinfo".into()).stack_size(crate::server::SMALL_STACK).spawn(move || measure_dir(dir)).is_err() {
                 d.busy = false;
             }
         }

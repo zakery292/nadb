@@ -1517,7 +1517,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_sym("->>") {
                 e = Expr::Json { e: Box::new(e), path: self.string()?, unquote: true };
             } else if self.eat_kw("COLLATE") {
-                self.ident()?; // collation override: accepted, comparison rules come from the column
+                e = Expr::Func("collate".into(), vec![e, Expr::Lit(Lit::Str(self.ident()?))]);
             } else {
                 return Ok(e);
             }

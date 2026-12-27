@@ -156,15 +156,21 @@ pub fn parse_number(s: &str) -> Option<Value> {
     None
 }
 
+fn pow10_checked(n: u32) -> Option<i128> {
+    10i128.checked_pow(n)
+}
+
 fn pow10(n: u32) -> i128 {
     10i128.pow(n)
 }
 
 /// Rescale a decimal, rounding half away from zero (MySQL's rule).
-fn rescale(v: i128, from: u8, to: u8) -> i128 {
+pub(crate) fn rescale(v: i128, from: u8, to: u8) -> i128 {
     match from.cmp(&to) {
         Ordering::Equal => v,
-        Ordering::Less => v * pow10((to - from) as u32),
+        // (Saturating: what no column holds is refused by its range check.)
+        Ordering::Less => pow10_checked((to - from) as u32).map_or(i128::MAX, |m| v.saturating_mul(m)),
+        Ordering::Greater if from - to > 38 => 0,
         Ordering::Greater => {
             let d = pow10((from - to) as u32);
             let q = v / d;
@@ -208,7 +214,8 @@ impl Value {
             Value::Int(v) => Some(*v as i128),
             Value::UInt(v) => Some(*v as i128),
             Value::Dec(v, s) => Some(rescale(*v, *s, 0)),
-            Value::Float(v) => Some(v.round() as i128),
+            // (Half to even, as MySQL rounds a DOUBLE: 2.5e0 is 2.)
+            Value::Float(v) => Some(v.round_ties_even() as i128),
             Value::Text(t) => parse_number(t).and_then(|v| v.as_i128()),
             _ => None,
         }

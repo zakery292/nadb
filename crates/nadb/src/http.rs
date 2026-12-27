@@ -23,7 +23,7 @@ use crate::server::Ev;
 pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>) {
     for stream in l.incoming().flatten() {
         let (ev, ui) = (ev.clone(), ui.clone());
-        let _ = thread::Builder::new().name("http".into()).spawn(move || {
+        let _ = thread::Builder::new().name("http".into()).stack_size(crate::server::SMALL_STACK * 2).spawn(move || {
             crate::prio::background();
             let _ = handle(stream, &ev, ui.as_deref());
         });

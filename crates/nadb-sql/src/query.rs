@@ -434,6 +434,18 @@ pub(crate) fn value_lit(v: &Value) -> Expr {
     })
 }
 
+/// A value as an SQL literal.
+pub fn literal_text(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bytes(b) => format!("0x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
+        Value::Text(t) => format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''")),
+        // (With an exponent, so that it stays a float.)
+        Value::Float(f) => format!("({:e})", f),
+        n => format!("({})", n.to_text().unwrap_or_default()),
+    }
+}
+
 pub const SERVER_VERSION: &str = "8.0.36-nadb";
 
 /// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
@@ -495,6 +507,10 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Col(None, n) => n.clone(),
         Expr::Unary(o, a) => format!("{}{}", if *o == "not" { "NOT " } else { o }, expr_text(a)),
         Expr::Binary(o, a, b) => format!("{} {} {}", expr_text(a), if o == "and" || o == "or" || o == "xor" { o.to_uppercase() } else { o.clone() }, expr_text(b)),
+        Expr::Func(n, args) if n == "collate" => match args.as_slice() {
+            [e, Expr::Lit(Lit::Str(c))] => format!("{} COLLATE {}", expr_text(e), c),
+            _ => "?column?".into(),
+        },
         Expr::Func(n, args) if args.len() == 3 && matches!(n.as_str(), "date_add" | "date_sub") => {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
@@ -621,7 +637,123 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
 fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     match e {
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty),
-        _ => date_kind(e, sources),
+        // The first or last of a column is of its type.
+        Expr::Func(n, a) if matches!(n.as_str(), "min" | "max" | "any_value") => match a.last() {
+            Some(Expr::Col(q, n)) if !n.starts_with('@') => {
+                let (s, c) = locate(sources, q.as_deref(), n)?;
+                Some(sources[s].def.columns[c].kind.clone()).filter(|k| !matches!(k, Kind::Text { .. }))
+            }
+            _ => date_kind(e, sources).or_else(|| num_kind(e, sources)),
+        },
+        _ => date_kind(e, sources).or_else(|| num_kind(e, sources)).filter(|k| !matches!(k, Kind::Int { .. })),
+    }
+}
+
+/// The type of a number as MySQL works it out from its parts: how many
+/// digits a decimal has does not depend on the values. None for what is not
+/// known to be a number.
+fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    const INT: Kind = Kind::Int { bits: 64, unsigned: false };
+    const FLOAT: Kind = Kind::Float { single: false };
+    let of = |e: &Expr| num_kind(e, sources);
+    let dec = |scale: u8| Kind::Dec { precision: 38, scale: scale.min(30) };
+    let scale = |k: &Kind| if let Kind::Dec { scale, .. } = k { *scale } else { 0 };
+    // Together: a float, else a decimal of the most digits, else an integer.
+    let all = |es: &[&Expr]| -> Option<Kind> {
+        let ks = es.iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| of(e)).collect::<Option<Vec<_>>>()?;
+        if ks.contains(&FLOAT) {
+            return Some(FLOAT);
+        }
+        let s = ks.iter().map(scale).max()?;
+        Some(if ks.iter().any(|k| matches!(k, Kind::Dec { .. })) { dec(s) } else { INT })
+    };
+    // In arithmetic a text is a float.
+    let part = |e: &Expr| match e {
+        Expr::Lit(Lit::Str(_)) => Some(FLOAT),
+        Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
+            Some(Kind::Text { .. }) => Some(FLOAT),
+            _ => of(e),
+        },
+        _ => of(e),
+    };
+    match e {
+        Expr::Lit(Lit::Num(n)) if !n.starts_with("0x") && !n.starts_with("0X") => Some(if n.contains(['e', 'E']) { FLOAT } else { n.split_once('.').map_or(INT, |(_, f)| dec(f.len().min(30) as u8)) }),
+        Expr::Lit(Lit::Bool(_)) => Some(INT),
+        Expr::Col(q, n) if !n.starts_with('@') => {
+            let (s, c) = locate(sources, q.as_deref(), n)?;
+            match sources[s].def.columns[c].kind {
+                Kind::Int { .. } | Kind::Year | Kind::Bit { .. } => Some(INT),
+                Kind::Dec { scale, .. } => Some(dec(scale)),
+                Kind::Float { .. } => Some(FLOAT),
+                _ => None,
+            }
+        }
+        Expr::Unary("-", a) => part(a),
+        Expr::Cast { ty, .. } => match crate::eval::cast_kind(ty)? {
+            Kind::Int { .. } => Some(INT),
+            Kind::Dec { scale, .. } => Some(dec(scale)),
+            Kind::Float { .. } => Some(FLOAT),
+            _ => None,
+        },
+        Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
+        Expr::Binary(o, a, b) => {
+            if o == "div" {
+                return Some(INT);
+            }
+            if !matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "mod") {
+                return None;
+            }
+            let (a, b) = (part(a)?, part(b)?);
+            if a == FLOAT || b == FLOAT {
+                return Some(FLOAT);
+            }
+            let (x, y) = (scale(&a), scale(&b));
+            match o.as_str() {
+                "/" => Some(dec(x + 4)),
+                _ if a == INT && b == INT => Some(INT),
+                "*" => Some(dec(x + y)),
+                _ => Some(dec(x.max(y))),
+            }
+        }
+        Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("count", _) => Some(INT),
+            ("sum" | "avg", a) => Some(match part(a.last()?)? {
+                k if k == FLOAT => FLOAT,
+                k => dec(scale(&k) + if n == "avg" { 4 } else { 0 }),
+            }),
+            ("min" | "max" | "any_value" | "abs", a) => of(a.last()?),
+            (crate::eval::SCALE, [x, _]) => of(x),
+            ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
+            ("if", [_, x, y]) => all(&[x, y]),
+            ("nullif", [x, _]) => of(x),
+            ("round", [x]) => part(x).map(|k| if matches!(k, Kind::Dec { .. }) { dec(0) } else { k }),
+            ("round", [x, d]) => match (part(x)?, d) {
+                (Kind::Dec { .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0))),
+                (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
+                (Kind::Dec { .. }, _) => None,
+                (k, _) => Some(k),
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A computed decimal with the digits of its type: a quotient is worked out
+/// with more, COALESCE(price, 0) with fewer. (What IF, CASE and ROUND give
+/// keeps its own, as in MySQL.)
+fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
+    let pad = !matches!(e, Expr::Case { .. } | Expr::Lit(_)) && !matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "nullif"));
+    if let Kind::Dec { scale, .. } = k {
+        let (x, s) = match v {
+            Value::Dec(x, s) => (*x, *s),
+            Value::Int(i) => (i128::from(*i), 0),
+            Value::UInt(u) => (i128::from(*u), 0),
+            _ => return,
+        };
+        if s > *scale || pad && s < *scale {
+            *v = Value::Dec(crate::value::rescale(x, s, *scale), *scale);
+        }
     }
 }
 
@@ -759,6 +891,17 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     if let Some(Kind::Time { fsp }) = date_kind(&Expr::Func(n.clone(), args.clone()), sources) {
                         if let Some(l) = as_times(args.iter(), sources) {
                             return Ok(back(Expr::Func(n.clone(), l), fsp));
+                        }
+                    }
+                }
+                // A quotient holds more digits than it shows.
+                "concat" | "concat_ws" | "group_concat" | "length" | "char_length" => {
+                    for x in &mut args {
+                        if matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "nullif")) {
+                            continue;
+                        }
+                        if let (Expr::Binary(..) | Expr::Func(..), Some(Kind::Dec { scale, .. })) = (&*x, num_kind(x, sources)) {
+                            *x = Expr::Func(crate::eval::SCALE.into(), vec![x.clone(), Expr::Lit(Lit::Num(scale.to_string()))]);
                         }
                     }
                 }
@@ -1618,7 +1761,7 @@ fn truthy(v: &Value) -> bool {
         Value::UInt(u) => *u != 0,
         Value::Dec(d, _) => *d != 0,
         Value::Float(f) => *f != 0.0,
-        Value::Text(t) => parse_number(t.trim()).and_then(|n| n.as_f64()).is_some_and(|f| f != 0.0),
+        Value::Text(_) => crate::eval::as_float(v).is_some_and(|f| f != 0.0),
         Value::Bytes(b) => !b.is_empty(),
     }
 }
@@ -2760,7 +2903,12 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     if !sel.order_by.is_empty() {
         out_rows.sort_by(by_order);
     }
-    let rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(v, _)| v).skip(sel.offset as usize).take(sel.limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
+    let mut rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(v, _)| v).skip(sel.offset as usize).take(sel.limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
+    for (i, c) in cols.iter().enumerate() {
+        if let (true, Some(k @ Kind::Dec { .. })) = (c.table.is_empty(), &c.kind) {
+            rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &exprs[i]));
+        }
+    }
     Ok(ResultSet { columns: cols, rows, charge: Some(charge) })
 }
 
@@ -3084,7 +3232,7 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
     let text;
     let v = match v {
         Value::Text(t) => {
-            text = parse_number(t.trim()).unwrap_or(Value::Float(0.0));
+            text = Value::Float(crate::eval::leading_number(t).as_f64().unwrap_or(0.0));
             &text
         }
         other => other,
@@ -3713,7 +3861,7 @@ mod tests {
         }
         assert_eq!(ask("SELECT tm FROM w ORDER BY tm"), "NULL,-05:00:00,00:00:00,09:30:00,10:00:00,100:00:00");
         assert_eq!(ask("SELECT MIN(tm), MAX(tm), SUM(tm), MAX(GREATEST(tm, t3)) FROM w"), "-05:00:00 100:00:00 1143000 100:00:00.000");
-        for bad in ["'nope'", "'839:00:00'", "'10:61'", "'2026-01-05'", "20260105", "'10:00:00abc'"] {
+        for bad in ["'nope'", "'839:00:00'", "'999999999 00:00'", "'999999999:00:00'", "'10:61'", "'2026-01-05'", "20260105", "'10:00:00abc'"] {
             assert!(run(&db, &format!("INSERT INTO w (id, tm) VALUES (9, {})", bad)).unwrap_err().contains("Incorrect time value"), "{}", bad);
         }
     }
@@ -3732,6 +3880,7 @@ mod tests {
             ("'2026/1/5'", "2026-01-05|2026-01-05 00:00:00|2026-01-05 00:00:00.000"),
             ("20260105101112", "2026-01-05|2026-01-05 10:11:12|2026-01-05 10:11:12.000"),
             ("'26-01-05'", "2026-01-05|2026-01-05 00:00:00|2026-01-05 00:00:00.000"),
+            ("'2026-01-05 23:59:59.9999999+02:00'", "2026-01-05|2026-01-05 22:00:00|2026-01-05 22:00:00.000"),
             ("'2026-01-05 10:00:00+02:00'", "2026-01-05|2026-01-05 08:00:00|2026-01-05 08:00:00.000"),
             ("'0000-00-00'", "0000-00-00|0000-00-00 00:00:00|0000-00-00 00:00:00.000"),
         ] {
@@ -3752,6 +3901,54 @@ mod tests {
         assert!(q(&db, "SELECT 1 AS k HAVING k = 2").is_empty());
         let Stmt::Select(sel) = crate::parse_script("SELECT id FROM users HAVING age = 30").unwrap().remove(0).stmt else { unreachable!() };
         assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("unknown column age"));
+    }
+
+    #[test]
+    fn decimals_stay_decimals() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE n (id INT PRIMARY KEY, i INT, m DECIMAL(10,2), f DOUBLE, s VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO n VALUES (1,7,1.50,2.5,'3.5x'),(2,2,2.25,0.5,'abc'),(3,NULL,NULL,NULL,NULL)").unwrap();
+        // Every answer is MySQL 8.0's.
+        for (e, want) in [
+            ("AVG(i)", "4.5000"),
+            ("AVG(m)", "1.875000"),
+            ("SUM(i)", "9"),
+            ("SUM(m) / COUNT(*)", "1.250000"),
+            ("AVG(f)", "1.5"),
+            ("SUM(s)", "3.5"),
+            ("MAX(COALESCE(m, 0)) * 2", "4.50"),
+            ("(1/3)*3", "1.0000"),
+            ("7/2", "3.5000"),
+            ("1/0", "NULL"),
+            ("CONCAT(1/3)", "0.3333"),
+            ("ROUND(2.5)", "3"),
+            ("ROUND(2.5e0)", "2"),
+            ("ROUND(1.255, 2)", "1.26"),
+            ("ROUND(1251, -2)", "1300"),
+            ("5.5 % 2", "1.5"),
+            ("COALESCE(NULL, 9, 1.25)", "9.00"),
+            ("'3.5x' + 1", "4.5"),
+            ("0.1 + 0.2 = 0.3", "1"),
+        ] {
+            let got = q(&db, &format!("SELECT {} FROM n", e));
+            assert_eq!(got[0], vec![want], "{}", e);
+        }
+        let Stmt::Select(sel) = crate::parse_script("SELECT AVG(i), SUM(m), MAX(m), MIN(i), SUM(f), i / 2 FROM n GROUP BY i LIMIT 0").unwrap().remove(0).stmt else { unreachable!() };
+        let r = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap();
+        let types: Vec<String> = r.columns.iter().map(|c| c.kind.as_ref().map(crate::value::type_name).unwrap_or_default()).collect();
+        assert_eq!(types, ["decimal(38,4)", "decimal(38,2)", "decimal(10,2)", "int", "double", "decimal(38,4)"]);
+    }
+
+    #[test]
+    fn collate_in_a_query() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY, t VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(10) COLLATE utf8mb4_bin, KEY(t))").unwrap();
+        run(&db, "INSERT INTO c VALUES (1,'a','a'),(2,'B','B'),(3,'b','b')").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM c WHERE t COLLATE utf8mb4_bin = 'b'"), vec![vec!["3"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM c WHERE b COLLATE utf8mb4_0900_ai_ci = 'b'"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM c WHERE t = b COLLATE utf8mb4_bin"), vec![vec!["3"]], "no mix: the named one decides");
+        assert_eq!(q(&db, "SELECT id FROM c ORDER BY t COLLATE utf8mb4_bin"), vec![vec!["2"], vec!["1"], vec!["3"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM c WHERE t COLLATE utf8mb4_bin LIKE 'b%'"), vec![vec!["1"]]);
     }
 
     #[test]
