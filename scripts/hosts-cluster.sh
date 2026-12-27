@@ -25,13 +25,18 @@ stop_node() {
   $SSH "$h" 'cd ~/nadb-run 2>/dev/null && [ -f node.pid ] && { p=$(cat node.pid); kill -9 $p 2>/dev/null; for _ in $(seq 50); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; rm -f node.pid; }; true'
 }
 
+# Commands over every host exit non-zero if any host failed (and say which).
+failed=""
+note() { failed="$failed $1"; echo "FAILED on node $1 ($(host_of "$1"))" >&2; }
+finish() { [ -z "$failed" ] || { echo "$1 failed on node(s):$failed" >&2; exit 1; }; echo "$2"; }
+
 case "${1:-}" in
-  deploy) for i in $(ids); do h=$(host_of "$i"); $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && echo "deployed to $h"; done ;;
-  start) for i in $(ids); do start_node "$i"; done ;;
+  deploy) for i in $(ids); do h=$(host_of "$i"); { $SSH "$h" 'mkdir -p ~/nadb-run' && scp -q "$BIN" "$h:nadb-run/nadb.new" && $SSH "$h" 'mv ~/nadb-run/nadb.new ~/nadb-run/nadb' && echo "deployed to $h"; } || note "$i"; done; finish deploy deployed ;;
+  start) for i in $(ids); do start_node "$i" || note "$i"; done; finish start started ;;
   start-node) start_node "$2" ;;
-  stop) for i in $(ids); do stop_node "$i"; done; echo stopped ;;
+  stop) for i in $(ids); do stop_node "$i" || note "$i"; done; finish stop stopped ;;
   kill) h=$(host_of "$2"); $SSH "$h" 'kill -9 $(cat ~/nadb-run/node.pid) && rm -f ~/nadb-run/node.pid' && echo "node $2 on $h killed (SIGKILL)" ;;
-  wipe) for i in $(ids); do stop_node "$i"; $SSH "$(host_of "$i")" 'rm -rf ~/nadb-run/data ~/nadb-run/node.log'; done; echo wiped ;;
+  wipe) for i in $(ids); do { stop_node "$i" && $SSH "$(host_of "$i")" 'rm -rf ~/nadb-run/data ~/nadb-run/node.log && ! test -e ~/nadb-run/data'; } || note "$i"; done; finish wipe wiped ;;
   status) "$BIN" status ;;
   logs) $SSH "$(host_of "$2")" 'tail -n 30 ~/nadb-run/node.log' ;;
   *) echo "usage: $0 deploy | start | stop | wipe | kill N | start-node N | status | logs N"; exit 2 ;;

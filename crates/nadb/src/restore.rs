@@ -57,7 +57,14 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
         };
         let (table, rows) = match &parsed {
             Stmt::Other(w) => {
-                *skipped.entry(w.clone()).or_default() += 1;
+                // Only statements known to carry no data may be passed over;
+                // anything else (UPDATE, DELETE, a real ALTER, ...) would change
+                // what MySQL holds, so skipping it breaks parity.
+                if harmless(w, &text) {
+                    *skipped.entry(w.clone()).or_default() += 1;
+                } else {
+                    other_errors.push(format!("statement not supported by restore, not applied: {}", text.trim().chars().take(80).collect::<String>()));
+                }
                 continue;
             }
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
@@ -143,6 +150,26 @@ fn num(json: &str, key: &str) -> u64 {
     field(json, key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+/// Dump statements that change no data: session settings, table locks, the
+/// key toggles mysqldump wraps around each table's rows, and the database
+/// selection (the target database is named on the command line).
+fn harmless(word: &str, text: &str) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .filter(|w| !w.is_empty() && !w.starts_with("/*") && *w != "*/")
+        .take(6)
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+    match word {
+        "SET" | "LOCK" | "UNLOCK" | "USE" => true,
+        "ALTER" => {
+            words.len() == 5 && words[1] == "TABLE" && (words[3] == "DISABLE" || words[3] == "ENABLE") && words[4] == "KEYS"
+        }
+        "CREATE" | "DROP" => words.get(1).map_or(false, |w| w == "DATABASE" || w == "SCHEMA"),
+        _ => false,
+    }
+}
+
 fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String]) {
     let tables = simple_request(members, "TABLES").unwrap_or_default();
     // Split the TABLES reply into one JSON object per table.
@@ -161,7 +188,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     for (name, t) in tally {
         let full = format!("{}.{}", db, name);
         let i = info.get(&full).cloned().unwrap_or_default();
-        let count = simple_request(members, &format!("COUNT {}", full)).filter(|r| field(r, "ok") == Some("true"));
+        let count = crate::slow_request(members, &format!("COUNT {}", full), std::time::Duration::from_secs(1800)).filter(|r| field(r, "ok") == Some("true"));
         let nrows = count.as_ref().map(|r| num(r, "rows"));
         // A statement reported "indeterminate" may still have committed: the
         // row count settles it.
@@ -221,8 +248,35 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     }
     // Automated migrations rely on the exit code: anything short of full
     // parity is a failure.
+    if ok_tables + bad_tables == 0 {
+        // An empty or truncated dump must never pass as a restore.
+        eprintln!("restore: NOT at parity (the dump defines no tables)");
+        std::process::exit(1);
+    }
     if bad_tables > 0 || !other.is_empty() {
         eprintln!("restore: NOT at parity ({} tables differ, {} other errors)", bad_tables, other.len());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::harmless;
+
+    #[test]
+    fn only_dataless_statements_are_skipped() {
+        assert!(harmless("SET", "SET NAMES utf8mb4"));
+        assert!(harmless("LOCK", "LOCK TABLES `t` WRITE"));
+        assert!(harmless("UNLOCK", "UNLOCK TABLES"));
+        assert!(harmless("ALTER", "/*!40000 ALTER TABLE `t` DISABLE KEYS */"));
+        assert!(harmless("ALTER", "ALTER TABLE `t` ENABLE KEYS"));
+        assert!(harmless("CREATE", "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `d`"));
+        assert!(harmless("USE", "USE `d`"));
+        assert!(!harmless("UPDATE", "UPDATE t SET a = 1"));
+        assert!(!harmless("DELETE", "DELETE FROM t"));
+        assert!(!harmless("ALTER", "ALTER TABLE `t` ADD COLUMN b INT"));
+        assert!(!harmless("ALTER", "ALTER TABLE `t` DISABLE KEYS, ADD COLUMN b INT"));
+        assert!(!harmless("CREATE", "CREATE VIEW v AS SELECT 1"));
+        assert!(!harmless("TRUNCATE", "TRUNCATE t"));
     }
 }

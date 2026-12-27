@@ -16,14 +16,24 @@ BIN=${NADB_BIN:-"$here/../target/release/nadb"}
 : "${NADB_CLUSTER:?set NADB_CLUSTER (see scripts/hosts-cluster.sh)}"
 LOAD=${NADB_LOAD_HOST:-}
 on_load() { if [ -n "$LOAD" ]; then ssh -o BatchMode=yes "$LOAD" "$1"; else bash -c "$1"; fi; }
-for db in "$@"; do on_load "test -r $dir/$db.sql" || { echo "missing $dir/$db.sql"; exit 2; }; done
+# Check every dump BEFORE wiping anything: it must exist and define tables.
+for db in "$@"; do
+  n=$(on_load "grep -c '^CREATE TABLE' $dir/$db.sql 2>/dev/null") || n=0
+  [ "${n:-0}" -gt 0 ] || { echo "refusing to wipe: $dir/$db.sql is missing, unreadable or defines no tables"; exit 2; }
+  echo "$db: $n tables in the dump"
+done
 RBIN=$BIN; [ -n "$LOAD" ] && RBIN='~/nadb-run/nadb'
 
 "$here/hosts-cluster.sh" wipe && "$here/hosts-cluster.sh" deploy && "$here/hosts-cluster.sh" start || exit 1
+# Wait for a Peacekeeper with every node up (status prints a table; DOWN marks
+# a node that does not answer).
+up=""
 for _ in $(seq 60); do
-  "$BIN" status 2>/dev/null | grep -q '"role":"peacekeeper"' && break
+  st=$("$BIN" status 2>/dev/null)
+  if echo "$st" | grep -qw peacekeeper && ! echo "$st" | grep -qw DOWN; then up=1; break; fi
   sleep 1
 done
+[ -n "$up" ] || { echo "cluster did not come up with every node:"; echo "$st"; exit 1; }
 total=$(date +%s)
 for db in "$@"; do
   t=$(date +%s)

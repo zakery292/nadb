@@ -128,6 +128,12 @@ fn main() {
 }
 
 fn request(addr: &str, line: &str) -> std::io::Result<String> {
+    request_wait(addr, line, Duration::from_secs(12))
+}
+
+/// As `request`, waiting up to `wait` for the answer (a row count of a big
+/// table takes minutes; giving up early leaves the server counting anyway).
+fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<String> {
     let s = TcpStream::connect_timeout(
         &addr.parse().or_else(|_| {
             use std::net::ToSocketAddrs;
@@ -135,7 +141,7 @@ fn request(addr: &str, line: &str) -> std::io::Result<String> {
         })?,
         Duration::from_millis(500),
     )?;
-    s.set_read_timeout(Some(Duration::from_secs(12)))?;
+    s.set_read_timeout(Some(wait))?;
     s.set_nodelay(true)?;
     let mut w = s.try_clone()?;
     w.write_all(format!("{}\n", line).as_bytes())?; // one write: no Nagle stall
@@ -465,4 +471,9 @@ impl SqlConn {
 pub fn simple_request(c: &[Member], line: &str) -> Option<String> {
     let l = find_leader(c)?;
     request(&l.client_addr(), line).ok()
+}
+
+pub fn slow_request(c: &[Member], line: &str, wait: Duration) -> Option<String> {
+    let l = find_leader(c)?;
+    request_wait(&l.client_addr(), line, wait).ok()
 }
