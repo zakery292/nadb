@@ -735,6 +735,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         return (1116, "HY000");
     }
     match kind {
+        _ if d.contains("incorrect usage of update and") => (1221, "HY000"),
         "syntax" => (1064, "42000"),
         "busy" => (1040, "08004"),
         "conflict" | "transaction_lost" => (1213, "40001"),
@@ -763,6 +764,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.contains("unknown column") => (1054, "42S22"),
+        _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
+        _ if d.starts_with("not unique table/alias") => (1066, "42000"),
+        _ if d.starts_with("unknown table '") && d.ends_with("in multi delete") => (1109, "42S02"),
+        _ if d.starts_with("the target table") && d.ends_with("is not updatable") => (1288, "HY000"),
         _ if d.contains("cannot be null") => (1048, "23000"),
         _ if d.contains("out of range") => (1264, "22003"),
         _ if d.contains("too long") => (1406, "22001"),
@@ -819,6 +824,9 @@ struct Conn {
     grants: Option<(std::time::Instant, Option<Vec<crate::auth::GrantRow>>)>,
     id: u32,
     last_insert_id: u64,
+    /// Of the last statement (ROW_COUNT(), FOUND_ROWS()).
+    row_count: i64,
+    rows_found: u64,
     in_tx: bool,
     autocommit: bool,
     /// User variables holding a saved setting (see `session_sets`).
@@ -950,6 +958,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     grants: None,
                     id,
                     last_insert_id: 0,
+                    row_count: 0,
+                    rows_found: 0,
                     in_tx: false,
                     autocommit: true,
                     saved: HashMap::new(),
@@ -994,7 +1004,26 @@ impl Conn {
         self.vars_held.add(n)
     }
 
+    fn session(&self) -> nadb_sql::exec::Session {
+        nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit }
+    }
+
+    /// What the Peacekeeper needs to know of this connection to run `sql`:
+    /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
+    fn asks(&self, sql: &str) -> String {
+        const OF: [&str; 7] = ["last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        let low = sql.as_bytes();
+        let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
+        // (Not in a bulk INSERT: it is long, and searched for nothing.)
+        if sql.len() > 1 << 20 || !OF.iter().any(|w| has(w)) {
+            return String::new();
+        }
+        let user: String = self.user.bytes().map(|b| format!("{:02x}", b)).collect();
+        format!(" id:{} rc:{} fr:{} cid:{} user:{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, if self.autocommit { "" } else { " manual" })
+    }
+
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
+        self.row_count = affected as i64;
         let mut p = vec![0u8];
         lenenc(&mut p, affected);
         lenenc(&mut p, insert_id);
@@ -1005,6 +1034,7 @@ impl Conn {
     }
 
     fn err(&mut self, code: u16, state: &str, msg: &str) {
+        self.row_count = -1;
         let mut p = vec![0xff];
         p.extend_from_slice(&code.to_le_bytes());
         p.push(b'#');
@@ -1263,19 +1293,23 @@ impl Conn {
                 }
             }
             Stmt::Update(u) => {
-                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(u.sets.iter().map(|(_, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e))));
-                let (d, n) = of(&u.table);
-                needs.push(("UPDATE", d.clone(), Some(n.clone())));
-                if u.filter.is_some() {
-                    needs.push(("SELECT", d, Some(n)));
+                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(u.sets.iter().map(|(_, _, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e))));
+                for t in nadb_sql::query::tables_updated(u) {
+                    let (d, n) = of(t);
+                    needs.push(("UPDATE", d, Some(n)));
+                }
+                if u.filter.is_some() || !u.joins.is_empty() || u.table.sub.is_some() {
+                    sub_reads(&mut needs, nadb_sql::query::tables_joined(&u.table, &u.joins));
                 }
             }
             Stmt::Delete(x) => {
                 sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(x.filter.iter().chain(x.order_by.iter().map(|(e, _)| e))));
-                let (d, n) = of(&x.table);
-                needs.push(("DELETE", d.clone(), Some(n.clone())));
-                if x.filter.is_some() {
-                    needs.push(("SELECT", d, Some(n)));
+                for t in nadb_sql::query::tables_deleted(x, &cur) {
+                    let (d, n) = of(t);
+                    needs.push(("DELETE", d, Some(n)));
+                }
+                if x.filter.is_some() || !x.targets.is_empty() {
+                    sub_reads(&mut needs, nadb_sql::query::tables_joined(&x.table, &x.joins));
                 }
             }
             Stmt::CreateTable(ct) => {
@@ -1835,7 +1869,7 @@ impl Conn {
                     let ask = format!("SELECT ({})", text);
                     let local = match nadb_sql::parse_script(&ask).map(|mut s| s.remove(0).stmt) {
                         Ok(Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
-                            let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit };
+                            let s = self.session();
                             nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &s).map(|r| r.rows[0][0].clone())
                         }
                         _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
@@ -1893,7 +1927,7 @@ impl Conn {
             }
             Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) => {
                 // Session-only: answer here, with this connection's session.
-                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit };
+                let s = self.session();
                 let cat = nadb_sql::catalog::Catalog::default();
                 let rd = Empty;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
@@ -1929,13 +1963,20 @@ impl Conn {
             }
             _ => {}
         }
+        // DDL commits what is open first (as MySQL).
+        if self.sql.tx.is_some() && matches!(parsed, Ok(Some(Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_)))) && !self.end_tx("COMMIT", more) {
+            return false;
+        }
+        let ddl = matches!(parsed, Ok(Some(Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_))));
         let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
         // autocommit=0: every statement is in a transaction until COMMIT.
-        if !self.autocommit && self.sql.tx.is_none() && !self.begin_tx(more, false) {
+        if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false) {
             return false;
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        self.sql.who = self.asks(sql);
         let ans = self.sql.run(&db, sql);
+        self.sql.who.clear();
         if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
             // The whole transaction is gone, as after a MySQL deadlock.
             self.sql.tx = None;
@@ -2011,6 +2052,7 @@ impl Conn {
             Some(J::Arr(r)) => r.iter().filter_map(|x| if let J::Arr(v) = x { Some(v) } else { None }).collect(),
             _ => Vec::new(),
         };
+        (self.row_count, self.rows_found) = (-1, rows.len() as u64);
         let types: Vec<ColType> = cols
             .iter()
             .enumerate()

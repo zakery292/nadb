@@ -382,7 +382,10 @@ pub struct Select {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Update {
     pub table: TableRef,
-    pub sets: Vec<(String, Expr)>,
+    /// More tables (then without ORDER BY and LIMIT).
+    pub joins: Vec<Join>,
+    /// (table or alias, column, value)
+    pub sets: Vec<(Option<String>, String, Expr)>,
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
@@ -391,6 +394,10 @@ pub struct Update {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delete {
     pub table: TableRef,
+    /// `DELETE a, b FROM a JOIN b ...`: the tables whose rows go (database,
+    /// name or alias), and the rest of the join. Empty: `table`'s.
+    pub targets: Vec<(Option<String>, String)>,
+    pub joins: Vec<Join>,
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,

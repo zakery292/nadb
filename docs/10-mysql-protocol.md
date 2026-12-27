@@ -242,6 +242,13 @@ Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
 - JSON columns are checked (3140; 3157 past 100 levels) and kept in MySQL's
   form: names sorted by length and then bytes, the last of a repeated name,
   `", "` and `": "`. 
+- `UPDATE a JOIN b ... SET a.x = b.y` and `DELETE a, b FROM a JOIN b ...` (also
+  `UPDATE a, b`, `DELETE FROM a USING ...`, LEFT JOIN, derived tables): each row
+  is written once, from the first combination it is in. Different from MySQL: a
+  table that is written may also be read in a subquery (MySQL: 1093), and the
+  rows of a child table go before their parents'. A column set without its table
+  in a join needs UPDATE on every joined table. While an UPDATE or DELETE looks
+  for its rows, reads go on; writes wait.
 - JSON functions follow MySQL 8.0: `->`, `->>`, `JSON_EXTRACT` with every path
   form (`[last]`, `[1 to 3]`, `*`, `**`), `_SET`, `_INSERT`, `_REPLACE`,
   `_REMOVE`, `_ARRAY_APPEND`, `_ARRAY_INSERT`, `_CONTAINS`, `_CONTAINS_PATH`,

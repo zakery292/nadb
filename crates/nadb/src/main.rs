@@ -482,11 +482,13 @@ pub struct SqlConn {
     pub tx: Option<u64>,
     /// SET FOREIGN_KEY_CHECKS = 0 (`nofk` on each frame).
     pub nofk: bool,
+    /// What the statement asks of its connection (LAST_INSERT_ID() ...).
+    pub who: String,
 }
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false }
+        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new() }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -500,7 +502,7 @@ impl SqlConn {
     }
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
-        let tx = format!("{}{}", self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" });
+        let tx = format!("{}{}{}", self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.who);
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), db, tx);

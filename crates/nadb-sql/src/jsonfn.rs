@@ -856,13 +856,25 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
         }
         "json_value" => {
             let d = need!(doc(a, 0, f)?);
-            let p = need!(path(&a[1], true)?);
-            let t = need!(seek_text(&d, &p));
+            let p = need!(path(&a[1], false)?);
+            // Several places, or none: NULL.
+            let root;
+            let t = if path(&a[1], true).is_ok() {
+                need!(seek_text(&d, &p)).to_string()
+            } else {
+                root = parse(&d);
+                let [one] = seek(&root, &p, true)[..] else { return Ok(Value::Null) };
+                let mut t = String::new();
+                write(one, &mut t);
+                t
+            };
             if t == "null" {
                 return Ok(Value::Null);
             }
-            let t = unquoted(t);
+            let t = unquoted(&t);
             match a.get(2).and_then(|v| v.to_text()) {
+                // (A VARCHAR(512), and what does not fit is NULL.)
+                None if t.len() > 512 && t.chars().count() > 512 => Ok(Value::Null),
                 None => Ok(Value::Text(t)),
                 Some(ty) => match crate::eval::cast_kind(&ty) {
                     None => crate::eval::cast(Value::Text(t), &ty),

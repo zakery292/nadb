@@ -72,7 +72,7 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
         }
     }
     // A text from JSON is exact, but among columns theirs decides.
-    Ok(got.or_else(|| es.iter().any(|e| json_text(e)).then_some(TextMode::Exact { pad: true })))
+    Ok(got.or_else(|| es.iter().find(|e| json_text(e)).and_then(|e| expr_mode(e, ctx))))
 }
 
 /// The collation an expression compares under: a column's own; None for
@@ -83,7 +83,8 @@ pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
             _ => None,
         },
-        _ if json_text(e) => Some(TextMode::Exact { pad: true }),
+        // (utf8mb4_0900_bin; the other JSON functions give utf8mb4_bin.)
+        _ if json_text(e) => Some(TextMode::Exact { pad: !matches!(e, Expr::Func(n, _) if n == "json_value") }),
         (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
         _ => None,
     }
@@ -101,6 +102,7 @@ fn json_text(e: &Expr) -> bool {
     match e {
         Expr::Json { .. } => true,
         Expr::Func(n, a) => match n.as_str() {
+            "json_value" => true,
             "json_unquote" | "json_extract" | crate::jsonfn::AS_JSON | crate::jsonfn::JSON_TEXT => !matches!(a.first(), Some(Expr::Lit(_))),
             "concat" | "concat_ws" | "upper" | "lower" | "ucase" | "lcase" | "trim" | "ltrim" | "rtrim" | "substring" | "substr" | "left" | "right" | "replace" | "coalesce" | "ifnull" | "nullif" | "min" | "max" | "any_value" => a.iter().any(sub),
             "if" => a.iter().skip(1).any(sub),

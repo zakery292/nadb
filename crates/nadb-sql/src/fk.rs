@@ -141,6 +141,11 @@ fn equal_under(k: &Kind, a: &Value, b: &Value) -> bool {
 }
 
 /// Keys in other tables (or this one) that point at `t`.
+/// Tables with a foreign key to `t`.
+pub(crate) fn children(cat: &Catalog, t: &TableDef) -> Vec<u32> {
+    incoming(cat, t).iter().map(|l| l.child.id).collect()
+}
+
 fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
     let mut out = Vec::new();
     for c in cat.tables.values() {

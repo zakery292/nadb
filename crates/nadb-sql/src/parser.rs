@@ -555,23 +555,32 @@ impl<'a> Parser<'a> {
         Ok((Some(a), 0))
     }
 
+    /// The tables of an UPDATE or DELETE over several.
+    fn write_tables(&mut self) -> R<(TableRef, Vec<Join>)> {
+        let mut tables = self.table_list()?;
+        if tables.len() > 61 {
+            return self.err("Too many tables; a join can have at most 61 (as MySQL)");
+        }
+        Ok((tables.remove(0).table, tables))
+    }
+
     fn update(&mut self) -> R<Update> {
         self.expect_kw("UPDATE")?;
         self.eat_kw("LOW_PRIORITY");
         self.eat_kw("IGNORE");
-        let table = self.table_ref(true)?;
-        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("LEFT") || matches!(self.peek(), Tok::Sym(",")) {
-            return self.err("UPDATE over several tables is not supported yet");
-        }
+        let (table, joins) = self.write_tables()?;
         self.expect_kw("SET")?;
         let mut sets = Vec::new();
         loop {
-            let mut c = self.ident()?;
-            if self.eat_sym(".") {
-                c = self.ident()?;
+            let (mut q, mut c) = (None, self.ident()?);
+            // [[database.]table.]column
+            for _ in 0..2 {
+                if self.eat_sym(".") {
+                    q = Some(std::mem::replace(&mut c, self.ident()?));
+                }
             }
             self.expect_sym("=")?;
-            sets.push((c, self.expr()?));
+            sets.push((q, c, self.expr()?));
             if !self.eat_sym(",") {
                 break;
             }
@@ -582,7 +591,27 @@ impl<'a> Parser<'a> {
         if off > 0 {
             return self.err("UPDATE takes LIMIT n without an offset");
         }
-        Ok(Update { table, sets, filter, order_by, limit })
+        if !joins.is_empty() && (limit.is_some() || !order_by.is_empty()) {
+            return self.err(format!("Incorrect usage of UPDATE and {}", if order_by.is_empty() { "LIMIT" } else { "ORDER BY" }));
+        }
+        Ok(Update { table, joins, sets, filter, order_by, limit })
+    }
+
+    /// `a, db.b, c.*`: the tables a DELETE takes rows from.
+    fn delete_targets(&mut self) -> R<Vec<(Option<String>, String)>> {
+        let mut out = Vec::new();
+        loop {
+            let (mut db, mut name) = (None, self.ident()?);
+            for _ in 0..2 {
+                if self.eat_sym(".") && !self.eat_sym("*") {
+                    db = Some(std::mem::replace(&mut name, self.ident()?));
+                }
+            }
+            out.push((db, name));
+            if !self.eat_sym(",") {
+                return Ok(out);
+            }
+        }
     }
 
     fn delete(&mut self) -> R<Delete> {
@@ -590,18 +619,31 @@ impl<'a> Parser<'a> {
         self.eat_kw("LOW_PRIORITY");
         self.eat_kw("QUICK");
         self.eat_kw("IGNORE");
-        self.expect_kw("FROM")?;
-        let table = self.table_ref(true)?;
-        if self.is_kw("USING") || matches!(self.peek(), Tok::Sym(",")) {
-            return self.err("DELETE over several tables is not supported yet");
+        let mut targets = Vec::new();
+        if self.eat_kw("FROM") {
+            // DELETE FROM a, b USING a JOIN b ...
+            let at = self.p;
+            match self.delete_targets() {
+                Ok(t) if self.eat_kw("USING") => targets = t,
+                _ => self.p = at,
+            }
+        } else {
+            targets = self.delete_targets()?;
+            self.expect_kw("FROM")?;
         }
+        if !targets.is_empty() {
+            let (table, joins) = self.write_tables()?;
+            let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
+            return Ok(Delete { table, targets, joins, filter, order_by: Vec::new(), limit: None });
+        }
+        let table = self.table_ref(true)?;
         let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
         let order_by = self.order_by()?;
         let (limit, off) = self.limit()?;
         if off > 0 {
             return self.err("DELETE takes LIMIT n without an offset");
         }
-        Ok(Delete { table, filter, order_by, limit })
+        Ok(Delete { table, targets, joins: Vec::new(), filter, order_by, limit })
     }
 
     fn show(&mut self) -> R<Show> {

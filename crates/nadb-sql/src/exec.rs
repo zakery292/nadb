@@ -118,6 +118,9 @@ pub struct Session {
     pub database: String,
     /// LAST_INSERT_ID() of this connection.
     pub last_insert_id: u64,
+    /// ROW_COUNT() and FOUND_ROWS() of this connection's last statement.
+    pub row_count: i64,
+    pub found_rows: u64,
     /// CONNECTION_ID() and USER(), for drivers that ask.
     pub connection_id: u64,
     pub user: String,
@@ -183,7 +186,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
                 Value::Text(ctx.now_at(fsp)).coerce(&c.kind)
             }
         }
-        Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e), &|_, _| None, ctx)?.coerce(&c.kind),
+        Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e, &Session::default()), &|_, _| None, ctx)?.coerce(&c.kind),
         None => Ok(Value::Null),
     }
 }
@@ -297,7 +300,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             if c.generated.is_some() {
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
-            let v = eval(&crate::query::for_values(expr), &|_, _| None, ctx)?;
+            let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
             vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         // Defaults, auto-increment.
@@ -359,7 +362,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 let mut new = old.clone();
                 for (ci, e) in &upsert {
                     let proposed = &vals;
-                    let e = crate::query::map_funcs(&crate::query::for_table(e, &t), &|n, args| match (n, args) {
+                    let e = crate::query::map_funcs(&crate::query::for_table(&crate::query::with_session(e, s), &t), &|n, args| match (n, args) {
                         ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
                         _ => None,
                     });
@@ -524,7 +527,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;
-                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx).map_err(|e| (rn, e))?;
+                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx, s).map_err(|e| (rn, e))?;
                         match r {
                             Some(p) => out.push(p),
                             None => return Ok(None),
@@ -568,7 +571,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
 }
 
 /// One row as `insert_rows` builds it, for rows whose values are all given.
-fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx) -> Result<Option<PreparedRow>, String> {
+fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session) -> Result<Option<PreparedRow>, String> {
     if row.len() != targets.len() {
         return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
     }
@@ -578,7 +581,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if matches!(expr, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) || c.generated.is_some() {
             continue;
         }
-        let v = eval(&crate::query::for_values(expr), &|_, _| None, ctx)?;
+        let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
         vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
     }
     for (ci, c) in t.columns.iter().enumerate() {

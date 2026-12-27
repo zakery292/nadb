@@ -55,6 +55,8 @@ pub(crate) enum Ev {
     /// What a read inside a transaction read, for its COMMIT check; sent by
     /// the query thread before it answers, so it lands before the next statement.
     TxReads { tx: u64, log: TxLog },
+    /// An UPDATE or DELETE found its rows (`Running::away`).
+    Wrote { seq: u64, done: Written },
 }
 
 enum DiskOp {
@@ -272,6 +274,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // statement they read (by req) is confirmed, since it might never commit.
     let mut deferred: std::collections::VecDeque<(u64, crate::answer::Reply, String)> = std::collections::VecDeque::new();
     let mut sql_running: Option<Running> = None;
+    let mut write_seq = 0u64;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut catalog: Option<Catalog> = None;
@@ -372,6 +375,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
             Some(Ev::TxReads { .. }) => "transaction reads",
+            Some(Ev::Wrote { .. }) => "rows of a write found",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
             Some(Ev::SnapFetched { .. }) => "snapshot fetched",
@@ -454,6 +458,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 eprintln!("nadb: installed a snapshot at index {} (term {})", index, term);
                 outs = node.step(now(), Input::SnapshotInstalled { index, term });
                 released.extend(held.drain(..));
+            }
+            Some(Ev::Wrote { seq, done }) => {
+                // (Another seq: the Peacekeeper changed meanwhile.)
+                if let Some(r) = sql_running.as_mut().filter(|r| r.away == Some(seq)) {
+                    r.back = Some(done);
+                }
             }
             Some(Ev::TxReads { tx, log }) => {
                 if let Some(t) = txs.get_mut(&tx) {
@@ -696,8 +706,22 @@ pub fn serve(opts: ServeOpts) -> ! {
             // Reads (SELECT, SHOW) start here like any statement, so they see
             // everything sent before them, then run on their own thread over a
             // frozen view while the loop goes on.
-            while sql_running.is_none() && sql_queue.front().is_some_and(|q| matches!(q.2, Stmt::Select(_) | Stmt::Show(_))) && overlay.is_empty() && store.applied() == node.last_index() {
-                let (db, _text, stmt, _prep, reply, opts) = sql_queue.pop_front().unwrap();
+            // (Those past an UPDATE that still looks for its rows see the
+            // state before it, as in MySQL.)
+            loop {
+                let next = match &sql_running {
+                    _ if !overlay.is_empty() || store.applied() != node.last_index() => None,
+                    None => Some(0),
+                    // Past the writes that wait for it too, but not past an
+                    // earlier statement of the read's own connection.
+                    Some(r) if r.away.is_some() && r.back.is_none() => {
+                        let mut before = HashSet::from([r.opts.conn]);
+                        sql_queue.iter().position(|q| !before.contains(&q.5.conn) && (is_read(&q.2) || !before.insert(q.5.conn)))
+                    }
+                    Some(_) => None,
+                };
+                let Some(i) = next.filter(|&i| sql_queue.get(i).is_some_and(|q| is_read(&q.2))) else { break };
+                let (db, _text, stmt, _prep, reply, opts) = sql_queue.remove(i).unwrap();
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
                 let tx_batch = match tx {
@@ -732,7 +756,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _cpu = nadb_store::cpu::Share::join();
                         let t0 = Instant::now();
                         let at = view.at;
-                        let session = Session { database: db, ..Default::default() };
+                        let session = opts.session(&db);
                         let vr = ViewReader(view);
                         let none = HashMap::new();
                         let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
@@ -855,7 +879,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, nofk: false });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts::default(), away: None, back: None });
                                         }
                                     }
                                 }
@@ -874,15 +898,51 @@ pub fn serve(opts: ServeOpts) -> ! {
                             if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                                 t.used = Instant::now();
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, nofk: opts.nofk });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None });
                         }
                     }
                 }
             }
-            if let Some(mut r) = sql_running.take() {
+            // An UPDATE or DELETE that must look for its rows does so on a
+            // thread, over a frozen view: no write starts until it is back,
+            // so what it read still holds, and heartbeats and reads go on.
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_))) {
+                let cat = catalog.as_ref().unwrap();
+                let session = r.opts.session(&r.db);
+                if !nadb_sql::query::is_point_write(&r.stmt, cat, &session) {
+                    if let Ok(view) = store.view(store.applied()) {
+                        what = "starting a write";
+                        write_seq += 1;
+                        r.away = Some(write_seq);
+                        let (seq, cat, back) = (write_seq, cat.clone(), ev_tx.clone());
+                        let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
+                        let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
+                        let started = thread::Builder::new().name("write".into()).spawn(move || {
+                            crate::prio::background();
+                            let _cpu = nadb_store::cpu::Share::join();
+                            let log = std::cell::RefCell::new(TxLog::default());
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let none = Batch::default();
+                                let vr = ViewReader(view);
+                                let rd = TxReader { base: &vr, batch: in_tx.as_deref().unwrap_or(&none), reserved: &reserved, log: in_tx.as_ref().map(|_| &log) };
+                                exec::execute(&stmt, &text, &cat, &rd, &mut ctx, &session)
+                            }))
+                            .unwrap_or_else(|p| Err(panic_detail(p)));
+                            // (The loop adds to the transaction's writes: not a copy.)
+                            drop(in_tx);
+                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner()) });
+                        });
+                        if let Err(e) = started {
+                            no_thread("write", &e);
+                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default()));
+                        }
+                    }
+                }
+            }
+            if let Some(mut r) = sql_running.take_if(|r| r.away.is_none() || r.back.is_some()) {
                 what = "executing a statement slice";
                 let cat = catalog.as_ref().unwrap();
-                let session = Session { database: r.db.clone(), no_fk_checks: r.nofk, ..Default::default() };
+                let session = r.opts.session(&r.db);
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
                 let budget = Instant::now();
                 // In a transaction: read through its writes, and note what the
@@ -894,6 +954,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: r.tx.map(|_| &tx_log) };
+                if let Some((res, log)) = r.back.take() {
+                    tx_log.replace(log);
+                    let (b, o) = res?;
+                    (r.batch, r.out) = (b, o);
+                    return Ok(true);
+                }
                 match &r.stmt {
                     // A transaction's checked writes, ready to propose.
                     Stmt::Commit => Ok(true),
@@ -1196,7 +1262,7 @@ fn prep_threads() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).max(1)
 }
 
-fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCatalog, nofk: bool) -> Option<(u64, exec::Prepared)> {
+fn prepare_on_threads(ins: &nadb_sql::ast::Insert, shared: &SharedCatalog, s: &Session) -> Option<(u64, exec::Prepared)> {
     let (gen, cat) = {
         let g = shared.lock().unwrap_or_else(|p| p.into_inner());
         (g.0, g.1.clone()?)
@@ -1204,7 +1270,7 @@ fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCata
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     let now = Ctx::new(wall, 1).now;
     // Errors are left to the loop's serial path, which words them the same.
-    exec::prepare_insert(ins, &cat, &Session { database: db.to_string(), no_fk_checks: nofk, ..Default::default() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
+    exec::prepare_insert(ins, &cat, s, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
 }
 
 /// A change to the catalog was applied: prepared rows built against the old
@@ -1609,6 +1675,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             // STATUS, GET, ...) waits until it is zero, so it sees every
             // statement sent before it on the connection.
             let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let conn = CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -1637,12 +1705,25 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         _ => return,
                     };
                     let db = it.next().unwrap_or("main").to_string();
-                    let mut tx = SqlOpts::default();
+                    let mut tx = SqlOpts { conn, ..SqlOpts::default() };
                     for t in it {
                         if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
                             tx.tx = Some(id);
                         } else if t == "nofk" {
                             tx.nofk = true;
+                        } else {
+                            let who = tx.who.get_or_insert_default();
+                            match t.split_once(':') {
+                                Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
+                                Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
+                                Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
+                                Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
+                                Some(("user", v)) => {
+                                    let b: Vec<u8> = v.as_bytes().chunks(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).collect();
+                                    who.user = String::from_utf8_lossy(&b).into_owned();
+                                }
+                                _ => who.manual_commit |= t == "manual",
+                            }
                         }
                     }
                     let mut body = vec![0u8; n];
@@ -1652,7 +1733,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &db, &shared, tx.nofk),
+                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
                     (Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }, Duration::from_secs(120))
@@ -2002,6 +2083,10 @@ fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, crate::answer::
 /// flight: only an INSERT, only while every unapplied log entry is one of
 /// them (their batches are in the overlay, so nothing is unseen), and at
 /// most 8 at a time. A statement that changes the catalog waits for all.
+fn is_read(st: &Stmt) -> bool {
+    matches!(st, Stmt::Select(_) | Stmt::Show(_))
+}
+
 fn sql_may_start(node: &Node, store: &Store, overlay: &std::collections::VecDeque<(u64, Batch)>, inflight: &std::collections::VecDeque<(u64, String, crate::answer::Reply)>, next: Option<&Stmt>, have_catalog: bool) -> bool {
     let all_applied = node.applied_index() == node.last_index() && store.applied() == node.last_index();
     if overlay.is_empty() {
@@ -2097,6 +2182,9 @@ fn tables_json(c: &Catalog) -> String {
 }
 
 /// A write statement being executed in slices on the Peacekeeper.
+/// What an UPDATE or DELETE does, and what it read.
+type Written = (Result<(Batch, exec::Outcome), String>, TxLog);
+
 struct Running {
     db: String,
     text: String,
@@ -2108,17 +2196,30 @@ struct Running {
     ctx: Ctx,
     reply: crate::answer::Reply,
     tx: Option<u64>,
-    nofk: bool,
+    opts: SqlOpts,
+    /// It looks for its rows on a thread: which one, and what came back.
+    away: Option<u64>,
+    back: Option<Written>,
 }
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
 
 /// Per-statement options from the frame: `tx:<id>` (the transaction it is
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
     tx: Option<u64>,
     nofk: bool,
+    /// Sent with a statement that asks for them.
+    who: Option<Box<Session>>,
+    /// The connection it came on.
+    conn: u64,
+}
+
+impl SqlOpts {
+    fn session(&self, db: &str) -> Session {
+        Session { database: db.to_string(), no_fk_checks: self.nofk, ..self.who.as_deref().cloned().unwrap_or_default() }
+    }
 }
 
 /// An open transaction (doc 10).
