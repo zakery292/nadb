@@ -2400,6 +2400,9 @@ impl Reader for ViewReader {
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0.scan_rev(start, end, limit)
     }
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if back { self.0.scan_rev_page(start, end, limit, nadb_sql::catalog::PAGE_BYTES) } else { self.0.scan_page(start, end, limit, nadb_sql::catalog::PAGE_BYTES) }
+    }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.0.visit(start, end, f)
     }
@@ -2544,6 +2547,9 @@ impl Reader for StoreReader<'_> {
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect()
     }
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        self.store.view(self.at).map(|v| ViewReader(v).scan_page(start, end, limit, back)).unwrap_or_default()
+    }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if let Ok(view) = self.store.view(self.at) {
             view.visit(start, end, f)
@@ -2673,7 +2679,7 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
     r.batch.changes.keys().for_each(|k| want.key(k, true));
     let exclusive = locks_exclusive(&r.stmt);
     log.gets.keys().for_each(|k| want.key(k, exclusive));
-    log.scans.iter().for_each(|((from, _, _), (_, to))| want.add(from, to, exclusive));
+    log.scans.iter().for_each(|((from, _, _), (_, to, _))| want.add(from, to, exclusive));
     want
 }
 
@@ -2912,7 +2918,7 @@ pub(crate) struct TxLog {
     gets: HashMap<Vec<u8>, Option<u64>>,
     /// (start, end, limit) -> hash of the page read.
     /// ... and where that page ended.
-    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>)>,
+    scans: HashMap<(Vec<u8>, Vec<u8>, usize), (u64, Vec<u8>, usize)>,
     /// Two reads of one key or page saw different contents: COMMIT fails.
     stale: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
@@ -2928,8 +2934,8 @@ impl TxLog {
         for (k, v) in o.gets {
             self.note_get(k, v);
         }
-        for ((st, e, l), (h, to)) in o.scans {
-            self.note_scan(st, e, l, h, to);
+        for ((st, e, l), (h, to, bytes)) in o.scans {
+            self.note_scan(st, e, l, h, to, bytes);
         }
     }
 
@@ -2938,7 +2944,21 @@ impl TxLog {
         if self.gets.iter().any(|(k, v)| now.get(k).map(|x| value_hash(&x)) != *v) {
             return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
         }
-        if self.scans.iter().any(|((s, e, limit), (h, _))| page_hash(&now.scan(s, e, *limit)) != *h) {
+        // Long ones without a copy: COMMIT copied all that was read again, and
+        // after a sum over 520 MiB it answered 1205 (P187).
+        let again = |s: &[u8], e: &[u8], limit: usize, bytes: usize| {
+            if bytes <= 64 << 10 {
+                return page_hash(&now.scan(s, e, limit));
+            }
+            let (mut h, mut n) = (RowHash::default(), 0);
+            now.visit(s, e, &mut |k, v| {
+                h.row(k, v);
+                n += 1;
+                n < limit
+            });
+            h.0
+        };
+        if self.scans.iter().any(|((s, e, limit), (h, _, bytes))| again(s, e, *limit, *bytes) != *h) {
             return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
         }
         None
@@ -2954,25 +2974,50 @@ impl TxLog {
         }
     }
 
-    fn note_scan(&mut self, st: Vec<u8>, e: Vec<u8>, l: usize, h: u64, to: Vec<u8>) {
+    fn note_scan(&mut self, st: Vec<u8>, e: Vec<u8>, l: usize, h: u64, to: Vec<u8>, bytes: usize) {
         let key = (st, e, l);
         match self.scans.get(&key) {
             Some(old) => self.stale |= old.0 != h,
             None => {
                 self.bytes += key.0.len() + key.1.len() + to.len() + 104;
-                self.scans.insert(key, (h, to));
+                self.scans.insert(key, (h, to, bytes));
             }
         }
     }
 }
 
-fn value_hash(v: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in (v.len() as u32).to_le_bytes().iter().chain(v) {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100_0000_01b3);
+/// What was read, to tell whether it is still so: eight bytes at a time.
+struct RowHash(u64);
+
+impl Default for RowHash {
+    fn default() -> RowHash {
+        RowHash(0xcbf2_9ce4_8422_2325)
     }
-    h
+}
+
+impl RowHash {
+    fn word(&mut self, w: u64) {
+        let h = (self.0 ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.word(b.len() as u64);
+        let mut words = b.chunks_exact(8);
+        words.by_ref().for_each(|w| self.word(u64::from_le_bytes(w.try_into().unwrap())));
+        let mut last = [0; 8];
+        last[..words.remainder().len()].copy_from_slice(words.remainder());
+        self.word(u64::from_le_bytes(last));
+    }
+    fn row(&mut self, k: &[u8], v: &[u8]) {
+        self.bytes(k);
+        self.bytes(v);
+    }
+}
+
+fn value_hash(v: &[u8]) -> u64 {
+    let mut h = RowHash::default();
+    h.bytes(v);
+    h.0
 }
 
 impl Tx {
@@ -3058,14 +3103,9 @@ fn page_bytes(page: &[(Vec<u8>, Vec<u8>)]) -> usize {
 }
 
 fn page_hash(page: &[(Vec<u8>, Vec<u8>)]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (k, v) in page {
-        for b in (k.len() as u32).to_le_bytes().iter().chain(k).chain(&(v.len() as u32).to_le_bytes()).chain(v) {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    h
+    let mut h = RowHash::default();
+    page.iter().for_each(|(k, v)| h.row(k, v));
+    h.0
 }
 
 /// Auto-increment counter keys (catalog prefix, then 'A').
@@ -3123,8 +3163,13 @@ impl Reader for TxReader<'_> {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.count(start, end);
         }
-        // Include staged changes and record the shared pages for COMMIT.
-        nadb_sql::catalog::count_by_scan(self, start, end)
+        // Include staged changes and record the shared rows for COMMIT.
+        let mut n = 0;
+        self.visit(start, end, &mut |_, _| {
+            n += 1;
+            true
+        });
+        n
     }
 
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
@@ -3136,7 +3181,37 @@ impl Reader for TxReader<'_> {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.visit(start, end, f);
         }
-        nadb_sql::catalog::visit_by_scan(self, start, end, f)
+        if start >= end {
+            return;
+        }
+        // Lent by the shared state, not copied, and recorded for COMMIT a
+        // stretch at a time.
+        let (mut from, mut hash, mut n, mut bytes) = (start.to_vec(), RowHash::default(), 0, 0);
+        let note = |from: Vec<u8>, to: Vec<u8>, n: usize, hash: u64, bytes: usize| {
+            if let Some(l) = self.log {
+                let mut l = l.borrow_mut();
+                l.read += bytes;
+                if from < to {
+                    l.note_scan(from, to.clone(), n + 1, hash, to, bytes);
+                }
+            }
+        };
+        let own = self.batch.changes.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)));
+        let mut shared = |k: &[u8], v: &[u8]| {
+            if self.log.is_none() {
+                return;
+            }
+            hash.row(k, v);
+            n += 1;
+            bytes += k.len() + v.len();
+            if n >= 1000 || bytes >= nadb_sql::catalog::PAGE_BYTES {
+                let to = [k, &[0]].concat();
+                note(std::mem::replace(&mut from, to.clone()), to, n, std::mem::take(&mut hash).0, bytes);
+                (n, bytes) = (0, 0);
+            }
+        };
+        let stop = crate::overlay::visit_over(self.base, own.map(|(k, v)| (k.as_slice(), v.as_deref())), start, end, &mut shared, f);
+        note(from, stop.map_or(end.to_vec(), |k| [k.as_slice(), &[0]].concat()), n, hash.0, bytes);
     }
 
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -3173,7 +3248,7 @@ impl Reader for TxReader<'_> {
                 page.retain(|(k, _)| *k >= from);
                 let mut l = l.borrow_mut();
                 l.read += page_bytes(&page);
-                l.note_scan(from, hi.clone(), page.len() + 1, page_hash(&page), hi.clone());
+                l.note_scan(from, hi.clone(), page.len() + 1, page_hash(&page), hi.clone(), page_bytes(&page));
             }
             if !full || out.len() >= limit {
                 break;
@@ -3188,24 +3263,50 @@ impl Reader for TxReader<'_> {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.scan(start, end, limit);
         }
+        self.over(start, end, limit, false).0
+    }
+
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.scan_page(start, end, limit, back);
+        }
+        if back {
+            let page = self.scan_rev(start, end, limit.min(16));
+            let more = page.len() == limit.min(16);
+            return (page, more);
+        }
+        self.over(start, end, limit, true)
+    }
+}
+
+impl TxReader<'_> {
+    /// The batch over the shared state; `paged`: no more than a page of it,
+    /// and may there be more?
+    fn over(&self, start: &[u8], end: &[u8], limit: usize, paged: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         // Page through the shared state, laying the batch over each stretch,
         // until `limit` rows (deletions in the batch can thin a page out).
         let mut out = Vec::new();
         let mut from = start.to_vec();
+        let mut more = true;
         loop {
-            let page = self.base.scan(&from, end, limit);
-            let full = page.len() == limit && limit > 0;
-            let bound = if full {
-                let mut b = page.last().unwrap().0.clone();
-                b.push(0);
-                b
+            let (page, full) = if paged {
+                self.base.scan_page(&from, end, limit, false)
             } else {
-                end.to_vec()
+                let page = self.base.scan(&from, end, limit);
+                let full = page.len() == limit && limit > 0;
+                (page, full)
+            };
+            let bound = match page.last() {
+                Some((k, _)) if full => [k.as_slice(), &[0]].concat(),
+                _ => end.to_vec(),
             };
             if let Some(l) = self.log {
                 let mut l = l.borrow_mut();
                 l.read += page_bytes(&page);
-                l.note_scan(from.clone(), end.to_vec(), limit, page_hash(&page), bound.clone());
+                // As COMMIT can read it again: a page that ended early for
+                // its size is the stretch it covers, with room for one more.
+                let (to, most) = if full && page.len() < limit { (bound.clone(), page.len() + 1) } else { (end.to_vec(), limit) };
+                l.note_scan(from.clone(), to, most, page_hash(&page), bound.clone(), page_bytes(&page));
             }
             let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
             for (k, v) in self.batch.changes.range(from.clone()..bound.clone()) {
@@ -3215,16 +3316,19 @@ impl Reader for TxReader<'_> {
                 };
             }
             out.extend(merged);
-            if !full || out.len() >= limit {
+            if !full {
+                more = out.len() > limit;
+                break;
+            }
+            if out.len() >= limit || paged && !out.is_empty() {
                 break;
             }
             from = bound;
         }
         out.truncate(limit);
-        out
+        (out, more)
     }
 }
-
 
 fn unhex(h: &str) -> Option<Vec<u8>> {
     if h.len() % 2 != 0 {
@@ -3362,13 +3466,81 @@ mod count_tests {
             for i in 0..45u8 {
                 let k = vec![b'k', i];
                 let before = base.0.insert(k.clone(), vec![200]);
-                let changed = log.borrow().scans.iter().any(|((s, e, n), (h, _))| page_hash(&base.scan(s, e, *n)) != *h);
+                let changed = log.borrow().scans.iter().any(|((s, e, n), (h, ..))| page_hash(&base.scan(s, e, *n)) != *h);
                 assert_eq!(changed, k >= window && k < hi, "round {} key {}", round, i);
                 match before {
                     Some(v) => base.0.insert(k, v),
                     None => base.0.remove(&k),
                 };
             }
+        }
+    }
+
+    /// Pages that end early for their size (P187) give the same rows, with a
+    /// transaction's writes over them, and COMMIT still sees every change to
+    /// what was read, and nothing else.
+    #[test]
+    fn pages_that_end_early_miss_nothing() {
+        struct Short(BTreeMap<Vec<u8>, Vec<u8>>);
+        impl Reader for Short {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.0.get(k).cloned()
+            }
+            fn scan(&self, a: &[u8], b: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                if a >= b { return vec![] }
+                self.0.range(a.to_vec()..b.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+            fn scan_page(&self, a: &[u8], b: &[u8], n: usize, _: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+                let page = self.scan(a, b, n.min(3));
+                let more = page.len() == n.min(3);
+                (page, more)
+            }
+        }
+        let mut seed = 7u64;
+        let mut r = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..2000 {
+            let mut base = Short(Default::default());
+            for _ in 0..r(30) {
+                base.0.insert(vec![b'k', r(40) as u8], vec![r(9) as u8]);
+            }
+            let (mut batch, reserved) = (Batch::default(), HashMap::new());
+            for _ in 0..r(12) {
+                batch.changes.insert(vec![b'k', r(40) as u8], (r(2) == 0).then(|| vec![99]));
+            }
+            let (lo, hi) = (vec![b'k', r(20) as u8], vec![b'k', 20 + r(25) as u8]);
+            let log = std::cell::RefCell::new(TxLog::default());
+            let plain = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
+            let want = plain.scan(&lo, &hi, usize::MAX);
+            let tx = TxReader { log: Some(&log), ..plain };
+            let mut got = Vec::new();
+            tx.visit(&lo, &hi, &mut |k, v| {
+                got.push((k.to_vec(), v.to_vec()));
+                true
+            });
+            assert_eq!(got, want, "round {}", round);
+            assert_eq!(tx.count(&lo, &hi), want.len());
+            for i in 0..46u8 {
+                let k = vec![b'k', i];
+                let before = base.0.insert(k.clone(), vec![200]);
+                assert_eq!(log.borrow().changed(&base).is_some(), k >= lo && k < hi, "round {} key {}", round, i);
+                match before {
+                    Some(v) => base.0.insert(k, v),
+                    None => base.0.remove(&k),
+                };
+            }
+            // The same under statements waiting for confirmation.
+            let mut overlay = crate::overlay::Overlay::default();
+            overlay.push(1, 1, batch);
+            let over = crate::overlay::OverlayReader { base: &base, overlay: &overlay };
+            let mut got = Vec::new();
+            over.visit(&lo, &hi, &mut |k, v| {
+                got.push((k.to_vec(), v.to_vec()));
+                true
+            });
+            assert_eq!(got, want, "overlay, round {}", round);
         }
     }
 
@@ -3400,13 +3572,13 @@ mod count_tests {
         batch.put(b"k".to_vec(), vec![]);
         let staged = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
         assert_eq!(staged.count(b"a", b"z"), 1);
-        assert_eq!(base.0.get(), 1);
-        // Likewise lent rows: straight from the store only outside a transaction.
+        // (`count` once, the rows lent twice.)
+        assert_eq!(base.0.get(), 201);
         let mut seen = 0;
         staged.visit(b"a", b"z", &mut |_, _| { seen += 1; true });
         TxReader { log: Some(&log), ..plain }.visit(b"a", b"y", &mut |_, _| true);
-        assert_eq!((seen, base.0.get(), log.borrow().scans.len()), (1, 1, 2));
+        assert_eq!((seen, base.0.get(), log.borrow().scans.len()), (1, 401, 2));
         TxReader { log: None, ..plain }.visit(b"a", b"z", &mut |_, _| true);
-        assert_eq!(base.0.get(), 101);
+        assert_eq!(base.0.get(), 501);
     }
 }

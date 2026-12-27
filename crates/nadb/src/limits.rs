@@ -3,9 +3,8 @@
 //! 64 MiB for each of up to 8 malloc arenas per CPU. Past the limit no thread
 //! starts and then an allocation fails, which ends the process (seen with
 //! twelve readers under 3 GiB). So under such a limit the server keeps to
-//! what fits; without one nothing here applies: fewer arenas make scans on
-//! several threads 1.3 to 4 times slower. (A container's memory limit counts
-//! memory in use and is not meant.)
+//! what fits. The memory of the machine or container only sets the number of
+//! arenas (`keep`): fewer make scans on several threads 1.3 to 4 times slower.
 
 use std::io::{Error, ErrorKind};
 use std::sync::OnceLock;
@@ -31,6 +30,12 @@ pub fn space() -> Option<u64> {
         }
         None
     })
+}
+
+/// The memory this process may use: its container's limit or the machine's.
+pub fn memory() -> Option<usize> {
+    let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<usize>().ok()).map(|k| k * 1024));
+    nadb_store::cache::cgroup_limit().into_iter().chain(physical).min()
 }
 
 /// A share of the space, `each` bytes a piece, between `least` and `most`.
@@ -70,13 +75,31 @@ pub fn thread<T: Send + 'static>(name: &str, stack: usize, work: impl FnOnce() -
 
 /// First thing in a server, before it starts threads.
 pub fn keep() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    extern "C" {
+        fn mallopt(what: i32, value: i32) -> i32;
+    }
+    // The allocator keeps freed memory per arena, up to 8 arenas per CPU, and
+    // what it keeps grows with the largest value it has seen: 689 of 768 MiB
+    // after two reads of 4 MiB values (P187). So an arena per 384 MiB, and
+    // 16 MiB of free memory kept in each. (To hand every large block back at
+    // once took four times as long.)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // Safety: settings of the allocator, made before other threads run.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 32 << 20);
+            mallopt(M_TRIM_THRESHOLD, 16 << 20);
+            mallopt(-8, share(memory().map(|m| m as u64), 384 << 20, 2, (8 * cpus).max(2)) as i32); // M_ARENA_MAX
+        }
+    }
     let Some(s) = space() else { return };
     nadb_store::cpu::at_most(share(Some(s), 3 * GIB / 2, 1, usize::MAX));
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" {
-            fn mallopt(what: i32, value: i32) -> i32;
-        }
         const M_ARENA_MAX: i32 = -8;
         // Safety: a setting of the allocator, made before other threads run.
         unsafe { mallopt(M_ARENA_MAX, share(Some(s), GIB, 1, 64) as i32) };

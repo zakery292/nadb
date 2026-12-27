@@ -22,11 +22,7 @@ pub const LARGE: usize = 64 * 1024;
 pub fn budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let cgroup = nadb_store::cache::cgroup_limit();
-        let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
-            m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<usize>().ok()).map(|k| k * 1024)
-        });
-        let mem = cgroup.into_iter().chain(physical).chain(crate::limits::space().map(|s| s as usize / 2)).min().unwrap_or(2 << 30);
+        let mem = crate::limits::memory().into_iter().chain(crate::limits::space().map(|s| s as usize / 2)).min().unwrap_or(2 << 30);
         (mem / 8).clamp(16 << 20, 256 << 20)
     })
 }

@@ -119,11 +119,46 @@ impl Reader for OverlayReader<'_> {
         if self.overlay.top.is_empty() || start >= end {
             return self.base.scan(start, end, limit);
         }
+        self.over(start, end, limit, false).0
+    }
+
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if self.overlay.top.is_empty() || start >= end {
+            return self.base.scan_page(start, end, limit, back);
+        }
+        if back {
+            let page = self.scan_rev(start, end, limit.min(16));
+            let more = page.len() == limit.min(16);
+            return (page, more);
+        }
+        self.over(start, end, limit, true)
+    }
+
+    /// Row by row from the store where no write waits in the range.
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if start >= end || self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))).next().is_none() {
+            return self.base.visit(start, end, f);
+        }
+        let waiting = self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)));
+        visit_over(self.base, waiting.map(|(k, (_, v))| (k.as_slice(), v.as_deref())), start, end, &mut |_, _| (), f);
+    }
+}
+
+impl OverlayReader<'_> {
+    /// The waiting writes over what the store holds; `paged`: no more than a
+    /// page of it, and may there be more?
+    fn over(&self, start: &[u8], end: &[u8], limit: usize, paged: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let mut out = Vec::new();
         let mut from = start.to_vec();
+        let mut more = true;
         while out.len() < limit {
-            let page = self.base.scan(&from, end, limit);
-            let full = page.len() == limit;
+            let (page, full) = if paged {
+                self.base.scan_page(&from, end, limit, false)
+            } else {
+                let page = self.base.scan(&from, end, limit);
+                let full = page.len() == limit;
+                (page, full)
+            };
             // As far as the page tells what the store holds.
             let to = match page.last() {
                 Some((k, _)) if full => [k.as_slice(), &[0]].concat(),
@@ -141,20 +176,16 @@ impl Reader for OverlayReader<'_> {
             }
             over.for_each(|(ok, (_, ov))| out.extend(ov.clone().map(|v| (ok.clone(), v))));
             if !full {
+                more = out.len() > limit;
+                break;
+            }
+            if paged && !out.is_empty() {
                 break;
             }
             from = to;
         }
         out.truncate(limit);
-        out
-    }
-
-    /// Row by row from the store where no write waits in the range.
-    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        if start >= end || self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))).next().is_none() {
-            return self.base.visit(start, end, f);
-        }
-        nadb_sql::catalog::visit_by_scan(self, start, end, f)
+        (out, more)
     }
 }
 
@@ -193,6 +224,36 @@ impl Recent {
     }
 }
 
+/// Show `f` the rows of [start, end) in `base` with `own` changes over them,
+/// in order; `shared` sees each row of `base` first. The key at which `f`
+/// had enough, if it had.
+pub fn visit_over<'a>(base: &dyn Reader, own: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>, start: &[u8], end: &[u8], shared: &mut dyn FnMut(&[u8], &[u8]), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> Option<Vec<u8>> {
+    let mut own = own.peekable();
+    let mut stop = None;
+    base.visit(start, end, &mut |k, v| {
+        while let Some((ok, ov)) = own.next_if(|(ok, _)| *ok < k) {
+            if ov.is_some_and(|ov| !f(ok, ov)) {
+                stop = Some(ok.to_vec());
+                return false;
+            }
+        }
+        shared(k, v);
+        let row = match own.next_if(|(ok, _)| *ok == k) {
+            Some((_, ov)) => ov,
+            None => Some(v),
+        };
+        if row.is_some_and(|v| !f(k, v)) {
+            stop = Some(k.to_vec());
+            return false;
+        }
+        true
+    });
+    if stop.is_none() {
+        stop = own.find(|(ok, ov)| ov.is_some_and(|ov| !f(ok, ov))).map(|(ok, _)| ok.to_vec());
+    }
+    stop
+}
+
 /// Notes the ranges read through it, whatever was found there.
 pub struct Watched<'a> {
     pub base: &'a dyn Reader,
@@ -225,6 +286,15 @@ impl Reader for Watched<'_> {
             _ => self.note(start, end),
         }
         page
+    }
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let (page, more) = self.base.scan_page(start, end, limit, back);
+        match page.last() {
+            Some((k, _)) if more && back => self.note(k, end),
+            Some((k, _)) if more => self.note(start, &[k.as_slice(), &[0]].concat()),
+            _ => self.note(start, end),
+        }
+        (page, more)
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.note(start, end);

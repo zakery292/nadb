@@ -872,21 +872,7 @@ pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut B
 
 /// Number of rows in a table (a scan of its row range).
 pub fn count_rows(t: &TableDef, rd: &dyn Reader) -> u64 {
-    let start = prefix(t.id, 0);
-    let end = prefix(t.id, 1);
-    let mut from = start;
-    let mut n = 0;
-    loop {
-        let page = rd.scan(&from, &end, 10_000);
-        n += page.len() as u64;
-        match page.last() {
-            Some((k, _)) if page.len() == 10_000 => {
-                from = k.clone();
-                from.push(0);
-            }
-            _ => return n,
-        }
-    }
+    rd.count(&prefix(t.id, 0), &prefix(t.id, 1)) as u64
 }
 
 /// An ON DUPLICATE KEY UPDATE value with the row alias resolved, as MySQL:

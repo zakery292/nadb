@@ -253,8 +253,29 @@ impl View {
         page
     }
 
+    /// `scan` that also stops once the rows hold `bytes`; and may there be
+    /// more?
+    pub fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let (mut page, mut held) = (Vec::new(), 0);
+        for (k, v) in self.clone().range(start, Some(end)) {
+            held += k.len() + v.len();
+            page.push((k, v));
+            if page.len() >= limit || held >= bytes {
+                cpu::rows(page.len() + 1);
+                return (page, true);
+            }
+        }
+        cpu::rows(page.len() + 1);
+        (page, false)
+    }
+
     /// The last `limit` live keys in [start, end), last first.
     pub fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.scan_rev_page(start, end, limit, usize::MAX).0
+    }
+
+    /// `scan_page` from the end.
+    pub fn scan_rev_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in &self.mems {
             srcs.push(Box::new(m.back(end).map(Arc::unwrap_or_clone)));
@@ -272,8 +293,8 @@ impl View {
         for (i, s) in srcs.iter_mut().enumerate() {
             heap.extend(s.next().map(|r| entry(r, i)));
         }
-        let mut out = Vec::new();
-        while out.len() < limit {
+        let (mut out, mut held) = (Vec::new(), 0);
+        while out.len() < limit && held < bytes {
             let Some(key) = heap.peek().map(|h| h.0.clone()).filter(|k| k.as_slice() >= start) else { break };
             let mut newest = None;
             while heap.peek().is_some_and(|h| h.0 == key) {
@@ -283,10 +304,14 @@ impl View {
                 }
                 heap.extend(srcs[i].next().map(|r| entry(r, i)));
             }
-            out.extend(newest.map(|v| (key, v)));
+            if let Some(v) = newest {
+                held += key.len() + v.len();
+                out.push((key, v));
+            }
         }
         cpu::rows(out.len() + 1);
-        out
+        let more = out.len() >= limit || held >= bytes;
+        (out, more)
     }
 
     /// Exact live-key count for [start, end).

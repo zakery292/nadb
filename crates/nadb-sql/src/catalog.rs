@@ -241,6 +241,10 @@ pub type ParRows<'a> = dyn FnMut(&mut dyn FnMut(u64, &[u8], &[u8]) -> bool) + 'a
 /// What each thread of a parallel read does.
 pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
 
+/// What a page of a long read holds at most, and the row that reaches it:
+/// 730 rows of up to 4 MiB in one page took all memory (P187).
+pub const PAGE_BYTES: usize = 1 << 20;
+
 pub trait Reader {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
@@ -267,6 +271,15 @@ pub trait Reader {
                 _ => return keep.into_iter().rev().collect(),
             }
         }
+    }
+    /// `scan`, or `scan_rev` if `back`, for reading on page by page: ends at
+    /// PAGE_BYTES too; and may there be more? Readers that cannot stop at a
+    /// size read few rows at a time backwards.
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let limit = if back { limit.min(16) } else { limit };
+        let page = if back { self.scan_rev(start, end, limit) } else { self.scan(start, end, limit) };
+        let more = page.len() == limit;
+        (page, more)
     }
     /// Show `f` every key and value in [start, end), in order, until it
     /// returns false. Readers over a store lend the rows where they lie.
@@ -295,11 +308,12 @@ pub trait Reader {
 pub fn visit_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
     let mut from = start.to_vec();
     loop {
-        let page = r.scan(&from, end, 1000);
-        if !page.iter().all(|(k, v)| f(k, v)) || page.len() < 1000 {
+        let (page, more) = r.scan_page(&from, end, 1000, false);
+        if !page.iter().all(|(k, v)| f(k, v)) || !more {
             return;
         }
-        from.clone_from(&page[999].0);
+        let Some((k, _)) = page.last() else { return };
+        from.clone_from(k);
         from.push(0);
     }
 }
@@ -309,10 +323,10 @@ pub fn count_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8]) -> usi
     let mut from = start.to_vec();
     let mut n = 0;
     loop {
-        let page = r.scan(&from, end, 4096);
+        let (page, more) = r.scan_page(&from, end, 4096, false);
         n += page.len();
         match page.last() {
-            Some((k, _)) if page.len() == 4096 => {
+            Some((k, _)) if more => {
                 from = k.clone();
                 from.push(0);
             }

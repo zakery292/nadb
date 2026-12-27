@@ -2108,11 +2108,11 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
     while lo < hi {
-        let page = if back { rd.scan_rev(&lo, &hi, size) } else { rd.scan(&lo, &hi, size) };
-        if !visit_page(t, plan.index, &page, pick, rd, f)? || page.len() < size {
+        let (page, more) = rd.scan_page(&lo, &hi, size, back);
+        if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
             return Ok(());
         }
-        let last = page[page.len() - 1].0.clone();
+        let Some((last, _)) = page.last().cloned() else { return Ok(()) };
         if back {
             hi = last;
         } else {
@@ -2151,12 +2151,12 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
     for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
-            let page = rd.scan(&from, end, PAGE);
+            let (page, more) = rd.scan_page(&from, end, PAGE, false);
             if !visit_page(t, index, &page, pick, rd, f)? {
                 return Ok(());
             }
             match page.last() {
-                Some((k, _)) if page.len() == PAGE => {
+                Some((k, _)) if more => {
                     from = k.clone();
                     from.push(0);
                 }
@@ -3673,6 +3673,15 @@ impl Reader for Derived<'_> {
             self.rows.range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
             self.base.scan(s, e, limit)
+        }
+    }
+    fn scan_page(&self, s: &[u8], e: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if derived_key(s) {
+            let page = if back { self.scan_rev(s, e, limit) } else { self.scan(s, e, limit) };
+            let more = page.len() == limit;
+            (page, more)
+        } else {
+            self.base.scan_page(s, e, limit, back)
         }
     }
     fn scan_rev(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

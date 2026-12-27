@@ -204,6 +204,10 @@ impl Reader for Local<'_> {
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.moved(self.rd.scan_rev(&self.of.bound(start), &self.of.bound(end), limit))
     }
+    fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let (page, more) = self.rd.scan_page(&self.of.bound(start), &self.of.bound(end), limit, back);
+        (self.moved(page), more)
+    }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         let Some(t) = self.of.table(start) else { return self.rd.visit(start, end, f) };
         let (mut k2, mut v2) = (Vec::new(), Vec::new());

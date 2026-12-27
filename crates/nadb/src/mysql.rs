@@ -1556,6 +1556,9 @@ impl Conn {
     /// rather than being refused.
     fn accounts(&mut self) -> Result<Option<Vec<(String, String, String)>>, String> {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Not in the connection's transaction: one lost with its leader made
+        // every later look fail, and COMMIT never said so (review of d7be548).
+        let tx = self.sql.tx.take();
         let ans = loop {
             let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
             let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
@@ -1565,6 +1568,7 @@ impl Conn {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
+        self.sql.tx = tx;
         let j = parse_json(&ans).ok_or("unreadable answer")?;
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();

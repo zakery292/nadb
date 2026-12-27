@@ -73,7 +73,6 @@ by counting what the reference application's code uses.
 | ⬜ M3.7 | The index MySQL adds for a foreign key that has none; `ALTER` of tables over 1 M rows (it rewrites the table in one write); `INSERT INTO t VALUES ()`; the `BINARY x` prefix operator; CREATE TABLE does not yet refuse a DEFAULT the column cannot hold; a computed text column of a recursive WITH query (CONCAT(...) in the first members) has no width yet, so longer rows are not refused (1406) as in MySQL; REGEXP possessive quantifiers (`a++`) are refused, not run |
 | ✅ M3.6 | `EXPLAIN` (MySQL's 12 columns, made by the code that runs the statement; unknown numbers are NULL; no `FORMAT=JSON`/`TREE`, `ANALYZE`, `FOR CONNECTION`), `SHOW TABLE STATUS`, `SHOW [FULL] PROCESSLIST` and `information_schema.PROCESSLIST` (each node's own connections; no `KILL`): doc 10 |
 | ✅ M3.8 | No silent yes: what is accepted is done, or refused. Done: `CHECK` constraints (enforced on every write, also behind a column, `ALTER ... CHECK`, 3819; doc 10); `READ ONLY` transactions (1792); `sql_mode` (honoured or refused); `time_zone` (offsets); `CREATE TEMPORARY TABLE` is refused; numbers of more than 38 digits are refused; `SQL_CALC_FOUND_ROWS`; row counts of REPLACE and DROP TABLE; one type for the values of `COALESCE`, `IF`, `CASE` and for a `UNION` column (by its members, not its rows); `ROUND`'s digits; a `DATE` next to mixed values and in number lists; JSON as a condition; `JSON_VALUE` that does not fit; `PI()`; `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` in every expression |
-| ⏸ M3.7 | `PARTITION BY`, `JSON_TABLE`, triggers, procedures: until something needs them |
 
 **M4. Prove it**
 
@@ -84,8 +83,25 @@ by counting what the reference application's code uses.
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, except the index MySQL adds by itself for a foreign key without one (M3.7); `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
 
-M is done when M1 and M2 are empty, M4 passes, and what remains of M3 is
-refused with a clear error.
+**M5. The rest of MySQL** (decided on 2026-12-27: a drop-in replacement first, then A)
+
+`compat/check.js` on 153 features: 105 the same, 8 different, 40 refused.
+Every one of the 48 is here; the list itself grows with what it misses (M5.9).
+
+| Id | What |
+|---|---|
+| ⬜ M5.1 | Functions: `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ANY_VALUE`, trigonometry, `BIT_COUNT`, `RAND(seed)`, `ORD`, `CHAR(... USING ...)`, `AES_ENCRYPT`/`AES_DECRYPT`, `UUID_TO_BIN`/`BIN_TO_UUID`/`IS_UUID`, `INET_ATON` and its family, `SOUNDEX`, `QUOTE`, `SLEEP`, `BENCHMARK`, `JSON_VALUE ... DEFAULT ... ON EMPTY`, `JSON_STORAGE_SIZE` |
+| ⬜ M5.2 | Query syntax: `LIKE ... ESCAPE`, row values, `ANY`/`ALL`, a row of a subquery, `NATURAL JOIN`, `SELECT *` over `USING`, `LATERAL`, index hints, `TABLE` and `VALUES`, `INSERT ... SET`, `@v := ...` in a query |
+| ⬜ M5.3 | Schema: tables without a primary key, `BIT`, `CREATE TABLE ... LIKE`, `CREATE TEMPORARY TABLE`, `ALTER ... CONVERT TO`, table options, `ALGORITHM=`/`LOCK=`, indexes on an expression and over the members of a JSON array, writing through a view, `PARTITION BY` |
+| ⬜ M5.4 | Triggers, stored procedures, stored functions, events |
+| ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |
+| ⬜ M5.6 | Decimals of 39 to 65 digits, named time zones |
+| ⬜ M5.7 | `SKIP LOCKED`, `KILL`, warnings, `group_concat_max_len` and the isolation level (accepted today without effect) |
+| ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; `ANALYZE`, `OPTIMIZE` and `CHECK TABLE`; `SHOW COLLATION`; `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
+| ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
+
+M is done when M1 to M3 and M5 are empty and M4 passes. What is not built yet
+is refused with a clear error, never answered wrongly.
 
 ## A — Access and encryption
 
@@ -112,6 +128,7 @@ refused with a clear error.
 | Id | What |
 |---|---|
 | ✅ S0 | Copies of two services run on nadb and answer as on MySQL |
+| ⬜ S3 | Take over from a running MySQL: load a backup that notes its place in the binary log, replay every change made since, compare the two while both run, then switch after a short stop of writes. Small databases can be copied during a stop instead |
 | ⬜ S1 | The same two, in a development environment, for a week: no wrong answer, no lost write, no manual repair |
 | ⬜ S2 | The next services, one at a time |
 
