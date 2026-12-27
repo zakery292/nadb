@@ -1467,7 +1467,8 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         // What the store holds and reads see, not what the core has handed
         // out to apply (a follower applies behind it): STATUS.applied is a
         // read fence (review of 4017f1b).
-        store.applied(),
+        // A witness keeps no data, so only the core's index means anything.
+        if n.kind() == NodeKind::Witness { n.applied_index() } else { store.applied() },
         st.tables,
         st.table_bytes,
         st.mem_bytes,
