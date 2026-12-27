@@ -179,6 +179,18 @@ character) are not a goal; the parity report notes the mapping.
   megabytes can hold that much more memory than the budget counts. In a
   transaction the rows are read in pages by one thread,
   and COMMIT checks them again.
+- **Indexed group minima and maxima.** For `SELECT device, MAX(ts) FROM
+  readings GROUP BY device ORDER BY device`, an index on `(device, ts)`
+  lets the reader seek to each group's endpoints and skip its interior.
+  This works with `MIN`, `MAX` or both on the same column, immediately
+  after the group columns in the key. NULLs are skipped unless all values
+  in the group are NULL. Complete integer secondary keys supply the values
+  directly. Decimal and date keys may need the corresponding table rows.
+  A secondary index requires all group columns in `ORDER BY` to preserve
+  first-seen order for ties. A matching primary key already has that order.
+  Filters, HAVING, joins, ungrouped output columns, floats and text use
+  ordinary grouping. A periodic sample can switch back to scanning when
+  groups are small.
 - **Grouping on several threads.** `GROUP BY` and aggregates over a long
   range of one table's rows are computed by several threads, each taking
   the next stretch of the table when done with one, and put together at the

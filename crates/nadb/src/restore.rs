@@ -229,10 +229,14 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
-                stats.views.insert(v.name.clone());
+                // (mysqldump makes a stand-in first: the last one counts.)
+                stats.views.insert(v.name.clone(), v.clone());
                 (None, 0)
             }
-            Stmt::DropView { .. } => (None, 0),
+            Stmt::DropView { names, .. } => {
+                names.iter().for_each(|n| drop(stats.views.remove(n)));
+                (None, 0)
+            }
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
             Stmt::DropTable { names, .. } => {
@@ -320,7 +324,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     }
     stats.sent = sent;
     stats.load_s = secs;
+    let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
     stats.settle_failed = (other_errors.len() as u64).saturating_sub(stats.unreadable + stats.unsupported.len() as u64);
+    other_errors.extend(views_wrong);
     let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
     if let Some(j) = journal {
         j.finish(if at_parity { "done" } else { "failed" }, &json);
@@ -501,6 +507,24 @@ fn tables_answer(members: &[Member], wait: std::time::Duration) -> Option<String
 }
 
 /// The definition fingerprint nadb holds for a table (TABLES `shape`).
+/// Is the view missing, or not what the dump defines?
+fn view_differs(conn: &mut SqlConn, db: &str, want: &nadb_sql::ast::CreateView) -> Option<String> {
+    let ans = conn.run(db, &format!("SHOW CREATE VIEW `{}`", want.name.replace('`', "``")));
+    let sql = crate::mysql::parse_json(&ans).and_then(|j| match j.get("rows") {
+        Some(crate::mysql::J::Arr(rows)) => match rows.first() {
+            Some(crate::mysql::J::Arr(r)) => r.get(1).and_then(|v| v.str()).map(String::from),
+            _ => None,
+        },
+        _ => None,
+    });
+    let Some(sql) = sql else { return Some(format!("view {} is not there: {}", want.name, detail(&ans))) };
+    let same = nadb_sql::parse_script(&sql).ok().and_then(|s| s.into_iter().next()).is_some_and(|p| match p.stmt {
+        Stmt::CreateView(have) => have.select == want.select && have.columns == want.columns && have.invoker == want.invoker && (want.definer.is_none() || have.definer == want.definer),
+        _ => false,
+    });
+    (!same).then(|| format!("view {} is not the one the dump defines", want.name))
+}
+
 fn existing_shape(conn: &mut SqlConn, full: &str) -> Option<String> {
     let tables = tables_answer(conn.members(), std::time::Duration::from_secs(30))?;
     tables.split("{\"name\":").skip(1).map(|o| format!("{{\"name\":{}", o)).find(|o| field(o, "name") == Some(full)).and_then(|o| field(&o, "shape").map(String::from))
@@ -895,7 +919,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
 #[derive(Default)]
 struct RunStats {
     /// Views the dump defines.
-    views: std::collections::BTreeSet<String>,
+    views: BTreeMap<String, nadb_sql::ast::CreateView>,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

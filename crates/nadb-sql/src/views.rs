@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ast::{CreateView, Expr, Lit, SelItem, Select, Stmt, TableRef};
-use crate::catalog::{prefix, Catalog, ColDef, Reader, TableDef};
+use crate::catalog::{prefix, Catalog, Reader, TableDef};
 use crate::eval::Ctx;
 use crate::exec::{Batch, Outcome, Session};
 use crate::query::{expr_text, has_agg, map_cols, select, tables_read, walk, window};
@@ -33,8 +33,8 @@ pub struct View {
     pub text: String,
     /// Columns were named: `v (a, b)`.
     pub named: bool,
-    /// What each column is called in the SELECT.
-    titles: Vec<String>,
+    /// Each `*` of the SELECT, innermost first: the columns there were.
+    stars: Vec<Vec<(String, String)>>,
     /// The columns: a table of no rows.
     pub def: Arc<TableDef>,
     /// The CREATE TABLE of `def`.
@@ -58,9 +58,11 @@ fn parse_select(text: &str, db: &str) -> Result<Select, String> {
 }
 
 impl View {
-    fn new(name: &str, definer: &str, invoker: bool, named: bool, text: &str, shape: &str, titles: Vec<String>) -> Result<View, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(name: &str, definer: &str, invoker: bool, named: bool, text: &str, shape: &str, stars: Vec<Vec<(String, String)>>) -> Result<View, String> {
         let db = name.split_once('.').map_or("", |x| x.0);
-        let select = parse_select(text, db)?;
+        let mut left = stars.iter();
+        let select = unstar(&parse_select(text, db)?, &mut |_, _| left.next().cloned().ok_or_else(|| "its columns cannot be read".to_string()))?;
         let Some(Stmt::CreateTable(ct)) = crate::parse_script(shape).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
             return Err("its columns cannot be read".into());
         };
@@ -68,25 +70,34 @@ impl View {
         let mut def = TableDef::new(&ct, 0, name)?;
         def.columns.pop();
         def.pk.clear();
-        let def = Arc::new(def);
-        if def.columns.len() != titles.len() {
+        if def.columns.len() != select.items.len() {
             return Err("its columns cannot be read".into());
         }
-        Ok(View { name: name.into(), definer: definer.into(), invoker, text: text.into(), named, titles, def, shape: shape.into(), select })
+        Ok(View { name: name.into(), definer: definer.into(), invoker, text: text.into(), named, stars, def: Arc::new(def), shape: shape.into(), select })
     }
 
+    /// Version, two flags, then texts by length: definer, SELECT, columns,
+    /// and for each `*` how many columns and (table, column) of each.
     fn encode(&self) -> Vec<u8> {
-        let mut o = vec![1, u8::from(self.invoker), u8::from(self.named)];
-        for s in [&self.definer, &self.text, &self.shape].into_iter().chain(&self.titles) {
+        let mut o = vec![2, u8::from(self.invoker), u8::from(self.named)];
+        let mut put = |s: &str| {
             o.extend_from_slice(&(s.len() as u32).to_be_bytes());
             o.extend_from_slice(s.as_bytes());
+        };
+        [&self.definer, &self.text, &self.shape].into_iter().for_each(|s| put(s));
+        for star in &self.stars {
+            put(&star.len().to_string());
+            star.iter().for_each(|(t, c)| {
+                put(t);
+                put(c);
+            });
         }
         o
     }
 
     pub fn decode(name: &str, b: &[u8]) -> Result<View, String> {
         let bad = |e: &str| format!("catalog entry for view {}: {}", name, e);
-        let [1, invoker, named, rest @ ..] = b else { return Err(bad("of another version")) };
+        let [2, invoker, named, rest @ ..] = b else { return Err(bad("of another version")) };
         let (mut rest, mut parts) = (rest, Vec::new());
         while !rest.is_empty() {
             let (n, r) = rest.split_first_chunk::<4>().ok_or_else(|| bad("cut short"))?;
@@ -97,11 +108,15 @@ impl View {
             parts.push(String::from_utf8_lossy(&r[..n]).into_owned());
             rest = &r[n..];
         }
-        if parts.len() < 3 {
-            return Err(bad("cut short"));
+        let mut parts = parts.into_iter();
+        let mut next = || parts.next().ok_or_else(|| bad("cut short"));
+        let (definer, text, shape) = (next()?, next()?, next()?);
+        let mut stars = Vec::new();
+        while let Ok(n) = next() {
+            let n: usize = n.parse().map_err(|_| bad("cut short"))?;
+            stars.push((0..n).map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?);
         }
-        let titles = parts.split_off(3);
-        View::new(name, &parts[0], *invoker == 1, *named == 1, &parts[1], &parts[2], titles).map_err(|e| bad(&e))
+        View::new(name, &definer, *invoker == 1, *named == 1, &text, &shape, stars).map_err(|e| bad(&e))
     }
 
     fn short(&self) -> &str {
@@ -120,63 +135,69 @@ impl View {
         format!("View '{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", self.name)
     }
 
-    /// Its SELECT, giving exactly its columns under their names.
+    /// Its SELECT, if what it reads is still there.
     fn query(&self, cat: &Catalog, s: &Session) -> Result<Select, String> {
-        let mut sel = self.select.clone();
-        for t in tables_read(&sel) {
+        for t in tables_read(&self.select) {
             let full = full_name(t, s);
             if !is_info(&full) && cat.get(&full).is_none() && !cat.views.contains_key(&full) {
                 return Err(self.broken());
             }
         }
-        // `*`: the columns there were, where they are plain to see.
-        if sel.items.iter().any(|i| matches!(i, SelItem::Wild(_))) {
-            if let Some(items) = self.unstarred(&sel, cat, s) {
-                sel.items = items;
-            }
-        }
-        let names: Vec<String> = self.def.columns.iter().map(|c| c.name.clone()).collect();
-        let star = sel.items.iter().any(|i| matches!(i, SelItem::Wild(_)));
-        // (A name it sorts or groups by may be one of the old ones.)
-        let by_old = self.named && (!sel.order_by.is_empty() || !sel.group_by.is_empty() || sel.having.is_some());
-        if star || by_old {
-            let inner = TableRef { db: None, name: "\u{1}v".into(), alias: Some("\u{1}v".into()), sub: Some(Box::new(sel)) };
-            let items = self.titles.iter().zip(names).map(|(t, n)| SelItem::Expr(Expr::Col(None, t.clone()), Some(n))).collect();
-            return Ok(Select { items, from: Some(inner), ..empty() });
-        }
-        if sel.items.len() != names.len() {
-            return Err(self.broken());
-        }
-        for (i, n) in sel.items.iter_mut().zip(names) {
-            if let SelItem::Expr(_, a) = i {
-                *a = Some(n);
-            }
-        }
-        Ok(sel)
+        Ok(self.select.clone())
     }
+}
 
-    fn unstarred(&self, sel: &Select, cat: &Catalog, s: &Session) -> Option<Vec<SelItem>> {
-        let mut tables: Vec<(String, Arc<TableDef>)> = Vec::new();
-        for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
-            let full = full_name(t, s);
-            let def = if t.sub.is_some() { None } else { cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())) };
-            tables.push((t.alias.clone().unwrap_or_else(|| t.name.clone()), def?));
-        }
-        let mut items = Vec::new();
-        for i in &sel.items {
-            match i {
-                SelItem::Wild(q) => {
-                    for (b, d) in tables.iter().filter(|t| q.as_ref().is_none_or(|q| t.0.eq_ignore_ascii_case(q))) {
-                        let was = |c: &&ColDef| self.titles.iter().any(|t| t.eq_ignore_ascii_case(&c.name));
-                        items.extend(d.columns.iter().filter(was).map(|c| SelItem::Expr(Expr::Col(Some(b.clone()), c.name.clone()), None)));
-                    }
+/// What an item is called.
+fn title(i: &SelItem) -> String {
+    match i {
+        SelItem::Expr(_, Some(a)) => a.clone(),
+        SelItem::Expr(Expr::Col(_, n), None) => n.clone(),
+        SelItem::Expr(e, None) => expr_text(e),
+        SelItem::Wild(_) => "*".into(),
+    }
+}
+
+/// `sel` with each `*`, wherever, written out as the columns `f` gives it.
+fn unstar(sel: &Select, f: &mut dyn FnMut(&Select, Option<&str>) -> Result<Vec<(String, String)>, String>) -> Result<Select, String> {
+    each_select(sel, &mut |q| {
+        if q.items.iter().any(|i| matches!(i, SelItem::Wild(_))) {
+            let mut items = Vec::new();
+            for i in &q.items {
+                match i {
+                    SelItem::Wild(w) => items.extend(f(q, w.as_deref())?.into_iter().map(|(t, c)| SelItem::Expr(Expr::Col(Some(t), c), None))),
+                    other => items.push(other.clone()),
                 }
-                other => items.push(other.clone()),
             }
+            q.items = items;
         }
-        // (A column added since under a name another table's had: as derived.)
-        let same = items.len() == self.titles.len() && items.iter().zip(&self.titles).all(|(i, t)| !matches!(i, SelItem::Expr(Expr::Col(_, n), None) if !n.eq_ignore_ascii_case(t)));
-        same.then_some(items)
+        Ok(())
+    })
+}
+
+/// The columns a `*` (or `t.*`) stands for today.
+fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
+        let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
+        if of.is_some_and(|w| !w.eq_ignore_ascii_case(&binding)) {
+            continue;
+        }
+        let names: Vec<String> = match &t.sub {
+            Some(sub) => sub.items.iter().map(title).collect(),
+            None => {
+                let full = full_name(t, s);
+                if is_info(&full) {
+                    return Err("a view with * over information_schema is not supported yet: name the columns".into());
+                }
+                let def = cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| format!("table {} does not exist", full))?;
+                def.columns.iter().map(|c| c.name.clone()).collect()
+            }
+        };
+        out.extend(names.into_iter().map(|n| (binding.clone(), n)));
+    }
+    match of {
+        Some(w) if out.is_empty() => Err(format!("unknown table '{}'", w)),
+        _ => Ok(out),
     }
 }
 
@@ -192,29 +213,18 @@ fn is_info(full: &str) -> bool {
     full.split_once('.').is_some_and(|(d, _)| crate::infoschema::is_info_schema(d))
 }
 
-/// `sel` with each table it names, wherever, replaced by what `f` gives.
-fn map_refs(sel: &Select, f: &mut dyn FnMut(&TableRef) -> Result<Option<TableRef>, String>) -> Result<Select, String> {
-    fn table(t: &mut TableRef, f: &mut dyn FnMut(&TableRef) -> Result<Option<TableRef>, String>) -> Result<(), String> {
-        match &t.sub {
-            Some(sub) => t.sub = Some(Box::new(map_refs(sub, f)?)),
-            None => {
-                if let Some(new) = f(t)? {
-                    *t = new;
-                }
-            }
-        }
-        Ok(())
-    }
+/// `sel` with every SELECT in it, itself last, changed by `f`.
+fn each_select(sel: &Select, f: &mut dyn FnMut(&mut Select) -> Result<(), String>) -> Result<Select, String> {
     let mut out = sel.clone();
     let mut bad = None;
-    let mut exprs = |e: &mut Expr, f: &mut dyn FnMut(&TableRef) -> Result<Option<TableRef>, String>| {
+    let mut exprs = |e: &mut Expr, f: &mut dyn FnMut(&mut Select) -> Result<(), String>| {
         let mut any = false;
         walk(e, &mut |x| any |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
         if !any {
             return;
         }
         *e = window::replace(e, &mut |x| {
-            let mut sub = |q: &Select| map_refs(q, f).unwrap_or_else(|m| {
+            let mut sub = |q: &Select| each_select(q, f).unwrap_or_else(|m| {
                 bad.get_or_insert(m);
                 q.clone()
             });
@@ -240,12 +250,27 @@ fn map_refs(sel: &Select, f: &mut dyn FnMut(&TableRef) -> Result<Option<TableRef
         return Err(m);
     }
     for t in out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)) {
-        table(t, f)?;
+        if let Some(sub) = &t.sub {
+            t.sub = Some(Box::new(each_select(sub, f)?));
+        }
     }
     for (_, m) in out.union.iter_mut() {
-        *m = map_refs(m, f)?;
+        *m = each_select(m, f)?;
     }
+    f(&mut out)?;
     Ok(out)
+}
+
+/// `sel` with each table it names, wherever, replaced by what `f` gives.
+fn map_refs(sel: &Select, f: &mut dyn FnMut(&TableRef) -> Result<Option<TableRef>, String>) -> Result<Select, String> {
+    each_select(sel, &mut |q| {
+        for t in q.from.iter_mut().chain(q.joins.iter_mut().map(|j| &mut j.table)).filter(|t| t.sub.is_none()) {
+            if let Some(new) = f(t)? {
+                *t = new;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Does the query name a view?
@@ -266,7 +291,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         let Some(v) = cat.views.get(&full_name(t, s)) else { return Ok(None) };
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1)?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
-        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)) }))
+        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()) }))
     })?;
     let view = sel.from.as_ref().and_then(|t| cat.views.get(&full_name(t, s)).filter(|_| t.sub.is_none()));
     Ok(match view {
@@ -416,6 +441,11 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     if variable {
         return Err("View's SELECT contains a variable or parameter".into());
     }
+    let mut stars = Vec::new();
+    let sel = unstar(&sel, &mut |q, of| {
+        stars.push(star(q, of, &without, s)?);
+        Ok(stars.last().cloned().unwrap_or_default())
+    })?;
     let mut shaped = sel.clone();
     shaped.limit = Some(0);
     shaped.offset = 0;
@@ -434,11 +464,11 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let cols: Vec<String> = rs.columns.iter().zip(&names).map(|(c, n)| format!("{} {}{}", q(n), crate::exec::ddl_type(&c.shown_kind()), if c.nullable { "" } else { " NOT NULL" })).collect();
     let shape = format!("CREATE TABLE v ({}, `\u{1}k` INT NOT NULL PRIMARY KEY)", cols.join(", "));
     let definer = cv.definer.clone().unwrap_or_else(|| format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if s.host.is_empty() { "%" } else { &s.host }));
-    let v = View::new(&name, &definer, cv.invoker, cv.columns.is_some(), &cv.text, &shape, titles)?;
+    let v = View::new(&name, &definer, cv.invoker, cv.columns.is_some(), &cv.text, &shape, stars)?;
     // (Its own depth is checked now, not when it is read.)
     let mut with = without;
     with.views.insert(name.clone(), Arc::new(v.clone()));
-    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None }), ..empty() };
+    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None }), ..empty() };
     expand(&one, &with, s)?;
     let mut batch = Batch::default();
     batch.put(view_key(&name), v.encode());

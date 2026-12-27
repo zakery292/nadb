@@ -44,7 +44,7 @@ impl J {
             _ => None,
         }
     }
-    fn str(&self) -> Option<&str> {
+    pub(crate) fn str(&self) -> Option<&str> {
         match self {
             J::Str(s) | J::Num(s) => Some(s),
             _ => None,

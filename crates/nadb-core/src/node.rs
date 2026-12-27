@@ -485,6 +485,13 @@ impl Node {
     }
 
     fn send_probes(&mut self) {
+        // A group of one has nobody to ask: what is on its disk is all there
+        // is (it waited for ever after a restart).
+        if self.majority() == 1 {
+            self.recovery = None;
+            self.reset_election_timer();
+            return;
+        }
         let rec = self.recovery.as_mut().expect("recovering");
         rec.nonce += 1;
         rec.replies.clear();

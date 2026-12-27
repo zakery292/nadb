@@ -2278,6 +2278,128 @@ impl Groups {
     }
 }
 
+/// Loose index scan for GROUP BY g1,...,gn with MIN(v), MAX(v) or both.
+/// Key parts through v must be complete and ordered like SQL values. Seek
+/// past each group prefix instead of walking all of its readings.
+fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(Result<usize, Expr>, bool)], rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
+    let [src] = &sources[..] else { return None };
+    let t = &src.def;
+    let n = how.by.len();
+    if n == 0 || src.on.is_some() || !src.groups.is_empty() {
+        return None;
+    }
+    let value = how.agg_col.first().copied().flatten()?;
+    let (mut min, mut max) = (false, false);
+    for (agg, col) in how.aggs.iter().zip(&how.agg_col) {
+        if *col != Some(value) {
+            return None;
+        }
+        match agg {
+            Expr::Func(f, _) if f == "min" => min = true,
+            Expr::Func(f, _) if f == "max" => max = true,
+            _ => return None,
+        }
+    }
+    // An arbitrary ungrouped column must come from the first table row,
+    // which need not be an endpoint. Accept only group keys and aggregate slots.
+    let column = |e: &Expr| match e {
+        Expr::Col(q, name) => locate(sources, q.as_deref(), name).map(|(_, c)| c),
+        _ => None,
+    };
+    let safe = |e: &Expr| matches!(e, Expr::Col(Some(q), _) if q == "\u{1}agg")
+        || column(e).is_some_and(|c| how.by_col.contains(&Some(c)));
+    let keys: Vec<_> = order.iter().map(|(o, _)| match o { Ok(i) => &lifted[*i], Err(e) => e }).collect();
+    if !lifted.iter().all(safe) || !keys.iter().all(|e| safe(e)) {
+        return None;
+    }
+    // Secondary indexes can discover groups in a different order. Keep
+    // first-seen order, including ties and LIMIT, unless ORDER BY resolves it.
+    let sorted = how.by_col.iter().all(|c| keys.iter().any(|e| column(e) == *c));
+    // Float keys normalise -0.0 to +0.0. A tie must retain the first
+    // row's representation, which the endpoint alone cannot tell us.
+    let exact = |p: &Part| {
+        let kind = &t.columns[p.col].kind;
+        p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. })
+    };
+    let mut indexes = std::iter::once((0, &t.pk)).chain(t.indexes.iter().map(|ix| (ix.id, &ix.parts)));
+    let (id, parts) = indexes.find(|(id, parts)| {
+        (*id == 0 || sorted) && parts.len() > n && parts[n].col == value
+            && parts.iter().zip(&how.by_col).all(|(p, c)| Some(p.col) == *c)
+            && parts[..=n].iter().all(exact)
+    })?;
+    let desc = parts[n].desc;
+    let (front, last) = if desc { (max, min) } else { (min, max) };
+    let mut lo = prefix(t.id, id);
+    let base = lo.len();
+    let hi = prefix_end(&lo);
+    let mut groups = Groups::default();
+    let index = t.indexes.iter().find(|ix| ix.id == id);
+    let covering = index.is_some() && parts[..=n].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
+    let feed = |groups: &mut Groups, (key, bytes): (Vec<u8>, Vec<u8>), ctx: &mut Ctx| {
+        let vals = if covering {
+            let mut at = base;
+            let mut vals = vec![Value::Null; t.columns.len()];
+            for p in &parts[..=n] {
+                let unsigned = matches!(t.columns[p.col].kind, Kind::Int { unsigned: true, .. });
+                let (v, len) = key_integer(key.get(at..)?, p.desc, unsigned)?;
+                vals[p.col] = v;
+                at += len;
+            }
+            vals
+        } else {
+            let b = match index {
+                Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, &key, &bytes)?))?,
+                None => bytes,
+            };
+            row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?
+        };
+        groups.feed(how, sources, &vec![Some(vals)], 0, ctx, charge).ok()
+    };
+    loop {
+        // Avoid a seek per row on high-cardinality keys. Occasionally
+        // sample a short page and abandon this plan if groups are tiny.
+        let sample = groups.list.len() % 64 == 32;
+        let limit = if sample { 16 } else { 1 };
+        let page = rd.scan(&lo, &hi, limit);
+        let Some((key, _)) = page.first() else { break };
+        let mut len = base;
+        for p in &parts[..n] {
+            len += key_part_len(key.get(len..)?, &t.columns[p.col].kind, p.desc)?;
+        }
+        let group = key.get(..len)?.to_vec();
+        if sample && page.len() == limit && !page.last()?.0.starts_with(&group) {
+            return None;
+        }
+        let end = prefix_end(&group);
+        // key_encode puts a 0/1 tag before each part and complements
+        // the complete part for descending keys.
+        let mask = if desc { 0xff } else { 0 };
+        let null = *key.get(len)? == mask;
+        let first = page.into_iter().next()?;
+        // Always advance forward: the default Reader::scan_rev walks
+        // the range, so confine reverse seeks to a single group.
+        let mut nonnull = group;
+        nonnull.push(1 ^ mask);
+        let stop = prefix_end(&nonnull);
+        if last {
+            if let Some(row) = rd.scan_rev(&nonnull, &stop, 1).pop() {
+                feed(&mut groups, row, ctx)?;
+            } else {
+                // All NULL: this group must still appear exactly once.
+                feed(&mut groups, first, ctx)?;
+                lo = end;
+                continue;
+            }
+        }
+        if front {
+            let row = if null { rd.scan(&nonnull, &stop, 1).pop().unwrap_or(first) } else { first };
+            feed(&mut groups, row, ctx)?;
+        }
+        lo = end;
+    }
+    Some(groups)
+}
+
 /// Group the rows of one long table on several threads, each with groups of
 /// its own, put together at the end: the same groups, in the same order, as
 /// one thread gives. None if the statement or the range is not for that, or
@@ -3141,7 +3263,10 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let saved = ctx.modes.clone();
         let rs = select(&sub, cat, rd, ctx, s);
         ctx.modes = saved;
-        let rs = rs?;
+        let mut rs = rs?;
+        for (c, n) in rs.columns.iter_mut().zip(t.cols.take().into_iter().flatten()) {
+            c.name = n;
+        }
         let mut seen: Vec<String> = Vec::new();
         for c in &rs.columns {
             let l = c.name.to_ascii_lowercase();
@@ -3589,12 +3714,20 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let group_modes: Vec<_> = group_exprs.iter().map(|g| crate::eval::expr_mode(g, ctx)).collect();
         let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources, ctx);
         let mut groups = Groups::default();
-        // (What parallel groups are charged to; held until they are used up.)
+        // Charge speculative plans separately so a fallback can release their memory.
         let part_charge = Charge::default();
         if sources.is_empty() {
             groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
-            match group_parallel(&how, &sources, &filter, subquery, rd, ctx, &part_charge) {
+            let endpoints = if filter.is_empty() && having.is_none() && !subquery {
+                group_extrema(&how, &sources, &lifted, &order, rd, ctx, &part_charge)
+            } else {
+                None
+            };
+            match endpoints.or_else(|| {
+                part_charge.sub(part_charge.0.load(Ordering::Acquire));
+                group_parallel(&how, &sources, &filter, subquery, rd, ctx, &part_charge)
+            }) {
                 Some(g) => groups = g,
                 None => {
                     part_charge.sub(part_charge.0.load(Ordering::Acquire));
@@ -5406,6 +5539,74 @@ mod tests {
     }
 
     #[test]
+    fn grouped_endpoints_match_full_scan() {
+        for index in ["KEY ix (g, v)", "KEY ix (g DESC, v DESC)", "UNIQUE KEY ix (g, v, id)"] {
+            let db = Mem::default();
+            run(&db, &format!("CREATE TABLE x (id INT PRIMARY KEY, g BIGINT UNSIGNED, v BIGINT, {})", index)).unwrap();
+            assert!(q(&db, "SELECT g, MAX(v) FROM x GROUP BY g ORDER BY g").is_empty());
+            run(&db, "INSERT INTO x VALUES (1,3,8),(2,3,-4),(3,NULL,3),(4,1,NULL),(5,2,NULL),(6,1,9),(7,3,8),(8,NULL,-7),(9,2,NULL),(10,18446744073709551615,99)").unwrap();
+            for change in ["", "DELETE FROM x WHERE id IN (2,5,6)", "UPDATE x SET g=1,v=23 WHERE id=8"] {
+                if !change.is_empty() {
+                    run(&db, change).unwrap();
+                }
+                for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)", "MAX(v), MAX(v), MIN(v)"] {
+                    for tail in ["ORDER BY k", "ORDER BY 1 DESC LIMIT 2 OFFSET 1", "ORDER BY MAX(v), g"] {
+                        let sql = format!("SELECT g AS k, {} FROM x GROUP BY g {}", cols, tail);
+                        assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")), "{}: {}", index, sql);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_endpoints_skip_interior_rows() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, v INT, KEY ix(g,v))").unwrap();
+        let rows = (0..1000).map(|i| format!("({},{},{})", i, 9 - i % 10, i - 500)).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+        for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)"] {
+            let sql = format!("SELECT g, {} FROM x GROUP BY g ORDER BY g", cols);
+            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+            assert!(reads(&db, &sql) <= 20, "ten groups need at most two index entries each");
+        }
+        for sql in [
+            "SELECT g, MAX(v) FROM x GROUP BY g LIMIT 1",
+            "SELECT g, id, MAX(v) FROM x GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) FROM x GROUP BY g ORDER BY id, g",
+            "SELECT g, MAX(v) FROM x GROUP BY g HAVING id < 5 ORDER BY g",
+            "SELECT g, MAX(v), COUNT(*) FROM x GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v), MIN(id) FROM x GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v+1) FROM x GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) FROM x WHERE v < 20 GROUP BY g ORDER BY g",
+        ] {
+            assert!(reads(&db, sql) >= 1000, "must scan: {}", sql);
+        }
+    }
+
+    #[test]
+    fn grouped_endpoints_fetch_non_integer_values() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, v DECIMAL(20,2), UNIQUE KEY ix(g,v DESC))").unwrap();
+        run(&db, "INSERT INTO x VALUES (1,1,9007199254740992.00),(2,1,NULL),(3,1,9007199254740992.01),(4,2,NULL),(5,NULL,-1.25)").unwrap();
+        let sql = "SELECT g, MIN(v), MAX(v) FROM x GROUP BY g ORDER BY g";
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+    }
+
+    #[test]
+    fn grouped_endpoints_composite_keys_and_sparse_groups() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (g INT, h INT, v DATETIME, PRIMARY KEY (g DESC, h, v))").unwrap();
+        run(&db, "INSERT INTO x VALUES (1,1,'2025-06-02'),(1,1,'2024-01-02'),(1,2,'2023-03-01'),(2,1,'2022-01-01')").unwrap();
+        let sql = "SELECT g,h,MIN(v),MAX(v) FROM x GROUP BY g,h";
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        let rows = (10..110).map(|i| format!("({},1,'2023-03-01')", i)).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert!(reads(&db, sql) < 210, "sparse groups should revert to a scan");
+    }
+
+    #[test]
     fn count_star_by_index() {
         let db = Mem::default();
         run(&db, "CREATE TABLE c (id INT PRIMARY KEY, k INT, v VARCHAR(200), INDEX(k))").unwrap();
@@ -6339,6 +6540,23 @@ mod tests {
         assert_eq!(ask(&db, "SELECT h, COUNT(*) FROM w GROUP BY h HAVING COUNT(*) > 1"), "2,2");
         assert_eq!(ask(&db, "SELECT a.id, b.id FROM v a JOIN v b ON b.id = a.id + 1 ORDER BY 1"), "1,2 2,3");
         assert_eq!(ask(&db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM w WHERE w.id = t.id AND w.h = 3)"), "3");
+        // `*` over a join, `*` in a derived table: as they were (review of 30d8415).
+        for sql in [
+            "CREATE TABLE jt (id INT PRIMARY KEY, a INT)",
+            "CREATE TABLE ju (id INT PRIMARY KEY, b INT)",
+            "INSERT INTO jt VALUES (1,10)",
+            "INSERT INTO ju VALUES (1,20)",
+            "CREATE VIEW j1 (tid, a, uid, b) AS SELECT jt.*, ju.* FROM jt JOIN ju ON jt.id = ju.id ORDER BY a",
+            "CREATE VIEW j2 AS SELECT * FROM (SELECT * FROM jt) q WHERE EXISTS (SELECT * FROM ju WHERE ju.id = q.id)",
+            "ALTER TABLE jt ADD COLUMN b INT DEFAULT 9",
+        ] {
+            run(&mut db, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        }
+        assert_eq!(ask(&db, "SELECT * FROM j1"), "1,10,1,20");
+        assert_eq!(ask(&db, "SELECT x.uid, b FROM j1 x WHERE x.tid = 1"), "1,20");
+        assert_eq!(ask(&db, "SELECT * FROM j2"), "1,10");
+        let cat = Catalog::load(&db).unwrap();
+        assert_eq!(cat.views.len(), 5);
         // Merged into the query: by its table's keys.
         let cat = Catalog::load(&db).unwrap();
         for (sql, few) in [("SELECT un FROM w WHERE id = 2", true), ("SELECT un FROM w WHERE un = 'B'", false), ("SELECT * FROM c WHERE k = 1", false)] {
@@ -6370,7 +6588,7 @@ mod tests {
         }
         run(&mut db, "DROP TABLE t").unwrap();
         assert!(q_err(&db, "SELECT * FROM w").contains("references invalid table"), "{}", q_err(&db, "SELECT * FROM w"));
-        run(&mut db, "DROP VIEW IF EXISTS v, c, w, nosuch").unwrap();
+        run(&mut db, "DROP VIEW IF EXISTS v, c, w, nosuch, j1, j2").unwrap();
         assert!(Catalog::load(&db).unwrap().views.is_empty());
     }
 

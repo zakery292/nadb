@@ -563,6 +563,22 @@ pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>
     }
 }
 
+/// Inverse of key_encode for a full integer key part. A covering
+/// index can supply these values without a second seek into the table.
+pub(crate) fn key_integer(b: &[u8], desc: bool, unsigned: bool) -> Option<(Value, usize)> {
+    let mask = if desc { 0xff } else { 0 };
+    match *b.first()? ^ mask {
+        0 => Some((Value::Null, 1)),
+        1 => {
+            let encoded = u64::from_be_bytes(b.get(1..9)?.try_into().ok()?);
+            let x = if desc { !encoded } else { encoded };
+            let value = if unsigned { Value::UInt(x) } else { Value::Int((x ^ (1 << 63)) as i64) };
+            Some((value, 9))
+        }
+        _ => None,
+    }
+}
+
 /// Length of one part encoded by `key_encode` at the start of `b`, or None
 /// if `b` is cut short. Ints, years, bits and floats take 8 bytes, decimals
 /// 16; text and bytes are escaped up to their (0, 1) terminator.

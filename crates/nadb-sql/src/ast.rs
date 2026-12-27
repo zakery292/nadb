@@ -360,6 +360,8 @@ pub struct TableRef {
     pub alias: Option<String>,
     /// A derived table, `(SELECT ...) AS name`: `name` is its alias.
     pub sub: Option<Box<Select>>,
+    /// What the columns of `sub` are called, if not as in it (a view's).
+    pub cols: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

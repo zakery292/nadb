@@ -233,7 +233,7 @@ impl<'a> Parser<'a> {
                 _ => None,
             }
         };
-        Ok(TableRef { db, name, alias, sub: None })
+        Ok(TableRef { db, name, alias, sub: None, cols: None })
     }
 
     /// A savepoint's name: an identifier of at most 64 characters, as MySQL
@@ -335,7 +335,7 @@ impl<'a> Parser<'a> {
                 _ => return self.err("Every derived table must have its own alias".to_string()),
             };
             self.bump();
-            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)) });
+            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols: None });
         }
         self.table_ref(true)
     }
@@ -383,7 +383,7 @@ impl<'a> Parser<'a> {
         Ok(Select {
             distinct: false,
             items: vec![SelItem::Wild(None)],
-            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)) }),
+            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None }),
             joins: Vec::new(),
             filter: None,
             group_by: Vec::new(),

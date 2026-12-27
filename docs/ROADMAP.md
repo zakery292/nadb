@@ -150,6 +150,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | ⬜ P2 | CPU per scanned row: about three times that of a B-tree database on narrow rows |
 | ⬜ P3 | Batching and pipelining writes; the event loop on more than one thread |
 | ⬜ P4 | Joins and transaction reads on several threads |
+| ✅ P5 | `GROUP BY` with only `MIN`/`MAX` of the next index column: a seek per group (08) |
 
 ## Later, not planned
 
