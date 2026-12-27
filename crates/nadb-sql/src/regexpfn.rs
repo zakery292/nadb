@@ -57,7 +57,8 @@ fn compile(pat: &str, f: Flags) -> Result<Regex, String> {
     if let Some(r) = CACHE.with(|c| c.borrow().get(&(pat.to_string(), f)).cloned()) {
         return Ok(r);
     }
-    let r = RegexBuilder::new(pat).case_insensitive(f.fold).multi_line(f.multi).dot_matches_new_line(f.dot_nl).crlf(!f.unix).size_limit(1 << 22).build().map_err(bad)?;
+    let icu = icu_pattern(pat)?;
+    let r = RegexBuilder::new(&icu).case_insensitive(f.fold).multi_line(f.multi).dot_matches_new_line(f.dot_nl).crlf(!f.unix).size_limit(1 << 22).build().map_err(bad)?;
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 64 {
@@ -103,9 +104,11 @@ fn nth_at<'t>(re: &Regex, t: &'t str, from: usize, occ: usize) -> Option<regex::
     None
 }
 
-/// ICU's replacement text in the regex crate's: `$n` is group n (`$1a` is
-/// group 1 then 'a'), `\x` is x as it is (so `\$` is a dollar sign).
-fn icu_replacement(rep: &str) -> String {
+/// ICU's replacement text in the regex crate's: `$n` takes as many digits
+/// as keep it a group of the pattern (`$12` with one group is group 1 then
+/// '2'), `${name}` a named group, `\x` is x as it is (so `\$` is a dollar
+/// sign). Anything else after `$` is refused, as ICU.
+fn icu_replacement(rep: &str, groups: usize) -> Result<String, String> {
     let mut out = String::with_capacity(rep.len() + 8);
     let mut it = rep.chars().peekable();
     while let Some(c) = it.next() {
@@ -115,20 +118,130 @@ fn icu_replacement(rep: &str) -> String {
                 Some(x) => out.push(x),
                 None => out.push('\\'),
             },
-            '$' if it.peek().is_some_and(|d| d.is_ascii_digit()) => {
-                out.push_str("${");
-                while let Some(d) = it.peek().copied().filter(|d| d.is_ascii_digit()) {
-                    out.push(d);
+            '$' => match it.peek().copied() {
+                Some(d) if d.is_ascii_digit() => {
+                    let mut n = d.to_digit(10).unwrap() as usize;
                     it.next();
+                    if n > groups {
+                        return Err("Index out of bounds in regular expression search.".into());
+                    }
+                    while let Some(m) = it.peek().and_then(|x| x.to_digit(10)).map(|x| n * 10 + x as usize).filter(|m| *m <= groups) {
+                        n = m;
+                        it.next();
+                    }
+                    out.push_str(&format!("${{{}}}", n));
                 }
-                out.push('}');
-            }
-            '$' if it.peek() == Some(&'{') => out.push('$'),
-            '$' => out.push_str("$$"),
+                Some('{') => {
+                    it.next();
+                    let name: String = it.by_ref().take_while(|x| *x != '}').collect();
+                    if !name.chars().next().is_some_and(|x| x.is_ascii_alphabetic()) || !name.chars().all(|x| x.is_ascii_alphanumeric()) {
+                        return Err("A capture group has an invalid name.".into());
+                    }
+                    out.push_str(&format!("${{{}}}", name));
+                }
+                _ => return Err("A capture group has an invalid name.".into()),
+            },
             x => out.push(x),
         }
     }
-    out
+    Ok(out)
+}
+
+/// An ICU pattern in the regex crate's syntax: POSIX classes are Unicode
+/// (`[[:alpha:]]` is \p{Alphabetic}, also outside brackets), `~~` in a
+/// set is two tildes (the crate's symmetric difference). Possessive
+/// quantifiers (`a++`, `a*+`, `a?+`, `a{2}+`), which the crate reads as
+/// another quantifier, are refused.
+fn icu_pattern(pat: &str) -> Result<String, String> {
+    fn posix(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "alpha" => r"\p{Alphabetic}",
+            "upper" => r"\p{Uppercase}",
+            "lower" => r"\p{Lowercase}",
+            "digit" => r"\p{Nd}",
+            "alnum" => r"\p{Alphabetic}\p{Nd}",
+            "space" => r"\p{White_Space}",
+            "punct" => r"\p{P}",
+            "cntrl" => r"\p{Cc}",
+            "blank" => r"\p{Zs}\t",
+            "xdigit" => r"0-9A-Fa-f",
+            _ => return None,
+        })
+    }
+    let c: Vec<char> = pat.chars().collect();
+    let mut out = String::with_capacity(pat.len() + 16);
+    let (mut depth, mut i) = (0usize, 0usize);
+    // The last thing written outside a set could take a quantifier.
+    let mut quantified = false;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(n) = c.get(i + 1) {
+                out.push(*n);
+            }
+            i += 2;
+            quantified = true;
+            continue;
+        }
+        // [:name:] / [:^name:], in a set or alone.
+        if ch == '[' && c.get(i + 1) == Some(&':') {
+            if let Some(end) = (i + 2..c.len().saturating_sub(1)).find(|&k| c[k] == ':' && c[k + 1] == ']') {
+                let inner: String = c[i + 2..end].iter().collect();
+                let (neg, name) = inner.strip_prefix('^').map_or((false, inner.as_str()), |n| (true, n));
+                if let Some(body) = posix(name) {
+                    let set = if neg { format!("[^{}]", body) } else if depth > 0 { body.to_string() } else { format!("[{}]", body) };
+                    out.push_str(&set);
+                    i = end + 2;
+                    quantified = true;
+                    continue;
+                }
+            }
+        }
+        if depth > 0 {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    quantified = depth == 0;
+                }
+                '~' if c.get(i + 1) == Some(&'~') => {
+                    out.push_str(r"\~\~");
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => {
+                depth = 1;
+                out.push(ch);
+                // (A ] or ^] first is part of the set.)
+                if c.get(i + 1) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                if c.get(i + 1) == Some(&']') {
+                    out.push_str(r"\]");
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            '*' | '+' | '?' | '}' if quantified && c.get(i + 1) == Some(&'+') => {
+                return Err(bad("possessive quantifiers (such as a++) are not supported yet"));
+            }
+            _ => {}
+        }
+        quantified = !matches!(ch, '(' | '|');
+        out.push(ch);
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// One REGEXP function. `a` holds its evaluated arguments; `mode` the
@@ -187,7 +300,7 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
             need(3, 6)?;
             let (t, f) = (text(0), flags(mode, a.get(5).and_then(|v| v.to_text()).as_deref())?);
             let re = compile(&text(1), f)?;
-            let rep = icu_replacement(&text(2));
+            let rep = icu_replacement(&text(2), re.captures_len() - 1)?;
             // 0: every match; a negative occurrence is the first (as MySQL).
             let (pos, occ) = (int(3, 1), int(4, 0));
             if pos < 1 {
@@ -276,6 +389,24 @@ mod tests {
         assert_eq!(c("regexp_replace", &[t("abc"), t("x*"), t("-")]), t("-a-b-c-"));
         assert!(call("regexp_like", &[Value::Null], None).unwrap_err().contains("parameter count"));
         assert!(call("regexp_like", &[t("abc"), t("")], None).unwrap_err().starts_with("Illegal argument"));
+        // ICU, not the crate (review of 843ec6e).
+        for p in ["a++a", "a*+", "a?+", "a{2}+", "\\d++", "[ab]++", "(a)++"] {
+            assert!(call("regexp_like", &[t("aaa"), t(p)], None).unwrap_err().starts_with("Illegal argument"), "{}", p);
+        }
+        assert_eq!(c("regexp_like", &[t("aa"), t("a+?a")]), i(1));
+        assert_eq!(c("regexp_like", &[t("é"), t("^[[:alpha:]]$")]), i(1));
+        assert_eq!(c("regexp_like", &[t("É"), t("^[[:upper:]]$"), t("c")]), i(1));
+        assert_eq!(c("regexp_like", &[t("٣"), t("^[[:digit:]]$")]), i(1));
+        assert_eq!(c("regexp_like", &[t("é"), t("^[[:^alpha:]]$")]), i(0));
+        assert_eq!(c("regexp_like", &[t("x1"), t("^[x[:digit:]]+$")]), i(1));
+        assert_eq!(c("regexp_like", &[t("~"), t("^[a~~b]$")]), i(1));
+        assert_eq!(c("regexp_like", &[t("]"), t("^[]a]$")]), i(1));
+        assert_eq!(c("regexp_replace", &[t("a"), t("(a)"), t("$12")]), t("a2"));
+        assert_eq!(c("regexp_replace", &[t("ab"), t("(a)(b)"), t("$21")]), t("b1"));
+        assert!(call("regexp_replace", &[t("a"), t("(a)"), t("${1}")], None).unwrap_err().starts_with("A capture group has an invalid name"));
+        assert!(call("regexp_replace", &[t("a"), t("(a)"), t("$x")], None).unwrap_err().starts_with("A capture group has an invalid name"));
+        assert!(call("regexp_replace", &[t("a"), t("(a)"), t("$2")], None).unwrap_err().starts_with("Index out of bounds"));
+        assert_eq!(c("regexp_replace", &[t("ab"), t("(?<x>a)"), t("[${x}]")]), t("[a]b"));
         assert!(call("regexp_replace", &[t("abc"), t(""), t("X")], None).unwrap_err().starts_with("Illegal argument"));
         assert!(call("regexp_replace", &[Value::Null], None).unwrap_err().contains("parameter count"));
         assert!(call("regexp_replace", &[t("a1"), t("[0-9]"), t("X"), i(0)], None).unwrap_err().starts_with("Incorrect parameters"));

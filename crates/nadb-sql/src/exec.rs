@@ -1550,6 +1550,12 @@ mod tests {
         assert!(e.contains("Out of range value for column 'n'"), "{}", e);
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 'a' UNION ALL SELECT 'long' UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE n = 'a') SELECT n FROM c"), vec!["a", "long", "ab"]);
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT CAST('a' AS CHAR(3)) UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE LENGTH(n) < 3) SELECT n FROM c"), vec!["a", "ab", "abb"]);
+        let e = fails("WITH RECURSIVE c (n) AS (SELECT NULL UNION ALL SELECT 'a' UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE n = 'a') SELECT n FROM c");
+        assert!(e.contains("Data too long"), "{}", e);
+        // Review of 843ec6e: into the first member's type; a name read twice runs once.
+        assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 0.5 FROM c WHERE n < 3) SELECT COUNT(*), SUM(n) FROM c"), vec!["3,6"]);
+        assert_eq!(r("WITH t AS (SELECT RAND() v) SELECT a.v = b.v FROM t a JOIN t b"), vec!["1"]);
+        assert_eq!(r("WITH t AS (SELECT UUID() v) SELECT (SELECT v FROM t) = (SELECT v FROM t)"), vec!["1"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
     }

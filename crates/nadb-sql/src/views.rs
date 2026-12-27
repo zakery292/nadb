@@ -291,7 +291,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
         let Some(v) = cat.views.get(&full_name(t, s)) else { return Ok(None) };
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1)?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
-        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()) }))
+        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None }))
     })?;
     let view = sel.from.as_ref().and_then(|t| cat.views.get(&full_name(t, s)).filter(|_| t.sub.is_none()));
     Ok(match view {
@@ -468,7 +468,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     // (Its own depth is checked now, not when it is read.)
     let mut with = without;
     with.views.insert(name.clone(), Arc::new(v.clone()));
-    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None }), ..empty() };
+    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None, shared: None }), ..empty() };
     expand(&one, &with, s)?;
     let mut batch = Batch::default();
     batch.put(view_key(&name), v.encode());

@@ -50,6 +50,8 @@ pub struct Parser<'a> {
 /// RECURSIVE one's own query is read; `used` says it named itself).
 #[derive(Clone)]
 struct Cte {
+    /// Unique in the process (see TableRef::shared).
+    id: u64,
     name: String,
     cols: Option<Vec<String>>,
     body: Option<Select>,
@@ -258,7 +260,7 @@ impl<'a> Parser<'a> {
                 _ => None,
             }
         };
-        Ok(TableRef { db, name, alias, sub: None, cols: None })
+        Ok(TableRef { db, name, alias, sub: None, cols: None, shared: None })
     }
 
     /// A savepoint's name: an identifier of at most 64 characters, as MySQL
@@ -391,7 +393,7 @@ impl<'a> Parser<'a> {
                 _ => return self.err("Every derived table must have its own alias".to_string()),
             };
             self.bump();
-            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols: None });
+            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols: None, shared: None });
         }
         let t = self.table_ref(true)?;
         // A WITH name: its query as a derived table (as a view's).
@@ -399,10 +401,10 @@ impl<'a> Parser<'a> {
             if let Some(c) = self.ctes.iter_mut().rev().find(|c| c.name == t.name) {
                 let alias = t.alias.unwrap_or_else(|| t.name.clone());
                 return Ok(match &c.body {
-                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone() },
+                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(c.id) },
                     None => {
                         c.used = true;
-                        TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None }
+                        TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None, shared: None }
                     }
                 });
             }
@@ -441,7 +443,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("AS")?;
                 self.expect_sym("(")?;
                 if recursive {
-                    self.ctes.push(Cte { name: name.clone(), cols: cols.clone(), body: None, used: false });
+                    self.ctes.push(Cte { id: 0, name: name.clone(), cols: cols.clone(), body: None, used: false });
                 }
                 let body = self.select();
                 let used = recursive && self.ctes.pop().is_some_and(|c| c.used);
@@ -450,7 +452,9 @@ impl<'a> Parser<'a> {
                 if used && body.union.is_empty() {
                     return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
                 }
-                self.ctes.push(Cte { name, cols, body: Some(body), used });
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.ctes.push(Cte { id, name, cols, body: Some(body), used });
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -519,7 +523,7 @@ impl<'a> Parser<'a> {
         Ok(Select {
             distinct: false,
             items: vec![SelItem::Wild(None)],
-            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None }),
+            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None, shared: None }),
             joins: Vec::new(),
             filter: None,
             group_by: Vec::new(),

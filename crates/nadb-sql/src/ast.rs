@@ -368,6 +368,9 @@ pub struct TableRef {
     pub sub: Option<Box<Select>>,
     /// What the columns of `sub` are called, if not as in it (a view's).
     pub cols: Option<Vec<String>>,
+    /// A WITH name's query: the same number wherever it is named, so a
+    /// statement runs it once (RAND() is one value in both).
+    pub shared: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

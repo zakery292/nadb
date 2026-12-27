@@ -248,7 +248,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let second_step = Select {
         distinct: sel.distinct,
         items: out_items.iter().zip(&items).map(|(e, (_, t))| SelItem::Expr(e.clone(), Some(t.clone()))).collect(),
-        from: Some(TableRef { db: Some(DERIVED_DB.into()), name: TABLE.into(), alias: Some(TABLE.into()), sub: None, cols: None }),
+        from: Some(TableRef { db: Some(DERIVED_DB.into()), name: TABLE.into(), alias: Some(TABLE.into()), sub: None, cols: None, shared: None }),
         joins: Vec::new(),
         filter: None,
         group_by: Vec::new(),

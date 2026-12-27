@@ -868,6 +868,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.starts_with("illegal argument to a regular expression") => (3685, "HY000"),
         _ if d.starts_with("index out of bounds in regular expression search") => (3686, "HY000"),
+        _ if d.starts_with("a capture group has an invalid name") => (3887, "HY000"),
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
         _ if d.starts_with("key column '") => (1072, "42000"),

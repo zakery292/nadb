@@ -14,6 +14,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::jsonfn;
@@ -3038,6 +3039,8 @@ pub fn uses_subquery(sel: &Select) -> bool {
 }
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    // A statement's WITH results live while its outermost SELECT runs.
+    let _scope = CteScope::enter();
     let runner = subquery_runner(cat, rd, s);
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
@@ -3370,6 +3373,35 @@ impl Reader for Derived<'_> {
     }
 }
 
+/// A WITH query's result, for the statement's other places that name it.
+type HeldCte = (Vec<ColDef>, Vec<Vec<Value>>, Option<Arc<Charge>>);
+
+thread_local! {
+    static CTES: std::cell::RefCell<(usize, HashMap<u64, Rc<HeldCte>>)> = std::cell::RefCell::new((0, HashMap::new()));
+}
+
+/// While one is held, WITH results are kept; the outermost lets them go.
+struct CteScope;
+
+impl CteScope {
+    fn enter() -> CteScope {
+        CTES.with(|c| c.borrow_mut().0 += 1);
+        CteScope
+    }
+}
+
+impl Drop for CteScope {
+    fn drop(&mut self) {
+        CTES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.0 -= 1;
+            if c.0 == 0 {
+                c.1.clear();
+            }
+        });
+    }
+}
+
 /// Run each derived table of `sel` once and give back `sel` reading them
 /// as tables, with the reader that holds their rows. A derived table sees
 /// no outer columns (as MySQL without LATERAL).
@@ -3379,6 +3411,14 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
     let mut refs: Vec<&mut TableRef> = out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)).collect();
     for t in refs.iter_mut() {
         let Some(sub) = t.sub.take() else { continue };
+        if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&id).cloned())) {
+            let block = explain::derived(t);
+            t.cols = None;
+            ov.hold(&t.name, held.0.clone(), held.1.iter());
+            explain::holds(&ov.cat, &t.name, block);
+            t.db = Some(DERIVED_DB.to_string());
+            continue;
+        }
         let saved = ctx.modes.clone();
         let block = explain::derived(t);
         let names = t.cols.take();
@@ -3403,6 +3443,13 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             seen.push(l);
         }
         let columns = held_columns(&rs.columns, &rs.rows);
+        if let Some(id) = t.shared {
+            // Named again later in the statement: kept (and charged) for it.
+            if let Some(c) = &rs.charge {
+                c.add(rs.rows.iter().map(|r| row_bytes(r)).sum())?;
+            }
+            CTES.with(|c| c.borrow_mut().1.insert(id, Rc::new((columns.clone(), rs.rows.clone(), rs.charge.clone()))));
+        }
         // (Each row is let go as it is held: never both in full.)
         ov._charges.extend(rs.charge);
         ov.hold(&t.name, columns, rs.rows.into_iter());
@@ -3481,6 +3528,8 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
                     matches!(h.trim(), "char" | "nchar" | "varchar").then(|| a.trim_end_matches(')').trim().parse().ok()).flatten()
                 }
                 SelItem::Expr(Expr::Lit(Lit::Str(t)), _) => Some(t.chars().count()),
+                // (NULL adds no width: review of e97c4fb.)
+                SelItem::Expr(Expr::Lit(Lit::Null), _) => Some(0),
                 _ => None,
             })
             .collect()
@@ -3515,13 +3564,15 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             for mut row in r.rows {
                 // Into the first members' column types, as MySQL (strict:
                 // a CHAR(1) column refuses 'ab', 1406).
-                for ((v, c), w) in row.iter_mut().zip(&first.columns).zip(&width) {
+                // (A computed column too: 1 then n + 0.5 is 1, 2, 3, as MySQL.)
+                for (((v, c), w), d) in row.iter_mut().zip(&first.columns).zip(&width).zip(&defs) {
                     if let (Some(w), Value::Text(t)) = (w, &*v) {
                         if t.chars().count() > *w {
                             return Err(format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1));
                         }
                     }
-                    if let Some(k) = &c.kind {
+                    {
+                        let k = &d.kind;
                         *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row {}", c.name, rows.len() + 1) } else if e.contains("too long") { format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1) } else { format!("column {}: {}", c.name, e) })?;
                     }
                 }
