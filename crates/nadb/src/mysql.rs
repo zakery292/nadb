@@ -986,8 +986,8 @@ impl Conn {
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
-    /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). Run outside any
-    /// open transaction, as MySQL commits around them.
+    /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). An open
+    /// transaction is committed first, as MySQL does.
     fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
         use crate::auth::{lit, native_hash, UserStmt, CREATE_USERS, SYSTEM_DB};
         let st = match st {
@@ -1001,7 +1001,12 @@ impl Conn {
                 return false;
             }
         };
-        let saved = self.sql.tx.take();
+        // MySQL commits an open transaction before an account statement
+        // (review of 1104ecb: it was set aside, then lost when the session
+        // was cut off by the first account it had created).
+        if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
+            return false;
+        }
         let run = |c: &mut Conn, sql: &str| -> Result<J, String> {
             let ans = c.sql.run(SYSTEM_DB, sql);
             let j = parse_json(&ans).ok_or_else(|| "unreadable answer".to_string())?;
@@ -1057,7 +1062,6 @@ impl Conn {
                 run(self, &format!("DELETE FROM users WHERE {}", cond.join(" OR "))).map(|_| ()).map_err(|e| (1105, e))
             }
         })();
-        self.sql.tx = saved;
         match res {
             Ok(()) => {
                 self.ok(0, 0, more, "");
