@@ -99,7 +99,11 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   takes fewer MySQL connections and gives the allocator fewer arenas, so that
   they fit: under 3 GiB, 12 reads at once and 15 connections. It used to
   refuse reads, change leader or stop. With twelve scans running under that
-  limit, inserts took 3 ms (95th percentile).
+  limit, inserts took 3 ms (95th percentile). Before a thread is started for
+  a client, its stack and an eighth of the space must be free; otherwise the
+  request is answered `busy` and nothing is done. Under 1 GiB and one CPU, 40
+  joins at once gave 29 right answers and 11 `busy`; without the check both
+  data nodes stopped.
 
 ## 5. Joining and membership
 

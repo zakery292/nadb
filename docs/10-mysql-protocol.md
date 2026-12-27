@@ -222,6 +222,7 @@ Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
   BY` (the member's place; a bit for each member of a `SET`) and texts
   otherwise. MySQL gives `MIN`/`MAX` of an indexed `ENUM` by place, nadb always
   by text.
+  A `SET` has at most 64 members (1097).
 - Joins without an index build a table of the joined rows in memory and look
   the keys up there. Compared with MySQL over every pair of column types, 163
   of 30,629 joins differ: 106 are an illegal mix of collations (1267) nadb
@@ -258,7 +259,8 @@ Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
   `", "` and `": "`. 
 - `UPDATE a JOIN b ... SET a.x = b.y` and `DELETE a, b FROM a JOIN b ...` (also
   `UPDATE a, b`, `DELETE FROM a USING ...`, LEFT JOIN, derived tables): each row
-  is written once, from the first combination it is in. Different from MySQL: a
+  is written once, from the first combination it is in. Changing the
+  primary key of a table updated under two names is refused (1706), as in MySQL. Different from MySQL: a
   table that is written may also be read in a subquery (MySQL: 1093), and the
   rows of a child table go before their parents'. A column set without its table
   in a join needs UPDATE on every joined table. While an UPDATE or DELETE looks
