@@ -316,6 +316,17 @@ const NUM_FLAG: u16 = 32768;
 
 /// MySQL type of a column from nadb's type name (`int unsigned`,
 /// `decimal(6,2)`, `varchar(20)`, ...); None = a computed value.
+/// A LONGTEXT or LONGBLOB that no table's column gives (REGEXP_REPLACE's
+/// result) goes as LONG_BLOB (251), a column of one as BLOB (252), as
+/// MySQL (P179).
+fn computed_long(t: ColType, table: &str) -> ColType {
+    if table.is_empty() && t.code == 252 && t.len == u32::MAX {
+        ColType { code: 251, ..t }
+    } else {
+        t
+    }
+}
+
 pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
     let bin = |code, len| ColType { code, flags: BINARY_FLAG, decimals: 0, charset: 63, len };
     let num = |code, len, unsigned: bool| ColType { code, flags: BINARY_FLAG | NUM_FLAG | if unsigned { UNSIGNED_FLAG } else { 0 }, decimals: 0, charset: 63, len };
@@ -2829,7 +2840,8 @@ impl Conn {
             .enumerate()
             .map(|(ci, c)| {
                 let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
-                col_type(c.get("type").and_then(|t| t.str()), &sample)
+                let t = col_type(c.get("type").and_then(|t| t.str()), &sample);
+                computed_long(t, c.get("table").and_then(|v| v.str()).unwrap_or(""))
             })
             .collect();
         let mut p = Vec::new();
@@ -3040,6 +3052,9 @@ mod tests {
         assert_eq!(col_type(Some("datetime(3)"), &[]).decimals, 3);
         assert_eq!(col_type(None, &[&J::Num("3".into())]).code, 8);
         assert_eq!(col_type(None, &[&J::Str("3".into())]).code, 253);
+        assert_eq!(computed_long(col_type(Some("longtext"), &[]), "").code, 251);
+        assert_eq!(computed_long(col_type(Some("longtext"), &[]), "t").code, 252);
+        assert_eq!(computed_long(col_type(Some("text"), &[]), "").code, 252);
         assert_eq!(error_code("statement", "duplicate entry 'a' for key 'ue'").0, 1062);
         assert_eq!(mysql_message("duplicate entry 'a' for key 'ue'"), "Duplicate entry 'a' for key 'ue'");
         assert_eq!(error_code("syntax", "x").0, 1064);

@@ -49,6 +49,8 @@ module.exports = [
   { id: 'mysql-no-pad-index-under-pad-collate', kind: 'wrong', sql: /\bWHERE \w+ ?= ?'[^']*' COLLATE utf8mb4_bin\b/,
     when: (d) => d.lengths && d.lengths.nadb > d.lengths.mysql,
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },
+  { id: 'mysql-keeps-first-outer-row-in-nested-with', kind: 'wrong', sql: /\(WITH \w+ AS \(SELECT \w+\.\w+( AS \w+)?\) SELECT \(SELECT /i,
+    reason: 'P178: a WITH query reading the outer row, read again one subquery further in: MySQL keeps the first outer row\'s value for every row (its answer changes with the rows\' order); nadb reads each row\'s' },
   { id: 'mysql-range-checked-before-analyze', part: 'nesting', kind: 'wrong', sql: /\(SELECT SUM\([^]*\bFROM ns2 q1\b[^]*\bq1\.y >= q0\.x\b/,
     when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
     reason: "MySQL's 'Range checked for each record' over KEY (y, x) gives NULL or too little for a correlated range in a SUM subquery until ANALYZE TABLE; nadb's sums were checked by hand" },
