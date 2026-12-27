@@ -1487,10 +1487,12 @@ fn conv(n: &str, from: i128, to: i128) -> Option<String> {
             m
         }
     } else if over {
-        // Unsigned: too large is the maximum. A negative past 2^64 is 0 in
-        // base 10 but the maximum in other bases: what MySQL 8.0 does
-        // (reviews of c2ef7c6 and 4a7b71c, a 200-case matrix).
-        if neg && fb == 10 { 0 } else { u64::MAX }
+        // Unsigned: too large is the maximum. A negative past 2^64 is 0
+        // when its first digit is 0-9 and the maximum when it is a letter,
+        // in any base: measured on MySQL 8.0.45 (reviews of c2ef7c6,
+        // 4a7b71c and a247373, 209 cases), not derived from its source.
+        let letter_first = digits.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+        if neg && !letter_first { 0 } else { u64::MAX }
     } else if neg {
         v.wrapping_neg()
     } else {
