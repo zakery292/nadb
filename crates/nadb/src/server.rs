@@ -26,7 +26,7 @@ use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
 use std::collections::{HashMap, HashSet};
-use nadb_store::{Done, Job, Store};
+use nadb_store::{disk, Done, Job, Store};
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
@@ -136,7 +136,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let members: Vec<(NodeId, NodeKind)> = opts.cluster.iter().map(|m| (m.id, m.kind)).collect();
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
-    std::fs::create_dir_all(&opts.dir).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));

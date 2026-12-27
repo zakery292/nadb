@@ -235,7 +235,7 @@ fn run(name: &str, found: &[u64], n: u64, errors: bool) {
 #[test]
 #[ignore = "fails until the fixes that follow"]
 fn power_cut_store() {
-    run("store", &[], 200, false);
+    run("store", &[0, 71], 200, false);
 }
 
 #[test]

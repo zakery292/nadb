@@ -861,6 +861,10 @@ pub struct Stats {
 impl Store {
     pub fn open(dir: &Path, opts: Options) -> io::Result<Store> {
         disk::create_dir_all(dir)?;
+        disk::sync_parent(dir)?;
+        // After a kill the names here may be in the kernel's memory only: the
+        // MANIFEST must be on the disk before tables it no longer names go.
+        disk::sync_dir(dir)?;
         let mut s = Store {
             dir: dir.to_path_buf(),
             opts,

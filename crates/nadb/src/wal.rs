@@ -120,6 +120,7 @@ impl Wal {
             disk::sync_dir(dir)?;
         }
         let base = load_base(dir)?.unwrap_or((0, 0));
+        sync_if_there(&base_path(dir))?;
         let mut firsts: Vec<Index> = Vec::new();
         for ent in fs::read_dir(&wdir)? {
             let name = ent?.file_name().to_string_lossy().into_owned();
@@ -180,6 +181,14 @@ impl Wal {
             segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             entries.clear();
         }
+        // The node says of all this that it is on its disk. After a kill it may
+        // be in the kernel's memory only, and so may a removal: an old segment
+        // that came back would continue the log.
+        for s in &segs {
+            File::open(&s.path)?.sync_data()?;
+        }
+        disk::sync_dir(&wdir)?;
+        disk::sync_dir(dir)?;
         let active = segs.last().unwrap();
         let mut f = File::open(&active.path)?;
         f.seek(SeekFrom::Start(active.end))?;
@@ -407,6 +416,14 @@ pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
     f.sync_data()
 }
 
+/// A killed process may have left a file in the kernel's memory only.
+fn sync_if_there(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        File::open(path)?.sync_data()?;
+    }
+    Ok(())
+}
+
 fn hard_state_path(dir: &Path) -> PathBuf {
     dir.join("hardstate")
 }
@@ -453,8 +470,14 @@ fn load_slots(dir: &Path) -> io::Result<Option<(u64, HardState)>> {
     }
 }
 
+/// At start: what it gives is on the disk.
 pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
-    Ok(load_slots(dir)?.map(|(_, h)| h))
+    let found = load_slots(dir)?.map(|(_, h)| h);
+    if found.is_some() {
+        sync_if_there(&hard_state_path(dir))?;
+        disk::sync_dir(dir)?;
+    }
+    Ok(found)
 }
 
 pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
