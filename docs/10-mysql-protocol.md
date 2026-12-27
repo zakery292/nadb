@@ -73,6 +73,31 @@ Bootstrap: with no account defined the port is open, as before; the first
 part is stored and shown but not matched against the client address yet
 (every account behaves as `'%'`).
 
+## Grants
+
+`GRANT priv, ... ON {*.* | db.* | db.tbl | tbl} TO acct, ... [WITH GRANT
+OPTION]`, `REVOKE priv, ... ON level FROM acct`, `REVOKE ALL PRIVILEGES,
+GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct]`. Privileges checked:
+SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES,
+CREATE USER, GRANT OPTION; `ALL [PRIVILEGES]` is all but GRANT OPTION.
+Rows of `nadb_system.grants` (db and tbl `*` = every).
+
+Each statement is checked on the protocol thread before it is sent, from
+its parse: SELECT on every table read (joins too), INSERT (+DELETE for
+REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT when
+there is a WHERE), CREATE / DROP / ALTER for DDL; CREATE USER for account
+statements other than changing your own password; GRANT OPTION and the
+privileges themselves to grant or revoke them. Refusals are MySQL's 1142,
+1044 and 1227. `nadb_system` (accounts, grants) is reachable only through
+`*.*` grants. A connection reads its grants at most once a second, so a
+REVOKE takes effect within a second.
+
+Bootstrap: the first account, created on the open port, gets ALL
+PRIVILEGES ON *.* WITH GRANT OPTION. Accounts created before grants
+existed (older builds) keep doing everything until the first GRANT or
+REVOKE, which writes that out for each of them, so nobody is locked out by
+the change. DROP USER removes the account's grants.
+
 ## ALTER TABLE
 
 `crates/nadb-sql/src/alter.rs`. Runs `ADD [COLUMN]` (with `FIRST` / `AFTER`),
@@ -136,10 +161,11 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   `DISTINCT` still compare folded and padded. (Fixed after reviews of
   36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
   `'alice'` too.)
-- Accounts check who may connect, nothing more yet: no grants, so every
-  account can do everything, including reading and writing
-  `nadb_system.users` directly. The internal client port and the HTTP API
-  take no login at all. Grants come next (doc 06).
+- Grants are per table and coarser than MySQL in places: no column
+  privileges, no roles, no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`...; `SHOW`
+  statements and `information_schema` are not filtered by grants (every
+  account sees every table name); `USE db` needs nothing. The internal
+  client port and the HTTP API take no login at all.
 - No TLS.
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,

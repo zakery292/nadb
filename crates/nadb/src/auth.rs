@@ -10,6 +10,13 @@
 pub const SYSTEM_DB: &str = "nadb_system";
 pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user, host))";
 
+/// Grants (doc 06 step 2): one row per account and level; db and tbl are
+/// '*' for "every". Privileges are kept as a comma list of PRIVS names.
+pub const CREATE_GRANTS: &str = "CREATE TABLE IF NOT EXISTS grants (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL, db VARCHAR(64) COLLATE utf8mb4_bin NOT NULL, tbl VARCHAR(64) COLLATE utf8mb4_bin NOT NULL, privs VARCHAR(512) NOT NULL, PRIMARY KEY (user, host, db, tbl))";
+
+/// The privileges nadb checks. ALL [PRIVILEGES] = every one but GRANT OPTION.
+pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", "CREATE USER", "GRANT OPTION"];
+
 /// SHA-1 (FIPS 180-4). MySQL's native password scheme is built on it.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -127,6 +134,12 @@ pub enum UserStmt {
     Drop { users: Vec<(String, String)>, if_exists: bool },
     /// SET PASSWORD [FOR user] = 'pw'; None = the connected user.
     SetPassword { user: Option<(String, String)>, password: String },
+    /// GRANT privs ON level TO accounts [WITH GRANT OPTION]. `db`/`tbl`
+    /// None = the session's database / '*'.
+    Grant { privs: Vec<String>, db: Option<String>, tbl: String, users: Vec<(String, String)> },
+    Revoke { privs: Vec<String>, db: Option<String>, tbl: String, users: Vec<(String, String)> },
+    /// SHOW GRANTS [FOR account]; None = the connected user.
+    ShowGrants(Option<(String, String)>),
 }
 
 struct Scan<'a> {
@@ -197,6 +210,20 @@ impl Scan<'_> {
                 self.i += 1;
             }
             (self.i > st).then(|| String::from_utf8_lossy(&self.s[st..self.i]).into_owned())
+        }
+    }
+    /// A database or table name: quoted, or a bare word that stops at '.'.
+    fn ident(&mut self) -> Option<String> {
+        self.ws();
+        match self.s.get(self.i) {
+            Some(b'`') | Some(b'\'') | Some(b'"') => self.name(),
+            _ => {
+                let st = self.i;
+                while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || matches!(self.s[self.i], b'_' | b'$')) {
+                    self.i += 1;
+                }
+                (self.i > st).then(|| String::from_utf8_lossy(&self.s[st..self.i]).into_owned())
+            }
         }
     }
     fn account(&mut self) -> Option<(String, String)> {
@@ -308,6 +335,164 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
     None
 }
 
+/// `SELECT, INSERT, ALL PRIVILEGES, GRANT OPTION ...` up to ON / FROM.
+fn priv_list(p: &mut Scan) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut found = None;
+        if p.kw("ALL") {
+            p.kw("PRIVILEGES");
+            found = Some(PRIVS.iter().filter(|x| **x != "GRANT OPTION").map(|x| x.to_string()).collect::<Vec<_>>());
+        } else {
+            for name in PRIVS {
+                let at = p.i;
+                if name.split(' ').all(|w| p.kw(w)) {
+                    found = Some(vec![name.to_string()]);
+                    break;
+                }
+                p.i = at;
+            }
+        }
+        let Some(f) = found else {
+            p.ws();
+            let word: String = p.s[p.i..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').map(|c| *c as char).collect();
+            return Err(format!("nadb does not check the {} privilege yet", word.to_ascii_uppercase()));
+        };
+        if p.sym(b'(') {
+            return Err("column privileges are not supported yet".into());
+        }
+        for x in f {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        }
+        if !p.sym(b',') {
+            return Ok(out);
+        }
+    }
+}
+
+/// `*.*`, `db.*`, `db.tbl`, `*` or `tbl`.
+fn level(p: &mut Scan) -> Option<(Option<String>, String)> {
+    p.kw("TABLE");
+    let star = |p: &mut Scan| if p.sym(b'*') { Some("*".to_string()) } else { p.ident() };
+    let a = star(p)?;
+    if p.sym(b'.') {
+        let b = star(p)?;
+        return Some((Some(a), b));
+    }
+    Some((None, a))
+}
+
+fn accounts(p: &mut Scan) -> Option<Vec<(String, String)>> {
+    let mut v = vec![p.account()?];
+    while p.sym(b',') {
+        v.push(p.account()?);
+    }
+    Some(v)
+}
+
+/// GRANT / REVOKE / SHOW GRANTS; None when `sql` is none of them.
+pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
+    let mut p = Scan { s: sql.as_bytes(), i: 0 };
+    if p.kw("SHOW") {
+        if !p.kw("GRANTS") {
+            return None;
+        }
+        let who = if p.kw("FOR") {
+            if p.kw("CURRENT_USER") {
+                let _ = p.sym(b'(') && p.sym(b')');
+                None
+            } else {
+                match p.account() {
+                    Some(a) => Some(a),
+                    None => return Some(Err("SHOW GRANTS FOR: expected an account".into())),
+                }
+            }
+        } else {
+            None
+        };
+        if !p.end() {
+            return Some(Err("SHOW GRANTS: unexpected text".into()));
+        }
+        return Some(Ok(UserStmt::ShowGrants(who)));
+    }
+    let grant = if p.kw("GRANT") {
+        true
+    } else if p.kw("REVOKE") {
+        false
+    } else {
+        return None;
+    };
+    let mut privs = match priv_list(&mut p) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    // REVOKE ALL PRIVILEGES, GRANT OPTION FROM u: every level.
+    if !grant && !p.kw("ON") {
+        if !p.kw("FROM") {
+            return Some(Err("REVOKE: expected ON or FROM".into()));
+        }
+        let Some(users) = accounts(&mut p) else { return Some(Err("REVOKE: expected an account".into())) };
+        if !p.end() {
+            return Some(Err("REVOKE: unexpected text".into()));
+        }
+        return Some(Ok(UserStmt::Revoke { privs, db: Some("\u{0}all".into()), tbl: "*".into(), users }));
+    }
+    if grant && !p.kw("ON") {
+        return Some(Err("nadb does not run GRANT of roles or PROXY yet".into()));
+    }
+    let Some((db, tbl)) = level(&mut p) else { return Some(Err("expected a level: *.*, db.*, db.table".into())) };
+    if !(if grant { p.kw("TO") } else { p.kw("FROM") }) {
+        return Some(Err(format!("{}: expected {}", if grant { "GRANT" } else { "REVOKE" }, if grant { "TO" } else { "FROM" })));
+    }
+    let Some(users) = accounts(&mut p) else { return Some(Err("expected an account".into())) };
+    if grant && p.kw("WITH") {
+        if !(p.kw("GRANT") && p.kw("OPTION")) {
+            return Some(Err("nadb does not run GRANT ... WITH options other than GRANT OPTION yet".into()));
+        }
+        if !privs.iter().any(|x| x == "GRANT OPTION") {
+            privs.push("GRANT OPTION".into());
+        }
+    }
+    if !p.end() {
+        return Some(Err("unexpected text after the accounts (IDENTIFIED BY in GRANT is not supported: use CREATE USER)".into()));
+    }
+    if privs.iter().any(|x| x == "CREATE USER") && !(db.as_deref() == Some("*") && tbl == "*") {
+        return Some(Err("Illegal GRANT/REVOKE command: CREATE USER is a global privilege (ON *.*)".into()));
+    }
+    if db.as_deref() == Some("*") && tbl != "*" {
+        return Some(Err("expected *.* (a table needs its database)".into()));
+    }
+    Some(Ok(if grant { UserStmt::Grant { privs, db, tbl, users } } else { UserStmt::Revoke { privs, db, tbl, users } }))
+}
+
+/// A grant row: (db, tbl, privileges).
+pub type GrantRow = (String, String, Vec<String>);
+
+/// Whether `rows` give `privilege` on db.tbl (tbl None = the database
+/// itself, as CREATE checks it).
+pub fn allows(rows: &[GrantRow], privilege: &str, db: &str, tbl: Option<&str>) -> bool {
+    rows.iter().any(|(d, t, p)| (d == "*" || d == db) && (t == "*" || Some(t.as_str()) == tbl) && p.iter().any(|x| x == privilege))
+}
+
+/// The GRANT statements SHOW GRANTS answers for an account's rows.
+pub fn show(user: &str, host: &str, rows: &[GrantRow]) -> Vec<String> {
+    let q = |s: &str| if s == "*" { "*".to_string() } else { format!("`{}`", s.replace('`', "``")) };
+    let mut out = Vec::new();
+    if !rows.iter().any(|(d, t, _)| d == "*" && t == "*") {
+        out.push(format!("GRANT USAGE ON *.* TO `{}`@`{}`", user, host));
+    }
+    for (d, t, p) in rows {
+        let grant_opt = p.iter().any(|x| x == "GRANT OPTION");
+        let rest: Vec<&str> = p.iter().map(|x| x.as_str()).filter(|x| *x != "GRANT OPTION").collect();
+        let all = PRIVS.iter().filter(|x| **x != "GRANT OPTION" && (**x != "CREATE USER" || d == "*")).all(|x| rest.contains(x));
+        let list = if all { "ALL PRIVILEGES".to_string() } else if rest.is_empty() { "USAGE".to_string() } else { rest.join(", ") };
+        out.push(format!("GRANT {} ON {}.{} TO `{}`@`{}`{}", list, q(d), q(t), user, host, if grant_opt { " WITH GRANT OPTION" } else { "" }));
+    }
+    out
+}
+
 /// A string literal for SQL sent to the cluster.
 pub fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
@@ -353,6 +538,23 @@ mod tests {
         assert!(matches!(parse("ALTER USER a IDENTIFIED WITH auth_socket BY 'x'"), Some(Err(_))));
         assert!(matches!(parse("ALTER USER a IDENTIFIED WITH mysql_native_password BY 'x'"), Some(Ok(UserStmt::Alter { .. }))));
         assert_eq!(parse("CREATE TABLE t (a INT)"), None);
+        assert_eq!(
+            parse_grant("GRANT SELECT, insert ON app.* TO 'bob'@'%', carol WITH GRANT OPTION"),
+            Some(Ok(UserStmt::Grant { privs: vec!["SELECT".into(), "INSERT".into(), "GRANT OPTION".into()], db: Some("app".into()), tbl: "*".into(), users: vec![("bob".into(), "%".into()), ("carol".into(), "%".into())] }))
+        );
+        assert!(matches!(parse_grant("GRANT ALL PRIVILEGES ON *.* TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 1));
+        assert!(matches!(parse_grant("GRANT CREATE USER ON app.* TO a"), Some(Err(_))));
+        assert!(matches!(parse_grant("GRANT SELECT (c) ON t TO a"), Some(Err(_))));
+        assert!(matches!(parse_grant("GRANT EXECUTE ON *.* TO a"), Some(Err(_))));
+        assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));
+        assert_eq!(parse_grant("SHOW GRANTS FOR 'a'@'%'"), Some(Ok(UserStmt::ShowGrants(Some(("a".into(), "%".into()))))));
+        assert_eq!(parse_grant("SHOW TABLES"), None);
+        assert!(matches!(parse_grant("GRANT SELECT ON app.t TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), ref tbl, .. })) if d == "app" && tbl == "t"));
+        assert!(matches!(parse_grant("GRANT SELECT ON `my.db`.`t` TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), .. })) if d == "my.db"));
+        assert!(matches!(parse_grant("GRANT SELECT ON t TO bob"), Some(Ok(UserStmt::Grant { db: None, ref tbl, .. })) if tbl == "t"));
+        let rows: Vec<GrantRow> = vec![("app".into(), "*".into(), vec!["SELECT".into()]), ("x".into(), "t".into(), vec!["INSERT".into()])];
+        assert!(allows(&rows, "SELECT", "app", Some("any")) && !allows(&rows, "INSERT", "app", Some("any")));
+        assert!(allows(&rows, "INSERT", "x", Some("t")) && !allows(&rows, "INSERT", "x", Some("u")) && !allows(&rows, "SELECT", "nadb_system", Some("users")));
         assert_eq!(parse("SET autocommit = 0"), None);
     }
 }

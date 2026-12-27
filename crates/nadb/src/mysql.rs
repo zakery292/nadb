@@ -741,6 +741,9 @@ struct Conn {
     open_login: bool,
     /// Close after answering (the login no longer holds).
     closing: bool,
+    /// This account's grant rows and when they were read (None inside:
+    /// no grants table yet, so every account may do everything).
+    grants: Option<(std::time::Instant, Option<Vec<crate::auth::GrantRow>>)>,
     id: u32,
     last_insert_id: u64,
     in_tx: bool,
@@ -828,6 +831,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     host: "%".into(),
                     open_login: false,
                     closing: false,
+                    grants: None,
                     id,
                     last_insert_id: 0,
                     in_tx: false,
@@ -987,10 +991,156 @@ impl Conn {
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
+    /// An account's grant rows; None when there is no grants table yet.
+    fn grants_table_rows(&mut self, user: &str, host: &str) -> Result<Option<Vec<crate::auth::GrantRow>>, (u16, String)> {
+        use crate::auth::lit;
+        let ans = self.sql.run(crate::auth::SYSTEM_DB, &format!("SELECT db, tbl, privs FROM grants WHERE user = {} AND host = {}", lit(user), lit(host)));
+        let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
+        if j.get("ok") != Some(&J::Bool(true)) {
+            let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
+            if detail.contains("does not exist") || detail.contains("no_table") {
+                return Ok(None);
+            }
+            return Err((1105, format!("grants cannot be read now ({})", detail)));
+        }
+        let mut out = Vec::new();
+        if let Some(J::Arr(rows)) = j.get("rows") {
+            for r in rows {
+                if let J::Arr(c) = r {
+                    let t = |k: usize| c.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
+                    out.push((t(0), t(1), t(2).split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn rows_for(&mut self, user: &str, host: &str) -> Result<Vec<crate::auth::GrantRow>, (u16, String)> {
+        Ok(self.grants_table_rows(user, host)?.unwrap_or_default())
+    }
+
+    /// The first GRANT or REVOKE creates the grants table. Accounts made
+    /// before it existed could do everything; they keep that, written out,
+    /// so nobody is locked out by the change.
+    fn ensure_grants(&mut self, existing: &[(String, String, String)]) -> Result<(), (u16, String)> {
+        use crate::auth::{lit, CREATE_GRANTS, PRIVS, SYSTEM_DB};
+        if self.grants_table_rows("", "")?.is_some() {
+            return Ok(());
+        }
+        let mut run = |sql: &str| -> Result<(), (u16, String)> {
+            let ans = self.sql.run(SYSTEM_DB, sql);
+            if ans.contains("\"ok\":true") { Ok(()) } else { Err((1105, ans)) }
+        };
+        run(CREATE_GRANTS)?;
+        for (u, h, _) in existing {
+            run(&format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, '*', '*', {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(u), lit(h), lit(&PRIVS.join(","))))?;
+        }
+        Ok(())
+    }
+
+    /// The connected account's grants, read at most once a second (a
+    /// REVOKE takes effect within that). None = unrestricted: logged in
+    /// with no accounts defined, or no grants table yet.
+    fn my_grants(&mut self) -> Result<Option<Vec<crate::auth::GrantRow>>, (u16, String)> {
+        if self.open_login {
+            return Ok(None);
+        }
+        if let Some((at, g)) = &self.grants {
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return Ok(g.clone());
+            }
+        }
+        let (u, h) = (self.user.clone(), self.host.clone());
+        let g = self.grants_table_rows(&u, &h)?;
+        self.grants = Some((std::time::Instant::now(), g.clone()));
+        Ok(g)
+    }
+
+    /// `privilege` on db.tbl (tbl None: the database level; db "*": global).
+    fn need(&mut self, privilege: &str, db: &str, tbl: Option<&str>) -> Result<(), (u16, String)> {
+        let Some(rows) = self.my_grants()? else { return Ok(()) };
+        if crate::auth::allows(&rows, privilege, db, tbl) {
+            return Ok(());
+        }
+        let who = format!("'{}'@'{}'", self.user, self.host);
+        Err(match tbl {
+            Some(t) => (1142, format!("{} command denied to user {} for table '{}'", privilege, who, t)),
+            None if db != "*" => (1044, format!("Access denied for user {} to database '{}'", who, db)),
+            None => (1227, format!("Access denied; you need (at least one of) the {} privilege(s) for this operation", privilege)),
+        })
+    }
+
+    /// What a statement needs (doc 06): checked before it is sent.
+    fn check_stmt(&mut self, st: &nadb_sql::ast::Stmt) -> Result<(), (u16, String)> {
+        use nadb_sql::ast::Stmt;
+        let cur = self.db.clone();
+        let split = |n: &str| match n.split_once('.') {
+            Some((d, t)) => (d.to_string(), t.to_string()),
+            None => (cur.clone(), n.to_string()),
+        };
+        let of = |t: &nadb_sql::ast::TableRef| (t.db.clone().unwrap_or_else(|| cur.clone()), t.name.clone());
+        let mut needs: Vec<(&str, String, Option<String>)> = Vec::new();
+        match st {
+            Stmt::Select(sel) => {
+                for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+                    let (d, n) = of(t);
+                    // information_schema: readable by every account (it is
+                    // not filtered per grant yet: docs/10).
+                    if !d.eq_ignore_ascii_case("information_schema") {
+                        needs.push(("SELECT", d, Some(n)));
+                    }
+                }
+            }
+            Stmt::Insert(i) => {
+                let (d, n) = split(&i.table);
+                needs.push(("INSERT", d.clone(), Some(n.clone())));
+                if i.replace {
+                    needs.push(("DELETE", d.clone(), Some(n.clone())));
+                }
+                if !i.on_duplicate.is_empty() {
+                    needs.push(("UPDATE", d, Some(n)));
+                }
+            }
+            Stmt::Update(u) => {
+                let (d, n) = of(&u.table);
+                needs.push(("UPDATE", d.clone(), Some(n.clone())));
+                if u.filter.is_some() {
+                    needs.push(("SELECT", d, Some(n)));
+                }
+            }
+            Stmt::Delete(x) => {
+                let (d, n) = of(&x.table);
+                needs.push(("DELETE", d.clone(), Some(n.clone())));
+                if x.filter.is_some() {
+                    needs.push(("SELECT", d, Some(n)));
+                }
+            }
+            Stmt::CreateTable(ct) => {
+                let (d, n) = split(&ct.name);
+                needs.push(("CREATE", d, Some(n)));
+            }
+            Stmt::DropTable { names, .. } => {
+                for x in names {
+                    let (d, n) = split(x);
+                    needs.push(("DROP", d, Some(n)));
+                }
+            }
+            Stmt::AlterTable(a) => {
+                let (d, n) = split(&a.name);
+                needs.push(("ALTER", d, Some(n)));
+            }
+            _ => {}
+        }
+        for (p, d, t) in needs {
+            self.need(p, &d, t.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). An open
     /// transaction is committed first, as MySQL does.
     fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
-        use crate::auth::{lit, native_hash, UserStmt, CREATE_USERS, SYSTEM_DB};
+        use crate::auth::{lit, native_hash, UserStmt, CREATE_GRANTS, CREATE_USERS, PRIVS, SYSTEM_DB};
         let st = match st {
             Ok(s) => s,
             Err(e) => {
@@ -1019,15 +1169,108 @@ impl Conn {
         };
         let changed = |j: &J| j.get("matched").or_else(|| j.get("affected")).map(|v| v.u64()).unwrap_or(0);
         let failed = |op: &str, u: &str, h: &str| format!("Operation {} failed for '{}'@'{}'", op, u, h);
+        let me = (self.user.clone(), self.host.clone());
+        let mut answer: Option<String> = None;
         let res: Result<(), (u16, String)> = (|| match &st {
             UserStmt::Create { user, host, password, if_not_exists } => {
+                self.need("CREATE USER", "*", None)?;
+                let first = self.accounts().map_err(|e| (1105, e))?.is_none();
                 run(self, CREATE_USERS).map_err(|e| (1105, e))?;
                 let sql = format!("INSERT INTO users (user, host, plugin, auth_string) VALUES ({}, {}, 'mysql_native_password', {})", lit(user), lit(host), lit(&native_hash(password)));
                 match run(self, &sql) {
-                    Ok(_) => Ok(()),
-                    Err(e) if e.to_lowercase().contains("duplicate") => if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
-                    Err(e) => Err((1105, e)),
+                    Ok(_) => {}
+                    Err(e) if e.to_lowercase().contains("duplicate") => return if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
+                    Err(e) => return Err((1105, e)),
                 }
+                // The first account administers the rest: everything, with
+                // the right to grant it.
+                if first {
+                    run(self, CREATE_GRANTS).map_err(|e| (1105, e))?;
+                    let all = PRIVS.join(",");
+                    run(self, &format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, '*', '*', {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(user), lit(host), lit(&all))).map_err(|e| (1105, e))?;
+                }
+                Ok(())
+            }
+            UserStmt::Alter { user, host, .. } if (user, host) != (&me.0, &me.1) && self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
+            UserStmt::SetPassword { user: Some((u, h)), .. } if (u, h) != (&me.0, &me.1) && self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
+            UserStmt::Drop { .. } if self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
+            UserStmt::Grant { privs, db, tbl, users } => {
+                let db = db.clone().unwrap_or_else(|| self.db.clone());
+                let t = (tbl != "*").then_some(tbl.as_str());
+                self.need("GRANT OPTION", &db, t)?;
+                for p in privs {
+                    self.need(p, &db, t)?;
+                }
+                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
+                for (u, h) in users {
+                    if !existing.iter().any(|(eu, eh, _)| eu == u && eh == h) {
+                        return Err((1133, format!("Can't find any matching row in the user table for '{}'@'{}'", u, h)));
+                    }
+                }
+                self.ensure_grants(&existing)?;
+                for (u, h) in users {
+                    let mut have = self.rows_for(u, h)?.into_iter().find(|(d, tt, _)| *d == db && tt == tbl).map(|(_, _, p)| p).unwrap_or_default();
+                    for p in privs {
+                        if !have.contains(p) {
+                            have.push(p.clone());
+                        }
+                    }
+                    run(self, &format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, {}, {}, {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(u), lit(h), lit(&db), lit(tbl), lit(&have.join(",")))).map_err(|e| (1105, e))?;
+                }
+                self.grants = None;
+                Ok(())
+            }
+            UserStmt::Revoke { privs, db, tbl, users } => {
+                let all_levels = db.as_deref() == Some("\u{0}all");
+                let db = if all_levels { "*".to_string() } else { db.clone().unwrap_or_else(|| self.db.clone()) };
+                let t = (tbl != "*").then_some(tbl.as_str());
+                if all_levels {
+                    self.need("CREATE USER", "*", None)?;
+                } else {
+                    self.need("GRANT OPTION", &db, t)?;
+                    for p in privs {
+                        self.need(p, &db, t)?;
+                    }
+                }
+                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
+                self.ensure_grants(&existing)?;
+                for (u, h) in users {
+                    if all_levels {
+                        run(self, &format!("DELETE FROM grants WHERE user = {} AND host = {}", lit(u), lit(h))).map_err(|e| (1105, e))?;
+                        continue;
+                    }
+                    let Some(mut have) = self.rows_for(u, h)?.into_iter().find(|(d, tt, _)| *d == db && tt == tbl).map(|(_, _, p)| p) else {
+                        return Err((1141, format!("There is no such grant defined for user '{}' on host '{}'", u, h)));
+                    };
+                    have.retain(|p| !privs.contains(p));
+                    let sql = if have.is_empty() {
+                        format!("DELETE FROM grants WHERE user = {} AND host = {} AND db = {} AND tbl = {}", lit(u), lit(h), lit(&db), lit(tbl))
+                    } else {
+                        format!("UPDATE grants SET privs = {} WHERE user = {} AND host = {} AND db = {} AND tbl = {}", lit(&have.join(",")), lit(u), lit(h), lit(&db), lit(tbl))
+                    };
+                    run(self, &sql).map_err(|e| (1105, e))?;
+                }
+                self.grants = None;
+                Ok(())
+            }
+            UserStmt::ShowGrants(who) => {
+                let (u, h) = who.clone().unwrap_or_else(|| me.clone());
+                if (&u, &h) != (&me.0, &me.1) {
+                    self.need("SELECT", SYSTEM_DB, Some("grants"))?;
+                }
+                let rows = match self.grants_table_rows(&u, &h)? {
+                    Some(r) => r,
+                    None => vec![("*".into(), "*".into(), PRIVS.iter().map(|p| p.to_string()).collect())],
+                };
+                let lines = crate::auth::show(&u, &h, &rows);
+                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                answer = Some(format!(
+                    "{{\"ok\":true,\"columns\":[{{\"name\":\"Grants for {}@{}\",\"table\":\"\",\"type\":null}}],\"rows\":[{}],\"count\":{}}}",
+                    esc(&u), esc(&h),
+                    lines.iter().map(|l| format!("[\"{}\"]", esc(l))).collect::<Vec<_>>().join(","),
+                    lines.len()
+                ));
+                Ok(())
             }
             UserStmt::Alter { user, host, password, if_exists } => {
                 let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(user), lit(host));
@@ -1060,16 +1303,26 @@ impl Conn {
                 if existing.is_empty() {
                     return Ok(());
                 }
-                run(self, &format!("DELETE FROM users WHERE {}", cond.join(" OR "))).map(|_| ()).map_err(|e| (1105, e))
+                run(self, &format!("DELETE FROM users WHERE {}", cond.join(" OR "))).map_err(|e| (1105, e))?;
+                // Their grants go with them.
+                match run(self, &format!("DELETE FROM grants WHERE {}", cond.join(" OR "))) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.contains("does not exist") => Ok(()),
+                    Err(e) => Err((1105, e)),
+                }
             }
         })();
         match res {
             Ok(()) => {
+                if let Some(json) = answer {
+                    return self.answer(&json, false, more, false);
+                }
                 self.ok(0, 0, more, "");
                 true
             }
             Err((code, msg)) => {
-                self.err(code, "HY000", &msg);
+                let state = if matches!(code, 1142 | 1044 | 1227) { "42000" } else { "HY000" };
+                self.err(code, state, &msg);
                 false
             }
         }
@@ -1224,11 +1477,17 @@ impl Conn {
                 }
             }
         }
-        if let Some(st) = crate::auth::parse(sql) {
+        if let Some(st) = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql)) {
             return self.account_stmt(st, more);
         }
         let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
         use nadb_sql::ast::Stmt;
+        if let Ok(Some(st)) = &parsed {
+            if let Err((code, msg)) = self.check_stmt(st) {
+                self.err(code, "42000", &msg);
+                return false;
+            }
+        }
         match &parsed {
             Ok(Some(Stmt::Use(db))) => {
                 self.db = db.clone();
