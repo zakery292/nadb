@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::ast::{Expr, Lit};
-use crate::value::{Kind, fold, parse_number, TextMode, Value};
+use crate::value::{Kind, fold, fold_cmp, parse_number, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
@@ -215,11 +215,11 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
         let t = |s: &'_ str| if pad { s.trim_end_matches(' ').len() } else { s.len() };
         return Some(x[..t(x)].cmp(&y[..t(y)]));
     }
-    let (x, y) = (a.to_text()?, b.to_text()?);
-    let pad = |s: &str, p: bool| if p { s.trim_end_matches(' ').to_string() } else { s.to_string() };
+    let (x, y) = (text_of(a)?, text_of(b)?);
+    let end = |s: &'_ str, p: bool| if p { s.trim_end_matches(' ').len() } else { s.len() };
     Some(match mode {
-        TextMode::Exact { pad: p } => pad(&x, p).cmp(&pad(&y, p)),
-        TextMode::Folded { pad: p } => fold(&pad(&x, p)).cmp(&fold(&pad(&y, p))),
+        TextMode::Exact { pad: p } => x[..end(&x, p)].cmp(&y[..end(&y, p)]),
+        TextMode::Folded { pad: p } => fold_cmp(&x[..end(&x, p)], &y[..end(&y, p)]),
     })
 }
 
@@ -355,8 +355,16 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     if is_numeric(a) || is_numeric(b) {
         return as_float(a)?.partial_cmp(&as_float(b)?);
     }
-    let (x, y) = (a.to_text()?, b.to_text()?);
-    Some(fold(x.trim_end_matches(' ')).cmp(&fold(y.trim_end_matches(' '))))
+    let (x, y) = (text_of(a)?, text_of(b)?);
+    Some(fold_cmp(x.trim_end_matches(' '), y.trim_end_matches(' ')))
+}
+
+/// `to_text` without a copy of a text.
+fn text_of(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match v {
+        Value::Text(t) => Some(t.as_str().into()),
+        v => v.to_text().map(Into::into),
+    }
 }
 
 fn divides(op: &str, a: &Value, b: &Value) -> bool {

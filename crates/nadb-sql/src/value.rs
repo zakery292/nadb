@@ -480,39 +480,73 @@ impl Value {
     }
 }
 
+/// A character without its case and accent (Latin ranges): up to three.
+fn fold_char(ch: char) -> ([char; 3], usize) {
+    let one = |c: char| ([c, '\0', '\0'], 1);
+    if ch.is_ascii() {
+        return one(ch.to_ascii_lowercase());
+    }
+    one(match ch {
+        'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => 'a',
+        'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
+        'Ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
+        'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ī' | 'ī' | 'Į' | 'į' | 'İ' => 'i',
+        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ő' | 'ő' => 'o',
+        'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű' => 'u',
+        'Ý' | 'ý' | 'ÿ' => 'y',
+        'Ś' | 'ś' | 'Š' | 'š' => 's',
+        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
+        'Ł' | 'ł' => 'l',
+        'Ř' | 'ř' => 'r',
+        'Ť' | 'ť' => 't',
+        'ß' => return (['s', 's', '\0'], 2),
+        c => {
+            let (mut to, mut n) = (['\0'; 3], 0);
+            for l in c.to_lowercase() {
+                to[n] = l;
+                n += 1;
+            }
+            return (to, n);
+        }
+    })
+}
+
 /// Case folding plus removal of accents (Latin ranges), for `folded` text.
 pub fn fold(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for ch in s.chars() {
-        let base = match ch {
-            'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => 'a',
-            'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
-            'Ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
-            'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
-            'Ì'..='Ï' | 'ì'..='ï' | 'Ī' | 'ī' | 'Į' | 'į' | 'İ' => 'i',
-            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
-            'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ő' | 'ő' => 'o',
-            'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű' => 'u',
-            'Ý' | 'ý' | 'ÿ' => 'y',
-            'Ś' | 'ś' | 'Š' | 'š' => 's',
-            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
-            'Ł' | 'ł' => 'l',
-            'Ř' | 'ř' => 'r',
-            'Ť' | 'ť' => 't',
-            'ß' => {
-                o.push_str("ss");
-                continue;
-            }
-            c => {
-                for l in c.to_lowercase() {
-                    o.push(l);
-                }
-                continue;
-            }
-        };
-        o.push(base);
+        let (to, n) = fold_char(ch);
+        o.extend(&to[..n]);
     }
     o
+}
+
+/// The order of `fold(a)` and `fold(b)`, without making them: only as far as
+/// they are the same is read (sorting eight texts of 4 MiB took 24 s: P201).
+pub fn fold_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let mut at = x.chunks(64).zip(y.chunks(64)).take_while(|(x, y)| x == y).count() * 64;
+    at = at.min(x.len()).min(y.len());
+    while at < x.len() && at < y.len() && (x[at] == y[at] || x[at].is_ascii() && y[at].is_ascii()) {
+        let o = x[at].to_ascii_lowercase().cmp(&y[at].to_ascii_lowercase());
+        // (Next to a longer character this may be the middle of one: below.)
+        if o.is_ne() {
+            break;
+        }
+        at += 1;
+    }
+    while !a.is_char_boundary(at) || !b.is_char_boundary(at) {
+        at -= 1;
+    }
+    fn folded(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().flat_map(|c| {
+            let (to, n) = fold_char(c);
+            to.into_iter().take(n)
+        })
+    }
+    folded(&a[at..]).cmp(folded(&b[at..]))
 }
 
 fn push_escaped(out: &mut Vec<u8>, b: &[u8]) {
@@ -807,6 +841,22 @@ pub fn row_decode_into(b: &[u8], ncols: usize, need: Option<&[bool]>, vals: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_order_without_folding() {
+        let parts = ["a", "A", "b", " ", "é", "E", "ß", "s", "SS", "İ", "i", "日", "本", "~", "Å", "z", "\u{1F600}", "x".repeat(70).leak(), "X".repeat(64).leak()];
+        let mut seed = 3u64;
+        let mut r = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..200_000 {
+            let start: String = (0..r(3)).map(|_| parts[r(parts.len())]).collect();
+            let mut text = || start.clone() + &(0..r(4)).map(|_| parts[r(parts.len())]).collect::<String>();
+            let (a, b) = (text(), text());
+            assert_eq!(fold_cmp(&a, &b), fold(&a).cmp(&fold(&b)), "{:?} {:?}", a, b);
+        }
+    }
 
     fn key(v: &Value, k: &Kind) -> Vec<u8> {
         let mut o = Vec::new();
