@@ -1973,4 +1973,21 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     fn r_ok(db: &Mem, sql: &str) -> Vec<String> {
         rows(db, sql).into_iter().map(|r| r.join(",")).collect()
     }
+
+    /// ROADMAP M3.7: a recursive WITH query's computed text column is as
+    /// wide as its first member's (CONCAT of constants), as MySQL.
+    #[test]
+    fn recursive_computed_width() {
+        let db = Mem::default();
+        let sel = |sql: &str| {
+            let Stmt::Select(s) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            crate::query::select(&s, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).map(|rs| rs.rows.into_iter().map(|r| r[0].to_text().unwrap_or_default()).collect::<Vec<_>>())
+        };
+        let e = sel("WITH RECURSIVE c(n) AS (SELECT CONCAT('a', 'b') UNION ALL SELECT CONCAT(n, 'c') FROM c WHERE LENGTH(n) < 5) SELECT n FROM c").unwrap_err();
+        assert_eq!(e, "Data too long for column 'n' at row 1");
+        assert_eq!(sel("WITH RECURSIVE c(n) AS (SELECT CONCAT('a', REPEAT(' ', 4)) UNION ALL SELECT CONCAT(TRIM(n), 'b') FROM c WHERE LENGTH(TRIM(n)) < 5) SELECT TRIM(n) FROM c").unwrap(), vec!["a", "ab", "abb", "abbb", "abbbb"]);
+        assert!(sel("WITH RECURSIVE c(n) AS (SELECT CONCAT_WS('-', 'a', 1) UNION ALL SELECT CONCAT(n, 'x') FROM c WHERE LENGTH(n) < 4) SELECT n FROM c").unwrap_err().contains("at row 1"));
+        assert!(sel("WITH RECURSIVE c(n) AS (SELECT LPAD('a', 6, '.') UNION ALL SELECT CONCAT('b', n) FROM c WHERE n LIKE '.%') SELECT n FROM c").unwrap_err().contains("at row 1"));
+        assert_eq!(sel("WITH RECURSIVE c(n) AS (SELECT UPPER(CONCAT('a', NULL, 'bcd')) UNION ALL SELECT SUBSTRING(n, 2) FROM c WHERE LENGTH(n) > 1) SELECT COUNT(*) FROM c").unwrap(), vec!["1"]);
+    }
 }

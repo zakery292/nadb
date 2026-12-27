@@ -3633,6 +3633,43 @@ const CTE_MAX_DEPTH: usize = 1000;
 /// WITH RECURSIVE: the members that do not read the query itself first
 /// (they give the first rows), then the ones that do, run again on the
 /// rows the last round gave until a round gives none.
+/// The width MySQL gives a text made of constants, CASTs and the text
+/// functions over them (CONCAT adds, REPEAT multiplies, LPAD is its length,
+/// UPPER keeps its argument's); None when it is not known here (a column).
+/// A recursive WITH query's columns are as wide as its first members.
+fn text_width(e: &Expr) -> Option<usize> {
+    let lit_n = |e: Option<&Expr>| match e {
+        Some(Expr::Lit(Lit::Num(n))) => n.parse::<usize>().ok(),
+        _ => None,
+    };
+    match e {
+        Expr::Cast { ty, .. } => {
+            let (h, a) = ty.split_once('(').unwrap_or((ty, ""));
+            matches!(h.trim(), "char" | "nchar" | "varchar").then(|| a.trim_end_matches(')').trim().parse().ok()).flatten()
+        }
+        Expr::Lit(Lit::Str(t)) => Some(t.chars().count()),
+        // (NULL adds no width: review of e97c4fb.)
+        Expr::Lit(Lit::Null) => Some(0),
+        Expr::Lit(Lit::Num(n)) => Some(n.chars().count()),
+        Expr::Func(n, a) => match n.as_str() {
+            "concat" => a.iter().map(text_width).sum(),
+            "concat_ws" => {
+                let sep = text_width(a.first()?)?;
+                let rest: usize = a[1..].iter().map(text_width).sum::<Option<usize>>()?;
+                Some(rest + sep * a.len().saturating_sub(2))
+            }
+            "repeat" => Some(text_width(a.first()?)? * lit_n(a.get(1))?),
+            "lpad" | "rpad" => lit_n(a.get(1)),
+            "left" | "right" => Some(text_width(a.first()?)?.min(lit_n(a.get(1))?)),
+            "upper" | "lower" | "ucase" | "lcase" | "trim" | "ltrim" | "rtrim" | "reverse" | "substring" | "substr" | "mid" => text_width(a.first()?),
+            "coalesce" | "ifnull" => a.iter().map(text_width).try_fold(0, |m, w| w.map(|w| m.max(w))),
+            "if" => a.iter().skip(1).map(text_width).try_fold(0, |m, w| w.map(|w| m.max(w))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let shown = own.trim_start_matches(crate::parser::CTE_SELF).to_string();
     let reads = |m: &Select| recursive_self(&Select { union: Vec::new(), ..m.clone() }).is_some();
@@ -3665,19 +3702,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
         if m.items.iter().any(|i| !matches!(i, SelItem::Expr(..))) || m.items.len() != n {
             return vec![None; n];
         }
-        m.items
-            .iter()
-            .map(|i| match i {
-                SelItem::Expr(Expr::Cast { ty, .. }, _) => {
-                    let (h, a) = ty.split_once('(').unwrap_or((ty, ""));
-                    matches!(h.trim(), "char" | "nchar" | "varchar").then(|| a.trim_end_matches(')').trim().parse().ok()).flatten()
-                }
-                SelItem::Expr(Expr::Lit(Lit::Str(t)), _) => Some(t.chars().count()),
-                // (NULL adds no width: review of e97c4fb.)
-                SelItem::Expr(Expr::Lit(Lit::Null), _) => Some(0),
-                _ => None,
-            })
-            .collect()
+        m.items.iter().map(|i| if let SelItem::Expr(e, _) = i { text_width(e) } else { None }).collect()
     };
     // The widest of the first members (review of 06912ca: 'a' UNION ALL
     // 'long' is 4 wide); one of unknown width leaves it unknown.
