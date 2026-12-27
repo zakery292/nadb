@@ -582,7 +582,7 @@ pub fn expr_text(e: &Expr) -> String {
 
 /// The date type of a computed value, None for any other: a client turns
 /// a DATETIME into its own dates, and must not get a text for one.
-fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     let of = |e: &Expr| date_kind(e, sources);
     let digits = |e: Option<&Expr>| match e {
         Some(Expr::Lit(Lit::Num(n))) => n.parse().unwrap_or(0u8).min(6),

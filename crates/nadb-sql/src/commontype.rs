@@ -6,7 +6,7 @@
 
 use crate::ast::{Expr, Lit};
 use crate::eval::SCALE;
-use crate::query::{is_json, num_kind, Sources};
+use crate::query::{date_kind, is_json, num_kind, Sources};
 use crate::value::{Kind, Value};
 
 const DOUBLE: Kind = Kind::Float { single: false, unsigned: false };
@@ -45,9 +45,15 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
     let bx = |x: &Expr| Box::new(on(x));
     // One of several of which another is a DOUBLE.
     let double = |whole: bool, x: &Expr| if whole && !matches!(x, Expr::Lit(Lit::Null)) && num_kind(x, sources) != Some(DOUBLE) { Expr::Cast { e: bx(x), ty: "double".into() } } else { on(x) };
+    let number = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
     let shown = |x: &Expr| shown_digits(x, sources).map_or_else(|| on(x), |d| Expr::Func("round".into(), vec![on(x), Expr::Lit(Lit::Num(d.to_string()))]));
     match e {
         Expr::Cast { e, ty } if ty.starts_with("char") => Expr::Cast { e: Box::new(shown(e)), ty: ty.clone() },
+        // Numbers and dates together: texts.
+        Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull" | "if") && {
+            let a = &a[usize::from(n == "if").min(a.len())..];
+            a.iter().any(|x| date_kind(x, sources).is_some()) && a.iter().any(|x| number(x))
+        } => Expr::Func(n.clone(), a.iter().enumerate().map(|(i, x)| if (n != "if" || i > 0) && number(x) { Expr::Cast { e: bx(x), ty: "char".into() } } else { on(x) }).collect()),
         Expr::Func(n, a) if one_of(n) => {
             let kind = num_kind(e, sources);
             let done = Expr::Func(n.clone(), a.iter().enumerate().map(|(i, x)| if n == "if" && i == 0 { on(x) } else { double(kind == Some(DOUBLE), x) }).collect());
@@ -379,6 +385,14 @@ mod tests {
         assert!(d.q("SELECT JSON_VALUE('{bad', '$.a' ERROR ON ERROR)").contains("Invalid JSON text"));
         assert!(d.q(r#"SELECT JSON_VALUE('{"a":"12x"}', '$.a' RETURNING SIGNED ERROR ON ERROR)"#).contains("SIGNED value is out of range in 'json_value'"));
         assert!(crate::parse_script("SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 ON EMPTY)").err().unwrap().to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn numbers_and_dates_together_are_texts() {
+        let d = db();
+        assert_eq!(d.q("SELECT MAX(COALESCE(dt, 20260501)), MIN(IF(id = 1, d, 5)), MAX(COALESCE(20260501, d)) FROM v"), "20260501|2026-01-15|20260501");
+        assert_eq!(d.q("SELECT id FROM v WHERE d < COALESCE(20260116, d)"), "1");
+        assert_eq!(d.q("SELECT COALESCE(3, d) + 1 FROM v WHERE id = 1"), "4");
     }
 
     #[test]
