@@ -309,13 +309,20 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
         Kind::Json => Some(TextMode::Exact { pad: false }),
         _ => None,
     });
-    crate::eval::Modes(Some(Arc::new(move |q: Option<&str>, n: &str| match q {
-        Some(q) => {
-            let q = q.to_ascii_lowercase();
-            t.iter().find(|(b, _)| *b == q).and_then(|(_, d)| mode(d, n))
+    let t2 = t.clone();
+    let find = move |t: &[(String, Arc<TableDef>)], q: Option<&str>, n: &str| -> Option<Arc<TableDef>> {
+        match q {
+            Some(q) => {
+                let q = q.to_ascii_lowercase();
+                t.iter().find(|(b, _)| *b == q).map(|(_, d)| d.clone())
+            }
+            None => t.iter().find(|(_, d)| d.column(n).is_some()).map(|(_, d)| d.clone()),
         }
-        None => t.iter().find(|(_, d)| d.column(n).is_some()).and_then(|(_, d)| mode(d, n)),
-    })))
+    };
+    crate::eval::Modes(
+        Some(Arc::new(move |q: Option<&str>, n: &str| find(&t, q, n).and_then(|d| mode(&d, n)))),
+        Some(Arc::new(move |q: Option<&str>, n: &str| find(&t2, q, n).and_then(|d| d.column(n).map(|c| d.columns[c].kind.clone())))),
+    )
 }
 
 fn value_in(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
@@ -947,10 +954,16 @@ fn as_json(e: &Expr, sources: &Sources) -> Expr {
 }
 
 /// The members of the ENUM or SET column this is.
-fn members_of<'a>(e: &Expr, sources: &'a Sources) -> Option<&'a crate::value::Members> {
+fn members_of(e: &Expr, sources: &Sources) -> Option<crate::value::Members> {
+    if let Expr::Func(f, a) = e {
+        if f == crate::eval::OF_MEMBERS {
+            let set = matches!(a.get(1), Some(Expr::Lit(Lit::Str(k))) if k == "set");
+            return Some(crate::value::Members { set, names: a.iter().skip(2).filter_map(|x| if let Expr::Lit(Lit::Str(m)) = x { Some(m.clone()) } else { None }).collect() });
+        }
+    }
     let Expr::Col(q, n) = e else { return None };
     match &sources[locate(sources, q.as_deref(), n)?.0].def.columns[locate(sources, q.as_deref(), n)?.1].kind {
-        Kind::Text { members, .. } => members.as_ref(),
+        Kind::Text { members, .. } => members.clone(),
         _ => None,
     }
 }
@@ -2909,8 +2922,41 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         }
         // The row around it first, then the rows further out (a subquery
         // two levels in may name the outermost row, as MySQL).
-        let chained = |q: Option<&str>, n: &str| near(q, n).or_else(|| OUTER_ROWS.with(|o| o.borrow().iter().rev().find_map(|m| m.get(&(q.map(str::to_ascii_lowercase), n.to_ascii_lowercase())).cloned())));
+        let far = |q: Option<&str>, n: &str| OUTER_ROWS.with(|o| o.borrow().iter().rev().find_map(|m| m.get(&(q.map(str::to_ascii_lowercase), n.to_ascii_lowercase())).cloned()));
+        let chained = |q: Option<&str>, n: &str| near(q, n).or_else(|| far(q, n).map(|(v, _, _)| v));
         let outer: &dyn Fn(Option<&str>, &str) -> Option<Value> = &chained;
+        // The collations of the rows further out come down with their
+        // values (review of 5acb9e9: (SELECT (SELECT b.v = 'a') ...) with
+        // v _bin compared folded two levels in).
+        let near_modes = ctx.modes.clone();
+        let mode_of = |q: Option<&str>, n: &str| -> (Option<TextMode>, Option<Kind>) {
+            if near(q, n).is_some() {
+                (near_modes.0.as_ref().and_then(|f| f(q, n)), near_modes.1.as_ref().and_then(|f| f(q, n)))
+            } else {
+                far(q, n).map(|(_, m, k)| (m, k)).unwrap_or((None, None))
+            }
+        };
+        let outer_modes = {
+            let mut far_modes: HashMap<(Option<String>, String), (Option<TextMode>, Option<Kind>)> = HashMap::new();
+            OUTER_ROWS.with(|o| {
+                for m in o.borrow().iter() {
+                    for (k, (_, md, kd)) in m {
+                        far_modes.insert(k.clone(), (*md, kd.clone()));
+                    }
+                }
+            });
+            if far_modes.is_empty() {
+                near_modes.clone()
+            } else {
+                let far_modes = std::sync::Arc::new(far_modes);
+                let (base, base_k, fm, fk) = (near_modes.0.clone(), near_modes.1.clone(), far_modes.clone(), far_modes);
+                let key = |q: Option<&str>, n: &str| (q.map(str::to_ascii_lowercase), n.to_ascii_lowercase());
+                crate::eval::Modes(
+                    Some(std::sync::Arc::new(move |q: Option<&str>, n: &str| base.as_ref().and_then(|f| f(q, n)).or_else(|| fm.get(&key(q, n)).and_then(|x| x.0)))),
+                    Some(std::sync::Arc::new(move |q: Option<&str>, n: &str| base_k.as_ref().and_then(|f| f(q, n)).or_else(|| fk.get(&key(q, n)).and_then(|x| x.1.clone())))),
+                )
+            }
+        };
         let block = explain::number();
         // (A write's subqueries still name views.)
         let expanded;
@@ -2927,7 +2973,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         // This row's WITH results, let go when it is done.
         let mut row_ctes: HashMap<u64, u64> = HashMap::new();
         let (sel, derived_outer) = if has_derived(sel) {
-            let (b, c) = bind_derived(sel, cat, rd, s, outer, &ctx.modes, &mut row_ctes)?;
+            let (b, c) = bind_derived(sel, cat, rd, s, outer, &outer_modes, &mut row_ctes)?;
             outer_bound = b;
             (&outer_bound, c)
         } else {
@@ -2965,12 +3011,19 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         } else {
             (cat, rd)
         };
-        let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
+        let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &outer_modes)?;
         // What its own subqueries name of the rows outside it, held for
         // them while it runs.
         let mut deeper: Vec<(Option<String>, String)> = Vec::new();
         nested_cols(&bound, &mut deeper);
-        let passed: HashMap<(Option<String>, String), Value> = deeper.into_iter().filter_map(|(q, n)| outer(q.as_deref(), &n).map(|v| ((q.map(|q| q.to_ascii_lowercase()), n.to_ascii_lowercase()), v))).collect();
+        let passed: HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)> = deeper
+            .into_iter()
+            .filter_map(|(q, n)| {
+                let v = outer(q.as_deref(), &n)?;
+                let (m, k) = mode_of(q.as_deref(), &n);
+                Some(((q.as_ref().map(|q| q.to_ascii_lowercase()), n.to_ascii_lowercase()), (v, m, k)))
+            })
+            .collect();
         let correlated = correlated || derived_outer || !passed.is_empty();
         struct Passed(bool);
         impl Drop for Passed {
@@ -3015,7 +3068,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
 
 thread_local! {
     /// Values of rows further out that running subqueries hand to theirs.
-    static OUTER_ROWS: std::cell::RefCell<Vec<HashMap<(Option<String>, String), Value>>> = std::cell::RefCell::new(Vec::new());
+    static OUTER_ROWS: std::cell::RefCell<Vec<HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)>>> = std::cell::RefCell::new(Vec::new());
 }
 
 /// The columns named in the subqueries inside `sel` (at any depth, derived
@@ -3158,9 +3211,24 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
                 (Value::Text(_), Some(TextMode::Exact { pad })) => Some(if pad { "utf8mb4_bin" } else { "utf8mb4_0900_bin" }),
                 _ => None,
             };
-            Some(match named {
+            let lit = match named {
                 Some(c) => Expr::Func("collate".into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into()))]),
                 None => value_lit(&v),
+            };
+            // Its type too: a date stays a date (+ 0, comparisons), an ENUM
+            // keeps its members' numbers.
+            if v.is_null() {
+                return Some(lit);
+            }
+            Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
+                Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
+                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) },
+                Some(Kind::Time { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) },
+                Some(Kind::Text { members: Some(m), .. }) => Expr::Func(
+                    crate::eval::OF_MEMBERS.into(),
+                    [lit, Expr::Lit(Lit::Str(if m.set { "set" } else { "enum" }.into()))].into_iter().chain(m.names.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect(),
+                ),
+                _ => lit,
             })
         })
     };

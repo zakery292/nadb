@@ -24,8 +24,12 @@ pub struct Ctx {
 /// Column (qualifier, name) to its text mode.
 pub type ModeFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> Option<TextMode> + Send + Sync>;
 
+/// Column (qualifier, name) to its type: for a row further out, whose
+/// values a subquery takes as literals (query::bind_outer).
+pub type KindFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> Option<crate::value::Kind> + Send + Sync>;
+
 #[derive(Clone, Default)]
-pub struct Modes(pub Option<ModeFn>);
+pub struct Modes(pub Option<ModeFn>, pub Option<KindFn>);
 
 impl std::fmt::Debug for Modes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -37,6 +41,9 @@ impl std::fmt::Debug for Modes {
 /// its members after it.
 pub const ENUM_NUMBER: &str = "enum number";
 pub const SET_NUMBER: &str = "set number";
+/// A value of an ENUM or SET column of a row further out: (value, "enum"
+/// or "set", members...). It is the value; ENUM_NUMBER reads its members.
+pub const OF_MEMBERS: &str = "of members";
 
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
@@ -1102,6 +1109,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "uuid" => Value::Text(ctx.uuid()),
         // An ENUM or SET where a number is wanted (query::by_number).
+        OF_MEMBERS => arg(0),
         ENUM_NUMBER | SET_NUMBER => match arg(0) {
             Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),
             v => v,

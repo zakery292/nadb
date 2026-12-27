@@ -1752,4 +1752,36 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r("SELECT flag FROM rx"), vec!["0"]);
         assert_eq!(r("SELECT x = 'a' FROM (SELECT REGEXP_REPLACE(v, 'A', 'A') x FROM rx) d"), vec!["0"]);
     }
+
+    /// Review of 5acb9e9: a column of a row two or more levels out keeps its
+    /// collation and type, in SELECT, UPDATE and DELETE and through WITH.
+    #[test]
+    fn outer_rows_keep_collation_and_type() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE rw (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_bin, p VARCHAR(10) COLLATE utf8mb4_bin, e ENUM('z','a'), d DATE, j JSON, u BIGINT UNSIGNED, flag INT)").unwrap();
+        run(&db, "INSERT INTO rw VALUES (1, 'A', 'A ', 'z', '2020-01-02', '{\"a\": 1}', 18446744073709551615, 0)").unwrap();
+        let exprs = "b.v = 'a', b.p = 'A', b.e + 0, b.e < 'a', b.d = '2020-1-2', b.d + 0, JSON_TYPE(b.j), b.j->'$.a', b.u > 0, b.u + 0";
+        let want = vec!["0,1,1,0,1,20200102,OBJECT,1,1,18446744073709551615"];
+        assert_eq!(r(&format!("SELECT {} FROM rw b", exprs)), want);
+        let one: Vec<String> = exprs.split(", ").map(|e| format!("(SELECT {})", e)).collect();
+        assert_eq!(r(&format!("SELECT {} FROM rw b", one.join(", "))), want, "one level");
+        let two: Vec<String> = exprs.split(", ").map(|e| format!("(SELECT (SELECT {}) FROM (SELECT 1 j) y)", e)).collect();
+        assert_eq!(r(&format!("SELECT {} FROM rw b", two.join(", "))), want, "two levels");
+        let three: Vec<String> = exprs.split(", ").map(|e| format!("(SELECT (SELECT (SELECT {}) FROM (SELECT 2 k) z) FROM (SELECT 1 j) y)", e)).collect();
+        assert_eq!(r(&format!("SELECT {} FROM rw b", three.join(", "))), want, "three levels");
+        let with: Vec<String> = exprs.split(", ").map(|e| format!("(SELECT (WITH c AS (SELECT {} x) SELECT x FROM c) FROM (SELECT 1 j) y)", e)).collect();
+        assert_eq!(r(&format!("SELECT {} FROM rw b", with.join(", "))), want, "through WITH");
+        for (sql, n) in [
+            ("UPDATE rw b SET flag = 1 WHERE (SELECT (SELECT b.v = 'a') FROM (SELECT 1 j) y)", 0),
+            ("UPDATE rw b SET flag = 1 WHERE (SELECT (SELECT (SELECT b.v = 'a') FROM (SELECT 2 k) z) FROM (SELECT 1 j) y)", 0),
+            ("UPDATE rw b SET flag = 1 WHERE (SELECT (WITH c AS (SELECT b.v x) SELECT x = 'a' FROM c) FROM (SELECT 1 j) y)", 0),
+            ("DELETE b FROM rw b WHERE (SELECT (SELECT b.v = 'a') FROM (SELECT 1 j) y)", 0),
+            ("DELETE FROM rw WHERE (SELECT (SELECT (SELECT rw.v = 'a') FROM (SELECT 2 k) z) FROM (SELECT 1 j) y)", 0),
+            ("UPDATE rw b SET flag = 2 WHERE (SELECT (SELECT b.p = 'A') FROM (SELECT 1 j) y)", 1),
+        ] {
+            assert_eq!(run(&db, sql).unwrap().affected, n, "{}", sql);
+        }
+        assert_eq!(r("SELECT flag FROM rw"), vec!["2"]);
+    }
 }
