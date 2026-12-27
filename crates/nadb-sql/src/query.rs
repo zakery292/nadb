@@ -5206,52 +5206,20 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         }
         Show::Columns { table, full } => {
             let t = table_of(table)?;
-            let key_of = |ci: usize| -> &'static str {
-                if t.pk.iter().any(|p| p.col == ci) {
-                    "PRI"
-                } else if t.indexes.iter().any(|ix| ix.unique && ix.parts.len() == 1 && ix.parts[0].col == ci) {
-                    "UNI"
-                } else if t.indexes.iter().any(|ix| ix.parts.first().is_some_and(|p| p.col == ci)) {
-                    "MUL"
-                } else {
-                    ""
-                }
-            };
+            let shown = crate::describe::columns(cat, &t).0;
             let rows = t
                 .columns
                 .iter()
+                .zip(&shown)
                 .enumerate()
-                .map(|(ci, c)| {
-                    let default = match &c.default {
-                        None | Some(Default::None) => Value::Null,
-                        Some(d) => text(match d {
-                            Default::None => unreachable!(),
-                            Default::Value(l) => lit_value(l).to_text().unwrap_or_default(),
-                            Default::Keyword(k, _) => k.clone(),
-                            Default::Expr(e) => expr_text(e),
-                        }),
-                    };
-                    let extra = if c.auto_increment {
-                        "auto_increment".to_string()
-                    } else if c.generated.is_some() {
-                        if c.generated.as_ref().unwrap().1 { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string()
-                    } else if c.on_update_now {
-                        "DEFAULT_GENERATED on update CURRENT_TIMESTAMP".to_string()
-                    } else {
-                        String::new()
-                    };
-                    let collation = match &c.kind {
-                        Kind::Text { mode: TextMode::Folded { .. }, .. } => text("utf8mb4_0900_ai_ci"),
-                        Kind::Text { .. } => text("utf8mb4_bin"),
-                        _ => Value::Null,
-                    };
-                    let mut r = vec![text(c.name.clone()), text(type_name(&c.kind))];
+                .map(|(ci, (c, sh))| {
+                    let mut r = vec![text(c.name.clone()), text(sh.full.clone())];
                     if *full {
-                        r.push(collation);
+                        r.push(sh.collation.clone().map(text).unwrap_or(Value::Null));
                     }
-                    r.extend([text(if c.nullable { "YES" } else { "NO" }), text(key_of(ci)), default, text(extra)]);
+                    r.extend([text(if c.nullable { "YES" } else { "NO" }), text(crate::describe::key(&t, ci)), sh.default.clone().map(text).unwrap_or(Value::Null), text(sh.extra.clone())]);
                     if *full {
-                        r.extend([text("select,insert,update,references"), text("")]);
+                        r.extend([text("select,insert,update,references"), text(sh.comment.clone())]);
                     }
                     r
                 })
@@ -5270,7 +5238,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             if matches!(sh, Show::CreateView(_)) {
                 return Err(format!("'{}' is not VIEW", t.name));
             }
-            let sql = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
+            let sql = crate::describe::create_table(cat, &t);
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Index(tr) => {
@@ -5305,12 +5273,12 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             }
             simple(&["Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality", "Sub_part", "Packed", "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression"], rows)
         }
-        Show::Variables { like } => {
+        Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "version", "version_comment", "wait_timeout",
             ];
-            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(if *n == "autocommit" { if truthy(&v) { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {

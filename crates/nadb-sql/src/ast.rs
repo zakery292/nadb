@@ -498,7 +498,7 @@ pub enum Show {
     /// SHOW CREATE VIEW.
     CreateView(TableRef),
     Index(TableRef),
-    Variables { like: Option<String> },
+    Variables { like: Option<String>, global: bool },
     /// SHOW [FULL] PROCESSLIST: the MySQL port answers it.
     Processlist { full: bool },
     /// EXPLAIN stmt; `refused`: a form of it that is not supported.

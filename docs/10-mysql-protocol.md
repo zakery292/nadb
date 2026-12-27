@@ -198,7 +198,7 @@ transaction is refused, as CREATE and DROP are.
 
 The rewrite is the whole table in one batch, so ALTER is refused above
 1 M rows for now; an online, chunked rebuild is the next step for big tables.
-`SHOW CREATE TABLE` shows the rebuilt statement. Unnamed keys are now named
+`SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 
 ## EXPLAIN

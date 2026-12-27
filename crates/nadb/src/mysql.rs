@@ -1218,7 +1218,7 @@ impl Conn {
                     Err(_) if crate::auth::parse(&filled).or_else(|| crate::auth::parse_grant(&filled)).is_some() => {}
                     Err(e) => return Err((1064, "42000", format!("You have an error in your SQL syntax: {}", e))),
                 }
-                if self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
+                if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
                     return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
                 }
                 self.named.insert(key, text);
@@ -1387,7 +1387,7 @@ impl Conn {
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
         // (A view is its creator's.)
-        const OF: [&str; 8] = ["view", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        const OF: [&str; 9] = ["variables", "view", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
@@ -2115,7 +2115,7 @@ impl Conn {
                     // Always a fresh look: not a plain read (review of 9eae8b2).
                     if !self.open_still(true, true) {
                         // answered (and closing if accounts now exist)
-                    } else if self.stmts.len() >= MAX_STMTS {
+                    } else if self.stmts.len() + self.named.len() >= MAX_STMTS {
                         self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
                     } else if self.prepared_bytes().0 + body.len() > MAX_STMT_TEXT {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
@@ -2706,7 +2706,10 @@ impl Conn {
         if j.get("ok") != Some(&J::Bool(true)) {
             let kind = j.get("error").and_then(|e| e.str()).unwrap_or("error").to_string();
             let detail = j.get("detail").and_then(|e| e.str()).unwrap_or(&kind).to_string();
-            let (code, state) = error_code(&kind, &detail);
+            let (code, state) = match j.get("code").map(|c| c.u64()) {
+                Some(c) if c > 0 => (c as u16, "42000"),
+                _ => error_code(&kind, &detail),
+            };
             self.err(code, state, &mysql_message(&detail));
             return false;
         }

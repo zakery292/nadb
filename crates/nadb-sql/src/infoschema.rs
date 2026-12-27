@@ -137,11 +137,6 @@ fn virtual_key(k: &[u8]) -> bool {
     k.len() >= 4 && u32::from_be_bytes([k[0], k[1], k[2], k[3]]) >= BASE
 }
 
-fn data_type(k: &Kind) -> String {
-    let t = type_name(k);
-    t.split(['(', ' ']).next().unwrap_or(&t).to_string()
-}
-
 pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
     let mut out = InfoSchema { cat: cat.clone(), rows: BTreeMap::new(), base };
     let s = |x: &str| Value::Text(x.to_string());
@@ -165,63 +160,29 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         if t.id >= BASE {
             continue;
         }
-        let collation = |k: &Kind| match k {
-            Kind::Text { mode: TextMode::Folded { .. }, .. } => Some("utf8mb4_0900_ai_ci"),
-            Kind::Text { .. } => Some("utf8mb4_bin"),
-            _ => None,
-        };
+        let (shown, table_collation) = crate::describe::columns(cat, t);
         if view.is_none() {
         data.entry("tables").or_default().push(vec![
             s("def"), s(db), s(name), s("BASE TABLE"), s("nadb"), n(10), s("Dynamic"), n(0), n(0), n(0), n(0), n(0), n(0),
-            t.auto_increment_start.map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s("utf8mb4_0900_ai_ci"), null.clone(), s(""),
+            t.auto_increment_start.map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s(&table_collation), null.clone(), s(""),
             s(t.comment.as_deref().unwrap_or("")),
         ]);
         }
         for (ci, c) in t.columns.iter().enumerate() {
-            let key = if t.pk.iter().any(|p| p.col == ci) {
-                "PRI"
-            } else if t.indexes.iter().any(|ix| ix.unique && ix.parts.first().is_some_and(|p| p.col == ci)) {
-                "UNI"
-            } else if t.indexes.iter().any(|ix| ix.parts.first().is_some_and(|p| p.col == ci)) {
-                "MUL"
-            } else {
-                ""
+            let sh = &shown[ci];
+            let (scale, dtp) = match &c.kind {
+                Kind::Int { .. } => (Some(0), None),
+                Kind::Dec { scale, .. } => (Some(*scale as u64), None),
+                Kind::DateTime { fsp } | Kind::Time { fsp } => (None, Some(*fsp as u64)),
+                _ => (None, None),
             };
-            let (chars, prec, scale, dtp) = match &c.kind {
-                Kind::Text { max_chars: Some(m), .. } => (Some(*m as u64), None, None, None),
-                Kind::Text { max_bytes, .. } => (Some(max_bytes.unwrap_or(4_294_967_295)), None, None, None),
-                Kind::Bytes { max } => (Some(max.unwrap_or(4_294_967_295)), None, None, None),
-                Kind::Int { bits, .. } => (None, Some(match bits { 8 => 3, 16 => 5, 24 => 7, 32 => 10, _ => 19 }), Some(0), None),
-                Kind::Dec { precision, scale, .. } => (None, Some(*precision as u64), Some(*scale as u64), None),
-                Kind::Float { single, .. } => (None, Some(if *single { 12 } else { 22 }), None, None),
-                Kind::DateTime { fsp } => (None, None, None, Some(*fsp as u64)),
-                Kind::Time { fsp } => (None, None, None, Some(*fsp as u64)),
-                _ => (None, None, None, None),
-            };
-            let default = match &c.default {
-                None | Some(crate::ast::Default::None) => Value::Null,
-                Some(crate::ast::Default::Value(l)) => crate::eval::lit_value(l),
-                Some(crate::ast::Default::Keyword(k, _)) => s(k),
-                Some(crate::ast::Default::Expr(e)) => s(&crate::query::expr_text(e)),
-            };
-            let extra = if c.auto_increment {
-                "auto_increment"
-            } else if c.generated.as_ref().is_some_and(|g| g.1) {
-                "STORED GENERATED"
-            } else if c.generated.is_some() {
-                "VIRTUAL GENERATED"
-            } else if c.on_update_now {
-                "DEFAULT_GENERATED on update CURRENT_TIMESTAMP"
-            } else {
-                ""
-            };
-            let coll = collation(&c.kind);
+            let opt = |x: Option<u64>| x.map(Value::UInt).unwrap_or(Value::Null);
+            let word = |x: &Option<String>| x.as_deref().map(s).unwrap_or(Value::Null);
             data.entry("columns").or_default().push(vec![
-                s("def"), s(db), s(name), s(&c.name), n(ci as u64 + 1), default, s(if c.nullable { "YES" } else { "NO" }), s(&data_type(&c.kind)),
-                chars.map(Value::UInt).unwrap_or(Value::Null), chars.map(|x| Value::UInt(x.saturating_mul(4))).unwrap_or(Value::Null),
-                prec.map(Value::UInt).unwrap_or(Value::Null), scale.map(Value::UInt).unwrap_or(Value::Null), dtp.map(Value::UInt).unwrap_or(Value::Null),
-                coll.map(|_| s("utf8mb4")).unwrap_or(Value::Null), coll.map(s).unwrap_or(Value::Null), s(&type_name(&c.kind)), s(key), s(extra),
-                s("select,insert,update,references"), s(""), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
+                s("def"), s(db), s(name), s(&c.name), n(ci as u64 + 1), word(&sh.default), s(if c.nullable { "YES" } else { "NO" }), s(&sh.short),
+                opt(sh.chars.map(|c| c.0)), opt(sh.chars.map(|c| c.1)), opt(sh.precision), opt(scale), opt(dtp),
+                word(&sh.charset), word(&sh.collation), s(&sh.full), s(crate::describe::key(t, ci)), s(&sh.extra),
+                s("select,insert,update,references"), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
             ]);
         }
         let mut keys: Vec<(&str, bool, &[Part])> = vec![("PRIMARY", true, &t.pk)];

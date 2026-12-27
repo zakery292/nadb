@@ -1001,7 +1001,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("SHOW")?;
         let full = self.eat_kw("FULL");
         self.eat_kw("SESSION");
-        self.eat_kw("GLOBAL");
+        let global = self.eat_kw("GLOBAL");
         let like = |p: &mut Self| -> R<Option<String>> {
             if p.eat_kw("LIKE") {
                 Ok(Some(p.string()?))
@@ -1051,7 +1051,7 @@ impl<'a> Parser<'a> {
             return Ok(Show::Processlist { full });
         }
         if self.eat_kw("VARIABLES") {
-            return Ok(Show::Variables { like: like(self)? });
+            return Ok(Show::Variables { like: like(self)?, global });
         }
         let w = match self.peek() {
             Tok::Word(w) => w.to_ascii_uppercase(),
@@ -1840,6 +1840,8 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_sym(")")?;
+        } else if lw.starts_with("bool") {
+            ty.args.push(1); // TINYINT(1)
         }
         loop {
             if self.eat_kw("UNSIGNED") {
@@ -1936,7 +1938,8 @@ impl<'a> Parser<'a> {
             }
         }
         if binary && c.collate.is_none() {
-            c.collate = Some(format!("{}_bin", c.charset.as_deref().unwrap_or("utf8mb4")));
+            // (Without a character set: the table's, see describe.rs.)
+            c.collate = Some(format!("{}_bin", c.charset.as_deref().unwrap_or("")));
         }
         Ok(c)
     }
