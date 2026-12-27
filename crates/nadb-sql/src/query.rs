@@ -1,0 +1,1530 @@
+//! Queries: SELECT, UPDATE, DELETE and SHOW over the catalog and a Reader
+//! (doc 08 §9).
+//!
+//! How a table is read: the WHERE (and a join's ON) is split into ANDed
+//! conditions; a condition `col <op> value` whose value does not depend on
+//! the table being read can narrow the read to a range of the primary key or
+//! of an index (equalities on a leading run of key columns, then at most one
+//! range). Every candidate row is still checked against the whole condition,
+//! so a narrowing that is too wide is only slower, never wrong. A narrowing
+//! is used only when the value converts to the column's type without loss.
+//!
+//! Joins are nested loops in the written order; each inner table is read
+//! with the outer rows' values bound, so `ON b.a_id = a.id` uses b's index.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::ast::*;
+use crate::catalog::*;
+use crate::eval::{arith, compare, eval, lit_value, Ctx};
+use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, show, Batch, Layered, Outcome, Session};
+use crate::value::*;
+
+/// One column of a result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub name: String,
+    /// Table alias (or name) it came from; empty for computed values.
+    pub table: String,
+    pub org_table: String,
+    pub db: String,
+    pub org_name: String,
+    /// Its type when it is a table column.
+    pub kind: Option<Kind>,
+    pub nullable: bool,
+}
+
+impl Column {
+    fn computed(name: String) -> Column {
+        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResultSet {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// Rows a single SELECT may return before it is refused (a guard against
+/// building an unbounded result in memory).
+pub const MAX_RESULT_ROWS: usize = 5_000_000;
+
+struct Source {
+    def: Arc<TableDef>,
+    /// Alias or table name, lower case.
+    binding: String,
+    db: String,
+    short: String,
+    left: bool,
+    on: Option<Expr>,
+}
+
+type Row = Vec<Option<Vec<Value>>>;
+
+fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<Vec<Source>, String> {
+    let mut out = Vec::new();
+    let mut add = |t: &TableRef, left: bool, on: Option<Expr>| -> Result<(), String> {
+        let db = t.db.clone().unwrap_or_else(|| s.database.clone());
+        let full = format!("{}.{}", db, t.name);
+        let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
+        out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on });
+        Ok(())
+    };
+    add(sel_from, false, None)?;
+    for j in joins {
+        add(&j.table, j.kind == JoinKind::Left, j.on.clone())?;
+    }
+    Ok(out)
+}
+
+/// Which source and column a reference names.
+fn locate(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usize)> {
+    match q {
+        Some(q) => {
+            let q = q.to_ascii_lowercase();
+            let si = sources.iter().position(|s| s.binding == q || s.short.eq_ignore_ascii_case(&q))?;
+            sources[si].def.column(n).map(|c| (si, c))
+        }
+        None => sources.iter().enumerate().find_map(|(si, s)| s.def.column(n).map(|c| (si, c))),
+    }
+}
+
+fn value_in(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
+    let (si, c) = locate(sources, q, n)?;
+    Some(row.get(si).and_then(|r| r.as_ref()).map(|r| r[c].clone()).unwrap_or(Value::Null))
+}
+
+// ---------- expression helpers ----------
+
+fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    f(e);
+    match e {
+        Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } => walk(a, f),
+        Expr::Binary(_, a, b) => {
+            walk(a, f);
+            walk(b, f);
+        }
+        Expr::Func(_, args) => args.iter().for_each(|a| walk(a, f)),
+        Expr::In { e, list, .. } => {
+            walk(e, f);
+            list.iter().for_each(|a| walk(a, f));
+        }
+        Expr::Between { e, lo, hi, .. } => {
+            walk(e, f);
+            walk(lo, f);
+            walk(hi, f);
+        }
+        Expr::Like { e, pat, .. } => {
+            walk(e, f);
+            walk(pat, f);
+        }
+        Expr::Is { e, .. } => walk(e, f),
+        Expr::Case { operand, arms, otherwise } => {
+            if let Some(o) = operand {
+                walk(o, f);
+            }
+            for (a, b) in arms {
+                walk(a, f);
+                walk(b, f);
+            }
+            if let Some(o) = otherwise {
+                walk(o, f);
+            }
+        }
+        Expr::Lit(_) | Expr::Col(..) | Expr::Keyword(..) | Expr::Star => {}
+    }
+}
+
+/// Source indexes an expression reads; None if it names something unknown
+/// (then it is only checked at the end, where the error surfaces).
+fn refs(e: &Expr, sources: &[Source]) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut ok = true;
+    walk(e, &mut |x| {
+        if let Expr::Col(q, n) = x {
+            if n.starts_with('@') {
+                return;
+            }
+            match locate(sources, q.as_deref(), n) {
+                Some((si, _)) => out.push(si),
+                None => ok = false,
+            }
+        }
+    });
+    ok.then_some(out)
+}
+
+fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::Binary(op, a, b) if op == "and" => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "bit_and", "bit_or", "std", "stddev", "variance"];
+
+fn is_agg(e: &Expr) -> bool {
+    matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
+}
+
+fn has_agg(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| found |= is_agg(x));
+    found
+}
+
+/// Replace aggregate calls by references to computed slots.
+fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
+    if is_agg(e) {
+        aggs.push(e.clone());
+        return Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string());
+    }
+    let r = |x: &Expr, aggs: &mut Vec<Expr>| Box::new(lift_aggs(x, aggs));
+    match e {
+        Expr::Unary(o, a) => Expr::Unary(o, r(a, aggs)),
+        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), r(a, aggs), r(b, aggs)),
+        Expr::Func(n, args) => Expr::Func(n.clone(), args.iter().map(|a| lift_aggs(a, aggs)).collect()),
+        Expr::In { e, list, not } => Expr::In { e: r(e, aggs), list: list.iter().map(|a| lift_aggs(a, aggs)).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: r(e, aggs), lo: r(lo, aggs), hi: r(hi, aggs), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: r(e, aggs), pat: r(pat, aggs), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: r(e, aggs), what: what.clone(), not: *not },
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| r(o, aggs)),
+            arms: arms.iter().map(|(a, b)| (lift_aggs(a, aggs), lift_aggs(b, aggs))).collect(),
+            otherwise: otherwise.as_ref().map(|o| r(o, aggs)),
+        },
+        Expr::Cast { e, ty } => Expr::Cast { e: r(e, aggs), ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: r(e, aggs), path: path.clone(), unquote: *unquote },
+        other => other.clone(),
+    }
+}
+
+/// Session functions and literals evaluated here (DATABASE(), USER(), ...).
+fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
+    match (name, args.len()) {
+        ("database" | "schema", 0) => Some(if s.database.is_empty() { Value::Null } else { Value::Text(s.database.clone()) }),
+        ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
+        ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
+        ("user" | "current_user" | "session_user" | "system_user", 0) => Some(Value::Text(format!("{}@%", if s.user.is_empty() { "root" } else { &s.user }))),
+        ("version", 0) => Some(Value::Text(SERVER_VERSION.into())),
+        ("found_rows" | "row_count", 0) => Some(Value::Int(0)),
+        _ => None,
+    }
+}
+
+fn with_session(e: &Expr, s: &Session) -> Expr {
+    match e {
+        Expr::Func(n, args) => match session_value(n, args, s) {
+            Some(v) => value_lit(&v),
+            None => Expr::Func(n.clone(), args.iter().map(|a| with_session(a, s)).collect()),
+        },
+        Expr::Unary(o, a) => Expr::Unary(o, Box::new(with_session(a, s))),
+        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), Box::new(with_session(a, s)), Box::new(with_session(b, s))),
+        Expr::In { e, list, not } => Expr::In { e: Box::new(with_session(e, s)), list: list.iter().map(|a| with_session(a, s)).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: Box::new(with_session(e, s)), lo: Box::new(with_session(lo, s)), hi: Box::new(with_session(hi, s)), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: Box::new(with_session(e, s)), pat: Box::new(with_session(pat, s)), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: Box::new(with_session(e, s)), what: what.clone(), not: *not },
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(with_session(o, s))),
+            arms: arms.iter().map(|(a, b)| (with_session(a, s), with_session(b, s))).collect(),
+            otherwise: otherwise.as_ref().map(|o| Box::new(with_session(o, s))),
+        },
+        Expr::Cast { e, ty } => Expr::Cast { e: Box::new(with_session(e, s)), ty: ty.clone() },
+        other => other.clone(),
+    }
+}
+
+fn value_lit(v: &Value) -> Expr {
+    Expr::Lit(match v {
+        Value::Null => Lit::Null,
+        Value::Text(t) => Lit::Str(t.clone()),
+        other => match other.to_text() {
+            Some(t) => Lit::Num(t),
+            None => Lit::Null,
+        },
+    })
+}
+
+pub const SERVER_VERSION: &str = "8.0.36-nadb";
+
+/// Server variables drivers read (`SELECT @@x`, SHOW VARIABLES).
+pub fn system_variable(name: &str) -> Option<Value> {
+    let n = name.trim_start_matches('@').to_ascii_lowercase();
+    let n = n.strip_prefix("session.").or_else(|| n.strip_prefix("global.")).or_else(|| n.strip_prefix("local.")).unwrap_or(&n).to_string();
+    let t = |s: &str| Some(Value::Text(s.into()));
+    let i = |v: i64| Some(Value::Int(v));
+    match n.as_str() {
+        "version" => t(SERVER_VERSION),
+        "version_comment" => t("nadb"),
+        "version_compile_os" => t("Linux"),
+        "sql_mode" => t("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"),
+        "character_set_client" | "character_set_connection" | "character_set_results" | "character_set_server" | "character_set_database" => t("utf8mb4"),
+        "character_set_system" => t("utf8mb3"),
+        "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
+        "autocommit" => i(1),
+        "max_allowed_packet" => i(64 << 20),
+        "transaction_isolation" | "tx_isolation" => t("REPEATABLE-READ"),
+        "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
+        "time_zone" => t("+00:00"),
+        "system_time_zone" => t("UTC"),
+        "lower_case_table_names" => i(0),
+        "auto_increment_increment" | "auto_increment_offset" => i(1),
+        "wait_timeout" | "interactive_timeout" => i(28800),
+        "net_write_timeout" => i(60),
+        "net_read_timeout" => i(30),
+        "license" => t("Apache-2.0"),
+        "init_connect" => t(""),
+        "performance_schema" => i(0),
+        "query_cache_size" | "query_cache_type" => i(0),
+        "have_ssl" | "have_openssl" => t("DISABLED"),
+        "default_storage_engine" | "storage_engine" => t("nadb"),
+        "max_connections" => i(1000),
+        "explicit_defaults_for_timestamp" => i(1),
+        "sql_auto_is_null" | "sql_safe_updates" => i(0),
+        "group_concat_max_len" => i(1024),
+        "div_precision_increment" => i(4),
+        "port" => i(3306),
+        "hostname" => t("nadb"),
+        "server_id" => i(1),
+        "foreign_key_checks" | "unique_checks" => i(1),
+        "sql_select_limit" => Some(Value::UInt(u64::MAX)),
+        "warning_count" | "error_count" => i(0),
+        "identity" | "last_insert_id" => i(0),
+        _ => None,
+    }
+}
+
+/// Text of an expression, for an unnamed result column (MySQL shows the
+/// expression as written; this is close enough for drivers and people).
+pub fn expr_text(e: &Expr) -> String {
+    match e {
+        Expr::Lit(Lit::Null) => "NULL".into(),
+        Expr::Lit(Lit::Bool(b)) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Expr::Lit(Lit::Num(n)) => n.clone(),
+        Expr::Lit(Lit::Str(s)) => s.clone(),
+        Expr::Col(Some(q), n) => format!("{}.{}", q, n),
+        Expr::Col(None, n) => n.clone(),
+        Expr::Unary(o, a) => format!("{}{}", if *o == "not" { "NOT " } else { o }, expr_text(a)),
+        Expr::Binary(o, a, b) => format!("{} {} {}", expr_text(a), if o == "and" || o == "or" || o == "xor" { o.to_uppercase() } else { o.clone() }, expr_text(b)),
+        Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().map(expr_text).collect::<Vec<_>>().join(",")),
+        Expr::Star => "*".into(),
+        Expr::Keyword(k, _) => k.clone(),
+        _ => "?column?".into(),
+    }
+}
+
+// ---------- reading a table ----------
+
+/// A narrowed read: byte ranges of the primary key (index None) or of one
+/// index. Unnarrowed = the whole primary key range.
+struct Plan {
+    index: Option<usize>,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// A condition on one column of the table being read.
+enum Cond {
+    Eq(Vec<Value>),
+    Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
+}
+
+/// The value converted to the column's type, if that loses nothing (else
+/// the column cannot be narrowed by it: compare semantics would differ).
+fn exact(v: &Value, kind: &Kind) -> Option<Value> {
+    if v.is_null() {
+        return None;
+    }
+    let text_col = matches!(kind, Kind::Text { .. } | Kind::Json | Kind::Bytes { .. });
+    if text_col != matches!(v, Value::Text(_) | Value::Bytes(_)) {
+        return None;
+    }
+    let c = v.clone().coerce(kind).ok()?;
+    (compare(&c, v) == Some(std::cmp::Ordering::Equal)).then_some(c)
+}
+
+fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &[Source], bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
+    let t = &src.def;
+    // Conditions per column, from `col op value` with value known now.
+    let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
+    let known = |e: &Expr| refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
+    let colof = |e: &Expr| match e {
+        Expr::Col(q, n) => locate(sources, q.as_deref(), n).filter(|(s, _)| *s == si).map(|(_, c)| c),
+        _ => None,
+    };
+    let val = |e: &Expr, ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx).ok();
+    for c in conds {
+        match c {
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
+                let (col, other, flip) = match (colof(a), colof(b)) {
+                    (Some(c), _) if known(b) => (c, b, false),
+                    (_, Some(c)) if known(a) => (c, a, true),
+                    _ => continue,
+                };
+                let Some(v) = val(other, ctx) else { continue };
+                if v.is_null() {
+                    // col = NULL / col < NULL is never true.
+                    by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
+                    continue;
+                }
+                let op = if flip {
+                    match op.as_str() {
+                        "<" => ">",
+                        "<=" => ">=",
+                        ">" => "<",
+                        ">=" => "<=",
+                        o => o,
+                    }
+                } else {
+                    op.as_str()
+                };
+                let cond = match op {
+                    "=" => Cond::Eq(vec![v]),
+                    "<" => Cond::Range { lo: None, hi: Some((v, false)) },
+                    "<=" => Cond::Range { lo: None, hi: Some((v, true)) },
+                    ">" => Cond::Range { lo: Some((v, false)), hi: None },
+                    _ => Cond::Range { lo: Some((v, true)), hi: None },
+                };
+                by_col.entry(col).or_default().push(cond);
+            }
+            Expr::In { e, list, not: false } => {
+                let Some(col) = colof(e) else { continue };
+                if !list.iter().all(&known) {
+                    continue;
+                }
+                let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
+                let Some(vals) = vals else { continue };
+                by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
+            }
+            Expr::Between { e, lo, hi, not: false } => {
+                let Some(col) = colof(e) else { continue };
+                if !(known(lo) && known(hi)) {
+                    continue;
+                }
+                let (Some(l), Some(h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
+            }
+            _ => {}
+        }
+    }
+    if by_col.is_empty() {
+        return None;
+    }
+    // Candidate keys: primary key (None), then each index.
+    let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
+    let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
+    'keys: for (which, parts, unique) in keys {
+        let base = match which {
+            None => prefix(t.id, 0),
+            Some(i) => prefix(t.id, t.indexes[i].id),
+        };
+        let mut prefixes: Vec<Vec<u8>> = vec![base];
+        let mut eqs = 0;
+        let mut range: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = None;
+        for p in parts {
+            let kind = &t.columns[p.col].kind;
+            let conds = by_col.get(&p.col);
+            let eq = conds.and_then(|cs| cs.iter().find_map(|c| if let Cond::Eq(v) = c { Some(v) } else { None }));
+            if let Some(vals) = eq {
+                if vals.is_empty() {
+                    // Never true: an empty read.
+                    let plan = Plan { index: which, ranges: Vec::new() };
+                    best = Some((usize::MAX, false, true, plan));
+                    break 'keys;
+                }
+                let exacts: Option<Vec<Value>> = vals.iter().map(|v| exact(v, kind)).collect();
+                let Some(exacts) = exacts else { break };
+                if prefixes.len() * exacts.len() > 1000 {
+                    break;
+                }
+                let mut next = Vec::new();
+                for pre in &prefixes {
+                    for v in &exacts {
+                        let mut k = pre.clone();
+                        key_encode(&mut k, v, kind, p.prefix, p.desc);
+                        next.push(k);
+                    }
+                }
+                prefixes = next;
+                eqs += 1;
+                if p.prefix.is_some() {
+                    break; // a prefix part narrows but nothing after it does
+                }
+                continue;
+            }
+            if p.desc || p.prefix.is_some() {
+                break;
+            }
+            // Range: the tightest bounds given.
+            let (mut lo, mut hi): (Option<(Value, bool)>, Option<(Value, bool)>) = (None, None);
+            for c in conds.into_iter().flatten() {
+                if let Cond::Range { lo: l, hi: h } = c {
+                    if let Some(l) = l {
+                        lo = match lo {
+                            Some(x) if compare(&x.0, &l.0) != Some(std::cmp::Ordering::Less) => Some(x),
+                            _ => Some(l.clone()),
+                        };
+                    }
+                    if let Some(h) = h {
+                        hi = match hi {
+                            Some(x) if compare(&x.0, &h.0) != Some(std::cmp::Ordering::Greater) => Some(x),
+                            _ => Some(h.clone()),
+                        };
+                    }
+                }
+            }
+            if lo.is_some() || hi.is_some() {
+                let enc = |b: &Option<(Value, bool)>| -> Option<Option<(Vec<u8>, bool)>> {
+                    match b {
+                        None => Some(None),
+                        Some((v, incl)) => {
+                            let v = exact(v, kind)?;
+                            let mut k = Vec::new();
+                            key_encode(&mut k, &v, kind, None, false);
+                            Some(Some((k, *incl)))
+                        }
+                    }
+                };
+                if let (Some(l), Some(h)) = (enc(&lo), enc(&hi)) {
+                    range = Some((
+                        // No lower bound: skip NULLs (they compare false), which encode as 0.
+                        Some(match l {
+                            Some((k, true)) => k,
+                            Some((k, false)) => prefix_end(&k),
+                            None => vec![1],
+                        }),
+                        h.map(|(k, incl)| if incl { prefix_end(&k) } else { k }),
+                    ));
+                }
+            }
+            break;
+        }
+        if eqs == 0 && range.is_none() {
+            continue;
+        }
+        let full_unique = unique && eqs == parts.len();
+        let mut ranges = Vec::new();
+        for pre in &prefixes {
+            match &range {
+                None => ranges.push((pre.clone(), prefix_end(pre))),
+                Some((lo, hi)) => {
+                    let mut s = pre.clone();
+                    s.extend_from_slice(lo.as_deref().unwrap_or(&[]));
+                    let e = match hi {
+                        Some(h) => {
+                            let mut e = pre.clone();
+                            e.extend_from_slice(h);
+                            e
+                        }
+                        None => prefix_end(pre),
+                    };
+                    ranges.push((s, e));
+                }
+            }
+        }
+        let score = (eqs, range.is_some(), full_unique);
+        let better = match &best {
+            None => true,
+            Some((e, r, u, _)) => (score.2 && !*u) || (score.2 == *u && (score.0, score.1) > (*e, *r)),
+        };
+        if better {
+            best = Some((eqs, range.is_some(), full_unique, Plan { index: which, ranges }));
+        }
+    }
+    best.map(|b| b.3)
+}
+
+/// The primary key bytes inside an index entry.
+fn pk_of_entry(t: &TableDef, ix: &IdxDef, k: &[u8], v: &[u8]) -> Option<Vec<u8>> {
+    if !v.is_empty() {
+        return Some(v.to_vec());
+    }
+    let mut at = 6;
+    for p in &ix.parts {
+        at += key_part_len(&k[at..], &t.columns[p.col].kind, p.desc)?;
+    }
+    Some(k[at..].to_vec())
+}
+
+/// Visit the rows of a table (optionally narrowed); `f` returns false to stop.
+fn scan_rows(t: &TableDef, plan: Option<&Plan>, rd: &dyn Reader, f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+    let whole;
+    let (index, ranges) = match plan {
+        Some(p) => (p.index, &p.ranges),
+        None => {
+            whole = vec![(prefix(t.id, 0), prefix(t.id, 1))];
+            (None, &whole)
+        }
+    };
+    for (start, end) in ranges {
+        let mut from = start.clone();
+        loop {
+            let page = rd.scan(&from, end, 1000);
+            for (k, v) in &page {
+                let (pk, vals) = match index {
+                    None => (k[6..].to_vec(), row_decode(v, t.columns.len())?),
+                    Some(i) => {
+                        let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
+                        let Some(bytes) = rd.get(&row_key(t, &pk)) else { continue };
+                        (pk, row_decode(&bytes, t.columns.len())?)
+                    }
+                };
+                if !f(pk, vals)? {
+                    return Ok(());
+                }
+            }
+            match page.last() {
+                Some((k, _)) if page.len() == 1000 => {
+                    from = k.clone();
+                    from.push(0);
+                }
+                _ => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Int(i) => *i != 0,
+        Value::UInt(u) => *u != 0,
+        Value::Dec(d, _) => *d != 0,
+        Value::Float(f) => *f != 0.0,
+        Value::Text(t) => parse_number(t.trim()).and_then(|n| n.as_f64()).is_some_and(|f| f != 0.0),
+        Value::Bytes(b) => !b.is_empty(),
+    }
+}
+
+/// Every joined row passing the WHERE; `emit` returns false to stop.
+fn join_rows(sources: &[Source], filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
+    // A WHERE condition can be checked as soon as every table it reads is
+    // there, unless one of them is LEFT JOINed (it may be NULL-extended later).
+    let at_level: Vec<Option<usize>> = filter
+        .iter()
+        .map(|c| match refs(c, sources) {
+            Some(r) if r.iter().all(|&x| !sources[x].left) => Some(r.into_iter().max().unwrap_or(0)),
+            _ => None,
+        })
+        .collect();
+    let mut row: Row = vec![None; sources.len()];
+    level(0, sources, filter, &at_level, rd, ctx, &mut row, emit).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn level(j: usize, sources: &[Source], filter: &[Expr], at_level: &[Option<usize>], rd: &dyn Reader, ctx: &mut Ctx, row: &mut Row, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<bool, String> {
+    if j == sources.len() {
+        // Last, the whole WHERE (conditions on LEFT JOINed tables included).
+        for c in filter {
+            let v = eval(c, &|q, n| lookup(sources, row, q, n), ctx)?;
+            if !truthy(&v) {
+                return Ok(true);
+            }
+        }
+        return emit(row);
+    }
+    let src = &sources[j];
+    let mut conds: Vec<Expr> = Vec::new();
+    if let Some(on) = &src.on {
+        conjuncts(on, &mut conds);
+    }
+    let on_conds = conds.clone();
+    if !src.left {
+        conds.extend(filter.iter().cloned());
+    }
+    let plan = plan_for(src, j, &conds, sources, row, ctx);
+    let mut matched = false;
+    let mut keep_going = true;
+    let mut err = None;
+    scan_rows(&src.def, plan.as_ref(), rd, &mut |_, vals| {
+        row[j] = Some(vals);
+        let ok = (|| -> Result<bool, String> {
+            for c in &on_conds {
+                if !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                    return Ok(false);
+                }
+            }
+            for (c, l) in filter.iter().zip(at_level) {
+                if *l == Some(j) && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        match ok {
+            Ok(true) => {
+                matched = true;
+                match level(j + 1, sources, filter, at_level, rd, ctx, row, emit) {
+                    Ok(go) => {
+                        keep_going = go;
+                        Ok(go)
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        Ok(false)
+                    }
+                }
+            }
+            Ok(false) => Ok(true),
+            Err(e) => {
+                err = Some(e);
+                Ok(false)
+            }
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    row[j] = None;
+    if keep_going && !matched && src.left {
+        // NULL-extended row.
+        return level(j + 1, sources, filter, at_level, rd, ctx, row, emit);
+    }
+    Ok(keep_going)
+}
+
+fn lookup(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
+    if n.starts_with("@@") {
+        return system_variable(n);
+    }
+    if n.starts_with('@') {
+        return Some(Value::Null); // user variables are not kept yet
+    }
+    value_in(sources, row, q, n)
+}
+
+// ---------- SELECT ----------
+
+/// Run a SELECT. Reads only; `rd` should be one consistent state.
+pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let sel = &Select {
+        items: sel
+            .items
+            .iter()
+            .map(|i| match i {
+                SelItem::Expr(e, a) => SelItem::Expr(with_session(e, s), a.clone()),
+                w => w.clone(),
+            })
+            .collect(),
+        filter: sel.filter.as_ref().map(|e| with_session(e, s)),
+        having: sel.having.as_ref().map(|e| with_session(e, s)),
+        ..sel.clone()
+    };
+    let sources = match &sel.from {
+        Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
+        None => Vec::new(),
+    };
+    // Output columns.
+    let mut cols: Vec<Column> = Vec::new();
+    let mut exprs: Vec<Expr> = Vec::new();
+    for item in &sel.items {
+        match item {
+            SelItem::Wild(q) => {
+                if sources.is_empty() {
+                    return Err("SELECT * needs a FROM".into());
+                }
+                let mut any = false;
+                for src in &sources {
+                    if let Some(q) = q {
+                        if !(src.binding.eq_ignore_ascii_case(q) || src.short.eq_ignore_ascii_case(q)) {
+                            continue;
+                        }
+                    }
+                    any = true;
+                    for c in &src.def.columns {
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.left });
+                        exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
+                    }
+                }
+                if !any {
+                    return Err(format!("unknown table {} in {}.*", q.clone().unwrap_or_default(), q.clone().unwrap_or_default()));
+                }
+            }
+            SelItem::Expr(e, alias) => {
+                let mut col = match e {
+                    Expr::Col(q, n) if !n.starts_with('@') => {
+                        let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
+                        let src = &sources[si];
+                        let c = &src.def.columns[ci];
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.left }
+                    }
+                    other => Column::computed(expr_text(other)),
+                };
+                if let Some(a) = alias {
+                    col.name = a.clone();
+                }
+                cols.push(col);
+                exprs.push(e.clone());
+            }
+        }
+    }
+    let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
+    // ORDER BY n / alias / expression, and GROUP BY the same.
+    let alias_of = |e: &Expr| -> Option<usize> {
+        match e {
+            Expr::Lit(Lit::Num(n)) => n.parse::<usize>().ok().filter(|&i| i >= 1 && i <= exprs.len()).map(|i| i - 1),
+            Expr::Col(None, n) => cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).filter(|&i| !matches!(&exprs[i], Expr::Col(None, m) if m.eq_ignore_ascii_case(n)) || locate(&sources, None, n).is_none()),
+            _ => None,
+        }
+    };
+    let group_exprs: Vec<Expr> = sel.group_by.iter().map(|g| alias_of(g).map(|i| exprs[i].clone()).unwrap_or(g.clone())).collect();
+    let mut filter = Vec::new();
+    if let Some(f) = &sel.filter {
+        conjuncts(f, &mut filter);
+    }
+    // Stop early when nothing needs every row.
+    let want = sel.limit.map(|l| l.saturating_add(sel.offset));
+    let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
+
+    let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
+    let mut seen = std::collections::HashSet::new();
+    if !grouped {
+        let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
+        let mut emit = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
+            let vals: Vec<Value> = exprs.iter().map(|e| eval(e, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
+            if sel.distinct && !seen.insert(distinct_key(&vals)) {
+                return Ok(true);
+            }
+            let keys: Vec<Value> = order_exprs
+                .iter()
+                .map(|o| match o {
+                    Ok(i) => Ok(vals[*i].clone()),
+                    Err(e) => eval(e, &|q, n| lookup(&sources, row, q, n), ctx),
+                })
+                .collect::<Result<_, _>>()?;
+            out_rows.push((vals, keys));
+            if out_rows.len() > MAX_RESULT_ROWS {
+                return Err(format!("the result has more than {} rows; add a LIMIT", MAX_RESULT_ROWS));
+            }
+            Ok(!(early && want.is_some_and(|w| out_rows.len() as u64 >= w)))
+        };
+        if sources.is_empty() {
+            let row: Row = Vec::new();
+            let pass = filter.iter().map(|c| eval(c, &|q, n| lookup(&sources, &row, q, n), ctx).map(|v| truthy(&v))).collect::<Result<Vec<_>, _>>()?.into_iter().all(|b| b);
+            if pass {
+                emit(&row, ctx)?;
+            }
+        } else {
+            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng };
+            join_rows(&sources, &filter, rd, ctx, &mut |row| emit(row, &mut c2))?;
+        }
+    } else {
+        // Groups in first-seen order; each keeps its first row (for columns
+        // that are neither grouped nor aggregated, as MySQL without
+        // ONLY_FULL_GROUP_BY) and its aggregate states.
+        let mut aggs: Vec<Expr> = Vec::new();
+        let lifted: Vec<Expr> = exprs.iter().map(|e| lift_aggs(e, &mut aggs)).collect();
+        let having = sel.having.as_ref().map(|h| lift_aggs(h, &mut aggs));
+        let order: Vec<(Result<usize, Expr>, bool)> = sel.order_by.iter().map(|(e, d)| (alias_of(e).ok_or_else(|| lift_aggs(e, &mut aggs)), *d)).collect();
+        let mut groups: Vec<(Row, Vec<AggState>)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let new_states = || aggs.iter().map(AggState::new).collect::<Result<Vec<_>, String>>();
+        let mut feed = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
+            let key: Vec<Value> = group_exprs.iter().map(|g| eval(g, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
+            let k = distinct_key(&key);
+            let gi = match index.get(&k) {
+                Some(&i) => i,
+                None => {
+                    groups.push((row.clone(), new_states()?));
+                    index.insert(k, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            for (st, a) in groups[gi].1.iter_mut().zip(&aggs) {
+                st.add(a, &|q, n| lookup(&sources, row, q, n), ctx)?;
+            }
+            if groups.len() > MAX_RESULT_ROWS {
+                return Err(format!("more than {} groups", MAX_RESULT_ROWS));
+            }
+            Ok(true)
+        };
+        if sources.is_empty() {
+            feed(&Vec::new(), ctx)?;
+        } else {
+            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng };
+            join_rows(&sources, &filter, rd, ctx, &mut |row| feed(row, &mut c2))?;
+        }
+        if groups.is_empty() && sel.group_by.is_empty() {
+            // Aggregates over no rows: one row (COUNT 0, SUM NULL, ...).
+            groups.push((vec![None; sources.len()], new_states()?));
+        }
+        for (row, states) in groups {
+            let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect();
+            let look = |q: Option<&str>, n: &str| -> Option<Value> {
+                if q == Some("\u{1}agg") {
+                    return n.parse::<usize>().ok().and_then(|i| done.get(i).cloned());
+                }
+                lookup(&sources, &row, q, n)
+            };
+            let vals: Vec<Value> = lifted.iter().map(|e| eval(e, &look, ctx)).collect::<Result<_, _>>()?;
+            if let Some(h) = &having {
+                // HAVING may name select aliases.
+                let hv = eval(h, &|q, n| if q.is_none() { cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).map(|i| vals[i].clone()).or_else(|| look(q, n)) } else { look(q, n) }, ctx)?;
+                if !truthy(&hv) {
+                    continue;
+                }
+            }
+            if sel.distinct && !seen.insert(distinct_key(&vals)) {
+                continue;
+            }
+            let keys: Vec<Value> = order
+                .iter()
+                .map(|(o, _)| match o {
+                    Ok(i) => Ok(vals[*i].clone()),
+                    Err(e) => eval(e, &look, ctx),
+                })
+                .collect::<Result<_, _>>()?;
+            out_rows.push((vals, keys));
+        }
+    }
+    if !sel.order_by.is_empty() {
+        let desc: Vec<bool> = sel.order_by.iter().map(|(_, d)| *d).collect();
+        out_rows.sort_by(|a, b| {
+            for (i, d) in desc.iter().enumerate() {
+                // NULLs first ascending, last descending (as MySQL).
+                let o = match (a.1[i].is_null(), b.1[i].is_null()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => compare(&a.1[i], &b.1[i]).unwrap_or(std::cmp::Ordering::Equal),
+                };
+                let o = if *d { o.reverse() } else { o };
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    let rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(v, _)| v).skip(sel.offset as usize).take(sel.limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
+    Ok(ResultSet { columns: cols, rows })
+}
+
+fn distinct_key(vals: &[Value]) -> String {
+    let mut k = String::new();
+    for v in vals {
+        match v {
+            Value::Null => k.push_str("\u{0}N"),
+            Value::Text(t) => {
+                k.push_str("\u{0}T");
+                k.push_str(&fold(t.trim_end_matches(' ')));
+            }
+            other => {
+                k.push_str("\u{0}V");
+                // Numbers compare by value: 1, 1.0 and 1.00 are one group.
+                match other.as_f64() {
+                    Some(f) if !matches!(other, Value::Bytes(_)) => k.push_str(&format!("{:?}", f)),
+                    _ => k.push_str(&format!("{:?}", other)),
+                }
+            }
+        }
+    }
+    k
+}
+
+/// One aggregate being computed over a group.
+enum AggState {
+    Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
+    Sum { acc: Option<Value>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
+    MinMax { best: Option<Value>, max: bool },
+    Concat { parts: Vec<String>, distinct: Option<std::collections::HashSet<String>> },
+}
+
+impl AggState {
+    fn new(e: &Expr) -> Result<AggState, String> {
+        let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
+        let distinct = matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT");
+        let set = || distinct.then(std::collections::HashSet::new);
+        Ok(match name.as_str() {
+            "count" => AggState::Count { n: 0, distinct: set() },
+            "sum" => AggState::Sum { acc: None, n: 0, avg: false, distinct: set() },
+            "avg" => AggState::Sum { acc: None, n: 0, avg: true, distinct: set() },
+            "min" => AggState::MinMax { best: None, max: false },
+            "max" => AggState::MinMax { best: None, max: true },
+            "group_concat" => AggState::Concat { parts: Vec::new(), distinct: set() },
+            other => return Err(format!("aggregate {} is not supported yet", other.to_uppercase())),
+        })
+    }
+
+    fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<(), String> {
+        let Expr::Func(_, args) = e else { return Ok(()) };
+        let args: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
+        let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
+        let any_null = vals.iter().any(|v| v.is_null());
+        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| set.as_mut().is_none_or(|s| s.insert(distinct_key(&vals)));
+        match self {
+            AggState::Count { n, distinct } => {
+                if !any_null && first_seen(distinct) {
+                    *n += 1;
+                }
+            }
+            AggState::Sum { acc, n, distinct, .. } => {
+                if let Some(v) = vals.first().filter(|v| !v.is_null()) {
+                    if first_seen(distinct) {
+                        let v = match v {
+                            Value::Text(t) => parse_number(t.trim()).unwrap_or(Value::Float(0.0)),
+                            other => other.clone(),
+                        };
+                        *acc = Some(match acc.take() {
+                            None => v,
+                            Some(a) => arith("+", a, v)?,
+                        });
+                        *n += 1;
+                    }
+                }
+            }
+            AggState::MinMax { best, max } => {
+                if let Some(v) = vals.first().filter(|v| !v.is_null()) {
+                    let replace = match best {
+                        None => true,
+                        Some(b) => {
+                            let o = compare(v, b);
+                            if *max { o == Some(std::cmp::Ordering::Greater) } else { o == Some(std::cmp::Ordering::Less) }
+                        }
+                    };
+                    if replace {
+                        *best = Some(v.clone());
+                    }
+                }
+            }
+            AggState::Concat { parts, distinct } => {
+                if !any_null && first_seen(distinct) {
+                    parts.push(vals.iter().map(|v| v.to_text().unwrap_or_default()).collect());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            AggState::Count { n, .. } => Value::Int(n as i64),
+            AggState::Sum { acc: None, .. } => Value::Null,
+            AggState::Sum { acc: Some(a), avg: false, .. } => match a {
+                // SUM of integers is a DECIMAL in MySQL; keep whole numbers exact.
+                Value::Int(i) => Value::Dec(i as i128, 0),
+                Value::UInt(u) => Value::Dec(u as i128, 0),
+                other => other,
+            },
+            AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
+            AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
+            AggState::Concat { parts, .. } => {
+                if parts.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Text(parts.join(","))
+                }
+            }
+        }
+    }
+}
+
+// ---------- UPDATE / DELETE ----------
+
+/// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
+fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
+    let sources = resolve_sources(t, &[], cat, s)?;
+    let mut conds = Vec::new();
+    if let Some(f) = filter {
+        conjuncts(&with_session(f, s), &mut conds);
+    }
+    let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
+    let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut err = None;
+    let early = order_by.is_empty();
+    scan_rows(&sources[0].def, plan.as_ref(), rd, &mut |pk, vals| {
+        let row: Row = vec![Some(vals)];
+        let r = (|| -> Result<Option<Vec<Value>>, String> {
+            for c in &conds {
+                if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(order_by.iter().map(|(e, _)| eval(e, &|q, n| lookup(&sources, &row, q, n), ctx)).collect::<Result<_, _>>()?))
+        })();
+        match r {
+            Ok(Some(keys)) => {
+                out.push((pk, row.into_iter().next().unwrap().unwrap(), keys));
+                Ok(!(early && limit.is_some_and(|l| out.len() as u64 >= l)))
+            }
+            Ok(None) => Ok(true),
+            Err(e) => {
+                err = Some(e);
+                Ok(false)
+            }
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if !order_by.is_empty() {
+        out.sort_by(|a, b| {
+            for (i, (_, d)) in order_by.iter().enumerate() {
+                let o = compare(&a.2[i], &b.2[i]).unwrap_or_else(|| a.2[i].is_null().cmp(&b.2[i].is_null()).reverse());
+                let o = if *d { o.reverse() } else { o };
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    let n = limit.map(|l| l as usize).unwrap_or(usize::MAX);
+    Ok((sources[0].def.clone(), out.into_iter().take(n).map(|(pk, v, _)| (pk, v)).collect()))
+}
+
+pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let (t, rows) = matching(&u.table, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
+    let targets: Vec<(usize, Expr)> = u.sets.iter().map(|(c, e)| t.column(c).map(|i| (i, with_session(e, s))).ok_or_else(|| format!("unknown column {} in {}", c, t.name))).collect::<Result<_, _>>()?;
+    for (ci, _) in &targets {
+        if t.columns[*ci].generated.is_some() {
+            return Err(format!("column {} is generated and cannot be set", t.columns[*ci].name));
+        }
+    }
+    let mut batch = Batch::default();
+    let mut out = Outcome::default();
+    let ai_col = t.auto_inc_column();
+    let mut ai_max = 0u64;
+    let binding = u.table.alias.clone().unwrap_or(u.table.name.clone());
+    for (old_pk, old) in rows {
+        out.matched += 1;
+        let mut vals = old.clone();
+        for (ci, e) in &targets {
+            // Later assignments see earlier ones (MySQL's single-table rule).
+            let snapshot = vals.clone();
+            let look = |q: Option<&str>, n: &str| -> Option<Value> {
+                if n.starts_with("@@") {
+                    return system_variable(n);
+                }
+                if q.is_some_and(|q| !q.eq_ignore_ascii_case(&binding) && !q.eq_ignore_ascii_case(&u.table.name)) {
+                    return None;
+                }
+                t.column(n).map(|i| snapshot[i].clone())
+            };
+            let v = match e {
+                Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[*ci], ctx)?,
+                _ => eval(e, &look, ctx)?,
+            };
+            vals[*ci] = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+        }
+        for (ci, c) in t.columns.iter().enumerate() {
+            if let Some((e, _)) = &c.generated {
+                let snapshot = vals.clone();
+                let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
+                vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+            }
+        }
+        let changed = vals.iter().zip(&old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));
+        if !changed {
+            continue;
+        }
+        // ON UPDATE CURRENT_TIMESTAMP columns not set explicitly.
+        for (ci, c) in t.columns.iter().enumerate() {
+            if c.on_update_now && !targets.iter().any(|(t, _)| *t == ci) {
+                vals[ci] = Value::Text(ctx.now.clone()).coerce(&c.kind)?;
+            }
+        }
+        for (ci, c) in t.columns.iter().enumerate() {
+            if !c.nullable && vals[ci].is_null() {
+                return Err(format!("column {} cannot be NULL", c.name));
+            }
+        }
+        if let Some(ai) = ai_col {
+            if let Some(i) = vals[ai].as_i128().filter(|&i| i > 0) {
+                ai_max = ai_max.max(i as u64);
+            }
+        }
+        let new_pk = pk_bytes(&t, &vals);
+        let new_rk = row_key(&t, &new_pk);
+        let old_rk = row_key(&t, &old_pk);
+        // Old entries out, then check the new keys, then write.
+        remove_row(&t, &old_rk, rd, &mut batch)?;
+        let l = Layered { base: rd, batch: &batch };
+        if new_pk != old_pk && l.get(&new_rk).is_some() {
+            return Err(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)));
+        }
+        let entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)> = t
+            .indexes
+            .iter()
+            .enumerate()
+            .map(|(i, ix)| {
+                let (k, v, u) = index_entry(&t, ix, &vals, &new_pk);
+                (k, v, u, i)
+            })
+            .collect();
+        if let Some((_, _, _, i)) = entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()) {
+            let ix = &t.indexes[*i];
+            return Err(format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name));
+        }
+        batch.put(new_rk, row_encode(&vals));
+        for (k, v, _, _) in entries {
+            batch.put(k, v);
+        }
+        out.affected += 1;
+    }
+    if ai_max > 0 {
+        let key = catalog_autoinc_key(t.id);
+        let cur = (Layered { base: rd, batch: &batch }).get(&key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0);
+        if ai_max > cur {
+            batch.put(key, ai_max.to_le_bytes().to_vec());
+        }
+    }
+    out.note = Some(format!("Rows matched: {}  Changed: {}  Warnings: 0", out.matched, out.affected));
+    Ok((batch, out))
+}
+
+pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let (t, rows) = matching(&d.table, &d.filter, &d.order_by, d.limit, cat, rd, ctx, s)?;
+    let mut batch = Batch::default();
+    let mut out = Outcome::default();
+    for (pk, _) in rows {
+        remove_row(&t, &row_key(&t, &pk), rd, &mut batch)?;
+        out.affected += 1;
+    }
+    Ok((batch, out))
+}
+
+// ---------- SHOW ----------
+
+fn text(s: impl Into<String>) -> Value {
+    Value::Text(s.into())
+}
+
+fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
+    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows }
+}
+
+fn like_match(pat: &Option<String>, name: &str) -> bool {
+    let Some(p) = pat else { return true };
+    let e = Expr::Like { e: Box::new(Expr::Lit(Lit::Str(name.into()))), pat: Box::new(Expr::Lit(Lit::Str(p.clone()))), not: false };
+    eval(&e, &|_, _| None, &mut Ctx::default()).map(|v| truthy(&v)).unwrap_or(false)
+}
+
+pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, String> {
+    let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
+        let db = t.db.clone().unwrap_or_else(|| s.database.clone());
+        let full = format!("{}.{}", db, t.name);
+        cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))
+    };
+    Ok(match sh {
+        Show::Databases => {
+            let mut dbs: Vec<String> = cat.tables.keys().filter_map(|k| k.split('.').next().map(String::from)).collect();
+            dbs.push("information_schema".into());
+            if !s.database.is_empty() {
+                dbs.push(s.database.clone());
+            }
+            dbs.sort();
+            dbs.dedup();
+            simple(&["Database"], dbs.into_iter().map(|d| vec![text(d)]).collect())
+        }
+        Show::Tables { db, like, full } => {
+            let db = db.clone().unwrap_or_else(|| s.database.clone());
+            let head = format!("Tables_in_{}", db);
+            let names: Vec<String> = cat.tables.keys().filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
+            if *full {
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n), text("BASE TABLE")]).collect() }
+            } else {
+                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect() }
+            }
+        }
+        Show::Columns { table, full } => {
+            let t = table_of(table)?;
+            let key_of = |ci: usize| -> &'static str {
+                if t.pk.iter().any(|p| p.col == ci) {
+                    "PRI"
+                } else if t.indexes.iter().any(|ix| ix.unique && ix.parts.len() == 1 && ix.parts[0].col == ci) {
+                    "UNI"
+                } else if t.indexes.iter().any(|ix| ix.parts.first().is_some_and(|p| p.col == ci)) {
+                    "MUL"
+                } else {
+                    ""
+                }
+            };
+            let rows = t
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| {
+                    let default = match &c.default {
+                        None => Value::Null,
+                        Some(d) => text(match d {
+                            Default::Value(l) => lit_value(l).to_text().unwrap_or_default(),
+                            Default::Keyword(k, _) => k.clone(),
+                            Default::Expr(e) => expr_text(e),
+                        }),
+                    };
+                    let extra = if c.auto_increment {
+                        "auto_increment".to_string()
+                    } else if c.generated.is_some() {
+                        if c.generated.as_ref().unwrap().1 { "STORED GENERATED" } else { "VIRTUAL GENERATED" }.to_string()
+                    } else if c.on_update_now {
+                        "DEFAULT_GENERATED on update CURRENT_TIMESTAMP".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let collation = match &c.kind {
+                        Kind::Text { mode: TextMode::Folded { .. }, .. } => text("utf8mb4_0900_ai_ci"),
+                        Kind::Text { .. } => text("utf8mb4_bin"),
+                        _ => Value::Null,
+                    };
+                    let mut r = vec![text(c.name.clone()), text(type_name(&c.kind))];
+                    if *full {
+                        r.push(collation);
+                    }
+                    r.extend([text(if c.nullable { "YES" } else { "NO" }), text(key_of(ci)), default, text(extra)]);
+                    if *full {
+                        r.extend([text("select,insert,update,references"), text("")]);
+                    }
+                    r
+                })
+                .collect();
+            if *full {
+                simple(&["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"], rows)
+            } else {
+                simple(&["Field", "Type", "Null", "Key", "Default", "Extra"], rows)
+            }
+        }
+        Show::CreateTable(tr) => {
+            let t = table_of(tr)?;
+            let sql = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
+            simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
+        }
+        Show::Index(tr) => {
+            let t = table_of(tr)?;
+            let mut rows = Vec::new();
+            let short = tr.name.clone();
+            let mut push = |name: &str, unique: bool, parts: &[Part]| {
+                for (i, p) in parts.iter().enumerate() {
+                    let c = &t.columns[p.col];
+                    rows.push(vec![
+                        text(short.clone()),
+                        Value::Int(if unique { 0 } else { 1 }),
+                        text(name),
+                        Value::Int(i as i64 + 1),
+                        text(c.name.clone()),
+                        text(if p.desc { "D" } else { "A" }),
+                        Value::Int(0),
+                        p.prefix.map(|x| Value::Int(x as i64)).unwrap_or(Value::Null),
+                        Value::Null,
+                        text(if c.nullable { "YES" } else { "" }),
+                        text("BTREE"),
+                        text(""),
+                        text(""),
+                        text("YES"),
+                        Value::Null,
+                    ]);
+                }
+            };
+            push("PRIMARY", true, &t.pk);
+            for ix in &t.indexes {
+                push(&ix.name, ix.unique, &ix.parts);
+            }
+            simple(&["Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality", "Sub_part", "Packed", "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression"], rows)
+        }
+        Show::Variables { like } => {
+            const NAMES: &[&str] = &[
+                "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
+                "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "version", "version_comment", "wait_timeout",
+            ];
+            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(v.to_text().unwrap_or_default())])).collect();
+            simple(&["Variable_name", "Value"], rows)
+        }
+        Show::Other(w) => match w.as_str() {
+            "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),
+            "ENGINES" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),
+            "COLLATION" => simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen"], vec![vec![text("utf8mb4_0900_ai_ci"), text("utf8mb4"), Value::Int(255), text("Yes"), text("Yes"), Value::Int(0)]]),
+            "CHARACTER" | "CHARSET" => simple(&["Charset", "Description", "Default collation", "Maxlen"], vec![vec![text("utf8mb4"), text("UTF-8 Unicode"), text("utf8mb4_0900_ai_ci"), Value::Int(4)]]),
+            _ => simple(&["Variable_name", "Value"], Vec::new()),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::execute;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Mem(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);
+
+    impl Reader for Mem {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.0.borrow().get(k).cloned()
+        }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    }
+
+    fn sess() -> Session {
+        Session { database: "app".into(), ..std::default::Default::default() }
+    }
+
+    fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
+        let stmt = crate::parse_script(sql).map_err(|e| e.to_string())?.remove(0).stmt;
+        let cat = Catalog::load(db)?;
+        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1 };
+        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &sess())?;
+        for (k, v) in b.changes {
+            match v {
+                Some(v) => db.0.borrow_mut().insert(k, v),
+                None => db.0.borrow_mut().remove(&k),
+            };
+        }
+        Ok(o)
+    }
+
+    /// Counts reads so a test can see an index was used.
+    struct Counting<'a>(&'a Mem, std::cell::Cell<usize>);
+    impl Reader for Counting<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.1.set(self.1.get() + 1);
+            self.0.get(k)
+        }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let r = self.0.scan(s, e, limit);
+            self.1.set(self.1.get() + r.len());
+            r
+        }
+    }
+
+    fn q(db: &Mem, sql: &str) -> Vec<Vec<String>> {
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("not a select: {}", sql) };
+        let cat = Catalog::load(db).unwrap();
+        let rs = select(&sel, &cat, db, &mut Ctx::default(), &sess()).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
+    }
+
+    fn reads(db: &Mem, sql: &str) -> usize {
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+        let cat = Catalog::load(db).unwrap();
+        let c = Counting(db, std::cell::Cell::new(0));
+        select(&sel, &cat, &c, &mut Ctx::default(), &sess()).unwrap();
+        c.1.get()
+    }
+
+    fn setup() -> Mem {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE app.users (id INT NOT NULL AUTO_INCREMENT, email VARCHAR(100) NOT NULL, name VARCHAR(50), age INT, PRIMARY KEY (id), UNIQUE KEY ue (email), KEY ka (age))").unwrap();
+        run(&db, "CREATE TABLE app.posts (id INT NOT NULL AUTO_INCREMENT, user_id INT NOT NULL, title VARCHAR(100), score DECIMAL(6,2), PRIMARY KEY (id), KEY ku (user_id))").unwrap();
+        run(&db, "INSERT INTO users (email, name, age) VALUES ('a@x', 'Ann', 30), ('b@x', 'Bob', 25), ('c@x', 'Cy', NULL), ('d@x', 'Di', 30)").unwrap();
+        run(&db, "INSERT INTO posts (user_id, title, score) VALUES (1, 'p1', 1.50), (1, 'p2', 2.25), (2, 'p3', 4.00), (9, 'orphan', 0.10)").unwrap();
+        db
+    }
+
+    #[test]
+    fn where_order_limit_and_aliases() {
+        let db = setup();
+        assert_eq!(q(&db, "SELECT name FROM users WHERE age = 30 ORDER BY name DESC"), vec![vec!["Di"], vec!["Ann"]]);
+        assert_eq!(q(&db, "SELECT id, name AS n FROM users ORDER BY n LIMIT 1, 2"), vec![vec!["2", "Bob"], vec!["3", "Cy"]]);
+        assert_eq!(q(&db, "SELECT name FROM users WHERE age IS NULL"), vec![vec!["Cy"]]);
+        assert_eq!(q(&db, "SELECT name FROM users WHERE email = 'B@X'"), vec![vec!["Bob"]], "folded text compares case-blind");
+        assert_eq!(q(&db, "SELECT name FROM users WHERE id IN (4, 2) ORDER BY 1"), vec![vec!["Bob"], vec!["Di"]]);
+        assert_eq!(q(&db, "SELECT name FROM users WHERE age BETWEEN 26 AND 30 AND name LIKE 'A%'"), vec![vec!["Ann"]]);
+        assert_eq!(q(&db, "SELECT name FROM users ORDER BY age, id"), vec![vec!["Cy"], vec!["Bob"], vec!["Ann"], vec!["Di"]], "NULL first ascending");
+        assert_eq!(q(&db, "SELECT 1 + 1, 'x' AS s"), vec![vec!["2", "x"]]);
+        assert_eq!(q(&db, "SELECT DATABASE(), @@version_comment"), vec![vec!["app", "nadb"]]);
+    }
+
+    #[test]
+    fn aggregates_and_groups() {
+        let db = setup();
+        assert_eq!(q(&db, "SELECT COUNT(*), COUNT(age), MAX(age), MIN(name) FROM users"), vec![vec!["4", "3", "30", "Ann"]]);
+        assert_eq!(q(&db, "SELECT age, COUNT(*) AS c FROM users GROUP BY age HAVING c > 1"), vec![vec!["30", "2"]]);
+        assert_eq!(q(&db, "SELECT user_id, SUM(score) FROM posts GROUP BY user_id ORDER BY SUM(score) DESC"), vec![vec!["2", "4.00"], vec!["1", "3.75"], vec!["9", "0.10"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE id > 100"), vec![vec!["0"]]);
+        assert_eq!(q(&db, "SELECT SUM(age) FROM users WHERE id > 100"), vec![vec!["NULL"]]);
+        assert_eq!(q(&db, "SELECT COUNT(DISTINCT age) FROM users"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT DISTINCT age FROM users WHERE age IS NOT NULL ORDER BY age"), vec![vec!["25"], vec!["30"]]);
+    }
+
+    #[test]
+    fn joins_inner_and_left() {
+        let db = setup();
+        assert_eq!(
+            q(&db, "SELECT u.name, p.title FROM users u JOIN posts p ON p.user_id = u.id ORDER BY p.id"),
+            vec![vec!["Ann", "p1"], vec!["Ann", "p2"], vec!["Bob", "p3"]]
+        );
+        assert_eq!(
+            q(&db, "SELECT u.name, COUNT(p.id) FROM users u LEFT JOIN posts p ON p.user_id = u.id GROUP BY u.id ORDER BY u.id"),
+            vec![vec!["Ann", "2"], vec!["Bob", "1"], vec!["Cy", "0"], vec!["Di", "0"]]
+        );
+        assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE p.id IS NULL ORDER BY u.name"), vec![vec!["Cy"], vec!["Di"]]);
+        assert_eq!(q(&db, "SELECT users.name, posts.title FROM users, posts WHERE posts.user_id = users.id AND posts.score > 2 ORDER BY 2"), vec![vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    #[test]
+    fn indexes_narrow_reads() {
+        let db = setup();
+        for i in 0..500 {
+            run(&db, &format!("INSERT INTO users (email, name, age) VALUES ('u{}@x', 'U{}', {})", i, i, 40 + i % 7)).unwrap();
+        }
+        let full = reads(&db, "SELECT name FROM users WHERE name = 'U7'");
+        assert!(full > 500, "no index on name: a full scan ({})", full);
+        assert!(reads(&db, "SELECT name FROM users WHERE id = 7") <= 2, "primary key point read");
+        assert!(reads(&db, "SELECT name FROM users WHERE email = 'u7@x'") <= 3, "unique index then the row");
+        let r = reads(&db, "SELECT name FROM users WHERE age = 41");
+        assert!(r < 200, "secondary index range ({})", r);
+        assert!(reads(&db, "SELECT name FROM users WHERE id > 500") < 20, "primary key range");
+        assert!(reads(&db, "SELECT name FROM users LIMIT 3") <= 1000, "LIMIT stops early (one page)");
+        // A value that does not convert exactly must not narrow wrongly.
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE id = 2.5"), vec![vec!["0"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE id < 2.5"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE age = '41'"), vec![vec!["72"]]);
+        // Join uses the inner table's index.
+        let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
+        assert!(j < 10, "join through ku ({})", j);
+    }
+
+    #[test]
+    fn update_and_delete() {
+        let db = setup();
+        let o = run(&db, "UPDATE users SET age = age + 1 WHERE age = 30").unwrap();
+        assert_eq!((o.matched, o.affected), (2, 2));
+        assert_eq!(q(&db, "SELECT name FROM users WHERE age = 31 ORDER BY id"), vec![vec!["Ann"], vec!["Di"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE age = 30"), vec![vec!["0"]], "old index entries are gone");
+        let o = run(&db, "UPDATE users SET name = 'Bob' WHERE id = 2").unwrap();
+        assert_eq!((o.matched, o.affected), (1, 0), "unchanged rows match but do not change");
+        assert!(run(&db, "UPDATE users SET email = 'a@x' WHERE id = 2").unwrap_err().contains("duplicate"), "unique key");
+        assert!(run(&db, "UPDATE users SET id = 1 WHERE id = 2").unwrap_err().contains("duplicate"), "primary key");
+        run(&db, "UPDATE users SET id = 10 WHERE id = 2").unwrap();
+        assert_eq!(q(&db, "SELECT name, email FROM users WHERE id = 10"), vec![vec!["Bob", "b@x"]]);
+        assert_eq!(q(&db, "SELECT id FROM users WHERE email = 'b@x'"), vec![vec!["10"]], "unique entry follows the new key");
+        let o = run(&db, "INSERT INTO users (email) VALUES ('e@x')").unwrap();
+        assert_eq!(o.last_insert_id, 11, "auto-increment moved past an updated id");
+        let o = run(&db, "DELETE FROM posts WHERE user_id = 1").unwrap();
+        assert_eq!(o.affected, 2);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM posts WHERE user_id = 1"), vec![vec!["0"]]);
+        let o = run(&db, "DELETE FROM users ORDER BY id DESC LIMIT 2").unwrap();
+        assert_eq!(o.affected, 2);
+        assert_eq!(q(&db, "SELECT id FROM users ORDER BY id"), vec![vec!["1"], vec!["3"], vec!["4"]]);
+        assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be NULL"));
+    }
+
+    #[test]
+    fn show_and_describe() {
+        let db = setup();
+        let cat = Catalog::load(&db).unwrap();
+        let rs = show_stmt(&Show::Tables { db: None, like: None, full: false }, &cat, &sess()).unwrap();
+        assert_eq!(rs.columns[0].name, "Tables_in_app");
+        assert_eq!(rs.rows.len(), 2);
+        let Stmt::Show(sh) = crate::parse_script("SHOW FULL COLUMNS FROM users").unwrap().remove(0).stmt else { panic!() };
+        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        assert_eq!(rs.rows[0][0].to_text().unwrap(), "id");
+        assert_eq!(rs.rows[0][1].to_text().unwrap(), "int");
+        assert_eq!(rs.rows[0][4].to_text().unwrap(), "PRI");
+        assert_eq!(rs.rows[0][6].to_text().unwrap(), "auto_increment");
+        let Stmt::Show(sh) = crate::parse_script("SHOW INDEX FROM users").unwrap().remove(0).stmt else { panic!() };
+        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        assert_eq!(rs.rows.iter().map(|r| r[2].to_text().unwrap()).collect::<Vec<_>>(), vec!["PRIMARY", "ue", "ka"]);
+        let Stmt::Show(sh) = crate::parse_script("SHOW CREATE TABLE users").unwrap().remove(0).stmt else { panic!() };
+        assert!(show_stmt(&sh, &cat, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
+    }
+}

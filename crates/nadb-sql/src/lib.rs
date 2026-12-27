@@ -8,6 +8,7 @@ pub mod eval;
 pub mod exec;
 pub mod lexer;
 pub mod parser;
+pub mod query;
 pub mod split;
 pub mod value;
 

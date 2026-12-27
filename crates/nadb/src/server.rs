@@ -199,6 +199,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
     let mut sql_inflight: std::collections::VecDeque<(u64, String, mpsc::Sender<String>)> = std::collections::VecDeque::new();
     let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
+    let querying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Answers decided against the overlay with nothing of their own to write
     // (an error, an INSERT IGNORE that skipped every row): held until the
     // statement they read (by req) is confirmed, since it might never commit.
@@ -493,7 +494,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                     Cmd::Status => {
-                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent));
+                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
@@ -520,6 +521,44 @@ pub fn serve(opts: ServeOpts) -> ! {
                 catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
             }
             publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+            // Reads (SELECT, SHOW) start here like any statement, so they see
+            // everything sent before them, then run on their own thread over a
+            // frozen view while the loop goes on.
+            while sql_running.is_none() && sql_queue.front().is_some_and(|q| matches!(q.2, Stmt::Select(_) | Stmt::Show(_))) && overlay.is_empty() && store.applied() == node.last_index() {
+                let (db, _text, stmt, _prep, reply) = sql_queue.pop_front().unwrap();
+                if querying.load(std::sync::atomic::Ordering::SeqCst) >= 16 {
+                    let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"16 queries are running; try again\"}".into());
+                    continue;
+                }
+                let Ok(view) = store.view(store.applied()) else {
+                    let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                    continue;
+                };
+                let cat = catalog.clone().unwrap_or_default();
+                let busy = querying.clone();
+                busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+                let mut ctx = Ctx::new(wall, random_seed());
+                thread::Builder::new()
+                    .name("query".into())
+                    .spawn(move || {
+                        let t0 = Instant::now();
+                        let at = view.at;
+                        let session = Session { database: db, ..Default::default() };
+                        let rd = ViewReader(view);
+                        let res = match &stmt {
+                            Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
+                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
+                            _ => unreachable!(),
+                        };
+                        let _ = reply.send(match res {
+                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis()),
+                            Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
+                        });
+                        busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    })
+                    .unwrap();
+            }
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply)) = sql_queue.pop_front() {
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
@@ -532,7 +571,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             if let Some(mut r) = sql_running.take() {
                 what = "executing a statement slice";
                 let cat = catalog.as_ref().unwrap();
-                let session = Session { database: r.db.clone() };
+                let session = Session { database: r.db.clone(), ..Default::default() };
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
                 let budget = Instant::now();
                 let step: Result<bool, String> = match &r.stmt {
@@ -797,7 +836,7 @@ fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCata
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     let now = Ctx::new(wall, 1).now;
     // Errors are left to the loop's serial path, which words them the same.
-    exec::prepare_insert(ins, &cat, &Session { database: db.to_string() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
+    exec::prepare_insert(ins, &cat, &Session { database: db.to_string(), ..Default::default() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
 }
 
 /// A change to the catalog was applied: prepared rows built against the old
@@ -1179,9 +1218,8 @@ fn role_name(n: &Node) -> &'static str {
     }
 }
 
-fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>) -> String {
-    let stt = store.stats();
-    let reads = format!("{{\"gets\":{},\"blocks_read\":{},\"block_bytes_read\":{},\"levels\":[{}]}}", stt.gets, stt.blocks_read, nadb_store::BLOCK_BYTES_READ.load(std::sync::atomic::Ordering::Relaxed), stt.level_tables.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>, dir: &std::path::Path) -> String {
+    let reads = reads_json(store);
     let lp: Vec<String> = spent.iter().map(|(k, (us, n))| format!("\"{}\":{{\"ms\":{},\"turns\":{}}}", k, us / 1000, n)).collect();
     let peers: Vec<String> = n
         .peer_progress()
@@ -1190,7 +1228,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"loop\":{{{}}},\"reads\":{},\"peers\":[{}]}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -1210,7 +1248,8 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         http.map(|h| format!("\"{}\"", esc(h))).unwrap_or("null".into()),
         lp.join(","),
         reads,
-        peers.join(",")
+        peers.join(","),
+        crate::sysinfo::snapshot(dir)
     )
 }
 
@@ -1242,6 +1281,72 @@ fn random_seed() -> u64 {
 fn die(msg: &str) -> ! {
     eprintln!("nadb: {}", msg);
     std::process::exit(1)
+}
+
+/// A frozen store view as a SQL reader (queries run over one consistent state).
+struct ViewReader(nadb_store::View);
+
+impl Reader for ViewReader {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.0.scan(start, end, limit)
+    }
+}
+
+/// A query result: columns (name, table, type) and rows of JSON values.
+fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String {
+    use nadb_sql::value::Kind;
+    let cols: Vec<String> = rs
+        .columns
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"name\":\"{}\",\"table\":\"{}\",\"type\":{}}}",
+                esc(&c.name),
+                esc(&c.table),
+                c.kind.as_ref().map(|k| format!("\"{}\"", esc(&nadb_sql::value::type_name(k)))).unwrap_or("null".into())
+            )
+        })
+        .collect();
+    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None };
+    let mut rows = String::new();
+    for (i, r) in rs.rows.iter().enumerate() {
+        if i > 0 {
+            rows.push(',');
+        }
+        rows.push('[');
+        for (j, v) in r.iter().enumerate() {
+            if j > 0 {
+                rows.push(',');
+            }
+            rows.push_str(&value_json(v, rs.columns.get(j).and_then(|c| c.kind.as_ref()).unwrap_or(&any)));
+        }
+        rows.push(']');
+    }
+    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), at, ms)
+}
+
+/// Store reads and the block cache, for STATUS.
+fn reads_json(store: &Store) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let stt = store.stats();
+    let c = nadb_store::cache::global();
+    let (hits, misses) = (c.hits.load(Relaxed), c.misses.load(Relaxed));
+    format!(
+        "{{\"gets\":{},\"blocks_read\":{},\"block_bytes_read\":{},\"levels\":[{}],\"cache\":{{\"bytes\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate\":{:.4},\"evictions\":{}}}}}",
+        stt.gets,
+        stt.blocks_read,
+        nadb_store::BLOCK_BYTES_READ.load(Relaxed),
+        stt.level_tables.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","),
+        c.bytes(),
+        c.capacity(),
+        hits,
+        misses,
+        if hits + misses > 0 { hits as f64 / (hits + misses) as f64 } else { 0.0 },
+        c.evictions.load(Relaxed)
+    )
 }
 
 /// The statements these answers were decided against may not have

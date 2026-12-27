@@ -8,6 +8,7 @@ use crate::value::{fold, parse_number, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
+#[derive(Clone, Debug, Default)]
 pub struct Ctx {
     /// UTC "YYYY-MM-DD HH:MM:SS.ffffff"
     pub now: String,
@@ -120,7 +121,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     Some(fold(x.trim_end_matches(' ')).cmp(&fold(y.trim_end_matches(' '))))
 }
 
-fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
+pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }

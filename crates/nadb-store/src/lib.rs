@@ -17,6 +17,7 @@
 //! (newer level-0 tables newer than older ones), which are newer than those in
 //! level 1, and so on down. Reads rely on it to stop at the first hit.
 
+pub mod cache;
 mod table;
 
 use std::cmp::{Ordering, Reverse};
@@ -206,9 +207,12 @@ const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN2");
 const OLD_MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
 
 /// See `Store::view`.
+#[derive(Clone)]
 pub struct View {
     pub at: Version,
-    mems: Vec<Vec<Rec>>,
+    /// Memtable copies (newest first), each in engine order. Shared, so a
+    /// View is cheap to clone and to read many times (queries).
+    mems: Vec<Arc<Vec<Rec>>>,
     l0: Vec<Arc<Table>>,
     levels: Vec<Vec<Arc<Table>>>,
 }
@@ -220,14 +224,41 @@ impl View {
         self.range(&[], None)
     }
 
+    /// The value of `key` at the view's version (newest source first).
+    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        for m in &self.mems {
+            let i = m.partition_point(|r| r.key.as_slice() < key);
+            if let Some(r) = m.get(i).filter(|r| r.key == key) {
+                return r.val.clone();
+            }
+        }
+        for t in &self.l0 {
+            if let Some(r) = t.get(key, self.at) {
+                return r.val;
+            }
+        }
+        for lv in &self.levels {
+            let i = lv.partition_point(|t| t.last_key.as_slice() < key);
+            if let Some(r) = lv.get(i).and_then(|t| t.get(key, self.at)) {
+                return r.val;
+            }
+        }
+        None
+    }
+
+    /// Up to `limit` live keys in [start, end).
+    pub fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.clone().range(start, Some(end)).take(limit).collect()
+    }
+
     /// Live keys in [start, end) at the view's version, in key order.
     pub fn range(self, start: &[u8], end: Option<&[u8]>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         let at = self.at;
         let end: Option<Vec<u8>> = end.map(|e| e.to_vec());
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in self.mems {
-            let st = start.to_vec();
-            srcs.push(Box::new(m.into_iter().filter(move |r| r.key.as_slice() >= st.as_slice())));
+            let from = m.partition_point(|r| r.key.as_slice() < start);
+            srcs.push(Box::new((from..m.len()).map(move |i| m[i].clone())));
         }
         for t in &self.l0 {
             srcs.push(Box::new(t.seek(start, u64::MAX)));
@@ -768,9 +799,9 @@ impl Store {
         let copy = |m: &Mem| -> Vec<Rec> {
             m.iter().filter(|((_, Reverse(v)), _)| *v <= at).map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() }).collect()
         };
-        let mut mems = vec![copy(&self.mem)];
+        let mut mems = vec![Arc::new(copy(&self.mem))];
         if let Some(imm) = &self.imm {
-            mems.push(copy(imm));
+            mems.push(Arc::new(copy(imm)));
         }
         Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone() })
     }

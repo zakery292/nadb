@@ -65,6 +65,8 @@ struct IdxEntry {
 
 pub struct Table {
     pub id: u64,
+    /// Process-unique: the block cache key (ids repeat across stores).
+    uid: u64,
     file: File,
     index: Vec<IdxEntry>,
     bloom: Vec<u64>,
@@ -340,7 +342,7 @@ pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
     if last_key < first_key {
         return Err(corrupt("table key range is inverted"));
     }
-    Ok(Table { id, file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
+    Ok(Table { id, uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
 impl Table {
@@ -411,53 +413,94 @@ impl Table {
         Ok(out)
     }
 
-    /// Iterate from the first record at or after (key, version) in engine order.
-    pub fn seek(self: &Arc<Self>, key: &[u8], ver: Version) -> TableIter {
-        let i = self.index.partition_point(|e| order(&e.key, e.ver, key, ver) != Ordering::Greater).saturating_sub(1);
-        let mut recs = self.load(i);
-        let skip = recs.iter().position(|r| order(&r.key, r.ver, key, ver) != Ordering::Less).unwrap_or(recs.len());
-        recs.drain(..skip);
-        TableIter { t: self.clone(), next_block: i + 1, recs: recs.into_iter() }
+    fn block_at(&self, key: &[u8], ver: Version) -> usize {
+        self.index.partition_point(|e| order(&e.key, e.ver, key, ver) != Ordering::Greater).saturating_sub(1)
     }
 
+    /// Iterate from the first record at or after (key, version) in engine
+    /// order. The first block goes through the block cache (a range read
+    /// usually stays near its start); later blocks are only looked up in it,
+    /// so one long scan cannot push the hot blocks out.
+    pub fn seek(self: &Arc<Self>, key: &[u8], ver: Version) -> TableIter {
+        let i = self.block_at(key, ver);
+        let blk = self.load(i, Fill::Yes);
+        let pos = blk.iter().position(|r| order(&r.key, r.ver, key, ver) != Ordering::Less).unwrap_or(blk.len());
+        TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::No }
+    }
+
+    /// Every record, for compaction: uses cached blocks but adds none.
     pub fn iter(self: &Arc<Self>) -> TableIter {
-        self.seek(&[], u64::MAX)
+        TableIter { t: self.clone(), next_block: 0, blk: Arc::new(Vec::new()), pos: 0, fill: Fill::No }
     }
 
     /// Newest version of `key` at or below `at`, if this table holds one.
+    /// Point reads fill the block cache.
     pub fn get(self: &Arc<Self>, key: &[u8], at: Version) -> Option<Rec> {
         if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() || !self.may_contain(key) {
             return None;
         }
-        self.seek(key, at).next().filter(|r| r.key == key)
+        // Records are in (key asc, version desc) order: the first record at
+        // or after (key, at) is the newest visible version if its key matches.
+        // It may be the first record of the next block.
+        let mut i = self.block_at(key, at);
+        loop {
+            let blk = self.load(i, Fill::Yes);
+            let p = blk.partition_point(|r| order(&r.key, r.ver, key, at) == Ordering::Less);
+            if p < blk.len() {
+                let r = &blk[p];
+                return (r.key == key).then(|| r.clone());
+            }
+            i += 1;
+            if i >= self.index.len() {
+                return None;
+            }
+        }
     }
 
-    fn load(&self, i: usize) -> Vec<Rec> {
+    fn load(&self, i: usize, fill: Fill) -> crate::cache::Block {
         if i >= self.index.len() {
-            return Vec::new();
+            return Arc::new(Vec::new());
+        }
+        let cache = crate::cache::global();
+        if let Some(b) = cache.get(self.uid, i as u32) {
+            return b;
         }
         // Fail-stop: a block that changed under us must never become a wrong answer.
-        self.read_block(i).unwrap_or_else(|e| panic!("nadb-store: table {:06} block {}: {}; refusing to continue", self.id, i, e))
+        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| panic!("nadb-store: table {:06} block {}: {}; refusing to continue", self.id, i, e)));
+        if fill == Fill::Yes {
+            cache.insert(self.uid, i as u32, b.clone());
+        }
+        b
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fill {
+    Yes,
+    No,
 }
 
 pub struct TableIter {
     t: Arc<Table>,
     next_block: usize,
-    recs: std::vec::IntoIter<Rec>,
+    blk: crate::cache::Block,
+    pos: usize,
+    fill: Fill,
 }
 
 impl Iterator for TableIter {
     type Item = Rec;
     fn next(&mut self) -> Option<Rec> {
         loop {
-            if let Some(r) = self.recs.next() {
-                return Some(r);
+            if let Some(r) = self.blk.get(self.pos) {
+                self.pos += 1;
+                return Some(r.clone());
             }
             if self.next_block >= self.t.index.len() {
                 return None;
             }
-            self.recs = self.t.load(self.next_block).into_iter();
+            self.blk = self.t.load(self.next_block, self.fill);
+            self.pos = 0;
             self.next_block += 1;
         }
     }

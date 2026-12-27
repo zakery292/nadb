@@ -197,6 +197,8 @@ pub trait Reader {
 #[derive(Default, Clone)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Arc<TableDef>>,
+    /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
+    pub create_sql: BTreeMap<String, String>,
 }
 
 impl Catalog {
@@ -223,6 +225,7 @@ impl Catalog {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
                 };
                 cat.tables.insert(name.clone(), Arc::new(TableDef::new(&ct, id, &name)?));
+                cat.create_sql.insert(name.clone(), sql.trim().to_string());
             }
             match page.last() {
                 Some((k, _)) if page.len() == 1000 => {

@@ -10,6 +10,7 @@ use nadb_sql::ast::Stmt;
 use nadb_sql::split::Statements;
 
 use crate::cluster::Member;
+use crate::server::esc;
 use crate::{die, field, simple_request, SqlConn};
 
 #[derive(Default)]
@@ -21,6 +22,10 @@ struct TableTally {
     /// Statements whose fate was unknown (indeterminate, dropped, timed out)
     /// and could not be settled by a retry. Such a table fails parity.
     unsure: u64,
+    /// Rows are not sent to this table: its CREATE failed, or it already
+    /// existed with a different definition (the dump's keys and types do not
+    /// hold there, so writes and retries could go wrong).
+    blocked: Option<String>,
     first_error: Option<String>,
     created: bool,
     /// Column sets (lower case) of the primary key and each unique key,
@@ -145,11 +150,15 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     let mut sent = 0u64;
     let mut buf = Vec::new();
     let mut window: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
+    // For the import record (doc: the console's Imports screen).
+    let mut stats = RunStats { t0: Some(t0), ..Default::default() };
     if verify_only {
         eprintln!("verify only: {} ({:.1} MB) against database '{}' (nothing is written)", file, total as f64 / 1e6, db);
     } else {
         eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
     }
+    // A verify writes nothing to the cluster, so it keeps no import record.
+    let journal = if verify_only { None } else { Journal::start(&members, file, db) };
     while let Some(stmt) = stmts.next() {
         let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
         // Parse here too: to count rows per table, and to skip what nadb ignores without a round trip.
@@ -157,9 +166,27 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Ok(Some(p)) => p.stmt,
             Ok(None) => continue,
             Err(e) => {
+                stats.statements += 1;
+                stats.unreadable += 1;
                 other_errors.push(format!("unreadable statement: {} — {}", e, text.chars().take(80).collect::<String>()));
                 continue;
             }
+        };
+        stats.statements += 1;
+        // Statements the engine runs but a restore must not: the content
+        // check is built from the dump's INSERT rows, so an UPDATE or DELETE
+        // applied here would make the proof wrong. USE and transaction
+        // markers carry no data (the target database is on the command line).
+        let parsed = match parsed {
+            Stmt::Use(_) => Stmt::Other("USE".into()),
+            Stmt::Begin => Stmt::Other("BEGIN".into()),
+            Stmt::Commit => Stmt::Other("COMMIT".into()),
+            Stmt::Rollback => Stmt::Other("ROLLBACK".into()),
+            Stmt::Update(_) => Stmt::Other("UPDATE".into()),
+            Stmt::Delete(_) => Stmt::Other("DELETE".into()),
+            Stmt::Select(_) => Stmt::Other("SELECT".into()),
+            Stmt::Show(_) => Stmt::Other("SHOW".into()),
+            other => other,
         };
         let (table, rows) = match &parsed {
             Stmt::Other(w) => {
@@ -169,16 +196,19 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 if harmless(w, &text) {
                     *skipped.entry(w.clone()).or_default() += 1;
                 } else {
+                    stats.unsupported.push(format!("{} is not supported by restore: {}", w, text.trim().chars().take(80).collect::<String>()));
                     other_errors.push(format!("statement not supported by restore, not applied: {}", text.trim().chars().take(80).collect::<String>()));
                 }
                 continue;
             }
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Use(_) => unreachable!("mapped to Other above"),
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
             Stmt::DropTable { names, .. } => {
                 // mysqldump drops each table before creating it; a drop after
                 // the CREATE would leave a final state the report cannot check.
                 if let Some(n) = names.iter().find(|n| tally.contains_key(n.rsplit('.').next().unwrap_or(n))) {
+                    stats.unsupported.push(format!("DROP TABLE {} after its CREATE: the final state cannot be checked", n));
                     other_errors.push(format!("the dump drops table {} after creating it: not supported, not applied", n));
                     continue;
                 }
@@ -192,6 +222,14 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 Stmt::CreateTable(ct) => e.content.create(ct, &format!("{}.{}", db, t)),
                 Stmt::Insert(i) => e.content.insert(i, &mut buf),
                 _ => {}
+            }
+        }
+        if let (Stmt::Insert(_), Some(t)) = (&parsed, &table) {
+            if let Some(why) = tally.get(t).and_then(|e| e.blocked.clone()) {
+                let e = tally.get_mut(t).unwrap();
+                e.errors += 1;
+                e.first_error.get_or_insert(why);
+                continue;
             }
         }
         sent += 1;
@@ -228,6 +266,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             last = Instant::now();
             let done = stmts.bytes_read as f64;
             let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
+            if let Some(j) = &journal {
+                j.update(if total > 0 { done * 100.0 / total as f64 } else { 0.0 }, sent, rows);
+            }
             eprintln!(
                 "  {:5.1}%  {:.1} MB  {} statements sent  {} rows confirmed  {:.0} rows/s",
                 if total > 0 { done * 100.0 / total as f64 } else { 0.0 },
@@ -242,7 +283,20 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     let secs = t0.elapsed().as_secs_f64();
     let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
     eprintln!("restore: {} statements, {} rows in {:.1} s ({:.0} rows/s)", sent, rows, secs, rows as f64 / secs);
-    report(&members, db, &tally, &skipped, &other_errors, verify_only);
+    if let Some(j) = &journal {
+        // Loaded; the parity checks follow (the console shows "checking").
+        j.update(100.0, sent, rows);
+    }
+    stats.sent = sent;
+    stats.load_s = secs;
+    stats.settle_failed = (other_errors.len() as u64).saturating_sub(stats.unreadable + stats.unsupported.len() as u64);
+    let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
+    if let Some(j) = journal {
+        j.finish(if at_parity { "done" } else { "failed" }, &json);
+    }
+    if !at_parity {
+        std::process::exit(1);
+    }
 }
 
 fn detail(r: &str) -> String {
@@ -365,6 +419,20 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
             let e = tally.get_mut(t).unwrap();
             e.created = ok;
             (e.keys, e.autoinc) = key_columns(ct);
+            // CREATE ... IF NOT EXISTS on a table that exists changes nothing:
+            // the keys that make a retry safe are the existing table's, not the
+            // dump's. Trust the dump's only if the definitions are the same.
+            if ok && field(&r, "note").is_some_and(|n| n.contains("already exists")) {
+                let same = e.content.shape.is_some() && existing_shape(conn, &format!("{}.{}", db, t)) == e.content.shape;
+                if !same {
+                    e.keys.clear();
+                    e.blocked = Some("the table already exists with a different definition; its rows were not sent".into());
+                }
+            }
+            if !ok {
+                e.keys.clear();
+                e.blocked = Some(format!("CREATE failed ({}); its rows were not sent", detail(&r)));
+            }
             if !ok {
                 e.errors += 1;
                 e.first_error.get_or_insert(detail(&r));
@@ -384,6 +452,12 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
         (None, _) if !ok => other_errors.push(detail(&r)),
         _ => {}
     }
+}
+
+/// The definition fingerprint nadb holds for a table (TABLES `shape`).
+fn existing_shape(conn: &mut SqlConn, full: &str) -> Option<String> {
+    let tables = simple_request(conn.members(), "TABLES")?;
+    tables.split("{\"name\":").skip(1).map(|o| format!("{{\"name\":{}", o)).find(|o| field(o, "name") == Some(full)).and_then(|o| field(&o, "shape").map(String::from))
 }
 
 /// The primary key and unique keys of a table as lower-case column sets
@@ -446,7 +520,7 @@ fn harmless(word: &str, text: &str) -> bool {
         .map(|w| w.to_ascii_uppercase())
         .collect();
     match word {
-        "SET" | "LOCK" | "UNLOCK" | "USE" => true,
+        "SET" | "LOCK" | "UNLOCK" | "USE" | "BEGIN" | "COMMIT" => true,
         "ALTER" => words.len() == 5 && words[1] == "TABLE" && (words[3] == "DISABLE" || words[3] == "ENABLE") && words[4] == "KEYS",
         "CREATE" | "DROP" => words.get(1).map_or(false, |w| w == "DATABASE" || w == "SCHEMA"),
         _ => false,
@@ -480,7 +554,9 @@ fn read_after(members: &[Member], line: &str, wait: std::time::Duration, min_at:
     None
 }
 
-fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String], verify_only: bool) {
+/// Prints the parity report; returns whether the restore is at parity and
+/// the same report as JSON (for the import record).
+fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String], verify_only: bool, stats: &RunStats) -> (bool, String) {
     // Let what this restore sent settle before checking (a verify writes
     // nothing, not even the barrier). Unsure statements are failed anyway.
     let settled = if verify_only { Some(0) } else { barrier(members) };
@@ -505,6 +581,8 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     );
     let (mut ok_tables, mut bad_tables) = (0, 0);
     let mut totals = [0u64; 9];
+    let mut per_table: Vec<String> = Vec::new();
+    let (mut created, mut shape_matched, mut content_matched, mut rows_nadb) = (0u64, 0u64, 0u64, 0u64);
     for (name, t) in tally {
         let full = format!("{}.{}", db, name);
         let i = info.get(&full).cloned().unwrap_or_default();
@@ -607,6 +685,30 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             if field(&i, "auto_increment") == Some("true") { "yes" } else { "" },
             note.chars().take(110).collect::<String>()
         );
+        created += t.created as u64;
+        shape_matched += shape_ok as u64;
+        content_matched += content_ok as u64;
+        rows_nadb += nrows.unwrap_or(0);
+        per_table.push(format!(
+            "{{\"name\":\"{}\",\"created\":{},\"rows_in_dump\":{},\"rows_in_nadb\":{},\"rows_confirmed\":{},\"content\":\"{}\",\"definition_match\":{},\"matched\":{},\"failed_statements\":{},\"unsure_statements\":{},\"note\":\"{}\"}}",
+            esc(name),
+            t.created,
+            t.rows_in_dump,
+            nrows.map(|n| n.to_string()).unwrap_or("null".into()),
+            t.rows_loaded,
+            if content_ok {
+                "same"
+            } else if c.broken.is_some() {
+                "not comparable"
+            } else {
+                "differs"
+            },
+            shape_ok,
+            matched,
+            t.errors,
+            t.unsure,
+            esc(&note.chars().take(300).collect::<String>())
+        ));
     }
     println!();
     println!(
@@ -637,15 +739,327 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         println!("other error: {}", e);
     }
     // Automated migrations rely on the exit code: anything short of full
-    // parity is a failure.
-    if ok_tables + bad_tables == 0 {
+    // parity is a failure (the caller exits 1).
+    let verdict = if ok_tables + bad_tables == 0 {
         // An empty or truncated dump must never pass as a restore.
-        eprintln!("restore: NOT at parity (the dump defines no tables)");
-        std::process::exit(1);
+        Some("the dump defines no tables".to_string())
+    } else if bad_tables > 0 || !other.is_empty() {
+        Some(format!("{} tables differ, {} other errors", bad_tables, other.len()))
+    } else {
+        None
+    };
+    if let Some(v) = &verdict {
+        eprintln!("restore: NOT at parity ({})", v);
     }
-    if bad_tables > 0 || !other.is_empty() {
-        eprintln!("restore: NOT at parity ({} tables differ, {} other errors)", bad_tables, other.len());
-        std::process::exit(1);
+    let failed: u64 = tally.values().map(|t| t.errors).sum::<u64>() + stats.settle_failed;
+    let unsure: u64 = tally.values().map(|t| t.unsure).sum();
+    let skipped_n: u64 = skipped.values().sum();
+    let rows_dump: u64 = tally.values().map(|t| t.rows_in_dump).sum();
+    let rows_confirmed: u64 = tally.values().map(|t| t.rows_loaded).sum();
+    let jstr = |v: &[String]| v.iter().map(|e| format!("\"{}\"", esc(e))).collect::<Vec<_>>().join(",");
+    let total_s = stats.t0.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let json = format!(
+        concat!(
+            "{{\"mode\":\"{}\",\"database\":\"{}\",\"at_parity\":{},\"verdict\":{},",
+            "\"tables\":{{\"total\":{},\"created\":{},\"matched\":{},\"definition_matched\":{},\"content_matched\":{}}},",
+            "\"statements\":{{\"total\":{},\"sent\":{},\"applied\":{},\"skipped\":{},\"skipped_by_kind\":{{{}}},\"unsupported\":{},\"unsupported_reasons\":[{}],\"unreadable\":{},\"failed\":{},\"unsure\":{}}},",
+            "\"rows\":{{\"in_dump\":{},\"confirmed\":{},\"in_nadb\":{}}},",
+            "\"features\":{{\"secondary_indexes\":{},\"unique_keys\":{},\"foreign_keys\":{},\"generated_columns\":{},\"auto_increment\":{},\"auto_timestamps\":{},\"folded_text\":{},\"choice\":{},\"json\":{}}},",
+            "\"load_s\":{:.1},\"duration_s\":{:.1},\"rows_per_s\":{:.0},\"other_errors\":[{}],\"per_table\":[{}]}}"
+        ),
+        if verify_only { "verify" } else { "restore" },
+        esc(db),
+        verdict.is_none(),
+        verdict.as_ref().map(|v| format!("\"{}\"", esc(v))).unwrap_or("null".into()),
+        ok_tables + bad_tables,
+        created,
+        ok_tables,
+        shape_matched,
+        content_matched,
+        stats.statements,
+        stats.sent,
+        stats.sent.saturating_sub(failed + unsure),
+        skipped_n,
+        skipped.iter().map(|(k, v)| format!("\"{}\":{}", esc(k), v)).collect::<Vec<_>>().join(","),
+        stats.unsupported.len(),
+        jstr(&stats.unsupported.iter().take(20).cloned().collect::<Vec<_>>()),
+        stats.unreadable,
+        failed,
+        unsure,
+        rows_dump,
+        rows_confirmed,
+        rows_nadb,
+        totals[0],
+        totals[1],
+        totals[2],
+        totals[3],
+        totals[8],
+        totals[7],
+        totals[4],
+        totals[5],
+        totals[6],
+        stats.load_s,
+        total_s,
+        if stats.load_s > 0.0 { rows_confirmed as f64 / stats.load_s } else { 0.0 },
+        jstr(&other.iter().take(10).map(|e| e.chars().take(300).collect()).collect::<Vec<_>>()),
+        per_table.join(",")
+    );
+    (verdict.is_none(), json)
+}
+
+/// Statement counts the parity report does not keep per table.
+#[derive(Default)]
+struct RunStats {
+    t0: Option<Instant>,
+    /// Every statement read from the dump (applied, skipped or not).
+    statements: u64,
+    /// Sent to the cluster (or, in a verify, checked as if sent).
+    sent: u64,
+    unreadable: u64,
+    /// Why each statement that was not applied was refused.
+    unsupported: Vec<String>,
+    /// Statements with no table that the cluster refused.
+    settle_failed: u64,
+    load_s: f64,
+}
+
+/// The import record in replicated tables, for the console:
+///
+/// - `nadb_system.imports`: one row with state `running` when the restore
+///   starts, and a second row when it ends, state `done` or `failed`, whose
+///   `report` JSON names the first (`"import_id"`) and holds the parity report.
+///   (There is no UPDATE yet, so a state change is a new row.)
+///
+/// Every row carries an id chosen here (`row_id`), so a write whose outcome
+/// is unknown (the Peacekeeper died mid-statement) is simply sent again: if
+/// the first attempt committed, the retry hits a duplicate key and the row
+/// is there exactly once.
+/// - `nadb_system.import_progress`: a row about every 5 s while it runs
+///   (`import_id` = the first row's id), from a thread of its own, so the
+///   rows keep coming while the parity checks run (pct 100).
+///
+/// A restore killed on the way keeps its `running` row; the console tells
+/// it from a live one by the age of its last progress row. Writing the
+/// record never fails the restore: on an error it says so once and stops.
+struct Journal {
+    conn: SqlConn,
+    id: u64,
+    started: String,
+    file: String,
+    target: String,
+    shared: std::sync::Arc<std::sync::Mutex<Progress>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    beat: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    pct: f64,
+    statements: u64,
+    rows: u64,
+}
+
+const SYSTEM_DB: &str = "nadb_system";
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+const CREATE_IMPORTS: &str = "CREATE TABLE IF NOT EXISTS imports (id BIGINT NOT NULL AUTO_INCREMENT, started DATETIME, file VARCHAR(255), target VARCHAR(64), state VARCHAR(16), report JSON, PRIMARY KEY (id))";
+const CREATE_PROGRESS: &str = "CREATE TABLE IF NOT EXISTS import_progress (id BIGINT NOT NULL AUTO_INCREMENT, import_id BIGINT, at DATETIME, pct DOUBLE, statements BIGINT, rows_confirmed BIGINT, rows_per_s DOUBLE, PRIMARY KEY (id))";
+
+impl Journal {
+    fn start(members: &[Member], file: &str, db: &str) -> Option<Journal> {
+        let mut conn = SqlConn::new(members.to_vec());
+        for ddl in [CREATE_IMPORTS, CREATE_PROGRESS] {
+            if let Err(e) = journal_write(&mut conn, ddl) {
+                eprintln!("restore: cannot keep an import record ({}); the restore goes on without it", e);
+                return None;
+            }
+        }
+        // The file name only: directories may name people or hosts.
+        let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let started = utc_now();
+        // Even: the outcome row takes id + 1.
+        let id = row_id() & !1;
+        let sql = format!(
+            "INSERT INTO imports (id, started, file, target, state, report) VALUES ({}, '{}', '{}', '{}', 'running', NULL)",
+            id,
+            started,
+            sql_str(&name),
+            sql_str(db)
+        );
+        if let Err(e) = journal_write(&mut conn, &sql) {
+            eprintln!("restore: cannot keep an import record ({}); the restore goes on without it", e);
+            return None;
+        }
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Progress::default()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let beat = {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            let mut bconn = SqlConn::new(members.to_vec());
+            std::thread::Builder::new()
+                .name("import-progress".into())
+                .spawn(move || {
+                    let mut prev: Option<(Instant, u64)> = Some((Instant::now(), 0));
+                    let mut next = Instant::now() + PROGRESS_EVERY;
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        if Instant::now() < next {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                        next = Instant::now() + PROGRESS_EVERY;
+                        let p = *shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if !progress_row(&mut bconn, id, p, &mut prev) {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        };
+        Some(Journal { conn, id, started, file: name, target: db.to_string(), shared, stop, beat })
+    }
+
+    fn update(&self, pct: f64, statements: u64, rows: u64) {
+        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = Progress { pct, statements, rows };
+    }
+
+    fn finish(mut self, state: &str, report: &str) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.beat.take() {
+            let _ = h.join();
+        }
+        let report = format!("{{\"import_id\":{},{}", self.id, report.strip_prefix('{').unwrap_or(report));
+        let r = journal_write(
+            &mut self.conn,
+            &format!(
+                "INSERT INTO imports (id, started, file, target, state, report) VALUES ({}, '{}', '{}', '{}', '{}', '{}')",
+                self.id + 1,
+                self.started,
+                sql_str(&self.file),
+                sql_str(&self.target),
+                state,
+                sql_str(&report)
+            ),
+        );
+        if let Err(e) = r {
+            eprintln!("restore: could not record the import's outcome: {}", e);
+        }
+    }
+}
+
+/// A journal row id: milliseconds since 1970 × 1000 plus a random part, so
+/// ids grow with time, rows of concurrent imports do not collide, and the
+/// value stays below 2^53 (the console reads it as a plain number).
+fn row_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(ms);
+    ms * 1000 + h.finish() % 1000
+}
+
+/// Run one journal statement, sending it again while its outcome is unknown
+/// or no Peacekeeper answers (for up to a minute). Each statement is safe to
+/// repeat: CREATE ... IF NOT EXISTS, or an INSERT with an explicit id, where
+/// a duplicate key on a retry means an earlier attempt committed.
+fn journal_write(conn: &mut SqlConn, sql: &str) -> Result<(), String> {
+    let mut last = String::new();
+    let until = Instant::now() + std::time::Duration::from_secs(60);
+    for attempt in 0.. {
+        if attempt > 0 && Instant::now() >= until {
+            break;
+        }
+        let r = conn.run(SYSTEM_DB, sql);
+        if field(&r, "ok") == Some("true") {
+            return Ok(());
+        }
+        last = detail(&r);
+        if attempt > 0 && last.contains("duplicate") {
+            return Ok(());
+        }
+        let again = matches!(
+            field(&r, "error"),
+            Some("connection_lost") | Some("indeterminate") | Some("timeout") | Some("retry") | Some("not_leader") | Some("no_peacekeeper")
+        );
+        if !again {
+            return Err(last);
+        }
+        conn.reset();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+    }
+    Err(last)
+}
+
+/// One progress row; the rate is over the interval since the last one.
+/// False after a failure (the thread then stops writing).
+fn progress_row(conn: &mut SqlConn, id: u64, p: Progress, prev: &mut Option<(Instant, u64)>) -> bool {
+    let now = Instant::now();
+    let rate = match prev {
+        Some((t, rows)) => p.rows.saturating_sub(*rows) as f64 / now.duration_since(*t).as_secs_f64().max(0.001),
+        None => 0.0,
+    };
+    *prev = Some((now, p.rows));
+    let r = journal_write(
+        conn,
+        &format!(
+            "INSERT INTO import_progress (id, import_id, at, pct, statements, rows_confirmed, rows_per_s) VALUES ({}, {}, '{}', {:.2}, {}, {}, {:.1})",
+            row_id(),
+            id,
+            utc_now(),
+            p.pct,
+            p.statements,
+            p.rows,
+            rate
+        ),
+    );
+    if let Err(e) = r {
+        eprintln!("restore: stopped recording import progress: {}", e);
+        return false;
+    }
+    true
+}
+
+/// A SQL string literal's body: backslashes and quotes escaped.
+fn sql_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "''")
+}
+
+/// The current UTC time as 'YYYY-MM-DD HH:MM:SS'.
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    utc_text(secs)
+}
+
+fn utc_text(secs: u64) -> String {
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::{sql_str, utc_text};
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00");
+        assert_eq!(utc_text(951_782_400), "2000-02-29 00:00:00");
+        assert_eq!(utc_text(1_798_761_599), "2026-12-31 23:59:59");
+    }
+
+    #[test]
+    fn sql_strings_round_trip() {
+        let s = r#"{"note":"it's a \"q\" \\ path"}"#;
+        let sql = format!("INSERT INTO t VALUES ('{}')", sql_str(s));
+        let toks = nadb_sql::lexer::tokenize(&sql).unwrap();
+        assert!(toks.iter().any(|t| matches!(&t.tok, nadb_sql::lexer::Tok::Str(x) if x == s)), "{}", sql);
     }
 }
 

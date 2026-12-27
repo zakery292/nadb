@@ -136,6 +136,350 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `name`, `db`.`name`, with an optional alias (`AS a` or a bare name).
+    fn table_ref(&mut self, alias: bool) -> R<TableRef> {
+        let mut db = None;
+        let mut name = self.ident()?;
+        if self.eat_sym(".") {
+            db = Some(name);
+            name = self.ident()?;
+        }
+        let alias = if !alias {
+            None
+        } else if self.eat_kw("AS") {
+            Some(self.ident()?)
+        } else {
+            match self.peek().clone() {
+                Tok::Quoted(a) => {
+                    self.bump();
+                    Some(a)
+                }
+                Tok::Word(a) if !is_clause_word(&a) => {
+                    self.bump();
+                    Some(a)
+                }
+                _ => None,
+            }
+        };
+        Ok(TableRef { db, name, alias })
+    }
+
+    fn select_paren(&mut self) -> R<Select> {
+        if self.eat_sym("(") {
+            let s = self.select_paren()?;
+            self.expect_sym(")")?;
+            return Ok(s);
+        }
+        self.select()
+    }
+
+    fn select(&mut self) -> R<Select> {
+        self.expect_kw("SELECT")?;
+        let mut distinct = false;
+        loop {
+            if self.eat_kw("DISTINCT") || self.eat_kw("DISTINCTROW") {
+                distinct = true;
+            } else if !(self.eat_kw("ALL")
+                || self.eat_kw("SQL_CALC_FOUND_ROWS")
+                || self.eat_kw("SQL_NO_CACHE")
+                || self.eat_kw("SQL_CACHE")
+                || self.eat_kw("HIGH_PRIORITY")
+                || self.eat_kw("STRAIGHT_JOIN")
+                || self.eat_kw("SQL_SMALL_RESULT")
+                || self.eat_kw("SQL_BIG_RESULT"))
+            {
+                break;
+            }
+        }
+        let mut items = Vec::new();
+        loop {
+            if self.eat_sym("*") {
+                items.push(SelItem::Wild(None));
+            } else if matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) && matches!(self.peek_at(1), Tok::Sym(".")) && matches!(self.peek_at(2), Tok::Sym("*")) {
+                let t = self.ident()?;
+                self.bump();
+                self.bump();
+                items.push(SelItem::Wild(Some(t)));
+            } else {
+                let e = self.expr()?;
+                let alias = if self.eat_kw("AS") {
+                    Some(match self.bump() {
+                        Tok::Word(a) | Tok::Quoted(a) | Tok::Str(a) => a,
+                        _ => return self.err("expected an alias"),
+                    })
+                } else {
+                    match self.peek().clone() {
+                        Tok::Quoted(a) | Tok::Str(a) => {
+                            self.bump();
+                            Some(a)
+                        }
+                        Tok::Word(a) if !is_clause_word(&a) => {
+                            self.bump();
+                            Some(a)
+                        }
+                        _ => None,
+                    }
+                };
+                items.push(SelItem::Expr(e, alias));
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0 };
+        if self.eat_kw("FROM") {
+            if self.is_kw("DUAL") {
+                self.bump();
+            } else {
+                sel.from = Some(self.table_ref(true)?);
+                loop {
+                    let kind = if self.eat_sym(",") {
+                        sel.joins.push(Join { kind: JoinKind::Inner, table: self.table_ref(true)?, on: None });
+                        continue;
+                    } else if self.eat_kw("LEFT") {
+                        self.eat_kw("OUTER");
+                        self.expect_kw("JOIN")?;
+                        JoinKind::Left
+                    } else if self.is_kw("RIGHT") {
+                        return self.err("RIGHT JOIN is not supported yet (write it as a LEFT JOIN)");
+                    } else if self.eat_kw("INNER") || self.eat_kw("CROSS") {
+                        self.expect_kw("JOIN")?;
+                        JoinKind::Inner
+                    } else if self.eat_kw("JOIN") || self.eat_kw("STRAIGHT_JOIN") {
+                        JoinKind::Inner
+                    } else {
+                        break;
+                    };
+                    let table = self.table_ref(true)?;
+                    let on = if self.eat_kw("ON") {
+                        Some(self.expr()?)
+                    } else if self.eat_kw("USING") {
+                        // USING (a, b) = left.a = right.a AND ...
+                        self.expect_sym("(")?;
+                        let left = sel.joins.last().map(|j| &j.table).or(sel.from.as_ref()).cloned().unwrap();
+                        let lq = left.alias.clone().unwrap_or(left.name.clone());
+                        let rq = table.alias.clone().unwrap_or(table.name.clone());
+                        let mut cond: Option<Expr> = None;
+                        loop {
+                            let c = self.ident()?;
+                            let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(lq.clone()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
+                            cond = Some(match cond {
+                                None => eq,
+                                Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),
+                            });
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(")")?;
+                        cond
+                    } else {
+                        None
+                    };
+                    sel.joins.push(Join { kind, table, on });
+                }
+            }
+        }
+        if self.eat_kw("WHERE") {
+            sel.filter = Some(self.expr()?);
+        }
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            loop {
+                sel.group_by.push(self.expr()?);
+                self.eat_kw("ASC");
+                self.eat_kw("DESC");
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if self.eat_kw("WITH") {
+                return self.err("GROUP BY ... WITH ROLLUP is not supported yet");
+            }
+        }
+        if self.eat_kw("HAVING") {
+            sel.having = Some(self.expr()?);
+        }
+        sel.order_by = self.order_by()?;
+        (sel.limit, sel.offset) = self.limit()?;
+        // Locking reads: the statement is answered from a consistent state.
+        if self.eat_kw("FOR") {
+            if !(self.eat_kw("UPDATE") || self.eat_kw("SHARE")) {
+                return self.err("expected FOR UPDATE or FOR SHARE");
+            }
+            if self.eat_kw("NOWAIT") || self.eat_kw("SKIP") {
+                self.eat_kw("LOCKED");
+            }
+        } else if self.eat_kw("LOCK") {
+            self.expect_kw("IN")?;
+            self.expect_kw("SHARE")?;
+            self.expect_kw("MODE")?;
+        }
+        if self.is_kw("UNION") {
+            return self.err("UNION is not supported yet");
+        }
+        Ok(sel)
+    }
+
+    fn order_by(&mut self) -> R<Vec<(Expr, bool)>> {
+        let mut out = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let e = self.expr()?;
+                let desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    self.eat_kw("ASC");
+                    false
+                };
+                out.push((e, desc));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn whole(&mut self) -> R<u64> {
+        match self.bump() {
+            Tok::Num(n) => n.parse().or_else(|_| self.err("expected a whole number")),
+            _ => {
+                self.p -= 1;
+                self.err("expected a number")
+            }
+        }
+    }
+
+    /// LIMIT n | LIMIT off, n | LIMIT n OFFSET off
+    fn limit(&mut self) -> R<(Option<u64>, u64)> {
+        if !self.eat_kw("LIMIT") {
+            return Ok((None, 0));
+        }
+        let a = self.whole()?;
+        if self.eat_sym(",") {
+            let b = self.whole()?;
+            return Ok((Some(b), a));
+        }
+        if self.eat_kw("OFFSET") {
+            let off = self.whole()?;
+            return Ok((Some(a), off));
+        }
+        Ok((Some(a), 0))
+    }
+
+    fn update(&mut self) -> R<Update> {
+        self.expect_kw("UPDATE")?;
+        self.eat_kw("LOW_PRIORITY");
+        self.eat_kw("IGNORE");
+        let table = self.table_ref(true)?;
+        if self.is_kw("JOIN") || self.is_kw("INNER") || self.is_kw("LEFT") || matches!(self.peek(), Tok::Sym(",")) {
+            return self.err("UPDATE over several tables is not supported yet");
+        }
+        self.expect_kw("SET")?;
+        let mut sets = Vec::new();
+        loop {
+            let mut c = self.ident()?;
+            if self.eat_sym(".") {
+                c = self.ident()?;
+            }
+            self.expect_sym("=")?;
+            sets.push((c, self.expr()?));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
+        let order_by = self.order_by()?;
+        let (limit, off) = self.limit()?;
+        if off > 0 {
+            return self.err("UPDATE takes LIMIT n without an offset");
+        }
+        Ok(Update { table, sets, filter, order_by, limit })
+    }
+
+    fn delete(&mut self) -> R<Delete> {
+        self.expect_kw("DELETE")?;
+        self.eat_kw("LOW_PRIORITY");
+        self.eat_kw("QUICK");
+        self.eat_kw("IGNORE");
+        self.expect_kw("FROM")?;
+        let table = self.table_ref(true)?;
+        if self.is_kw("USING") || matches!(self.peek(), Tok::Sym(",")) {
+            return self.err("DELETE over several tables is not supported yet");
+        }
+        let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
+        let order_by = self.order_by()?;
+        let (limit, off) = self.limit()?;
+        if off > 0 {
+            return self.err("DELETE takes LIMIT n without an offset");
+        }
+        Ok(Delete { table, filter, order_by, limit })
+    }
+
+    fn show(&mut self) -> R<Show> {
+        self.expect_kw("SHOW")?;
+        let full = self.eat_kw("FULL");
+        self.eat_kw("SESSION");
+        self.eat_kw("GLOBAL");
+        let like = |p: &mut Self| -> R<Option<String>> {
+            if p.eat_kw("LIKE") {
+                Ok(Some(p.string()?))
+            } else if p.eat_kw("WHERE") {
+                p.skip_to_semicolon();
+                Ok(None)
+            } else {
+                Ok(None)
+            }
+        };
+        if self.eat_kw("DATABASES") || self.eat_kw("SCHEMAS") {
+            like(self)?;
+            return Ok(Show::Databases);
+        }
+        if self.eat_kw("TABLES") {
+            let db = if self.eat_kw("FROM") || self.eat_kw("IN") { Some(self.ident()?) } else { None };
+            let like = like(self)?;
+            return Ok(Show::Tables { db, like, full });
+        }
+        if self.eat_kw("COLUMNS") || self.eat_kw("FIELDS") {
+            if !(self.eat_kw("FROM") || self.eat_kw("IN")) {
+                return self.err("expected FROM");
+            }
+            let mut table = self.table_ref(false)?;
+            if self.eat_kw("FROM") || self.eat_kw("IN") {
+                table.db = Some(self.ident()?);
+            }
+            like(self)?;
+            return Ok(Show::Columns { table, full });
+        }
+        if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateTable(self.table_ref(false)?));
+        }
+        if self.eat_kw("INDEX") || self.eat_kw("INDEXES") || self.eat_kw("KEYS") {
+            if !(self.eat_kw("FROM") || self.eat_kw("IN")) {
+                return self.err("expected FROM");
+            }
+            let mut table = self.table_ref(false)?;
+            if self.eat_kw("FROM") || self.eat_kw("IN") {
+                table.db = Some(self.ident()?);
+            }
+            self.skip_to_semicolon();
+            return Ok(Show::Index(table));
+        }
+        if self.eat_kw("VARIABLES") {
+            return Ok(Show::Variables { like: like(self)? });
+        }
+        let w = match self.peek() {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        self.skip_to_semicolon();
+        Ok(Show::Other(w))
+    }
+
     /// Next statement, or None at the end.
     pub fn next_stmt(&mut self) -> R<Option<Parsed>> {
         while self.eat_sym(";") {}
@@ -164,6 +508,29 @@ impl<'a> Parser<'a> {
             Stmt::DropTable { names, if_exists }
         } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
             Stmt::Insert(self.insert()?)
+        } else if self.is_kw("SELECT") || (matches!(self.peek(), Tok::Sym("(")) && self.is_kw_at(1, "SELECT")) {
+            Stmt::Select(self.select_paren()?)
+        } else if self.is_kw("UPDATE") {
+            Stmt::Update(self.update()?)
+        } else if self.is_kw("DELETE") {
+            Stmt::Delete(self.delete()?)
+        } else if self.is_kw("SHOW") {
+            Stmt::Show(self.show()?)
+        } else if self.is_kw("DESCRIBE") || self.is_kw("DESC") || (self.is_kw("EXPLAIN") && !self.is_kw_at(1, "SELECT")) {
+            self.bump();
+            Stmt::Show(Show::Columns { table: self.table_ref(false)?, full: false })
+        } else if self.is_kw("BEGIN") || (self.is_kw("START") && self.is_kw_at(1, "TRANSACTION")) {
+            self.skip_to_semicolon();
+            Stmt::Begin
+        } else if self.is_kw("COMMIT") {
+            self.skip_to_semicolon();
+            Stmt::Commit
+        } else if self.is_kw("ROLLBACK") && !self.is_kw_at(1, "TO") {
+            self.skip_to_semicolon();
+            Stmt::Rollback
+        } else if self.is_kw("USE") {
+            self.bump();
+            Stmt::Use(self.ident()?)
         } else {
             let w = match self.peek() {
                 Tok::Word(w) => w.to_ascii_uppercase(),
@@ -991,4 +1358,12 @@ UNLOCK TABLES;";
         assert_eq!(op, "or");
         assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
     }
+}
+
+/// Words that end a select item or table name: never taken as a bare alias.
+fn is_clause_word(w: &str) -> bool {
+    const W: &[&str] = &[
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW",
+    ];
+    W.iter().any(|k| k.eq_ignore_ascii_case(w))
 }

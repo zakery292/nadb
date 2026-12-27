@@ -88,13 +88,13 @@ impl Batch {
 }
 
 /// Reads see the statement's own writes first.
-struct Layered<'a> {
-    base: &'a dyn Reader,
-    batch: &'a Batch,
+pub(crate) struct Layered<'a> {
+    pub(crate) base: &'a dyn Reader,
+    pub(crate) batch: &'a Batch,
 }
 
 impl Layered<'_> {
-    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         match self.batch.changes.get(k) {
             Some(v) => v.clone(),
             None => self.base.get(k),
@@ -104,17 +104,26 @@ impl Layered<'_> {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Outcome {
+    /// Rows changed (UPDATE: only rows whose values changed).
     pub affected: u64,
+    /// UPDATE: rows the WHERE matched, changed or not.
+    pub matched: u64,
     pub last_insert_id: u64,
     pub note: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
 pub struct Session {
     /// Database that unqualified table names belong to.
     pub database: String,
+    /// LAST_INSERT_ID() of this connection.
+    pub last_insert_id: u64,
+    /// CONNECTION_ID() and USER(), for drivers that ask.
+    pub connection_id: u64,
+    pub user: String,
 }
 
-fn qualify(s: &Session, name: &str) -> String {
+pub(crate) fn qualify(s: &Session, name: &str) -> String {
     if name.contains('.') {
         name.to_string()
     } else {
@@ -122,7 +131,7 @@ fn qualify(s: &Session, name: &str) -> String {
     }
 }
 
-fn pk_bytes(t: &TableDef, vals: &[Value]) -> Vec<u8> {
+pub(crate) fn pk_bytes(t: &TableDef, vals: &[Value]) -> Vec<u8> {
     let mut o = Vec::new();
     for p in &t.pk {
         key_encode(&mut o, &vals[p.col], &t.columns[p.col].kind, None, p.desc);
@@ -130,14 +139,14 @@ fn pk_bytes(t: &TableDef, vals: &[Value]) -> Vec<u8> {
     o
 }
 
-fn row_key(t: &TableDef, pk: &[u8]) -> Vec<u8> {
+pub(crate) fn row_key(t: &TableDef, pk: &[u8]) -> Vec<u8> {
     let mut k = prefix(t.id, 0);
     k.extend_from_slice(pk);
     k
 }
 
 /// (key, value, enforce uniqueness)
-fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
+pub(crate) fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
     let mut k = prefix(t.id, ix.id);
     let mut any_null = false;
     for p in &ix.parts {
@@ -152,11 +161,11 @@ fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) -> (Vec<u8>
     }
 }
 
-fn show(vals: &[Value], parts: &[Part]) -> String {
+pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {
     parts.iter().map(|p| vals[p.col].to_text().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("-")
 }
 
-fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
+pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
         Some(Dflt::Value(l)) => lit_value(l).coerce(&c.kind),
         Some(Dflt::Keyword(k, p)) => {
@@ -231,6 +240,10 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             Outcome { affected: dropped, ..Default::default() }
         }
         Stmt::Insert(ins) => insert_rows(ins, &ins.rows, cat, rd, ctx, s, &mut batch)?,
+        Stmt::Update(u) => return crate::query::update(u, cat, rd, ctx, s),
+        Stmt::Delete(d) => return crate::query::delete(d, cat, rd, ctx, s),
+        Stmt::Select(_) | Stmt::Show(_) => return Err("a read: run it with query::select / query::show_stmt".into()),
+        Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Use(_) => Outcome::default(),
         Stmt::Other(w) => return Err(format!("{} is not a write statement nadb executes", w)),
     };
     Ok((batch, out))
@@ -611,7 +624,7 @@ pub fn commit_prepared(ins: &ast::Insert, p: Prepared, cat: &Catalog, rd: &dyn R
     Ok(c.out)
 }
 
-fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<(), String> {
+pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<(), String> {
     let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(()) };
     let vals = row_decode(&bytes, t.columns.len())?;
     let pk = rk[6..].to_vec();
@@ -672,7 +685,7 @@ mod tests {
         let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
         let cat = Catalog::load(db)?;
         let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
-        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &Session { database: "app".into() })?;
+        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &Session { database: "app".into(), ..Default::default() })?;
         let b = Batch::decode(&b.encode()).unwrap(); // through the log format
         db.apply(&b);
         Ok(o)
@@ -700,7 +713,7 @@ mod tests {
         let cat = Catalog::load(&m).unwrap();
         let sql = format!("INSERT IGNORE INTO t VALUES {},(2)", vec!["(1)"; 4096].join(","));
         let Stmt::Insert(ins) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
-        let p = prepare_insert(&ins, &cat, &Session { database: "app".into() }, "2026-01-01 00:00:00", 4).unwrap().unwrap();
+        let p = prepare_insert(&ins, &cat, &Session { database: "app".into(), ..Default::default() }, "2026-01-01 00:00:00", 4).unwrap().unwrap();
         let mut c = Committing::new(p);
         let mut b = Batch::default();
         assert!(!commit_step(&ins, &mut c, &cat, &m, &mut b, std::time::Duration::ZERO).unwrap(), "ignored rows must still yield");
@@ -760,7 +773,7 @@ mod tests {
         let (a, b) = (Mem::default(), Mem::default());
         run(&a, ddl).unwrap();
         run(&b, ddl).unwrap();
-        let s = Session { database: "app".into() };
+        let s = Session { database: "app".into(), ..Default::default() };
         let (mut same_err, mut parallel) = (0, 0);
         for sql in &stmts {
             let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
@@ -814,7 +827,7 @@ mod tests {
   KEY `idx_sn` (`sn_hash`)
 ) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci").unwrap();
         let o = run(&db, "INSERT INTO users (email, sn) VALUES ('Bob@x.com','ABC'),('amy@x.com',NULL)").unwrap();
-        assert_eq!(o, Outcome { affected: 2, last_insert_id: 101, note: None });
+        assert_eq!(o, Outcome { affected: 2, last_insert_id: 101, ..Default::default() });
         let e = run(&db, "INSERT INTO users (email) VALUES ('bob@X.COM')").unwrap_err();
         assert!(e.contains("duplicate entry") && e.contains("uq_email"), "{}", e);
         run(&db, "INSERT IGNORE INTO users (email) VALUES ('BOB@x.com'),('cat@x.com')").unwrap();

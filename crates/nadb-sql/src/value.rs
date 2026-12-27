@@ -476,6 +476,73 @@ pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>
     }
 }
 
+/// Length of one part encoded by `key_encode` at the start of `b`, or None
+/// if `b` is cut short. Ints, years, bits and floats take 8 bytes, decimals
+/// 16; text and bytes are escaped up to their (0, 1) terminator.
+pub fn key_part_len(b: &[u8], kind: &Kind, desc: bool) -> Option<usize> {
+    let at = |i: usize| b.get(i).map(|x| if desc { !*x } else { *x });
+    match at(0)? {
+        0 => Some(1),
+        _ => match kind {
+            Kind::Int { .. } | Kind::Bit { .. } | Kind::Year | Kind::Float { .. } => (b.len() >= 9).then_some(9),
+            Kind::Dec { .. } => (b.len() >= 17).then_some(17),
+            _ => {
+                let mut i = 1;
+                loop {
+                    match at(i)? {
+                        0 => match at(i + 1)? {
+                            1 => return Some(i + 2),
+                            0xff => i += 2,
+                            _ => return None,
+                        },
+                        _ => i += 1,
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// The column type as MySQL writes it (for SHOW COLUMNS and drivers).
+pub fn type_name(kind: &Kind) -> String {
+    match kind {
+        Kind::Int { bits, unsigned } => {
+            let base = match bits {
+                8 => "tinyint",
+                16 => "smallint",
+                24 => "mediumint",
+                32 => "int",
+                _ => "bigint",
+            };
+            if *unsigned { format!("{} unsigned", base) } else { base.to_string() }
+        }
+        Kind::Dec { precision, scale } => format!("decimal({},{})", precision, scale),
+        Kind::Float { single: true } => "float".into(),
+        Kind::Float { single: false } => "double".into(),
+        Kind::Text { members: Some(m), .. } => format!("enum({})", m.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")),
+        Kind::Text { max_chars: Some(n), .. } => format!("varchar({})", n),
+        Kind::Text { max_bytes, .. } => match max_bytes {
+            Some(n) if *n <= 255 => "tinytext".into(),
+            Some(n) if *n <= 65_535 => "text".into(),
+            Some(n) if *n <= 16_777_215 => "mediumtext".into(),
+            _ => "longtext".into(),
+        },
+        Kind::Bytes { max } => match max {
+            Some(n) if *n <= 255 => format!("varbinary({})", n),
+            Some(n) if *n <= 65_535 => "blob".into(),
+            Some(n) if *n <= 16_777_215 => "mediumblob".into(),
+            _ => "longblob".into(),
+        },
+        Kind::Json => "json".into(),
+        Kind::Date => "date".into(),
+        Kind::Time => "time".into(),
+        Kind::DateTime { fsp: 0 } => "datetime".into(),
+        Kind::DateTime { fsp } => format!("datetime({})", fsp),
+        Kind::Year => "year".into(),
+        Kind::Bit { bits } => format!("bit({})", bits),
+    }
+}
+
 /// Row bytes: version, column count, then (column number, tag, payload) per non-null column.
 pub fn row_encode(vals: &[Value]) -> Vec<u8> {
     let mut o = vec![1u8];

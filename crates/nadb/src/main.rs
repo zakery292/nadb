@@ -24,6 +24,7 @@ mod top;
 mod restore;
 mod http;
 mod snapshot;
+mod sysinfo;
 mod wal;
 
 use std::io::{BufRead, BufReader, Write};
@@ -50,6 +51,12 @@ fn main() {
         let mut i = 1;
         while i < args.len() {
             let a = args[i].as_str();
+            if a.starts_with('-') && !a.starts_with("--") && a.parse::<f64>().is_err() {
+                die(&format!("unknown option {} (options start with --)", a));
+            }
+            if a.starts_with("--") && args[i + 1..].iter().any(|b| b == a) {
+                die(&format!("{} given twice", a));
+            }
             if a.starts_with("--") && !cmd_takes.is_empty() && !cmd_takes.contains(&a) {
                 die(&format!("{} does not take {} (it takes: {})", args[0], a, cmd_takes.join(" ")));
             }
@@ -141,7 +148,10 @@ fn main() {
             println!("{}", c.run(&get("--db").unwrap_or_else(|| "main".into()), text));
         }
         Some("restore") => {
-            let file = positional.first().map(|s| s.to_string()).unwrap_or_else(|| die("usage: nadb restore DUMP.sql --db NAME [--verify-only]"));
+            if positional.len() != 1 {
+                die(&format!("usage: nadb restore DUMP.sql --db NAME [--verify-only] (one dump file; got {})", positional.len()));
+            }
+            let file = positional[0].to_string();
             let db = get("--db").unwrap_or_else(|| die("restore needs --db NAME (the database the dump's tables go into)"));
             restore::run(cluster(), &file, &db, flag("--verify-only"));
         }
@@ -489,6 +499,10 @@ impl SqlConn {
             return Err(std::io::Error::other("connection closed"));
         }
         Ok(line.trim().to_string())
+    }
+
+    pub fn members(&self) -> &[Member] {
+        &self.members
     }
 
     /// Forget the connection (after a failure mid-pipeline).

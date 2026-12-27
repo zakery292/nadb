@@ -230,7 +230,90 @@ pub enum Stmt {
     CreateTable(CreateTable),
     Insert(Insert),
     DropTable { names: Vec<String>, if_exists: bool },
+    Select(Select),
+    Update(Update),
+    Delete(Delete),
+    Show(Show),
+    /// BEGIN / START TRANSACTION.
+    Begin,
+    Commit,
+    Rollback,
+    Use(String),
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
+    Other(String),
+}
+
+/// A table named in a query: optional database, name, optional alias.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableRef {
+    pub db: Option<String>,
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableRef,
+    pub on: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelItem {
+    /// Expression and its alias.
+    Expr(Expr, Option<String>),
+    /// `*` or `t.*`.
+    Wild(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Select {
+    pub distinct: bool,
+    pub items: Vec<SelItem>,
+    pub from: Option<TableRef>,
+    pub joins: Vec<Join>,
+    pub filter: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+    /// (expression, descending)
+    pub order_by: Vec<(Expr, bool)>,
+    pub limit: Option<u64>,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    pub table: TableRef,
+    pub sets: Vec<(String, Expr)>,
+    pub filter: Option<Expr>,
+    pub order_by: Vec<(Expr, bool)>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delete {
+    pub table: TableRef,
+    pub filter: Option<Expr>,
+    pub order_by: Vec<(Expr, bool)>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Show {
+    Databases,
+    /// FROM database, LIKE pattern, FULL.
+    Tables { db: Option<String>, like: Option<String>, full: bool },
+    Columns { table: TableRef, full: bool },
+    CreateTable(TableRef),
+    Index(TableRef),
+    Variables { like: Option<String> },
+    /// SHOW WARNINGS / STATUS / ENGINES / ...: answered with an empty set.
     Other(String),
 }
