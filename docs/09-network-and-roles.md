@@ -1,6 +1,6 @@
 # 09 — Network, encryption and node roles
 
-Status: DRAFT 1, 2026-12-26. The owner's question: two local nodes and one on a
+Status: design, not built except §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
 VPS (offsite backup and storage), and the same in the cloud: do we build
 tunnels between them, is data encrypted in flight?
 
@@ -104,7 +104,7 @@ vault or witness, not a readable copy, where compliance needs that).
 
 1. Leader preference (`avoid`): small, core + simulator.
 2. Mutual TLS on peer and client ports, `nadb init` / certificates.
-3. Log compaction and snapshot transfer (doc 07 stage 2), needed anyway.
+3. ~~Log compaction and snapshot transfer~~ (built, doc 07).
 4. Vault role: encryption on the Peacekeeper, commit-rule changes,
    simulator scenarios (lose both local nodes; restore from the vault).
 5. Membership changes and `nadb join`.

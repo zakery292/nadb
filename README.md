@@ -4,9 +4,14 @@ A small, true-quorum, high-availability SQL database, started for a production I
 - one Raft group per placement, with consensus and failover built into the server
 - data nodes plus witness voters
 - row-change replication with per-write durability (`fast`, default, `--instant`)
-- the MySQL wire protocol (planned)
+- the MySQL wire protocol: `mysql2`, Sequelize and `mysqldump` files work; not all of MySQL does yet
 
-Design: `docs/00-testing-charter.md` (read it first), `01-landscape.md`, `02-write-path.md`, `03-placement.md`.
+**What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
+Design: `docs/00` to `10`; start with `00-testing-charter.md` and `02-write-path.md`.
+
+Do not keep data in it that you cannot lose, and do not expose it to an
+untrusted network: there is no encryption, and the console and the internal
+port take no login.
 
 ## Layout
 
@@ -14,6 +19,10 @@ Design: `docs/00-testing-charter.md` (read it first), `01-landscape.md`, `02-wri
 |---|---|
 | `crates/nadb-core` | The replication state machine. Sans-IO: no clock, socket, file or OS randomness of its own. |
 | `crates/nadb-sim` | Deterministic simulator and checkers (charter T1 + T2). |
+| `crates/nadb-store` | The storage engine. |
+| `crates/nadb-sql` | Parser, catalog, planner and executor. |
+| `crates/nadb` | The server and the command line. |
+| `ui`, `compat` | The web console; the MySQL driver checks. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |
 
@@ -83,7 +92,7 @@ in-memory reference. Cluster: 400k writes at 28k/s with flushes and
 compactions; `kill -9` of all three nodes; both data nodes return identical
 scans at the same index before and after.
 
-## Status (2026-12-27)
+## Status of the replication core (2026-12-27)
 
 - Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a restarted node does not vote until it has caught up, or until f+1 healthy peers have set its voting bar).
 - Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
@@ -92,7 +101,7 @@ scans at the same index before and after.
 - Bugs found by the simulator, all fixed: duplicated refusals caused unbounded resends; Peacekeeper–witness empty-Append ping-pong; a checker false positive (a cut-off old Peacekeeper may still ack `fast` writes, which its level allows to be lost).
 - Log compaction and snapshot transfer (doc 07 §6): segmented log with a durable base; a wiped follower copies the Peacekeeper's state (2.1 GB in 3 minutes across machines, no elections) and catches up.
 - Since then: pre-vote, flow control, a stall fault in the simulator, the storage engine (doc 07), SQL tables and the reference application restore (doc 08: 113 of 113 dev tables restored on three machines, Peacekeeper killed mid-load without loss).
-- Not built yet: leases and reads, membership changes, TLS (doc 09), queries (doc 08 step C), the TLA+ spec.
+- Everything else, and what is not built: `docs/ROADMAP.md`.
 
 ## Scale-out path (how far one cluster goes)
 

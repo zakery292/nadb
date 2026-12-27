@@ -1,6 +1,6 @@
 # 02 — The write path: buffer, Peacekeeper, durability levels
 
-Status: DRAFT 1, 2026-12-26. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
+Status: built, except leases, reads from followers, voter priority and membership changes. Status of the work: `ROADMAP.md`. Agreed with the owner: the buffer design plus corrections 1–6 (conversation 2026-12-26).
 
 ## 1. Shape
 
@@ -45,7 +45,6 @@ Rules:
 
 ## 6. Still to design
 
-- Snapshot and compaction format (it ties into the storage engine)
 - Membership changes (adding and removing nodes with joint consensus or one-at-a-time)
-- Batching and pipelining limits, and back-pressure when a node falls far behind
+- More batching and pipelining (back-pressure is built)
 - The TLA+ spec of all of the above (T7)

@@ -1,6 +1,8 @@
 # 06 — Access control: users, grants, row policies
 
-Status: DRAFT 1, 2026-12-26. The owner chose the layered approach: MySQL-style
+Status: layer 1 is built on the MySQL port (accounts, passwords, table
+grants: doc 10). Not built: roles, tokens, row policies, and any login on the
+console, the HTTP API and the internal port. Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
 users and grants first, then Postgres/Supabase-style row policies on top.
 
 ## 0. What nadb does and does not do

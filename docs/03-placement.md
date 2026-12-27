@@ -1,6 +1,6 @@
 # 03 — Placement: where data lives, and one address for everything
 
-Status: DRAFT 2, 2026-12-26. Replaces draft 1's home-region model. The owner's direction:
+Status: design, nothing built (one group per cluster today). Status of the work: `ROADMAP.md`. Replaces draft 1's home-region model. The owner's direction:
 - Regions are an application decision, not a database one.
 - Copying US data to the UK, and the reverse, is wasteful and likely non-compliant.
 - Nobody should have to sign in to a database by region.

@@ -18,7 +18,8 @@ crates/nadb-sql    parser, catalog, executor (INSERT/CREATE/…), canonical chec
 crates/nadb        the server and CLI: event loop, WAL, client/HTTP API, restore, status/top
 ui/                web console (plain JS modules, served by `--ui ui`)
 viewer/            simulator trace viewer
-docs/00-09         design docs: read the relevant one before changing an area
+docs/ROADMAP.md    what is done and what is next: update its row in the same commit
+docs/00-10         design docs: read the relevant one before changing an area
 scripts/           local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, mutants.sh, store-mutants.sh
 ```
 

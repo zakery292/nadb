@@ -1,6 +1,7 @@
 # 08 — Tables, rows and SQL; acceptance test = restore the reference application backup
 
-Status: DRAFT 2, 2026-12-26. Step A done (all 143 the reference application tables parse).
+Status: steps A and B are done, C largely (what differs from MySQL is
+`ROADMAP.md` M), D not started; services were tried on masked development data.
 
 **The owner's framing (2026-12-26): the question is not "do we match MySQL"
 but can we (1) restore from a SQL backup, (2) have on parity the same
@@ -218,9 +219,9 @@ character) are not a goal; the parity report notes the mapping.
   nothing, unless a clause has a function or a subquery (they run, as they
   may be errors) or the FROM has a derived table (it is still built).
 - **Planner** (simple, honest): primary-key or index point/range when the
-  `WHERE` allows it, otherwise a full scan; `EXPLAIN` says which.
+  `WHERE` allows it, otherwise a full scan (`EXPLAIN` is not built).
 - **Access**: `nadb sql` (native protocol) for loading and tests first;
-  the MySQL wire protocol next, so the `mysql` client, mysqldump replay and
+  the MySQL wire protocol (doc 10), so the `mysql` client, mysqldump replay and
   the reference application services' drivers connect unchanged. Grants and policies (doc 06)
   plug into the same executor.
 

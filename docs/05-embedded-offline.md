@@ -1,6 +1,6 @@
 # 05 — Embedded nadb for offline-first apps (the phone app mobile)
 
-Status: DRAFT 1, 2026-12-26. A concept for review.
+Status: a concept, nothing built. Status of the work: `ROADMAP.md`. A concept for review.
 
 Goal: the phone app works offline with a replica of the online database holding **only that user's data**. Reads and writes stay concurrent on the device, **including while it catches up** after being offline.
 

@@ -1,7 +1,6 @@
 # 07 — Storage engine: versioned, log-structured
 
-Status: DRAFT 1, 2026-12-26. Stage 1 (this doc's §2–§6) is being built in
-`crates/nadb-store`.
+Status: built, in `crates/nadb-store`; §7 lists what is left. Status of the work: `ROADMAP.md`.
 
 ## 1. Choice: LSM, not B-tree
 
@@ -216,12 +215,11 @@ now runs on its own thread over a view.
 2. ~~Snapshot transfer, log compaction~~ (built, §6). Still to do: send
    table files instead of rows, resume an interrupted transfer, and throttle
    the sender.
-3. ~~Levelled compaction, compression~~ (built, §3b). Still to do: a block
-   cache, compact row encoding (varints), bulk ingest of sorted files for
+3. ~~Levelled compaction, compression, a block cache~~ (built). Still to do:
+   compact row encoding (varints), bulk ingest of sorted files for
    restores, more than one compaction at a time, and the encodings embedded
    time-series stores use for time-series tables.
-4. Rows and columns on top: table id + primary key encoded so that byte
-   order equals key order; secondary indexes as extra keys; then SQL (doc 08).
+4. ~~Rows, columns and secondary indexes on top~~ (built, doc 08).
 5. A simulated filesystem behind a trait, so the simulator covers the engine
    with the same crash model as the log (doc 00 rule zero).
 

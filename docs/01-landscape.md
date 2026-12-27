@@ -1,6 +1,6 @@
 # 01 — What goes wrong with existing HA databases
 
-Status: DRAFT 1, 2026-12-26. Research document; it decides nothing on its own. The replication design (doc 02) builds on it.
+Status: research, finished 2026-12-26. Research document; it decides nothing on its own. The replication design (doc 02) builds on it.
 
 Facts about other products come from their public documentation and behaviour as known in mid-2026. Before we rely on any one of them in a decision, check it against the vendor's current docs.
 

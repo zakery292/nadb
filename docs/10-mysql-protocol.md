@@ -1,6 +1,7 @@
 # 10 — MySQL wire protocol and driver compatibility
 
-Status: first version, 2026-12-27.
+Status: in use by mysql2 and Sequelize; not complete. What is missing, in
+order: `ROADMAP.md` M.
 
 ## What it is
 
@@ -11,7 +12,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 
 | Area | State |
 |---|---|
-| Handshake | protocol 10, `mysql_native_password` advertised, any credentials accepted (users and grants: doc 06, not built) |
+| Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | not offered; a client that insists is refused with an error |
 | COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters are bound into the text as literals, rows answer in the binary format |
@@ -200,10 +201,8 @@ the review fixes (the list grew by 6 checks):
 | mysql2 | 31 / 31 (100 %) |
 | Sequelize | 22 / 23 (95.7 %) |
 
-Failing: Sequelize `sync({ alter: true })` (`ALTER TABLE` not supported yet).
-
-With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
-23 / 23 (100 %).
+Latest, with `ALTER TABLE`, bracketed joins and dates: mysql2 34 / 34,
+Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
 
 ## Known gaps (open)
 
@@ -242,6 +241,6 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   (`5`, not `5.0000`).
 - `SELECT *` over `USING` gives the shared column twice (MySQL once, first).
 - `USING` where joins in brackets are the right side (write it as `ON`).
-- Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.
+- Whole features that are missing: `ROADMAP.md` M2 and M3.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

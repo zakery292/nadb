@@ -1,0 +1,126 @@
+# Roadmap
+
+The one place that says what is done and what comes next. The numbered docs
+hold the design; when a doc and this page disagree about status, this page is
+right. Update the row in the same commit as the work.
+
+Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2026-12-27.
+
+## Where it stands
+
+nadb runs a real application's schema and data, answers through the normal
+MySQL drivers, and keeps running when a node dies. It is not ready for live
+data: MySQL is not complete (M), there is no encryption (A), and power loss,
+backup and node replacement are unproven (R).
+
+**Next goal:** two services of the reference application run on nadb in a
+development environment for a week without trouble (S1).
+
+**Order:** M → A → R → S. Access control waits for M because an unfinished
+driver cannot be used at all, while the test cluster is on a private network.
+Speed (P) is good enough for S and goes on beside the rest.
+
+## Built
+
+| Id | What | Doc |
+|---|---|---|
+| ✅ B1 | Replication: elections with pre-vote, witness voters, three durability levels, log compaction, snapshot transfer; 32,000 simulator seeds, planted bugs caught | 02 |
+| ✅ B2 | Storage engine: levels, compression, bloom filters, block cache, history reads | 07 |
+| ✅ B3 | Restore of a mysqldump with row counts and content checksums | 08 |
+| ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
+| ✅ B5 | MySQL protocol, prepared statements, serializable transactions, `ALTER TABLE` (main forms) | 10 |
+| ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
+| ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
+| ✅ B8 | Web console, `nadb top`, driver check (`compat/check.js`) | 10 |
+
+## M — Finish MySQL
+
+Measured on 2026-12-27 by running each feature on nadb and on MySQL 8.0, and
+by counting what the reference application's code uses.
+
+**M1. Answers that differ without an error** (first, because nobody notices)
+
+| Id | What |
+|---|---|
+| 🔨 M1.1 | `HAVING` without `GROUP BY` is ignored |
+| 🔨 M1.2 | `TIME` columns are compared and sorted as text (`'9:30'`, negative, 100 hours and more) |
+| ⬜ M1.3 | `expr COLLATE name` is ignored in a query |
+| ⬜ M1.4 | Number types: `AVG`, `ROUND`, `/` and `CAST(... AS DECIMAL)` give a float where MySQL gives a DECIMAL (`5` for `5.0000`); result columns of `SUM`, `MIN`, `MAX` lack their type |
+| ⬜ M1.5 | `CAST(... AS DATE / DATETIME / JSON)` gives the text back |
+| ⬜ M1.6 | User variables read as NULL |
+
+**M2. Missing, and used by the application's code**
+
+| Id | What |
+|---|---|
+| ⬜ M2.1 | JSON: `->`, `->>`, `JSON_EXTRACT`, `JSON_UNQUOTE`, `JSON_SET`, `JSON_CONTAINS`, `JSON_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_ARRAYAGG` (the most used gap) |
+| ⬜ M2.2 | `UPDATE ... JOIN`, `DELETE ... JOIN` |
+| ⬜ M2.3 | Window functions |
+| ⬜ M2.4 | `GET_LOCK` / `RELEASE_LOCK` |
+| ⬜ M2.5 | Views |
+| ⬜ M2.6 | `SELECT ... FOR UPDATE`: accepted, and conflicts are found at COMMIT. Check that it is enough for the places that use it; `SKIP LOCKED` skips nothing |
+
+**M3. Missing, and commonly needed**
+
+| Id | What |
+|---|---|
+| ⬜ M3.1 | `INSERT ... SELECT`, `CREATE TABLE ... AS`, `INSERT ... AS new ON DUPLICATE KEY` |
+| ⬜ M3.2 | `WITH`, `WITH RECURSIVE` |
+| ⬜ M3.3 | `RIGHT JOIN`, `REGEXP`, `WITH ROLLUP`, `EXCEPT` / `INTERSECT` |
+| ⬜ M3.4 | Functions: `MOD`, `POW`, `SQRT`, `SIGN`, `TRUNCATE`, `RAND`, `FIELD`, `ELT`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `FORMAT`, `MD5`, `SHA2`, `STDDEV` |
+| ⬜ M3.5 | Schema: `TRUNCATE`, `RENAME TABLE`, `DROP DATABASE`, `ALTER ... SET DEFAULT`, `ALTER` of tables over 1 M rows |
+| ⬜ M3.6 | `EXPLAIN`, `SHOW TABLE STATUS`, `SHOW PROCESSLIST` |
+| ⏸ M3.7 | `PARTITION BY`, `JSON_TABLE`, triggers, procedures: until something needs them |
+
+**M4. Prove it**
+
+| Id | What |
+|---|---|
+| ⬜ M4.1 | The random comparisons with MySQL (joins, JSON, dates, nesting) move into the repo, one command to run them all |
+| ⬜ M4.2 | The feature probe behind this list joins `compat/check.js`, so the list is measured on every run |
+| ⬜ M4.3 | The application's migrations run from an empty database |
+
+M is done when M1 and M2 are empty, M4 passes, and what remains of M3 is
+refused with a clear error.
+
+## A — Access and encryption
+
+| Id | What | Doc |
+|---|---|---|
+| ⬜ A1 | A login on the web console, the HTTP API and the internal client port (today they take none) | 06 |
+| ⬜ A2 | TLS between nodes and to clients | 09 |
+| ⬜ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
+| ⏸ A4 | Row policies and signed tokens: after S1 | 06 |
+
+## R — Survive real life
+
+| Id | What | Doc |
+|---|---|---|
+| ⬜ R1 | Power loss: cut the power of a virtual machine, and a file layer that injects faults (`kill -9` keeps the page cache, so it proves nothing here) | 00 |
+| ⬜ R2 | Backup of nadb itself, and a restore drill | 08 |
+| ⬜ R3 | Add, remove and replace a node while running | 02 |
+| ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
+| ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
+
+## S — Real use
+
+| Id | What |
+|---|---|
+| ✅ S0 | Copies of two services run on nadb and answer as on MySQL |
+| ⬜ S1 | The same two, in a development environment, for a week: no wrong answer, no lost write, no manual repair |
+| ⬜ S2 | The next services, one at a time |
+
+## P — Speed
+
+| Id | What |
+|---|---|
+| ✅ P1 | Filters and grouping over 2.55 M rows: about 0.3 s and 0.55 s on three CPUs |
+| ⬜ P2 | CPU per scanned row: about three times that of a B-tree database on narrow rows |
+| ⬜ P3 | Batching and pipelining writes; the event loop on more than one thread |
+| ⬜ P4 | Joins and transaction reads on several threads |
+
+## Later, not planned
+
+Placement across sites (03), an embedded engine for offline apps (05), the
+offsite vault role (09), one table over many groups (README), a TLA+ model
+(00). None is started; nothing built so far blocks them.

@@ -1,6 +1,6 @@
 # 04 — Concurrency: why nadb does not inherit SQLite's write lock
 
-Status: DRAFT 1, 2026-12-26. It answers The owner's question: can nadb replace SQLite and do away with its single read/write lock and foreign key problems?
+Status: built in a different form: transactions are optimistic and serializable, checked at COMMIT (doc 10), so there are no row locks and no deadlock detection. Status of the work: `ROADMAP.md`. It answers The owner's question: can nadb replace SQLite and do away with its single read/write lock and foreign key problems?
 
 ## 1. Two different problems
 

@@ -1,6 +1,6 @@
 # 00 — Testing charter
 
-Status: DRAFT 1, 2026-12-26. This charter comes **before** the design, because it changes how the code must be written.
+Status: in force. T1, T2 and the engine's crash tests run; T5 is partly built (random comparisons with MySQL); T3 is run by hand (kills, load, thread shortage); T4 on real files, T6, T7, T8, T9 and T11 are not built. Status of the work: `ROADMAP.md`. This charter comes **before** the design, because it changes how the code must be written.
 
 The owner's bar: test the way SQLite does. SQLite is trusted because:
 - it has three independent test harnesses, including TH3 with 100% MC/DC branch coverage
