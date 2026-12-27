@@ -628,6 +628,8 @@ fn implicit_default(k: &Kind) -> Option<Value> {
         Kind::Float { .. } => Value::Float(0.0),
         Kind::Text { members: Some(m), .. } if !m.set => Value::Text(m.first().cloned().unwrap_or_default()),
         Kind::Text { .. } => Value::Text(String::new()),
+        // (BINARY(n): n zero bytes, P191.)
+        Kind::Bytes { max: Some(n), fixed: true } => Value::Bytes(vec![0; *n as usize]),
         Kind::Bytes { .. } => Value::Bytes(Vec::new()),
         Kind::Json => Value::Text("null".into()),
         _ => return None,

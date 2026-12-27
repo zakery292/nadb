@@ -884,7 +884,7 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
         "time" => Kind::Time { fsp },
         "year" => Kind::Year,
         "json" => Kind::Json,
-        "binary" => Kind::Bytes { max: None },
+        "binary" => Kind::Bytes { max: None, fixed: false },
         _ => return None,
     })
 }

@@ -74,7 +74,9 @@ pub enum Kind {
     Float { single: bool, unsigned: bool },
     /// max_chars None = unbounded text types (bounded by bytes).
     Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members> },
-    Bytes { max: Option<u64> },
+    /// `fixed`: BINARY(n), whose values are padded with zero bytes to n
+    /// (P191), not VARBINARY or a BLOB.
+    Bytes { max: Option<u64>, fixed: bool },
     Json,
     Date,
     Time { fsp: u8 },
@@ -156,11 +158,13 @@ impl Kind {
             Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None },
             Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None },
             Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }) },
-            Base::Binary | Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64) },
-            Base::TinyBlob => Kind::Bytes { max: Some(255) },
-            Base::Blob => Kind::Bytes { max: Some(65_535) },
-            Base::MediumBlob => Kind::Bytes { max: Some(16_777_215) },
-            Base::LongBlob => Kind::Bytes { max: None },
+            // (BINARY is BINARY(1).)
+            Base::Binary => Kind::Bytes { max: Some(a(0).unwrap_or(1) as u64), fixed: true },
+            Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64), fixed: false },
+            Base::TinyBlob => Kind::Bytes { max: Some(255), fixed: false },
+            Base::Blob => Kind::Bytes { max: Some(65_535), fixed: false },
+            Base::MediumBlob => Kind::Bytes { max: Some(16_777_215), fixed: false },
+            Base::LongBlob => Kind::Bytes { max: None, fixed: false },
             Base::Json => Kind::Json,
             Base::Date => Kind::Date,
             Base::Time => Kind::Time { fsp: a(0).unwrap_or(0).min(6) as u8 },
@@ -449,13 +453,18 @@ impl Value {
                 }
                 Ok(Value::Text(t))
             }
-            Kind::Bytes { max } => {
-                let b = match self {
+            Kind::Bytes { max, fixed } => {
+                let mut b = match self {
                     Value::Bytes(b) => b,
                     other => other.to_text().unwrap_or_default().into_bytes(),
                 };
                 if max.is_some_and(|m| b.len() as u64 > m) {
                     return Err(format!("{} bytes is longer than {}", b.len(), max.unwrap()));
+                }
+                // BINARY(n) holds n bytes: shorter values get zero bytes, as
+                // MySQL (P191: 'a' in a BINARY(3) was one byte).
+                if let (true, Some(m)) = (*fixed, max) {
+                    b.resize(*m as usize, 0);
                 }
                 Ok(Value::Bytes(b))
             }
@@ -655,6 +664,17 @@ pub fn key_part_len(b: &[u8], kind: &Kind, desc: bool) -> Option<usize> {
 }
 
 /// The column type as MySQL writes it (for SHOW COLUMNS and drivers).
+/// A value a column refuses, in MySQL's words where MySQL has them: a
+/// text or bytes too long is "Data too long for column 'c' at row n"
+/// (1406; it was "column c: ... is longer than ...", 1105).
+pub fn column_error(column: &str, e: String, row: usize) -> String {
+    if e.contains(" is longer than ") {
+        format!("Data too long for column '{}' at row {}", column, row)
+    } else {
+        format!("column {}: {}", column, e)
+    }
+}
+
 pub fn type_name(kind: &Kind) -> String {
     match kind {
         Kind::Int { bits, unsigned } => {
@@ -677,7 +697,8 @@ pub fn type_name(kind: &Kind) -> String {
             Some(n) if *n <= 16_777_215 => "mediumtext".into(),
             _ => "longtext".into(),
         },
-        Kind::Bytes { max } => match max {
+        Kind::Bytes { max: Some(n), fixed: true } => format!("binary({})", n),
+        Kind::Bytes { max, .. } => match max {
             Some(n) if *n <= 255 => format!("varbinary({})", n),
             Some(n) if *n <= 65_535 => "blob".into(),
             Some(n) if *n <= 16_777_215 => "mediumblob".into(),

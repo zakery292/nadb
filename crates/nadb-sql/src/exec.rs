@@ -406,7 +406,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
             let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-            let v = v.into_column(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+            let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
             crate::session::check_date(c, &v, s, ins.ignore)?;
             vals[ci] = Some(v);
         }
@@ -488,7 +488,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                     let snapshot = new.clone();
                     let look = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
                     let v = eval(&e, &look, ctx)?;
-                    let v = v.into_column(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+                    let v = v.into_column(&t.columns[*ci].kind).map_err(|e| crate::value::column_error(&t.columns[*ci].name, e, 1))?;
                     crate::session::check_date(&t.columns[*ci], &v, s, ins.ignore)?;
                     new[*ci] = v;
                 }
@@ -742,7 +742,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-        let v = v.into_column(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+        let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
         crate::session::check_date(c, &v, s, ins_ignore)?;
         vals[ci] = Some(v);
     }
@@ -1848,7 +1848,14 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         run(&db, "CREATE TABLE bx (id INT PRIMARY KEY, vb VARBINARY(10), b BINARY(3), t TIME, s SET('w','x','y'), dt DATETIME(3), flag INT DEFAULT 0, KEY (vb))").unwrap();
         run(&db, "INSERT INTO bx (id, vb, b, t, s, dt) VALUES (1, 'A', 'A', '10:11:12', 'x,y', '2020-01-02 03:04:05.678'), (2, 'a', 'a', '01:00:00', 'w', NULL)").unwrap();
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a' OR id = 99"), vec!["2"], "no index");
-        assert_eq!(r("SELECT id FROM bx WHERE b = 'a' OR id = 99"), vec!["2"], "binary(3), no index");
+        // P191: BINARY(3) holds three bytes, zero-padded, as MySQL.
+        assert_eq!(r("SELECT id FROM bx WHERE b = 'a' OR id = 99"), Vec::<String>::new(), "binary(3), no index");
+        assert_eq!(r("SELECT id, HEX(b), LENGTH(b) FROM bx WHERE b = 'a\\0\\0' OR b = 0x410000 ORDER BY id"), vec!["1,410000,3", "2,610000,3"]);
+        assert!(run(&db, "UPDATE bx SET b = 'abcd' WHERE id = 1").unwrap_err().contains("Data too long for column 'b' at row 1"));
+        run(&db, "ALTER TABLE bx ADD COLUMN b2 BINARY(2) NOT NULL").unwrap();
+        assert_eq!(r("SELECT DISTINCT HEX(b2) FROM bx"), vec!["0000"]);
+        run(&db, "ALTER TABLE bx DROP COLUMN b2").unwrap();
+        assert_eq!(r("SELECT HEX(b) FROM bx WHERE b = CAST('A' AS BINARY(3)) OR b = x'410000'"), vec!["410000"]);
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a'"), vec!["2"]);
         // The index serves an equality on the bytes; another collation asked
         // for reads around it.

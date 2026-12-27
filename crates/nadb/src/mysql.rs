@@ -371,6 +371,8 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
         "mediumtext" => text(252, 16_777_215),
         "longtext" => text(252, u32::MAX),
         "varbinary" => bin(253, arg(0).unwrap_or(255)),
+        // BINARY(n): MySQL's STRING (254), n bytes.
+        "binary" => bin(254, arg(0).unwrap_or(1)),
         "blob" => bin(252, 65_535),
         "mediumblob" => bin(252, 16_777_215),
         "longblob" => bin(252, u32::MAX),
@@ -3047,6 +3049,7 @@ mod tests {
     #[test]
     fn types_and_errors_map() {
         assert_eq!(col_type(Some("int unsigned"), &[]).code, 3);
+        assert_eq!((col_type(Some("binary(3)"), &[]).code, col_type(Some("binary(3)"), &[]).len), (254, 3));
         assert_eq!(col_type(Some("int unsigned"), &[]).flags & UNSIGNED_FLAG, UNSIGNED_FLAG);
         assert_eq!(col_type(Some("decimal(6,2)"), &[]).decimals, 2);
         assert_eq!(col_type(Some("datetime(3)"), &[]).decimals, 3);

@@ -586,7 +586,7 @@ fn part_len(t: &TableDef, p: &Part) -> u32 {
         Kind::Text { members: Some(m), .. } if m.set => match m.len() { 0..=8 => 1, 9..=16 => 2, 17..=24 => 3, 25..=32 => 4, _ => 8 },
         Kind::Text { members: Some(m), .. } => if m.len() < 256 { 1 } else { 2 },
         Kind::Text { max_chars, .. } => p.prefix.or(*max_chars).unwrap_or(768) * 4 + 2,
-        Kind::Bytes { max } => p.prefix.or(max.map(|n| n as u32)).unwrap_or(3072) + 2,
+        Kind::Bytes { max, .. } => p.prefix.or(max.map(|n| n as u32)).unwrap_or(3072) + 2,
         Kind::Json => 0,
     };
     n + u32::from(c.nullable)

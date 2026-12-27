@@ -148,7 +148,7 @@ fn shown(def: &ColDef, c: Option<&Column>, table: &str) -> Shown {
         }
         Kind::Text { max_chars: Some(n), .. } => Some((*n as u64, *n as u64 * wide)),
         Kind::Text { max_bytes, .. } => Some(max_bytes.unwrap_or(4_294_967_295)).map(|n| (n, n)),
-        Kind::Bytes { max } => Some(if short == "binary" { arg(1) } else { max.unwrap_or(4_294_967_295) }).map(|n| (n, n)),
+        Kind::Bytes { max, .. } => Some(if short == "binary" { arg(1) } else { max.unwrap_or(4_294_967_295) }).map(|n| (n, n)),
         _ => None,
     };
     let precision = match &def.kind {

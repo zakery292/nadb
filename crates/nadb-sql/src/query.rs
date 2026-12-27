@@ -3809,7 +3809,7 @@ fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>)
         Some(Value::UInt(_)) => Kind::Int { bits: 64, unsigned: true },
         Some(Value::Dec(_, sc)) => Kind::Dec { precision: 38, scale: *sc, unsigned: false },
         Some(Value::Float(_)) => Kind::Float { single: false, unsigned: false },
-        Some(Value::Bytes(_)) => Kind::Bytes { max: None },
+        Some(Value::Bytes(_)) => Kind::Bytes { max: None, fixed: false },
         _ => text,
     }
 }
@@ -5153,7 +5153,7 @@ fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str)
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
         _ => eval(e, &look, ctx)?,
     };
-    let v = v.into_column(&t.columns[ci].kind).map_err(|e| format!("column {}: {}", t.columns[ci].name, e))?;
+    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, 1))?;
     crate::session::check_date(&t.columns[ci], &v, s, false)?;
     Ok(v)
 }
