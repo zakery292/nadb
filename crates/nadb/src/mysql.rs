@@ -1449,7 +1449,7 @@ impl Conn {
                     self.ok(0, 0, false, "");
                 }
                 0x03 => {
-                    let text = String::from_utf8_lossy(body).into_owned();
+                    let text = String::from_utf8_lossy(body);
                     self.query(&text, None);
                 }
                 0x16 => {
@@ -1578,7 +1578,7 @@ impl Conn {
     /// Run a COM_QUERY text (possibly several statements). `binary` = answer
     /// result sets in the prepared-statement row format.
     fn query(&mut self, text: &str, binary: Option<()>) {
-        let stmts: Vec<String> = nadb_sql::split::Statements::new(std::io::Cursor::new(text.as_bytes())).filter_map(|s| s.ok()).filter(|s| !s.trim().trim_end_matches(';').trim().is_empty()).collect();
+        let stmts: Vec<&str> = nadb_sql::split::split_str(text);
         if stmts.is_empty() {
             self.err(1065, "42000", "Query was empty");
             return;
@@ -1644,7 +1644,7 @@ impl Conn {
         // of 9b5ea9c) or read the password hashes.
         let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
         let plain_read = matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN");
-        let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || sql.to_ascii_lowercase().contains(crate::auth::SYSTEM_DB);
+        let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || contains_ci(sql, crate::auth::SYSTEM_DB);
         let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
         if !self.open_still(due, true) {
             return false;
@@ -2039,4 +2039,10 @@ mod tests {
         binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));
         assert_eq!(out, vec![11, 0xea, 0x07, 1, 2, 3, 4, 5, 0x20, 0xa1, 0x07, 0]);
     }
+}
+
+/// `hay` contains `needle` (ASCII case ignored), without a lowercased copy.
+fn contains_ci(hay: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    !n.is_empty() && hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }

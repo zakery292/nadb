@@ -30,6 +30,11 @@ mod sysinfo;
 mod wal;
 mod prio;
 mod answer;
+#[cfg(feature = "alloc-trace")]
+mod alloctrace;
+#[cfg(feature = "alloc-trace")]
+#[global_allocator]
+static TRACE: alloctrace::Trace = alloctrace::Trace;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -482,9 +487,10 @@ impl SqlConn {
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
         let tx = format!("{}{}", self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" });
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
-        let mut frame = format!("SQL {} {}{}\n", text.len(), db, tx).into_bytes();
-        frame.extend_from_slice(text.as_bytes());
-        w.write_all(&frame)?;
+        // Header and text written apart: no copy of a large statement.
+        let head = format!("SQL {} {}{}\n", text.len(), db, tx);
+        w.write_all(head.as_bytes())?;
+        w.write_all(text.as_bytes())?;
         let mut line = String::new();
         if r.read_line(&mut line)? == 0 {
             return Err(std::io::Error::other("connection closed"));

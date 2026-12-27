@@ -14,3 +14,7 @@ ratatui = "0.29"
 [[bin]]
 name = "nadb"
 path = "src/main.rs"
+
+[features]
+# Dev tool: backtraces of large allocations (see src/alloctrace.rs).
+alloc-trace = []

@@ -1287,6 +1287,11 @@ impl<'a> Parser<'a> {
         }
     }
     fn primary(&mut self) -> R<Expr> {
+        // A literal is taken before cloning the token (a large string was
+        // copied here just to choose a branch).
+        if matches!(self.peek(), Tok::Num(_) | Tok::Str(_)) {
+            return Ok(Expr::Lit(self.literal()?));
+        }
         match self.peek().clone() {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
             Tok::Sym("(") => {

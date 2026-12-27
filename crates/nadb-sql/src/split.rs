@@ -18,6 +18,95 @@ impl<R: BufRead> Statements<R> {
     }
 }
 
+/// The statements of one text already in memory, as slices of it (the
+/// same rules as `Statements`, without copying: a COM_QUERY of one 8 MiB
+/// INSERT was copied four times by the streaming splitter). Each slice is
+/// trimmed and excludes its ';'; empty statements are left out.
+pub fn split_str(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut st = St::Code;
+    let mut esc = false;
+    let mut prev = 0u8;
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        i += 1;
+        match st {
+            St::Code => match c {
+                b'\'' | b'"' | b'`' => st = St::Quote(c),
+                b'#' => st = St::Line,
+                // "-- " needs whitespace (or the end of the line) after it.
+                b'-' if next == Some(b'-') && b.get(i + 1).is_none_or(|x| x.is_ascii_whitespace()) => st = St::Line,
+                b'*' if prev == b'/' => st = St::Block,
+                b';' => {
+                    let s = text[start..i - 1].trim();
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                    start = i;
+                    prev = 0;
+                    continue;
+                }
+                _ => {}
+            },
+            St::Quote(q) => {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' && q != b'`' {
+                    esc = true;
+                } else if c == q {
+                    st = St::Code;
+                }
+            }
+            St::Line => {
+                if c == b'\n' {
+                    st = St::Code;
+                }
+            }
+            St::Block => {
+                if c == b'/' && prev == b'*' {
+                    st = St::Code;
+                    prev = 0;
+                    continue;
+                }
+            }
+        }
+        prev = c;
+    }
+    let s = text[start..].trim();
+    if !s.is_empty() {
+        out.push(s);
+    }
+    out
+}
+
+#[cfg(test)]
+mod split_str_tests {
+    #[test]
+    fn same_statements_as_the_streaming_splitter() {
+        let cases = [
+            "SELECT 1",
+            "SELECT 1; SELECT 2;",
+            "INSERT INTO t VALUES ('a;b', \"c;d\", `e;f`); SELECT 'it\\'s; ok'",
+            "SELECT 1 -- comment; still comment\n; SELECT 2",
+            "SELECT 1 --x; SELECT 2",
+            "SELECT 1 # hash; comment\n;SELECT 3",
+            "/* a; b */ SELECT 1; /*!40101 SET x=1 */;",
+            "SELECT 'a''b;c'; ;; SELECT 4",
+            "SELECT 1 --\n; SELECT 5",
+            "   ;  ",
+        ];
+        for c in cases {
+            let streamed: Vec<String> = super::Statements::new(std::io::Cursor::new(c.as_bytes())).map(|s| s.unwrap()).collect();
+            let sliced: Vec<&str> = super::split_str(c);
+            assert_eq!(sliced, streamed, "{:?}", c);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum St {
     Code,

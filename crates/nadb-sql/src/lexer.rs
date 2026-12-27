@@ -104,6 +104,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
         }
         if c == b'\'' || c == b'"' {
             let q = c;
+            // Fast path: no escape and no doubled quote before the closing
+            // quote, so the literal is a slice of the source (a large value
+            // was built byte by byte into a doubling buffer, then copied).
+            if let Some(off) = b[i + 1..].iter().position(|&x| x == q || x == b'\\') {
+                let end = i + 1 + off;
+                if b[end] == q && b.get(end + 1) != Some(&q) {
+                    let text = String::from_utf8_lossy(&b[i + 1..end]).into_owned();
+                    out.push(Token { tok: Tok::Str(text), start, end: end + 1 });
+                    i = end + 1;
+                    continue;
+                }
+            }
             let mut s = Vec::new();
             i += 1;
             loop {
@@ -140,7 +152,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     }
                 }
             }
-            out.push(Token { tok: Tok::Str(String::from_utf8_lossy(&s).into_owned()), start, end: i });
+            let text = String::from_utf8(s).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            out.push(Token { tok: Tok::Str(text), start, end: i });
             continue;
         }
         if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|x| x.is_ascii_digit())) {
