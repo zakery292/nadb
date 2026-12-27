@@ -7159,12 +7159,29 @@ mod tests {
             }
             o.affected
         };
-        assert_eq!((sweep(&db), sweep(&db)), (2000, 2000));
+        let n = sweep(&db);
+        assert!(n > 0 && n <= 2000, "{}", n);
         run(&db, "DROP TABLE b").unwrap();
         while sweep(&db) > 0 {}
         assert_eq!(ids(&db), BTreeMap::from([(3, 2)]));
         // (The last sweep of a table may find nothing but the note of it.)
         assert!(db.0.borrow().keys().all(|k| k[..6] != [0; 6] || k[6] != b'G'));
         assert_eq!(q(&db, "SELECT id, v FROM a"), [["1", "7"]]);
+        // Rows of 1 MiB: some at a time only.
+        for i in 0..12u8 {
+            db.0.borrow_mut().insert([&9u32.to_be_bytes()[..], &[0, 0, i]].concat(), vec![7; 1 << 20]);
+        }
+        db.0.borrow_mut().insert(catalog_dropped_key(9), vec![]);
+        let mut all = 0;
+        loop {
+            match sweep(&db) {
+                0 => break,
+                n => {
+                    assert!(n <= 5, "{} MiB at once", n);
+                    all += n;
+                }
+            }
+        }
+        assert_eq!((all, ids(&db)), (12, BTreeMap::from([(3, 2)])));
     }
 }

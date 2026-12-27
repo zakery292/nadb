@@ -35,24 +35,49 @@ pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
     batch.put(catalog_dropped_key(id), Vec::new());
 }
 
-/// How many keys one `sweep` clears.
-pub const SWEEP: usize = 2_000;
+/// How much one `sweep` clears at most: keys, bytes read, time.
+const SWEEP_KEYS: usize = 2_000;
+const SWEEP_BYTES: usize = 4 << 20;
+const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Clear the next keys of a dropped table; `affected`: how many.
+/// Clear the next keys of a dropped table; `affected`: how many. Rows are
+/// read with their values, so few at first, and as many as their size
+/// allows: 2,000 rows of 4 MiB at once took all memory, and held the loop
+/// for 13 s after the restart (review of dd9ecf8).
 pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
+    let began = std::time::Instant::now();
     let mut batch = Batch::default();
     let mut key = prefix(0, 0);
     key.push(b'G');
     let Some((k, next)) = rd.scan(&key, &prefix_end(&key), 1).pop() else { return Default::default() };
     let start = k[key.len()..].to_vec();
-    let page = rd.scan(if next.is_empty() { &start } else { &next }, &prefix_end(&start), SWEEP);
-    let affected = page.len() as u64;
-    match page.last() {
-        Some((last, _)) if page.len() == SWEEP => batch.put(k, [last.as_slice(), &[0]].concat()),
-        _ => batch.del(k),
+    let end = prefix_end(&start);
+    let mut from = if next.is_empty() { start } else { next };
+    let (mut keys, mut bytes, mut take) = (0, 0, 1);
+    let done = loop {
+        let page = rd.scan(&from, &end, take);
+        let more = page.len() == take;
+        keys += page.len();
+        bytes += page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+        if let Some((last, _)) = page.last() {
+            from = [last.as_slice(), &[0]].concat();
+        }
+        page.into_iter().for_each(|(k, _)| batch.del(k));
+        if !more {
+            break true;
+        }
+        if keys >= SWEEP_KEYS || bytes >= SWEEP_BYTES || began.elapsed() >= SWEEP_TIME {
+            break false;
+        }
+        // As many as would stay within the bytes, by the size so far.
+        take = (take * 4).min(SWEEP_KEYS - keys).min((SWEEP_BYTES - bytes) * keys / bytes.max(1)).max(1);
+    };
+    if done {
+        batch.del(k);
+    } else {
+        batch.put(k, from);
     }
-    page.into_iter().for_each(|(k, _)| batch.del(k));
-    (batch, Outcome { affected, ..Default::default() })
+    (batch, Outcome { affected: keys as u64, ..Default::default() })
 }
 
 /// TRUNCATE [TABLE] t: every row goes, the definition stays and the
