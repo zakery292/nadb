@@ -1456,6 +1456,11 @@ mod tests {
         assert_eq!(r("SELECT v FROM x UNION SELECT 1 EXCEPT ALL SELECT 1 ORDER BY 1"), vec!["2", "3"]);
         assert_eq!(r("SELECT COUNT(*) FROM (SELECT v FROM x INTERSECT SELECT v FROM y) t"), vec!["2"]);
         assert!(r("SELECT v FROM x EXCEPT SELECT v FROM y").len() == 1);
+        // Review of 668479a: a number and a text compare as text.
+        assert!(r("SELECT 1 EXCEPT SELECT '1'").is_empty());
+        assert_eq!(r("SELECT 1 INTERSECT SELECT '1'"), vec!["1"]);
+        assert!(r("SELECT 1 UNION ALL SELECT '1' EXCEPT SELECT '1'").is_empty());
+        assert_eq!(r("SELECT 1 EXCEPT SELECT 1.0"), Vec::<String>::new());
     }
 
     /// ROADMAP M3.3: GROUP BY ... WITH ROLLUP.
@@ -1477,5 +1482,12 @@ mod tests {
         assert_eq!(r("SELECT CONCAT('y', year), AVG(profit) FROM sales GROUP BY year WITH ROLLUP"), vec!["y2000,9.3333", "y2001,8.5000", "NULL,9.0000"]);
         assert_eq!(r("SELECT year + 1, SUM(profit) FROM sales GROUP BY year + 1 WITH ROLLUP"), vec!["2001,28", "2002,17", "NULL,45"]);
         assert!(r("SELECT year, SUM(profit) FROM sales WHERE year > 3000 GROUP BY year WITH ROLLUP").is_empty());
+        // Review of 668479a: aggregates whose parts are merged.
+        run(&db, "CREATE TABLE r (id INT PRIMARY KEY, g INT, h INT, v INT, txt VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO r VALUES (1,NULL,NULL,1,'a'),(2,NULL,1,2,'b'),(3,1,NULL,3,'c'),(4,1,1,4,'d'),(5,1,1,4,'e'),(6,2,1,5,'f')").unwrap();
+        assert_eq!(
+            r("SELECT g, h, GROUP_CONCAT(txt ORDER BY txt), SUM(DISTINCT v), GROUP_CONCAT(DISTINCT v ORDER BY v) FROM r GROUP BY g, h WITH ROLLUP"),
+            vec!["NULL,NULL,a,1,1", "NULL,1,b,2,2", "NULL,NULL,a,b,3,1,2", "1,NULL,c,3,3", "1,1,d,e,4,4", "1,NULL,c,d,e,7,3,4", "2,1,f,5,5", "2,NULL,f,5,5", "NULL,NULL,a,b,c,d,e,f,15,1,2,3,4,5"]
+        );
     }
 }

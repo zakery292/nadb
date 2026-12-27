@@ -3149,21 +3149,36 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             // columns' collations. ALL counts each row's copies; DISTINCT
             // (the default) leaves one of each.
             let modes: Vec<_> = columns.iter().map(text_mode).collect();
+            // A column that is text in a member compares as text: 1 and
+            // '1' are one row (review of 668479a: 1 EXCEPT '1' kept 1).
+            let text_at: Vec<bool> = (0..n).map(|i| texts[i] || rows.iter().chain(&r.rows).any(|row| matches!(row[i], Value::Text(_)))).collect();
+            let key = |row: &Vec<Value>| {
+                if text_at.iter().any(|t| *t) && row.iter().enumerate().any(|(i, v)| text_at[i] && matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))) {
+                    let mut row = row.clone();
+                    row.iter_mut().zip(&text_at).filter(|(_, t)| **t).for_each(|(v, _)| as_text(v));
+                    distinct_key_in(&row, &modes)
+                } else {
+                    distinct_key_in(row, &modes)
+                }
+            };
             if distinct > 0 {
                 let mut seen = std::collections::HashSet::new();
                 let mut at = 0;
                 rows.retain(|r| {
                     at += 1;
-                    at > distinct || seen.insert(distinct_key_in(r, &modes))
+                    at > distinct || seen.insert(key(r))
                 });
                 distinct = 0;
             }
             let mut have: HashMap<_, usize> = HashMap::new();
             for row in &r.rows {
-                *have.entry(distinct_key_in(row, &modes)).or_default() += 1;
+                *have.entry(key(row)).or_default() += 1;
             }
             let except = op.kind == SetKind::Except;
-            rows.retain(|row| match have.get_mut(&distinct_key_in(row, &modes)) {
+            // INTERSECT keeps this member's row where the value it gives is
+            // text (1 INTERSECT '1' is '1').
+            let theirs: HashMap<String, Vec<Value>> = if except { HashMap::new() } else { r.rows.iter().map(|row| (key(row), row.clone())).collect() };
+            rows.retain(|row| match have.get_mut(&key(row)) {
                 Some(n) if all && *n > 0 => {
                     *n -= 1;
                     !except
@@ -3174,7 +3189,18 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             });
             if !all {
                 let mut seen = std::collections::HashSet::new();
-                rows.retain(|r| seen.insert(distinct_key_in(r, &modes)));
+                rows.retain(|r| seen.insert(key(r)));
+            }
+            if !except {
+                for row in rows.iter_mut() {
+                    if let Some(t) = theirs.get(&key(row)) {
+                        for (i, v) in row.iter_mut().enumerate() {
+                            if matches!(t[i], Value::Text(_)) && !matches!(v, Value::Text(_)) {
+                                *v = t[i].clone();
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -4022,13 +4048,16 @@ enum AggState {
     Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
     /// Whole and decimal numbers in `acc`, floating-point ones in `float`
     /// (exactly: the sum does not depend on the order of the rows).
-    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
+    /// `kept`: with DISTINCT, each value taken and its key, so another
+    /// part's can be put in (ROLLUP subtotals, threads).
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
-    Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, desc: Vec<bool>, sep: String },
+    /// `keys`: with DISTINCT, each part's key (for merging).
+    Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String },
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
@@ -4094,8 +4123,8 @@ impl AggState {
         let set = || distinct.then(std::collections::HashSet::new);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
-            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set() },
-            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set() },
+            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new() },
+            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new() },
             "min" => AggState::MinMax { best: None, at: 0, max: false, mode },
             "max" => AggState::MinMax { best: None, at: 0, max: true, mode },
             "json_arrayagg" | "json_objectagg" => {
@@ -4109,7 +4138,7 @@ impl AggState {
                     return Err(e);
                 }
                 let (_, order, sep) = concat_args(args);
-                AggState::Concat { parts: Vec::new(), distinct: set(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
+                AggState::Concat { parts: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
             }
             "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
                 if distinct {
@@ -4149,26 +4178,31 @@ impl AggState {
         let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
         // A DISTINCT key that is kept is charged (review of 2ec0891:
         // COUNT(DISTINCT CONCAT(a.v, b.v)) kept 16 MiB keys uncharged).
-        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| -> Result<bool, String> {
-            let Some(s) = set.as_mut() else { return Ok(true) };
+        // None: met before; Some(key): first met (no key without DISTINCT).
+        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| -> Result<Option<Option<String>>, String> {
+            let Some(s) = set.as_mut() else { return Ok(Some(None)) };
             let k = distinct_key_in(&vals, &modes);
             let n = k.len();
-            if !s.insert(k) {
-                return Ok(false);
+            if !s.insert(k.clone()) {
+                return Ok(None);
             }
-            charge.add(n + 32)?;
-            Ok(true)
+            charge.add(n * 2 + 32)?;
+            Ok(Some(Some(k)))
         };
         match self {
             AggState::Count { n, distinct } => {
-                if !any_null && first_seen(distinct)? {
+                if !any_null && first_seen(distinct)?.is_some() {
                     *n += 1;
                 }
             }
-            AggState::Sum { acc, float, n, distinct, .. } => {
+            AggState::Sum { acc, float, n, distinct, kept, .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
-                    if first_seen(distinct)? {
+                    if let Some(k) = first_seen(distinct)? {
                         add_to(acc, float, n, v, charge)?;
+                        if let Some(k) = k {
+                            charge.add(row_bytes(std::slice::from_ref(v)) + 16)?;
+                            kept.push((k, v.clone()));
+                        }
                     }
                 }
             }
@@ -4189,8 +4223,9 @@ impl AggState {
                     self.take(v, at, charge)?;
                 }
             }
-            AggState::Concat { parts, distinct, .. } => {
-                if !any_null && first_seen(distinct)? {
+            AggState::Concat { parts, distinct, keys: part_keys, .. } => {
+                if let Some(k) = if any_null { None } else { first_seen(distinct)? } {
+                    part_keys.extend(k);
                     let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
                     let keys: Vec<Value> = order.iter().map(|(k, _)| eval(k, row, ctx)).collect::<Result<_, _>>()?;
                     // The part and its copy in the joined result (a DISTINCT key
@@ -4262,6 +4297,29 @@ impl AggState {
                     *m2 += m2b + d * d * (*n as f64) * (m as f64) / total as f64;
                     *mean += d * m as f64 / total as f64;
                     *n = total;
+                }
+            }
+            (AggState::Sum { acc, float, n, distinct: Some(mine), kept, .. }, AggState::Sum { distinct: Some(_), kept: theirs, .. }) => {
+                for (k, v) in theirs {
+                    if mine.insert(k.clone()) {
+                        charge.add(k.len() * 2 + row_bytes(std::slice::from_ref(&v)) + 48)?;
+                        add_to(acc, float, n, &v, charge)?;
+                        kept.push((k, v));
+                    }
+                }
+            }
+            (AggState::Concat { parts, distinct, keys, .. }, AggState::Concat { parts: more, keys: more_keys, .. }) => {
+                charge.add(more.iter().map(|(k, p)| row_bytes(k) + p.len() * 2 + 32).sum())?;
+                match distinct {
+                    None => parts.extend(more),
+                    Some(mine) => {
+                        for (p, k) in more.into_iter().zip(more_keys) {
+                            if mine.insert(k.clone()) {
+                                parts.push(p);
+                                keys.push(k);
+                            }
+                        }
+                    }
                 }
             }
             (AggState::Json { parts }, AggState::Json { parts: more }) => {

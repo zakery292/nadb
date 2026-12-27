@@ -50,6 +50,10 @@ thread_local! {
 }
 
 fn compile(pat: &str, f: Flags) -> Result<Regex, String> {
+    // ICU refuses an empty pattern (MySQL 3685).
+    if pat.is_empty() {
+        return Err("Illegal argument to a regular expression.".into());
+    }
     if let Some(r) = CACHE.with(|c| c.borrow().get(&(pat.to_string(), f)).cloned()) {
         return Ok(r);
     }
@@ -271,6 +275,8 @@ mod tests {
         assert_eq!(c("regexp_instr", &[t("ab"), t("b"), i(2)]), i(2));
         assert_eq!(c("regexp_replace", &[t("abc"), t("x*"), t("-")]), t("-a-b-c-"));
         assert!(call("regexp_like", &[Value::Null], None).unwrap_err().contains("parameter count"));
+        assert!(call("regexp_like", &[t("abc"), t("")], None).unwrap_err().starts_with("Illegal argument"));
+        assert!(call("regexp_replace", &[t("abc"), t(""), t("X")], None).unwrap_err().starts_with("Illegal argument"));
         assert!(call("regexp_replace", &[Value::Null], None).unwrap_err().contains("parameter count"));
         assert!(call("regexp_replace", &[t("a1"), t("[0-9]"), t("X"), i(0)], None).unwrap_err().starts_with("Incorrect parameters"));
         assert!(call("regexp_like", &[t("a"), t("a(?=b)")], None).is_err());
