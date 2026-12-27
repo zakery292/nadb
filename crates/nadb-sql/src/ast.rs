@@ -261,6 +261,10 @@ pub enum AlterAction {
     DropConstraint(String),
     RenameColumn { from: String, to: String },
     RenameIndex { from: String, to: String },
+    /// ALTER [COLUMN] c SET DEFAULT v (the value's text) / DROP DEFAULT (None).
+    Default { column: String, value: Option<String> },
+    /// RENAME [TO | AS] name: only alone in its statement.
+    RenameTable(String),
 }
 
 impl CreateTable {
@@ -312,6 +316,12 @@ pub enum Stmt {
     RollbackTo(String),
     ReleaseSavepoint(String),
     Use(String),
+    /// TRUNCATE [TABLE] name.
+    Truncate(String),
+    /// RENAME TABLE a TO b [, c TO d]..., in order.
+    RenameTable(Vec<(String, String)>),
+    /// DROP {DATABASE | SCHEMA} [IF EXISTS] name.
+    DropDatabase { name: String, if_exists: bool },
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
     Other(String),
@@ -323,7 +333,7 @@ pub enum Stmt {
 impl Stmt {
     /// Does it change what tables or views there are?
     pub fn is_ddl(&self) -> bool {
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. })
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. })
     }
 }
 

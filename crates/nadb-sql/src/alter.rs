@@ -126,6 +126,63 @@ fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
     Ok((out.trim_end().to_string(), primary, unique))
 }
 
+/// A column's text with its DEFAULT clause replaced by `value`, added when
+/// it had none, or removed (None). Only that clause changes.
+fn set_default(src: &str, value: Option<&str>) -> Result<String, String> {
+    use crate::lexer::Tok;
+    let toks = crate::lexer::tokenize(src).map_err(|e| format!("{:?}", e))?;
+    let close = |mut j: usize| -> usize {
+        // toks[j] is "(": the index of its ")".
+        let mut depth = 0;
+        while j < toks.len() {
+            match toks[j].tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        toks.len().saturating_sub(1)
+    };
+    let mut depth = 0i32;
+    let mut at = None;
+    for (i, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("DEFAULT") => {
+                at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let span = at.map(|i| {
+        let mut j = i + 1;
+        if matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Sym("-") | Tok::Sym("+"))) {
+            j += 1;
+        }
+        if matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Sym("("))) {
+            j = close(j);
+        } else if matches!(toks.get(j + 1).map(|t| &t.tok), Some(Tok::Sym("("))) && matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Word(_))) {
+            j = close(j + 1); // CURRENT_TIMESTAMP(6)
+        }
+        let j = j.min(toks.len().saturating_sub(1));
+        (toks[i].start, toks[i + 1].start, toks[j].end)
+    });
+    Ok(match (span, value) {
+        (Some((_, v, end)), Some(x)) => format!("{}{}{}", &src[..v], x, &src[end..]),
+        (Some((d, _, end)), None) => format!("{}{}", src[..d].trim_end(), &src[end..]).trim_end().to_string(),
+        (None, Some(x)) => format!("{} DEFAULT {}", src.trim_end(), x),
+        (None, None) => src.to_string(),
+    })
+}
+
 fn single(kind: IndexKind, col: &str) -> Index {
     Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, prefix: None, desc: false }], using: None, comment: None, invisible: false }
 }
@@ -339,6 +396,11 @@ impl Work {
                     }
                 }
             }
+            AlterAction::Default { column, value } => {
+                let i = self.col(column).ok_or_else(|| format!("Unknown column '{}' in '{}'", column, self.short))?;
+                self.cols[i].src = set_default(&self.cols[i].src, value.as_deref())?;
+            }
+            AlterAction::RenameTable(_) => return Err("RENAME with other changes in one ALTER TABLE is not supported yet: rename in its own statement".into()),
             AlterAction::RenameColumn { from, to } => {
                 let i = self.col(from).ok_or_else(|| format!("Unknown column '{}' in '{}'", from, self.short))?;
                 if self.col(to).is_some_and(|j| j != i) {
@@ -511,6 +573,27 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         crate::fk::check_referrers(&cat2, &new)?;
     }
 
+    // Only defaults change: the rows stay as they are (as MySQL, which
+    // changes no row either), so a table of any size takes it at once.
+    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. })) {
+        // A value the column cannot hold is refused now, not at the next
+        // INSERT (MySQL's 1067). (CREATE TABLE does not check this yet.)
+        for act in &a.actions {
+            let AlterAction::Default { column, value: Some(_) } = act else { continue };
+            let Some(c) = new.column(column).map(|i| &new.columns[i]) else { continue };
+            if let Some(crate::ast::Default::Value(l)) = &c.default {
+                let v = crate::eval::lit_value(l);
+                if (v.is_null() && !c.nullable) || (!v.is_null() && v.coerce(&c.kind).is_err()) {
+                    return Err(format!("Invalid default value for '{}'", c.name));
+                }
+            }
+        }
+        let mut batch = Batch::default();
+        let mut v = old.id.to_be_bytes().to_vec();
+        v.extend_from_slice(sql.as_bytes());
+        batch.put(catalog_table_key(&name), v);
+        return Ok((batch, Outcome::default()));
+    }
     let mut batch = Batch::default();
     let keys = table_keys(rd, old.id);
     let rows: Vec<&(Vec<u8>, Vec<u8>)> = keys.iter().filter(|(k, _)| k.starts_with(&prefix(old.id, 0))).collect();

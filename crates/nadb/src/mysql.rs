@@ -857,6 +857,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
+        _ if d.starts_with("cannot truncate a table referenced in a foreign key constraint") => (1701, "42000"),
+        _ if d.starts_with("access denied for user to database") => (1044, "42000"),
+        _ if d.starts_with("invalid default value for '") => (1067, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
@@ -1668,9 +1671,32 @@ impl Conn {
                     needs.push(("DROP", d, Some(n)));
                 }
             }
+            Stmt::Truncate(x) => {
+                let (d, n) = split(x);
+                needs.push(("DROP", d, Some(n)));
+            }
+            Stmt::RenameTable(pairs) => {
+                // As MySQL: ALTER and DROP on the old name, CREATE and INSERT on the new.
+                for (f, t) in pairs {
+                    let ((fd, f_), (td, t_)) = (split(f), split(t));
+                    needs.push(("ALTER", fd.clone(), Some(f_.clone())));
+                    needs.push(("DROP", fd, Some(f_)));
+                    needs.push(("CREATE", td.clone(), Some(t_.clone())));
+                    needs.push(("INSERT", td, Some(t_)));
+                }
+            }
+            Stmt::DropDatabase { name, .. } => needs.push(("DROP", name.clone(), None)),
             Stmt::AlterTable(a) => {
                 let (d, n) = split(&a.name);
-                needs.push(("ALTER", d.clone(), Some(n)));
+                needs.push(("ALTER", d.clone(), Some(n.clone())));
+                for act in &a.actions {
+                    if let nadb_sql::ast::AlterAction::RenameTable(to) = act {
+                        let (td, t_) = split(to);
+                        needs.push(("DROP", d.clone(), Some(n.clone())));
+                        needs.push(("CREATE", td.clone(), Some(t_.clone())));
+                        needs.push(("INSERT", td, Some(t_)));
+                    }
+                }
                 use nadb_sql::ast::AlterAction;
                 for act in &a.actions {
                     let def = match act {

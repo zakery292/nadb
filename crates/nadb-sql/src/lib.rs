@@ -9,6 +9,7 @@ pub mod exec;
 pub mod fk;
 pub mod alter;
 pub mod dates;
+pub mod ddl;
 pub mod fsum;
 pub mod hashfn;
 pub mod infoschema;

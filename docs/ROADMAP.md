@@ -69,7 +69,8 @@ by counting what the reference application's code uses.
 | ⬜ M3.2 | `WITH`, `WITH RECURSIVE` |
 | ⬜ M3.3 | `RIGHT JOIN`, `REGEXP`, `WITH ROLLUP`, `EXCEPT` / `INTERSECT` |
 | ✅ M3.4 | Functions: `MOD`, `POW`/`POWER`, `SQRT`, `SIGN`, `TRUNCATE`, `RAND()` (a seed is refused), `FIELD`, `ELT`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `FORMAT` (en_US), `MD5`, `SHA1`, `SHA2`, `TO_BASE64`/`FROM_BASE64`, `CONV`/`BIN`/`OCT`, `EXP`/`LN`/`LOG*`/`PI`; aggregates `STD`/`STDDEV`/`VARIANCE` + `_POP`/`_SAMP` (merged across threads) |
-| ⬜ M3.5 | Schema: `TRUNCATE`, `RENAME TABLE`, `DROP DATABASE`, `ALTER ... SET DEFAULT`, `ALTER` of tables over 1 M rows |
+| ✅ M3.5 | Schema: `TRUNCATE` (counter restarts; 1701 for a foreign-key parent), `RENAME TABLE` (several pairs, all or none; foreign keys follow, also across databases) and `ALTER TABLE ... RENAME`, `DROP DATABASE` / `SCHEMA` (a database with no tables drops nothing and is no error, as databases exist by their tables), `ALTER [COLUMN] ... SET DEFAULT` / `DROP DEFAULT` (definition only, no rows rewritten; 1067 for a value the column cannot hold). Limit: TRUNCATE, DROP TABLE and DROP DATABASE delete key by key in one write, so a table of more than about 3 M keys is refused at the 63 MiB entry limit; a range delete in the log is the fix |
+| ⬜ M3.7 | `ALTER` of tables over 1 M rows (it rewrites the table in one write); `INSERT INTO t VALUES ()`; CREATE TABLE does not yet refuse a DEFAULT the column cannot hold |
 | ⬜ M3.6 | `EXPLAIN`, `SHOW TABLE STATUS`, `SHOW PROCESSLIST` |
 | ⏸ M3.7 | `PARTITION BY`, `JSON_TABLE`, triggers, procedures: until something needs them |
 

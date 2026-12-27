@@ -201,7 +201,15 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let out = match stmt {
-        Stmt::AlterTable(a) => return crate::alter::alter(a, cat, rd, ctx, s),
+        Stmt::AlterTable(a) => {
+            return match a.actions.as_slice() {
+                [ast::AlterAction::RenameTable(to)] => crate::ddl::rename(&[(a.name.clone(), to.clone())], cat, s),
+                _ => crate::alter::alter(a, cat, rd, ctx, s),
+            }
+        }
+        Stmt::Truncate(n) => return crate::ddl::truncate(n, cat, rd, s),
+        Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
+        Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, rd, s),
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
@@ -244,22 +252,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                 }
                 batch.del(catalog_table_key(&name));
                 batch.del(catalog_autoinc_key(t.id));
-                let start = t.id.to_be_bytes().to_vec();
-                let end = prefix_end(&start);
-                let mut from = start.clone();
-                loop {
-                    let page = rd.scan(&from, &end, 10_000);
-                    for (k, _) in &page {
-                        batch.del(k.clone());
-                    }
-                    match page.last() {
-                        Some((k, _)) if page.len() == 10_000 => {
-                            from = k.clone();
-                            from.push(0);
-                        }
-                        _ => break,
-                    }
-                }
+                crate::ddl::delete_rows(rd, t.id, &mut batch);
                 dropped += 1;
             }
             Outcome { affected: dropped, ..Default::default() }
@@ -1297,5 +1290,89 @@ mod tests {
         assert!(run(&db, "CREATE TABLE e AS SELECT 1").unwrap_err().contains("already exists"));
         assert!(run(&db, "CREATE TABLE IF NOT EXISTS e AS SELECT 1").unwrap().note.is_some());
         assert!(crate::parse_script("CREATE TABLE k ENGINE=InnoDB").is_err());
+    }
+
+    /// ROADMAP M3.5: TRUNCATE, RENAME TABLE, DROP DATABASE, ALTER ... SET/DROP DEFAULT.
+    #[test]
+    fn truncate_rename_drop_database_defaults() {
+        let db = Mem::default();
+        let sql_of = |n: &str| Catalog::load(&db).unwrap().create_sql.get(n).cloned().unwrap_or_default();
+        // TRUNCATE: rows and index entries go, the counter starts again.
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, u VARCHAR(5) UNIQUE)").unwrap();
+        run(&db, "INSERT INTO t (u) VALUES ('a'), ('b')").unwrap();
+        assert_eq!(run(&db, "TRUNCATE TABLE t").unwrap().affected, 0);
+        assert!(rows(&db, "SELECT * FROM t").is_empty());
+        let o = run(&db, "INSERT INTO t (u) VALUES ('a')").unwrap();
+        assert_eq!(o.last_insert_id, 1);
+        run(&db, "CREATE TABLE s (id INT PRIMARY KEY AUTO_INCREMENT) AUTO_INCREMENT = 100").unwrap();
+        run(&db, "INSERT INTO s (id) VALUES (NULL), (NULL)").unwrap();
+        run(&db, "TRUNCATE s").unwrap();
+        assert_eq!(run(&db, "INSERT INTO s (id) VALUES (NULL)").unwrap().last_insert_id, 100);
+        // A parent of another table's foreign key is not truncated; its child is.
+        run(&db, "CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))").unwrap();
+        run(&db, "INSERT INTO p VALUES (1), (2)").unwrap();
+        run(&db, "INSERT INTO c VALUES (10, 1)").unwrap();
+        assert!(run(&db, "TRUNCATE p").unwrap_err().starts_with("Cannot truncate a table referenced in a foreign key constraint"));
+        assert!(run(&db, "TRUNCATE nope").unwrap_err().contains("does not exist"));
+        // RENAME: rows and counter stay; the old name is gone.
+        run(&db, "RENAME TABLE t TO t2").unwrap();
+        assert_eq!(rows(&db, "SELECT u FROM t2"), vec![vec!["a".to_string()]]);
+        assert!(Catalog::load(&db).unwrap().get("app.t").is_none());
+        assert!(sql_of("app.t2").starts_with("CREATE TABLE `t2`"), "{}", sql_of("app.t2"));
+        assert_eq!(run(&db, "INSERT INTO t2 (u) VALUES ('b')").unwrap().last_insert_id, 2);
+        assert!(run(&db, "RENAME TABLE t2 TO s").unwrap_err().contains("already exists"));
+        assert!(run(&db, "RENAME TABLE nope TO x").unwrap_err().contains("does not exist"));
+        // A swap through a third name, in one statement.
+        run(&db, "RENAME TABLE t2 TO tmp, s TO t2, tmp TO s").unwrap();
+        assert_eq!(rows(&db, "SELECT COUNT(*) FROM s"), vec![vec!["2".to_string()]]);
+        assert_eq!(rows(&db, "SELECT COUNT(*) FROM t2"), vec![vec!["1".to_string()]]);
+        // All or nothing: the second pair fails, the first is not kept.
+        assert!(run(&db, "RENAME TABLE s TO s9, nope TO x").is_err());
+        assert!(Catalog::load(&db).unwrap().get("app.s").is_some());
+        // Foreign keys follow a renamed parent, and a renamed child keeps its parent.
+        run(&db, "RENAME TABLE p TO p2").unwrap();
+        assert!(sql_of("app.c").contains("REFERENCES `p2`"), "{}", sql_of("app.c"));
+        assert!(run(&db, "INSERT INTO c VALUES (11, 3)").is_err());
+        run(&db, "INSERT INTO c VALUES (11, 2)").unwrap();
+        run(&db, "ALTER TABLE c RENAME TO c2").unwrap();
+        assert!(run(&db, "DELETE FROM p2 WHERE id = 1").is_err());
+        // To another database: unqualified parents become qualified.
+        run(&db, "RENAME TABLE c2 TO other.c3").unwrap();
+        assert!(sql_of("other.c3").contains("REFERENCES `app`.`p2`"), "{}", sql_of("other.c3"));
+        assert!(run(&db, "INSERT INTO other.c3 VALUES (12, 7)").is_err());
+        run(&db, "INSERT INTO other.c3 VALUES (12, 1)").unwrap();
+        // DROP DATABASE: every table in it; a parent in it with a child elsewhere is kept.
+        run(&db, "CREATE TABLE other.x (id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO other.x VALUES (1)").unwrap();
+        assert!(run(&db, "DROP DATABASE app").unwrap_err().contains("referenced by a foreign key"));
+        assert_eq!(run(&db, "DROP DATABASE other").unwrap().affected, 2);
+        assert!(Catalog::load(&db).unwrap().tables.keys().all(|n| n.starts_with("app.")));
+        assert!(rows(&db, "SELECT * FROM app.p2").len() == 2);
+        assert_eq!(run(&db, "DROP SCHEMA IF EXISTS none_here").unwrap().affected, 0);
+        assert!(run(&db, "DROP DATABASE mysql").unwrap_err().starts_with("Access denied"));
+        // Views: not truncated or renamed; dropped with their database.
+        run(&db, "CREATE TABLE vdb.b (id INT PRIMARY KEY)").unwrap();
+        run(&db, "CREATE VIEW vdb.v AS SELECT id FROM vdb.b").unwrap();
+        assert!(run(&db, "TRUNCATE vdb.v").unwrap_err().contains("does not exist"));
+        assert!(run(&db, "RENAME TABLE vdb.v TO vdb.w").unwrap_err().contains("view"));
+        assert!(run(&db, "RENAME TABLE vdb.b TO vdb.v").unwrap_err().contains("already exists"));
+        run(&db, "DROP DATABASE vdb").unwrap();
+        assert!(Catalog::load(&db).unwrap().views.is_empty());
+        // SET / DROP DEFAULT: only the clause changes; rows are not rewritten.
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 5 COMMENT 'v', w VARCHAR(10), z DATETIME DEFAULT CURRENT_TIMESTAMP)").unwrap();
+        run(&db, "INSERT INTO d (id) VALUES (1)").unwrap();
+        run(&db, "ALTER TABLE d ALTER v SET DEFAULT -7, ALTER COLUMN w SET DEFAULT 'x  y'").unwrap();
+        run(&db, "INSERT INTO d (id) VALUES (2)").unwrap();
+        assert_eq!(rows(&db, "SELECT v, w FROM d ORDER BY id"), vec![vec!["5".to_string(), "NULL".to_string()], vec!["-7".to_string(), "x  y".to_string()]]);
+        assert!(sql_of("app.d").contains("DEFAULT -7 COMMENT 'v'"), "{}", sql_of("app.d"));
+        run(&db, "ALTER TABLE d ALTER w SET DEFAULT (CONCAT('a', 'b')), ALTER z DROP DEFAULT").unwrap();
+        run(&db, "INSERT INTO d (id) VALUES (3)").unwrap();
+        assert_eq!(rows(&db, "SELECT w, z FROM d WHERE id = 3"), vec![vec!["ab".to_string(), "NULL".to_string()]]);
+        assert!(!sql_of("app.d").contains("CURRENT_TIMESTAMP"), "{}", sql_of("app.d"));
+        run(&db, "ALTER TABLE d ALTER v DROP DEFAULT").unwrap();
+        assert!(run(&db, "INSERT INTO d (id) VALUES (4)").is_err(), "NOT NULL without a default");
+        assert!(run(&db, "ALTER TABLE d ALTER v SET DEFAULT 'abc'").is_err());
+        assert!(run(&db, "ALTER TABLE d ALTER nope SET DEFAULT 1").unwrap_err().contains("Unknown column"));
     }
 }

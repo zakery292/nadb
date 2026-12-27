@@ -933,6 +933,33 @@ impl<'a> Parser<'a> {
             }
             let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropView { names, if_exists }
+        } else if self.is_kw("TRUNCATE") {
+            self.bump();
+            self.eat_kw("TABLE");
+            Stmt::Truncate(self.table_name()?)
+        } else if self.is_kw("RENAME") && self.is_kw_at(1, "TABLE") {
+            self.bump();
+            self.bump();
+            let mut pairs = Vec::new();
+            loop {
+                let from = self.table_name()?;
+                self.expect_kw("TO")?;
+                pairs.push((from, self.table_name()?));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            Stmt::RenameTable(pairs)
+        } else if self.is_kw("DROP") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+            self.bump();
+            self.bump();
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            Stmt::DropDatabase { name: self.ident()?, if_exists }
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "TABLE") {
             let at = self.p;
             self.bump();
@@ -1241,7 +1268,45 @@ impl<'a> Parser<'a> {
                     self.expect_kw("TO")?;
                     AlterAction::RenameIndex { from, to: self.ident()? }
                 } else {
-                    return Ok(None); // RENAME [TO] table: not yet
+                    if !self.eat_kw("TO") {
+                        self.eat_kw("AS");
+                    }
+                    AlterAction::RenameTable(self.table_name()?)
+                }
+            } else if self.is_kw("ALTER") && !self.is_kw_at(1, "INDEX") && !self.is_kw_at(1, "CHECK") && !self.is_kw_at(1, "CONSTRAINT") {
+                self.bump();
+                self.eat_kw("COLUMN");
+                let column = self.ident()?;
+                if self.eat_kw("DROP") {
+                    self.expect_kw("DEFAULT")?;
+                    AlterAction::Default { column, value: None }
+                } else if self.eat_kw("SET") && self.eat_kw("DEFAULT") {
+                    // The value as written: a literal (signed), or (expr).
+                    let from = self.pos();
+                    if self.eat_sym("(") {
+                        let mut depth = 1;
+                        while depth > 0 {
+                            match self.peek() {
+                                Tok::End => return self.err("unclosed ( in SET DEFAULT"),
+                                Tok::Sym("(") => depth += 1,
+                                Tok::Sym(")") => depth -= 1,
+                                _ => {}
+                            }
+                            self.bump();
+                        }
+                    } else {
+                        if matches!(self.peek(), Tok::Sym("-") | Tok::Sym("+")) {
+                            self.bump();
+                        }
+                        if matches!(self.peek(), Tok::End | Tok::Sym(";") | Tok::Sym(",")) {
+                            return self.err("SET DEFAULT needs a value");
+                        }
+                        self.bump();
+                    }
+                    let end = self.toks[self.p - 1].end;
+                    AlterAction::Default { column, value: Some(self.src[from..end].to_string()) }
+                } else {
+                    return Ok(None); // SET VISIBLE / INVISIBLE: not yet
                 }
             } else {
                 return Ok(None);

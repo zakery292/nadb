@@ -191,6 +191,12 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Stmt::Select(_) => Stmt::Other("SELECT".into()),
             Stmt::Show(_) => Stmt::Other("SHOW".into()),
             Stmt::AlterTable(_) => Stmt::Other("ALTER".into()),
+            // A dump's DROP DATABASE names the source database: passed over
+            // as before (restore loads into --db). TRUNCATE and RENAME would
+            // change what the content check is built from.
+            Stmt::DropDatabase { .. } => Stmt::Other("DROP".into()),
+            Stmt::Truncate(_) => Stmt::Other("TRUNCATE".into()),
+            Stmt::RenameTable(_) => Stmt::Other("RENAME".into()),
             other => other,
         };
         // Restore loads into --db: a statement naming a database itself
@@ -220,7 +226,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 }
                 continue;
             }
-            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) => unreachable!("mapped to Other above"),
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. } => unreachable!("mapped to Other above"),
             // (No rows of its own: created, or told as an error.)
             Stmt::CreateView(v) => {
                 stats.views.insert(v.name.clone());
