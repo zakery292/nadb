@@ -83,6 +83,24 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   **data + avoid**: readable there (can serve reads for a remote office),
   but the provider can read it too. The operator chooses.
 
+## 4a. Elections and shortages
+
+- The others elect a new Peacekeeper after hearing nothing for
+  `--election-ms` (default 300; the real wait is between one and two times
+  that). Give every node the same value. Measured on one machine, killing the
+  Peacekeeper: writes went on after about 0.6 s with 150, 1 s with 300, 1.5 s
+  with 500 and 3 s with 1000. With the cluster inside a CPU quota that kept
+  running out, 150 changed leader five times in 20 s and 300 not once. Nodes
+  far apart need more.
+- Reads run on 16 threads that start with the server; up to 1,000 more wait
+  their turn. Two further threads serve reads by key and of nadb's own tables
+  when all 16 are busy, so an insert does not wait for a long scan.
+- Under an address-space limit (`ulimit -v`) a node starts fewer threads,
+  takes fewer MySQL connections and gives the allocator fewer arenas, so that
+  they fit: under 3 GiB, 12 reads at once and 15 connections. It used to
+  refuse reads, change leader or stop. With twelve scans running under that
+  limit, inserts took 3 ms (95th percentile).
+
 ## 5. Joining and membership
 
 - Membership changes go through the log (joint consensus or one-at-a-time

@@ -28,6 +28,7 @@ mod auth;
 mod snapshot;
 mod sysinfo;
 mod wal;
+mod limits;
 mod prio;
 mod answer;
 #[cfg(feature = "alloc-trace")]
@@ -48,6 +49,9 @@ fn main() {
     // default 2 MiB is not enough for that and overflowing a stack ends the
     // process, so every thread gets 32 MiB (address space; only what is
     // touched is memory), this one included.
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        limits::keep();
+    }
     std::env::set_var("RUST_MIN_STACK", STACK.to_string());
     let main = std::thread::Builder::new().name("main".into()).stack_size(STACK).spawn(real_main).expect("start the main thread");
     if main.join().is_err() {
@@ -62,14 +66,14 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--id", "--dir", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--cluster", "--id", "--dir", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -125,7 +129,7 @@ fn real_main() {
         Some("serve") => {
             let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
             let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("status") => status(&cluster()),
         Some("top") => top::run(cluster(), flag("--once")),
@@ -192,6 +196,12 @@ fn real_main() {
             std::process::exit(2);
         }
     }
+}
+
+/// How long the other nodes wait for a silent Peacekeeper (`--election-ms`).
+fn election_ms(given: Option<String>) -> u64 {
+    let Some(g) = given else { return nadb_core::Config::default().election_timeout / 1000 };
+    g.parse().ok().filter(|ms| (100..=30_000).contains(ms)).unwrap_or_else(|| die("--election-ms takes 100 to 30000 (milliseconds, the same on every node)"))
 }
 
 fn request(addr: &str, line: &str) -> std::io::Result<String> {
@@ -484,11 +494,13 @@ pub struct SqlConn {
     pub nofk: bool,
     /// What the statement asks of its connection (LAST_INSERT_ID() ...).
     pub who: String,
+    /// The node whose MySQL port this serves (`via:<node>` on each frame).
+    pub via: Option<nadb_core::NodeId>,
 }
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new() }
+        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new(), via: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -502,7 +514,8 @@ impl SqlConn {
     }
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
-        let tx = format!("{}{}{}", self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.who);
+        let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
+        let tx = format!("{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.who);
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), db, tx);
@@ -521,7 +534,7 @@ impl SqlConn {
         if self.conn.is_none() {
             self.connect(None);
         }
-        let opts = if self.nofk { " nofk" } else { "" };
+        let opts = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), if self.nofk { " nofk" } else { "" });
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         let mut frame = format!("SQL {} {}{}\n", text.len(), db, opts).into_bytes();
         frame.extend_from_slice(text.as_bytes());

@@ -42,6 +42,26 @@ impl<W: Write> Write for Counted<W> {
     }
 }
 
+/// A client connection's writer: its answers go to a client (0), to another
+/// node, whose MySQL port asked for one of its clients (1), or stay on this
+/// machine (2: this node's own MySQL port), and are counted as that.
+pub struct Routed<W>(pub W, pub std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl<W: Write> Write for Routed<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        match self.1.load(Ordering::Relaxed) {
+            0 => SENT_CLIENTS.fetch_add(n as u64, Ordering::Relaxed),
+            1 => SENT_PEERS.fetch_add(n as u64, Ordering::Relaxed),
+            _ => 0,
+        };
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 struct Prev {
     at: Instant,
     cpu_ticks: u64,

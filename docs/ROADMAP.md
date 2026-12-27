@@ -101,7 +101,7 @@ refused with a clear error.
 | ⬜ R2 | Backup of nadb itself, and a restore drill | 08 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
-| ⬜ R6 | Under a shortage of threads or address space the leader still changes and new connections can time out (nothing is lost): keep the lead, answer busy at once | 09 |
+| ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
 ## S — Real use

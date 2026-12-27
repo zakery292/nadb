@@ -79,7 +79,7 @@ export function mountTables(root, cluster) {
     if (!st.tables) { listMeta.textContent = 'Waiting for a data node…'; return; }
     const gs = groups();
     const dbCount = new Set(st.tables.map((t) => t.name.split('.')[0])).size;
-    listMeta.textContent = `${st.tables.length} tables in ${dbCount} databases, read from ${st.source}.`;
+    listMeta.textContent = `${dbCount} databases, ${st.tables.length} tables. Open a database to see its tables. Read from ${st.source}.`;
     if (!st.tables.length) { list.replaceChildren(el('p', { class: 'muted', text: 'This node holds no tables yet.' })); return; }
     if (!gs.length) { list.replaceChildren(el('p', { class: 'muted', text: 'No table matches the filter.' })); return; }
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
@@ -89,7 +89,7 @@ export function mountTables(root, cluster) {
     list.replaceChildren(...gs.map(([db, ts]) => {
       const isOpen = first || st.filter || open.has(db) || (st.selected && st.selected.startsWith(db + '.'));
       return el('details', { open: !!isOpen, dataset: { db } },
-        el('summary', {}, el('span', { class: 'db', text: db }), el('span', { class: 'muted count', text: String(ts.length) })),
+        el('summary', {}, el('span', { class: 'db', text: db }), el('span', { class: 'muted count', text: ts.length === 1 ? '1 table' : `${ts.length} tables` })),
         el('ul', {}, ts.map((t) => {
           const c = st.counts.get(t.name);
           return el('li', {}, el('a', {
@@ -137,7 +137,7 @@ export function mountTables(root, cluster) {
     const name = st.selected;
     if (!name) {
       built = { name: null, tables: null };
-      detail.replaceChildren(el('h2', { text: 'Tables' }), el('p', { class: 'muted', text: 'Choose a table on the left to see its shape and browse its rows.' }));
+      detail.replaceChildren(el('h2', { text: 'Databases' }), el('p', { class: 'muted', text: 'Open a database on the left and choose a table to see its columns and browse its rows.' }));
       return;
     }
     const t = (st.tables || []).find((x) => x.name === name);

@@ -672,12 +672,67 @@ fn fmt_float(f: f64) -> String {
 }
 
 /// The SQL with each `?` replaced by its literal.
-pub fn bind(sql: &str, at: &[usize], lits: &[String]) -> String {
+/// Where a value that takes the place of a variable or a parameter stands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    Plain,
+    /// A whole item of ORDER BY or GROUP BY: a constant, never the number of
+    /// a selected column as a written number is (review of 5dd197f).
+    Item,
+    /// The count of a LIMIT: a number also when bound as a text.
+    Limit,
+}
+
+/// The place of the token `i`.
+fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
+    use nadb_sql::lexer::Tok;
+    let word = |t: &Tok, of: &[&str]| matches!(t, Tok::Word(w) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
+    let (mut a, mut b) = (i, i + 1);
+    while a > 0 && toks[a - 1].tok == Tok::Sym("(") && toks.get(b).is_some_and(|t| t.tok == Tok::Sym(")")) && !(a > 1 && matches!(toks[a - 2].tok, Tok::Word(_)) && !word(&toks[a - 2].tok, &["BY"])) {
+        (a, b) = (a - 1, b + 1);
+    }
+    let ends = toks.get(b).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ")" | ";")) || word(&t.tok, &["ASC", "DESC", "LIMIT", "HAVING", "WITH", "ORDER", "SEPARATOR", "FOR", "OFFSET", "UNION"]));
+    if a == 0 || !ends || !(toks[a - 1].tok == Tok::Sym(",") || word(&toks[a - 1].tok, &["BY", "LIMIT", "OFFSET"])) {
+        return Place::Plain;
+    }
+    let mut depth = 0;
+    for t in toks[..a].iter().rev() {
+        match &t.tok {
+            Tok::Sym(")") => depth += 1,
+            Tok::Sym("(") if depth == 0 => return Place::Plain,
+            Tok::Sym("(") => depth -= 1,
+            t if depth == 0 && word(t, &["BY"]) => return Place::Item,
+            t if depth == 0 && word(t, &["LIMIT", "OFFSET"]) => return Place::Limit,
+            t if depth == 0 && word(t, &["SELECT", "FROM", "WHERE", "SET", "VALUES", "HAVING", "ON"]) => return Place::Plain,
+            _ => {}
+        }
+    }
+    Place::Plain
+}
+
+/// The places of the `?` at the byte offsets `at`.
+pub fn places(sql: &str, at: &[usize]) -> Vec<Place> {
+    let mut b = sql.as_bytes().to_vec();
+    at.iter().for_each(|&i| b[i] = b'0');
+    let toks = String::from_utf8(b).ok().and_then(|s| nadb_sql::lexer::tokenize(&s).ok()).unwrap_or_default();
+    at.iter().map(|&p| toks.iter().position(|t| t.start == p).map_or(Place::Plain, |i| place(&toks, i))).collect()
+}
+
+/// `lit` as it is written at `place`.
+fn fit(lit: &str, place: Place) -> &str {
+    match place {
+        Place::Item => "NULL",
+        Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
+        Place::Plain => lit,
+    }
+}
+
+pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> String {
     let mut out = String::with_capacity(sql.len() + lits.iter().map(|l| l.len()).sum::<usize>());
     let mut last = 0;
-    for (p, l) in at.iter().zip(lits) {
+    for (i, (p, l)) in at.iter().zip(lits).enumerate() {
         out.push_str(&sql[last..*p]);
-        out.push_str(l);
+        out.push_str(fit(l, places.get(i).copied().unwrap_or(Place::Plain)));
         last = p + 1;
     }
     out.push_str(&sql[last..]);
@@ -758,7 +813,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("multiple primary key defined") => (1068, "42000"),
         _ if d.contains("invalid use of null value") => (1138, "22004"),
         _ if d.contains("needed in a foreign key constraint") => (1828, "HY000"),
-        _ if d.contains("data truncated for column") => (1265, "01000"),
+        _ if d.contains("data truncated for column") || d.contains("is not one of the allowed values") => (1265, "01000"),
         _ if d.contains("referenced by a foreign key constraint") => (3730, "HY000"),
         _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
@@ -790,6 +845,7 @@ fn mysql_message(detail: &str) -> String {
 struct Prepared {
     sql: String,
     at: Vec<usize>,
+    places: Vec<Place>,
     types: Vec<(u8, bool)>,
     long: HashMap<usize, Vec<u8>>,
     /// Long data went over MAX_LONG_DATA: the next execute is refused.
@@ -928,9 +984,10 @@ fn refuse(s: &mut TcpStream) {
     let _ = std::io::Write::write_all(s, &f);
 }
 
-pub fn listen(l: TcpListener, members: Vec<Member>) {
+pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
+    let most = crate::limits::connections(MAX_CONNECTIONS);
     for mut s in l.incoming().flatten() {
-        if OPEN.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+        if OPEN.fetch_add(1, Ordering::AcqRel) >= most {
             OPEN.fetch_sub(1, Ordering::AcqRel);
             refuse(&mut s);
             continue;
@@ -948,7 +1005,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
-                    sql: SqlConn::new(members),
+                    sql: SqlConn { via: Some(me), ..SqlConn::new(members) },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
@@ -1608,7 +1665,7 @@ impl Conn {
                     let id = self.next_stmt;
                     self.next_stmt += 1;
                     let n = at.len();
-                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { places: places(&sql, &at), sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -1650,7 +1707,7 @@ impl Conn {
                                 st.long.clear();
                                 match lits {
                                     Ok(l) => {
-                                        let sql = bind(&st.sql, &st.at, &l);
+                                        let sql = bind(&st.sql, &st.at, &st.places, &l);
                                         self.query(&sql, Some(()));
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),
@@ -1838,6 +1895,29 @@ impl Conn {
                 return self.end_tx("ROLLBACK", more) && self.ok_after(more);
             }
             Ok(Some(Stmt::Other(w))) if w == "SET" => {
+                // The user variables first: each is worked out from the values
+                // before the statement, and if one fails nothing is set.
+                let mut set = Vec::new();
+                for (name, text) in var_sets(sql) {
+                    let text = put_vars(&text, &self.vars).unwrap_or(text);
+                    let local = match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
+                        Ok(Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
+                            let s = self.session();
+                            nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &s).map(|r| r.rows[0][0].clone())
+                        }
+                        _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
+                    };
+                    match local {
+                        Ok(v) => set.push((name, nadb_sql::query::literal_text(&v))),
+                        // (A dump saves settings nadb may not have.)
+                        Err(e) if e.starts_with("unknown column @@") => set.push((name, "NULL".into())),
+                        Err(e) => {
+                            let (code, state) = if e.starts_with("unknown column") { (1054, "42S22") } else { (1235, "42000") };
+                            self.err(code, state, &e);
+                            return false;
+                        }
+                    }
+                }
                 // Assignments read token by token (review of dee7926: a
                 // substring test let SET @note='autocommit=1' commit and
                 // '...foreign_key_checks=0' switch the checks off, while
@@ -1850,6 +1930,16 @@ impl Conn {
                         return false;
                     }
                 };
+                if !set.is_empty() {
+                    let before = self.vars.clone();
+                    self.vars.extend(set);
+                    if let Err(e) = self.hold_vars() {
+                        self.vars = before;
+                        let _ = self.hold_vars();
+                        self.err(1038, "HY001", &e);
+                        return false;
+                    }
+                }
                 for (name, on) in sets {
                     match name.as_str() {
                         "foreign_key_checks" => self.sql.nofk = !on,
@@ -1862,39 +1952,6 @@ impl Conn {
                             }
                         }
                         _ => {}
-                    }
-                }
-                for (name, text) in var_sets(sql) {
-                    let text = put_vars(&text, &self.vars).unwrap_or(text);
-                    let ask = format!("SELECT ({})", text);
-                    let local = match nadb_sql::parse_script(&ask).map(|mut s| s.remove(0).stmt) {
-                        Ok(Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
-                            let s = self.session();
-                            nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &s).map(|r| r.rows[0][0].clone())
-                        }
-                        _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
-                    };
-                    match local {
-                        Ok(v) => {
-                            let old = self.vars.insert(name.clone(), nadb_sql::query::literal_text(&v));
-                            if let Err(e) = self.hold_vars() {
-                                match old {
-                                    Some(o) => self.vars.insert(name, o),
-                                    None => self.vars.remove(&name),
-                                };
-                                let _ = self.hold_vars();
-                                self.err(1038, "HY001", &e);
-                                return false;
-                            }
-                        }
-                        // (A dump saves settings nadb may not have.)
-                        Err(e) if e.starts_with("unknown column @@") => {
-                            self.vars.insert(name, "NULL".into());
-                        }
-                        Err(e) => {
-                            self.err(1235, "42000", &e);
-                            return false;
-                        }
                     }
                 }
                 self.ok(0, 0, more, "");
@@ -2142,11 +2199,26 @@ mod tests {
     }
 
     #[test]
+    fn a_value_in_order_by_is_no_column_number() {
+        let vars: HashMap<String, String> = [("@s".to_string(), "1".to_string())].into();
+        let put = |q: &str| put_vars(q, &vars).unwrap();
+        assert_eq!(put("SELECT x FROM t ORDER BY @s, id"), "SELECT x FROM t ORDER BY NULL, id");
+        assert_eq!(put("SELECT x FROM t ORDER BY id, (@s) DESC LIMIT 2"), "SELECT x FROM t ORDER BY id, (NULL) DESC LIMIT 2");
+        assert_eq!(put("SELECT COUNT(*) FROM t GROUP BY @s"), "SELECT COUNT(*) FROM t GROUP BY NULL");
+        assert_eq!(put("SELECT x FROM t ORDER BY x + @s, ABS(@s), f(x, @s)"), "SELECT x FROM t ORDER BY x + 1, ABS(1), f(x, 1)");
+        assert_eq!(put("SELECT x FROM t WHERE x IN (@s, 2) ORDER BY id"), "SELECT x FROM t WHERE x IN (1, 2) ORDER BY id");
+        let q = "SELECT ? FROM t WHERE a = ? ORDER BY ?, b LIMIT ?, ?";
+        let at = placeholders(q);
+        let lits: Vec<String> = ["1", "2", "3", "'4'", "5"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(bind(q, &at, &places(q, &at), &lits), "SELECT 1 FROM t WHERE a = 2 ORDER BY NULL, b LIMIT 4, 5");
+    }
+
+    #[test]
     fn placeholders_skip_quotes_and_comments() {
         let sql = "SELECT '?', `a?`, \"?\" -- ?\n, ? /* ? */ FROM t WHERE x = ? AND y = 'it\\'s ?'";
         let at = placeholders(sql);
         assert_eq!(at.len(), 2);
-        assert_eq!(bind(sql, &at, &["1".into(), quote(b"o'k")]), "SELECT '?', `a?`, \"?\" -- ?\n, 1 /* ? */ FROM t WHERE x = 'o\\'k' AND y = 'it\\'s ?'");
+        assert_eq!(bind(sql, &at, &places(sql, &at), &["1".into(), quote(b"o'k")]), "SELECT '?', `a?`, \"?\" -- ?\n, 1 /* ? */ FROM t WHERE x = 'o\\'k' AND y = 'it\\'s ?'");
         assert_eq!(quote(&[0xff, 0]), "X'ff00'");
     }
 
@@ -2279,7 +2351,8 @@ fn put_vars(sql: &str, vars: &HashMap<String, String>) -> Option<String> {
                 let item = depth == 0 && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 out.push_str(&sql[at..t.start]);
-                out.push_str(v);
+                // (Not a LIMIT: MySQL takes no variable there.)
+                out.push_str(if place(&toks, i) == Place::Item { "NULL" } else { v });
                 if item && last {
                     out.push_str(&format!(" AS `{}`", w));
                 }

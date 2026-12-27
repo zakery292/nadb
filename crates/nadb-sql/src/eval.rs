@@ -30,13 +30,18 @@ impl std::fmt::Debug for Modes {
     }
 }
 
+/// Names no statement can call: the number of an ENUM's or SET's value, with
+/// its members after it.
+pub const ENUM_NUMBER: &str = "enum number";
+pub const SET_NUMBER: &str = "set number";
+
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
 /// 'alice' too, so ALTER/DROP USER touched both accounts).
 /// Two columns of different collations: MySQL's "Illegal mix of
 /// collations" (review of 5eb7a31: taking the first column's made
 /// `b.v = f.v` and `f.v = b.v` disagree).
-fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
+pub(crate) fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
     mode_all(&[a, b], op, ctx)
 }
 
@@ -1002,6 +1007,11 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             (v, _) => v,
         },
         "uuid" => Value::Text(ctx.uuid()),
+        // An ENUM or SET where a number is wanted (query::by_number).
+        ENUM_NUMBER | SET_NUMBER => match arg(0) {
+            Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),
+            v => v,
+        },
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
             Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
         }

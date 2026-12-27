@@ -58,10 +58,21 @@ impl Gate {
     }
 }
 
+static N: OnceLock<usize> = OnceLock::new();
+
 /// How many threads may work on long queries at once.
 pub fn slots() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1))
+    *N.get_or_init(cores)
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1)
+}
+
+/// Keep to `n` slots, also where there is CPU for more. Counts only before
+/// the first use.
+pub fn at_most(n: usize) {
+    let _ = N.set(cores().min(n));
 }
 
 fn gate() -> &'static Gate {

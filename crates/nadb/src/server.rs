@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
 use crate::cluster::Member;
-use crate::sysinfo::{Counted, SENT_CLIENTS, SENT_PEERS};
+use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
 use std::collections::{HashMap, HashSet};
@@ -100,6 +100,8 @@ pub struct ServeOpts {
     pub id: NodeId,
     pub dir: PathBuf,
     pub cluster: Vec<Member>,
+    /// Milliseconds without a Peacekeeper before the others elect a new one.
+    pub election_ms: u64,
     /// Read-only HTTP JSON API (and the console's files) on this address.
     pub http: Option<String>,
     /// Directory of static files served at / by the HTTP listener.
@@ -133,11 +135,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     let start = Instant::now();
     let now = || start.elapsed().as_micros() as u64;
     let seed = random_seed();
+    let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let mut node = if fresh {
-        Node::new(opts.id, members.clone(), Config::default(), now(), seed)
+        Node::new(opts.id, members.clone(), config, now(), seed)
     } else {
-        Node::restore(opts.id, members.clone(), Config::default(), now(), seed, hard.unwrap_or_default(), base, log)
+        Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
     };
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
@@ -148,7 +151,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
     // Peer messages have their own channel, read before anything else: in
     // the one shared channel heartbeats waited 117-191 ms behind SQL, client
-    // and store events on a busy node, past the 150 ms election timeout,
+    // and store events on a busy node, past the election timeout (150 ms then),
     // and a loaded cluster changed leader every few seconds.
     let (peer_tx, peer_rx) = mpsc::sync_channel::<Ev>(65_536);
 
@@ -160,6 +163,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     answer_pool();
+    let most = crate::limits::query_threads(QUERY_THREADS);
+    let queries = (query_threads(most), query_threads(2), most);
 
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
@@ -186,8 +191,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        let shared = shared_catalog.clone();
-        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared)).unwrap();
+        let (shared, me_id) = (shared_catalog.clone(), me.id);
+        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared, me_id)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
@@ -199,8 +204,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     if let Some(addr) = &opts.mysql {
         let l = TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("binding the MySQL port {}: {}", addr, e)));
         eprintln!("nadb: MySQL protocol on {}", addr);
-        let members = opts.cluster.clone();
-        thread::Builder::new().name("mysql-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::mysql::listen(l, members)).unwrap();
+        let (members, me_id) = (opts.cluster.clone(), me.id);
+        thread::Builder::new().name("mysql-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::mysql::listen(l, members, me_id)).unwrap();
     }
 
     // Storage engine, with one background thread for its flushes and compactions.
@@ -329,7 +334,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         let ms = us / 1000;
         if ms >= 50 {
-            eprintln!("nadb: slow loop turn: {} ms, last step: {} (an election can start after 150 ms)", ms, what);
+            eprintln!("nadb: slow loop turn: {} ms, last step: {} (an election can start after {} ms)", ms, what, opts.election_ms);
         }
         turn = Instant::now();
         what = "idle";
@@ -737,8 +742,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     },
                 };
-                if querying.load(std::sync::atomic::Ordering::SeqCst) >= 16 {
-                    let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"16 queries are running; try again\"}".into());
+                let ahead = querying.load(std::sync::atomic::Ordering::SeqCst);
+                if ahead >= QUERY_THREADS + QUERIES_WAITING {
+                    let _ = reply.send(format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} queries are waiting; try again\"}}", QUERIES_WAITING));
                     continue;
                 }
                 let Ok(view) = store.view(store.applied()) else {
@@ -746,12 +752,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                     continue;
                 };
                 let cat = catalog.clone().unwrap_or_default();
+                // A read of a few rows by key does not wait behind long ones, nor
+                // does one of the accounts (a MySQL connection makes them
+                // before a statement: inserts waited seconds for them).
+                let short = ahead >= queries.2 && matches!(&stmt, Stmt::Select(sel) if nadb_sql::query::is_point_read(sel, &cat, &opts.session(&db)));
                 let slot = Slot::take(&querying);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut ctx = Ctx::new(wall, random_seed());
                 let back = ev_tx.clone();
-                on_thread("query", reply, move |reply| {
-                        crate::prio::background();
+                let asked = Instant::now();
+                let line = if short { &queries.1 } else { &queries.0 };
+                let _ = line.send(Box::new(move || {
+                        // (Its client has stopped waiting for the answer.)
+                        if asked.elapsed() > SQL_WAIT {
+                            return;
+                        }
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
                         let t0 = Instant::now();
@@ -779,7 +794,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
-                    });
+                    }));
             }
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = sql_queue.pop_front() {
@@ -1502,6 +1517,41 @@ pub(crate) fn no_thread(name: &str, e: &std::io::Error) {
     }
 }
 
+/// How many reads run at once, and how many more may wait for a thread.
+const QUERY_THREADS: usize = 16;
+const QUERIES_WAITING: usize = 1000;
+/// How long a client connection waits for the answer to a statement.
+const SQL_WAIT: Duration = Duration::from_secs(120);
+
+/// Threads that run reads, started with the server and kept: under an
+/// address-space limit a thread per query could not always be started, and
+/// the read was refused (review of 5dd197f). With fewer than `n` the work
+/// waits its turn.
+fn query_threads(n: usize) -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
+    let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    for i in 0..n {
+        let rx = rx.clone();
+        let started = thread::Builder::new().name("query".into()).spawn(move || {
+            crate::prio::background();
+            loop {
+                let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                let Ok(work) = next else { return };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            }
+        });
+        match started {
+            Ok(_) => {}
+            Err(e) if i == 0 => die(&format!("cannot start a query thread: {}", e)),
+            Err(e) => {
+                no_thread("query", &e);
+                break;
+            }
+        }
+    }
+    tx
+}
+
 type AnswerWork = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);
 static ANSWERS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1648,7 +1698,7 @@ impl Drop for ClientSlot {
     }
 }
 
-fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
+fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId) {
     for mut stream in l.incoming().flatten() {
         if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
             CLIENTS.fetch_sub(1, Ordering::AcqRel);
@@ -1664,7 +1714,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
             let Ok(write_half) = stream.try_clone() else { return };
-            let mut w = BufWriter::new(Counted(write_half, &SENT_CLIENTS));
+            let route = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let mut w = BufWriter::new(Routed(write_half, route.clone()));
             let mut r = BufReader::with_capacity(1 << 20, stream);
             let mut line = String::new();
             // Requests are pipelined: this thread reads (and prepares) the next
@@ -1709,6 +1760,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     for t in it {
                         if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
                             tx.tx = Some(id);
+                        } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
+                            // From a node's own MySQL port, which counts what
+                            // it sends its client itself.
+                            route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
                         } else if t == "nofk" {
                             tx.nofk = true;
                         } else {
@@ -1736,7 +1791,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
-                    (Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }, Duration::from_secs(120))
+                    (Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }, SQL_WAIT)
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -1757,7 +1812,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                 if writer.is_none() {
                     let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<crate::answer::Answer>, Duration)>(16);
                     let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
-                        Ok(s) => Counted(s, &SENT_CLIENTS),
+                        Ok(s) => Routed(s, route.clone()),
                         Err(_) => return,
                     }));
                     let owed = owed.clone();

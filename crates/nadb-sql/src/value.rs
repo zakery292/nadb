@@ -73,7 +73,7 @@ pub enum Kind {
     Dec { precision: u8, scale: u8 },
     Float { single: bool },
     /// max_chars None = unbounded text types (bounded by bytes).
-    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Vec<String>> },
+    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members> },
     Bytes { max: Option<u64> },
     Json,
     Date,
@@ -81,6 +81,60 @@ pub enum Kind {
     DateTime { fsp: u8 },
     Year,
     Bit { bits: u8 },
+}
+
+/// What an ENUM or a SET may hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Members {
+    pub set: bool,
+    pub names: Vec<String>,
+}
+
+impl std::ops::Deref for Members {
+    type Target = Vec<String>;
+    fn deref(&self) -> &Vec<String> {
+        &self.names
+    }
+}
+
+impl Members {
+    fn at(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|y| y.eq_ignore_ascii_case(name))
+    }
+
+    /// The value `t` names, as it is stored: members compare without case,
+    /// those of a SET come in the order declared.
+    fn find(&self, t: &str) -> Option<String> {
+        if t.is_empty() {
+            return Some(String::new());
+        }
+        if !self.set {
+            return self.at(t).map(|i| self.names[i].clone());
+        }
+        let mut on = t.split(',').map(|x| self.at(x)).collect::<Option<Vec<usize>>>()?;
+        on.sort_unstable();
+        on.dedup();
+        Some(on.into_iter().map(|i| self.names[i].as_str()).collect::<Vec<_>>().join(","))
+    }
+
+    /// The value with this number: its place from 1 (ENUM), a bit for each
+    /// member (SET).
+    fn named(&self, n: i128) -> Option<String> {
+        if !self.set {
+            return self.names.get(usize::try_from(n).ok()?.checked_sub(1)?).cloned();
+        }
+        let n = u64::try_from(n).ok().filter(|n| self.len() >= 64 || n >> self.len() == 0)?;
+        Some((0..self.len()).filter(|i| n >> i & 1 == 1).map(|i| self.names[i].as_str()).collect::<Vec<_>>().join(","))
+    }
+
+    /// The number of a value held (`named` the other way round).
+    pub fn number(&self, t: &str) -> u64 {
+        match t {
+            "" => 0,
+            _ if !self.set => self.at(t).map_or(0, |i| i as u64 + 1),
+            _ => t.split(',').filter_map(|x| self.at(x)).fold(0, |n, i| n | 1 << i),
+        }
+    }
 }
 
 impl Kind {
@@ -101,7 +155,7 @@ impl Kind {
             Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None },
             Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None },
             Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None },
-            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(t.members.clone()) },
+            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }) },
             Base::Binary | Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64) },
             Base::TinyBlob => Kind::Bytes { max: Some(255) },
             Base::Blob => Kind::Bytes { max: Some(65_535) },
@@ -226,6 +280,17 @@ impl Value {
         }
     }
 
+    /// A number, rounded to a whole one; None for anything else.
+    fn as_number(&self) -> Option<i128> {
+        match self {
+            Value::Int(i) => Some(i128::from(*i)),
+            Value::UInt(i) => Some(i128::from(*i)),
+            Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).map(|p| (m + m.signum() * p / 2) / p),
+            Value::Float(f) => Some(f.round() as i128),
+            _ => None,
+        }
+    }
+
     pub fn as_i128(&self) -> Option<i128> {
         match self {
             Value::Int(v) => Some(*v as i128),
@@ -326,24 +391,18 @@ impl Value {
                 Ok(Value::Float(if *single { f as f32 as f64 } else { f }))
             }
             Kind::Text { max_chars, max_bytes, members, .. } => {
+                let self_number = if members.is_some() { self.as_number() } else { None };
                 let t = match self {
                     Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
                     other => other.to_text().unwrap_or_default(),
                 };
                 if let Some(m) = members {
-                    // ENUM/SET: members compare without case, stored as declared.
-                    let pick = |x: &str| m.iter().find(|y| y.eq_ignore_ascii_case(x)).cloned();
-                    if t.is_empty() {
-                        return Ok(Value::Text(t));
+                    let by_number = |n: i128| m.named(n).ok_or_else(|| format!("{} is not one of the allowed values", n));
+                    return match self_number {
+                        Some(n) => by_number(n),
+                        None => m.find(&t).or_else(|| t.trim().parse().ok().filter(|&n: &i128| n > 0).and_then(|n| m.named(n))).ok_or_else(|| format!("{:?} is not one of the allowed values", t)),
                     }
-                    if let Some(found) = pick(&t) {
-                        return Ok(Value::Text(found));
-                    }
-                    let parts: Vec<String> = t.split(',').filter_map(pick).collect();
-                    if !parts.is_empty() && parts.len() == t.split(',').count() {
-                        return Ok(Value::Text(parts.join(",")));
-                    }
-                    return Err(format!("{:?} is not one of the allowed values", t));
+                    .map(Value::Text);
                 }
                 if let Some(mc) = max_chars {
                     if t.chars().count() > *mc as usize {
@@ -749,7 +808,7 @@ mod tests {
         assert!(Value::Int(10_000).coerce(&d).is_err());
         assert!(Value::Int(300).coerce(&Kind::Int { bits: 8, unsigned: true }).is_err());
         assert_eq!(Value::Text("2026-1-2 3:04:05.123456".into()).coerce(&Kind::DateTime { fsp: 3 }).unwrap(), Value::Text("2026-01-02 03:04:05.123".into()));
-        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(vec!["info".into(), "warning".into()]) };
+        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }) };
         assert_eq!(Value::Text("WARNING".into()).coerce(&e).unwrap(), Value::Text("warning".into()));
         assert!(Value::Text("nope".into()).coerce(&e).is_err());
     }

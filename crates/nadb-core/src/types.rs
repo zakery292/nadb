@@ -215,6 +215,9 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { election_timeout: 150_000, heartbeat: 30_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20 }
+        // 300 ms: with 150 a cluster whose CPU quota ran out (all of it
+        // stood still for up to 0.3 s) changed leader five times in 20 s,
+        // with 300 never; a real failover takes 1 s instead of 0.6.
+        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20 }
     }
 }

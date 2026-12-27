@@ -685,7 +685,7 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             _ => None,
         },
         _ if is_bool(e) => Some(Kind::Int { bits: 64, unsigned: false }),
-        Expr::Func(n, _) if matches!(n.as_str(), "json_length" | "json_depth") => Some(Kind::Int { bits: 64, unsigned: false }),
+        Expr::Func(n, _) if matches!(n.as_str(), "json_length" | "json_depth" | crate::eval::ENUM_NUMBER | crate::eval::SET_NUMBER) => Some(Kind::Int { bits: 64, unsigned: false }),
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty),
         // The first or last of a column is of its type.
         Expr::Func(n, a) if matches!(n.as_str(), "min" | "max" | "any_value") => match a.last() {
@@ -860,6 +860,85 @@ fn as_json(e: &Expr, sources: &Sources) -> Expr {
     if any { json_in(e, sources) } else { e.clone() }
 }
 
+/// The members of the ENUM or SET column this is.
+fn members_of<'a>(e: &Expr, sources: &'a Sources) -> Option<&'a crate::value::Members> {
+    let Expr::Col(q, n) = e else { return None };
+    match &sources[locate(sources, q.as_deref(), n)?.0].def.columns[locate(sources, q.as_deref(), n)?.1].kind {
+        Kind::Text { members, .. } => members.as_ref(),
+        _ => None,
+    }
+}
+
+/// An ENUM or SET as the number it stands for; anything else as it is.
+fn by_number(e: &Expr, sources: &Sources) -> Expr {
+    let Some(m) = members_of(e, sources) else { return e.clone() };
+    let name = if m.set { crate::eval::SET_NUMBER } else { crate::eval::ENUM_NUMBER };
+    Expr::Func(name.into(), std::iter::once(e.clone()).chain(m.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect())
+}
+
+/// A value assigned to a column of this kind: an ENUM goes into a number as
+/// its number.
+fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
+    if matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Bit { .. }) { by_number(e, sources) } else { e.clone() }
+}
+
+/// `e` with its ENUMs and SETs as numbers wherever a number is wanted: next
+/// to one, in arithmetic, summed.
+fn as_members(e: &Expr, sources: &Sources) -> Expr {
+    let mut any = false;
+    walk(e, &mut |x| any |= members_of(x, sources).is_some());
+    if any { members_in(e, sources) } else { e.clone() }
+}
+
+fn members_in(e: &Expr, sources: &Sources) -> Expr {
+    let on = |x: &Expr| members_in(x, sources);
+    let bx = |x: &Expr| Box::new(on(x));
+    let num = |x: &Expr| if members_of(x, sources).is_some() { by_number(x, sources) } else { on(x) };
+    let is_num = |x: &Expr| members_of(x, sources).is_none() && num_kind(x, sources).is_some();
+    match e {
+        Expr::Binary(o, a, b) => {
+            let wanted = match o.as_str() {
+                "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => is_num(a) || is_num(b),
+                _ => true,
+            };
+            if wanted { Expr::Binary(o.clone(), Box::new(num(a)), Box::new(num(b))) } else { Expr::Binary(o.clone(), bx(a), bx(b)) }
+        }
+        Expr::Unary(o, a) => Expr::Unary(o, Box::new(num(a))),
+        // Each of a list is compared by itself.
+        Expr::In { e: x, list, not } if members_of(x, sources).is_some() && list.iter().any(is_num) => {
+            let mut parts = list.iter().map(|v| on(&Expr::Binary("=".into(), x.clone(), Box::new(v.clone()))));
+            let first = parts.next().unwrap();
+            let any = parts.fold(first, |a, b| Expr::Binary("or".into(), Box::new(a), Box::new(b)));
+            if *not { Expr::Unary("not", Box::new(any)) } else { any }
+        }
+        Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(on).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } if is_num(e) || is_num(lo) && is_num(hi) => Expr::Between { e: Box::new(num(e)), lo: Box::new(num(lo)), hi: Box::new(num(hi)), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: bx(e), lo: bx(lo), hi: bx(hi), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: if *what == Lit::Null { bx(e) } else { Box::new(num(e)) }, what: what.clone(), not: *not },
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| bx(o)),
+            arms: arms.iter().map(|(w, v)| (if operand.is_none() { num(w) } else { on(w) }, on(v))).collect(),
+            otherwise: otherwise.as_ref().map(|v| bx(v)),
+        },
+        Expr::Cast { e, ty } => Expr::Cast { e: if matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || ty.starts_with("signed") || ty.starts_with("unsigned") { Box::new(num(e)) } else { bx(e) }, ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: bx(e), path: path.clone(), unquote: *unquote },
+        Expr::Func(n, a) => Expr::Func(
+            n.clone(),
+            a.iter()
+                .enumerate()
+                .map(|(i, x)| match n.as_str() {
+                    "sum" | "avg" | "abs" | "round" | "floor" | "ceil" | "ceiling" => num(x),
+                    "if" if i == 0 => num(x),
+                    crate::eval::ENUM_NUMBER | crate::eval::SET_NUMBER => x.clone(),
+                    _ => on(x),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn json_in(e: &Expr, sources: &Sources) -> Expr {
     let wrap = |f: &str, e: Expr| Expr::Func(f.into(), vec![e]);
     let json = |e: &Expr| is_json(e, sources);
@@ -936,9 +1015,9 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
 /// The ON conditions of a join, ready to be evaluated.
 fn typed_ons(sources: &mut Sources) -> Result<(), String> {
     let dated = |e: &Expr| typed(e, sources, true);
-    let ons = sources.iter().map(|x| Ok((x.on.as_ref().map(dated).transpose()?, x.groups.iter().map(|g| g.on.as_ref().map(dated).transpose()).collect::<Result<Vec<_>, _>>()?))).collect::<Result<Vec<_>, String>>()?;
-    for (x, (on, groups)) in sources.list.iter_mut().zip(ons) {
-        x.on = on;
+    let ons = sources.iter().map(|x| Ok((x.on.as_ref().map(dated).transpose()?, x.groups.iter().map(|g| g.on.as_ref().map(dated).transpose()).collect::<Result<Vec<_>, _>>()?, x.narrow.iter().map(dated).collect::<Result<Vec<_>, _>>()?))).collect::<Result<Vec<_>, String>>()?;
+    for (x, (on, groups, narrow)) in sources.list.iter_mut().zip(ons) {
+        (x.on, x.narrow) = (on, narrow);
         x.groups.iter_mut().zip(groups).for_each(|(g, on)| g.on = on);
     }
     Ok(())
@@ -946,7 +1025,8 @@ fn typed_ons(sources: &mut Sources) -> Result<(), String> {
 
 /// An expression of a write to `t`, ready to be evaluated.
 pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Expr {
-    as_json(e, &one_source(t))
+    let t = one_source(t);
+    as_json(&as_members(e, &t), &t)
 }
 
 /// A value of INSERT ... VALUES, ready to be evaluated.
@@ -966,7 +1046,8 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     if matches!(e, Expr::Col(..)) && is_json(e, sources) && condition {
         return Ok(Expr::Func(jsonfn::AS_JSON.into(), vec![e.clone()]));
     }
-    as_dates(&as_json(e, sources), sources)
+    let e = if condition { by_number(e, sources) } else { e.clone() };
+    as_dates(&as_json(&as_members(&e, sources), sources), sources)
 }
 
 /// What is compared with a date is compared as one: a constant becomes the
@@ -2197,7 +2278,8 @@ fn join_rows(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx,
         })
         .collect();
     let mut row: Row = vec![None; sources.len()];
-    Joins { sources, filter, at_level: &at_level, rd }
+    let held = std::cell::RefCell::new(sources.iter().map(|_| Held::Probed(0)).collect());
+    Joins { sources, filter, at_level: &at_level, rd, held: &held }
         .run(0, 0, sources.len(), &mut row, ctx, &mut |row, ctx| {
             // Last, the conditions not checked on the way (on LEFT JOINed tables).
             for (c, l) in filter.iter().zip(&at_level) {
@@ -2216,6 +2298,179 @@ struct Joins<'a> {
     filter: &'a [Expr],
     at_level: &'a [Option<usize>],
     rd: &'a dyn Reader,
+    /// By table, its rows once they are held in memory.
+    held: &'a std::cell::RefCell<Vec<Held>>,
+}
+
+/// Whether the rows of a joined table are held.
+enum Held {
+    /// Read from the store for this many rows of the tables before it.
+    Probed(u32),
+    /// An index narrows it by those tables, or it is too large to hold.
+    No,
+    Rows(std::rc::Rc<Buffer>),
+}
+
+/// The rows of a joined table that meet its own conditions, read once. The
+/// next table's rows look theirs up by the columns they are joined on (a
+/// hash join) instead of reading the table again for each.
+struct Buffer {
+    rows: Vec<Vec<Value>>,
+    /// The other side of each `column = value` it is joined on.
+    probe: Vec<Expr>,
+    modes: Vec<Option<TextMode>>,
+    like: Vec<KeyKind>,
+    by_key: HashMap<Vec<JoinKey>, Vec<u32>>,
+    /// What a combination must meet.
+    here: Vec<Expr>,
+    _charge: Charge,
+}
+
+/// Equal values have equal keys, as long as their kinds go together.
+#[derive(PartialEq, Eq, Hash)]
+enum JoinKey {
+    Num(u64),
+    Text(String),
+}
+
+/// What the values of a joined column are (all numbers, or all texts).
+#[derive(Clone, Copy, Default)]
+struct KeyKind {
+    whole: bool,
+    dec: bool,
+    float: bool,
+    text: bool,
+}
+
+impl KeyKind {
+    /// Numbers are compared exactly, or as floats when one is a float: a
+    /// decimal's key does not serve the second.
+    fn ok(&self) -> bool {
+        !(self.dec && self.float) && !(self.text && (self.whole || self.dec || self.float))
+    }
+    fn and(self, o: KeyKind) -> KeyKind {
+        KeyKind { whole: self.whole || o.whole, dec: self.dec || o.dec, float: self.float || o.float, text: self.text || o.text }
+    }
+}
+
+/// The key of a value; None if it has none (a document, bytes).
+fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
+    let num = |f: f64| JoinKey::Num(if f == 0.0 { 0 } else { f.to_bits() });
+    let k = KeyKind::default();
+    Some(match v {
+        Value::Int(i) => (num(*i as f64), KeyKind { whole: true, ..k }),
+        Value::UInt(i) => (num(*i as f64), KeyKind { whole: true, ..k }),
+        Value::Dec(m, s) => {
+            let (mut m, mut s) = (*m, *s);
+            while s > 0 && m % 10 == 0 {
+                (m, s) = (m / 10, s - 1);
+            }
+            (num(m as f64 / 10f64.powi(i32::from(s))), KeyKind { dec: true, ..k })
+        }
+        Value::Float(f) => (num(*f), KeyKind { float: true, ..k }),
+        Value::Text(t) => (JoinKey::Text(crate::eval::text_key(t, mode)), KeyKind { text: true, ..k }),
+        _ => return None,
+    })
+}
+
+impl Buffer {
+    /// Read table j. None: better read from the store for each row.
+    fn build(jn: &Joins, j: usize, conds: &[Expr], here: &[&Expr], by_index: Option<&Plan>, ctx: &mut Ctx) -> Option<Buffer> {
+        let sources = jn.sources;
+        let fixed = |e: &Expr| {
+            let mut ok = true;
+            walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(n, _) if n == "uuid"));
+            ok
+        };
+        let reads = |e: &Expr| refs(e, sources).filter(|_| fixed(e));
+        let own: Vec<Expr> = conds.iter().filter(|c| reads(c).is_some_and(|r| r.iter().all(|&x| x == j))).cloned().collect();
+        let alone: Row = vec![None; sources.len()];
+        let plan = plan_for(&sources[j], j, &own, sources, &alone, ctx);
+        // The rows before it narrow it further than its own conditions do.
+        if by_index.is_some_and(|p| plan.as_ref().is_none_or(|q| p.score > q.score)) {
+            return None;
+        }
+        let (mut probe, mut mine, mut modes) = (Vec::new(), Vec::new(), Vec::new());
+        for c in conds {
+            let Expr::Binary(op, a, b) = c else { continue };
+            if op != "=" {
+                continue;
+            }
+            let (Some(ra), Some(rb)) = (reads(a), reads(b)) else { continue };
+            let is_mine = |r: &[usize]| !r.is_empty() && r.iter().all(|&x| x == j);
+            let is_before = |r: &[usize]| !r.is_empty() && r.iter().all(|&x| x < j);
+            let (m, p) = match (is_mine(&ra), is_mine(&rb)) {
+                (true, false) if is_before(&rb) => (a, b),
+                (false, true) if is_before(&ra) => (b, a),
+                _ => continue,
+            };
+            modes.push(crate::eval::mode_of(a, b, "=", ctx).ok()?);
+            mine.push((**m).clone());
+            probe.push((**p).clone());
+        }
+        let limit = RESULT_LIMIT.load(Ordering::Acquire) / 4;
+        let charge = Charge::default();
+        let mut b = Buffer { rows: Vec::new(), like: vec![KeyKind::default(); mine.len()], probe, modes, by_key: HashMap::new(), here: here.iter().map(|e| (*e).clone()).collect(), _charge: charge };
+        let (pick, tested) = Pick::new(j, own.iter(), sources, ctx);
+        let mut row = alone;
+        let mut held = 0;
+        let mut fits = true;
+        scan_rows(&sources[j].def, plan.as_ref(), &pick, jn.rd, &mut |_, vals| {
+            row[j] = Some(vals);
+            for c in &own[tested..] {
+                if !truthy(&eval(c, &|q, n| lookup(sources, &row, q, n), ctx)?) {
+                    return Ok(true);
+                }
+            }
+            let mut key = Vec::with_capacity(mine.len());
+            for (i, e) in mine.iter().enumerate() {
+                let v = eval(e, &|q, n| lookup(sources, &row, q, n), ctx)?;
+                if v.is_null() {
+                    return Ok(true); // equals nothing
+                }
+                let Some((k, kind)) = join_key(&v, b.modes[i]) else {
+                    fits = false;
+                    return Ok(false);
+                };
+                b.like[i] = b.like[i].and(kind);
+                key.push(k);
+            }
+            let vals = row[j].take().unwrap();
+            let n = row_bytes(&vals) + if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
+            held += n;
+            if held > limit || b._charge.add(n).is_err() || !b.like.iter().all(|k| k.ok()) {
+                fits = false;
+                return Ok(false);
+            }
+            if !key.is_empty() {
+                b.by_key.entry(key).or_default().push(b.rows.len() as u32);
+            }
+            b.rows.push(vals);
+            Ok(true)
+        })
+        .ok()?;
+        fits.then_some(b)
+    }
+
+    /// The rows that may match, by number: None for all.
+    fn find(&self, sources: &Sources, row: &Row, ctx: &mut Ctx) -> Result<Option<&[u32]>, String> {
+        if self.probe.is_empty() {
+            return Ok(None);
+        }
+        let mut key = Vec::with_capacity(self.probe.len());
+        for (i, e) in self.probe.iter().enumerate() {
+            let v = eval(e, &|q, n| lookup(sources, row, q, n), ctx)?;
+            if v.is_null() {
+                return Ok(Some(&[]));
+            }
+            match join_key(&v, self.modes[i]) {
+                Some((k, kind)) if self.like[i].and(kind).ok() => key.push(k),
+                // A text with numbers, say: compared one by one.
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(self.by_key.get(&key).map_or(&[], |v| v)))
+    }
 }
 
 /// Goes on with a row that has some more tables bound; false stops it all.
@@ -2249,6 +2504,13 @@ impl Joins<'_> {
             }
             return Ok(go);
         }
+        let buffer = match &self.held.borrow()[j] {
+            Held::Rows(b) => Some(b.clone()),
+            _ => None,
+        };
+        if let Some(b) = buffer {
+            return self.run_held(&b, j, stop, row, ctx, then);
+        }
         let mut conds: Vec<Expr> = Vec::new();
         if let Some(on) = &src.on {
             conjuncts(on, &mut conds);
@@ -2263,6 +2525,22 @@ impl Joins<'_> {
         let mut keep_going = true;
         let mut err = None;
         let here: Vec<&Expr> = on_conds.iter().chain(self.filter.iter().zip(self.at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect();
+        // Asked for a second time: worth holding? (Not the first: a LIMIT
+        // may be met by then.)
+        let again = match &mut self.held.borrow_mut()[j] {
+            Held::Probed(n) => {
+                *n += 1;
+                *n == 2 && j > 0
+            }
+            _ => false,
+        };
+        if again {
+            let b = Buffer::build(self, j, &conds, &here, plan.as_ref(), ctx).map(std::rc::Rc::new);
+            self.held.borrow_mut()[j] = b.clone().map_or(Held::No, Held::Rows);
+            if let Some(b) = b {
+                return self.run_held(&b, j, stop, row, ctx, then);
+            }
+        }
         let (pick, tested) = Pick::new(j, here.iter().copied(), sources, ctx);
         scan_rows(&src.def, plan.as_ref(), &pick, self.rd, &mut |_, vals| {
             row[j] = Some(vals);
@@ -2302,6 +2580,30 @@ impl Joins<'_> {
             return self.run(j + 1, 0, stop, row, ctx, then);
         }
         Ok(keep_going)
+    }
+
+    /// `run` for a table whose rows are held.
+    fn run_held(&self, b: &Buffer, j: usize, stop: usize, row: &mut Row, ctx: &mut Ctx, then: Then) -> Result<bool, String> {
+        let sources = self.sources;
+        let found = b.find(sources, row, ctx)?;
+        let mut matched = false;
+        'rows: for i in 0..found.map_or(b.rows.len(), |f| f.len()) {
+            row[j] = Some(b.rows[found.map_or(i, |f| f[i] as usize)].clone());
+            for c in &b.here {
+                if !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
+                    continue 'rows;
+                }
+            }
+            matched = true;
+            if !self.run(j + 1, 0, stop, row, ctx, then)? {
+                return Ok(false);
+            }
+        }
+        row[j] = None;
+        if !matched && sources[j].left {
+            return self.run(j + 1, 0, stop, row, ctx, then);
+        }
+        Ok(true)
     }
 }
 
@@ -2948,6 +3250,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             let x = alias_of(e).map_or(e, |i| &exprs[i]);
             let y = match date_kind(x, &sources) {
                 Some(Kind::Time { .. }) => time_us(x.clone()),
+                _ if members_of(x, &sources).is_some() => by_number(x, &sources),
                 _ if matches!(x, Expr::Col(..)) && is_json(x, &sources) => Expr::Func(jsonfn::AS_JSON.into(), vec![x.clone()]),
                 _ => e.clone(),
             };
@@ -3551,7 +3854,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     if let Some(f) = filter {
         conjuncts(&typed(&with_session(f, s), &sources, true)?, &mut conds);
     }
-    let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(e, &sources), *d)).collect::<Vec<_>>();
+    let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
@@ -3615,7 +3918,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     for (q, c, e) in &u.sets {
         let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| format!("unknown column {}{} in {}", q.as_ref().map(|q| format!("{}.", q)).unwrap_or_default(), c, t.name))?;
         settable(&t, i)?;
-        targets.push((i, for_table(&with_session(e, s), &t)));
+        targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     for (old_pk, old) in rows {
@@ -3842,7 +4145,8 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let t = &sources[si].def;
             let ci = t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, t.name))?;
             settable(t, ci)?;
-            let e = as_json(&with_session(e, s), &sources);
+            let e = into_kind(&with_session(e, s), &t.columns[ci].kind, &sources);
+            let e = as_json(&as_members(&e, &sources), &sources);
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
             }
@@ -3946,6 +4250,31 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     Ok((batch, out))
 }
 
+/// Is this a read of a few rows by unique keys, of one table, or of nadb's
+/// own small tables?
+pub fn is_point_read(sel: &Select, cat: &Catalog, s: &Session) -> bool {
+    let Some(from) = &sel.from else { return true };
+    let everything = Expr::Lit(Lit::Bool(true));
+    let f = sel.filter.as_ref().unwrap_or(&everything);
+    if !sel.joins.is_empty() || !sel.union.is_empty() || from.sub.is_some() || uses_subquery(sel) {
+        return false;
+    }
+    let Ok(sources) = resolve_sources(from, &[], cat, s) else { return true };
+    if sources[0].db == "nadb_system" {
+        return true;
+    }
+    let Ok(f) = typed(&with_session(f, s), &sources, true) else { return true };
+    few_keys(&f, &sources)
+}
+
+/// Does the condition name a few unique keys of the one source?
+fn few_keys(f: &Expr, sources: &Sources) -> bool {
+    let mut conds = Vec::new();
+    conjuncts(f, &mut conds);
+    let mut ctx = Ctx { modes: modes_for(sources), ..Ctx::default() };
+    plan_for(&sources[0], 0, &conds, sources, &vec![None], &mut ctx).is_some_and(|p| p.score.2 && p.ranges.len() <= 64)
+}
+
 /// Does this write find its rows by a few unique keys, with nothing else to
 /// read? (The others take their time on a thread of their own.)
 pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
@@ -3963,10 +4292,7 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
     }
     // (An error in it is found, and told, when it runs.)
     let Ok(f) = typed(&with_session(f, s), &sources, true) else { return true };
-    let mut conds = Vec::new();
-    conjuncts(&f, &mut conds);
-    let mut ctx = Ctx { modes: modes_for(&sources), ..Ctx::default() };
-    plan_for(&sources[0], 0, &conds, &sources, &vec![None], &mut ctx).is_some_and(|p| p.score.2 && p.ranges.len() <= 64)
+    few_keys(&f, &sources)
 }
 
 /// Replace one row (`old`, under `old_pk`) by `vals` after an assignment to
@@ -5465,6 +5791,57 @@ mod tests {
         assert_eq!(o.affected, 2);
         assert_eq!(q(&db, "SELECT id FROM users ORDER BY id"), vec![vec!["1"], vec!["3"], vec!["4"]]);
         assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be NULL"));
+    }
+
+    #[test]
+    fn enums_are_numbers_next_to_numbers() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, e ENUM('b','a','1'), w SET('x','y','z'), i INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'b','y,x',0), (2,2,5,0), (3,'1','',0), (4,NULL,NULL,0)").unwrap();
+        assert_eq!(q(&db, "SELECT e, w FROM t WHERE id < 4 ORDER BY id"), vec![vec!["b", "x,y"], vec!["a", "x,z"], vec!["1", ""]]);
+        assert_eq!(q(&db, "SELECT id FROM t WHERE e = 1"), vec![vec!["1"]]);
+        assert_eq!(q(&db, "SELECT id FROM t WHERE e = '1'"), vec![vec!["3"]]);
+        assert_eq!(q(&db, "SELECT id FROM t WHERE e IN (1, 'a') ORDER BY id"), vec![vec!["1"], vec!["2"]]);
+        assert_eq!(q(&db, "SELECT e + 0, w + 0 FROM t WHERE id = 2"), vec![vec!["2", "5"]]);
+        assert_eq!(q(&db, "SELECT id FROM t WHERE id < 4 ORDER BY e DESC"), vec![vec!["3"], vec!["2"], vec!["1"]]);
+        run(&db, "UPDATE t SET i = e WHERE id = 3").unwrap();
+        assert_eq!(q(&db, "SELECT i FROM t WHERE id = 3"), vec![vec!["3"]]);
+        assert!(run(&db, "INSERT INTO t VALUES (5, 4, 1, 0)").unwrap_err().contains("allowed values"));
+        assert!(run(&db, "INSERT INTO t VALUES (5, 1, 'q', 0)").unwrap_err().contains("allowed values"));
+    }
+
+    #[test]
+    fn a_join_without_an_index_reads_each_table_a_few_times_only() {
+        let db = Mem::default();
+        for t in ["l", "r"] {
+            run(&db, &format!("CREATE TABLE {} (id INT PRIMARY KEY, k VARCHAR(20), d DATE, m DATETIME)", t)).unwrap();
+            let rows: Vec<String> = (0..500).map(|i| format!("({}, 'K{}', '2026-01-{:02}', '2026-01-{:02} 00:00:00')", i, i % 250, i % 28 + 1, i % 28 + 1)).collect();
+            run(&db, &format!("INSERT INTO {} VALUES {}", t, rows.join(","))).unwrap();
+        }
+        let rows = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let c = Counting(&db, std::cell::Cell::new(0));
+            let r = select(&sel, &Catalog::load(&db).unwrap(), &c, &mut Ctx::default(), &sess()).unwrap();
+            (r.rows[0][0].to_text().unwrap(), c.1.get())
+        };
+        let (n, read) = rows("SELECT COUNT(*) FROM l JOIN r ON LOWER(l.k) = r.k");
+        assert_eq!(n, "1000");
+        assert!(read < 5000, "{} rows read", read);
+        // A DATE next to a DATETIME, also where a bracketed join hands the condition down.
+        let (n, _) = rows("SELECT COUNT(*) FROM l JOIN (r JOIN l AS x ON x.id = r.id) ON l.d = r.m WHERE l.id < 28");
+        assert_eq!(n, "500");
+    }
+
+    #[test]
+    fn point_reads() {
+        let db = setup();
+        let cat = Catalog::load(&db).unwrap();
+        let point = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            is_point_read(&sel, &cat, &sess())
+        };
+        assert!(point("SELECT * FROM users WHERE id = 1") && point("SELECT name FROM users WHERE email = 'a@x'") && point("SELECT 1"));
+        assert!(!point("SELECT * FROM users") && !point("SELECT * FROM users WHERE name = 'Ann'") && !point("SELECT * FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1"));
     }
 
     #[test]

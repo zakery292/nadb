@@ -214,6 +214,20 @@ Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
 
 ## Known gaps (open)
 
+- A user variable or a parameter in `ORDER BY` or `GROUP BY` is a constant, as
+  in MySQL; only a number written there is the position of a column. A `SET`
+  of several variables reads the values from before it, and sets none if one
+  fails.
+- `ENUM` and `SET` are numbers next to a number, in arithmetic and in `ORDER
+  BY` (the member's place; a bit for each member of a `SET`) and texts
+  otherwise. MySQL gives `MIN`/`MAX` of an indexed `ENUM` by place, nadb always
+  by text.
+- Joins without an index build a table of the joined rows in memory and look
+  the keys up there. Compared with MySQL over every pair of column types, 163
+  of 30,629 joins differ: 106 are an illegal mix of collations (1267) nadb
+  allows, the rest compare whole numbers above 2^53 with a `DOUBLE`, or a
+  `_bin` with a `_0900_` column where only trailing spaces differ.
+
 - **Comparisons follow the column's collation** in `=`, `<>`, `<`, `<=`,
   `>`, `>=`, `<=>`, `IN` and `BETWEEN` when one side is a column: exact for
   `*_bin`, folded otherwise, trailing spaces ignored only by PAD collations
