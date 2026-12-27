@@ -689,17 +689,34 @@ fn pk_of_entry(t: &TableDef, ix: &IdxDef, k: &[u8], v: &[u8]) -> Option<Vec<u8>>
     Some(k[at..].to_vec())
 }
 
+/// Ranges sorted and merged where they overlap or repeat, so each entry is
+/// visited once (review of dfbd0c0: under a folded collation IN ('A', 'a ')
+/// planned the same range twice and every row came back twice, which also
+/// let UPDATE/DELETE ... ORDER BY ... LIMIT pick one row for two slots).
+fn merge_ranges(ranges: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut v: Vec<(Vec<u8>, Vec<u8>)> = ranges.iter().filter(|(s, e)| s < e).cloned().collect();
+    v.sort();
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(v.len());
+    for (s, e) in v {
+        match out.last_mut() {
+            Some((_, le)) if s <= *le => {
+                if e > *le {
+                    *le = e;
+                }
+            }
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
 /// Visit the rows of a table (optionally narrowed); `f` returns false to stop.
 fn scan_rows(t: &TableDef, plan: Option<&Plan>, rd: &dyn Reader, f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
-    let whole;
     let (index, ranges) = match plan {
-        Some(p) => (p.index, &p.ranges),
-        None => {
-            whole = vec![(prefix(t.id, 0), prefix(t.id, 1))];
-            (None, &whole)
-        }
+        Some(p) => (p.index, merge_ranges(&p.ranges)),
+        None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
-    for (start, end) in ranges {
+    for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
             let page = rd.scan(&from, end, 1000);
@@ -1867,6 +1884,20 @@ mod tests {
         run(&db, "INSERT INTO tup VALUES (1, 'a', 'b\u{0}Tc'), (2, 'a\u{0}Tb', 'c')").unwrap();
         assert_eq!(q(&db, "SELECT DISTINCT a, b FROM tup").len(), 2);
         assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT a, b) FROM tup")), "2");
+        // Overlapping IN values on a folded index: each row once, and
+        // UPDATE/DELETE ... LIMIT take distinct rows.
+        for (t, coll) in [("pi_u", "utf8mb4_unicode_ci"), ("pi_a", "utf8mb4_0900_ai_ci")] {
+            run(&db, &format!("CREATE TABLE app.{} (id INT PRIMARY KEY, v VARCHAR(20) COLLATE {}, n INT, KEY iv (v))", t, coll)).unwrap();
+            run(&db, &format!("INSERT INTO {} VALUES (1, 'a', 0), (2, 'A', 0), (3, 'a ', 0), (4, 'A ', 0)", t)).unwrap();
+            // Pad (unicode_ci): 'A' also matches 'a '; no pad (0900): not.
+            let want = if coll.contains("0900") { "1,2" } else { "1,2,3,4" };
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE v IN ('A', 'a') ORDER BY id", t))), want, "{}", t);
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE v IN ('A', 'a ', 'a') ORDER BY id", t))), "1,2,3,4", "{}", t);
+            assert_eq!(col(q(&db, &format!("SELECT COUNT(*) FROM {} WHERE v IN ('A', 'a ')", t))), "4", "{}", t);
+            run(&db, &format!("UPDATE {} SET n = 1 WHERE v IN ('A', 'a ') ORDER BY id LIMIT 2", t)).unwrap();
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE n = 1 ORDER BY id", t))), "1,2", "{}", t);
+        }
+        assert_eq!(merge_ranges(&[(vec![1], vec![5]), (vec![1], vec![5]), (vec![3], vec![7]), (vec![9], vec![10])]), vec![(vec![1], vec![7]), (vec![9], vec![10])]);
         // A literal on its own still compares folded.
         assert_eq!(col(q(&db, "SELECT 'a' LIKE 'A'")), "1");
         // A join: each side's qualifier finds its own collation.
