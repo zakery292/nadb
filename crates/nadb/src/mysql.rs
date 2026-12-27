@@ -753,6 +753,57 @@ struct Conn {
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Transaction ids: unique per process start, connection and count.
+/// A client's HandshakeResponse41, read with every length checked (review
+/// of 431126e: a length-encoded auth size near u64::MAX overflowed an add
+/// and panicked the connection thread before authentication).
+pub struct Login {
+    pub user: String,
+    pub response: Vec<u8>,
+    pub db: Option<String>,
+    pub plugin: String,
+}
+
+pub fn parse_login(r: &[u8]) -> Result<Login, String> {
+    if r.len() < 32 {
+        return Err("short handshake response".into());
+    }
+    let caps = u32::from_le_bytes(r[0..4].try_into().unwrap());
+    let mut i = 32usize;
+    let nul = |i: &mut usize| -> Result<String, String> {
+        let rest = r.get(*i..).ok_or("truncated")?;
+        let n = rest.iter().position(|b| *b == 0).ok_or("a name is not terminated")?;
+        let s = String::from_utf8_lossy(&rest[..n]).into_owned();
+        *i += n + 1;
+        Ok(s)
+    };
+    let user = nul(&mut i)?;
+    if user.len() > 80 {
+        return Err("user name too long".into());
+    }
+    let response = if caps & (0x0020_0000 | 0x8000) != 0 {
+        let len = if caps & 0x0020_0000 != 0 {
+            read_lenenc(r, &mut i).ok_or("truncated auth length")?
+        } else {
+            let n = *r.get(i).ok_or("truncated auth length")? as u64;
+            i += 1;
+            n
+        };
+        if len > 255 {
+            return Err("auth response too long".into());
+        }
+        let end = i.checked_add(len as usize).filter(|e| *e <= r.len()).ok_or("auth response longer than the packet")?;
+        let v = r[i..end].to_vec();
+        i = end;
+        v
+    } else {
+        // Old clients: the response is NUL-terminated.
+        nul(&mut i)?.into_bytes()
+    };
+    let db = if caps & 0x8 != 0 && i < r.len() { Some(nul(&mut i)?) } else { None };
+    let plugin = if caps & 0x0008_0000 != 0 && i < r.len() { nul(&mut i)? } else { "mysql_native_password".to_string() };
+    Ok(Login { user, response, db, plugin })
+}
+
 fn new_tx_id(conn: u32) -> u64 {
     static N: AtomicU32 = AtomicU32::new(0);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
@@ -861,24 +912,20 @@ impl Conn {
             self.io.flush()?;
             return Err(std::io::Error::other("client wanted TLS"));
         }
-        let mut i = 32;
-        let nul = |i: &mut usize| -> String {
-            let st = *i;
-            while *i < r.len() && r[*i] != 0 {
-                *i += 1;
+        let login = match parse_login(&r) {
+            Ok(l) => l,
+            Err(e) => {
+                self.err(1043, "08S01", &format!("Bad handshake: {}", e));
+                self.io.flush()?;
+                return Err(std::io::Error::other("bad handshake"));
             }
-            let s = String::from_utf8_lossy(&r[st..*i]).into_owned();
-            *i += 1;
-            s
         };
-        self.user = nul(&mut i);
-        let auth_len = if caps & 0x0020_0000 != 0 { read_lenenc(&r, &mut i).unwrap_or(0) as usize } else if caps & 0x8000 != 0 { let n = r.get(i).copied().unwrap_or(0) as usize; i += 1; n } else { 0 };
-        let mut response = r.get(i..(i + auth_len).min(r.len())).unwrap_or(&[]).to_vec();
-        i += auth_len;
-        if caps & 0x8 != 0 && i < r.len() {
-            self.db = nul(&mut i);
+        self.user = login.user;
+        if let Some(db) = login.db {
+            self.db = db;
         }
-        let plugin = if caps & 0x0008_0000 != 0 && i < r.len() { nul(&mut i) } else { "mysql_native_password".to_string() };
+        let plugin = login.plugin;
+        let mut response = login.response;
         // Accounts (auth.rs): none defined = open, as before.
         let accounts = match self.accounts() {
             Ok(a) => a,
@@ -1476,6 +1523,41 @@ mod tests {
 
     /// Review finding (75d5edb): a short temporal parameter panicked the
     /// connection thread. Every length is now checked; no input panics.
+    #[test]
+    fn login_packets_never_panic() {
+        // A good one.
+        let mut p = Vec::new();
+        p.extend_from_slice(&(0x0020_0000u32 | 0x8000 | 0x8 | 0x0008_0000 | 0x200).to_le_bytes());
+        p.extend_from_slice(&[0; 28]);
+        p.extend_from_slice(b"app\0");
+        p.push(20);
+        p.extend_from_slice(&[7; 20]);
+        p.extend_from_slice(b"db1\0mysql_native_password\0");
+        let l = parse_login(&p).unwrap();
+        assert_eq!((l.user.as_str(), l.response.len(), l.db.as_deref(), l.plugin.as_str()), ("app", 20, Some("db1"), "mysql_native_password"));
+        // The review case: length-encoded size 0xfe + eight 0xff, no body.
+        let mut bad = p[..36].to_vec();
+        bad.push(0xfe);
+        bad.extend_from_slice(&[0xff; 8]);
+        assert!(parse_login(&bad).is_err());
+        // Every truncation of the good packet, and random packets.
+        for n in 0..p.len() {
+            let _ = parse_login(&p[..n]);
+        }
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % 90) as usize;
+            let mut b: Vec<u8> = (0..len).map(|k| (x.rotate_left(k as u32 % 64) >> 3) as u8).collect();
+            if b.len() >= 4 && x & 1 == 0 {
+                b[0..4].copy_from_slice(&(0x0020_0000u32 | 0x8000 | 0x8 | 0x0008_0000).to_le_bytes());
+            }
+            let _ = parse_login(&b);
+        }
+    }
+
     #[test]
     fn malformed_params_are_errors() {
         for t in [7u8, 10, 11, 12] {
