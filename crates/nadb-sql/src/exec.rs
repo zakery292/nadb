@@ -517,7 +517,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .map(|(ci, rows)| {
                 let targets = &targets;
                 sc.spawn(move || -> ChunkOut {
-                    let mut ctx = Ctx { now: now.to_string(), rng: 1 };
+                    let mut ctx = Ctx { now: now.to_string(), rng: 1, ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;

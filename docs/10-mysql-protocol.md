@@ -128,13 +128,13 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
 
 ## Known gaps (open)
 
-- **Comparisons ignore the collation.** `eval::compare` folds case and
-  accents and ignores trailing spaces for all text, so a `utf8mb4_bin` column
-  compares case-insensitively in WHERE, and a NO PAD collation still ignores
-  trailing spaces. Index reads now agree with full scans in every case
-  (they never narrow on binary-collated text), but both differ from MySQL
-  for binary collations. Fix sketch: give comparisons the column's TextMode
-  when one side is a column. Found by review of 36f73b5.
+- **Comparisons follow the column's collation** in `=`, `<>`, `<`, `<=`,
+  `>`, `>=`, `<=>`, `IN` and `BETWEEN` when one side is a column: exact for
+  `*_bin`, folded otherwise, trailing spaces ignored only by PAD collations
+  (not the 0900 ones). Two literals, `LIKE`, `GROUP BY`, `ORDER BY` and
+  `DISTINCT` still compare folded and padded. (Fixed after reviews of
+  36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
+  `'alice'` too.)
 - Accounts check who may connect, nothing more yet: no grants, so every
   account can do everything, including reading and writing
   `nadb_system.users` directly. The internal client port and the HTTP API

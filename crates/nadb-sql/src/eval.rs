@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::ast::{Expr, Lit};
-use crate::value::{fold, parse_number, Value};
+use crate::value::{fold, parse_number, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
@@ -13,11 +13,52 @@ pub struct Ctx {
     /// UTC "YYYY-MM-DD HH:MM:SS.ffffff"
     pub now: String,
     pub rng: u64,
+    /// How a named column's text compares (its collation), set by the query
+    /// layer for the tables a statement reads. Not part of what is shipped.
+    pub modes: Modes,
+}
+
+/// Column (qualifier, name) to its text mode.
+pub type ModeFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> Option<TextMode> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct Modes(pub Option<ModeFn>);
+
+impl std::fmt::Debug for Modes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Modes(set)" } else { "Modes(none)" })
+    }
+}
+
+/// The collation a comparison follows: that of a column on either side
+/// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
+/// 'alice' too, so ALTER/DROP USER touched both accounts).
+fn mode_of(a: &Expr, b: &Expr, ctx: &Ctx) -> Option<TextMode> {
+    let one = |e: &Expr| match (e, &ctx.modes.0) {
+        (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
+        _ => None,
+    };
+    one(a).or_else(|| one(b))
+}
+
+/// `compare` under a collation: exact (code points) or folded, with or
+/// without trailing-space padding. Numbers and NULLs as `compare`.
+pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Ordering> {
+    let Some(mode) = mode else { return compare(a, b) };
+    if a.is_null() || b.is_null() || is_numeric(a) || is_numeric(b) {
+        return compare(a, b);
+    }
+    let (x, y) = (a.to_text()?, b.to_text()?);
+    let pad = |s: &str, p: bool| if p { s.trim_end_matches(' ').to_string() } else { s.to_string() };
+    Some(match mode {
+        TextMode::Exact { pad: p } => pad(&x, p).cmp(&pad(&y, p)),
+        TextMode::Folded { pad: p } => fold(&pad(&x, p)).cmp(&fold(&pad(&y, p))),
+    })
 }
 
 impl Ctx {
     pub fn new(unix_micros: u64, seed: u64) -> Ctx {
-        Ctx { now: format_utc(unix_micros), rng: seed | 1 }
+        Ctx { now: format_utc(unix_micros), rng: seed | 1, modes: Modes::default() }
     }
     fn next(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
@@ -277,6 +318,8 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 _ => {}
             }
             let (x, y) = (ev(a, ctx)?, ev(b, ctx)?);
+            let m = mode_of(a, b, ctx);
+            let compare = |x: &Value, y: &Value| compare_in(x, y, m);
             match op.as_str() {
                 "=" => boolv(compare(&x, &y).map(|o| o == Ordering::Equal)),
                 "<>" => boolv(compare(&x, &y).map(|o| o != Ordering::Equal)),
@@ -313,7 +356,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             let mut saw_null = false;
             for item in list {
                 let w = ev(item, ctx)?;
-                match compare(&v, &w) {
+                match compare_in(&v, &w, mode_of(e, item, ctx)) {
                     Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
                     None => saw_null = true,
                     _ => {}
@@ -327,7 +370,8 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         }
         Expr::Between { e, lo, hi, not } => {
             let (v, l, h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
-            let r = match (compare(&v, &l), compare(&v, &h)) {
+            let m = mode_of(e, e, ctx);
+            let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 _ => None,
             };

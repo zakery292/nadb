@@ -96,6 +96,23 @@ fn locate(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usize)
     }
 }
 
+/// Each column's collation, for comparisons (eval::Ctx::modes), resolved
+/// as `locate` resolves names.
+fn modes_for(sources: &[Source]) -> crate::eval::Modes {
+    let t: Vec<(String, String, Arc<TableDef>)> = sources.iter().map(|s| (s.binding.clone(), s.short.clone(), s.def.clone())).collect();
+    let mode = |d: &TableDef, n: &str| d.column(n).and_then(|c| match &d.columns[c].kind {
+        Kind::Text { mode, .. } => Some(*mode),
+        _ => None,
+    });
+    crate::eval::Modes(Some(Arc::new(move |q: Option<&str>, n: &str| match q {
+        Some(q) => {
+            let q = q.to_ascii_lowercase();
+            t.iter().find(|(b, s, _)| *b == q || s.eq_ignore_ascii_case(&q)).and_then(|(_, _, d)| mode(d, n))
+        }
+        None => t.iter().find(|(_, _, d)| d.column(n).is_some()).and_then(|(_, _, d)| mode(d, n)),
+    })))
+}
+
 fn value_in(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
     let (si, c) = locate(sources, q, n)?;
     Some(row.get(si).and_then(|r| r.as_ref()).map(|r| r[c].clone()).unwrap_or(Value::Null))
@@ -848,7 +865,11 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         ..sel.clone()
     };
     let sources = match &sel.from {
-        Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
+        Some(f) => {
+            let v = resolve_sources(f, &sel.joins, cat, s)?;
+            ctx.modes = modes_for(&v);
+            v
+        }
         None => Vec::new(),
     };
     // Output columns.
@@ -946,7 +967,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 emit(&row, ctx)?;
             }
         } else {
-            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng };
+            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
             join_rows(&sources, &filter, rd, ctx, &mut |row| emit(row, &mut c2))?;
         }
     } else {
@@ -982,7 +1003,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         if sources.is_empty() {
             feed(&Vec::new(), ctx)?;
         } else {
-            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng };
+            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
             join_rows(&sources, &filter, rd, ctx, &mut |row| feed(row, &mut c2))?;
         }
         if groups.is_empty() && sel.group_by.is_empty() {
@@ -1165,6 +1186,7 @@ impl AggState {
 /// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
 fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
     let sources = resolve_sources(t, &[], cat, s)?;
+    ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
         conjuncts(&with_session(f, s), &mut conds);
@@ -1530,7 +1552,7 @@ mod tests {
     fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
         let stmt = crate::parse_script(sql).map_err(|e| e.to_string())?.remove(0).stmt;
         let cat = Catalog::load(db)?;
-        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1 };
+        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1, ..Ctx::default() };
         let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &sess())?;
         for (k, v) in b.changes {
             match v {
@@ -1659,21 +1681,30 @@ mod tests {
             ("pad", "VARCHAR(30) COLLATE utf8mb4_general_ci", "KEY iv (v)"),
             ("bin", "VARCHAR(30) COLLATE utf8mb4_bin", "KEY iv (v)"),
             ("uq", "VARCHAR(30)", "UNIQUE KEY iv (v, id)"),
-            ("full", "VARCHAR(30)", "KEY other (id)"),
         ] {
-            run(&db, &format!("CREATE TABLE app.{} (id INT NOT NULL, v {}, PRIMARY KEY (id), {})", name, col, key)).unwrap();
-            run(&db, &format!("INSERT INTO {} VALUES (1,'A'),(2,'a'),(3,'á'),(4,'A '),(5,'a  '),(6,'ab'),(7,'a b'),(8,'b'),(9,NULL),(10,'a\\tb'),(11,'')", name)).unwrap();
+            // Each table, and a twin of the same collation with no usable
+            // index: the twin's full scan is the reference.
+            for (t, k) in [(name.to_string(), key), (format!("{}_full", name), "KEY other (id)")] {
+                run(&db, &format!("CREATE TABLE app.{} (id INT NOT NULL, v {}, PRIMARY KEY (id), {})", t, col, k)).unwrap();
+                run(&db, &format!("INSERT INTO {} VALUES (1,'A'),(2,'a'),(3,'á'),(4,'A '),(5,'a  '),(6,'ab'),(7,'a b'),(8,'b'),(9,NULL),(10,'a\\tb'),(11,'')", t)).unwrap();
+            }
         }
         let wheres = [
             "v = 'A'", "v = 'a '", "v = 'á  '", "v IN ('a', 'b')", "v IN ('A ', 'zz')", "v = ''", "v = 'ab'", "v = 'a b'",
             "v > 'a'", "v >= 'a'", "v < 'b'", "v <= 'a'", "v BETWEEN 'a' AND 'ab'", "v > 'a ' AND v < 'b'", "v = 'a' AND id > 2", "v IS NULL",
         ];
         for w in wheres {
-            let want = q(&db, &format!("SELECT id FROM full WHERE {} ORDER BY id", w));
             for t in ["ci", "cid", "cip", "pad", "bin", "uq"] {
+                let want = q(&db, &format!("SELECT id FROM {}_full WHERE {} ORDER BY id", t, w));
                 assert_eq!(q(&db, &format!("SELECT id FROM {} WHERE {} ORDER BY id", t, w)), want, "{} on {}", w, t);
             }
         }
+        // And the collations really differ: utf8mb4_bin is exact but padded
+        // (MySQL: 'A ' = 'A'), padded folded also takes a and á, no-pad
+        // folded (0900) leaves out the ones with trailing spaces.
+        assert_eq!(q(&db, "SELECT id FROM bin_full WHERE v = 'A' ORDER BY id"), vec![vec!["1"], vec!["4"]]);
+        assert_eq!(q(&db, "SELECT id FROM pad_full WHERE v = 'A' ORDER BY id"), vec![vec!["1"], vec!["2"], vec!["3"], vec!["4"], vec!["5"]]);
+        assert_eq!(q(&db, "SELECT id FROM ci_full WHERE v = 'A' ORDER BY id"), vec![vec!["1"], vec!["2"], vec!["3"]]);
         // Still narrowed where the key allows it.
         for i in 0..300 {
             run(&db, &format!("INSERT INTO ci VALUES ({}, 'k{}')", 100 + i, i)).unwrap();
@@ -1708,7 +1739,7 @@ mod tests {
     fn run_as(db: &Mem, sql: &str, s: &Session) -> Result<Outcome, String> {
         let stmt = crate::parse_script(sql).map_err(|e| e.to_string())?.remove(0).stmt;
         let cat = Catalog::load(db)?;
-        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1 };
+        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1, ..Ctx::default() };
         let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, s)?;
         for (k, v) in b.changes {
             match v {
@@ -1717,6 +1748,30 @@ mod tests {
             };
         }
         Ok(o)
+    }
+
+    /// Review of 1104ecb (and the open item in docs/10): comparisons follow
+    /// the column's collation, not always folded.
+    #[test]
+    fn comparisons_follow_the_column_collation() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE app.acc (u VARCHAR(20) COLLATE utf8mb4_bin NOT NULL, h VARCHAR(20) COLLATE utf8mb4_bin NOT NULL, pw VARCHAR(10), PRIMARY KEY (u, h))").unwrap();
+        run(&db, "INSERT INTO acc VALUES ('Alice', '%', 'one'), ('alice', '%', 'two')").unwrap();
+        assert_eq!(q(&db, "SELECT pw FROM acc WHERE u = 'Alice' AND h = '%'"), vec![vec!["one"]]);
+        assert_eq!(q(&db, "SELECT pw FROM acc WHERE 'alice' = u"), vec![vec!["two"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM acc WHERE u IN ('ALICE', 'alice')"), vec![vec!["1"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM acc WHERE u BETWEEN 'a' AND 'z'"), vec![vec!["1"]], "code point order: 'Alice' < 'a'");
+        let o = run(&db, "UPDATE acc SET pw = 'new' WHERE u = 'Alice' AND h = '%'").unwrap();
+        assert_eq!(o.matched, 1);
+        run(&db, "DELETE FROM acc WHERE u = 'Alice'").unwrap();
+        assert_eq!(q(&db, "SELECT u, pw FROM acc"), vec![vec!["alice", "two"]]);
+        // Folded, padded (unicode_ci) vs folded, no pad (0900_ai_ci).
+        run(&db, "CREATE TABLE app.ci (id INT PRIMARY KEY, a VARCHAR(10) COLLATE utf8mb4_unicode_ci, b VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)").unwrap();
+        run(&db, "INSERT INTO ci VALUES (1, 'Abc', 'Abc'), (2, 'abc ', 'abc ')").unwrap();
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE a = 'ABC'"), vec![vec!["2"]], "padded: trailing space ignored");
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE b = 'ABC'"), vec![vec!["1"]], "no pad: 'abc ' differs");
+        // A join: each side's qualifier finds its own collation.
+        assert_eq!(q(&db, "SELECT ci.id FROM ci JOIN acc ON acc.u = 'alice' WHERE ci.a = 'abc' ORDER BY ci.id"), vec![vec!["1"], vec!["2"]]);
     }
 
     #[test]
