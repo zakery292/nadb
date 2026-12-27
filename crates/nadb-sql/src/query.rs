@@ -1068,25 +1068,58 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
 
 /// `modes[i]` is the collation of `vals[i]` (missing: folded).
 fn distinct_key_in(vals: &[Value], modes: &[Option<crate::value::TextMode>]) -> String {
+    // Every part is a type letter, its length and its text, so no value can
+    // run into the next (review of dfbd0c0: 'a','b\0Tc' and 'a\0Tb','c'
+    // were one key).
     let mut k = String::new();
+    let mut part = |tag: char, body: &str| {
+        k.push(tag);
+        k.push_str(&body.len().to_string());
+        k.push(':');
+        k.push_str(body);
+    };
     for (i, v) in vals.iter().enumerate() {
         match v {
-            Value::Null => k.push_str("\u{0}N"),
-            Value::Text(t) => {
-                k.push_str("\u{0}T");
-                k.push_str(&crate::eval::text_key(t, modes.get(i).copied().flatten()));
-            }
-            other => {
-                k.push_str("\u{0}V");
-                // Numbers compare by value: 1, 1.0 and 1.00 are one group.
-                match other.as_f64() {
-                    Some(f) if !matches!(other, Value::Bytes(_)) => k.push_str(&format!("{:?}", f)),
-                    _ => k.push_str(&format!("{:?}", other)),
-                }
-            }
+            Value::Null => part('N', ""),
+            Value::Text(t) => part('T', &crate::eval::text_key(t, modes.get(i).copied().flatten())),
+            Value::Bytes(b) => part('B', &b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
+            n => part('V', &number_key(n)),
         }
     }
     k
+}
+
+/// A number as the same text for every equal value: 1, 1.0, 1.00 and 1e0
+/// agree, and integers stay exact (review of dfbd0c0: through f64,
+/// 9007199254740992 and ...993 were one group).
+fn number_key(v: &Value) -> String {
+    // A decimal from integer digits and a scale, trailing zeros dropped.
+    fn dec(mut x: i128, mut scale: u8) -> String {
+        while scale > 0 && x % 10 == 0 {
+            x /= 10;
+            scale -= 1;
+        }
+        if scale == 0 {
+            return x.to_string();
+        }
+        let neg = x < 0;
+        let digits = x.unsigned_abs().to_string();
+        let s = scale as usize;
+        let padded = if digits.len() <= s { format!("{}{}", "0".repeat(s - digits.len() + 1), digits) } else { digits };
+        let (int, frac) = padded.split_at(padded.len() - s);
+        format!("{}{}.{}", if neg { "-" } else { "" }, int, frac)
+    }
+    match v {
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Dec(x, s) => dec(*x, *s),
+        Value::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e38 => (*f as i128).to_string(),
+        // Shortest text that reads back as the same float: 0.1 -> "0.1",
+        // as the decimal 0.1 is written.
+        Value::Float(f) if f.is_finite() => format!("{}", f),
+        Value::Float(f) => format!("{:?}", f),
+        other => format!("{:?}", other),
+    }
 }
 
 /// One aggregate being computed over a group.
@@ -1814,6 +1847,26 @@ mod tests {
         // UPDATE ... ORDER BY ... LIMIT picks by the collation's order.
         run(&db, "UPDATE cb SET id = id + 10 ORDER BY v LIMIT 1").unwrap();
         assert_eq!(col(q(&db, "SELECT id FROM cb WHERE v = 'A'")), "12");
+        // Keys are exact for big integers and cannot run into each other.
+        run(&db, "CREATE TABLE app.bigs (id BIGINT PRIMARY KEY, d DECIMAL(10,2), f DOUBLE)").unwrap();
+        run(&db, "INSERT INTO bigs VALUES (9007199254740992, 1.00, 1), (9007199254740993, 1.50, 1.5), (5, 0.10, 0.1)").unwrap();
+        assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT id) FROM bigs")), "3");
+        assert_eq!(col(q(&db, "SELECT COUNT(*) FROM bigs WHERE id = 9007199254740993")), "1");
+        assert_eq!(col(q(&db, "SELECT COUNT(*) FROM bigs WHERE id IN (9007199254740993)")), "1");
+        assert_eq!(q(&db, "SELECT DISTINCT id FROM bigs").len(), 3);
+        assert_eq!(col(q(&db, "SELECT COUNT(*) FROM bigs GROUP BY id")), "1,1,1");
+        // 1.00 = 1, 1.50 = 1.5, 0.10 = 0.1 across DECIMAL and DOUBLE.
+        assert_eq!(col(q(&db, "SELECT COUNT(*) FROM bigs WHERE d = f")), "3");
+        assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT d, f) FROM bigs")), "3");
+        assert_eq!(number_key(&Value::Dec(100, 2)), number_key(&Value::Float(1.0)));
+        assert_eq!(number_key(&Value::Dec(150, 2)), number_key(&Value::Float(1.5)));
+        assert_eq!(number_key(&Value::Dec(10, 2)), number_key(&Value::Float(0.1)));
+        assert_eq!(number_key(&Value::Dec(-5, 2)), "-0.05");
+        assert_ne!(distinct_key_in(&[Value::Text("a".into()), Value::Text("b\u{0}Tc".into())], &[]), distinct_key_in(&[Value::Text("a\u{0}Tb".into()), Value::Text("c".into())], &[]));
+        run(&db, "CREATE TABLE app.tup (id INT PRIMARY KEY, a VARCHAR(30) COLLATE utf8mb4_bin, b VARCHAR(30) COLLATE utf8mb4_bin)").unwrap();
+        run(&db, "INSERT INTO tup VALUES (1, 'a', 'b\u{0}Tc'), (2, 'a\u{0}Tb', 'c')").unwrap();
+        assert_eq!(q(&db, "SELECT DISTINCT a, b FROM tup").len(), 2);
+        assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT a, b) FROM tup")), "2");
         // A literal on its own still compares folded.
         assert_eq!(col(q(&db, "SELECT 'a' LIKE 'A'")), "1");
         // A join: each side's qualifier finds its own collation.
