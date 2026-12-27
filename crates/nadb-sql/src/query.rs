@@ -2727,7 +2727,7 @@ pub(crate) fn unqualify(e: &Expr) -> Expr {
     map_cols(e, &mut |q, n| q.map(|_| Expr::Col(None, n.to_string())))
 }
 
-fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option<Expr>) -> Expr {
+pub(crate) fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option<Expr>) -> Expr {
     macro_rules! m {
         ($x:expr) => {
             Box::new(map_cols($x, f))

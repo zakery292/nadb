@@ -1491,6 +1491,15 @@ impl Conn {
             }
             Stmt::Insert(i) => {
                 sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(i.rows.iter().flatten().chain(i.on_duplicate.iter().map(|(_, e)| e))));
+                // INSERT ... SELECT reads every table its query names.
+                if let Some(sel) = &i.select {
+                    for t in nadb_sql::query::tables_read(sel) {
+                        let (d, n) = of(t);
+                        if !d.eq_ignore_ascii_case("information_schema") {
+                            needs.push(("SELECT", d, Some(n)));
+                        }
+                    }
+                }
                 let (d, n) = split(&i.table);
                 needs.push(("INSERT", d.clone(), Some(n.clone())));
                 if i.replace {

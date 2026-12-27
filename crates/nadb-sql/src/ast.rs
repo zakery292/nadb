@@ -282,6 +282,8 @@ pub struct Insert {
     pub replace: bool,
     pub ignore: bool,
     pub on_duplicate: Vec<(String, Expr)>,
+    /// INSERT ... SELECT: the rows come from this query (`rows` is empty).
+    pub select: Option<Box<Select>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

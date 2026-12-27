@@ -1336,12 +1336,17 @@ impl<'a> Parser<'a> {
         }
         self.eat_kw("INTO");
         let table = self.table_name()?;
-        let columns = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
-        if !self.eat_kw("VALUES") {
+        let paren_select = |p: &Self| matches!(p.peek(), Tok::Sym("(")) && (p.is_kw_at(1, "SELECT") || matches!(p.peek_at(1), Tok::Sym("(")));
+        let columns = if matches!(self.peek(), Tok::Sym("(")) && !paren_select(self) { Some(self.name_list()?) } else { None };
+        let mut rows = Vec::new();
+        let mut select = None;
+        if self.is_kw("SELECT") || paren_select(self) {
+            // INSERT ... SELECT (ON DUPLICATE KEY after it, as MySQL).
+            select = Some(Box::new(self.select()?));
+        } else if !self.eat_kw("VALUES") {
             self.expect_kw("VALUE")?;
         }
-        let mut rows = Vec::new();
-        loop {
+        while select.is_none() {
             self.expect_sym("(")?;
             let mut row = Vec::new();
             if !matches!(self.peek(), Tok::Sym(")")) {
@@ -1358,6 +1363,14 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        // VALUES (...) AS new [(a, b)]: MySQL 8.0.19's name for the row
+        // being inserted, read as VALUES(col) (which it replaces).
+        let mut alias: Option<(String, Option<Vec<String>>)> = None;
+        if select.is_none() && self.eat_kw("AS") {
+            let name = self.ident()?;
+            let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
+            alias = Some((name, cols));
+        }
         let mut on_duplicate = Vec::new();
         if self.eat_kw("ON") {
             self.expect_kw("DUPLICATE")?;
@@ -1372,7 +1385,35 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate })
+        if let Some((name, cols)) = &alias {
+            let target = |c: &str| -> Option<String> {
+                match cols {
+                    // The n-th alias is the n-th column named (or of the table).
+                    Some(cs) => cs.iter().position(|a| a.eq_ignore_ascii_case(c)).map(|i| match &columns {
+                        Some(named) => named.get(i).cloned().unwrap_or_else(|| format!("#{}", i)),
+                        None => format!("#{}", i),
+                    }),
+                    None => Some(c.to_string()),
+                }
+            };
+            for (_, e) in on_duplicate.iter_mut() {
+                *e = crate::query::map_cols(e, &mut |q, n| {
+                    let mine = match q {
+                        Some(q) => q.eq_ignore_ascii_case(name),
+                        // An unqualified column alias names the new value too.
+                        None => cols.as_ref().is_some_and(|cs| cs.iter().any(|a| a.eq_ignore_ascii_case(n))),
+                    };
+                    if !mine {
+                        return None;
+                    }
+                    Some(match target(n) {
+                        Some(c) => Expr::Func("values".into(), vec![Expr::Col(None, c)]),
+                        None => Expr::Col(Some(name.clone()), n.to_string()),
+                    })
+                });
+            }
+        }
+        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select })
     }
 
     // ---- expressions (precedence climbing, MySQL order) ----

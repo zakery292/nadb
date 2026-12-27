@@ -255,7 +255,17 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             }
             Outcome { affected: dropped, ..Default::default() }
         }
-        Stmt::Insert(ins) => insert_rows(ins, &ins.rows, cat, rd, ctx, s, &mut batch)?,
+        Stmt::Insert(ins) => match &ins.select {
+            // INSERT ... SELECT: the query reads what was there before the
+            // statement (MySQL reads it whole first too, so a table can be
+            // copied into itself); its rows go in as constants.
+            Some(sel) => {
+                let rs = crate::query::select(sel, cat, rd, ctx, s)?;
+                let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
+                insert_rows(ins, &rows, cat, rd, ctx, s, &mut batch)?
+            }
+            None => insert_rows(ins, &ins.rows, cat, rd, ctx, s, &mut batch)?,
+        },
         Stmt::Update(u) => return crate::query::update(u, cat, rd, ctx, s),
         Stmt::Delete(d) => return crate::query::delete(d, cat, rd, ctx, s),
         Stmt::Select(_) | Stmt::Show(_) => return Err("a read: run it with query::select / query::show_stmt".into()),
@@ -363,7 +373,11 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 for (ci, e) in &upsert {
                     let proposed = &vals;
                     let e = crate::query::map_funcs(&crate::query::for_table(&crate::query::with_session(e, s), &t), &|n, args| match (n, args) {
-                        ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
+                        // (#n: the n-th value of the row, named by an AS new (a, b) list.)
+                        ("values", [Expr::Col(_, c)]) => match c.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()) {
+                            Some(i) => targets.get(i).map(|&ci| crate::query::value_lit(&proposed[ci])),
+                            None => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
+                        },
                         _ => None,
                     });
                     let snapshot = new.clone();
@@ -934,5 +948,44 @@ mod tests {
         assert!(matches!(&first[1], Value::Text(u) if u.len() == 36));
         run(&db, "DROP TABLE IF EXISTS `users`").unwrap();
         assert_eq!(db.0.borrow().keys().filter(|k| k[..4] == t.id.to_be_bytes()).count(), 0);
+    }
+
+    fn rows(db: &Mem, sql: &str) -> Vec<Vec<String>> {
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        let rs = crate::query::select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
+        rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
+    }
+
+    /// ROADMAP M3.1: INSERT ... SELECT and the VALUES ... AS new row alias.
+    #[test]
+    fn insert_select_and_row_alias() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE a (id INT PRIMARY KEY, v INT, t VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO a VALUES (1,10,'x'),(2,20,'y'),(3,30,NULL)").unwrap();
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY AUTO_INCREMENT, v INT, t VARCHAR(10) DEFAULT 'd', f DOUBLE, bin VARBINARY(4))").unwrap();
+        assert_eq!(run(&db, "INSERT INTO b (id, v, t) SELECT id, v * 2, t FROM a").unwrap().affected, 3);
+        // Columns left out get their defaults; AUTO_INCREMENT goes on from the copied ids.
+        let o = run(&db, "INSERT INTO b (v) SELECT v FROM a WHERE v > 10").unwrap();
+        assert_eq!((o.affected, o.last_insert_id), (2, 4));
+        assert_eq!(rows(&db, "SELECT id, v, t FROM b ORDER BY id"), [["1", "20", "x"], ["2", "40", "y"], ["3", "60", "NULL"], ["4", "20", "d"], ["5", "30", "d"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
+        // Values cross exactly: a double, bytes, a decimal into text.
+        run(&db, "INSERT INTO b (id, f, bin, t) SELECT 9, 0.1 + 0.2, UNHEX('00ff'), 1.50").unwrap();
+        assert_eq!(rows(&db, "SELECT f = 0.1 + 0.2, HEX(bin), t FROM b WHERE id = 9"), vec![vec!["1".to_string(), "00FF".into(), "1.50".into()]]);
+        // Into itself: the query reads what was there before (MySQL too).
+        assert_eq!(run(&db, "INSERT INTO a SELECT id + 100, v, t FROM a").unwrap().affected, 3);
+        assert_eq!(rows(&db, "SELECT COUNT(*) FROM a"), vec![vec!["6".to_string()]]);
+        assert!(run(&db, "INSERT INTO a SELECT * FROM a").unwrap_err().contains("duplicate entry"));
+        assert_eq!(run(&db, "INSERT IGNORE INTO a SELECT * FROM a").unwrap().affected, 0);
+        // A parenthesized query, a union, ON DUPLICATE KEY after the query.
+        run(&db, "INSERT INTO b (id, v) (SELECT id, 0 FROM a WHERE id < 3) ON DUPLICATE KEY UPDATE v = VALUES(v) + 1").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM b WHERE id IN (1, 2) ORDER BY id"), vec![vec!["1".to_string()], vec!["1".to_string()]]);
+        assert_eq!(run(&db, "INSERT INTO b (v) SELECT 7 UNION ALL SELECT 8").unwrap().affected, 2);
+        assert!(run(&db, "INSERT INTO b (v) SELECT v, v FROM a").is_err());
+        // AS new: by name, by a column list, unqualified list names.
+        run(&db, "INSERT INTO a VALUES (1, 99, 'n') AS new ON DUPLICATE KEY UPDATE v = new.v, t = new.t").unwrap();
+        run(&db, "INSERT INTO a VALUES (2, 77, 'm') AS n (i, vv, tt) ON DUPLICATE KEY UPDATE v = vv + n.vv").unwrap();
+        run(&db, "INSERT INTO a (id, v) VALUES (3, 5) AS n (i, vv) ON DUPLICATE KEY UPDATE v = vv + v").unwrap();
+        assert_eq!(rows(&db, "SELECT id, v, t FROM a WHERE id < 4 ORDER BY id"), [["1", "99", "n"], ["2", "154", "y"], ["3", "35", "NULL"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
+        assert!(run(&db, "INSERT INTO a VALUES (1, 1, 'q') AS n (i, vv) ON DUPLICATE KEY UPDATE v = n.nope").is_err());
     }
 }
