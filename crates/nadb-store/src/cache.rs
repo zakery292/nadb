@@ -48,16 +48,34 @@ fn default_capacity() -> u64 {
         .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<u64>().ok()))
         .map(|kb| kb * 1024);
     // A container's memory limit (cgroup v2, then v1) wins over the host's RAM.
-    let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .filter_map(|v| v.trim().parse::<u64>().ok())
-        .find(|&v| v > 0 && v < (1 << 60));
+    // (The group this process is in, not only the outermost one: a node
+    // held to 768 MiB took 4 GiB for itself. Review of 4d4405b.)
+    let v1 = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let limit = cgroup_limit().map(|v| v as u64).or(v1).filter(|&v| v > 0 && v < (1 << 60));
     let total = match (host, limit) {
         (Some(h), Some(l)) => Some(h.min(l)),
         (h, l) => h.or(l),
     };
     total.map(|t| (t / 4).min(4 << 30)).unwrap_or(64 << 20)
+}
+
+/// The smallest memory.max on the path from this process's cgroup (v2) up
+/// to the root: a container sees its own limit at the top, a systemd scope
+/// sees it on its own directory.
+pub fn cgroup_limit() -> Option<usize> {
+    let line = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = line.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    dir.push(rel.trim_start_matches('/'));
+    let mut best: Option<usize> = None;
+    loop {
+        if let Some(v) = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+        if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+            return best;
+        }
+    }
 }
 
 pub fn global() -> &'static Cache {

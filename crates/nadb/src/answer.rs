@@ -22,7 +22,7 @@ pub const LARGE: usize = 64 * 1024;
 pub fn budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let cgroup = cgroup_limit();
+        let cgroup = nadb_store::cache::cgroup_limit();
         let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
             m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<usize>().ok()).map(|k| k * 1024)
         });
@@ -32,25 +32,6 @@ pub fn budget() -> usize {
 }
 
 pub const BUSY: &str = "{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers in flight (clients not reading them); try again\"}";
-
-/// The smallest memory.max on the path from this process's cgroup (v2) up
-/// to the root: a container sees its own limit at the top, a systemd scope
-/// sees it on its own directory.
-fn cgroup_limit() -> Option<usize> {
-    let line = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = line.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
-    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
-    dir.push(rel.trim_start_matches('/'));
-    let mut best: Option<usize> = None;
-    loop {
-        if let Some(v) = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
-            best = Some(best.map_or(v, |b| b.min(v)));
-        }
-        if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
-            return best;
-        }
-    }
-}
 
 /// Room for `bytes` more of large answers?
 pub fn room(bytes: usize) -> bool {
