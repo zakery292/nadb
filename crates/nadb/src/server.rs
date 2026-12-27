@@ -915,9 +915,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let (res, _, seen) = r.back.as_ref().unwrap();
                         let none = Batch::default();
                         let own = res.as_ref().map_or(&none, |d| &d.0);
-                        let ids = own.changes.keys().any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
+                        let ids = r.commit.is_none() && own.changes.keys().any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
                         let again = ids || recent.changed(r.at, seen, own);
-                        let r = searching.remove(i);
+                        let mut r = searching.remove(i);
+                        if again && r.commit.is_some() {
+                            // (Without its record of reads it cannot commit.)
+                            if let (Some(t), Some((_, log, _))) = (r.commit.and_then(|id| txs.get_mut(&id)), r.back.take()) {
+                                t.log = log;
+                            }
+                        }
                         if again {
                             sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
                         } else {
@@ -931,7 +937,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let at = if sql_running.is_some() {
                     None
                 } else {
-                    sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0)))
+                    sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && (searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0) || long_commit(&q.2, &q.5, &txs))))
                 };
                 let (stmt, alone) = match (&sql_running, at) {
                     (Some(r), _) if r.away.is_some() && r.back.is_none() => break,
@@ -939,7 +945,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     (None, Some(i)) => {
                         let q = &sql_queue[i];
                         let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5.session(&q.0)));
-                        (&q.2, q.2.is_ddl() || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                        let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
+                        (&q.2, q.2.is_ddl() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
                     }
                     (None, None) => break,
                 };
@@ -1027,6 +1034,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
+                        (Stmt::Commit, Some(id)) if long_commit(&stmt, &opts, &txs) => {
+                            if let Some(t) = txs.get_mut(&id) {
+                                t.used = Instant::now();
+                            }
+                            sql_running = Some(Running { db, text, stmt, prep: None, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: Some(id) });
+                        }
                         (Stmt::Commit, Some(id)) => match txs.remove(&id) {
                             None => {
                                 let _ = reply.send(tx_lost(&mut tx_dropped, id));
@@ -1042,19 +1055,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
                                     None => {
-                                        let mut b = std::sync::Arc::try_unwrap(t.batch).unwrap_or_else(|a| (*a).clone());
-                                        for (k, v) in b.changes.iter_mut() {
-                                            if is_counter(k) {
-                                                let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
-                                                let now = rd.get(k).map(|x| counter_value(&x)).unwrap_or(0);
-                                                *v = Some(mine.max(now).to_le_bytes().to_vec());
-                                            }
-                                        }
+                                        let b = t.into_batch(&rd);
                                         if b.is_empty() {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
                                         }
                                     }
                                 }
@@ -1075,9 +1081,62 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // From here its reads are of the present, and COMMIT checks them.
                                 (t.wrote, t.snap) = (true, None);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
                         }
                     }
+                }
+            }
+            // A long COMMIT's look at what it read, likewise.
+            if let Some((r, id)) = sql_running.as_mut().filter(|r| r.away.is_none()).and_then(|r| r.commit.map(|id| (r, id))) {
+                what = "starting a COMMIT";
+                write_seq += 1;
+                r.away = Some(write_seq);
+                let failed = |why: &str| Some((Err(why.to_string()), TxLog::default(), Default::default()));
+                match (store.view(store.applied()), txs.get_mut(&id)) {
+                    (Ok(view), Some(t)) => {
+                        r.at = view.at;
+                        let (seq, back, log) = (write_seq, ev_tx.clone(), std::mem::take(&mut t.log));
+                        let started = crate::limits::thread("commit", crate::STACK, move || {
+                            crate::prio::background();
+                            let _cpu = nadb_store::cpu::Share::join();
+                            let vr = ViewReader(view);
+                            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.changed(&vr))).unwrap_or(Some("the check of what this transaction read failed; it was rolled back, try it again"));
+                            let seen = log.ranges();
+                            let _ = back.send(Ev::Wrote { seq, done: (found.map_or(Ok(Default::default()), |why| Err(why.to_string())), log, seen) });
+                        });
+                        if let Err(e) = started {
+                            no_thread("commit", &e);
+                            r.back = failed("the server cannot start another thread now; the transaction was rolled back, try it again");
+                        }
+                    }
+                    _ => r.back = failed("the transaction could not be checked; it was rolled back, try it again"),
+                }
+                if r.opts.tries < SEARCH_TRIES {
+                    overlay.since(r.at).for_each(|(i, keys)| recent.note(i, keys));
+                    searching.extend(sql_running.take());
+                }
+            }
+            // It has looked: COMMIT as a short one does.
+            if let Some(mut r) = sql_running.take_if(|r| r.commit.is_some() && r.back.is_some()) {
+                relook = true;
+                let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
+                let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+                let id = r.commit.take().unwrap();
+                match (txs.remove(&id), r.back.take().unwrap().0) {
+                    (None, _) => {
+                        let _ = r.reply.send(tx_lost(&mut tx_dropped, id));
+                    }
+                    (Some(t), found) => match found.err().or_else(|| t.conflict_but_reads(current, now_cat.as_deref())) {
+                        Some(why) => {
+                            let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
+                        }
+                        None => {
+                            r.batch = t.into_batch(&rd);
+                            // (Not in the transaction any more; proposed below.)
+                            (r.away, r.opts) = (None, SqlOpts { conn: r.opts.conn, ..SqlOpts::default() });
+                            sql_running = Some(r);
+                        }
+                    },
                 }
             }
             // An UPDATE or DELETE that must look for its rows does so on a
@@ -2550,6 +2609,12 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
     looks && !nadb_sql::query::is_point_write(st, cat, session)
 }
 
+/// Is this the COMMIT of a transaction that wrote, and read so much that a
+/// second look at it takes more than a few milliseconds?
+fn long_commit(st: &Stmt, opts: &SqlOpts, txs: &HashMap<u64, Tx>) -> bool {
+    matches!(st, Stmt::Commit) && opts.tx.and_then(|id| txs.get(&id)).is_some_and(|t| t.wrote && t.log.long())
+}
+
 struct StoreReader<'a> {
     store: &'a Store,
     at: u64,
@@ -2651,6 +2716,11 @@ struct Running {
     reserved: HashMap<Vec<u8>, u64>,
     /// The answer of a locking read.
     rows: Option<String>,
+    /// COMMIT of this transaction, which read much: what it read is looked at
+    /// again on a thread. (On the loop 32 MiB took 2.3 s, and the others
+    /// elected another Peacekeeper: P202.) It is open, with its locks, until
+    /// that is done.
+    commit: Option<u64>,
 }
 
 /// How long a statement waits for a row (InnoDB's innodb_lock_wait_timeout).
@@ -2957,6 +3027,18 @@ impl TxLog {
         }
     }
 
+    fn long(&self) -> bool {
+        self.read > 256 << 10 || self.gets.len() + self.scans.len() > 500
+    }
+
+    /// All it looked at.
+    fn ranges(&self) -> crate::rowlocks::Ranges {
+        let mut all = crate::rowlocks::Ranges::default();
+        self.gets.keys().for_each(|k| all.note(k, &[k.as_slice(), &[0]].concat()));
+        self.scans.iter().for_each(|((from, ..), (_, to, _))| all.note(from, to));
+        all
+    }
+
     /// Is any of it no longer so?
     fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
         if self.gets.iter().any(|(k, v)| now.get(k).map(|x| value_hash(&x)) != *v) {
@@ -3106,13 +3188,29 @@ impl Tx {
         if !self.wrote {
             return None; // it only read, and all of it at one moment
         }
+        self.conflict_but_reads(catalog_gen, now_cat).or_else(|| self.log.changed(now).map(String::from))
+    }
+
+    /// Why it cannot commit, without a look at what it read.
+    fn conflict_but_reads(&self, catalog_gen: u64, now_cat: Option<&Catalog>) -> Option<String> {
         if catalog_gen != self.catalog_gen && self.schema_changed_under(now_cat) {
             return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
         }
         if self.log.stale {
             return Some("a row this transaction read twice was changed in between by another transaction; it was rolled back, try it again".into());
         }
-        self.log.changed(now).map(String::from)
+        None
+    }
+
+    /// What it writes, with its counters no lower than they are now.
+    fn into_batch(self, now: &dyn Reader) -> Batch {
+        let mut b = std::sync::Arc::try_unwrap(self.batch).unwrap_or_else(|a| (*a).clone());
+        for (k, v) in b.changes.iter_mut().filter(|(k, _)| is_counter(k)) {
+            let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
+            let there = now.get(k).map(|x| counter_value(&x)).unwrap_or(0);
+            *v = Some(mine.max(there).to_le_bytes().to_vec());
+        }
+        b
     }
 }
 
@@ -3318,13 +3416,15 @@ impl TxReader<'_> {
                 Some((k, _)) if full => [k.as_slice(), &[0]].concat(),
                 _ => end.to_vec(),
             };
-            if let Some(l) = self.log {
-                let mut l = l.borrow_mut();
-                l.read += page_bytes(&page);
-                // As COMMIT can read it again: a page that ended early for
-                // its size is the stretch it covers, with room for one more.
-                let (to, most) = if full && page.len() < limit { (bound.clone(), page.len() + 1) } else { (end.to_vec(), limit) };
-                l.note_scan(from.clone(), to, most, page_hash(&page), bound.clone(), page_bytes(&page));
+            // Per shared row what is recorded if it is the last one looked at.
+            let mut upto: Vec<(Vec<u8>, u64, usize)> = Vec::new();
+            if self.log.is_some() {
+                let (mut hash, mut bytes) = (RowHash::default(), 0);
+                upto.extend(page.iter().map(|(k, v)| {
+                    hash.row(k, v);
+                    bytes += k.len() + v.len();
+                    (k.clone(), hash.0, bytes)
+                }));
             }
             let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
             for (k, v) in self.batch.changes.range(from.clone()..bound.clone()) {
@@ -3332,6 +3432,21 @@ impl TxReader<'_> {
                     Some(v) => merged.insert(k.clone(), v.clone()),
                     None => merged.remove(k),
                 };
+            }
+            if let Some(l) = self.log {
+                // With rows of its own among them the last one returned comes
+                // before the page's last: what lies behind it was not read
+                // (P197: a row inserted there failed the COMMIT).
+                let left = limit - out.len();
+                let to = match merged.keys().nth(left.saturating_sub(1)) {
+                    Some(last) if merged.len() > left || full => [last.as_slice(), &[0]].concat(),
+                    _ => bound.clone(),
+                };
+                let n = upto.partition_point(|(k, ..)| *k < to);
+                let (hash, bytes) = n.checked_sub(1).map_or((RowHash::default().0, 0), |i| (upto[i].1, upto[i].2));
+                let mut l = l.borrow_mut();
+                l.read += bytes;
+                l.note_scan(from.clone(), to.clone(), n + 1, hash, to, bytes);
             }
             out.extend(merged);
             if !full {
