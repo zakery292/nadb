@@ -3467,6 +3467,23 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     }
     let n = first.columns.len();
     let defs = held_columns(&first.columns, &first.rows);
+    // A text column's width, as MySQL takes it from the first member:
+    // CAST(... AS CHAR(n)) is n, a string literal its length.
+    let width: Vec<Option<usize>> = if head.items.iter().any(|i| !matches!(i, SelItem::Expr(..))) || head.items.len() != n {
+        vec![None; n]
+    } else {
+        head.items
+            .iter()
+            .map(|i| match i {
+                SelItem::Expr(Expr::Cast { ty, .. }, _) => {
+                    let (h, a) = ty.split_once('(').unwrap_or((ty, ""));
+                    matches!(h.trim(), "char" | "nchar" | "varchar").then(|| a.trim_end_matches(')').trim().parse().ok()).flatten()
+                }
+                SelItem::Expr(Expr::Lit(Lit::Str(t)), _) => Some(t.chars().count()),
+                _ => None,
+            })
+            .collect()
+    };
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
     let charge = first.charge.take().unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
@@ -3491,7 +3508,19 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             if r.columns.len() != n {
                 return Err("The used SELECT statements have a different number of columns".into());
             }
-            for row in r.rows {
+            for mut row in r.rows {
+                // Into the first members' column types, as MySQL (strict:
+                // a CHAR(1) column refuses 'ab', 1406).
+                for ((v, c), w) in row.iter_mut().zip(&first.columns).zip(&width) {
+                    if let (Some(w), Value::Text(t)) = (w, &*v) {
+                        if t.chars().count() > *w {
+                            return Err(format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1));
+                        }
+                    }
+                    if let Some(k) = &c.kind {
+                        *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row {}", c.name, rows.len() + 1) } else if e.contains("too long") { format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1) } else { format!("column {}: {}", c.name, e) })?;
+                    }
+                }
                 if distinct && !seen.insert(distinct_key_in(&row, &modes)) {
                     continue;
                 }

@@ -880,6 +880,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("primary key/partition key update is not allowed") => (1706, "HY000"),
         _ if d.starts_with("the target table") && d.ends_with("is not updatable") => (1288, "HY000"),
         _ if d.contains("cannot be null") => (1048, "23000"),
+        _ if d.starts_with("recursive query aborted after") => (3636, "HY000"),
         _ if d.contains("out of range") => (1264, "22003"),
         _ if d.contains("too long") => (1406, "22001"),
         _ if d.contains("not supported") || d.contains("not a write statement") => (1235, "42000"),

@@ -2392,7 +2392,9 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String
                 "{{\"name\":\"{}\",\"table\":\"{}\",\"type\":{}}}",
                 esc(&c.name),
                 esc(&c.table),
-                c.kind.as_ref().map(|k| format!("\"{}\"", esc(&nadb_sql::value::type_name(k)))).unwrap_or("null".into())
+                // (A computed whole number is BIGINT with no rows too:
+                // SELECT 1 EXCEPT SELECT 1 was VAR_STRING.)
+                c.kind.clone().or_else(|| c.whole.map(|unsigned| nadb_sql::value::Kind::Int { bits: 64, unsigned })).map(|k| format!("\"{}\"", esc(&nadb_sql::value::type_name(&k)))).unwrap_or("null".into())
             )
         })
         .collect();
