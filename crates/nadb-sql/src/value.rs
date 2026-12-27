@@ -663,7 +663,6 @@ pub fn key_part_len(b: &[u8], kind: &Kind, desc: bool) -> Option<usize> {
     }
 }
 
-/// The column type as MySQL writes it (for SHOW COLUMNS and drivers).
 /// A value a column refuses, in MySQL's words where MySQL has them: a
 /// text or bytes too long is "Data too long for column 'c' at row n"
 /// (1406; it was "column c: ... is longer than ...", 1105).
@@ -675,6 +674,7 @@ pub fn column_error(column: &str, e: String, row: usize) -> String {
     }
 }
 
+/// The column type as MySQL writes it (for SHOW COLUMNS and drivers).
 pub fn type_name(kind: &Kind) -> String {
     match kind {
         Kind::Int { bits, unsigned } => {
