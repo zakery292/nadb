@@ -20,8 +20,9 @@ pub(crate) fn as_numbers(e: &Expr, sources: &Sources) -> Expr {
     }
     // A quotient that IF or CASE gives has the digits of its own type (it is
     // worked out with more).
+    let decimal = matches!(num_kind(e, sources), Some(Kind::Dec { .. }));
     let own = |x: &Expr| match (x, num_kind(x, sources)) {
-        (Expr::Binary(o, ..), Some(Kind::Dec { scale, .. })) if o == "/" => with_scale(x.clone(), scale),
+        (Expr::Binary(o, ..), Some(Kind::Dec { scale, .. })) if decimal && o == "/" => with_scale(x.clone(), scale),
         _ => x.clone(),
     };
     match e {
@@ -150,8 +151,7 @@ fn digits_of(e: &Expr, sources: &Sources) -> Option<u8> {
         Expr::Binary(o, a, b) => {
             let (a, b) = (of(a)?, of(b)?);
             match o.as_str() {
-                "+" | "-" => Some(a.max(b)),
-                "*" => Some(a.saturating_add(b)),
+                "+" | "-" | "*" => Some(a.max(b)),
                 "/" => Some(a.max(b).saturating_add(4)),
                 _ => None,
             }
@@ -282,6 +282,8 @@ mod tests {
             ("COALESCE(1.10, 2.5e0)", "1.1, 1.1, 1.1"),
             ("CONCAT(IF(id = 1, m * 1.0, 2.5e0), COALESCE(1.10, f))", "-91.6501.1, 2.51.1, 2.51.1"),
             ("CASE WHEN id = 1 THEN CAST(i AS DECIMAL(12,5)) ELSE 100 / 1.5 END", "3.00000, 66.6667, 66.6667"),
+            ("IF(id = 1, f, 100 / 7.96)", "-22.5, 12.56281407, 12.56281407"),
+            ("CONCAT(0.7e0 DIV 0.1, (0.3e0 - 1) DIV 0.0001)", "7-7000, 7-7000, 7-7000"),
             ("CASE WHEN id > 9 THEN f ELSE 1.50 END", "1.5, 1.5, 1.5"),
             ("IF(id = 2, m, i)", "3, 2.25, 10"),
             ("ROUND(IF(id = 2, m, i), 1)", "3.0, 2.3, 10.0"),

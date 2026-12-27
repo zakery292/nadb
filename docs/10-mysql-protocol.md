@@ -358,28 +358,28 @@ few statements each, on both servers. 2026-12-27, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 13 | 1 | 7 |
+| Queries | 14 | 0 | 7 |
 | Joins | 4 | 1 | 2 |
 | Subqueries and sets | 6 | 0 | 3 |
 | Window functions | 3 | 0 | 0 |
 | JSON | 6 | 0 | 4 |
-| Numbers | 8 | 2 | 3 |
+| Numbers | 9 | 0 | 4 |
 | Text | 8 | 0 | 5 |
-| Dates and times | 6 | 2 | 0 |
-| Writes | 12 | 1 | 3 |
-| Transactions and locks | 5 | 1 | 1 |
+| Dates and times | 7 | 1 | 0 |
+| Writes | 14 | 0 | 2 |
+| Transactions and locks | 6 | 0 | 1 |
 | Schema | 13 | 0 | 14 |
-| Session and information | 12 | 3 | 4 |
-| All 153 | 96 | 11 | 46 |
+| Session and information | 13 | 2 | 4 |
+| All 153 | 103 | 4 | 46 |
 
 The list was chosen by hand and its features weigh the same, common or rare,
-so 96 of 153 is no measure of how many applications run.
+so 103 of 153 is no measure of how many applications run.
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
-writes, row locks). Seed 1, 2026-12-27: 69,243 statements in 84 s, 4,084
-answered differently: 4,036 by the 26 open causes below (3,764 of them only
-in the type of a column) and 48 by accepted ones. How to run both: `compat/README.md`.
+writes, row locks). Seed 1, 2026-12-27: 75,281 statements in 82 s, 1,931
+answered differently: 1,879 by the 15 open causes in `compat/known.js` (1,805
+of them only in the type of a column) and 52 by accepted ones. How to run both: `compat/README.md`.
 
 ## Known gaps (open)
 

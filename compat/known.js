@@ -97,7 +97,7 @@ module.exports = [
     reason: 'the column title of SHOW TABLES LIKE lacks the pattern' },
   { id: 'time-in-subquery', open: true, part: 'fixed-times', kind: 'wrong', sql: /tm IN \(SELECT s FROM/, reason: 'TIME IN (SELECT text): compared as times, MySQL as texts' },
   { id: 'avg-of-time', open: true, part: 'fixed-times', kind: 'digits', sql: /AVG\(tm\)/, reason: 'AVG of a TIME has 9 digits, MySQL 4' },
-  { id: 'type-of-number-or-date', open: true, part: 'dates', kind: 'type', sql: /COALESCE\((\d{8}, \w+|\w+, \d{8})\)/, reason: 'COALESCE of a number and a date is typed as a number; MySQL makes it a text' },
+  { id: 'type-of-number-or-date', open: true, part: 'dates', kind: 'type', sql: /COALESCE\((\d{8}, .+|.+, \d{8})\)/, reason: 'COALESCE of a number and a date is typed as a number; MySQL makes it a text' },
   { id: 'number-as-time', open: true, part: 'dates', kind: 'wrong', sql: /(MINUTE|SECOND|HOUR)\b.*\b\d{8}\b/, when: (d) => every(d, (c) => c.nadb === null && ['59', '838'].includes(String(c.mysql))),
     reason: 'HOUR, MINUTE or SECOND of a number too large for a time: MySQL takes 838:59:59, nadb gives NULL' },
   { id: 'window-error-codes', open: true, part: 'fixed-windows', kind: 'code', sql: /^UPDATE wf SET x=ROW_NUMBER|NTILE\(x\)/,

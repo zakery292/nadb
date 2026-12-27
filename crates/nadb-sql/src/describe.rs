@@ -328,8 +328,9 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
         let named = fk.name.as_ref().map(|n| format!("CONSTRAINT {} ", name(n))).unwrap_or_default();
         lines.push(format!("{}FOREIGN KEY ({}) REFERENCES {} ({}){}{}", named, list(&fk.columns), to, list(&fk.ref_columns), rule("DELETE", &fk.on_delete), rule("UPDATE", &fk.on_update)));
     }
-    for i in 0..ct.checks.len() {
-        lines.push(own(&Elem::Check(i))?);
+    // (One behind a column too; the condition as it was written.)
+    for (n, c) in crate::checks::names(ct, short).iter().zip(&ct.checks) {
+        lines.push(format!("CONSTRAINT {} CHECK ({}){}", name(n), c.src, if c.enforced { "" } else { " /*!80016 NOT ENFORCED */" }));
     }
     let cs = charset_of(&table);
     let mut o = format!("CREATE TABLE {} (\n  {}\n) ENGINE=InnoDB", name(short), lines.join(",\n  "));
@@ -380,7 +381,13 @@ mod tests {
     #[test]
     fn a_check_keeps_its_text() {
         let ddl = show("CREATE TABLE t (id INT PRIMARY KEY, x VARCHAR(20), CONSTRAINT c CHECK (x = 'a  b'))").1;
-        assert!(ddl.contains("CONSTRAINT c CHECK (x = 'a  b')"), "{}", ddl);
+        assert!(ddl.contains("CONSTRAINT `c` CHECK (x = 'a  b')"), "{}", ddl);
+        // Behind a column, without a name, not enforced.
+        let ddl = show("CREATE TABLE t (id INT PRIMARY KEY, a INT CHECK ( a  > 0 ), CHECK (a<100) NOT ENFORCED, CONSTRAINT `B x` CHECK (id <> a))").1;
+        assert!(ddl.starts_with("CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `a` int DEFAULT NULL,\n"), "{}", ddl);
+        for want in ["CONSTRAINT `t_chk_1` CHECK (a  > 0)", "CONSTRAINT `t_chk_2` CHECK (a<100) /*!80016 NOT ENFORCED */", "CONSTRAINT `B x` CHECK (id <> a)"] {
+            assert!(ddl.contains(want), "{}", ddl);
+        }
     }
 
     /// What cannot be written that way is shown as it was made.

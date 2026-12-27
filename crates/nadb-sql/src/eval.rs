@@ -375,6 +375,11 @@ fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<
         "*" => x * y,
         "/" => x / y,
         "div" => {
+            // (By the digits they show, as MySQL: 0.7e0 DIV 0.1 is 7.)
+            let shown = |f: f64| parse_number(&f.to_string()).and_then(|v| exact(&v));
+            if let Some(v) = shown(x).zip(shown(y)).and_then(|(x, y)| exact_arith(op, x, y, rounded)) {
+                return Ok(v);
+            }
             let r = (x / y).trunc();
             if r.abs() >= 9.3e18 {
                 return Err(range("BIGINT", op, &a, &b));

@@ -1274,6 +1274,12 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 if let Some(x) = args.last_mut().filter(|x| kind(x) == Some(Kind::Date) || kind(x).is_none() && moved(x)) {
                     *x = fit(x.clone(), &Kind::DateTime { fsp: 0 })?;
                 }
+                // (Also where IF gives it, next to a text.)
+                if let Some(Expr::Func(_, b)) = args.last_mut().filter(|x| matches!(x, Expr::Func(f, _) if f == "if")) {
+                    for x in b.iter_mut().skip(1).filter(|x| kind(x) == Some(Kind::Date)) {
+                        *x = fit(x.clone(), &Kind::DateTime { fsp: 0 })?;
+                    }
+                }
             }
             if n == "nullif" && args.len() == 2 {
                 if let Some(t) = date_kind(&args[0], sources).and_then(|k| if let Kind::Time { fsp } = k { time_lit(&args[1], fsp) } else { None }) {
