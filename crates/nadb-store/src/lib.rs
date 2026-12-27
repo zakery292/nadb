@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
-pub use table::{order, Rec, Table, Version};
+pub use table::{order, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
 use table::{fnv64, open_table, table_path, write_table, write_tables, LevelIter};
 
 pub type Mem = BTreeMap<(Vec<u8>, Reverse<Version>), Option<Vec<u8>>>;
@@ -280,6 +280,7 @@ pub struct Store {
     pins: BTreeMap<Version, usize>,
     /// Freeze the memtable on the next schedule whatever its size.
     force_flush: bool,
+    gets: AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +293,10 @@ pub struct Stats {
     pub mem_bytes: usize,
     /// Tables per level, level 0 first.
     pub level_tables: Vec<usize>,
+    /// Point reads served (`get`) since start.
+    pub gets: u64,
+    /// Blocks read from table files since start (all stores in the process).
+    pub blocks_read: u64,
 }
 
 fn rec_bytes(key: &[u8], val: &Option<Vec<u8>>) -> usize {
@@ -324,6 +329,7 @@ impl Store {
             durable_ckpt: 0,
             pins: BTreeMap::new(),
             force_flush: false,
+            gets: AtomicU64::new(0),
         };
         let mut named = Vec::new();
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
@@ -476,6 +482,8 @@ impl Store {
             table_bytes: self.all_tables().map(|t| t.size).sum(),
             mem_bytes: self.mem_bytes + self.imm.as_ref().map_or(0, |m| m.iter().map(|(k, v)| rec_bytes(&k.0, v)).sum()),
             level_tables: std::iter::once(self.l0.len()).chain(self.levels.iter().map(|l| l.len())).collect(),
+            gets: self.gets.load(AtOrd::Relaxed),
+            blocks_read: BLOCKS_READ.load(AtOrd::Relaxed),
         }
     }
 
@@ -700,6 +708,7 @@ impl Store {
         if at < self.horizon {
             return Err(TooOld { horizon: self.horizon });
         }
+        self.gets.fetch_add(1, AtOrd::Relaxed);
         let probe = |m: &Mem| m.range((key.to_vec(), Reverse(at))..).next().filter(|(k, _)| k.0 == key).map(|(k, v)| (k.1 .0, v.clone()));
         let hit = probe(&self.mem)
             .or_else(|| self.imm.as_deref().and_then(probe))

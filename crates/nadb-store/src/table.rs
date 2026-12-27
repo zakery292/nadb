@@ -41,6 +41,11 @@ pub fn fnv64(data: &[u8]) -> u64 {
     h
 }
 
+/// Blocks read from table files since start, and the bytes (on disk): in
+/// status, to see what reads cost.
+pub static BLOCKS_READ: AtomicU64 = AtomicU64::new(0);
+pub static BLOCK_BYTES_READ: AtomicU64 = AtomicU64::new(0);
+
 const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
 const OLD_MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
 const FOOTER: u64 = 80;
@@ -357,6 +362,8 @@ impl Table {
         let e = &self.index[i];
         let mut buf = vec![0u8; e.len as usize + 8];
         self.file.read_exact_at(&mut buf, e.off)?;
+        BLOCKS_READ.fetch_add(1, AtOrd::Relaxed);
+        BLOCK_BYTES_READ.fetch_add(buf.len() as u64, AtOrd::Relaxed);
         let (disk, sum) = buf.split_at(e.len as usize);
         if fnv64(disk) != u64::from_le_bytes(sum.try_into().unwrap()) {
             return Err(corrupt("block checksum mismatch"));

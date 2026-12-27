@@ -130,6 +130,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
     let mut last = Instant::now();
     let mut sent = 0u64;
     let mut buf = Vec::new();
+    let mut window: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
     eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
     while let Some(stmt) = stmts.next() {
         let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
@@ -167,53 +168,26 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
                 _ => {}
             }
         }
-        let mut r = conn.run(db, &text);
         sent += 1;
-        // "Indeterminate" (leadership changed mid-statement) or a dropped
-        // connection: the statement may or may not have committed. Statements
-        // are atomic, so on a keyed table a retry settles it: it succeeds
-        // (the first did not commit) or hits a duplicate key on its first row
-        // (it did). Either way the rows are then there exactly once.
-        if let (Stmt::Insert(ins), Some(t)) = (&parsed, &table) {
-            let unsure = |r: &str| matches!(field(r, "error"), Some("indeterminate") | Some("connection_lost"));
-            let keyed = tally.get(t).is_some_and(|e| e.keyed);
-            let mut tries = 0;
-            while unsure(&r) && keyed && tries < 5 {
-                tries += 1;
-                let again = conn.run(db, &text);
-                if field(&again, "ok") != Some("true") && detail(&again).contains("duplicate") {
-                    r = format!("{{\"ok\":true,\"affected\":{}}}", ins.rows.len());
-                } else {
-                    r = again;
+        let item = Pending { text, parsed, table };
+        if matches!(item.parsed, Stmt::Insert(_)) {
+            // INSERTs are pipelined: up to WINDOW in flight, answers in order.
+            if conn.send(db, &item.text).is_ok() {
+                window.push_back(item);
+                if window.len() >= WINDOW {
+                    take_oldest(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
                 }
-                tally.get_mut(t).unwrap().retried += 1;
+            } else {
+                conn.reset();
+                drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+                let r = conn.run(db, &item.text);
+                settle(&mut conn, db, &mut tally, &mut other_errors, sent, item, r);
             }
-        }
-        if field(&r, "error") == Some("no_peacekeeper") {
-            die(&format!("lost the cluster after {} statements (no Peacekeeper for 10 s); the dump is only partly loaded", sent));
-        }
-        let ok = field(&r, "ok") == Some("true");
-        match (&table, &parsed) {
-            (Some(t), Stmt::CreateTable(ct)) => {
-                let e = tally.get_mut(t).unwrap();
-                e.created = ok;
-                e.keyed = ct.primary_key().is_some() || ct.indexes.iter().any(|i| matches!(i.kind, nadb_sql::ast::IndexKind::Unique));
-                if !ok {
-                    e.errors += 1;
-                    e.first_error.get_or_insert(detail(&r));
-                }
-            }
-            (Some(t), _) => {
-                let e = tally.get_mut(t).unwrap();
-                if ok {
-                    e.rows_loaded += field(&r, "affected").and_then(|a| a.parse().ok()).unwrap_or(0);
-                } else {
-                    e.errors += 1;
-                    e.first_error.get_or_insert(detail(&r));
-                }
-            }
-            (None, _) if !ok => other_errors.push(detail(&r)),
-            _ => {}
+        } else {
+            // Anything else waits for every earlier statement's answer.
+            drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+            let r = conn.run(db, &item.text);
+            settle(&mut conn, db, &mut tally, &mut other_errors, sent, item, r);
         }
         if last.elapsed().as_secs() >= 2 {
             last = Instant::now();
@@ -232,6 +206,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
     let secs = t0.elapsed().as_secs_f64();
     let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
     eprintln!("restore: {} statements, {} rows in {:.1} s ({:.0} rows/s)", sent, rows, secs, rows as f64 / secs);
+    drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
     report(&members, db, &tally, &skipped, &other_errors);
 }
 
@@ -241,6 +216,136 @@ fn detail(r: &str) -> String {
 
 fn num(json: &str, key: &str) -> u64 {
     field(json, key).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// INSERTs in flight at once during a restore.
+const WINDOW: usize = 8;
+
+/// A statement sent and not yet settled.
+struct Pending {
+    text: String,
+    parsed: Stmt,
+    table: Option<String>,
+}
+
+/// The answer says the statement must be settled with nothing else in
+/// flight: it did not run (not the Peacekeeper), or may not have.
+fn needs_sync(r: &str) -> bool {
+    matches!(
+        field(r, "error"),
+        Some("not_leader") | Some("indeterminate") | Some("connection_lost") | Some("timeout") | Some("no_peacekeeper")
+    )
+}
+
+fn lost() -> String {
+    "{\"ok\":false,\"error\":\"connection_lost\",\"detail\":\"connection to the Peacekeeper dropped; the statement may or may not have run\"}".into()
+}
+
+/// Settle the oldest statement in flight; if its answer needs a retry,
+/// first collect every later answer so the retry runs alone.
+fn take_oldest(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>, other_errors: &mut Vec<String>, sent: u64, window: &mut std::collections::VecDeque<Pending>) {
+    let Some(item) = window.pop_front() else {
+        return;
+    };
+    let r = conn.recv().unwrap_or_else(|_| {
+        conn.reset();
+        lost()
+    });
+    if needs_sync(&r) {
+        let rest = collect(conn, window);
+        settle(conn, db, tally, other_errors, sent, item, r);
+        for (it, r) in rest {
+            settle(conn, db, tally, other_errors, sent, it, r);
+        }
+    } else {
+        settle(conn, db, tally, other_errors, sent, item, r);
+    }
+}
+
+/// Answers for everything in flight, in order (after a broken connection,
+/// the rest count as lost).
+fn collect(conn: &mut SqlConn, window: &mut std::collections::VecDeque<Pending>) -> Vec<(Pending, String)> {
+    let mut out = Vec::new();
+    let mut broken = false;
+    while let Some(it) = window.pop_front() {
+        let r = if broken {
+            lost()
+        } else {
+            conn.recv().unwrap_or_else(|_| {
+                broken = true;
+                conn.reset();
+                lost()
+            })
+        };
+        out.push((it, r));
+    }
+    out
+}
+
+fn drain(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>, other_errors: &mut Vec<String>, sent: u64, window: &mut std::collections::VecDeque<Pending>) {
+    for (it, r) in collect(conn, window) {
+        settle(conn, db, tally, other_errors, sent, it, r);
+    }
+}
+
+/// Record one statement's answer, retrying it first when it certainly did
+/// not run (re-send) or may not have (retry on a keyed table: success, or a
+/// duplicate on its first row, which proves the first attempt committed).
+/// Runs with nothing else in flight whenever it has to retry.
+fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>, other_errors: &mut Vec<String>, sent: u64, item: Pending, r: String) {
+    let Pending { text: _, parsed, table } = &item;
+    let (parsed, table) = (parsed, table);
+    let mut r = r;
+    // Sent to a node that is not the Peacekeeper: it certainly did not run.
+    if field(&r, "error") == Some("not_leader") {
+        r = conn.run(db, &item.text);
+    }
+    // "Indeterminate" (leadership changed mid-statement) or a dropped
+    // connection: the statement may or may not have committed. Statements
+    // are atomic, so on a keyed table a retry settles it: it succeeds
+    // (the first did not commit) or hits a duplicate key on its first row
+    // (it did). Either way the rows are then there exactly once.
+    if let (Stmt::Insert(ins), Some(t)) = (&parsed, &table) {
+        let unsure = |r: &str| matches!(field(r, "error"), Some("indeterminate") | Some("connection_lost") | Some("timeout"));
+        let keyed = tally.get(t).is_some_and(|e| e.keyed);
+        let mut tries = 0;
+        while unsure(&r) && keyed && tries < 5 {
+            tries += 1;
+            let again = conn.run(db, &item.text);
+            if field(&again, "ok") != Some("true") && detail(&again).contains("duplicate") {
+                r = format!("{{\"ok\":true,\"affected\":{}}}", ins.rows.len());
+            } else {
+                r = again;
+            }
+            tally.get_mut(t).unwrap().retried += 1;
+        }
+    }
+    if field(&r, "error") == Some("no_peacekeeper") {
+        die(&format!("lost the cluster after {} statements (no Peacekeeper for 10 s); the dump is only partly loaded", sent));
+    }
+    let ok = field(&r, "ok") == Some("true");
+    match (&table, &parsed) {
+        (Some(t), Stmt::CreateTable(ct)) => {
+            let e = tally.get_mut(t).unwrap();
+            e.created = ok;
+            e.keyed = ct.primary_key().is_some() || ct.indexes.iter().any(|i| matches!(i.kind, nadb_sql::ast::IndexKind::Unique));
+            if !ok {
+                e.errors += 1;
+                e.first_error.get_or_insert(detail(&r));
+            }
+        }
+        (Some(t), _) => {
+            let e = tally.get_mut(t).unwrap();
+            if ok {
+                e.rows_loaded += field(&r, "affected").and_then(|a| a.parse().ok()).unwrap_or(0);
+            } else {
+                e.errors += 1;
+                e.first_error.get_or_insert(detail(&r));
+            }
+        }
+        (None, _) if !ok => other_errors.push(detail(&r)),
+        _ => {}
+    }
 }
 
 /// Dump statements that change no data: session settings, table locks, the
@@ -255,9 +360,7 @@ fn harmless(word: &str, text: &str) -> bool {
         .collect();
     match word {
         "SET" | "LOCK" | "UNLOCK" | "USE" => true,
-        "ALTER" => {
-            words.len() == 5 && words[1] == "TABLE" && (words[3] == "DISABLE" || words[3] == "ENABLE") && words[4] == "KEYS"
-        }
+        "ALTER" => words.len() == 5 && words[1] == "TABLE" && (words[3] == "DISABLE" || words[3] == "ENABLE") && words[4] == "KEYS",
         "CREATE" | "DROP" => words.get(1).map_or(false, |w| w == "DATABASE" || w == "SCHEMA"),
         _ => false,
     }
@@ -275,7 +378,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     }
     println!();
     println!("PARITY REPORT — database '{}'", db);
-    println!("{:<44} {:>10} {:>10}  {:<7} {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  notes", "table", "dump rows", "nadb rows", "content", "match", "idx", "uniq", "fk", "gen", "ai");
+    println!(
+        "{:<44} {:>10} {:>10}  {:<7} {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  notes",
+        "table", "dump rows", "nadb rows", "content", "match", "idx", "uniq", "fk", "gen", "ai"
+    );
     let (mut ok_tables, mut bad_tables) = (0, 0);
     let mut totals = [0u64; 9];
     for (name, t) in tally {
@@ -310,16 +416,23 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         } else {
             bad_tables += 1;
         }
-        for (k, key) in ["indexes", "unique", "foreign_keys", "generated", "folded_text", "choice", "json", "auto_timestamps"].iter().enumerate() {
+        for (k, key) in ["indexes", "unique", "foreign_keys", "generated", "folded_text", "choice", "json", "auto_timestamps"]
+            .iter()
+            .enumerate()
+        {
             totals[k] += num(&i, key);
         }
         totals[8] += (field(&i, "auto_increment") == Some("true")) as u64;
         let note = match (&t.first_error, t.created) {
-            (_, false) if i.is_empty() => format!("NOT CREATED: {}", t.first_error.clone().unwrap_or_default()),
+            (_, false) if i.is_empty() => {
+                format!("NOT CREATED: {}", t.first_error.clone().unwrap_or_default())
+            }
             (Some(_), _) if matched => format!("{} statement(s) answered 'indeterminate'; row count shows they committed", t.errors),
             (Some(e), _) => format!("{} failed statement(s): {}", t.errors, e),
             (None, _) if nrows.is_none() => "could not count rows".to_string(),
-            (None, _) if matched && t.retried > 0 => format!("{} unsure statement(s) retried and settled", t.retried),
+            (None, _) if matched && t.retried > 0 => {
+                format!("{} unsure statement(s) retried and settled", t.retried)
+            }
             (None, _) if nrows != Some(t.rows_in_dump) => "row count differs".to_string(),
             (None, _) if c.broken.is_some() => format!("content not comparable: {}", c.broken.clone().unwrap_or_default()),
             (None, _) if got_sum.is_none() => "could not checksum the content".to_string(),
@@ -334,7 +447,12 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
                     })
                     .map(|(col, _)| col.clone())
                     .collect();
-                format!("CONTENT DIFFERS in column(s) {}: dump sum {} nadb sum {}", bad.join(", "), want_sum, got_sum.clone().unwrap_or_default())
+                format!(
+                    "CONTENT DIFFERS in column(s) {}: dump sum {} nadb sum {}",
+                    bad.join(", "),
+                    want_sum,
+                    got_sum.clone().unwrap_or_default()
+                )
             }
             _ => String::new(),
         };
@@ -343,7 +461,13 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             name.chars().take(44).collect::<String>(),
             t.rows_in_dump,
             nrows_s,
-            if content_ok { "same" } else if c.broken.is_some() { "n/a" } else { "DIFF" },
+            if content_ok {
+                "same"
+            } else if c.broken.is_some() {
+                "n/a"
+            } else {
+                "DIFF"
+            },
             if matched { "yes" } else { "NO" },
             num(&i, "indexes"),
             num(&i, "unique"),
@@ -354,7 +478,16 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         );
     }
     println!();
-    println!("{} of {} tables restored with identical row counts and content{}", ok_tables, ok_tables + bad_tables, if bad_tables > 0 { format!(", {} with differences (see notes)", bad_tables) } else { String::new() });
+    println!(
+        "{} of {} tables restored with identical row counts and content{}",
+        ok_tables,
+        ok_tables + bad_tables,
+        if bad_tables > 0 {
+            format!(", {} with differences (see notes)", bad_tables)
+        } else {
+            String::new()
+        }
+    );
     println!("Feature parity (MySQL → nadb):");
     println!("  {:>5} secondary indexes  → ordered index ranges in the engine", totals[0]);
     println!("  {:>5} unique keys        → enforced on every write (case-insensitive where MySQL was)", totals[1]);

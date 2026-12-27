@@ -35,7 +35,10 @@ pub(crate) enum Ev {
     Flushed { seq: u64 },
     Store(Done),
     /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
-    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, reply: mpsc::Sender<String> },
+    /// `prep`: the INSERT's rows prepared on the connection's threads against
+    /// catalog generation `.0` (doc 08 §4b); the loop uses them only if the
+    /// catalog has not changed since.
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: mpsc::Sender<String> },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
     SnapshotReq { tx: SyncSender<Vec<u8>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
@@ -137,6 +140,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Listeners.
+    let shared_catalog: SharedCatalog = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
@@ -146,7 +150,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        thread::Builder::new().name("client-listen".into()).spawn(move || client_listener(l, ev_tx)).unwrap();
+        let shared = shared_catalog.clone();
+        thread::Builder::new().name("client-listen".into()).spawn(move || client_listener(l, ev_tx, shared)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
@@ -187,8 +192,13 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Event loop.
     let mut pending: BTreeMap<u64, mpsc::Sender<String>> = BTreeMap::new();
     let mut next_req: u64 = 1;
-    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, mpsc::Sender<String>)> = std::collections::VecDeque::new();
-    let mut sql_inflight: Option<(u64, String, mpsc::Sender<String>)> = None;
+    #[allow(clippy::type_complexity)]
+    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    // SQL statements proposed and not yet confirmed (req, reply when confirmed,
+    // reply channel), oldest first; and their batches, kept until applied so
+    // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
+    let mut sql_inflight: std::collections::VecDeque<(u64, String, mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
     let mut sql_running: Option<Running> = None;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -203,8 +213,17 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut next_tick = now();
     let mut turn = Instant::now();
     let mut what = "idle";
+    // Time spent per loop step since start (busy turns only): where a load's
+    // time goes, in STATUS as "loop".
+    let mut spent: BTreeMap<&'static str, (u128, u64)> = BTreeMap::new();
     loop {
-        let ms = turn.elapsed().as_millis();
+        let us = turn.elapsed().as_micros();
+        if what != "idle" {
+            let e = spent.entry(what).or_default();
+            e.0 += us;
+            e.1 += 1;
+        }
+        let ms = us / 1000;
         if ms >= 50 {
             eprintln!("nadb: slow loop turn: {} ms, last step: {} (an election can start after 150 ms)", ms, what);
         }
@@ -304,12 +323,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 catalog = None;
+                    forget_catalog(&shared_catalog);
                 install = None;
                 eprintln!("nadb: installed a snapshot at index {} (term {})", index, term);
                 outs = node.step(now(), Input::SnapshotInstalled { index, term });
                 released.extend(held.drain(..));
             }
-            Some(Ev::Sql { db, text, stmt, reply }) => {
+            Some(Ev::Sql { db, text, stmt, prep, reply }) => {
                 match stmt {
                     Err(e) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"syntax\",\"detail\":\"{}\"}}", esc(&e)));
@@ -327,7 +347,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                sql_queue.push_back((db, text, stmt, reply));
+                                sql_queue.push_back((db, text, stmt, prep, reply));
                             }
                         }
                     },
@@ -461,7 +481,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                     Cmd::Status => {
-                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref()));
+                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
@@ -476,18 +496,24 @@ pub fn serve(opts: ServeOpts) -> ! {
             if let Some(r) = sql_running.take() {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
-            while let Some((_, _, _, reply)) = sql_queue.pop_front() {
+            while let Some((_, _, _, _, reply)) = sql_queue.pop_front() {
                 let _ = reply.send(not_leader_json(&node, &client_addr));
             }
-        } else if sql_inflight.is_none() && !store.backlogged() && !node.is_recovering() && node.applied_index() == node.last_index() && store.applied() == node.last_index() {
-            let rd = StoreReader { store: &store, at: store.applied() };
+            overlay.clear();
+        } else if !store.backlogged() && !node.is_recovering() && sql_may_start(&node, &store, &overlay, &sql_inflight, sql_running.as_ref().map(|r| &r.stmt).or(sql_queue.front().map(|q| &q.2)), catalog.is_some()) {
+            let base = StoreReader { store: &store, at: store.applied() };
+            let rd = OverlayReader { base: &base, overlay: &overlay };
             if catalog.is_none() {
-                catalog = Some(Catalog::load(&rd).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+                catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
             }
+            publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
             if sql_running.is_none() {
-                if let Some((db, text, stmt, reply)) = sql_queue.pop_front() {
+                if let Some((db, text, stmt, prep, reply)) = sql_queue.pop_front() {
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
-                    sql_running = Some(Running { db, text, stmt, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply });
+                    // Prepared rows count only if the catalog is the one they were built against.
+                    let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
+                    let prep = prep.filter(|(g, _)| *g == current).map(|(_, p)| exec::Committing::new(p));
+                    sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply });
                 }
             }
             if let Some(mut r) = sql_running.take() {
@@ -497,6 +523,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
                 let budget = Instant::now();
                 let step: Result<bool, String> = match &r.stmt {
+                    Stmt::Insert(ins) if r.prep.is_some() => {
+                        what = "committing prepared rows";
+                        let c = r.prep.as_mut().unwrap();
+                        let done = exec::commit_step(ins, c, cat, &rd, &mut r.batch, Duration::from_millis(5));
+                        if let Ok(true) = done {
+                            r.out = c.outcome().clone();
+                        }
+                        done
+                    }
                     Stmt::Insert(ins) => {
                         let mut res = Ok(false);
                         while r.next_row < ins.rows.len() {
@@ -540,7 +575,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let req = next_req;
                         next_req += 1;
                         outs.extend(node.step(now(), Input::Write { req, payload: r.batch.encode(), level: Durability::Default }));
-                        sql_inflight = Some((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
+                        sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
+                        overlay.push_back((node.last_index(), std::mem::take(&mut r.batch)));
                     }
                 }
             }
@@ -576,12 +612,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
-                Output::Ack { req, .. } if sql_inflight.as_ref().is_some_and(|f| f.0 == req) => {
-                    let (_, ok, reply) = sql_inflight.take().unwrap();
+                Output::Ack { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
+                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
+                    let (_, ok, reply) = sql_inflight.remove(i).unwrap();
                     let _ = reply.send(ok);
                 }
-                Output::Reject { req, .. } if sql_inflight.as_ref().is_some_and(|f| f.0 == req) => {
-                    let (_, _, reply) = sql_inflight.take().unwrap();
+                Output::Reject { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
+                    let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
+                    let (_, _, reply) = sql_inflight.remove(i).unwrap();
+                    overlay.clear();
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
                 Output::Ack { req, index, level, degraded } => {
@@ -613,6 +652,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
                                 if b.touches_catalog() {
                                     catalog = None;
+                    forget_catalog(&shared_catalog);
                                 }
                                 for (k, v) in b.changes {
                                     store.write(k, entry.index, v);
@@ -627,11 +667,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         store.set_applied(entry.index);
                     }
+                    while overlay.front().is_some_and(|(i, _)| *i <= store.applied()) {
+                        overlay.pop_front();
+                    }
                 }
                 Output::Rollback { to } => {
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
+                    overlay.clear();
                     catalog = None;
+                    forget_catalog(&shared_catalog);
                 }
                 Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
                 Output::FetchSnapshot { from, index, .. } => {
@@ -710,6 +755,37 @@ fn count_range(t: &nadb_sql::catalog::TableDef) -> (Vec<u8>, Vec<u8>) {
     let from = nadb_sql::catalog::prefix(t.id, ix);
     let end = nadb_sql::catalog::prefix_end(&from);
     (from, end)
+}
+
+/// Threads for preparing one INSERT: the cores but one (the loop's).
+fn prep_threads() -> usize {
+    thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).max(1)
+}
+
+fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCatalog) -> Option<(u64, exec::Prepared)> {
+    let (gen, cat) = {
+        let g = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (g.0, g.1.clone()?)
+    };
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+    let now = Ctx::new(wall, 1).now;
+    // Errors are left to the loop's serial path, which words them the same.
+    exec::prepare_insert(ins, &cat, &Session { database: db.to_string() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
+}
+
+/// A change to the catalog was applied: prepared rows built against the old
+/// one must not be used.
+fn forget_catalog(shared: &SharedCatalog) {
+    let mut g = shared.lock().unwrap_or_else(|p| p.into_inner());
+    g.0 += 1;
+    g.1 = None;
+}
+
+fn publish_catalog(shared: &SharedCatalog, cat: &Catalog) {
+    let mut g = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if g.1.is_none() {
+        g.1 = Some(std::sync::Arc::new(cat.clone()));
+    }
 }
 
 fn too_old(horizon: u64) -> String {
@@ -837,26 +913,36 @@ fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>) -> std::io::Result<(
     w.flush()
 }
 
-fn client_listener(l: TcpListener, ev: SyncSender<Ev>) {
+/// The catalog as the loop last loaded it, with its generation (bumped
+/// whenever a change to it is applied): connection threads prepare INSERT
+/// rows against it.
+type SharedCatalog = std::sync::Arc<std::sync::Mutex<(u64, Option<std::sync::Arc<Catalog>>)>>;
+
+fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
     for stream in l.incoming().flatten() {
         let ev = ev.clone();
+        let shared = shared.clone();
         thread::spawn(move || {
             let _ = stream.set_nodelay(true);
             let Ok(write_half) = stream.try_clone() else { return };
             let mut w = BufWriter::new(write_half);
             let mut r = BufReader::with_capacity(1 << 20, stream);
             let mut line = String::new();
+            // Requests are pipelined: this thread reads (and prepares) the next
+            // request while a writer thread waits for earlier answers and
+            // writes them back in request order. At most 16 outstanding.
+            let mut writer: Option<(mpsc::SyncSender<(mpsc::Receiver<String>, Duration)>, thread::JoinHandle<()>)> = None;
             loop {
                 line.clear();
                 match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
                 let l = line.trim_end().to_string();
                 if l.trim().is_empty() {
                     continue;
                 }
-                if l == "SNAPSHOT" {
+                if l == "SNAPSHOT" && writer.is_none() {
                     // Stream our state as frames until the loop closes the channel.
                     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
                     if ev.send(Ev::SnapshotReq { tx }).is_err() {
@@ -880,19 +966,46 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>) {
                     }
                     let text = String::from_utf8_lossy(&body).into_owned();
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
-                    (Ev::Sql { db, text, stmt, reply: tx }, Duration::from_secs(120))
+                    let prep = match &stmt {
+                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &db, &shared),
+                        _ => None,
+                    };
+                    (Ev::Sql { db, text, stmt, prep, reply: tx }, Duration::from_secs(120))
                 } else {
                     (Ev::Client { line: l, reply: tx }, Duration::from_secs(10))
                 };
                 if ev.send(ev_msg).is_err() {
-                    return;
+                    break;
                 }
-                let resp = rx
-                    .recv_timeout(wait)
-                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
-                if writeln!(w, "{}", resp).and_then(|_| w.flush()).is_err() {
-                    return;
+                if writer.is_none() {
+                    let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<String>, Duration)>(16);
+                    let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    }));
+                    let h = thread::spawn(move || {
+                        for (rx, wait) in wrx {
+                            let resp = rx
+                                .recv_timeout(wait)
+                                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
+                            if writeln!(w, "{}", resp).is_err() {
+                                return;
+                            }
+                            if w.flush().is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    writer = Some((wtx, h));
                 }
+                if writer.as_ref().unwrap().0.send((rx, wait)).is_err() {
+                    break;
+                }
+            }
+            // Finish writing the answers still owed, then close.
+            if let Some((wtx, h)) = writer {
+                drop(wtx);
+                let _ = h.join();
             }
         });
     }
@@ -1009,7 +1122,10 @@ fn role_name(n: &Node) -> &'static str {
     }
 }
 
-fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>) -> String {
+fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>, spent: &BTreeMap<&'static str, (u128, u64)>) -> String {
+    let stt = store.stats();
+    let reads = format!("{{\"gets\":{},\"blocks_read\":{},\"block_bytes_read\":{},\"levels\":[{}]}}", stt.gets, stt.blocks_read, nadb_store::BLOCK_BYTES_READ.load(std::sync::atomic::Ordering::Relaxed), stt.level_tables.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    let lp: Vec<String> = spent.iter().map(|(k, (us, n))| format!("\"{}\":{{\"ms\":{},\"turns\":{}}}", k, us / 1000, n)).collect();
     let peers: Vec<String> = n
         .peer_progress()
         .iter()
@@ -1017,7 +1133,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"peers\":[{}]}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"loop\":{{{}}},\"reads\":{},\"peers\":[{}]}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -1035,6 +1151,8 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         st.horizon,
         n.snapshot_index(),
         http.map(|h| format!("\"{}\"", esc(h))).unwrap_or("null".into()),
+        lp.join(","),
+        reads,
         peers.join(",")
     )
 }
@@ -1067,6 +1185,47 @@ fn random_seed() -> u64 {
 fn die(msg: &str) -> ! {
     eprintln!("nadb: {}", msg);
     std::process::exit(1)
+}
+
+/// A statement may start now. With nothing in flight: once the log is fully
+/// applied (each statement sees every earlier one). With statements in
+/// flight: only an INSERT, only while every unapplied log entry is one of
+/// them (their batches are in the overlay, so nothing is unseen), and at
+/// most 8 at a time. A statement that changes the catalog waits for all.
+fn sql_may_start(node: &Node, store: &Store, overlay: &std::collections::VecDeque<(u64, Batch)>, inflight: &std::collections::VecDeque<(u64, String, mpsc::Sender<String>)>, next: Option<&Stmt>, have_catalog: bool) -> bool {
+    let all_applied = node.applied_index() == node.last_index() && store.applied() == node.last_index();
+    if overlay.is_empty() {
+        // Statements still waiting only for their confirmation are applied already.
+        return all_applied && (inflight.len() < 8 || inflight.is_empty());
+    }
+    if !have_catalog || inflight.len() >= 8 || !matches!(next, Some(Stmt::Insert(_))) || overlay.iter().any(|(_, b)| b.touches_catalog()) {
+        return false;
+    }
+    let unapplied = node.last_index().saturating_sub(store.applied());
+    overlay.back().is_some_and(|(i, _)| *i == node.last_index()) && overlay.len() as u64 == unapplied && overlay.iter().all(|(i, _)| *i > store.applied())
+}
+
+/// The store at its applied index with the batches of statements still in
+/// flight on top, newest first. Only point reads (what an INSERT does);
+/// scans see the store alone, and only run when nothing is in flight.
+struct OverlayReader<'a> {
+    base: &'a StoreReader<'a>,
+    overlay: &'a std::collections::VecDeque<(u64, Batch)>,
+}
+
+impl Reader for OverlayReader<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        for (_, b) in self.overlay.iter().rev() {
+            if let Some(v) = b.changes.get(key) {
+                return v.clone();
+            }
+        }
+        self.base.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        debug_assert!(self.overlay.is_empty(), "scan while statements are in flight");
+        self.base.scan(start, end, limit)
+    }
 }
 
 struct StoreReader<'a> {
@@ -1131,6 +1290,7 @@ struct Running {
     db: String,
     text: String,
     stmt: Stmt,
+    prep: Option<exec::Committing>,
     next_row: usize,
     batch: Batch,
     out: exec::Outcome,

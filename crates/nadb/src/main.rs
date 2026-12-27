@@ -436,6 +436,33 @@ impl SqlConn {
         Ok(line.trim().to_string())
     }
 
+    /// Pipelining: send a statement without waiting for its answer
+    /// (connecting first if needed). Answers come back in order (`recv`).
+    pub fn send(&mut self, db: &str, text: &str) -> std::io::Result<()> {
+        if self.conn.is_none() {
+            self.connect(None);
+        }
+        let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+        let mut frame = format!("SQL {} {}\n", text.len(), db).into_bytes();
+        frame.extend_from_slice(text.as_bytes());
+        w.write_all(&frame)
+    }
+
+    /// The answer to the oldest statement sent and not yet answered.
+    pub fn recv(&mut self) -> std::io::Result<String> {
+        let (_, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+        let mut line = String::new();
+        if r.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::other("connection closed"));
+        }
+        Ok(line.trim().to_string())
+    }
+
+    /// Forget the connection (after a failure mid-pipeline).
+    pub fn reset(&mut self) {
+        self.conn = None;
+    }
+
     /// Run one statement on the Peacekeeper. Retries only when the statement
     /// certainly did not run (sent to a node that is not the Peacekeeper).
     pub fn run(&mut self, db: &str, text: &str) -> String {

@@ -26,8 +26,13 @@ impl Batch {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
+    /// The batch changes a table definition. Auto-increment counters live
+    /// under the catalog prefix too but are read afresh by every statement,
+    /// so they do not count: a load into such a table must not make every
+    /// node reload its catalog after every statement.
     pub fn touches_catalog(&self) -> bool {
-        self.changes.keys().next().is_some_and(|k| k.starts_with(&[0, 0, 0, 0]))
+        let cat = prefix(0, 0);
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| k.get(cat.len()) != Some(&b'A'))
     }
 
     /// Log payload: tag, count, then (key, flag, value).
@@ -348,6 +353,261 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
     Ok(out)
 }
 
+/// One INSERT row made ready off the Peacekeeper's loop: values converted,
+/// defaults and generated columns filled, row bytes and every index key built.
+pub struct PreparedRow {
+    vals: Vec<Value>,
+    rk: Vec<u8>,
+    row: Vec<u8>,
+    /// (key, value, unique, index position in the table definition)
+    entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)>,
+    /// The auto-increment value the row gives.
+    ai: Option<u64>,
+}
+
+/// An INSERT's rows prepared in parallel; `commit_prepared` finishes it on
+/// the loop, in row order, giving exactly the batch `insert_rows` would.
+pub struct Prepared {
+    pub table: String,
+    rows: Vec<PreparedRow>,
+}
+
+impl Prepared {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// Prepare an INSERT's rows on up to `threads` threads, chunk by chunk.
+/// Ok(None) when the statement needs the serial path, which decides things
+/// row by row in order: values that are not literals, rows without an
+/// auto-increment value, expression defaults, anything that draws random
+/// numbers, ON DUPLICATE KEY. Errors are those of the first failing row,
+/// worded as `insert_rows` words them.
+pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize) -> Result<Option<Prepared>, String> {
+    let name = qualify(s, &ins.table);
+    let Some(t) = cat.get(&name) else { return Ok(None) };
+    if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
+        return Ok(None);
+    }
+    let literal = |e: &Expr| match e {
+        Expr::Lit(_) => true,
+        Expr::Unary(_, x) => matches!(**x, Expr::Lit(_)),
+        Expr::Col(None, n) => n.eq_ignore_ascii_case("DEFAULT"),
+        _ => false,
+    };
+    if !ins.rows.iter().all(|r| r.iter().all(literal)) {
+        return Ok(None);
+    }
+    let targets: Vec<usize> = match &ins.columns {
+        Some(cols) => match cols.iter().map(|c| t.column(c)).collect::<Option<Vec<_>>>() {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        None => (0..t.columns.len()).collect(),
+    };
+    let ai_col = t.auto_inc_column();
+    let n = ins.rows.len();
+    let threads = threads.clamp(1, 64).min(n.div_ceil(256)).max(1);
+    let chunk = n.div_ceil(threads);
+    // Each chunk: Ok(Some(rows)), Ok(None) = needs the serial path, Err((row number, message)).
+    type ChunkOut = Result<Option<Vec<PreparedRow>>, (usize, String)>;
+    let results: Vec<ChunkOut> = std::thread::scope(|sc| {
+        let handles: Vec<_> = ins
+            .rows
+            .chunks(chunk.max(1))
+            .enumerate()
+            .map(|(ci, rows)| {
+                let targets = &targets;
+                sc.spawn(move || -> ChunkOut {
+                    let mut ctx = Ctx { now: now.to_string(), rng: 1 };
+                    let mut out = Vec::with_capacity(rows.len());
+                    for (i, row) in rows.iter().enumerate() {
+                        let rn = ci * chunk + i;
+                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx).map_err(|e| (rn, e))?;
+                        match r {
+                            Some(p) => out.push(p),
+                            None => return Ok(None),
+                        }
+                    }
+                    // A random number was drawn: its order depends on the rows before.
+                    if ctx.rng != 1 {
+                        return Ok(None);
+                    }
+                    Ok(Some(out))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err((0, "preparing rows failed".into())))).collect()
+    });
+    let mut rows = Vec::with_capacity(n);
+    let mut first_err: Option<(usize, String)> = None;
+    let mut serial = false;
+    for r in results {
+        match r {
+            Ok(Some(v)) => rows.extend(v),
+            Ok(None) => serial = true,
+            Err(e) => {
+                if first_err.as_ref().is_none_or(|f| e.0 < f.0) {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    // An error after a row that needs the serial path: let that path decide
+    // (it reports whichever comes first).
+    if serial {
+        return Ok(None);
+    }
+    if let Some((_, e)) = first_err {
+        return Err(e);
+    }
+    Ok(Some(Prepared { table: name, rows }))
+}
+
+/// One row as `insert_rows` builds it, for rows whose values are all given.
+fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx) -> Result<Option<PreparedRow>, String> {
+    if row.len() != targets.len() {
+        return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
+    }
+    let mut vals = vec![None::<Value>; t.columns.len()];
+    for (expr, &ci) in row.iter().zip(targets) {
+        let c = &t.columns[ci];
+        if matches!(expr, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) || c.generated.is_some() {
+            continue;
+        }
+        let v = eval(expr, &|_, _| None, ctx)?;
+        vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
+    }
+    for (ci, c) in t.columns.iter().enumerate() {
+        if vals[ci].is_some() || c.generated.is_some() {
+            continue;
+        }
+        vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
+    }
+    let mut ai = None;
+    if let Some(a) = ai_col {
+        match vals[a].as_ref().unwrap().as_i128().filter(|&i| i > 0) {
+            Some(i) => ai = Some(i as u64),
+            None => return Ok(None), // the counter decides: serial path
+        }
+    }
+    let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
+    for (ci, c) in t.columns.iter().enumerate() {
+        if let Some((e, _)) = &c.generated {
+            let snapshot = vals.clone();
+            let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
+            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+        }
+    }
+    for (ci, c) in t.columns.iter().enumerate() {
+        if !c.nullable && vals[ci].is_null() {
+            return Err(format!("column {} cannot be NULL", c.name));
+        }
+    }
+    let pk = pk_bytes(t, &vals);
+    let rk = row_key(t, &pk);
+    let entries = t
+        .indexes
+        .iter()
+        .enumerate()
+        .map(|(i, ix)| {
+            let (k, v, u) = index_entry(t, ix, &vals, &pk);
+            (k, v, u, i)
+        })
+        .collect();
+    let row = row_encode(&vals);
+    Ok(Some(PreparedRow { vals, rk, row, entries, ai }))
+}
+
+/// A prepared INSERT being committed on the loop, a slice at a time.
+pub struct Committing {
+    p: Prepared,
+    next: usize,
+    counter: Option<u64>,
+    out: Outcome,
+}
+
+impl Committing {
+    pub fn new(p: Prepared) -> Committing {
+        Committing { p, next: 0, counter: None, out: Outcome::default() }
+    }
+    pub fn outcome(&self) -> &Outcome {
+        &self.out
+    }
+}
+
+/// Finish a prepared INSERT on the loop: duplicate checks against the data
+/// and the rows before, in row order, then the batch. Works until `budget`
+/// runs out (checked every 16 rows) so the loop keeps its heartbeat; true
+/// when the statement is complete.
+pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dyn Reader, batch: &mut Batch, budget: std::time::Duration) -> Result<bool, String> {
+    let started = std::time::Instant::now();
+    let t = cat.get(&c.p.table).ok_or_else(|| format!("table {} does not exist", c.p.table))?.clone();
+    let ai_key = catalog_autoinc_key(t.id);
+    if c.counter.is_none() {
+        let l = Layered { base: rd, batch };
+        c.counter = Some(l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0));
+    }
+    while c.next < c.p.rows.len() {
+        let r = &mut c.p.rows[c.next];
+        c.next += 1;
+        if let Some(i) = r.ai {
+            c.counter = c.counter.max(Some(i));
+        }
+        let dup = {
+            let l = Layered { base: rd, batch };
+            if l.get(&r.rk).is_some() {
+                Some(format!("duplicate entry '{}' for the primary key", show(&r.vals, &t.pk)))
+            } else {
+                r.entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, i)| {
+                    let ix = &t.indexes[*i];
+                    format!("duplicate entry '{}' for key '{}'", show(&r.vals, &ix.parts), ix.name)
+                })
+            }
+        };
+        if let Some(d) = dup {
+            if ins.ignore {
+                continue;
+            }
+            if !ins.replace {
+                return Err(d);
+            }
+            remove_row(&t, &r.rk, rd, batch)?;
+            let others: Vec<Vec<u8>> = {
+                let l = Layered { base: rd, batch };
+                r.entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).collect()
+            };
+            for other_pk in others {
+                remove_row(&t, &row_key(&t, &other_pk), rd, batch)?;
+            }
+            c.out.affected += 1;
+        }
+        batch.put(std::mem::take(&mut r.rk), std::mem::take(&mut r.row));
+        for (k, v, _, _) in r.entries.drain(..) {
+            batch.put(k, v);
+        }
+        c.out.affected += 1;
+        if c.next % 16 == 0 && started.elapsed() >= budget {
+            return Ok(false);
+        }
+    }
+    if t.auto_inc_column().is_some() {
+        batch.put(ai_key, c.counter.unwrap_or(0).to_le_bytes().to_vec());
+    }
+    Ok(true)
+}
+
+/// `commit_step` to the end in one go (tests).
+pub fn commit_prepared(ins: &ast::Insert, p: Prepared, cat: &Catalog, rd: &dyn Reader, batch: &mut Batch) -> Result<Outcome, String> {
+    let mut c = Committing::new(p);
+    while !commit_step(ins, &mut c, cat, rd, batch, std::time::Duration::MAX)? {}
+    Ok(c.out)
+}
+
 fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<(), String> {
     let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(()) };
     let vals = row_decode(&bytes, t.columns.len())?;
@@ -413,6 +673,104 @@ mod tests {
         let b = Batch::decode(&b.encode()).unwrap(); // through the log format
         db.apply(&b);
         Ok(o)
+    }
+
+    /// The parallel path (prepare on threads, commit in order) gives the same
+    /// batch, outcome and error as the serial path, statement by statement.
+    #[test]
+    fn counters_are_not_catalog_changes() {
+        let mut b = Batch::default();
+        b.put(catalog_autoinc_key(7), 5u64.to_le_bytes().to_vec());
+        b.put(prefix(7, 0), vec![1]);
+        assert!(!b.touches_catalog());
+        b.put(catalog_table_key("app.t"), vec![1]);
+        assert!(b.touches_catalog());
+    }
+
+    #[test]
+    fn parallel_prepare_matches_serial() {
+        let ddl = "CREATE TABLE app.m (
+  `id` int unsigned NOT NULL AUTO_INCREMENT,
+  `sn` varchar(20) NOT NULL,
+  `ts` datetime NOT NULL,
+  `v` float DEFAULT NULL,
+  `d` decimal(8,2) NOT NULL DEFAULT '0.00',
+  `tag` enum('a','b') DEFAULT 'a',
+  `made` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `day` date GENERATED ALWAYS AS (cast(`ts` as date)) STORED,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `u_sn_ts` (`sn`,`ts`),
+  KEY `k_ts` (`ts`)
+)";
+        let mut rng = 7u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut stmts: Vec<String> = Vec::new();
+        for round in 0..40 {
+            let n = 1 + (next() % 900) as usize;
+            let verb = match round % 7 {
+                5 => "INSERT IGNORE",
+                6 => "REPLACE",
+                _ => "INSERT",
+            };
+            let rows: Vec<String> = (0..n)
+                .map(|_| {
+                    let id = 1 + next() % 3000;
+                    let sn = format!("S{}", next() % 40);
+                    let ts = format!("2026-0{}-1{} 1{}:00:0{}", 1 + next() % 9, next() % 10, next() % 10, next() % 10);
+                    let v = if next() % 5 == 0 { "NULL".to_string() } else { format!("{}.{}", next() % 500, next() % 10) };
+                    let d = if next() % 4 == 0 { "DEFAULT".to_string() } else { format!("-{}.5", next() % 999) };
+                    format!("({},'{}','{}',{},{})", id, sn, ts, v, d)
+                })
+                .collect();
+            stmts.push(format!("{} INTO m (id,sn,ts,v,d) VALUES {}", verb, rows.join(",")));
+        }
+        // A row without an id needs the serial path (the counter decides it).
+        stmts.push("INSERT INTO m (sn,ts,v,d) VALUES ('Z1','2026-01-01 00:00:00',1,2)".into());
+        let (a, b) = (Mem::default(), Mem::default());
+        run(&a, ddl).unwrap();
+        run(&b, ddl).unwrap();
+        let s = Session { database: "app".into() };
+        let (mut same_err, mut parallel) = (0, 0);
+        for sql in &stmts {
+            let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+            let Stmt::Insert(ins) = &stmt else { unreachable!() };
+            let cat = Catalog::load(&a).unwrap();
+            let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+            let serial = execute(&stmt, sql, &cat, &a, &mut ctx, &s);
+            let par = match prepare_insert(ins, &cat, &s, &ctx.now, 4) {
+                Ok(Some(p)) => {
+                    parallel += 1;
+                    let mut batch = Batch::default();
+                    commit_prepared(ins, p, &cat, &b, &mut batch).map(|o| (batch, o))
+                }
+                Ok(None) => {
+                    let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+                    execute(&stmt, sql, &cat, &b, &mut ctx, &s)
+                }
+                Err(e) => Err(e),
+            };
+            match (serial, par) {
+                (Ok((sb, so)), Ok((pb, po))) => {
+                    assert_eq!(sb.changes, pb.changes, "batch differs for {}", &sql[..60.min(sql.len())]);
+                    assert_eq!(so, po);
+                    a.apply(&sb);
+                    b.apply(&pb);
+                }
+                (Err(se), Err(pe)) => {
+                    assert_eq!(se, pe);
+                    same_err += 1;
+                }
+                (x, y) => panic!("paths disagree: serial {:?} parallel {:?}", x.map(|v| v.1), y.map(|v| v.1)),
+            }
+        }
+        assert_eq!(*a.0.borrow(), *b.0.borrow());
+        assert!(parallel >= 30, "only {} statements took the parallel path", parallel);
+        assert!(same_err >= 1, "no duplicate-key errors were compared");
     }
 
     #[test]
