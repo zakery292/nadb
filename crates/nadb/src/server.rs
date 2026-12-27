@@ -1338,19 +1338,44 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
 /// one CPU stretched turns to 0.9 s (review of f1afac6). What `make` owns
 /// is already copied out of the store, so it needs nothing from the loop.
 fn off_loop(bytes: usize, reply: mpsc::Sender<String>, make: impl FnOnce() -> String + Send + 'static) {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, OnceLock};
+    type Work = (usize, mpsc::Sender<String>, Box<dyn FnOnce() -> String + Send>);
+    // A fixed pool of 4 (review of 4a6d60b: one thread per answer had no
+    // cap), and at most 256 MiB of answers waiting for it; past that a
+    // large read is refused as busy (retryable) rather than held in memory.
+    static POOL: OnceLock<Mutex<mpsc::Sender<Work>>> = OnceLock::new();
+    static WAITING: AtomicUsize = AtomicUsize::new(0);
+    const MAX_WAITING: usize = 256 << 20;
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
         return;
     }
-    let spawned = thread::Builder::new().name("answer".into()).spawn({
-        let reply = reply.clone();
-        move || {
-            crate::prio::background();
-            let _ = reply.send(make());
+    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > MAX_WAITING {
+        WAITING.fetch_sub(bytes, Ordering::AcqRel);
+        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers being built; try again\"}".into());
+        return;
+    }
+    let pool = POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Work>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            let _ = thread::Builder::new().name("answer".into()).spawn(move || {
+                crate::prio::background();
+                loop {
+                    let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    let Ok((n, reply, make)) = next else { return };
+                    let _ = reply.send(make());
+                    WAITING.fetch_sub(n, Ordering::AcqRel);
+                }
+            });
         }
+        Mutex::new(tx)
     });
-    if spawned.is_err() {
-        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"cannot start a thread for the answer; try again\"}".into());
+    if let Err(mpsc::SendError((n, reply, _))) = pool.lock().unwrap_or_else(|p| p.into_inner()).send((bytes, reply, Box::new(make))) {
+        WAITING.fetch_sub(n, Ordering::AcqRel);
+        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"no thread for the answer; try again\"}".into());
     }
 }
 
