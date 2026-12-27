@@ -561,12 +561,30 @@ fn barrier(members: &[Member]) -> Option<u64> {
 
 /// A read (COUNT / CHECKSUM) answered at or after log index `min_at`.
 fn read_after(members: &[Member], line: &str, wait: std::time::Duration, min_at: u64) -> Option<String> {
-    for _ in 0..100 {
-        let r = crate::slow_request(members, line, wait).filter(|r| field(r, "ok") == Some("true"))?;
-        if field(&r, "at").and_then(|a| a.parse::<u64>().ok()).is_some_and(|a| a >= min_at) {
-            return Some(r);
+    // A node runs at most four counts and checksums at once and answers
+    // "busy" beyond that (a console counting tables during the load is
+    // enough). That answer, and a dropped connection, are waited out within
+    // `wait`: taking them as final failed the content check of the two
+    // largest tables of an 8 M-row restore whose rows were all there.
+    let until = std::time::Instant::now() + wait;
+    let mut behind = 0;
+    while std::time::Instant::now() < until {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match crate::slow_request(members, line, left) {
+            Some(r) if field(&r, "ok") == Some("true") => {
+                if field(&r, "at").and_then(|a| a.parse::<u64>().ok()).is_some_and(|a| a >= min_at) {
+                    return Some(r);
+                }
+                behind += 1;
+                if behind >= 100 {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Some(r) if field(&r, "error") == Some("busy") => std::thread::sleep(std::time::Duration::from_millis(500)),
+            Some(_) => return None,
+            None => std::thread::sleep(std::time::Duration::from_millis(500)),
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     None
 }
@@ -655,6 +673,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
                 t.unsure
             ),
             (None, _) if nrows.is_none() => "could not count rows".to_string(),
+            (None, _) if check.is_none() && c.broken.is_none() && !cols.is_empty() => "could not checksum the content (no answer within the wait)".to_string(),
             (None, _) if matched && t.retried > 0 => {
                 format!("{} unsure statement(s) retried and settled", t.retried)
             }
@@ -668,7 +687,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
                     .iter()
                     .zip(&c.per_col)
                     .filter(|(col, want)| {
-                        let r = crate::slow_request(members, &format!("CHECKSUM {} {}", full, col), wait);
+                        let r = read_after(members, &format!("CHECKSUM {} {}", full, col), wait, min_at);
                         r.as_deref().and_then(|r| field(r, "sum")) != Some(format!("{:016x}", want.sum).as_str())
                     })
                     .map(|(col, _)| col.clone())
@@ -1141,5 +1160,39 @@ mod retry_tests {
         assert!(settles(&uniq, "INSERT INTO t (sn, ts) VALUES ('a',1)"), "a whole unique key");
         assert!(!settles(&uniq, "INSERT INTO t (sn) VALUES ('a')"), "part of a unique key");
         assert!(!settles(&uniq, "INSERT INTO t (sn, ts) VALUES ('a',NULL)"), "NULL never collides");
+    }
+}
+
+#[cfg(test)]
+mod read_after_tests {
+    use super::*;
+
+    /// A fake Peacekeeper that answers "busy" `busy` times, then the sum;
+    /// read_after must wait the busy answers out (it gave up on the first).
+    #[test]
+    fn busy_answers_are_waited_out() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut busy = 3;
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let r = if line.starts_with("STATUS") {
+                    "{\"ok\":true,\"role\":\"peacekeeper\",\"term\":1}".to_string()
+                } else if busy > 0 {
+                    busy -= 1;
+                    "{\"ok\":false,\"error\":\"busy\"}".to_string()
+                } else {
+                    "{\"ok\":true,\"rows\":5,\"sum\":\"00000000000000ab\",\"at\":9}".to_string()
+                };
+                let _ = s.write_all(format!("{}\n", r).as_bytes());
+            }
+        });
+        let m = vec![crate::cluster::Member { id: 0, kind: nadb_core::NodeKind::Data, host: "127.0.0.1".into(), peer_port: 1, client_port: port }];
+        let r = read_after(&m, "CHECKSUM d.t a", std::time::Duration::from_secs(20), 9).expect("answer after the busy ones");
+        assert_eq!(field(&r, "sum"), Some("00000000000000ab"));
     }
 }
