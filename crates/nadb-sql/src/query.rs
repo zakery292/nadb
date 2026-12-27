@@ -1776,7 +1776,7 @@ mod tests {
         run(&db, "CREATE TABLE app.ft (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)").unwrap();
         run(&db, "INSERT INTO bt VALUES (1, 'A')").unwrap();
         run(&db, "INSERT INTO ft VALUES (1, 'a')").unwrap();
-        for on in ["bt.v = ft.v", "ft.v = bt.v", "bt.v <=> ft.v", "ft.v IN (bt.v)"] {
+        for on in ["bt.v = ft.v", "ft.v = bt.v", "bt.v <=> ft.v", "ft.v IN (bt.v)", "bt.v IN ('A', ft.v)", "bt.v IN (ft.v, 'A')", "'a' BETWEEN bt.v AND ft.v", "'a' BETWEEN ft.v AND bt.v"] {
             let sql = format!("SELECT bt.id FROM bt JOIN ft ON {}", on);
             let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
             let Stmt::Select(sel) = stmt else { panic!() };
