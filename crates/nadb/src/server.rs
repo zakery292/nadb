@@ -499,7 +499,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Cmd::Get { key, at } => {
                         let at = at.unwrap_or(store.applied());
                         let tail = format!("\"at\":{},\"node\":{},\"role\":\"{}\"", at, node.id(), role_name(&node));
-                        let answer = move |ver: u64, v: Vec<u8>| format!("{{\"ok\":true,\"found\":true,\"value\":\"{}\",\"version\":{},{}}}", esc(&String::from_utf8_lossy(&v)), ver, tail);
+                        // One buffer for the answer (review of da3d3ca: value, escaped
+                        // copy and final string were three copies per GET).
+                        let answer = move |ver: u64, v: Vec<u8>| {
+                            let mut o = String::with_capacity(v.len() + tail.len() + 64);
+                            o.push_str("{\"ok\":true,\"found\":true,\"value\":\"");
+                            esc_into(&mut o, &String::from_utf8_lossy(&v));
+                            drop(v);
+                            o.push_str(&format!("\",\"version\":{},{}}}", ver, tail));
+                            o
+                        };
                         match store.get(key.as_bytes(), at) {
                             Ok(Some((ver, v))) => off_loop(v.len(), reply.clone(), move || answer(ver, v)),
                             Ok(None) => {
@@ -517,11 +526,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Ok(rows) => {
                                 let bytes = rows.iter().map(|(k, _, v)| k.len() + v.len()).sum();
                                 off_loop(bytes, reply.clone(), move || {
-                                    let rows: Vec<String> = rows
-                                        .iter()
-                                        .map(|(k, ver, v)| format!("[\"{}\",\"{}\",{}]", esc(&String::from_utf8_lossy(k)), esc(&String::from_utf8_lossy(v)), ver))
-                                        .collect();
-                                    format!("{{\"ok\":true,\"at\":{},\"count\":{},\"rows\":[{}]}}", at, rows.len(), rows.join(","))
+                                    let mut o = String::with_capacity(bytes + rows.len() * 24 + 64);
+                                    o.push_str(&format!("{{\"ok\":true,\"at\":{},\"count\":{},\"rows\":[", at, rows.len()));
+                                    for (i, (k, ver, v)) in rows.into_iter().enumerate() {
+                                        if i > 0 {
+                                            o.push(',');
+                                        }
+                                        o.push_str("[\"");
+                                        esc_into(&mut o, &String::from_utf8_lossy(&k));
+                                        o.push_str("\",\"");
+                                        esc_into(&mut o, &String::from_utf8_lossy(&v));
+                                        o.push_str(&format!("\",{}]", ver));
+                                    }
+                                    o.push_str("]}");
+                                    o
                                 });
                             }
                             Err(t) => {
@@ -1346,14 +1364,14 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     // large read is refused as busy (retryable) rather than held in memory.
     static POOL: OnceLock<Mutex<mpsc::Sender<Work>>> = OnceLock::new();
     static WAITING: AtomicUsize = AtomicUsize::new(0);
-    const MAX_WAITING: usize = crate::answer::BUDGET;
+    let max_waiting = crate::answer::budget();
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
         return;
     }
     // Inputs waiting to be formatted plus answers not yet written (answer.rs)
     // share one budget.
-    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > MAX_WAITING || !crate::answer::room(WAITING.load(Ordering::Acquire)) {
+    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > max_waiting || !crate::answer::room(WAITING.load(Ordering::Acquire)) {
         WAITING.fetch_sub(bytes, Ordering::AcqRel);
         let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers being built; try again\"}".into());
         return;
@@ -1751,6 +1769,12 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
 
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
+    esc_into(&mut o, s);
+    o
+}
+
+/// `esc`, appended to `o`: large answers are built in one buffer.
+pub fn esc_into(o: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => o.push_str("\\\""),
@@ -1760,7 +1784,6 @@ pub fn esc(s: &str) -> String {
             c => o.push(c),
         }
     }
-    o
 }
 
 fn random_seed() -> u64 {

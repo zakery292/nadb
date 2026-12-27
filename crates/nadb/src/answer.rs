@@ -15,13 +15,49 @@ use std::sync::mpsc;
 /// Bytes of large answers alive on this node.
 static ALIVE: AtomicUsize = AtomicUsize::new(0);
 pub const LARGE: usize = 64 * 1024;
-pub const BUDGET: usize = 256 << 20;
+/// The budget: 256 MiB, or an eighth of the memory this node may use
+/// (its cgroup limit, else physical memory) if that is less: a 768 MiB
+/// container gets 96 MiB (review of da3d3ca: 256 MiB plus formatting
+/// copies and socket buffers was more than such a container holds).
+pub fn budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let cgroup = cgroup_limit();
+        let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+            m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|k| k.parse::<usize>().ok()).map(|k| k * 1024)
+        });
+        let mem = cgroup.into_iter().chain(physical).min().unwrap_or(2 << 30);
+        (mem / 8).clamp(16 << 20, 256 << 20)
+    })
+}
 
 pub const BUSY: &str = "{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers in flight (clients not reading them); try again\"}";
 
+/// The smallest memory.max on the path from this process's cgroup (v2) up
+/// to the root: a container sees its own limit at the top, a systemd scope
+/// sees it on its own directory.
+fn cgroup_limit() -> Option<usize> {
+    let line = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = line.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    dir.push(rel.trim_start_matches('/'));
+    let mut best: Option<usize> = None;
+    loop {
+        if let Some(v) = std::fs::read_to_string(dir.join("memory.max")).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+        if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+            return best;
+        }
+    }
+}
+
 /// Room for `bytes` more of large answers?
 pub fn room(bytes: usize) -> bool {
-    ALIVE.load(Ordering::Acquire) + bytes <= BUDGET
+    // One answer at a time is always allowed, so a value larger than the
+    // budget can still be read.
+    let alive = ALIVE.load(Ordering::Acquire);
+    alive == 0 || alive + bytes <= budget()
 }
 
 pub struct Answer {
