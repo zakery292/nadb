@@ -24,6 +24,7 @@ mod top;
 mod restore;
 mod http;
 mod mysql;
+mod auth;
 mod snapshot;
 mod sysinfo;
 mod wal;

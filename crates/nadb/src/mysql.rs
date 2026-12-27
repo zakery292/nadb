@@ -734,6 +734,8 @@ struct Conn {
     sql: SqlConn,
     db: String,
     user: String,
+    /// The account's host part, once logged in ('%' until accounts exist).
+    host: String,
     id: u32,
     last_insert_id: u64,
     in_tx: bool,
@@ -767,6 +769,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     sql: SqlConn::new(members),
                     db: String::new(),
                     user: String::new(),
+                    host: "%".into(),
                     id,
                     last_insert_id: 0,
                     in_tx: false,
@@ -820,15 +823,9 @@ impl Conn {
     }
 
     fn handshake(&mut self) -> std::io::Result<()> {
-        let mut salt = [0u8; 20];
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1) ^ (self.id as u128) << 64;
-        let mut x = seed as u64 | 1;
-        for b in salt.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x % 94 + 33) as u8; // printable, never NUL
-        }
+        // From the kernel: a guessable scramble would let a recorded login
+        // be replayed.
+        let salt = crate::auth::salt();
         let mut p = vec![10u8];
         p.extend_from_slice(nadb_sql::query::SERVER_VERSION.as_bytes());
         p.push(0);
@@ -870,13 +867,149 @@ impl Conn {
         };
         self.user = nul(&mut i);
         let auth_len = if caps & 0x0020_0000 != 0 { read_lenenc(&r, &mut i).unwrap_or(0) as usize } else if caps & 0x8000 != 0 { let n = r.get(i).copied().unwrap_or(0) as usize; i += 1; n } else { 0 };
+        let mut response = r.get(i..(i + auth_len).min(r.len())).unwrap_or(&[]).to_vec();
         i += auth_len;
         if caps & 0x8 != 0 && i < r.len() {
             self.db = nul(&mut i);
         }
-        // Passwords are not checked yet (doc 06 brings users and grants).
+        let plugin = if caps & 0x0008_0000 != 0 && i < r.len() { nul(&mut i) } else { "mysql_native_password".to_string() };
+        // Accounts (auth.rs): none defined = open, as before.
+        let accounts = match self.accounts() {
+            Ok(a) => a,
+            Err(e) => {
+                self.err(1045, "28000", &format!("Access denied for user '{}': accounts cannot be read now ({})", self.user, e));
+                self.io.flush()?;
+                return Err(std::io::Error::other("accounts unreadable"));
+            }
+        };
+        if let Some(accounts) = accounts {
+            let found = accounts.iter().find(|(u, h, _)| *u == self.user && h == "%").or_else(|| accounts.iter().find(|(u, _, _)| *u == self.user)).cloned();
+            if found.is_some() && plugin != "mysql_native_password" {
+                // The client answered for another plugin (MySQL 8 clients
+                // default to caching_sha2_password): ask for native.
+                let mut sw = vec![0xfe];
+                sw.extend_from_slice(b"mysql_native_password\0");
+                sw.extend_from_slice(&salt);
+                sw.push(0);
+                self.io.put(&sw);
+                self.io.flush()?;
+                response = self.io.read()?;
+            }
+            let ok = found.as_ref().is_some_and(|(_, _, stored)| crate::auth::verify(&salt, &response, stored));
+            if !ok {
+                let using = if response.is_empty() { "NO" } else { "YES" };
+                self.err(1045, "28000", &format!("Access denied for user '{}'@'%' (using password: {})", self.user, using));
+                self.io.flush()?;
+                return Err(std::io::Error::other("access denied"));
+            }
+            self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
+        }
         self.ok(0, 0, false, "");
         self.io.flush()
+    }
+
+    /// The accounts, or None when there are none (the port is then open).
+    fn accounts(&mut self) -> Result<Option<Vec<(String, String, String)>>, String> {
+        let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+        let j = parse_json(&ans).ok_or("unreadable answer")?;
+        if j.get("ok") != Some(&J::Bool(true)) {
+            let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
+            if detail.contains("does not exist") || detail.contains("no_table") {
+                return Ok(None);
+            }
+            return Err(detail);
+        }
+        let mut out = Vec::new();
+        if let Some(J::Arr(rows)) = j.get("rows") {
+            for r in rows {
+                if let J::Arr(c) = r {
+                    let t = |k: usize| c.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
+                    out.push((t(0), t(1), t(2)));
+                }
+            }
+        }
+        Ok(if out.is_empty() { None } else { Some(out) })
+    }
+
+    /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). Run outside any
+    /// open transaction, as MySQL commits around them.
+    fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
+        use crate::auth::{lit, native_hash, UserStmt, CREATE_USERS, SYSTEM_DB};
+        let st = match st {
+            Ok(s) => s,
+            Err(e) => {
+                if e.starts_with("nadb does not run") {
+                    self.err(1235, "42000", &e);
+                } else {
+                    self.err(1064, "42000", &e);
+                }
+                return false;
+            }
+        };
+        let saved = self.sql.tx.take();
+        let run = |c: &mut Conn, sql: &str| -> Result<J, String> {
+            let ans = c.sql.run(SYSTEM_DB, sql);
+            let j = parse_json(&ans).ok_or_else(|| "unreadable answer".to_string())?;
+            if j.get("ok") == Some(&J::Bool(true)) {
+                Ok(j)
+            } else {
+                Err(j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("failed").to_string())
+            }
+        };
+        let changed = |j: &J| j.get("matched").or_else(|| j.get("affected")).map(|v| v.u64()).unwrap_or(0);
+        let failed = |op: &str, u: &str, h: &str| format!("Operation {} failed for '{}'@'{}'", op, u, h);
+        let res: Result<(), (u16, String)> = (|| match &st {
+            UserStmt::Create { user, host, password, if_not_exists } => {
+                run(self, CREATE_USERS).map_err(|e| (1105, e))?;
+                let sql = format!("INSERT INTO users (user, host, plugin, auth_string) VALUES ({}, {}, 'mysql_native_password', {})", lit(user), lit(host), lit(&native_hash(password)));
+                match run(self, &sql) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.to_lowercase().contains("duplicate") => if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
+                    Err(e) => Err((1105, e)),
+                }
+            }
+            UserStmt::Alter { user, host, password, if_exists } => {
+                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(user), lit(host));
+                match run(self, &sql) {
+                    Ok(j) if changed(&j) > 0 || *if_exists => Ok(()),
+                    Ok(_) => Err((1396, failed("ALTER USER", user, host))),
+                    Err(e) if e.contains("does not exist") && *if_exists => Ok(()),
+                    Err(e) if e.contains("does not exist") => Err((1396, failed("ALTER USER", user, host))),
+                    Err(e) => Err((1105, e)),
+                }
+            }
+            UserStmt::SetPassword { user, password } => {
+                let (u, h) = user.clone().unwrap_or_else(|| (self.user.clone(), self.host.clone()));
+                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(&u), lit(&h));
+                match run(self, &sql) {
+                    Ok(j) if changed(&j) > 0 => Ok(()),
+                    Ok(_) => Err((1133, format!("Can't find any matching row in the user table for '{}'@'{}'", u, h))),
+                    Err(e) => Err((1105, e)),
+                }
+            }
+            UserStmt::Drop { users, if_exists } => {
+                for (u, h) in users {
+                    let sql = format!("DELETE FROM users WHERE user = {} AND host = {}", lit(u), lit(h));
+                    match run(self, &sql) {
+                        Ok(j) if changed(&j) > 0 || *if_exists => {}
+                        Err(e) if e.contains("does not exist") && *if_exists => {}
+                        Ok(_) | Err(_) => return Err((1396, failed("DROP USER", u, h))),
+                    }
+                }
+                Ok(())
+            }
+        })();
+        self.sql.tx = saved;
+        match res {
+            Ok(()) => {
+                self.ok(0, 0, more, "");
+                true
+            }
+            Err((code, msg)) => {
+                self.err(code, "HY000", &msg);
+                false
+            }
+        }
     }
 
     fn serve(&mut self) -> std::io::Result<()> {
@@ -1007,6 +1140,9 @@ impl Conn {
 
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        if let Some(st) = crate::auth::parse(sql) {
+            return self.account_stmt(st, more);
+        }
         let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
         use nadb_sql::ast::Stmt;
         match &parsed {

@@ -50,6 +50,29 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits
 with unknown outcome): the total was exact both times.
 
+## Accounts
+
+`crates/nadb/src/auth.rs`. `CREATE USER [IF NOT EXISTS] 'u'[@'h'] IDENTIFIED
+[WITH mysql_native_password] BY 'pw'`, `ALTER USER ... IDENTIFIED BY`,
+`DROP USER [IF EXISTS] a, b`, `SET PASSWORD [FOR u] = 'pw'`, and
+`CURRENT_USER()`. Accounts are rows of `nadb_system.users`, replicated like
+any table; the password is stored as MySQL stores it for
+mysql_native_password (`*` + hex SHA1(SHA1(pw))), hashed on the protocol
+thread, so the password never reaches the log.
+
+Login: the handshake scramble comes from `/dev/urandom`; the client's answer
+is checked against the stored hash (constant-time compare). A MySQL 8
+client that answers for `caching_sha2_password` is asked to switch to
+`mysql_native_password` (AuthSwitchRequest), which mysql2, the mysql CLI and
+Connector/J all accept. Wrong or missing password, unknown account: 1045 as
+MySQL. When the accounts cannot be read (no Peacekeeper) the login is
+refused, not let through.
+
+Bootstrap: with no account defined the port is open, as before; the first
+`CREATE USER` closes it. Dropping the last account opens it again. The host
+part is stored and shown but not matched against the client address yet
+(every account behaves as `'%'`).
+
 ## ALTER TABLE
 
 `crates/nadb-sql/src/alter.rs`. Runs `ADD [COLUMN]` (with `FIRST` / `AFTER`),
@@ -112,7 +135,10 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   (they never narrow on binary-collated text), but both differ from MySQL
   for binary collations. Fix sketch: give comparisons the column's TextMode
   when one side is a column. Found by review of 36f73b5.
-- No user accounts, password checks or grants (doc 06).
+- Accounts check who may connect, nothing more yet: no grants, so every
+  account can do everything, including reading and writing
+  `nadb_system.users` directly. The internal client port and the HTTP API
+  take no login at all. Grants come next (doc 06).
 - No TLS.
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
