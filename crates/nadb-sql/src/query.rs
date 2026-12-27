@@ -12,6 +12,7 @@
 //! Joins are nested loops in the written order; each inner table is read
 //! with the outer rows' values bound, so `ON b.a_id = a.id` uses b's index.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,6 +46,64 @@ impl Column {
 pub struct ResultSet {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
+    /// The bytes this result holds against the node's result pool,
+    /// released when the last copy is dropped.
+    pub charge: Option<std::sync::Arc<Charge>>,
+}
+
+/// Bytes of results being built or held, all queries of this node
+/// together (review of c6b2afb: one JOIN over 8 MiB values built ~128 MiB
+/// of rows before any answer budget was consulted, and OOM-killed a 768 MiB
+/// node). A statement whose rows would go over the limit is refused.
+static RESULT_LIVE: AtomicUsize = AtomicUsize::new(0);
+static RESULT_LIMIT: AtomicUsize = AtomicUsize::new(256 << 20);
+
+/// Set the node-wide result pool (the server sizes it to its memory).
+pub fn set_result_limit(bytes: usize) {
+    RESULT_LIMIT.store(bytes, Ordering::Release);
+}
+
+/// Bytes charged to the result pool; given back on drop.
+#[derive(Debug, Default)]
+pub struct Charge(AtomicUsize);
+
+impl PartialEq for Charge {
+    fn eq(&self, _: &Charge) -> bool {
+        true
+    }
+}
+
+impl Charge {
+    /// Charge `n` more bytes, or refuse when the pool is spent.
+    pub fn add(&self, n: usize) -> Result<(), String> {
+        let limit = RESULT_LIMIT.load(Ordering::Acquire);
+        let before = RESULT_LIVE.fetch_add(n, Ordering::AcqRel);
+        self.0.fetch_add(n, Ordering::AcqRel);
+        if before + n > limit {
+            return Err(format!("the result is too large for this node's memory ({} MiB for results of all running queries together); select fewer or smaller columns, or add a LIMIT", limit >> 20));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        RESULT_LIVE.fetch_sub(*self.0.get_mut(), Ordering::AcqRel);
+    }
+}
+
+/// Memory one value holds, roughly.
+pub fn value_bytes(v: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match v {
+            Value::Text(t) => t.len(),
+            Value::Bytes(b) => b.len(),
+            _ => 0,
+        }
+}
+
+fn row_bytes(vals: &[Value]) -> usize {
+    vals.iter().map(value_bytes).sum::<usize>() + 24
 }
 
 /// Rows a single SELECT may return before it is refused (a guard against
@@ -955,6 +1014,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let want = sel.limit.map(|l| l.saturating_add(sel.offset));
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
+    let charge = std::sync::Arc::new(Charge::default());
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
     // Each output column's and each ORDER BY key's collation.
@@ -964,8 +1024,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
         let mut emit = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
             let vals: Vec<Value> = exprs.iter().map(|e| eval(e, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
-            if sel.distinct && !seen.insert(distinct_key_in(&vals, &out_modes)) {
-                return Ok(true);
+            if sel.distinct {
+                let k = distinct_key_in(&vals, &out_modes);
+                let n = k.len();
+                if !seen.insert(k) {
+                    return Ok(true);
+                }
+                charge.add(n + 32)?;
             }
             let keys: Vec<Value> = order_exprs
                 .iter()
@@ -974,6 +1039,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     Err(e) => eval(e, &|q, n| lookup(&sources, row, q, n), ctx),
                 })
                 .collect::<Result<_, _>>()?;
+            charge.add(row_bytes(&vals) + row_bytes(&keys))?;
             out_rows.push((vals, keys));
             if out_rows.len() > MAX_RESULT_ROWS {
                 return Err(format!("the result has more than {} rows; add a LIMIT", MAX_RESULT_ROWS));
@@ -1008,6 +1074,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             let gi = match index.get(&k) {
                 Some(&i) => i,
                 None => {
+                    charge.add(row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() + k.len() + 64)?;
                     groups.push((row.clone(), new_states()?));
                     index.insert(k, groups.len() - 1);
                     groups.len() - 1
@@ -1080,7 +1147,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         });
     }
     let rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(v, _)| v).skip(sel.offset as usize).take(sel.limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
-    Ok(ResultSet { columns: cols, rows })
+    Ok(ResultSet { columns: cols, rows, charge: Some(charge) })
 }
 
 /// `modes[i]` is the collation of `vals[i]` (missing: folded).
@@ -1435,7 +1502,7 @@ fn text(s: impl Into<String>) -> Value {
 }
 
 fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
-    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows }
+    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None }
 }
 
 fn like_match(pat: &Option<String>, name: &str) -> bool {
@@ -1466,9 +1533,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             let head = format!("Tables_in_{}", db);
             let names: Vec<String> = cat.tables.keys().filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
             if *full {
-                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n), text("BASE TABLE")]).collect() }
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n), text("BASE TABLE")]).collect(), charge: None }
             } else {
-                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect() }
+                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None }
             }
         }
         Show::Columns { table, full } => {

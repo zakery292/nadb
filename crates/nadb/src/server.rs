@@ -107,6 +107,9 @@ pub struct ServeOpts {
 }
 
 pub fn serve(opts: ServeOpts) -> ! {
+    // Results being built share the memory-sized budget answers use.
+    nadb_sql::query::set_result_limit(crate::answer::budget());
+    eprintln!("nadb: result and answer budget {} MiB each", crate::answer::budget() >> 20);
     let me = opts.cluster.iter().find(|m| m.id == opts.id).cloned().unwrap_or_else(|| {
         eprintln!("nadb: node {} is not in --cluster", opts.id);
         std::process::exit(2)
