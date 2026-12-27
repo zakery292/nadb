@@ -365,6 +365,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                         pending.insert(req, reply);
                         outs = node.step(now(), Input::Write { req, payload: kv::encode(&op), level });
                     }
+                    Cmd::Barrier => {
+                        // An empty entry: its confirmation means every entry before
+                        // it is settled for good (committed, or gone with an old term).
+                        let req = next_req;
+                        next_req += 1;
+                        pending.insert(req, reply);
+                        outs = node.step(now(), Input::Write { req, payload: Vec::new(), level: Durability::Default });
+                    }
                     Cmd::Get { key, at } => {
                         let at = at.unwrap_or(store.applied());
                         let tail = format!("\"at\":{},\"node\":{},\"role\":\"{}\"", at, node.id(), role_name(&node));
@@ -1055,6 +1063,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
 
 enum Cmd {
     Write { op: kv::Op, level: Durability },
+    Barrier,
     Get { key: String, at: Option<u64> },
     Scan { prefix: String, limit: usize, at: Option<u64> },
     Status,
@@ -1089,6 +1098,7 @@ fn parse_command(line: &str) -> Cmd {
                 _ => Cmd::Bad("usage: PUT <fast|default|instant> <key> <value>".into()),
             }
         }
+        "BARRIER" => Cmd::Barrier,
         "DEL" => match (level(it.next()), it.next()) {
             (Ok(level), Some(k)) => Cmd::Write { op: kv::Op::Del(k.into()), level },
             (Err(e), _) => Cmd::Bad(e),

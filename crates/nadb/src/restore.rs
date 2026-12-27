@@ -16,7 +16,12 @@ use crate::{die, field, simple_request, SqlConn};
 struct TableTally {
     rows_in_dump: u64,
     rows_loaded: u64,
+    /// Statements that failed for certain.
     errors: u64,
+    /// Statements whose fate was unknown (indeterminate, dropped, timed out)
+    /// and could not be settled by a retry. Only the final checks after a
+    /// commit barrier decide those.
+    unsure: u64,
     first_error: Option<String>,
     created: bool,
     /// Column sets (lower case) of the primary key and each unique key,
@@ -358,6 +363,8 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
             let e = tally.get_mut(t).unwrap();
             if ok {
                 e.rows_loaded += field(&r, "affected").and_then(|a| a.parse().ok()).unwrap_or(0);
+            } else if matches!(field(&r, "error"), Some("indeterminate") | Some("connection_lost") | Some("timeout")) {
+                e.unsure += 1;
             } else {
                 e.errors += 1;
                 e.first_error.get_or_insert(detail(&r));
@@ -401,7 +408,16 @@ fn retry_settles(e: &TableTally, ins: &nadb_sql::ast::Insert) -> bool {
         ins.rows.iter().all(|row| {
             at.iter().all(|&i| match row.get(i) {
                 Some(Expr::Lit(Lit::Null)) | None => false,
-                Some(Expr::Lit(l)) => !(e.autoinc.as_deref() == Some(cols[i].as_str()) && nadb_sql::eval::lit_value(l).as_f64() == Some(0.0)),
+                // The executor generates an id for any value that coerces to
+                // NULL or <= 0 in the column's type (0.1 → 0, '-1' → -1).
+                Some(Expr::Lit(l)) if e.autoinc.as_deref() == Some(cols[i].as_str()) => e
+                    .content
+                    .kinds
+                    .get(&cols[i])
+                    .and_then(|k| nadb_sql::eval::lit_value(l).coerce(k).ok())
+                    .and_then(|v| v.as_i128())
+                    .is_some_and(|n| n > 0),
+                Some(Expr::Lit(_)) => true,
                 Some(_) => false,
             })
         })
@@ -426,7 +442,41 @@ fn harmless(word: &str, text: &str) -> bool {
     }
 }
 
+/// A commit barrier: once confirmed, every statement sent before it is
+/// settled for good (committed, or lost with an old term), so later reads
+/// see the final state. Its log index, or None if it could not be confirmed.
+fn barrier(members: &[Member]) -> Option<u64> {
+    for _ in 0..5 {
+        if let Some(r) = crate::slow_request(members, "BARRIER", std::time::Duration::from_secs(60)) {
+            if field(&r, "ok") == Some("true") {
+                return field(&r, "index").and_then(|i| i.parse().ok());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    None
+}
+
+/// A read (COUNT / CHECKSUM) answered at or after log index `min_at`.
+fn read_after(members: &[Member], line: &str, wait: std::time::Duration, min_at: u64) -> Option<String> {
+    for _ in 0..100 {
+        let r = crate::slow_request(members, line, wait).filter(|r| field(r, "ok") == Some("true"))?;
+        if field(&r, "at").and_then(|a| a.parse::<u64>().ok()).is_some_and(|a| a >= min_at) {
+            return Some(r);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
 fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, skipped: &BTreeMap<String, u64>, other: &[String]) {
+    // Everything this restore sent must be settled before it is checked:
+    // a statement still pending could commit after a check that passed.
+    let settled = barrier(members);
+    if settled.is_none() {
+        eprintln!("restore: could not confirm a commit barrier; tables with unsure statements cannot be checked");
+    }
+    let min_at = settled.unwrap_or(0);
     let tables = simple_request(members, "TABLES").unwrap_or_default();
     // Split the TABLES reply into one JSON object per table.
     let mut info: BTreeMap<String, String> = BTreeMap::new();
@@ -454,22 +504,21 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         let c = &t.content;
         let cols = c.cols.clone().unwrap_or_else(|| c.all.clone());
         let check = if c.broken.is_none() && !cols.is_empty() {
-            crate::slow_request(members, &format!("CHECKSUM {} {}", full, cols.join(",")), wait).filter(|r| field(r, "ok") == Some("true"))
+            read_after(members, &format!("CHECKSUM {} {}", full, cols.join(",")), wait, min_at)
         } else {
             None
         };
         let count = match &check {
             Some(r) => Some(r.clone()),
-            None => crate::slow_request(members, &format!("COUNT {}", full), wait).filter(|r| field(r, "ok") == Some("true")),
+            None => read_after(members, &format!("COUNT {}", full), wait, min_at),
         };
         let nrows = count.as_ref().map(|r| num(r, "rows"));
         let want_sum = format!("{:016x}", c.sum.sum);
         let got_sum = check.as_ref().and_then(|r| field(r, "sum")).map(String::from);
         let content_ok = c.broken.is_none() && got_sum.as_deref() == Some(want_sum.as_str());
-        // A statement reported "indeterminate" may still have committed: the
-        // row count settles it.
-        let only_indeterminate = t.first_error.as_deref().is_some_and(|e| e.contains("may or may not"));
-        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && (t.errors == 0 || only_indeterminate);
+        // Unsure statements are decided by the checks, but only after the
+        // barrier: before it they could still commit.
+        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && t.errors == 0 && (t.unsure == 0 || settled.is_some());
         let nrows_s = nrows.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
         if matched {
             ok_tables += 1;
@@ -487,8 +536,11 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             (_, false) if i.is_empty() => {
                 format!("NOT CREATED: {}", t.first_error.clone().unwrap_or_default())
             }
-            (Some(_), _) if matched => format!("{} statement(s) answered 'indeterminate'; row count shows they committed", t.errors),
+            (Some(e), _) if t.unsure > 0 => format!("{} failed statement(s): {}; and {} unsure", t.errors, e, t.unsure),
             (Some(e), _) => format!("{} failed statement(s): {}", t.errors, e),
+            (None, _) if t.unsure > 0 && matched => format!("{} unsure statement(s); after a commit barrier the content matches", t.unsure),
+            (None, _) if t.unsure > 0 && settled.is_none() => format!("{} unsure statement(s) not settled (no commit barrier)", t.unsure),
+            (None, _) if t.unsure > 0 => format!("{} unsure statement(s); content does not match", t.unsure),
             (None, _) if nrows.is_none() => "could not count rows".to_string(),
             (None, _) if matched && t.retried > 0 => {
                 format!("{} unsure statement(s) retried and settled", t.retried)
@@ -627,6 +679,12 @@ mod retry_tests {
         assert!(!settles(&gen, "INSERT INTO t VALUES (0,1)"), "0 id is generated");
         assert!(!settles(&gen, "INSERT INTO t VALUES (5,1),(0,2)"), "one generated row is enough to refuse");
         assert!(settles(&gen, "INSERT INTO t VALUES (5,1),(6,2)"), "explicit ids");
+        // Review finding: judged after coercion, as the executor does.
+        assert!(!settles(&gen, "INSERT INTO t VALUES (0.1,44)"), "0.1 coerces to 0: generated");
+        assert!(!settles(&gen, "INSERT INTO t VALUES ('-1',44)"), "'-1' is not positive: generated");
+        assert!(!settles(&gen, "INSERT INTO t VALUES (8,44),(0.1,45)"), "one generated row");
+        assert!(!settles(&gen, "INSERT INTO t VALUES ('x',44)"), "does not coerce: refuse");
+        assert!(settles(&gen, "INSERT INTO t VALUES ('7',44),(8.4,45)"), "coerce to positive ids");
         let inline = table("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
         assert!(settles(&inline, "INSERT INTO t VALUES (1,1)"), "inline primary key");
         let uniq = table("CREATE TABLE t (id INT AUTO_INCREMENT, sn VARCHAR(9), ts INT, PRIMARY KEY(id), UNIQUE KEY u (sn, ts))");
