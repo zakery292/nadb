@@ -112,6 +112,10 @@ pub(crate) fn no_zero_divisor<T>(ctx: &mut Ctx, ignore: bool, s: &Session, f: im
 pub(crate) fn check_date(c: &crate::catalog::ColDef, v: &Value, s: &Session, ignore: bool) -> Result<(), String> {
     use crate::value::Kind;
     let (Value::Text(t), Kind::Date | Kind::DateTime { .. }) = (v, &c.kind) else { return Ok(()) };
+    let wrong = || format!("column {}: Incorrect {} value: '{}'", c.name, if c.kind == Kind::Date { "date" } else { "datetime" }, t);
+    if c.stamp && !crate::zone::holds(v) {
+        return Err(wrong());
+    }
     let allowed = match t.as_bytes() {
         b if b.starts_with(b"0000-00-00") => ignore || s.modes & ZERO_DATE != 0,
         [_, _, _, _, _, b'0', b'0', ..] | [_, _, _, _, _, _, _, _, b'0', b'0', ..] => s.modes & ZERO_IN_DATE != 0,
@@ -120,7 +124,7 @@ pub(crate) fn check_date(c: &crate::catalog::ColDef, v: &Value, s: &Session, ign
     if allowed {
         return Ok(());
     }
-    Err(format!("column {}: Incorrect {} value: '{}'", c.name, if c.kind == Kind::Date { "date" } else { "datetime" }, t))
+    Err(wrong())
 }
 
 #[cfg(test)]

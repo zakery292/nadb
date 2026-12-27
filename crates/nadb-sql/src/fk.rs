@@ -239,7 +239,7 @@ fn entry_pk(t: &TableDef, ix: &IdxDef, k: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Every live key in [start, end): the store under the batch.
-fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut m: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = std::collections::BTreeMap::new();
     let mut from = start.to_vec();
     loop {

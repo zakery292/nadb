@@ -188,7 +188,10 @@ pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {
 
 pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
-        Some(Dflt::Value(l)) => lit_value(l).coerce(&c.kind),
+        Some(Dflt::Value(l)) => match lit_value(l).coerce(&c.kind)? {
+            Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shifted(&t, crate::zone::offset()))),
+            v => Ok(v),
+        },
         Some(Dflt::Keyword(k, p)) => {
             if k == "CURRENT_DATE" || k == "CURDATE" {
                 Ok(Value::Text(ctx.now[..10].into()))
@@ -209,7 +212,13 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
-    crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s))
+    let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
+    match stmt {
+        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
+        Stmt::AlterTable(a) => crate::zone::define(&qualify(s, &a.name), cat, rd, ctx, s, run),
+        Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(&qualify(s, &ct.name), cat, rd, ctx, s, run),
+        _ => run(rd, ctx),
+    }
 }
 
 fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -240,6 +249,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             crate::catalog::check_column_exprs(ct)?;
             let def = TableDef::new(ct, id, &name)?; // validate before writing
             crate::checks::validate(&def, cat)?;
+            if s.offset != 0 {
+                crate::zone::refuse_default(&def, None)?;
+            }
             if !s.no_fk_checks {
                 crate::fk::check_create(cat, &def)?;
             }
@@ -295,7 +307,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
 /// already hold earlier slices of the same statement: a big INSERT can run in
 /// pieces between heartbeats and still become one atomic batch.
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
-    crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch))
+    crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch)))
 }
 
 fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
@@ -583,6 +595,10 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
     }
+    if s.offset != 0 && crate::zone::has_stamp(t) {
+        return Ok(None);
+    }
+    let now = &crate::zone::shifted(now, s.offset);
     // Foreign keys are checked row by row on the serial path.
     if !s.no_fk_checks && (!t.foreign_keys.is_empty() || ins.replace) {
         return Ok(None);
@@ -617,6 +633,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .map(|(ci, rows)| {
                 let targets = &targets;
                 let prepare = move || -> ChunkOut {
+                    let _zone = crate::zone::Zone::new(s.offset);
                     let div0 = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());

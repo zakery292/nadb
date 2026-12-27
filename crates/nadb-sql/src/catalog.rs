@@ -59,6 +59,8 @@ pub fn prefix_end(p: &[u8]) -> Vec<u8> {
 pub struct ColDef {
     pub name: String,
     pub kind: Kind,
+    /// A TIMESTAMP: stored in UTC, shown in the session's time (zone.rs).
+    pub stamp: bool,
     pub nullable: bool,
     pub default: Option<ast::Default>,
     pub generated: Option<(Expr, bool)>,
@@ -151,6 +153,7 @@ impl TableDef {
             columns.push(ColDef {
                 name: c.name.clone(),
                 kind: Kind::from_type(&c.ty, TextMode::from_collation(&coll)),
+                stamp: c.ty.base == ast::Base::Timestamp,
                 nullable: c.nullable(),
                 default: c.default.clone(),
                 generated: c.generated.clone(),

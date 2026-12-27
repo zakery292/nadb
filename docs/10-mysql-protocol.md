@@ -284,6 +284,20 @@ it is the default: nadb would forget it.
   `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`,
   `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
+- **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
+  time is UTC); another name is 1298, as in a MySQL without zone tables. `NOW()`
+  and its like, `FROM_UNIXTIME`, `UNIX_TIMESTAMP(text)`, texts with an offset of
+  their own, and TIMESTAMP columns read and written follow it
+  (`crates/nadb-sql/src/zone.rs`: a TIMESTAMP is kept in UTC; the statement
+  reads rows and keys moved to its time and its writes are moved back). A
+  TIMESTAMP takes 1970-01-01 00:00:01 to 2038-01-19 03:14:07 UTC (1292). With an
+  offset, and refused with a clear text: a literal DEFAULT of a TIMESTAMP
+  column, and an ALTER that rewrites a table that has one; and `SHOW CREATE
+  TABLE` shows such a DEFAULT in UTC. A long read of a table with a TIMESTAMP
+  runs on one thread, and prepared rows go in one by one.
+- `timestamp`, `insert_id`, `last_insert_id`, `sql_select_limit`,
+  `auto_increment_increment`, `auto_increment_offset` and `sql_auto_is_null` are
+  refused (1235) unless set to their default. Others are passed over.
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 `CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
@@ -370,7 +384,9 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 ## Known gaps (open)
 
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
-  list): `SET time_zone` changes nothing; named time zones in `CONVERT_TZ` give NULL; a DECIMAL of 39 to 65
+  list): `SET` of anything but the settings above (such as
+  `group_concat_max_len`: GROUP_CONCAT is not cut); named time zones in `CONVERT_TZ`
+  give NULL, as in MySQL without zone tables; a DECIMAL of 39 to 65
   digits becomes a rounded number; `FOUND_ROWS()` does not know
   `SQL_CALC_FOUND_ROWS`.
 - Found by the random comparison, each an open entry in `compat/known.js`:

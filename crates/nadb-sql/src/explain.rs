@@ -658,6 +658,7 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
         }
     }
     let _off = Off;
+    let _zone = crate::zone::Zone::new(s.offset);
     trace(|t| *t = Trace::default());
     ON.set(true);
     let rd = &NoRows(rd);

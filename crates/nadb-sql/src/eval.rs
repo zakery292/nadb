@@ -574,7 +574,8 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Lit(l) => lit_value(l),
         Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?,
         Expr::Keyword(k, p) => match k.as_str() {
-            "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),
+            "UTC_TIMESTAMP" => Value::Text(crate::zone::shifted(&ctx.now_at(p.unwrap_or(0) as u8), -crate::zone::offset())),
+            "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),
             "CURRENT_DATE" | "CURDATE" => Value::Text(ctx.now[..10].to_string()),
             "CURRENT_TIME" => Value::Text(ctx.now[11..19].to_string()),
             "DISTINCT" => return Err("DISTINCT is not valid here".into()),
@@ -1094,9 +1095,11 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             v => v,
         },
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
-            Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
+            let now = ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8);
+            Value::Text(if name == "utc_timestamp" { crate::zone::shifted(&now, -crate::zone::offset()) } else { now })
         }
-        "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
+        "utc_date" => Value::Text(crate::zone::shifted(&ctx.now, -crate::zone::offset())[..10].to_string()),
+        "curdate" | "current_date" => Value::Text(ctx.now[..10].to_string()),
         "mod" => {
             let divides = divides("mod", &arg(0), &arg(1));
             let r = arith("mod", arg(0), arg(1))?;

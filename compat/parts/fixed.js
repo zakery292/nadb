@@ -11,5 +11,6 @@ module.exports = [
   list('text', 'collations through functions, joins, groups and subqueries', ['tca', 'tcb', 'tcq', 'tcr']),
   list('order', 'constants and user variables in ORDER BY and GROUP BY', ['ov']),
   list('settings', 'what SET, READ ONLY and sql_mode change, and rows counted', ['sta', 'stb', 'stc', 'ste']),
+  list('zones', 'SET time_zone: TIMESTAMP columns and functions', ['zna', 'znb']),
   list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
 ];

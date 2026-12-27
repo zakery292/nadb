@@ -239,7 +239,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         let def = TableDef {
             id,
             name: format!("information_schema.{}", tname),
-            columns: cols.iter().map(|(c, num)| ColDef { name: c.to_string(), kind: if *num { int() } else { text() }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect(),
+            columns: cols.iter().map(|(c, num)| ColDef { name: c.to_string(), kind: if *num { int() } else { text() }, stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect(),
             pk: Vec::new(),
             indexes: Vec::new(),
             foreign_keys: Vec::new(),

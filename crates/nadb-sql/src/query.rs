@@ -2441,7 +2441,9 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     };
     let parts = std::sync::Mutex::new(Some(Vec::new()));
     let (list, base) = (&sources.list, &*ctx);
+    let zone = crate::zone::offset();
     let work = |rows: &mut crate::catalog::ParRows| {
+        let _zone = crate::zone::Zone::new(zone);
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let src = &sources[0];
         let mut ctx = Ctx { rng: 0, ..base.clone() };
@@ -3089,7 +3091,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
-    let defs = cols.iter().map(|n| ColDef { name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
         let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
@@ -3221,6 +3223,10 @@ pub fn uses_subquery(sel: &Select) -> bool {
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
+    crate::zone::read(cat, rd, ctx, s, |rd, ctx| select_here(sel, cat, rd, ctx, s))
+}
+
+fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let runner = subquery_runner(cat, rd, s);
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
@@ -3644,6 +3650,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
     cols.iter()
         .enumerate()
         .map(|(ci, c)| ColDef {
+            stamp: false,
             name: c.name.clone(),
             kind: c.kind.clone().unwrap_or_else(|| if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) }),
             nullable: true,

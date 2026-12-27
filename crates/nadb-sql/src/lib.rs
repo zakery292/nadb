@@ -28,5 +28,6 @@ pub mod split;
 mod testkit;
 pub mod value;
 pub mod views;
+mod zone;
 
 pub use parser::{parse_script, ParseError, Parsed, Parser};

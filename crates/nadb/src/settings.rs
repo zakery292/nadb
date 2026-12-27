@@ -55,6 +55,18 @@ pub enum Change {
     ReadOnly { next: bool, on: bool },
 }
 
+/// Settings that would change answers, and do not: only their default is
+/// taken.
+const UNCHANGING: &[(&str, &str)] = &[
+    ("timestamp", "0"),
+    ("insert_id", "0"),
+    ("last_insert_id", "0"),
+    ("sql_select_limit", "18446744073709551615"),
+    ("auto_increment_increment", "1"),
+    ("auto_increment_offset", "1"),
+    ("sql_auto_is_null", "0"),
+];
+
 /// An error as the port answers it.
 pub type Refused = (u16, &'static str, String);
 
@@ -136,7 +148,8 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 name = n.to_string();
             }
         }
-        if !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "transaction_read_only" | "tx_read_only" | "next") {
+        let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
+        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "transaction_read_only" | "tx_read_only" | "next") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -158,6 +171,12 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 value(text).map_err(|e| (1231, "42000", format!("Variable '{}' can't be set: {}", shown, e)))?
             }
         };
+        if let Some((n, usual)) = unchanging {
+            if !default && v.to_text().as_deref() != Some(usual) {
+                return Err((1235, "42000", format!("SET {} is not supported yet", n)));
+            }
+            continue;
+        }
         let shown_value = v.to_text().unwrap_or_else(|| "NULL".into());
         if v.is_null() && !default {
             return Err(bad("NULL"));
@@ -303,6 +322,8 @@ mod tests {
         assert_eq!(set("SET sql_mode='ANSI_QUOTES'"), Err(1235));
         assert_eq!(set("SET sql_mode='bogus'"), Err(1231));
         assert_eq!(set("SET GLOBAL sql_mode=''"), Err(1235));
+        assert_eq!(set("SET timestamp=1767225600"), Err(1235));
+        assert_eq!(set("SET sql_select_limit=DEFAULT, timestamp=DEFAULT, unique_checks=0"), Ok(vec![]));
         assert_eq!(set("SET time_zone='+2:00'"), Ok(vec![TimeZone("+02:00".into(), 120)]));
         assert_eq!(set("/*!40103 SET TIME_ZONE=@v */"), Ok(vec![TimeZone("+00:00".into(), 0)]));
         assert_eq!(set("SET time_zone='Europe/Paris'"), Err(1298));
