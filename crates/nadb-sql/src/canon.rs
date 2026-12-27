@@ -76,7 +76,7 @@ pub fn canon(kind: &Kind, v: &Value, out: &mut Vec<u8>) {
             },
             _ => odd(v, out),
         },
-        Kind::Float { single } => {
+        Kind::Float { single, .. } => {
             let f = match v {
                 Value::Text(t) => t.trim().parse::<f64>().ok(),
                 other => other.as_f64(),
@@ -203,7 +203,7 @@ mod tests {
         // Values as mysqldump prints them: shortest text that reads back exactly.
         for t in ["0.30000000000000004", "123456789.12345679", "2.2250738585072014e-308", "0.1", "-9007199254740993.0", "1.0000000000000002"] {
             let want: f64 = t.parse().unwrap();
-            let v = crate::value::parse_number(t).unwrap().coerce(&Kind::Float { single: false }).unwrap();
+            let v = crate::value::parse_number(t).unwrap().coerce(&Kind::Float { single: false, unsigned: false }).unwrap();
             assert_eq!(v, Value::Float(want), "{} stored as {:?}", t, v);
         }
     }

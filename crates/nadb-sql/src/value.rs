@@ -70,8 +70,8 @@ impl TextMode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Int { bits: u8, unsigned: bool },
-    Dec { precision: u8, scale: u8 },
-    Float { single: bool },
+    Dec { precision: u8, scale: u8, unsigned: bool },
+    Float { single: bool, unsigned: bool },
     /// max_chars None = unbounded text types (bounded by bytes).
     Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members> },
     Bytes { max: Option<u64> },
@@ -146,9 +146,9 @@ impl Kind {
             Base::MediumInt => Kind::Int { bits: 24, unsigned: t.unsigned },
             Base::Int => Kind::Int { bits: 32, unsigned: t.unsigned },
             Base::BigInt => Kind::Int { bits: 64, unsigned: t.unsigned },
-            Base::Decimal => Kind::Dec { precision: a(0).unwrap_or(10).min(38) as u8, scale: a(1).unwrap_or(0).min(30) as u8 },
-            Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24) },
-            Base::Double => Kind::Float { single: false },
+            Base::Decimal => Kind::Dec { precision: a(0).unwrap_or(10).min(38) as u8, scale: a(1).unwrap_or(0).min(30) as u8, unsigned: t.unsigned },
+            Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24), unsigned: t.unsigned },
+            Base::Double => Kind::Float { single: false, unsigned: t.unsigned },
             Base::Bit => Kind::Bit { bits: a(0).unwrap_or(1).min(64) as u8 },
             Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None },
             Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None },
@@ -173,8 +173,8 @@ impl Kind {
     pub fn describe(&self) -> String {
         match self {
             Kind::Int { bits, unsigned } => format!("{}int{}", if *unsigned { "u" } else { "" }, bits),
-            Kind::Dec { precision, scale } => format!("decimal({},{})", precision, scale),
-            Kind::Float { single } => if *single { "float32".into() } else { "float64".into() },
+            Kind::Dec { precision, scale, .. } => format!("decimal({},{})", precision, scale),
+            Kind::Float { single, .. } => if *single { "float32".into() } else { "float64".into() },
             Kind::Text { members: Some(m), .. } => format!("choice of {}", m.len()),
             Kind::Text { mode, .. } => format!("text/{}", mode.name()),
             Kind::Bytes { .. } => "bytes".into(),
@@ -187,6 +187,13 @@ impl Kind {
             Kind::Bit { bits } => format!("bits{}", bits),
         }
     }
+}
+
+/// A text that is a floating-point number and nothing else; infinite when it
+/// is beyond the largest. (Rust's parser also takes "inf" and "nan".)
+pub fn float_text(t: &str) -> Option<f64> {
+    let t = t.trim();
+    t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')).then(|| t.parse().ok())?
 }
 
 pub fn parse_number(s: &str) -> Option<Value> {
@@ -274,7 +281,7 @@ impl Value {
                 }
             }
             Value::Float(v) => Some(*v),
-            Value::Text(t) => Some(parse_number(t).and_then(|v| v.as_f64()).unwrap_or(0.0)),
+            Value::Text(t) => Some(float_text(t).or_else(|| parse_number(t)?.as_f64()).unwrap_or(0.0).clamp(f64::MIN, f64::MAX)),
             Value::Json(t) => crate::jsonfn::as_number(t).as_f64(),
             _ => None,
         }
@@ -365,7 +372,7 @@ impl Value {
                 }
                 Ok(if unsigned { Value::UInt(v as u64) } else { Value::Int(v as i64) })
             }
-            Kind::Dec { precision, scale } => {
+            Kind::Dec { precision, scale, unsigned } => {
                 let (v, s) = match self {
                     Value::Dec(v, s) => (v, s),
                     Value::Int(v) => (v as i128, 0),
@@ -380,14 +387,26 @@ impl Value {
                     },
                     Value::Bytes(_) | Value::Json(_) | Value::Null => return Err("not a number".into()),
                 };
+                if *unsigned && v < 0 {
+                    return Err(format!("{} is out of range for {} unsigned", Value::Dec(v, s).to_text().unwrap_or_default(), kind.describe()));
+                }
                 let r = rescale(v, s, *scale);
                 if r.unsigned_abs() >= pow10(*precision as u32) as u128 {
                     return Err(format!("{} is out of range for {}", Value::Dec(r, *scale).to_text().unwrap(), kind.describe()));
                 }
                 Ok(Value::Dec(r, *scale))
             }
-            Kind::Float { single } => {
-                let f = self.as_f64().ok_or("not a number")?;
+            Kind::Float { single, unsigned } => {
+                // (Never stored: an infinity or NaN, which no client could
+                // read back, and 0 for a text that is no number.)
+                let f = match &self {
+                    Value::Text(t) => float_text(t).ok_or_else(|| format!("{:?} is not a floating-point number", t))?,
+                    v => v.as_f64().ok_or("not a number")?,
+                };
+                let most = if *single { f64::from(f32::MAX) } else { f64::MAX };
+                if !(f.abs() <= most) || *unsigned && f < 0.0 {
+                    return Err(format!("{:e} is out of range for {}{}", f, kind.describe(), if *unsigned { " unsigned" } else { "" }));
+                }
                 Ok(Value::Float(if *single { f as f32 as f64 } else { f }))
             }
             Kind::Text { max_chars, max_bytes, members, .. } => {
@@ -584,9 +603,8 @@ pub fn type_name(kind: &Kind) -> String {
             };
             if *unsigned { format!("{} unsigned", base) } else { base.to_string() }
         }
-        Kind::Dec { precision, scale } => format!("decimal({},{})", precision, scale),
-        Kind::Float { single: true } => "float".into(),
-        Kind::Float { single: false } => "double".into(),
+        Kind::Dec { precision, scale, unsigned } => format!("decimal({},{}){}", precision, scale, if *unsigned { " unsigned" } else { "" }),
+        Kind::Float { single, unsigned } => format!("{}{}", if *single { "float" } else { "double" }, if *unsigned { " unsigned" } else { "" }),
         Kind::Text { members: Some(m), .. } => format!("enum({})", m.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")),
         Kind::Text { max_chars: Some(n), .. } => format!("varchar({})", n),
         Kind::Text { max_bytes, .. } => match max_bytes {
@@ -773,12 +791,12 @@ mod tests {
         for w in ints.windows(2) {
             assert!(key(&Value::Int(w[0]), &ik) < key(&Value::Int(w[1]), &ik));
         }
-        let fk = Kind::Float { single: false };
+        let fk = Kind::Float { single: false, unsigned: false };
         let fl = [-1e300, -2.5, -0.0, 0.5, 3.0, 1e300];
         for w in fl.windows(2) {
             assert!(key(&Value::Float(w[0]), &fk) <= key(&Value::Float(w[1]), &fk), "{} {}", w[0], w[1]);
         }
-        let dk = Kind::Dec { precision: 10, scale: 2 };
+        let dk = Kind::Dec { precision: 10, scale: 2, unsigned: false };
         assert!(key(&Value::Dec(-150, 2), &dk) < key(&Value::Dec(-1, 2), &dk));
         assert!(key(&Value::Dec(-1, 2), &dk) < key(&Value::Dec(0, 2), &dk));
         let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None };
@@ -802,7 +820,7 @@ mod tests {
 
     #[test]
     fn coercion() {
-        let d = Kind::Dec { precision: 6, scale: 2 };
+        let d = Kind::Dec { precision: 6, scale: 2, unsigned: false };
         assert_eq!(Value::Text("1.005".into()).coerce(&d).unwrap(), Value::Dec(101, 2));
         assert_eq!(Value::Int(-3).coerce(&d).unwrap().to_text().unwrap(), "-3.00");
         assert!(Value::Int(10_000).coerce(&d).is_err());
@@ -817,5 +835,34 @@ mod tests {
     fn row_round_trip() {
         let vals = vec![Value::Int(-1), Value::Null, Value::Dec(12345, 2), Value::Text("héllo".into()), Value::Bytes(vec![0, 1]), Value::Float(2.5), Value::UInt(9)];
         assert_eq!(row_decode(&row_encode(&vals), vals.len()).unwrap(), vals);
+    }
+}
+
+#[cfg(test)]
+mod float_tests {
+    use super::*;
+
+    #[test]
+    fn a_float_column_takes_finite_numbers_only() {
+        let k = |single, unsigned| Kind::Float { single, unsigned };
+        let t = |x: &str| Value::Text(x.into());
+        let max = f64::from(f32::MAX);
+        for v in [Value::Float(max), Value::Float(-max), Value::Float(1e-60), t(" 12 "), t("+1.5"), t(".5"), t("5.")] {
+            assert!(v.clone().coerce(&k(true, false)).is_ok(), "{:?}", v);
+        }
+        for v in [Value::Float(3.4028235e38), Value::Float(-1e39), Value::Float(f64::NAN), t("1e39"), t("inf"), t("nan"), t(""), t("abc"), t("12abc"), t("0x10"), t("1e")] {
+            assert!(v.clone().coerce(&k(true, false)).is_err(), "{:?}", v);
+        }
+        assert!(Value::Float(f64::MAX).coerce(&k(false, false)).is_ok());
+        for v in [Value::Float(f64::INFINITY), Value::Float(f64::NEG_INFINITY), t("1e309"), t("-1e309")] {
+            assert!(v.clone().coerce(&k(false, false)).unwrap_err().contains("out of range"), "{:?}", v);
+        }
+        // More digits than a decimal holds: they were stored as 0.
+        assert_eq!(t(&"9".repeat(41)).coerce(&k(false, false)), Ok(Value::Float(1e41)));
+        assert!(Value::Int(-1).coerce(&k(false, true)).is_err());
+        assert!(Value::Float(-0.0).coerce(&k(false, true)).is_ok());
+        let d = Kind::Dec { precision: 10, scale: 2, unsigned: true };
+        assert!(Value::Dec(-1, 3).coerce(&d).is_err(), "-0.001 is refused before it rounds to 0");
+        assert!(Value::Int(1).coerce(&d).is_ok());
     }
 }

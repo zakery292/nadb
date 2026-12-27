@@ -644,7 +644,7 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
                 let len = read_lenenc(b, &mut i).ok_or_else(bad)? as usize;
                 let d = take(&mut i, len)?;
                 // DECIMAL/NEWDECIMAL arrive as text: keep them numbers.
-                if matches!(t, 0 | 246) && std::str::from_utf8(d).is_ok_and(|s| s.parse::<f64>().is_ok()) {
+                if matches!(t, 0 | 246) && std::str::from_utf8(d).is_ok_and(|s| nadb_sql::value::float_text(s).is_some()) {
                     String::from_utf8_lossy(d).into_owned()
                 } else if matches!(t, 249..=252) {
                     // BLOB parameters (a Buffer in mysql2) are bytes, even
@@ -662,7 +662,9 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
 
 fn fmt_float(f: f64) -> String {
     if !f.is_finite() {
-        "NULL".into()
+        // As a text that no column takes (it was NULL, silently), and that
+        // compares as the largest number.
+        if f.is_nan() { "'nan'".into() } else { format!("'{}1e999'", if f < 0.0 { "-" } else { "" }) }
     } else if f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{}", f as i64)
     } else {
@@ -770,6 +772,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("incorrect parameter count in the call to native function", 1582, "42000"),
         ("unknown collation: '", 1273, "HY000"),
         ("value is out of range in '", 1690, "22003"),
+        ("value found during parsing", 1367, "22007"),
     ] {
         if d.contains(text) {
             return (code, state);
@@ -821,6 +824,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("multiple primary key defined") => (1068, "42000"),
         _ if d.contains("invalid use of null value") => (1138, "22004"),
         _ if d.contains("needed in a foreign key constraint") => (1828, "HY000"),
+        _ if d.contains("is not a floating-point number") => (1265, "01000"),
+        _ if d.starts_with("column ") && d.ends_with("is not a number") => (1366, "HY000"),
         _ if d.contains("data truncated for column") || d.contains("is not one of the allowed values") => (1265, "01000"),
         _ if d.contains("referenced by a foreign key constraint") => (3730, "HY000"),
         _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
@@ -1091,6 +1096,29 @@ impl Conn {
         let Ok(toks) = nadb_sql::lexer::tokenize(sql) else { return Ok(None) };
         let word = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case(x));
         let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
+        let once = CALLS.iter().take(3).map(|c| c.0).collect::<Vec<_>>();
+        if (0..toks.len()).any(|i| once.iter().any(|c| word(i, c)) && sym(i + 1, "(")) {
+            if !runs_once(&toks, &once) {
+                return Err((1235, "42000", "GET_LOCK and RELEASE_LOCK are only supported yet in a SELECT, DO or SET that reads no table, outside CASE, AND, OR and WHERE".into()));
+            }
+            // Does the rest of the statement work? (A lock taken by one that
+            // then fails would stay.)
+            let dry = fill(sql, &toks, &CALLS.map(|c| c.0));
+            let texts = if word(0, "SET") { var_sets(&dry).into_iter().map(|v| put_vars(&v.1, &self.vars).unwrap_or(v.1)).collect() } else { vec![format!("SELECT {}", dry[toks[0].end..].trim_end_matches(';'))] };
+            for t in texts {
+                let t = if word(0, "SET") { format!("SELECT ({})", t) } else { t };
+                let r = nadb_sql::parse_script(&t).map_err(|e| e.to_string()).and_then(|mut s| match s.pop().map(|s| s.stmt) {
+                    Some(nadb_sql::ast::Stmt::Select(sel)) => {
+                        nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut local_ctx(), &self.session()).map(|_| ())
+                    }
+                    _ => Ok(()),
+                });
+                if let Err(e) = r {
+                    let (code, state) = error_code("statement", &e);
+                    return Err((code, state, e));
+                }
+            }
+        }
         let (mut out, mut at, mut i, mut depth) = (String::new(), 0, 0, 0i32);
         while i < toks.len() {
             let Some((name, op)) = CALLS.into_iter().find(|c| word(i, c.0) && sym(i + 1, "(")) else {
@@ -2333,6 +2361,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lock_call_that_may_be_skipped_is_refused() {
+        let names = ["GET_LOCK", "RELEASE_LOCK"];
+        let ok = |q: &str| runs_once(&nadb_sql::lexer::tokenize(q).unwrap(), &names);
+        for q in ["SELECT GET_LOCK('a', 1) AS ok", "SELECT IF(GET_LOCK('a', 0) = 1, 'y', 'n')", "DO RELEASE_LOCK('a')", "SELECT GET_LOCK('a', 0) FROM DUAL", "SET @a = GET_LOCK('a', 0)", "SELECT GET_LOCK(CONCAT('a', DATABASE()), 0), 2;", "SELECT (GET_LOCK('a', 0)) + 1"] {
+            assert!(ok(q), "{}", q);
+        }
+        for q in ["SELECT id, GET_LOCK('a', 0) FROM t", "SELECT GET_LOCK('a', 0) WHERE 0", "SELECT CASE WHEN 0 THEN GET_LOCK('a', 0) ELSE 1 END", "SELECT IF(0, GET_LOCK('a', 0), 1)", "SELECT 0 AND GET_LOCK('a', 0)", "SELECT 1 || GET_LOCK('a', 0)", "SELECT COALESCE(1, GET_LOCK('a', 0))", "INSERT INTO t VALUES (GET_LOCK('a', 0))", "SELECT (SELECT GET_LOCK('a', 0))", "SELECT GET_LOCK('a', 0) LIMIT 0", "SELECT ELT(1, 2, GET_LOCK('a', 0))"] {
+            assert!(!ok(q), "{}", q);
+        }
+        let q = "SELECT GET_LOCK(CONCAT('a', 'b'), 0), nosuch";
+        assert_eq!(fill(q, &nadb_sql::lexer::tokenize(q).unwrap(), &names), "SELECT 1, nosuch");
+    }
+
+    #[test]
     fn user_variables() {
         let vars: HashMap<String, String> = [("@a".into(), "(5)".into()), ("@b".into(), "'x'".into())].into();
         let put = |s: &str| put_vars(s, &vars);
@@ -2482,6 +2524,81 @@ mod tests {
 fn contains_ci(hay: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     !n.is_empty() && hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Do the calls of `names` run exactly once each, whatever the data? Asked
+/// with what is certain: a statement without a table or a condition, the call
+/// in no part that may be skipped (review of 3173d53: a lock was taken by a
+/// call in an untaken CASE branch, under WHERE 0, and by a failed statement).
+fn runs_once(toks: &[nadb_sql::lexer::Token], names: &[&str]) -> bool {
+    use nadb_sql::lexer::Tok;
+    let word = |i: usize| match toks.get(i).map(|t| &t.tok) {
+        Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    if !matches!(word(0).as_str(), "SELECT" | "DO" | "SET") {
+        return false;
+    }
+    // What each open bracket belongs to, and the argument we are in.
+    let mut open: Vec<(String, usize)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Sym("(") => {
+                let of = if i > 0 { word(i - 1) } else { String::new() };
+                open.push((if matches!(of.as_str(), "SELECT" | "DO") { String::new() } else { of }, 0));
+            }
+            Tok::Sym(")") => {
+                open.pop();
+            }
+            Tok::Sym(",") => {
+                if let Some(o) = open.last_mut() {
+                    o.1 += 1;
+                }
+            }
+            Tok::Sym("&&" | "||") => return false,
+            Tok::Word(_) => {
+                let w = word(i);
+                if w == "FROM" && word(i + 1) != "DUAL" {
+                    return false;
+                }
+                if matches!(w.as_str(), "WHERE" | "HAVING" | "LIMIT" | "UNION" | "GROUP" | "ORDER" | "CASE" | "AND" | "OR" | "XOR" | "IN" | "BETWEEN" | "EXISTS") || (i > 0 && w == "SELECT") {
+                    return false;
+                }
+                let call = names.contains(&w.as_str()) && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Sym("(")));
+                if call && !open.iter().all(|(f, arg)| f.is_empty() || (*arg == 0 && matches!(f.as_str(), "IF" | "IFNULL" | "COALESCE"))) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `sql` with 1 in place of each call of `names`.
+fn fill(sql: &str, toks: &[nadb_sql::lexer::Token], names: &[&str]) -> String {
+    use nadb_sql::lexer::Tok;
+    let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
+    let (mut out, mut at, mut i) = (String::new(), 0, 0);
+    while i < toks.len() {
+        if matches!(&toks[i].tok, Tok::Word(w) if names.iter().any(|n| w.eq_ignore_ascii_case(n))) && sym(i + 1, "(") {
+            let (mut j, mut d) = (i + 1, 0);
+            while j < toks.len() {
+                d += i32::from(sym(j, "(")) - i32::from(sym(j, ")"));
+                if d == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            let Some(end) = toks.get(j) else { break };
+            out.push_str(&sql[at..toks[i].start]);
+            out.push('1');
+            at = end.end;
+            i = j;
+        }
+        i += 1;
+    }
+    out + &sql[at..]
 }
 
 /// `sql` with the user variables that are set put in as literals. One that

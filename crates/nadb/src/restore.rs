@@ -542,6 +542,14 @@ fn retry_settles(e: &TableTally, ins: &nadb_sql::ast::Insert) -> bool {
     })
 }
 
+/// May a statement nadb does not run be answered with ok? Only where nothing
+/// is left undone: what a dump holds around its rows, and databases, which
+/// exist as soon as a table names them.
+pub fn passed_over(word: &str, text: &str) -> bool {
+    let second = text.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
+    matches!(word, "SET" | "LOCK" | "UNLOCK" | "FLUSH") || (word == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) || (word == "ALTER" && harmless(word, text))
+}
+
 /// Dump statements that change no data: session settings, table locks, the
 /// key toggles mysqldump wraps around each table's rows, and the database
 /// selection (the target database is named on the command line).
@@ -1223,5 +1231,20 @@ mod read_after_tests {
         let m = vec![crate::cluster::Member { id: 0, kind: nadb_core::NodeKind::Data, host: "127.0.0.1".into(), peer_port: 1, client_port: port }];
         let r = read_after(&m, "CHECKSUM d.t a", std::time::Duration::from_secs(20), 9).expect("answer after the busy ones");
         assert_eq!(field(&r, "sum"), Some("00000000000000ab"));
+    }
+}
+
+#[cfg(test)]
+mod passed_over_tests {
+    use super::passed_over;
+
+    #[test]
+    fn a_statement_not_run_is_not_ok() {
+        for (w, t) in [("SET", "SET x = 1"), ("CREATE", "create database a"), ("ALTER", "ALTER TABLE t DISABLE KEYS"), ("UNLOCK", "UNLOCK TABLES")] {
+            assert!(passed_over(w, t), "{}", t);
+        }
+        for (w, t) in [("TRUNCATE", "TRUNCATE TABLE a"), ("DROP", "DROP DATABASE a"), ("RENAME", "RENAME TABLE a TO b"), ("CREATE", "CREATE VIEW v AS SELECT 1"), ("ALTER", "ALTER TABLE t ALTER c SET DEFAULT 1"), ("WITH", "WITH a AS (SELECT 1) SELECT * FROM a")] {
+            assert!(!passed_over(w, t), "{}", t);
+        }
     }
 }

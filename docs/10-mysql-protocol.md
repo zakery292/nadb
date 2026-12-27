@@ -93,8 +93,10 @@ with unknown outcome): the total was exact both times.
 `GET_LOCK` and its kin are kept in the Peacekeeper's memory and belong to the
 connection, as in MySQL: names without case, taken several times, waited for
 (a circle of waiters is 3058), given back when the connection ends. The calls
-in a statement are made once, before it runs, so their arguments cannot name
-columns. When the Peacekeeper changes, the locks are gone: a connection that
+in a statement are made once, before it runs, so `GET_LOCK` and `RELEASE_LOCK`
+are refused (1235) wherever that could differ from MySQL: in a statement that
+reads a table, and in a part that may be skipped (`CASE`, `AND`, `OR`, `WHERE`).
+A statement that does not work takes no lock. When the Peacekeeper changes, the locks are gone: a connection that
 held one gets 1053 at its next statement and is closed, and the new
 Peacekeeper gives the lock to the next who asks (measured: 0.5 to 0.8 s after
 a kill). As with any lock that is not checked at the write itself, the old

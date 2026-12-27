@@ -704,9 +704,9 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
 /// known to be a number.
 fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     const INT: Kind = Kind::Int { bits: 64, unsigned: false };
-    const FLOAT: Kind = Kind::Float { single: false };
+    const FLOAT: Kind = Kind::Float { single: false, unsigned: false };
     let of = |e: &Expr| num_kind(e, sources);
-    let dec = |scale: u8| Kind::Dec { precision: 38, scale: scale.min(30) };
+    let dec = |scale: u8| Kind::Dec { precision: 38, scale: scale.min(30), unsigned: false };
     let scale = |k: &Kind| if let Kind::Dec { scale, .. } = k { *scale } else { 0 };
     // Together: a float, else a decimal of the most digits, else an integer.
     let all = |es: &[&Expr]| -> Option<Kind> {
@@ -3018,8 +3018,8 @@ fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>) -> Kind {
     match vals.into_iter().find(|v| !v.is_null()) {
         Some(Value::Int(_)) => Kind::Int { bits: 64, unsigned: false },
         Some(Value::UInt(_)) => Kind::Int { bits: 64, unsigned: true },
-        Some(Value::Dec(_, sc)) => Kind::Dec { precision: 38, scale: *sc },
-        Some(Value::Float(_)) => Kind::Float { single: false },
+        Some(Value::Dec(_, sc)) => Kind::Dec { precision: 38, scale: *sc, unsigned: false },
+        Some(Value::Float(_)) => Kind::Float { single: false, unsigned: false },
         Some(Value::Bytes(_)) => Kind::Bytes { max: None },
         _ => text,
     }
@@ -3420,7 +3420,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             groups.push((vec![None; sources.len()], how.states()?));
         }
         for (row, states) in groups {
-            let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect();
+            let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect::<Result<_, _>>()?;
             let look = |q: Option<&str>, n: &str| -> Option<Value> {
                 if q == Some("\u{1}agg") {
                     return n.parse::<usize>().ok().and_then(|i| done.get(i).cloned());
@@ -3787,7 +3787,21 @@ impl AggState {
         Ok(())
     }
 
-    fn finish(self) -> Value {
+    fn finish(self) -> Result<Value, String> {
+        let what = match &self {
+            AggState::Sum { avg: true, .. } => "avg",
+            AggState::Var { root: true, .. } => "std",
+            AggState::Var { .. } => "variance",
+            _ => "sum",
+        };
+        match self.value() {
+            // (Answered as NULL, it would look like no rows.)
+            Value::Float(f) if !f.is_finite() => Err(format!("DOUBLE value is out of range in '{}()'", what)),
+            v => Ok(v),
+        }
+    }
+
+    fn value(self) -> Value {
         match self {
             AggState::Sum { acc, float: Some(mut f), n, avg, .. } => {
                 if let Some(a) = acc {
@@ -3810,7 +3824,10 @@ impl AggState {
                 if div == 0 {
                     Value::Null
                 } else {
-                    let var = (m2 / div as f64).max(0.0);
+                    let var = m2 / div as f64;
+                    // (Rounding may leave a little below 0; an overflow, which
+                    // may be minus infinity, must stay one.)
+                    let var = if var.is_finite() { var.max(0.0) } else { f64::NAN };
                     Value::Float(if root { var.sqrt() } else { var })
                 }
             }
@@ -6009,6 +6026,12 @@ mod tests {
             assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want.to_string()]], "{}", e);
         }
         assert!(q_err(&db, "SELECT EXP(1000)").contains("out of range"));
+        for a in ["SUM(x)", "AVG(x)", "STDDEV(x)", "VAR_POP(x)"] {
+            let e = q_err(&db, &format!("SELECT {} FROM (SELECT 1.5e308 x UNION ALL SELECT 1.5e308 UNION ALL SELECT {}) o", a, if a.len() == 6 { "1" } else { "-1.5e308" }));
+            assert!(e.contains("DOUBLE value is out of range in"), "{}: {}", a, e);
+        }
+        assert!(crate::parse_script("SELECT 1e309").is_err());
+        assert_eq!(q(&db, "SELECT '1e309' + 0 = 1.7976931348623157e308"), vec![vec!["1"]]);
         assert!(q_err(&db, "SELECT POW(-8, 1/3)").contains("out of range"));
         assert!(q_err(&db, "SELECT RAND(3)").contains("not supported"));
 

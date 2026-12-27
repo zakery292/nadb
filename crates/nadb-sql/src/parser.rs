@@ -1290,6 +1290,7 @@ impl<'a> Parser<'a> {
             self.eat_sym("+");
         }
         Ok(match self.bump() {
+            Tok::Num(n) if n.parse::<f64>().is_ok_and(f64::is_infinite) => return self.err(&format!("Illegal double '{}' value found during parsing", n)),
             Tok::Num(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
             Tok::Str(s) if !neg => Lit::Str(s),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,

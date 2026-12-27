@@ -537,7 +537,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut vals = Vec::with_capacity(new.columns.len());
         for (j, c) in new.columns.iter().enumerate() {
             let v = match from[j] {
-                Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("Data truncated for column '{}': {}", c.name, e))?,
+                Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e))?,
                 Some(_) => Value::Null,
                 None if c.generated.is_some() => Value::Null,
                 None => {

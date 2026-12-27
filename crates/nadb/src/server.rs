@@ -495,7 +495,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     Ok(Some(stmt)) => match stmt {
                         Stmt::Other(w) => {
-                            let _ = reply.send(format!("{{\"ok\":true,\"ignored\":\"{}\"}}", esc(&w)));
+                            // (Only what changes nothing may be passed over:
+                            // TRUNCATE and DROP DATABASE answered ok here.)
+                            let _ = reply.send(if crate::restore::passed_over(&w, &text) {
+                                format!("{{\"ok\":true,\"ignored\":\"{}\"}}", esc(&w))
+                            } else {
+                                format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{} is not supported yet: nothing was done\"}}", esc(&w))
+                            });
                         }
                         stmt => {
                             if node.role() != Role::Leader {
@@ -2732,7 +2738,7 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
         // A FLOAT column holds a 32-bit value: show the fewest digits that
         // read back as the same 32-bit value, as MySQL does (407.7, not
         // 407.70001220703125, the same stored number printed as a double).
-        Value::Float(f) if f.is_finite() && matches!(kind, Kind::Float { single: true }) => format!("{}", *f as f32),
+        Value::Float(f) if f.is_finite() && matches!(kind, Kind::Float { single: true, .. }) => format!("{}", *f as f32),
         Value::Float(f) if f.is_finite() => format!("{}", f),
         Value::Float(_) => "null".into(),
         Value::Bytes(b) => match std::str::from_utf8(b) {
@@ -2785,8 +2791,8 @@ mod display_tests {
 
     #[test]
     fn single_floats_show_as_mysql_shows_them() {
-        let single = Kind::Float { single: true };
-        let double = Kind::Float { single: false };
+        let single = Kind::Float { single: true, unsigned: false };
+        let double = Kind::Float { single: false, unsigned: false };
         let stored = Value::Float(407.7f32 as f64);
         assert_eq!(value_json(&stored, &single), "407.7");
         assert_eq!(value_json(&Value::Float(54.2f32 as f64), &single), "54.2");

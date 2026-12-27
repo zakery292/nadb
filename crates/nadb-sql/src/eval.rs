@@ -752,9 +752,9 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
     Some(match head.split_whitespace().next().unwrap_or("") {
         "signed" | "int" | "integer" => Kind::Int { bits: 64, unsigned: false },
         "unsigned" => Kind::Int { bits: 64, unsigned: true },
-        "decimal" | "dec" => Kind::Dec { precision: arg(0).unwrap_or(10).clamp(1, 38), scale: arg(1).unwrap_or(0).min(30) },
-        "double" | "real" => Kind::Float { single: false },
-        "float" => Kind::Float { single: true },
+        "decimal" | "dec" => Kind::Dec { precision: arg(0).unwrap_or(10).clamp(1, 38), scale: arg(1).unwrap_or(0).min(30), unsigned: false },
+        "double" | "real" => Kind::Float { single: false, unsigned: false },
+        "float" => Kind::Float { single: true, unsigned: false },
         "date" => Kind::Date,
         "datetime" => Kind::DateTime { fsp },
         "time" => Kind::Time { fsp },
@@ -780,7 +780,14 @@ pub(crate) fn leading_number(t: &str) -> Value {
         let d = digits(n + 1 + sign);
         n += if d > 0 { 1 + sign + d } else { 0 };
     }
-    parse_number(t[..n].trim_end_matches('.').trim_start_matches('+')).unwrap_or(Value::Int(0))
+    let t = &t[..n];
+    match parse_number(t.trim_end_matches('.').trim_start_matches('+')) {
+        // (A text beyond the largest DOUBLE counts as the largest.)
+        Some(Value::Float(f)) => Value::Float(f.clamp(f64::MIN, f64::MAX)),
+        Some(v) => v,
+        // (More digits than a decimal holds.)
+        None => crate::value::float_text(t).map_or(Value::Int(0), |f| Value::Float(f.clamp(f64::MIN, f64::MAX))),
+    }
 }
 
 pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
@@ -826,7 +833,7 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
                 Value::Int(if i > i64::MAX as i128 { i.min(u64::MAX as i128) as u64 as i64 } else { i.max(i64::MIN as i128) as i64 })
             }
         }
-        Kind::Dec { precision, scale } => {
+        Kind::Dec { precision, scale, .. } => {
             let v = number(v);
             let low = v.as_f64().is_some_and(|f| f < 0.0);
             match v.coerce(&kind) {
@@ -835,7 +842,11 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
                 Err(_) => Value::Dec((10i128.pow(u32::from(precision)) - 1) * if low { -1 } else { 1 }, scale),
             }
         }
-        Kind::Float { .. } => number(v).coerce(&kind)?,
+        Kind::Float { .. } => {
+            let v = number(v);
+            let shown = v.to_text().unwrap_or_default();
+            v.coerce(&kind).map_err(|_| format!("DOUBLE value is out of range in 'cast({} as {})'", shown, ty))?
+        }
         Kind::Year => {
             let y = match &v {
                 Value::Text(t) if t.contains('-') => crate::dates::cast_date(&v, None).to_text().and_then(|t| t[..4].parse().ok()).unwrap_or(0),
