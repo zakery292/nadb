@@ -1554,7 +1554,7 @@ mod tests {
         assert_eq!(r("SELECT 1 FROM emp WHERE id = 1 AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_NAME = 'emp')"), vec!["1"]);
         // The first members' types hold (review of 843ec6e).
         let e = fails("WITH RECURSIVE c (n) AS (SELECT CAST('a' AS CHAR(1)) UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE LENGTH(n) < 3) SELECT n FROM c");
-        assert!(e.contains("Data too long for column 'n'"), "{}", e);
+assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         let e = fails("WITH RECURSIVE c (n) AS (SELECT CAST(1 AS SIGNED) UNION ALL SELECT n + 10000000000000000000 FROM c WHERE n = 1) SELECT n FROM c");
         assert!(e.contains("Out of range value for column 'n'"), "{}", e);
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 'a' UNION ALL SELECT 'long' UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE n = 'a') SELECT n FROM c"), vec!["a", "long", "ab"]);

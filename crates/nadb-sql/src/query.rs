@@ -693,6 +693,8 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         return Some(Kind::Json);
     }
     match e {
+        // LONGTEXT, as MySQL (P170: it was VAR_STRING).
+        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }),
         Expr::Func(n, a) if n == "json_value" => match a.get(2) {
             Some(Expr::Lit(Lit::Str(ty))) => crate::eval::cast_kind(ty),
             _ => None,
@@ -3572,7 +3574,14 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     };
     // The widest of the first members (review of 06912ca: 'a' UNION ALL
     // 'long' is 4 wide); one of unknown width leaves it unknown.
-    let width: Vec<Option<usize>> = std::iter::once(&head).chain(head.union.iter().map(|(_, m)| m)).map(width_of).reduce(|a, b| a.into_iter().zip(b).map(|(x, y)| x.zip(y).map(|(x, y)| x.max(y))).collect()).unwrap_or_else(|| vec![None; n]);
+    let mut width: Vec<Option<usize>> = std::iter::once(&head).chain(head.union.iter().map(|(_, m)| m)).map(width_of).reduce(|a, b| a.into_iter().zip(b).map(|(x, y)| x.zip(y).map(|(x, y)| x.max(y))).collect()).unwrap_or_else(|| vec![None; n]);
+    // A text column of known width is a VARCHAR of it (P170: it was sent
+    // as a BLOB); its rows are checked against it below.
+    for (c, w) in first.columns.iter_mut().zip(width.iter_mut()) {
+        if let (None, Some(n @ 1..)) = (&c.kind, *w) {
+            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None });
+        }
+    }
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
     let charge = first.charge.take().unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
@@ -3597,19 +3606,21 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             if r.columns.len() != n {
                 return Err("The used SELECT statements have a different number of columns".into());
             }
-            for mut row in r.rows {
+            // (Rows are counted in the round, as MySQL: the first row a
+            // recursive member gives is row 1.)
+            for (at, mut row) in r.rows.into_iter().enumerate() {
                 // Into the first members' column types, as MySQL (strict:
                 // a CHAR(1) column refuses 'ab', 1406).
                 // (A computed column too: 1 then n + 0.5 is 1, 2, 3, as MySQL.)
                 for (((v, c), w), d) in row.iter_mut().zip(&first.columns).zip(&width).zip(&defs) {
                     if let (Some(w), Value::Text(t)) = (w, &*v) {
                         if t.chars().count() > *w {
-                            return Err(format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1));
+                            return Err(format!("Data too long for column '{}' at row {}", c.name, at + 1));
                         }
                     }
                     {
                         let k = &d.kind;
-                        *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row {}", c.name, rows.len() + 1) } else if e.contains("too long") { format!("Data too long for column '{}' at row {}", c.name, rows.len() + 1) } else { format!("column {}: {}", c.name, e) })?;
+                        *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row {}", c.name, at + 1) } else if e.contains("too long") { format!("Data too long for column '{}' at row {}", c.name, at + 1) } else { format!("column {}: {}", c.name, e) })?;
                     }
                 }
                 if distinct && !seen.insert(distinct_key_in(&row, &modes)) {
