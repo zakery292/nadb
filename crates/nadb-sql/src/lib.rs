@@ -10,6 +10,7 @@ pub mod fk;
 pub mod alter;
 pub mod dates;
 pub mod fsum;
+pub mod hashfn;
 pub mod infoschema;
 pub mod json;
 pub mod jsonfn;

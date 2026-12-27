@@ -68,7 +68,7 @@ by counting what the reference application's code uses.
 | ⬜ M3.1 | `INSERT ... SELECT`, `CREATE TABLE ... AS`, `INSERT ... AS new ON DUPLICATE KEY` |
 | ⬜ M3.2 | `WITH`, `WITH RECURSIVE` |
 | ⬜ M3.3 | `RIGHT JOIN`, `REGEXP`, `WITH ROLLUP`, `EXCEPT` / `INTERSECT` |
-| ⬜ M3.4 | Functions: `MOD`, `POW`, `SQRT`, `SIGN`, `TRUNCATE`, `RAND`, `FIELD`, `ELT`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `FORMAT`, `MD5`, `SHA2`, `STDDEV` |
+| ✅ M3.4 | Functions: `MOD`, `POW`/`POWER`, `SQRT`, `SIGN`, `TRUNCATE`, `RAND()` (a seed is refused), `FIELD`, `ELT`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `FORMAT` (en_US), `MD5`, `SHA1`, `SHA2`, `TO_BASE64`/`FROM_BASE64`, `CONV`/`BIN`/`OCT`, `EXP`/`LN`/`LOG*`/`PI`; aggregates `STD`/`STDDEV`/`VARIANCE` + `_POP`/`_SAMP` (merged across threads) |
 | ⬜ M3.5 | Schema: `TRUNCATE`, `RENAME TABLE`, `DROP DATABASE`, `ALTER ... SET DEFAULT`, `ALTER` of tables over 1 M rows |
 | ⬜ M3.6 | `EXPLAIN`, `SHOW TABLE STATUS`, `SHOW PROCESSLIST` |
 | ⏸ M3.7 | `PARTITION BY`, `JSON_TABLE`, triggers, procedures: until something needs them |

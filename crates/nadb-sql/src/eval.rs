@@ -1016,6 +1016,80 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
         }
         "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
+        "mod" => arith("mod", arg(0), arg(1))?,
+        "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "sign" | "truncate" | "rand" => math_func(name, &a, ctx)?,
+        "field" => {
+            // 1-based position of the first argument among the rest; 0 if absent or NULL.
+            let x = arg(0);
+            if x.is_null() {
+                return Ok(Value::Int(0));
+            }
+            let numbers = a.iter().all(|v| v.is_null() || is_numeric(v));
+            let pos = a.iter().skip(1).position(|v| {
+                !v.is_null()
+                    && if numbers {
+                        compare(v, &x) == Some(Ordering::Equal)
+                    } else {
+                        crate::value::fold(&v.to_text().unwrap_or_default()) == crate::value::fold(&x.to_text().unwrap_or_default())
+                    }
+            });
+            Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
+        }
+        "elt" => match arg(0).as_i128() {
+            Some(n) if n >= 1 && (n as usize) < a.len() => a[n as usize].clone(),
+            _ => Value::Null,
+        },
+        "find_in_set" => match (arg(0).to_text(), arg(1).to_text()) {
+            (Some(x), Some(list)) => {
+                if x.contains(',') {
+                    Value::Int(0)
+                } else {
+                    let fx = crate::value::fold(&x);
+                    Value::Int(list.split(',').position(|e| crate::value::fold(e) == fx).map(|p| p as i64 + 1).unwrap_or(0))
+                }
+            }
+            _ => Value::Null,
+        },
+        "substring_index" => match (arg(0).to_text(), arg(1).to_text(), arg(2).as_i128()) {
+            (Some(t), Some(d), Some(n)) => Value::Text(substring_index(&t, &d, n)),
+            _ => Value::Null,
+        },
+        "format" => {
+            if a.len() > 2 {
+                match arg(2).to_text() {
+                    Some(l) if l.eq_ignore_ascii_case("en_US") => {}
+                    None => {}
+                    Some(l) => return Err(format!("FORMAT with locale '{}' is not supported yet (only en_US)", l)),
+                }
+            }
+            match (arg(0), arg(1).as_i128()) {
+                (Value::Null, _) | (_, None) => Value::Null,
+                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8)),
+            }
+        }
+        "md5" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::hex(&crate::hashfn::md5(&b)))).unwrap_or(Value::Null),
+        "sha1" | "sha" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::hex(&crate::hashfn::sha1(&b)))).unwrap_or(Value::Null),
+        "sha2" => match (raw(&arg(0)), arg(1).as_i128()) {
+            (Some(b), Some(len)) => crate::hashfn::sha2(&b, len).map(|h| Value::Text(crate::hashfn::hex(&h))).unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "to_base64" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::to_base64(&b))).unwrap_or(Value::Null),
+        "from_base64" => arg(0).to_text().and_then(|t| crate::hashfn::from_base64(&t)).map(Value::Bytes).unwrap_or(Value::Null),
+        "conv" => match (arg(0).to_text(), arg(1).as_i128(), arg(2).as_i128()) {
+            (Some(n), Some(from), Some(to)) => conv(&n, from, to).map(Value::Text).unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        "bin" | "oct" => {
+            let to = if name == "bin" { 2 } else { 8 };
+            match arg(0) {
+                Value::Null => Value::Null,
+                v => {
+                    // The integer part of the number, as MySQL: BIN(5.7) = '101'.
+                    let n = v.as_i128().or_else(|| as_float(&v).map(|f| f.trunc() as i128)).unwrap_or(0);
+                    Value::Text(to_base(n as i64 as u64, to))
+                }
+            }
+        }
         other => return Err(format!("function {}() is not supported yet", other)),
     })
 }
@@ -1213,4 +1287,188 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
         }
         _ => unreachable!(),
     })
+}
+
+/// The bytes a hash or base64 function works on: a binary value as it is, anything else as its text.
+fn raw(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Null => None,
+        Value::Bytes(b) => Some(b.clone()),
+        v => v.to_text().map(String::into_bytes),
+    }
+}
+
+/// POW, EXP, SQRT, LN, LOG, LOG2, LOG10, PI, SIGN, TRUNCATE and RAND as MySQL
+/// works them out: logs of zero or less and square roots of negatives are
+/// NULL; a result too large for a DOUBLE is an error, never infinity.
+fn math_func(name: &str, a: &[Value], ctx: &mut Ctx) -> Result<Value, String> {
+    let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
+    let f = |i: usize| as_float(&arg(i));
+    if name != "pi" && name != "rand" && a.iter().any(|v| v.is_null()) {
+        return Ok(Value::Null);
+    }
+    let finite = |r: f64, what: &str| -> Result<Value, String> {
+        if r.is_finite() {
+            Ok(Value::Float(r))
+        } else {
+            Err(format!("DOUBLE value is out of range in '{}'", what))
+        }
+    };
+    let positive = |x: Option<f64>| x.filter(|v| *v > 0.0);
+    Ok(match name {
+        "pi" => Value::Float(std::f64::consts::PI),
+        "rand" => {
+            if !a.is_empty() {
+                // MySQL's seeded sequence carries on from row to row in one
+                // statement; one value per call would differ, so refuse it.
+                return Err("RAND(N) with a seed is not supported yet; use RAND()".into());
+            }
+            Value::Float((ctx.next() >> 11) as f64 / (1u64 << 53) as f64)
+        }
+        "pow" | "power" => {
+            let (x, y) = (f(0).unwrap_or(0.0), f(1).unwrap_or(0.0));
+            // NaN (a negative to a fraction) is refused too, as MySQL.
+            return finite(x.powf(y), &format!("pow({},{})", x, y));
+        }
+        "exp" => {
+            let x = f(0).unwrap_or(0.0);
+            return finite(x.exp(), &format!("exp({})", x));
+        }
+        "sqrt" => match f(0) {
+            Some(x) if x >= 0.0 => Value::Float(x.sqrt()),
+            _ => Value::Null,
+        },
+        "ln" => positive(f(0)).map(|x| Value::Float(x.ln())).unwrap_or(Value::Null),
+        "log2" => positive(f(0)).map(|x| Value::Float(x.log2())).unwrap_or(Value::Null),
+        "log10" => positive(f(0)).map(|x| Value::Float(x.log10())).unwrap_or(Value::Null),
+        "log" if a.len() >= 2 => match (positive(f(0)), positive(f(1))) {
+            (Some(b), Some(x)) if b != 1.0 => Value::Float(x.ln() / b.ln()),
+            _ => Value::Null,
+        },
+        "log" => positive(f(0)).map(|x| Value::Float(x.ln())).unwrap_or(Value::Null),
+        "sign" => match exact(&arg(0)) {
+            Some((v, _)) => Value::Int(v.signum() as i64),
+            None => Value::Int(f(0).map(|x| if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }).unwrap_or(0)),
+        },
+        "truncate" => {
+            let d = arg(1).as_i128().unwrap_or(0).clamp(-38, 30) as i32;
+            match (exact(&arg(0)), arg(0)) {
+                (Some((v, s)), was) => {
+                    let whole = matches!(was, Value::Int(_) | Value::UInt(_));
+                    if d >= 0 {
+                        if whole || i32::from(s) <= d {
+                            return Ok(was);
+                        }
+                        // Toward zero: integer division drops the digits.
+                        Value::Dec(v / 10i128.pow((s as i32 - d) as u32), d as u8)
+                    } else {
+                        let drop = s as i32 - d;
+                        let t = if drop > 38 { 0 } else { v / 10i128.pow(drop as u32) * 10i128.pow((-d) as u32) };
+                        match (whole, i64::try_from(t)) {
+                            (true, Ok(i)) if matches!(was, Value::Int(_)) => Value::Int(i),
+                            (true, Ok(i)) => Value::UInt(i as u64),
+                            _ => Value::Dec(t, 0),
+                        }
+                    }
+                }
+                (None, _) => {
+                    let x = f(0).unwrap_or(0.0);
+                    let m = 10f64.powi(d.abs());
+                    Value::Float(if d >= 0 { (x * m).trunc() / m } else { (x / m).trunc() * m })
+                }
+            }
+        }
+        _ => unreachable!("math_func({})", name),
+    })
+}
+
+/// SUBSTRING_INDEX(t, delim, n): before the n-th delimiter from the left, or
+/// (n < 0) after the n-th from the right. The delimiter matches exactly.
+fn substring_index(t: &str, d: &str, n: i128) -> String {
+    if d.is_empty() || n == 0 {
+        return String::new();
+    }
+    if n > 0 {
+        let mut at = 0;
+        for _ in 0..n {
+            match t[at..].find(d) {
+                Some(p) => at += p + d.len(),
+                None => return t.to_string(),
+            }
+        }
+        t[..at - d.len()].to_string()
+    } else {
+        let mut end = t.len();
+        for _ in 0..(-n) {
+            match t[..end].rfind(d) {
+                Some(p) => end = p,
+                None => return t.to_string(),
+            }
+        }
+        t[end + d.len()..].to_string()
+    }
+}
+
+/// FORMAT(x, d): rounded to d places (half away from zero, as ROUND for
+/// exact numbers), thousands separated by commas.
+fn format_number(x: &Value, d: u8) -> String {
+    let fixed = match exact(x) {
+        Some((v, s)) => {
+            let r = crate::value::rescale(v, s, d);
+            let neg = r < 0;
+            let digits = r.unsigned_abs().to_string();
+            let digits = if digits.len() <= d as usize { format!("{}{}", "0".repeat(d as usize + 1 - digits.len()), digits) } else { digits };
+            let (int, frac) = digits.split_at(digits.len() - d as usize);
+            format!("{}{}{}{}", if neg { "-" } else { "" }, int, if d > 0 { "." } else { "" }, frac)
+        }
+        None => format!("{:.*}", d as usize, as_float(x).unwrap_or(0.0)),
+    };
+    let (sign, rest) = fixed.strip_prefix('-').map(|r| ("-", r)).unwrap_or(("", fixed.as_str()));
+    let (int, frac) = rest.split_once('.').map(|(i, f)| (i, Some(f))).unwrap_or((rest, None));
+    let mut grouped = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    match frac {
+        Some(f) => format!("{}{}.{}", sign, grouped, f),
+        None => format!("{}{}", sign, grouped),
+    }
+}
+
+fn to_base(mut n: u64, base: u32) -> String {
+    if n == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(std::char::from_digit((n % base as u64) as u32, base).unwrap().to_ascii_uppercase());
+        n /= base as u64;
+    }
+    out.iter().rev().collect()
+}
+
+/// CONV(n, from, to): bases 2 to 36. A negative base means signed, as in
+/// MySQL; parsing stops at the first character that is not a digit of the base.
+fn conv(n: &str, from: i128, to: i128) -> Option<String> {
+    let (fb, tb) = (from.unsigned_abs(), to.unsigned_abs());
+    if !(2..=36).contains(&fb) || !(2..=36).contains(&tb) {
+        return None;
+    }
+    let t = n.trim();
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    let mut v: u64 = 0;
+    for c in digits.chars() {
+        match c.to_digit(fb as u32) {
+            Some(d) => v = v.wrapping_mul(fb as u64).wrapping_add(d as u64),
+            None => break,
+        }
+    }
+    let v = if neg { v.wrapping_neg() } else { v };
+    Some(if to < 0 && (v as i64) < 0 { format!("-{}", to_base((v as i64).unsigned_abs(), tb as u32)) } else { to_base(v, tb as u32) })
 }

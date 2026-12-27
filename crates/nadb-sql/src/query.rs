@@ -379,7 +379,7 @@ fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "std", "stddev", "variance"];
+const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "std", "stddev", "variance", "stddev_pop", "stddev_samp", "var_pop", "var_samp"];
 
 fn is_agg(e: &Expr) -> bool {
     matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
@@ -782,6 +782,17 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
             ("if", [_, x, y]) => all(&[x, y]),
             ("nullif", [x, _]) => of(x),
+            ("mod", [x, y]) => of(&Expr::Binary("mod".into(), Box::new(x.clone()), Box::new(y.clone()))),
+            ("pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "rand", _) => Some(FLOAT),
+            ("std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp", _) => Some(FLOAT),
+            ("sign" | "field" | "find_in_set", _) => Some(INT),
+            ("truncate", [x]) => part(x),
+            ("truncate", [x, d]) => match (part(x)?, d) {
+                (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
+                (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
+                (Kind::Dec { .. }, _) => None,
+                (k, _) => Some(k),
+            },
             ("round", [x]) => part(x).map(|k| if matches!(k, Kind::Dec { .. }) { dec(0) } else { k }),
             ("round", [x, d]) => match (part(x)?, d) {
                 (Kind::Dec { .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0))),
@@ -928,7 +939,8 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
             a.iter()
                 .enumerate()
                 .map(|(i, x)| match n.as_str() {
-                    "sum" | "avg" | "abs" | "round" | "floor" | "ceil" | "ceiling" => num(x),
+                    "sum" | "avg" | "abs" | "round" | "floor" | "ceil" | "ceiling" | "mod" | "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "sign" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => num(x),
+                    "truncate" if i == 0 => num(x),
                     "if" if i == 0 => num(x),
                     crate::eval::ENUM_NUMBER | crate::eval::SET_NUMBER => x.clone(),
                     _ => on(x),
@@ -3536,6 +3548,9 @@ enum AggState {
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
     Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, desc: Vec<bool>, sep: String },
+    /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
+    /// mean, sum of squared differences; parts merge with Chan's formula).
+    Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
 }
 
 /// GROUP_CONCAT's arguments: the values, the ORDER BY keys (with DESC),
@@ -3614,6 +3629,13 @@ impl AggState {
                 let (_, order, sep) = concat_args(args);
                 AggState::Concat { parts: Vec::new(), distinct: set(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
             }
+            "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
+                if distinct {
+                    // MySQL accepts no DISTINCT here either.
+                    return Err(format!("You have an error in your SQL syntax: {}(DISTINCT ...) is not allowed", name.to_uppercase()));
+                }
+                AggState::Var { n: 0, mean: 0.0, m2: 0.0, sample: name.ends_with("_samp"), root: name.starts_with("std") }
+            }
             other => return Err(format!("aggregate {} is not supported yet", other.to_uppercase())),
         })
     }
@@ -3680,6 +3702,11 @@ impl AggState {
                 charge.add((v.len() + name.as_ref().map_or(0, |n| n.len())) * 2 + 64)?;
                 parts.push((name, v));
             }
+            AggState::Var { .. } => {
+                if let Some(v) = vals.first().filter(|v| !v.is_null()) {
+                    self.take(v, at, charge)?;
+                }
+            }
             AggState::Concat { parts, distinct, .. } => {
                 if !any_null && first_seen(distinct)? {
                     let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
@@ -3705,6 +3732,13 @@ impl AggState {
                 if best.as_ref().map_or(true, |b| compare(v, b) == Some(better)) {
                     (*best, *from) = (Some(v.clone()), at);
                 }
+            }
+            AggState::Var { n, mean, m2, .. } => {
+                let x = crate::eval::as_float(v).unwrap_or(0.0);
+                *n += 1;
+                let d = x - *mean;
+                *mean += d / *n as f64;
+                *m2 += d * (x - *mean);
             }
             AggState::Concat { .. } | AggState::Json { .. } => {}
         }
@@ -3739,6 +3773,15 @@ impl AggState {
                 }
             }
             (AggState::MinMax { .. }, AggState::MinMax { .. }) => {}
+            (AggState::Var { n, mean, m2, .. }, AggState::Var { n: m, mean: mb, m2: m2b, .. }) => {
+                if m > 0 {
+                    let total = *n + m;
+                    let d = mb - *mean;
+                    *m2 += m2b + d * d * (*n as f64) * (m as f64) / total as f64;
+                    *mean += d * m as f64 / total as f64;
+                    *n = total;
+                }
+            }
             _ => return Err("these parts cannot be put together".into()),
         }
         Ok(())
@@ -3762,6 +3805,15 @@ impl AggState {
             },
             AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
             AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
+            AggState::Var { n, m2, sample, root, .. } => {
+                let div = if sample { n.saturating_sub(1) } else { n };
+                if div == 0 {
+                    Value::Null
+                } else {
+                    let var = (m2 / div as f64).max(0.0);
+                    Value::Float(if root { var.sqrt() } else { var })
+                }
+            }
             AggState::Json { parts } => jsonfn::gathered(parts),
             AggState::Concat { mut parts, desc, sep, .. } => {
                 if parts.is_empty() {
@@ -5895,5 +5947,88 @@ mod tests {
         assert_eq!(rs.rows.iter().map(|r| r[2].to_text().unwrap()).collect::<Vec<_>>(), vec!["PRIMARY", "ue", "ka"]);
         let Stmt::Show(sh) = crate::parse_script("SHOW CREATE TABLE users").unwrap().remove(0).stmt else { panic!() };
         assert!(show_stmt(&sh, &cat, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
+    }
+
+    /// ROADMAP M3.4: the math, string and hash functions and the variance
+    /// aggregates give MySQL's answers (values checked against MySQL 8.0).
+    #[test]
+    fn mysql_functions_m3_4() {
+        let db = Mem::default();
+        for (e, want) in [
+            ("MOD(-7,3)", "-1"),
+            ("MOD(7.5,2)", "1.5"),
+            ("POW(2,10)", "1024"),
+            ("SQRT(-1)", "NULL"),
+            ("SIGN(-5.2)", "-1"),
+            ("TRUNCATE(-3.789,1)", "-3.7"),
+            ("TRUNCATE(1234,-2)", "1200"),
+            ("TRUNCATE(3.7,5)", "3.7"),
+            ("FIELD('B','a','b','c')", "2"),
+            ("FIELD(NULL,'a')", "0"),
+            ("ELT(5,'a')", "NULL"),
+            ("FIND_IN_SET('b','a,b,c')", "2"),
+            ("FIND_IN_SET('a,b','a,b')", "0"),
+            ("SUBSTRING_INDEX('www.mysql.com','.',2)", "www.mysql"),
+            ("SUBSTRING_INDEX('www.mysql.com','.',-2)", "mysql.com"),
+            ("SUBSTRING_INDEX('abc','.',5)", "abc"),
+            ("FORMAT(1234567.891,2)", "1,234,567.89"),
+            ("FORMAT(-1234.5,0)", "-1,235"),
+            ("FORMAT(12,3)", "12.000"),
+            ("FORMAT(0.004,2)", "0.00"),
+            ("MD5('abc')", "900150983cd24fb0d6963f7d28e17f72"),
+            ("SHA1('abc')", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            ("SHA2('abc',0)", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            ("SHA2('abc',7)", "NULL"),
+            ("TO_BASE64('ab')", "YWI="),
+            ("CONV('ff',16,10)", "255"),
+            ("CONV('-1',10,16)", "FFFFFFFFFFFFFFFF"),
+            ("CONV(-17,10,-18)", "-H"),
+            ("BIN(5)", "101"),
+            ("OCT(8)", "10"),
+            ("LOG(2,8)", "3"),
+            ("LN(0)", "NULL"),
+            ("RAND() BETWEEN 0 AND 1", "1"),
+        ] {
+            assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want.to_string()]], "{}", e);
+        }
+        assert!(q_err(&db, "SELECT EXP(1000)").contains("out of range"));
+        assert!(q_err(&db, "SELECT POW(-8, 1/3)").contains("out of range"));
+        assert!(q_err(&db, "SELECT RAND(3)").contains("not supported"));
+
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,2),(2,1,4),(3,1,4),(4,1,4),(5,1,5),(6,1,5),(7,1,7),(8,1,9),(9,2,NULL),(10,3,10)").unwrap();
+        assert_eq!(
+            q(&db, "SELECT STDDEV(x), STD(x), STDDEV_SAMP(x), VARIANCE(x), VAR_SAMP(x) FROM t WHERE g = 1"),
+            vec![vec!["2", "2", "2.138089935299395", "4", "4.571428571428571"].into_iter().map(String::from).collect::<Vec<_>>()]
+        );
+        // One value: no spread, and no sample variance; no values: NULL.
+        assert_eq!(
+            q(&db, "SELECT g, STDDEV(x), VAR_SAMP(x) FROM t GROUP BY g ORDER BY g"),
+            [["1", "2", "4.571428571428571"], ["2", "NULL", "NULL"], ["3", "0", "NULL"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        );
+        assert!(q_err(&db, "SELECT STDDEV(DISTINCT x) FROM t").contains("DISTINCT"));
+    }
+
+    /// Variance worked out on three threads (parts merged) is the one
+    /// worked out row by row.
+    #[test]
+    fn variance_merges_across_threads() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE v (id INT PRIMARY KEY, g INT, x DOUBLE)").unwrap();
+        for i in 0..500 {
+            run(&db, &format!("INSERT INTO v VALUES ({}, {}, {})", i, i % 3, (i * 37 % 101) as f64 * 0.5 + 1e6)).unwrap();
+        }
+        let sql = "SELECT g, VAR_POP(x), STDDEV_SAMP(x) FROM v GROUP BY g";
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { unreachable!() };
+        let go = |rd: &dyn Reader| select(&sel, &cat, rd, &mut Ctx::default(), &sess()).unwrap().rows;
+        let (one, split) = (go(&db), go(&Split(&db, false.into())));
+        assert_eq!(one.len(), 3);
+        for (a, b) in one.iter().zip(split.iter()) {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                assert!((x - y).abs() <= 1e-9 * x.abs().max(1.0), "{} vs {}", x, y);
+            }
+        }
     }
 }
