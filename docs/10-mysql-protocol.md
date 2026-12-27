@@ -229,6 +229,10 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
 - `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and
   does nothing.
+- JSON columns are checked (3140; 3157 past 100 levels) and kept in MySQL's
+  form: names sorted by length and then bytes, the last of a repeated name,
+  `", "` and `": "`. JSON functions and paths are not evaluated yet. A number
+  or binary value is taken as text, where MySQL wants a CAST.
 - `USING` after joins in brackets (write it as `ON`).
 - Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON

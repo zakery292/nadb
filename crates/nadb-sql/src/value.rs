@@ -330,7 +330,7 @@ impl Value {
                 }
                 Ok(Value::Bytes(b))
             }
-            Kind::Json => Ok(Value::Text(self.to_text().unwrap_or_default())),
+            Kind::Json => crate::json::normalize(&self.to_text().unwrap_or_default()).map(Value::Text),
             Kind::Date => norm_datetime(&self.to_text().unwrap_or_default(), None).map(Value::Text),
             Kind::DateTime { fsp } => norm_datetime(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
             Kind::Time => Ok(Value::Text(self.to_text().unwrap_or_default())),

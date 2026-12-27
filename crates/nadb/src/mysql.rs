@@ -689,6 +689,12 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
+    if d.contains("invalid json text: ") {
+        return (3140, "22032");
+    }
+    if d.contains("the json document exceeds the maximum depth") {
+        return (3157, "22032");
+    }
     if d.contains("the statement is nested too deeply") {
         return (1436, "HY000");
     }

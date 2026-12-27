@@ -9,6 +9,7 @@ pub mod exec;
 pub mod fk;
 pub mod alter;
 pub mod infoschema;
+pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod query;
