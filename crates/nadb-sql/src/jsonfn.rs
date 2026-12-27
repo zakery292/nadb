@@ -797,7 +797,7 @@ fn arity(f: &str) -> Option<(usize, usize, usize)> {
         "json_merge" | "json_merge_preserve" | "json_merge_patch" => (2, ANY, 1),
         "json_overlaps" | MEMBER_OF => (2, 2, 1),
         "json_length" | "json_keys" => (1, 2, 1),
-        "json_value" => (2, 3, 1),
+        "json_value" => (2, 4, 1),
         "json_type" | "json_valid" | "json_depth" | "json_pretty" | "json_quote" | "json_unquote" => (1, 1, 1),
         AS_JSON | JSON_BOOL | JSON_DATE | JSON_TEXT => (1, 1, 1),
         _ => return None,
@@ -855,7 +855,12 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
             extract(&d, &paths)
         }
         "json_value" => {
-            let d = need!(doc(a, 0, f)?);
+            let strict = a.len() == 4;
+            // A document that is none is NULL, unless ERROR ON ERROR.
+            let d = need!(match doc(a, 0, f) {
+                Err(e) if strict || !matches!(a[0], Value::Text(_)) => return Err(e),
+                d => d.unwrap_or(None),
+            });
             let p = need!(path(&a[1], false)?);
             // Several places, or none: NULL.
             let root;
@@ -871,16 +876,26 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
             if t == "null" {
                 return Ok(Value::Null);
             }
+            let number = strict_number(&t);
             let t = unquoted(&t);
-            match a.get(2).and_then(|v| v.to_text()) {
-                // (A VARCHAR(512), and what does not fit is NULL.)
-                None if t.len() > 512 && t.chars().count() > 512 => Ok(Value::Null),
-                None => Ok(Value::Text(t)),
-                Some(ty) => match crate::eval::cast_kind(&ty) {
-                    None => crate::eval::cast(Value::Text(t), &ty),
-                    // What does not convert is NULL.
-                    Some(k) => Ok(strict_number(&t).filter(|_| matches!(k, crate::value::Kind::Int { .. } | crate::value::Kind::Dec { .. } | crate::value::Kind::Float { .. })).unwrap_or(Value::Text(t)).coerce(&k).unwrap_or(Value::Null)),
-                },
+            let ty = a.get(2).and_then(|v| v.to_text());
+            // (Without a type, a VARCHAR(512).)
+            let most = match &ty {
+                None => Some(512),
+                Some(ty) if ty.starts_with("char") => ty.split_once('(').and_then(|(_, n)| n.split(')').next()?.trim().parse().ok()),
+                Some(_) => None,
+            };
+            let got = match ty.as_deref().map(|ty| (ty, crate::eval::cast_kind(ty))) {
+                _ if most.is_some_and(|n: usize| t.len() > n && t.chars().count() > n) => None,
+                None => Some(Value::Text(t)),
+                Some((ty, None)) => Some(crate::eval::cast(Value::Text(t), ty)?),
+                Some((_, Some(k @ (crate::value::Kind::Int { .. } | crate::value::Kind::Dec { .. } | crate::value::Kind::Float { .. })))) => number.and_then(|n| n.coerce(&k).ok()),
+                Some((_, Some(k))) => Value::Text(t).coerce(&k).ok(),
+            };
+            // What does not fit is NULL too.
+            match got {
+                None if strict => Err(format!("{} value is out of range in 'json_value'", ty.as_deref().unwrap_or("char").split(['(', ' ']).next().unwrap_or("").to_uppercase())),
+                got => Ok(got.unwrap_or(Value::Null)),
             }
         }
         "json_unquote" => match &a[0] {

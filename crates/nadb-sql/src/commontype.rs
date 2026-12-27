@@ -1,0 +1,419 @@
+//! One type for several values, as MySQL has it before a row is read: what
+//! COALESCE, IF and CASE give (a DOUBLE among them makes all DOUBLE), the
+//! digits ROUND keeps, and the column of a UNION, by its members' types also
+//! where a member has no row. Also what JSON is as a condition, and the
+//! digits PI() is shown with.
+
+use crate::ast::{Expr, Lit};
+use crate::eval::SCALE;
+use crate::query::{is_json, num_kind, Sources};
+use crate::value::{Kind, Value};
+
+const DOUBLE: Kind = Kind::Float { single: false, unsigned: false };
+
+/// `e` with values of mixed number types made one type.
+pub(crate) fn as_numbers(e: &Expr, sources: &Sources) -> Expr {
+    let mut any = false;
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi")));
+    if !any {
+        return e.clone();
+    }
+    // A quotient that IF or CASE gives has the digits of its own type (it is
+    // worked out with more).
+    let own = |x: &Expr| match (x, num_kind(x, sources)) {
+        (Expr::Binary(o, ..), Some(Kind::Dec { scale, .. })) if o == "/" => with_scale(x.clone(), scale),
+        _ => x.clone(),
+    };
+    match e {
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => numbers_in(&Expr::Func(n.clone(), vec![a[0].clone(), own(&a[1]), own(&a[2])]), sources),
+        Expr::Case { operand, arms, otherwise } => numbers_in(&Expr::Case { operand: operand.clone(), arms: arms.iter().map(|(w, v)| (w.clone(), own(v))).collect(), otherwise: otherwise.as_ref().map(|v| Box::new(own(v))) }, sources),
+        _ => numbers_in(e, sources),
+    }
+}
+
+fn is_double_cast(e: &Expr) -> bool {
+    matches!(e, Expr::Cast { ty, .. } if matches!(crate::eval::cast_kind(ty), Some(Kind::Float { .. })))
+}
+
+fn one_of(name: &str) -> bool {
+    matches!(name, "coalesce" | "ifnull" | "if" | "greatest" | "least")
+}
+
+fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
+    let on = |x: &Expr| numbers_in(x, sources);
+    let bx = |x: &Expr| Box::new(on(x));
+    // One of several of which another is a DOUBLE.
+    let double = |whole: bool, x: &Expr| if whole && !matches!(x, Expr::Lit(Lit::Null)) && num_kind(x, sources) != Some(DOUBLE) { Expr::Cast { e: bx(x), ty: "double".into() } } else { on(x) };
+    let shown = |x: &Expr| shown_digits(x, sources).map_or_else(|| on(x), |d| Expr::Func("round".into(), vec![on(x), Expr::Lit(Lit::Num(d.to_string()))]));
+    match e {
+        Expr::Cast { e, ty } if ty.starts_with("char") => Expr::Cast { e: Box::new(shown(e)), ty: ty.clone() },
+        Expr::Func(n, a) if one_of(n) => {
+            let kind = num_kind(e, sources);
+            let done = Expr::Func(n.clone(), a.iter().enumerate().map(|(i, x)| if n == "if" && i == 0 { on(x) } else { double(kind == Some(DOUBLE), x) }).collect());
+            match kind {
+                // (What IF and CASE give keeps its own digits.)
+                Some(Kind::Dec { scale, .. }) if n != "if" && a.iter().any(|x| num_kind(x, sources) != kind) => with_scale(done, scale),
+                _ => done,
+            }
+        }
+        Expr::Func(n, a) if matches!(n.as_str(), "round" | "truncate") => {
+            let done = Expr::Func(n.clone(), a.iter().map(on).collect());
+            // (A column cut to fewer digits has them already.)
+            let plain = matches!(a.as_slice(), [Expr::Col(..), Expr::Lit(_)] | [_]);
+            match num_kind(e, sources) {
+                Some(Kind::Dec { scale, .. }) => match (num_kind(&a[0], sources), a.get(1)) {
+                    // As many digits as the value has, or more: it stays.
+                    (Some(Kind::Dec { scale: s, .. }), Some(Expr::Lit(Lit::Num(d)))) if d.parse::<u32>().is_ok_and(|d| d >= u32::from(s)) => with_scale(on(&a[0]), s),
+                    _ if plain => done,
+                    _ => with_scale(done, scale),
+                },
+                _ => done,
+            }
+        }
+        // The text of an IF or CASE is that of the value taken, as it is.
+        Expr::Func(n, a) if crate::eval::OF_TEXT.contains(&n.as_str()) => Expr::Func(n.clone(), a.iter().map(|x| match x {
+            Expr::Func(f, _) if f == "if" => children(x, &on),
+            Expr::Case { .. } => children(x, &on),
+            x => shown(x),
+        }).collect()),
+        Expr::Case { operand, arms, otherwise } => {
+            let whole = num_kind(e, sources) == Some(DOUBLE);
+            Expr::Case {
+                operand: operand.as_ref().map(|o| bx(o)),
+                arms: arms.iter().map(|(w, v)| (on(w), double(whole, v))).collect(),
+                otherwise: otherwise.as_ref().map(|v| Box::new(double(whole, v))),
+            }
+        }
+        // MySQL cuts CAST(... AS DOUBLE) where it rounds any other DOUBLE.
+        Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && is_double_cast(e) => Expr::Cast { e: Box::new(Expr::Func("truncate".into(), vec![on(e), Expr::Lit(Lit::Num("0".into()))])), ty: ty.clone() },
+        other => children(other, &on),
+    }
+}
+
+/// `e` with each expression directly in it replaced.
+pub(crate) fn children(e: &Expr, on: &dyn Fn(&Expr) -> Expr) -> Expr {
+    let bx = |x: &Expr| Box::new(on(x));
+    match e {
+        Expr::Func(n, a) => Expr::Func(n.clone(), a.iter().map(on).collect()),
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| bx(o)),
+            arms: arms.iter().map(|(w, v)| (on(w), on(v))).collect(),
+            otherwise: otherwise.as_ref().map(|v| bx(v)),
+        },
+        Expr::Unary(o, a) => Expr::Unary(o, bx(a)),
+        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), bx(a), bx(b)),
+        Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(on).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: bx(e), lo: bx(lo), hi: bx(hi), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: bx(e), what: what.clone(), not: *not },
+        Expr::Cast { e, ty } => Expr::Cast { e: bx(e), ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: bx(e), path: path.clone(), unquote: *unquote },
+        other => other.clone(),
+    }
+}
+
+fn with_scale(e: Expr, scale: u8) -> Expr {
+    Expr::Func(SCALE.into(), vec![e, Expr::Lit(Lit::Num(scale.to_string()))])
+}
+
+/// What is known of a computed column besides its `kind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sort {
+    #[default]
+    Unknown,
+    /// The literal NULL: of any type.
+    Null,
+    Text,
+    /// A DOUBLE shown with this many digits after the point (PI()).
+    Digits(u8),
+}
+
+/// The digits after the point a DOUBLE made of PI() is shown with; None:
+/// all it has.
+pub(crate) fn shown_digits(e: &Expr, sources: &Sources) -> Option<u8> {
+    let mut pi = false;
+    crate::query::walk(e, &mut |x| pi |= matches!(x, Expr::Func(n, _) if n == "pi"));
+    if pi { digits_of(e, sources).filter(|d| *d < 31) } else { None }
+}
+
+/// (None: a DOUBLE of any other sort.)
+fn digits_of(e: &Expr, sources: &Sources) -> Option<u8> {
+    let of = |x: &Expr| digits_of(x, sources);
+    let most = |a: &[Expr]| a.iter().map(of).collect::<Option<Vec<_>>>()?.into_iter().max();
+    match e {
+        Expr::Lit(Lit::Num(_)) | Expr::Col(..) => match num_kind(e, sources)? {
+            Kind::Int { .. } => Some(0),
+            Kind::Dec { scale, .. } => Some(scale),
+            _ => None,
+        },
+        Expr::Unary("-", x) => of(x),
+        Expr::Binary(o, a, b) => {
+            let (a, b) = (of(a)?, of(b)?);
+            match o.as_str() {
+                "+" | "-" => Some(a.max(b)),
+                "*" => Some(a.saturating_add(b)),
+                "/" => Some(a.max(b).saturating_add(4)),
+                _ => None,
+            }
+        }
+        Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("pi", []) => Some(6),
+            ("abs" | "max" | "min" | "sum", [x]) => of(x),
+            ("if", [_, rest @ ..]) => most(rest),
+            ("coalesce" | "ifnull" | "greatest" | "least", a) => most(a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// JSON where a condition is wanted, as MySQL has it: next to AND, OR and
+/// NOT, and in WHERE (`at_top`), a document is true when it is not the number
+/// 0; what IF and CASE ask is its number.
+pub(crate) fn as_conditions(e: &Expr, at_top: bool, sources: &Sources) -> Expr {
+    let json = |x: &Expr| is_json(x, sources);
+    let on = |x: &Expr| as_conditions(x, false, sources);
+    let whole = |x: &Expr| as_conditions(x, true, sources);
+    if at_top && json(e) {
+        return Expr::Binary("<>".into(), Box::new(on(e)), Box::new(Expr::Lit(Lit::Num("0".into()))));
+    }
+    // One of several values, some of them JSON.
+    let number = |x: &Expr| if json(x) { Expr::Binary("+".into(), Box::new(on(x)), Box::new(Expr::Lit(Lit::Num("0".into())))) } else { on(x) };
+    let asked = |x: &Expr| match x {
+        _ if json(x) && !matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "coalesce" | "ifnull")) => on(x),
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => Expr::Func(n.clone(), vec![on(&a[0]), number(&a[1]), number(&a[2])]),
+        Expr::Case { operand, arms, otherwise } => {
+            // (Its own conditions are seen to as it is a CASE.)
+            let e = on(&Expr::Case { operand: operand.clone(), arms: arms.clone(), otherwise: None });
+            let Expr::Case { operand, arms: done, .. } = e else { return e };
+            Expr::Case { operand, arms: done.into_iter().zip(arms).map(|((w, _), (_, v))| (w, number(v))).collect(), otherwise: otherwise.as_ref().map(|v| Box::new(number(v))) }
+        }
+        // (Its text: "true" is no number.)
+        Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull") && a.iter().any(json) => Expr::Func(n.clone(), a.iter().map(|x| if json(x) { Expr::Cast { e: Box::new(on(x)), ty: "char".into() } } else { on(x) }).collect()),
+        x => on(x),
+    };
+    match e {
+        _ if at_top => asked(e),
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "and" | "or" | "xor") => Expr::Binary(o.clone(), Box::new(whole(a)), Box::new(whole(b))),
+        Expr::Unary("not", a) => Expr::Unary("not", Box::new(whole(a))),
+        Expr::Is { e, what: what @ Lit::Bool(_), not } => Expr::Is { e: Box::new(whole(e)), what: what.clone(), not: *not },
+        Expr::Func(n, a) if n == "if" && a.len() == 3 => {
+            let c = asked(&a[0]);
+            Expr::Func(n.clone(), vec![c, on(&a[1]), on(&a[2])])
+        }
+        Expr::Case { operand: None, arms, otherwise } => Expr::Case { operand: None, arms: arms.iter().map(|(w, v)| (asked(w), on(v))).collect(), otherwise: otherwise.as_ref().map(|v| Box::new(on(v))) },
+        e => children(e, &on),
+    }
+}
+
+/// The type of a UNION's column, from those of its members that have one;
+/// None: texts, or what goes by the values.
+pub(crate) fn unite(kinds: &[Kind]) -> Option<Kind> {
+    let first = kinds.first()?;
+    if kinds.iter().all(|k| k == first) {
+        return Some(first.clone());
+    }
+    let all = |f: fn(&Kind) -> bool| kinds.iter().all(f);
+    if all(|k| matches!(k, Kind::Date | Kind::DateTime { .. })) {
+        return Some(Kind::DateTime { fsp: kinds.iter().map(|k| if let Kind::DateTime { fsp } = k { *fsp } else { 0 }).max()? });
+    }
+    if !all(|k| matches!(k, Kind::Int { .. } | Kind::Year | Kind::Dec { .. } | Kind::Float { .. })) {
+        return None;
+    }
+    if kinds.iter().any(|k| matches!(k, Kind::Float { .. })) {
+        return Some(DOUBLE);
+    }
+    if kinds.iter().any(|k| matches!(k, Kind::Dec { .. })) {
+        let scale = kinds.iter().map(|k| if let Kind::Dec { scale, .. } = k { *scale } else { 0 }).max()?;
+        return Some(Kind::Dec { precision: 38, scale, unsigned: false });
+    }
+    let unsigned = |k: &Kind| matches!(k, Kind::Int { unsigned: true, .. } | Kind::Year);
+    if kinds.iter().all(unsigned) {
+        return Some(Kind::Int { bits: 64, unsigned: true });
+    }
+    // BIGINT UNSIGNED next to a signed integer: a decimal holds both.
+    if kinds.iter().any(|k| matches!(k, Kind::Int { bits: 64, unsigned: true })) {
+        return Some(Kind::Dec { precision: 20, scale: 0, unsigned: false });
+    }
+    Some(Kind::Int { bits: 64, unsigned: false })
+}
+
+/// A value of one member as the column's type has it.
+pub(crate) fn as_united(v: &mut Value, k: &Kind) {
+    if v.is_null() {
+        return;
+    }
+    match k {
+        Kind::Float { .. } => {
+            if let Some(f) = v.as_f64() {
+                *v = Value::Float(f);
+            }
+        }
+        Kind::Dec { .. } => crate::query::fit_scale(v, k, &Expr::Star),
+        Kind::DateTime { fsp } => {
+            if let Some(t) = crate::dates::fit(v, Some(*fsp)) {
+                *v = Value::Text(t);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Db;
+
+    fn db() -> Db {
+        let d = Db::new();
+        d.ok("CREATE TABLE v (id INT PRIMARY KEY, m DECIMAL(10,2), i INT, f DOUBLE, u BIGINT UNSIGNED, s VARCHAR(9), d DATE, dt DATETIME(3))");
+        d.ok("INSERT INTO v VALUES (1, -91.65, 3, -22.5, 18446744073709551615, 'b', '2026-01-15', '2026-01-15 01:02:03'), (2, 2.25, NULL, 23.5, 9, 'a', NULL, NULL), (4, 1.05, 10, 0.5, 2, NULL, NULL, NULL)");
+        d
+    }
+
+    /// Answers of MySQL 8.0.45.
+    #[test]
+    fn one_of_several_is_of_their_common_type() {
+        let d = db();
+        for (e, want) in [
+            ("ROUND(COALESCE(m, 2.5e0), 1)", "-91.6, 2.2, 1"),
+            ("ROUND(IF(id = 1, m, 2.5e0), 1)", "-91.6, 2.5, 2.5"),
+            ("ROUND(CASE WHEN id < 4 THEN m ELSE f END, 1)", "-91.6, 2.2, 0.5"),
+            ("COALESCE(m, f) * 3", "-274.95000000000005, 6.75, 3.1500000000000004"),
+            ("COALESCE(1.10, 2.5e0)", "1.1, 1.1, 1.1"),
+            ("CONCAT(IF(id = 1, m * 1.0, 2.5e0), COALESCE(1.10, f))", "-91.6501.1, 2.51.1, 2.51.1"),
+            ("CASE WHEN id = 1 THEN CAST(i AS DECIMAL(12,5)) ELSE 100 / 1.5 END", "3.00000, 66.6667, 66.6667"),
+            ("CASE WHEN id > 9 THEN f ELSE 1.50 END", "1.5, 1.5, 1.5"),
+            ("IF(id = 2, m, i)", "3, 2.25, 10"),
+            ("ROUND(IF(id = 2, m, i), 1)", "3.0, 2.3, 10.0"),
+            ("ROUND(IF(id = 2, m, i), 3)", "3.00, 2.25, 10.00"),
+            ("CONCAT(ROUND(IF(id = 2, m, i), 1))", "3.0, 2.3, 10.0"),
+            ("ROUND(m, 3)", "-91.65, 2.25, 1.05"),
+            ("ROUND(m, 3) * 2", "-183.30, 4.50, 2.10"),
+            ("ROUND(m, id)", "-91.70, 2.25, 1.05"),
+            ("ROUND(m / 3, 8)", "-30.550000, 0.750000, 0.350000"),
+            ("ROUND(m, -1)", "-90, 0, 0"),
+            ("ROUND(1.5, 4)", "1.5, 1.5, 1.5"),
+            ("CAST(f AS SIGNED)", "-22, 24, 0"),
+            ("CAST(COALESCE(m, f) AS SIGNED)", "-92, 2, 1"),
+            ("CAST(CAST(m AS DOUBLE) AS SIGNED)", "-91, 2, 1"),
+            ("CAST(CAST(f AS DOUBLE) AS SIGNED)", "-22, 23, 0"),
+            ("CAST(0.285e0 AS DECIMAL(6,2))", "0.29, 0.29, 0.29"),
+            ("CASE WHEN id = 1 THEN COALESCE(m, i) ELSE i END", "-91.65, NULL, 10"),
+            ("IF(id = 4, IFNULL(i, m), 1)", "1, 1, 10.00"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT {} FROM v ORDER BY id", e)), want, "{}", e);
+        }
+        assert_eq!(d.q("SELECT SUM(ROUND(m, 3)), AVG(ROUND(m, 3)) FROM v"), "-88.35|-29.450000");
+        d.ok("UPDATE v SET m = ROUND(COALESCE(m, 2.5e0), 1) WHERE id = 1");
+        assert_eq!(d.q("SELECT m FROM v WHERE id = 1"), "-91.60");
+    }
+
+    #[test]
+    fn a_union_goes_by_the_types_of_its_members() {
+        let d = db();
+        for (q, want) in [
+            ("SELECT '1' x UNION SELECT i FROM v ORDER BY x", "NULL, 1, 10, 3"),
+            ("SELECT '1' x UNION SELECT u FROM v ORDER BY x", "1, 18446744073709551615, 2, 9"),
+            ("SELECT i x FROM v UNION SELECT s FROM v WHERE 0 ORDER BY x", "NULL, 10, 3"),
+            ("SELECT i x FROM v UNION ALL SELECT m FROM v WHERE 0 ORDER BY x", "NULL, 3.00, 10.00"),
+            ("SELECT i x FROM v UNION ALL SELECT d FROM v WHERE 0 ORDER BY x", "NULL, 10, 3"),
+            ("SELECT 1 x UNION SELECT dt FROM v WHERE id > 9 UNION ALL SELECT m FROM v WHERE id = 2", "1, 2.25"),
+            ("SELECT x + 0 FROM (SELECT COUNT(*) x FROM v UNION SELECT dt FROM v WHERE 0) q", "3"),
+            ("SELECT NULL x UNION SELECT i FROM v ORDER BY x", "NULL, 3, 10"),
+            ("SELECT UPPER(s) x FROM v WHERE 0 UNION SELECT i FROM v ORDER BY x", "NULL, 10, 3"),
+            ("SELECT d x FROM v WHERE id = 1 UNION SELECT dt FROM v WHERE id = 1 ORDER BY x", "2026-01-15 00:00:00.000, 2026-01-15 01:02:03.000"),
+            ("SELECT x + 1 FROM (SELECT '10' x UNION SELECT i FROM v WHERE id = 1) q ORDER BY x", "11, 4"),
+        ] {
+            assert_eq!(d.q(q), want, "{}", q);
+        }
+    }
+
+    #[test]
+    fn pi_is_shown_with_six_digits() {
+        let d = db();
+        assert_eq!(d.q("SELECT CONCAT(PI()), CAST(PI() AS CHAR), ROUND(PI(), 10), CONCAT(PI() * 2, ''), PI() > 3.1415926"), "3.141593|3.141593|3.1415926536|6.283185|1");
+    }
+
+    /// Next to AND, OR, NOT and in WHERE a document is true when it is not the
+    /// number 0; what IF and CASE ask is its number.
+    #[test]
+    fn json_as_a_condition() {
+        let d = Db::new();
+        d.ok("CREATE TABLE q (id INT PRIMARY KEY, j JSON)");
+        d.ok(r#"INSERT INTO q VALUES (1, '1'), (2, '0'), (3, '"a"'), (4, '[]'), (5, 'false'), (6, 'true'), (7, NULL), (8, '"1"'), (9, '0.0')"#);
+        for (cond, want) in [
+            ("j", "1, 3, 4, 5, 6, 8"),
+            ("j AND 1", "1, 3, 4, 5, 6, 8"),
+            ("NOT j", "2, 9"),
+            ("j IS TRUE", "1, 3, 4, 5, 6, 8"),
+            ("IF(id > 0, j, j)", "1, 3, 4, 5, 6, 8"),
+            ("CASE WHEN id > 0 THEN j END", "1, 3, 4, 5, 6, 8"),
+            ("IF(id > 0, j, 0)", "1, 6, 8"),
+            ("IF(id > 0, j, 'x')", "1, 6, 8"),
+            ("COALESCE(j, 0)", "1"),
+            ("IF(j, 1, 0)", "1, 6, 8"),
+            ("CASE WHEN j THEN 1 ELSE 0 END", "1, 6, 8"),
+            ("IF(COALESCE(j, j), 1, 0)", "1"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT id FROM q WHERE {} ORDER BY id", cond)), want, "{}", cond);
+        }
+        assert_eq!(d.q("SELECT NOT j, j AND 1, j OR 0 FROM q WHERE id IN (3, 7) ORDER BY id"), "0|1|1, NULL|NULL|NULL");
+    }
+
+    #[test]
+    fn json_value_that_does_not_fit_is_null() {
+        let d = Db::new();
+        for (e, want) in [
+            (r#"JSON_VALUE('{"a":"12x"}', '$.a' RETURNING SIGNED)"#, "NULL"),
+            (r#"JSON_VALUE('{"a":"12"}', '$.a' RETURNING SIGNED)"#, "12"),
+            (r#"JSON_VALUE('{"a":1.6}', '$.a' RETURNING SIGNED)"#, "2"),
+            (r#"JSON_VALUE('{"a":"abc"}', '$.a' RETURNING CHAR(2))"#, "NULL"),
+            (r#"JSON_VALUE('{"a":"abc"}', '$.a' RETURNING CHAR(3))"#, "abc"),
+            ("JSON_VALUE('{bad', '$.a')", "NULL"),
+            ("JSON_VALUE('{bad', '$.a' RETURNING DATE NULL ON EMPTY NULL ON ERROR)", "NULL"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT {}", e)), want, "{}", e);
+        }
+        assert!(d.q("SELECT JSON_VALUE('{bad', '$.a' ERROR ON ERROR)").contains("Invalid JSON text"));
+        assert!(d.q(r#"SELECT JSON_VALUE('{"a":"12x"}', '$.a' RETURNING SIGNED ERROR ON ERROR)"#).contains("SIGNED value is out of range in 'json_value'"));
+        assert!(crate::parse_script("SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 ON EMPTY)").err().unwrap().to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn dates_next_to_mixed_values() {
+        let d = Db::new();
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(30), KEY (d))");
+        d.ok("INSERT INTO e VALUES (1, '2026-01-15', '2026-01-15 10:00:00', '2026-01-15 16:15:41'), (2, '2026-01-16', '2026-01-16 00:00:00', 'nodate'), (3, '2026-01-14', NULL, '2026-01-14')");
+        for (cond, want) in [
+            // What differs by row is compared by its day, a constant with its time.
+            ("d < COALESCE('2026-01-15 16:15:41', d)", "3"),
+            ("d = COALESCE('2026-01-15 16:15:41', d)", "1"),
+            ("d < '2026-01-15 16:15:41'", "1, 3"),
+            ("d < CONCAT('2026-01-15', ' 16:15:41')", "1, 3"),
+            ("d = s", "1, 3"),
+            ("d < s", ""),
+            ("d < dt", "1"),
+            ("d > COALESCE('nodate', d)", "1, 2, 3"),
+            ("d < IF(1, 'nodate', d)", ""),
+            // A list of numbers.
+            ("d IN (20260115, 5)", ""),
+            ("d NOT IN (20260115, 5)", "1, 2, 3"),
+            ("d IN (20260115, 20260231)", "1"),
+            ("d IN (20260115, 0)", "1"),
+            ("d IN (20260115, 20260116, NULL)", ""),
+            ("d IN ('2026-01-15', 20260116, NULL)", "1, 2"),
+            ("d IN (20260115, '2026-01-16', 5)", "1, 2"),
+            ("dt IN (20260116, 20260115100000)", "1, 2"),
+            // Typed literals, wherever an expression is.
+            ("d = DATE '2026-01-15' OR dt BETWEEN TIMESTAMP '2026-01-16 00:00:00' AND TIMESTAMP '2026-01-17 00:00:00'", "1, 2"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT id FROM e WHERE {} ORDER BY id", cond)), want, "{}", cond);
+        }
+        assert!(d.q("SELECT id FROM e WHERE d < CONCAT('no', 'date')").contains("Incorrect DATE value: 'nodate'"));
+        assert_eq!(d.q("SELECT CONVERT_TZ(DATE '1970-01-01', '+00:00', '+05:45'), CONVERT_TZ('1970-01-01 00:00:01', '+00:00', '+05:45'), HOUR(TIME '10:11:12'), DATE '2026-01-01' + INTERVAL 1 DAY"), "1970-01-01 00:00:00|1970-01-01 05:45:01|10|2026-01-02");
+        assert_eq!(d.q("SELECT TIMESTAMPDIFF(SECOND, '1970-01-01', CONVERT_TZ('1970-01-01', '+00:00', '+05:45'))"), "0");
+        for (sql, want) in [("DATE '2026-02-31'", "DATE"), ("DATE '2026-01-02 10:00:00'", "DATE"), ("TIME 'zz'", "TIME"), ("TIMESTAMP '2026-01-02'", "DATETIME")] {
+            assert!(crate::parse_script(&format!("SELECT {}", sql)).err().expect(sql).to_string().contains(&format!("Incorrect {} value", want)), "{}", sql);
+        }
+    }
+}

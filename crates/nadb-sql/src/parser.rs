@@ -2419,6 +2419,12 @@ impl<'a> Parser<'a> {
                     "NULL" | "TRUE" | "FALSE" => return Ok(Expr::Lit(self.literal()?)),
                     _ if (w.starts_with('_') || u == "X" || u == "B") && matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
                     "CASE" => return self.case_expr(),
+                    "DATE" | "TIME" | "TIMESTAMP" if matches!(self.peek_at(1), Tok::Str(_)) => {
+                        self.bump();
+                        let Tok::Str(t) = self.bump() else { return self.err("expected a string") };
+                        let ty = match crate::dates::literal_type(&u, &t) { Ok(ty) => ty, Err(e) => return self.err(&e) };
+                        return Ok(Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(t))), ty });
+                    }
                     "CAST" | "CONVERT" if matches!(self.peek_at(1), Tok::Sym("(")) => {
                         self.bump();
                         self.bump();
@@ -2512,8 +2518,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if name == "json_value" && self.eat_kw("RETURNING") {
-                        let ty = self.cast_type()?;
-                        args.push(Expr::Lit(Lit::Str(ty)));
+                        args.push(Expr::Lit(Lit::Str(self.returning_type()?)));
+                    }
+                    if name == "json_value" {
+                        self.json_value_errors(&mut args)?;
                     }
                     // GROUP_CONCAT(... ORDER BY k [ASC|DESC], ... SEPARATOR 's'): marked arguments.
                     if name == "group_concat" {
@@ -2558,6 +2566,50 @@ impl<'a> Parser<'a> {
             _ => self.err("expected an expression"),
         }
     }
+    /// The type in JSON_VALUE(... RETURNING type ...).
+    fn returning_type(&mut self) -> R<String> {
+        let start = self.pos();
+        let mut end = start;
+        let mut depth = 0;
+        while !(depth == 0 && (matches!(self.peek(), Tok::Sym(")")) || ["NULL", "ERROR", "DEFAULT"].iter().any(|w| self.is_kw(w)))) {
+            match self.bump() {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                Tok::End => return self.err("unterminated RETURNING"),
+                _ => {}
+            }
+            end = self.toks[self.p - 1].end;
+        }
+        Ok(self.src[start..end].trim().to_ascii_lowercase())
+    }
+
+    /// JSON_VALUE(... [NULL ON EMPTY] [NULL | ERROR ON ERROR]).
+    fn json_value_errors(&mut self, args: &mut Vec<Expr>) -> R<()> {
+        while !matches!(self.peek(), Tok::Sym(")")) {
+            if self.is_kw("DEFAULT") {
+                return self.err("JSON_VALUE with DEFAULT ... ON is not supported yet");
+            }
+            let error = self.eat_kw("ERROR");
+            if !error {
+                self.expect_kw("NULL")?;
+            }
+            self.expect_kw("ON")?;
+            if self.eat_kw("EMPTY") {
+                if error {
+                    return self.err("JSON_VALUE with ERROR ON EMPTY is not supported yet");
+                }
+                continue;
+            }
+            self.expect_kw("ERROR")?;
+            if error {
+                args.resize(3, Expr::Lit(Lit::Null));
+                args.push(Expr::Lit(Lit::Bool(true)));
+            }
+            break;
+        }
+        Ok(())
+    }
+
     /// The type in CAST(... AS type), as written, up to the closing bracket.
     fn cast_type(&mut self) -> R<String> {
         let start = self.pos();

@@ -394,19 +394,14 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 - Found by the random comparison, each an open entry in `compat/known.js`:
   - Types: a computed column without values is typed as text; a subquery that
     gives a `SUM` or `AVG` too; computed `UNSIGNED` columns are typed signed; a
-    `UNION` takes its type from the values, not from its members (`SELECT '1' ...
-    UNION SELECT i ...` is a number, a text in MySQL), so its sorting and
-    DISTINCT can differ too.
-  - Numbers: `COALESCE`, `IF` and `CASE` of mixed number types keep the type of
-    the value taken, so digits and rounding differ (`ROUND(COALESCE(m, 2.5e0),
-    1)` of -91.65: -91.7, MySQL -91.6); `ROUND(m, 3)` of a `DECIMAL(10,2)` has 3
-    digits, MySQL 2; the last digits of `SUM` and `AVG` of a division; a half in a
-    `DOUBLE` column cast to a whole number.
-  - Dates: a `DATE` compared with a `COALESCE` of a date and a text compares the time
-    too; `d IN (20260302, 5)` finds the date; `tm IN (SELECT text ...)` compares
-    as times; fractions of a second of dates made from texts.
-  - Counts: a `REPLACE` by the same row says 2 (MySQL 1); `DROP TABLE` says how
-    many tables.
+    `UNION` of a `TIME` and a date gives the time as it is (MySQL puts today's
+    date before it).
+  - Numbers: the last digits of `SUM` and `AVG` of a division; a `DOUBLE` of
+    1e15 or more is written with all its digits (MySQL: 1e15), one below 1e-4 too.
+  - Dates: `tm IN (SELECT text ...)` compares as times; fractions of a second of
+    dates made from texts.
+  - `JSON_VALUE` has `NULL ON EMPTY`, `NULL ON ERROR` and `ERROR ON ERROR`;
+    `DEFAULT ... ON` and `ERROR ON EMPTY` are refused.
 - A user variable or a parameter in `ORDER BY` or `GROUP BY` is a constant, as
   in MySQL; only a number written there is the position of a column. A `SET`
   of several variables reads the values from before it, and sets none if one

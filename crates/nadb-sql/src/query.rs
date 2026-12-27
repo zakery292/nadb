@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::jsonfn;
 use crate::ast::*;
+use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unite, Sort};
 use crate::catalog::*;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, show, Batch, Layered, Outcome, Session};
@@ -45,6 +46,8 @@ pub struct Column {
     pub mode: Option<TextMode>,
     /// A computed integer (which has no `kind`): is it unsigned?
     pub whole: Option<bool>,
+    /// A computed one: is it known to be a text, or NULL?
+    pub sort: Sort,
 }
 
 impl Column {
@@ -57,7 +60,7 @@ impl Column {
     }
 
     fn computed(name: String) -> Column {
-        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None, whole: None }
+        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None, whole: None, sort: Sort::Unknown }
     }
 }
 
@@ -138,7 +141,7 @@ fn row_bytes(vals: &[Value]) -> usize {
 pub const MAX_RESULT_ROWS: usize = 5_000_000;
 
 #[derive(Clone)]
-struct Source {
+pub(crate) struct Source {
     def: Arc<TableDef>,
     /// Alias or table name, lower case.
     binding: String,
@@ -164,7 +167,7 @@ struct Source {
 /// The tables of a FROM, remembering where each name was found: a scan asks
 /// for the same few names on every row, a table may have 40 columns.
 #[derive(Default)]
-struct Sources {
+pub(crate) struct Sources {
     list: Vec<Source>,
     found: std::cell::RefCell<Vec<(Option<String>, String, (usize, usize))>>,
 }
@@ -740,7 +743,7 @@ fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
 /// The type of a number as MySQL works it out from its parts: how many
 /// digits a decimal has does not depend on the values. None for what is not
 /// known to be a number.
-fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     const INT: Kind = Kind::Int { bits: 64, unsigned: false };
     const FLOAT: Kind = Kind::Float { single: false, unsigned: false };
     let of = |e: &Expr| num_kind(e, sources);
@@ -821,7 +824,7 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 k => dec(scale(&k) + if n == "avg" { 4 } else { 0 }),
             }),
             ("min" | "max" | "any_value" | "abs", a) => of(a.last()?),
-            (crate::eval::SCALE, [x, _]) => of(x),
+            (crate::eval::SCALE, [_, Expr::Lit(Lit::Num(d))]) => Some(dec(d.parse().ok()?)),
             ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
             ("if", [_, x, y]) => all(&[x, y]),
             ("nullif", [x, _]) => of(x),
@@ -833,14 +836,12 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("truncate", [x, d]) => match (part(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
                 (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
-                (Kind::Dec { .. }, _) => None,
                 (k, _) => Some(k),
             },
             ("round", [x]) => part(x).map(|k| if matches!(k, Kind::Dec { .. }) { dec(0) } else { k }),
             ("round", [x, d]) => match (part(x)?, d) {
-                (Kind::Dec { .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0))),
+                (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
                 (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
-                (Kind::Dec { .. }, _) => None,
                 (k, _) => Some(k),
             },
             _ => None,
@@ -881,7 +882,7 @@ fn as_text(v: &mut Value) {
 /// A computed decimal with the digits of its type: a quotient is worked out
 /// with more, COALESCE(price, 0) with fewer. (What IF, CASE and ROUND give
 /// keeps its own, as in MySQL.)
-fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
+pub(crate) fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
     let pad = !matches!(e, Expr::Case { .. } | Expr::Lit(_)) && !matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "nullif"));
     if let Kind::Dec { scale, .. } = k {
         let (x, s) = match v {
@@ -902,7 +903,7 @@ fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
 }
 
 /// Is the value JSON (MySQL's type of it)?
-fn is_json(e: &Expr, sources: &Sources) -> bool {
+pub(crate) fn is_json(e: &Expr, sources: &Sources) -> bool {
     let of = |e: &Expr| is_json(e, sources);
     // All of them, NULLs aside.
     let all = |es: &[&Expr]| es.iter().any(|e| of(e)) && es.iter().all(|e| of(e) || matches!(e, Expr::Lit(Lit::Null)));
@@ -942,7 +943,7 @@ fn is_bool(e: &Expr) -> bool {
 fn as_json(e: &Expr, sources: &Sources) -> Expr {
     let mut any = false;
     walk(e, &mut |x| any |= matches!(x, Expr::Json { .. } | Expr::Col(..) | Expr::Cast { .. } | Expr::Func(..)) && (is_json(x, sources) || matches!(x, Expr::Func(n, _) if n.starts_with("json_") || n == jsonfn::MEMBER_OF)));
-    if any { json_in(e, sources) } else { e.clone() }
+    if any { json_in(&as_conditions(e, false, sources), sources) } else { e.clone() }
 }
 
 /// The members of the ENUM or SET column this is.
@@ -1112,7 +1113,7 @@ fn typed_ons(sources: &mut Sources) -> Result<(), String> {
 /// An expression of a write to `t`, ready to be evaluated.
 pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Expr {
     let t = one_source(t);
-    as_json(&as_members(e, &t), &t)
+    as_numbers(&as_json(&as_members(e, &t), &t), &t)
 }
 
 /// A CHECK's condition ready to be asked of a row of `t`, and the
@@ -1124,7 +1125,7 @@ pub(crate) fn for_check(e: &Expr, t: &Arc<TableDef>) -> Result<(Expr, crate::eva
 
 /// A value of INSERT ... VALUES, ready to be evaluated.
 pub(crate) fn for_values<'a>(e: &'a Expr, s: &Session) -> std::borrow::Cow<'a, Expr> {
-    if matches!(e, Expr::Lit(_)) { std::borrow::Cow::Borrowed(e) } else { std::borrow::Cow::Owned(as_json(&with_session(e, s), &Sources::default())) }
+    if matches!(e, Expr::Lit(_)) { std::borrow::Cow::Borrowed(e) } else { std::borrow::Cow::Owned(as_numbers(&as_json(&with_session(e, s), &Sources::default()), &Sources::default())) }
 }
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
@@ -1136,11 +1137,12 @@ fn one_source(t: &Arc<TableDef>) -> Sources {
 /// An expression with its dates and its JSON made plain.
 fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     // (WHERE j: is the document other than 0?)
-    if matches!(e, Expr::Col(..)) && is_json(e, sources) && condition {
-        return Ok(Expr::Func(jsonfn::AS_JSON.into(), vec![e.clone()]));
+    let mut json = false;
+    if condition {
+        walk(e, &mut |x| json |= is_json(x, sources));
     }
-    let e = if condition { by_number(e, sources) } else { e.clone() };
-    as_dates(&as_json(&as_members(&e, sources), sources), sources)
+    let e = if json { as_conditions(e, true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
+    as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
 }
 
 /// What is compared with a date is compared as one: a constant becomes the
@@ -1163,6 +1165,20 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             _ => {
                 // (MySQL makes no zero date of what IF() gives.)
                 let zero = if matches!(&e, Expr::Func(n, _) if n == "if") { Lit::Null } else { Lit::Bool(true) };
+                // A DATE meets a text that differs from row to row by its day
+                // alone, a constant one with its time; the constant must be a date.
+                let (mut varies, mut asks) = (false, false);
+                walk(&e, &mut |x| {
+                    varies |= matches!(x, Expr::Col(..));
+                    asks |= matches!(x, Expr::Subquery(_) | Expr::Star);
+                });
+                let zero = if strict && !asks && varies && fsp.is_none() && kind(&e).is_none() {
+                    Lit::Str(if zero == Lit::Null { crate::dates::DAY_OR_NULL } else { crate::dates::DAY_ONLY }.into())
+                } else if strict && !asks && !varies && zero != Lit::Null && kind(&e).is_none() {
+                    Lit::Str(crate::dates::STRICT.into())
+                } else {
+                    zero
+                };
                 Ok(Expr::Func(crate::dates::FIT.into(), vec![e, Expr::Lit(fsp.map_or(Lit::Null, |f| Lit::Num(f.to_string()))), Expr::Lit(zero)]))
             }
         }
@@ -1234,6 +1250,18 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     list = l;
                 }
             } else if let Some(k) = kind(&e) {
+                // A list of numbers: a NULL makes the whole of it NULL, and one
+                // that has not the shape of a date leaves it empty, as in MySQL.
+                let mut varies = false;
+                list.iter().for_each(|x| walk(x, &mut |x| varies |= !matches!(x, Expr::Lit(Lit::Num(_) | Lit::Null) | Expr::Binary(..) | Expr::Unary(..))));
+                if !varies && list.iter().any(|x| matches!(x, Expr::Lit(Lit::Num(_)))) {
+                    if list.iter().any(|x| matches!(x, Expr::Lit(Lit::Null))) {
+                        list = vec![Expr::Lit(Lit::Null)];
+                    } else if list.iter().any(|x| matches!(x, Expr::Unary(..)) || matches!(x, Expr::Lit(Lit::Num(n)) if !crate::dates::like_a_date(n))) {
+                        list = vec![Expr::Lit(Lit::Str(String::new()))];
+                        return Ok(Expr::In { e: Box::new(e), list, not: *not });
+                    }
+                }
                 list = list.into_iter().map(|x| fit(x, &k)).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
@@ -1283,7 +1311,7 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 // A quotient holds more digits than it shows.
                 "concat" | "concat_ws" | "group_concat" | "length" | "char_length" => {
                     for x in &mut args {
-                        if matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "nullif")) {
+                        if matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "truncate" | "nullif")) {
                             continue;
                         }
                         if let (Expr::Binary(..) | Expr::Func(..), Some(Kind::Dec { scale, .. })) = (&*x, num_kind(x, sources)) {
@@ -3285,7 +3313,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         Err(e) => return Some(Err(e)),
     };
     let mut col = Column::computed(expr_text(e));
-    col.nullable = false;
+    (col.nullable, col.whole) = (false, Some(false));
     if let Some(a) = alias {
         col.name = a.clone();
     }
@@ -3323,7 +3351,14 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     // `1` and '1' are one row where a later member makes the column text.
     let mut distinct = 0;
     let mut distinct_members = false;
-    let mut texts: Vec<bool> = columns.iter().enumerate().map(|(i, c)| text_mode(c).is_some() || matches!(c.kind, Some(Kind::Text { .. })) || rows.iter().any(|r| matches!(r[i], Value::Text(_)))).collect();
+    // (Its values tell where nothing else does; a date's are texts too.)
+    let text = |c: &Column, i: usize, rows: &[Vec<Value>]| {
+        text_mode(c).is_some() || c.sort == Sort::Text || c.kind.is_none() && rows.iter().any(|r| matches!(r[i], Value::Text(_)))
+    };
+    let mut texts: Vec<bool> = columns.iter().enumerate().map(|(i, c)| text(c, i, &rows)).collect();
+    // (None: only its values tell; a NULL is left out.)
+    let known_kind = |c: &Column| (c.sort != Sort::Null).then(|| c.kind.clone().or(c.whole.map(|unsigned| Kind::Int { bits: 64, unsigned })));
+    let mut known: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| known_kind(c).into_iter().collect()).collect();
     // The types a column has in its members.
     let mut kinds: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| vec![c.kind.clone()]).collect();
     for (op, m) in members {
@@ -3336,7 +3371,17 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             return Err("The used SELECT statements have a different number of columns".into());
         }
         for (i, (c, o)) in columns.iter_mut().zip(&r.columns).enumerate() {
-            texts[i] |= text_mode(o).is_some() || matches!(o.kind, Some(Kind::Text { .. })) || r.rows.iter().any(|row| matches!(row[i], Value::Text(_)));
+            texts[i] |= text(o, i, &r.rows);
+            if o.sort == Sort::Null || c.sort == Sort::Null {
+                // NULL is of the other's type.
+                if c.sort == Sort::Null {
+                    (c.kind, c.whole, c.mode, c.sort) = (o.kind.clone(), o.whole, o.mode, o.sort);
+                }
+                known[i].extend(known_kind(o));
+                c.nullable |= o.nullable;
+                continue;
+            }
+            known[i].extend(known_kind(o));
             if !kinds[i].contains(&o.kind) {
                 kinds[i].push(o.kind.clone());
             }
@@ -3422,6 +3467,25 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     }
     explain::united(of, distinct_members);
     for (i, c) in columns.iter_mut().enumerate() {
+        let types: Option<Vec<Kind>> = known[i].iter().cloned().collect();
+        // A date next to a number: a text.
+        let date = |k: &Kind| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. });
+        let number = |k: &Kind| matches!(k, Kind::Int { .. } | Kind::Year | Kind::Dec { .. } | Kind::Float { .. });
+        if types.as_ref().is_some_and(|t| t.iter().any(date) && t.iter().any(number)) {
+            texts[i] = true;
+        }
+        // A number column next to a text one is text, also where only
+        // numbers are left (review of cfa5e0f: 1.50 EXCEPT '1.5' was a
+        // DECIMAL 1.50, MySQL's is the text '1.50').
+        if texts[i] && !matches!(c.kind, Some(Kind::Text { .. } | Kind::Bytes { .. })) {
+            c.kind = None;
+        }
+        c.sort = if texts[i] { Sort::Text } else { c.sort };
+        if let Some(k) = types.filter(|_| !texts[i]).and_then(|t| unite(&t)) {
+            rows.iter_mut().for_each(|r| as_united(&mut r[i], &k));
+            c.kind = Some(k);
+            continue;
+        }
         // Numbers of several types: all as a float if there is one, else as
         // decimals of the most digits (1 and 1.50: 1.00 and 1.50).
         let number = |k: &Option<Kind>| matches!(k, None | Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year));
@@ -3439,13 +3503,6 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             }
         } else if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &Expr::Star));
-        }
-        // A number column next to a text one is text, also where only
-        // numbers are left (review of cfa5e0f: 1.50 EXCEPT '1.5' was a
-        // DECIMAL 1.50, MySQL's is the text '1.50').
-        if texts[i] && matches!(c.kind, Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year)) {
-            c.kind = None;
-            c.whole = None;
         }
         if texts[i] {
             c.whole = None;
@@ -3970,7 +4027,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     any = true;
                     for c in &src.def.columns {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None });
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -3984,12 +4041,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None }
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
                     }
                     // Titled as written, before session values were put in.
                     _ => Column {
                         kind: made_kind(e, &sources),
                         mode: crate::eval::expr_mode(e, ctx),
+                        sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, &sources).is_none() && is_text(e, &sources) { Sort::Text } else { shown_digits(e, &sources).map_or(Sort::Unknown, Sort::Digits) },
                         whole: matches!(num_kind(e, &sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, &sources).is_some()),
                         ..Column::computed(match written {
                             SelItem::Expr(w, _) => expr_text(w),

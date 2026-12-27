@@ -378,6 +378,11 @@ impl Value {
                     Value::Int(v) => (v as i128, 0),
                     Value::UInt(v) => (v as i128, 0),
                     Value::Float(f) => {
+                        // By the digits it shows, as MySQL: 0.285e0 is 0.29
+                        // (it is a little less than that).
+                        if let Some(d @ (Value::Dec(..) | Value::Int(_) | Value::UInt(_))) = parse_number(&f.to_string()) {
+                            return d.coerce(kind);
+                        }
                         let s = *scale;
                         ((f * 10f64.powi(s as i32)).round() as i128, s)
                     }

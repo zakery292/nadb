@@ -676,6 +676,30 @@ pub fn zero_date(fsp: Option<u8>) -> String {
 
 /// The function `query::as_dates` puts around what is compared with a date.
 pub const FIT: &str = "as date";
+/// Its third argument: the day alone (no date: the zero date, or NULL); an
+/// error for what is no date.
+pub const DAY_ONLY: &str = "day";
+pub const DAY_OR_NULL: &str = "day or null";
+pub const STRICT: &str = "strict";
+
+/// Has a number the shape of a date (MySQL takes 20260231 here, not 5)?
+pub fn like_a_date(n: &str) -> bool {
+    let Ok(n) = n.parse::<u64>() else { return false };
+    let days = if n > 99_999_999 { n / 1_000_000 } else { n };
+    n == 0 || n > 100 && days <= 99_991_231 && days / 100 % 100 <= 12 && days % 100 <= 31
+}
+
+/// The type of a typed literal (DATE '2026-01-02'), which must be one.
+pub fn literal_type(word: &str, t: &str) -> Result<String, String> {
+    let digits = t.rsplit_once('.').map_or(0, |(_, f)| f.trim_end().len().min(6));
+    let day = || store_date(t, Some(6)).ok().filter(|d| !d.contains("-00"));
+    Ok(match word {
+        "DATE" if day().is_some_and(|d| d.ends_with(" 00:00:00.000000")) && !t.contains(':') => "date".into(),
+        "TIMESTAMP" if day().is_some() && t.contains(':') => format!("datetime({})", digits),
+        "TIME" if store_time(&Value::Text(t.into()), 6).is_ok() => format!("time({})", digits),
+        _ => return Err(format!("Incorrect {} value: '{}'", if word == "TIMESTAMP" { "DATETIME" } else { word }, t)),
+    })
+}
 
 /// A date or time function, None if `name` is none. `now` is the
 /// statement's time.
@@ -733,8 +757,16 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
     if name == FIT {
         // (What is no date compares as the zero date.)
         let fsp = arg(1).as_i128().map(|f| f as u8);
-        let zero = !arg(0).is_null() && (!arg(2).is_null() || !matches!(arg(0), Value::Text(_)));
-        return Some(Ok(fit(arg(0), fsp).or_else(|| zero.then(|| zero_date(fsp))).map_or(Value::Null, Value::Text)));
+        let how = if let Value::Text(t) = arg(2) { t.as_str() } else { "" };
+        let zero = !arg(0).is_null() && (!arg(2).is_null() && how != DAY_OR_NULL || !matches!(arg(0), Value::Text(_)));
+        let mut d = fit(arg(0), fsp);
+        if let (true, None, Value::Text(t)) = (how == STRICT, &d, arg(0)) {
+            return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)));
+        }
+        if let (true, Some(d)) = (how == DAY_ONLY || how == DAY_OR_NULL, &mut d) {
+            d.truncate(10);
+        }
+        return Some(Ok(d.or_else(|| zero.then(|| zero_date(fsp))).map_or(Value::Null, Value::Text)));
     }
     let n_args = match name {
         "date" | "time" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter" | "dayofweek" | "weekday" | "dayofyear" | "weekofyear" | "dayname" | "monthname" | "last_day" | "to_days" | "from_days"
@@ -853,8 +885,9 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             let (from, to) = (zone(&text(1)?)?, zone(&text(2)?)?);
             let x = Dt { timed: true, ..dt()? };
             let utc = x.micros()? - from;
-            // Outside what a timestamp holds, it is left as it is.
-            if !(0..32_536_771_200_000_000).contains(&utc) {
+            // Outside what a timestamp holds (the second 0 is), it is left as
+            // it is.
+            if !(1_000_000..32_536_771_200_000_000).contains(&utc) {
                 return Some(x.text());
             }
             Some(Dt::at(utc + to, true, x.fsp)?.text())

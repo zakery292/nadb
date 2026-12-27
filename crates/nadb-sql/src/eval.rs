@@ -91,6 +91,9 @@ pub(crate) const OF_ARGS: &[&str] = &[
     "ifnull", "greatest", "least", "min", "max", "any_value", "group_concat",
 ];
 
+/// Functions that take their arguments as texts.
+pub(crate) const OF_TEXT: &[&str] = &["concat", "concat_ws", "upper", "lower", "ucase", "lcase", "trim", "ltrim", "rtrim", "substring", "substr", "mid", "left", "right", "replace", "lpad", "rpad", "repeat", "reverse", "length", "char_length", "group_concat"];
+
 /// The collation of the columns a text is made of, a binary one before
 /// another (UPPER(name), COALESCE(name, '-')).
 fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> Option<TextMode> {

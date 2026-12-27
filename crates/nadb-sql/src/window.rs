@@ -261,7 +261,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let mut out = select_from(&second_step, &held.cat, &held, ctx, s)?;
     for (c, (e, title)) in out.columns.iter_mut().zip(&items) {
         let from = inner.0.iter().position(|x| x == e).map(|i| &kept[i]).filter(|_| matches!(e, Expr::Col(..)));
-        *c = Column { kind: c.kind.clone(), mode: c.mode, whole: c.whole, nullable: from.is_none_or(|f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
+        *c = Column { kind: c.kind.clone(), mode: c.mode, whole: c.whole, sort: c.sort, nullable: from.is_none_or(|f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
         // (An integer a window gives is shown as a BIGINT.)
         if let (Some(Kind::Int { bits, .. }), None) = (&mut c.kind, from) {
             *bits = 64;

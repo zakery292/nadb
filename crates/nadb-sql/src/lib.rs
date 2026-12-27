@@ -10,6 +10,7 @@ pub mod exec;
 pub mod fk;
 pub mod alter;
 pub mod dates;
+pub mod commontype;
 pub mod describe;
 pub mod ddl;
 pub mod fsum;

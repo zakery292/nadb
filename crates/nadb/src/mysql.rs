@@ -351,7 +351,7 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
             ColType { decimals: s as u8, ..num(246, p + 2, unsigned) }
         }
         "float" => ColType { decimals: 31, ..num(4, 12, false) },
-        "double" => ColType { decimals: 31, ..num(5, 22, false) },
+        "double" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(5, 22, false) },
         "varchar" => text(253, arg(0).unwrap_or(255) * 4),
         "enum" => ColType { flags: 256, ..text(254, 1024) },
         "set" => ColType { flags: 2048, ..text(254, 1024) },
@@ -393,6 +393,14 @@ fn column_def(out: &mut Vec<u8>, db: &str, table: &str, name: &str, t: &ColType)
     out.extend_from_slice(&t.flags.to_le_bytes());
     out.push(t.decimals);
     out.extend_from_slice(&[0, 0]);
+}
+
+/// A DOUBLE with as many digits after the point as its type says.
+fn fixed(b: Vec<u8>, t: &ColType) -> Vec<u8> {
+    match std::str::from_utf8(&b).ok().filter(|_| t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
+        Some(f) => format!("{:.*}", t.decimals as usize, f).into_bytes(),
+        None => b,
+    }
 }
 
 /// A value's bytes in the text protocol (None = NULL).
@@ -826,7 +834,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.starts_with("column ") && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1292, "22007");
     }
-    if d.contains("incorrect datetime value: '") || d.contains("incorrect date value: '") {
+    if ["datetime", "date", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1525, "HY000");
     }
     if d.contains("cannot create a json value from") {
@@ -2839,8 +2847,8 @@ impl Conn {
                     }
                 }
             } else {
-                for v in r {
-                    match text_bytes(v) {
+                for (v, t) in r.iter().zip(&types) {
+                    match text_bytes(v).map(|b| fixed(b, t)) {
                         None => p.push(0xfb),
                         Some(b) => lenstr(&mut p, &b),
                     }
