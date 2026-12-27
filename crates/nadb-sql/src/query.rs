@@ -1650,7 +1650,34 @@ enum AggState {
     Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
     Sum { acc: Option<Value>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
     MinMax { best: Option<Value>, max: bool },
-    Concat { parts: Vec<String>, distinct: Option<std::collections::HashSet<String>> },
+    /// Parts with their ORDER BY keys; the keys' directions; the separator.
+    Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, desc: Vec<bool>, sep: String },
+}
+
+/// GROUP_CONCAT's arguments: the values, the ORDER BY keys (with DESC),
+/// the separator (parser marks them with keywords).
+fn concat_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<String>) {
+    let mut vals = Vec::new();
+    let mut order = Vec::new();
+    let mut sep = None;
+    let mut i = 0;
+    let mut part = 0; // 0 values, 1 order keys, 2 separator
+    while i < args.len() {
+        match &args[i] {
+            Expr::Keyword(k, _) if k == "ORDER BY" => part = 1,
+            Expr::Keyword(k, _) if k == "SEPARATOR" => part = 2,
+            e if part == 0 => vals.push(e),
+            e if part == 1 => {
+                let desc = matches!(args.get(i + 1), Some(Expr::Lit(Lit::Bool(true))));
+                order.push((e, desc));
+                i += 1;
+            }
+            Expr::Lit(Lit::Str(s)) => sep = Some(s.clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    (vals, order, sep)
 }
 
 impl AggState {
@@ -1664,7 +1691,10 @@ impl AggState {
             "avg" => AggState::Sum { acc: None, n: 0, avg: true, distinct: set() },
             "min" => AggState::MinMax { best: None, max: false },
             "max" => AggState::MinMax { best: None, max: true },
-            "group_concat" => AggState::Concat { parts: Vec::new(), distinct: set() },
+            "group_concat" => {
+                let (_, order, sep) = concat_args(args);
+                AggState::Concat { parts: Vec::new(), distinct: set(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
+            }
             other => return Err(format!("aggregate {} is not supported yet", other.to_uppercase())),
         })
     }
@@ -1672,8 +1702,14 @@ impl AggState {
     /// `charge`: the result pool (review of 2ec0891: GROUP_CONCAT over a
     /// join of 8 MiB values grew one aggregate past any limit, uncharged).
     fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
-        let Expr::Func(_, args) = e else { return Ok(()) };
-        let args: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
+        let Expr::Func(fname, args) = e else { return Ok(()) };
+        let (args, order) = if fname == "group_concat" {
+            let (v, o, _) = concat_args(args);
+            (v, o)
+        } else {
+            (args.iter().collect(), Vec::new())
+        };
+        let args: Vec<&Expr> = args.into_iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
         let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
         let any_null = vals.iter().any(|v| v.is_null());
         let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
@@ -1724,13 +1760,14 @@ impl AggState {
                     }
                 }
             }
-            AggState::Concat { parts, distinct } => {
+            AggState::Concat { parts, distinct, .. } => {
                 if !any_null && first_seen(distinct)? {
                     let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
+                    let keys: Vec<Value> = order.iter().map(|(k, _)| eval(k, row, ctx)).collect::<Result<_, _>>()?;
                     // The part and its copy in the joined result (a DISTINCT key
-                    // is charged by first_seen).
-                    charge.add(part.len() * 2 + 32)?;
-                    parts.push(part);
+                    // is charged by first_seen), and its sort keys.
+                    charge.add(part.len() * 2 + 32 + row_bytes(&keys))?;
+                    parts.push((keys, part));
                 }
             }
         }
@@ -1749,11 +1786,29 @@ impl AggState {
             },
             AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
             AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
-            AggState::Concat { parts, .. } => {
+            AggState::Concat { mut parts, desc, sep, .. } => {
                 if parts.is_empty() {
                     Value::Null
                 } else {
-                    Value::Text(parts.join(","))
+                    if !desc.is_empty() {
+                        parts.sort_by(|a, b| {
+                            for (i, d) in desc.iter().enumerate() {
+                                // NULLs first ascending, as MySQL.
+                                let o = match (a.0[i].is_null(), b.0[i].is_null()) {
+                                    (true, true) => std::cmp::Ordering::Equal,
+                                    (true, false) => std::cmp::Ordering::Less,
+                                    (false, true) => std::cmp::Ordering::Greater,
+                                    _ => compare(&a.0[i], &b.0[i]).unwrap_or(std::cmp::Ordering::Equal),
+                                };
+                                let o = if *d { o.reverse() } else { o };
+                                if o != std::cmp::Ordering::Equal {
+                                    return o;
+                                }
+                            }
+                            std::cmp::Ordering::Equal
+                        });
+                    }
+                    Value::Text(parts.into_iter().map(|(_, p)| p).collect::<Vec<_>>().join(&sep))
                 }
             }
         }
@@ -2209,6 +2264,19 @@ mod tests {
         let mut names: Vec<String> = tables_read(&sel).iter().map(|t| format!("{}.{}", t.db.clone().unwrap_or_default(), t.name)).collect();
         names.sort();
         assert_eq!(names, vec![".w", "o.p", "q.r", "u.v", "x.y"]);
+    }
+
+    #[test]
+    fn string_functions_and_group_concat_order() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE g (id INT PRIMARY KEY, k INT, x VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO g VALUES (1,1,'b'),(2,1,'a'),(3,2,'c'),(4,1,NULL),(5,2,'a')").unwrap();
+        assert_eq!(q(&db, "SELECT k, GROUP_CONCAT(x ORDER BY x DESC SEPARATOR '|') FROM g GROUP BY k ORDER BY k"), vec![vec!["1", "b|a"], vec!["2", "c|a"]]);
+        assert_eq!(q(&db, "SELECT GROUP_CONCAT(id ORDER BY x, id DESC) FROM g"), vec![vec!["4,5,2,1,3"]]);
+        // Values checked against MySQL 8.0 (same expressions, same answers).
+        assert_eq!(q(&db, "SELECT SUBSTRING('Sakila', -5, 3), SUBSTRING('Sakila' FROM -4 FOR 2), LEFT('foobarbar', 5), RIGHT('foobarbar', 4)"), vec![vec!["aki", "ki", "fooba", "rbar"]]);
+        assert_eq!(q(&db, "SELECT LPAD('hi', 4, '??'), LOCATE('bar', 'foobarbar', 5), INSERT('Quadratic', 3, 4, 'What'), TRIM(TRAILING 'xyz' FROM 'barxxyzxyz')"), vec![vec!["??hi", "7", "QuWhattic", "barx"]]);
+        assert_eq!(q(&db, "SELECT CONCAT_WS(',', 'a', NULL, 'b'), LEFT(NULL, 2), STRCMP('B', 'a')"), vec![vec!["a,b", "NULL", "1"]]);
     }
 
     #[test]

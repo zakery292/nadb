@@ -1463,7 +1463,24 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek_at(1), Tok::Sym("(")) {
                     self.bump();
                     self.bump();
+                    let name = w.to_ascii_lowercase();
                     let mut args = Vec::new();
+                    // TRIM([BOTH | LEADING | TRAILING] [remove] FROM s) -> trim(side, remove, s).
+                    if name == "trim" {
+                        let side = ["BOTH", "LEADING", "TRAILING"].into_iter().find(|k| self.eat_kw(k));
+                        if side.is_some() || !matches!(self.peek(), Tok::Sym(")")) {
+                            let rem = if self.is_kw("FROM") { None } else { Some(self.expr()?) };
+                            if side.is_some() || self.is_kw("FROM") {
+                                self.expect_kw("FROM")?;
+                                let s = self.expr()?;
+                                self.expect_sym(")")?;
+                                let side = Expr::Lit(Lit::Str(side.unwrap_or("BOTH").to_ascii_lowercase()));
+                                return Ok(Expr::Func(name, vec![side, rem.unwrap_or(Expr::Lit(Lit::Str(" ".into()))), s]));
+                            }
+                            self.expect_sym(")")?;
+                            return Ok(Expr::Func(name, rem.into_iter().collect()));
+                        }
+                    }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
                     }
@@ -1475,8 +1492,45 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
+                    // SUBSTRING(s FROM pos [FOR len]).
+                    if matches!(name.as_str(), "substring" | "substr") {
+                        if self.eat_kw("FROM") {
+                            args.push(self.expr()?);
+                        }
+                        if self.eat_kw("FOR") {
+                            args.push(self.expr()?);
+                        }
+                    }
+                    // GROUP_CONCAT(... ORDER BY k [ASC|DESC], ... SEPARATOR 's'): marked arguments.
+                    if name == "group_concat" {
+                        if self.eat_kw("ORDER") {
+                            self.expect_kw("BY")?;
+                            args.push(Expr::Keyword("ORDER BY".into(), None));
+                            loop {
+                                args.push(self.expr()?);
+                                let desc = if self.eat_kw("DESC") {
+                                    true
+                                } else {
+                                    self.eat_kw("ASC");
+                                    false
+                                };
+                                args.push(Expr::Lit(Lit::Bool(desc)));
+                                if !self.eat_sym(",") {
+                                    break;
+                                }
+                            }
+                        }
+                        if self.eat_kw("SEPARATOR") {
+                            let sep = match self.bump() {
+                                Tok::Str(s) => s,
+                                _ => return self.err("expected a string after SEPARATOR"),
+                            };
+                            args.push(Expr::Keyword("SEPARATOR".into(), None));
+                            args.push(Expr::Lit(Lit::Str(sep)));
+                        }
+                    }
                     self.expect_sym(")")?;
-                    return Ok(Expr::Func(w.to_ascii_lowercase(), args));
+                    return Ok(Expr::Func(name, args));
                 }
                 self.column_ref()
             }

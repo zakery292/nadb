@@ -599,6 +599,16 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
             Value::Text(s)
         }
+        "concat_ws" => match arg(0).to_text() {
+            None => Value::Null,
+            Some(sep) => Value::Text(a.iter().skip(1).filter_map(|v| v.to_text()).collect::<Vec<_>>().join(&sep)),
+        },
+        "substring" | "substr" | "mid" | "left" | "right" | "lpad" | "rpad" | "repeat" | "locate" | "instr" | "position" | "replace" | "reverse" | "ltrim" | "rtrim" | "trim" | "space" | "ascii" | "strcmp" | "insert" => {
+            if a.iter().any(|v| v.is_null()) {
+                return Ok(Value::Null);
+            }
+            string_func(name, &a)?
+        }
         "lower" | "lcase" => arg(0).to_text().map(|t| Value::Text(t.to_lowercase())).unwrap_or(Value::Null),
         "upper" | "ucase" => arg(0).to_text().map(|t| Value::Text(t.to_uppercase())).unwrap_or(Value::Null),
         "length" | "octet_length" => match arg(0) {
@@ -681,4 +691,142 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01 00:00:00.000000");
         assert_eq!(format_utc(1_798_329_600_123_456), "2026-12-27 00:00:00.123456");
     }
+}
+
+/// String functions of MySQL (arguments known not NULL). Positions count
+/// characters from 1; a negative SUBSTRING position counts from the end.
+fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
+    let text = |i: usize| a.get(i).and_then(|v| v.to_text()).unwrap_or_default();
+    let int = |i: usize| -> i64 {
+        match a.get(i) {
+            Some(Value::Int(n)) => *n,
+            Some(Value::UInt(n)) => (*n).min(i64::MAX as u64) as i64,
+            Some(v) => v.as_f64().map(|f| f.round() as i64).unwrap_or(0),
+            None => 0,
+        }
+    };
+    let chars = |s: &str| s.chars().collect::<Vec<char>>();
+    let t = |s: String| Value::Text(s);
+    Ok(match name {
+        "substring" | "substr" | "mid" => {
+            let s = chars(&text(0));
+            let n = s.len() as i64;
+            let pos = int(1);
+            let start = if pos > 0 { pos - 1 } else if pos < 0 { n + pos } else { return Ok(t(String::new())) };
+            if start < 0 || start >= n {
+                return Ok(t(String::new()));
+            }
+            let len = if a.len() > 2 { int(2).max(0) } else { n };
+            t(s[start as usize..(start + len).min(n) as usize].iter().collect())
+        }
+        "left" => t(text(0).chars().take(int(1).max(0) as usize).collect()),
+        "right" => {
+            let s = chars(&text(0));
+            let k = (int(1).max(0) as usize).min(s.len());
+            t(s[s.len() - k..].iter().collect())
+        }
+        "lpad" | "rpad" => {
+            let s = chars(&text(0));
+            let n = int(1);
+            if n < 0 {
+                return Ok(Value::Null);
+            }
+            let n = n as usize;
+            if n > 16 << 20 {
+                return Err("Result of lpad() was larger than max_allowed_packet".into());
+            }
+            if s.len() >= n {
+                return Ok(t(s[..n].iter().collect()));
+            }
+            let pad = chars(&text(2));
+            if pad.is_empty() {
+                return Ok(Value::Null);
+            }
+            let fill: String = pad.iter().cycle().take(n - s.len()).collect();
+            let s: String = s.into_iter().collect();
+            t(if name == "lpad" { fill + &s } else { s + &fill })
+        }
+        "repeat" => {
+            let s = text(0);
+            let n = int(1).max(0) as usize;
+            if s.len().saturating_mul(n) > 16 << 20 {
+                return Err("Result of repeat() was larger than max_allowed_packet".into());
+            }
+            t(s.repeat(n))
+        }
+        "space" => {
+            let n = int(0).max(0) as usize;
+            if n > 16 << 20 {
+                return Err("Result of space() was larger than max_allowed_packet".into());
+            }
+            t(" ".repeat(n))
+        }
+        // LOCATE(sub, s [, pos]), INSTR(s, sub): 1-based, 0 if absent; case
+        // as the comparison (folded).
+        "locate" | "position" | "instr" => {
+            let (sub, s) = if name == "instr" { (text(1), text(0)) } else { (text(0), text(1)) };
+            let from = if name == "locate" && a.len() > 2 { int(2) } else { 1 };
+            if from < 1 {
+                return Ok(Value::Int(0));
+            }
+            let (sub, s) = (chars(&sub.to_lowercase()), chars(&s.to_lowercase()));
+            let start = (from - 1) as usize;
+            if sub.is_empty() {
+                return Ok(Value::Int(if start <= s.len() { from } else { 0 }));
+            }
+            let found = (start..=s.len().saturating_sub(sub.len())).find(|&i| i + sub.len() <= s.len() && s[i..i + sub.len()] == sub[..]);
+            Value::Int(found.map_or(0, |i| i as i64 + 1))
+        }
+        "replace" => {
+            let (s, from, to) = (text(0), text(1), text(2));
+            if from.is_empty() {
+                t(s)
+            } else {
+                t(s.replace(&from, &to))
+            }
+        }
+        "insert" => {
+            let s = chars(&text(0));
+            let (pos, len) = (int(1), int(2));
+            if pos < 1 || pos as usize > s.len() {
+                return Ok(t(s.into_iter().collect()));
+            }
+            let start = pos as usize - 1;
+            let end = if len < 0 { s.len() } else { (start + len as usize).min(s.len()) };
+            t(s[..start].iter().collect::<String>() + &text(3) + &s[end..].iter().collect::<String>())
+        }
+        "reverse" => t(text(0).chars().rev().collect()),
+        "ltrim" => t(text(0).trim_start_matches(' ').to_string()),
+        "rtrim" => t(text(0).trim_end_matches(' ').to_string()),
+        "trim" => {
+            if a.len() == 1 {
+                return Ok(t(text(0).trim_matches(' ').to_string()));
+            }
+            let (side, rem, mut s) = (text(0), text(1), text(2));
+            if rem.is_empty() {
+                return Ok(t(s));
+            }
+            if side != "trailing" {
+                while let Some(r) = s.strip_prefix(rem.as_str()) {
+                    s = r.to_string();
+                }
+            }
+            if side != "leading" {
+                while let Some(r) = s.strip_suffix(rem.as_str()) {
+                    s = r.to_string();
+                }
+            }
+            t(s)
+        }
+        "ascii" => Value::Int(text(0).bytes().next().map_or(0, |b| b as i64)),
+        "strcmp" => {
+            let (x, y) = (text(0).to_lowercase(), text(1).to_lowercase());
+            Value::Int(match x.cmp(&y) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            })
+        }
+        _ => unreachable!(),
+    })
 }
