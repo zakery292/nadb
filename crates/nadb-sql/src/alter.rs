@@ -73,7 +73,7 @@ fn mentions(e: &Expr, n: &str) -> bool {
     let m = |x: &Expr| mentions(x, n);
     match e {
         Expr::Col(_, c) => c.eq_ignore_ascii_case(n),
-        Expr::Lit(_) | Expr::Keyword(..) | Expr::Star => false,
+        Expr::Lit(_) | Expr::Keyword(..) | Expr::Star | Expr::Subquery(_) | Expr::Exists(_) => false,
         Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } | Expr::Is { e: a, .. } => m(a),
         Expr::Binary(_, a, b) | Expr::Like { e: a, pat: b, .. } => m(a) || m(b),
         Expr::Func(_, args) => args.iter().any(m),

@@ -19,8 +19,9 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
-| Session | `USE`, `SET` (accepted; `autocommit` tracked), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection |
-| Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SET autocommit = 0/1` |
+| Session | `USE`, `SET` (assignments read token by token: `autocommit` and `foreign_key_checks` take 0/1/ON/OFF/TRUE/FALSE/DEFAULT and are kept per connection, other values are 1231; user variables, `GLOBAL` and other settings are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (`@@autocommit`, `@@foreign_key_checks` with its own values) |
+| Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1` |
+| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Not yet: subqueries in FROM (derived tables), correlation across two levels |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
 
@@ -38,7 +39,11 @@ serializable: no lost updates, no write skew. It aborts some interleavings
 that MySQL would serialize by waiting on row locks; it never blocks.
 
 - Auto-increment ids handed out inside open transactions are reserved, so
-  concurrent inserting transactions do not collide on ids.
+  concurrent inserting transactions do not collide on ids (an id is never
+  handed out twice, also when the same transaction inserts again later).
+- Savepoints keep a copy of the transaction's writes: `ROLLBACK TO` puts
+  them back and drops later savepoints, `RELEASE` drops it and later ones,
+  an unknown name is 1305. Reads stay recorded (COMMIT still checks them).
 - A schema change since BEGIN fails the COMMIT; CREATE/DROP inside a
   transaction is refused.
 - A leader change drops open transactions: the next statement answers 1213
@@ -201,7 +206,7 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
   renaming or dropping a column a check or generated column names; adding
   an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
-- Views,
-  subqueries, `UNION`, `RIGHT JOIN`, window functions.
+- Views, derived tables (subqueries in FROM), `UNION`, `RIGHT JOIN`,
+  window functions.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

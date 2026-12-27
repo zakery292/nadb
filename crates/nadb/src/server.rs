@@ -753,8 +753,50 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
-                            txs.insert(id, Tx { batch: Batch::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now() });
+                            txs.insert(id, Tx { batch: Batch::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now(), savepoints: Vec::new() });
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
+                        }
+                        // Savepoints: a copy of the transaction's writes, by name
+                        // (review of dee7926: SAVEPOINT was accepted and did
+                        // nothing, ROLLBACK TO was a syntax error).
+                        (Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_), Some(id)) => {
+                            let ans = match txs.get_mut(&id) {
+                                None => TX_LOST.to_string(),
+                                Some(t) => {
+                                    t.used = Instant::now();
+                                    let find = |t: &Tx, n: &str| t.savepoints.iter().rposition(|(m, _)| m.eq_ignore_ascii_case(n));
+                                    match &stmt {
+                                        Stmt::Savepoint(n) => {
+                                            if let Some(i) = find(t, n) {
+                                                t.savepoints.remove(i);
+                                            }
+                                            t.savepoints.push((n.clone(), t.batch.clone()));
+                                            "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
+                                        }
+                                        Stmt::RollbackTo(n) | Stmt::ReleaseSavepoint(n) => match find(t, n) {
+                                            None => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"SAVEPOINT {} does not exist\"}}", esc(n)),
+                                            Some(i) => {
+                                                if matches!(stmt, Stmt::RollbackTo(_)) {
+                                                    // Writes after it are undone; it stays, later ones go.
+                                                    t.batch = t.savepoints[i].1.clone();
+                                                    t.savepoints.truncate(i + 1);
+                                                } else {
+                                                    t.savepoints.truncate(i);
+                                                }
+                                                "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
+                                            }
+                                        },
+                                        _ => unreachable!(),
+                                    }
+                                }
+                            };
+                            let _ = reply.send(ans);
+                        }
+                        (Stmt::Savepoint(_), None) => {
+                            let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
+                        }
+                        (Stmt::RollbackTo(n) | Stmt::ReleaseSavepoint(n), None) => {
+                            let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"SAVEPOINT {} does not exist\"}}", esc(n)));
                         }
                         (Stmt::Rollback, Some(id)) => {
                             txs.remove(&id);
@@ -2015,6 +2057,8 @@ struct Tx {
     /// Catalog generation at BEGIN: a schema change since fails the COMMIT.
     catalog_gen: u64,
     used: Instant,
+    /// SAVEPOINTs in order: name and the writes as they were then.
+    savepoints: Vec<(String, Batch)>,
 }
 
 /// The shared state a transaction's statements read (not its own writes):
@@ -2084,6 +2128,18 @@ struct TxReader<'a> {
 
 impl Reader for TxReader<'_> {
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        // An AUTO_INCREMENT counter is past every id handed out: this
+        // transaction's, committed ones and those reserved by other open
+        // transactions (review of dee7926: A got 1, B 2, then A 2 again).
+        // A reset in this transaction's own writes stands.
+        if is_counter(k) {
+            if let Some(mine) = self.batch.changes.get(k) {
+                let Some(mine) = mine else { return None };
+                let base = self.base.get(k).map(|x| counter_value(&x)).unwrap_or(0);
+                let r = self.reserved.get(k).copied().unwrap_or(0);
+                return Some(counter_value(mine).max(base).max(r).to_le_bytes().to_vec());
+            }
+        }
         if let Some(v) = self.batch.changes.get(k) {
             return v.clone();
         }

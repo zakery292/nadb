@@ -322,9 +322,67 @@ fn like(text: &str, pat: &str, exact: bool) -> bool {
     m(&t, &p)
 }
 
+/// Runs a subquery for `eval`: (select, the outer row, exists-only) ->
+/// (column count, rows). Installed by the query layer for one statement
+/// (it needs the catalog and the reader, which expressions do not carry).
+pub type SubRunner<'a> = dyn Fn(&crate::ast::Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a;
+
+thread_local! {
+    static SUB: std::cell::Cell<Option<*const SubRunner<'static>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `body` with `runner` answering the subqueries its expressions meet.
+/// Nested statements install their own and the previous one comes back
+/// when they end (also on unwind).
+pub fn with_subqueries<R>(runner: &SubRunner<'_>, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*const SubRunner<'static>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUB.with(|s| s.set(self.0));
+        }
+    }
+    let p: *const SubRunner<'_> = runner;
+    // SAFETY: the pointer is only used by run_sub on this thread while this
+    // frame (which borrows `runner`) is alive: Restore puts the previous
+    // value back before `runner` can be dropped.
+    let p: *const SubRunner<'static> = unsafe { std::mem::transmute(p) };
+    let _restore = Restore(SUB.with(|s| s.replace(Some(p))));
+    body()
+}
+
+fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, exists: bool, ctx: &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> {
+    let Some(p) = SUB.with(|s| s.get()) else { return Err("subqueries are not supported here".into()) };
+    // SAFETY: see with_subqueries; set only while the runner is borrowed.
+    unsafe { (*p)(sel, row, exists, ctx) }
+}
+
 pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     Ok(match e {
+        Expr::Subquery(sel) => {
+            let (cols, rows) = run_sub(sel, row, false, ctx)?;
+            if cols != 1 {
+                return Err(format!("Operand should contain 1 column(s), the subquery has {}", cols));
+            }
+            if rows.len() > 1 {
+                return Err("Subquery returns more than 1 row".into());
+            }
+            rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null)
+        }
+        Expr::Exists(sel) => Value::Int(!run_sub(sel, row, true, ctx)?.1.is_empty() as i64),
+        Expr::In { e, list, not } if matches!(list.as_slice(), [Expr::Subquery(_)]) => {
+            let Expr::Subquery(sel) = &list[0] else { unreachable!() };
+            let (cols, rows) = run_sub(sel, row, false, ctx)?;
+            if cols != 1 {
+                return Err(format!("Operand should contain 1 column(s), the subquery has {}", cols));
+            }
+            if rows.is_empty() {
+                // x IN (empty) is false and NOT IN true, even for a NULL x.
+                return Ok(Value::Int(*not as i64));
+            }
+            let lits: Vec<Expr> = rows.into_iter().map(|mut r| crate::query::value_lit(&r.swap_remove(0))).collect();
+            return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
+        }
         Expr::Lit(l) => lit_value(l),
         Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?,
         Expr::Keyword(k, p) => match k.as_str() {

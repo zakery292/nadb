@@ -689,6 +689,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         "conflict" | "transaction_lost" => (1213, "40001"),
         "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
         _ if d.contains("duplicate entry") => (1062, "23000"),
+        _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
+        _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
+        _ if d.contains("operand should contain 1 column") => (1241, "21000"),
+        _ if d.starts_with("variable '") && d.contains("can't be set to the value") => (1231, "42000"),
         _ if d.contains("cannot add or update a child row") => (1452, "23000"),
         _ if d.contains("failed to open the referenced table") => (1824, "HY000"),
         _ if d.contains("duplicate column name") => (1060, "42S21"),
@@ -1697,27 +1701,62 @@ impl Conn {
                 return self.end_tx("ROLLBACK", more) && self.ok_after(more);
             }
             Ok(Some(Stmt::Other(w))) if w == "SET" => {
-                let l = sql.to_ascii_lowercase().replace(' ', "");
-                if l.contains("foreign_key_checks=0") || l.contains("foreign_key_checks=off") {
-                    self.sql.nofk = true;
-                } else if l.contains("foreign_key_checks=1") || l.contains("foreign_key_checks=on") {
-                    self.sql.nofk = false;
-                }
-                if l.contains("autocommit=0") || l.contains("autocommit=off") {
-                    self.autocommit = false;
-                } else if (l.contains("autocommit=1") || l.contains("autocommit=on")) && !self.autocommit {
-                    // Turning autocommit back on commits the open transaction.
-                    self.autocommit = true;
-                    if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
+                // Assignments read token by token (review of dee7926: a
+                // substring test let SET @note='autocommit=1' commit and
+                // '...foreign_key_checks=0' switch the checks off, while
+                // autocommit=FALSE was ignored).
+                let sets = match session_sets(sql) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.err(1231, "42000", &e);
                         return false;
+                    }
+                };
+                for (name, on) in sets {
+                    match name.as_str() {
+                        "foreign_key_checks" => self.sql.nofk = !on,
+                        "autocommit" if !on => self.autocommit = false,
+                        "autocommit" if !self.autocommit => {
+                            // Turning autocommit back on commits the open transaction.
+                            self.autocommit = true;
+                            if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
+                                return false;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.ok(0, 0, more, "");
                 return true;
             }
-            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() => {
+            Ok(Some(Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_))) => {
+                if !self.autocommit && self.sql.tx.is_none() && !self.begin_tx(more, false) {
+                    return false;
+                }
+                if self.sql.tx.is_none() {
+                    // Outside a transaction a savepoint holds nothing (as MySQL).
+                    if let Ok(Some(Stmt::RollbackTo(n) | Stmt::ReleaseSavepoint(n))) = &parsed {
+                        self.err(1305, "42000", &format!("SAVEPOINT {} does not exist", n));
+                        return false;
+                    }
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+                let ans = self.sql.run(&db, sql);
+                if ans.contains("\"ok\":true") {
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                if ans.contains("transaction_lost") {
+                    self.sql.tx = None;
+                    self.in_tx = false;
+                }
+                return self.answer(&ans, false, more, false);
+            }
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) => {
                 // Session-only: answer here, with this connection's session.
-                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk };
+                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit };
                 let cat = nadb_sql::catalog::Catalog::default();
                 let rd = Empty;
                 match nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s) {
@@ -2045,4 +2084,99 @@ mod tests {
 fn contains_ci(hay: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     !n.is_empty() && hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// The session settings a SET statement assigns that this layer keeps
+/// (autocommit, foreign_key_checks), as (name, on). User variables,
+/// GLOBAL scope names and other settings are passed over; a value that is
+/// not a boolean for one of the kept ones is an error (1231, as MySQL).
+fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
+    use nadb_sql::lexer::Tok;
+    let toks = nadb_sql::lexer::tokenize(sql).map_err(|e| e.msg)?;
+    let toks: Vec<&Tok> = toks.iter().map(|t| &t.tok).filter(|t| !matches!(t, Tok::End)).collect();
+    // Split the assignments after SET at top-level commas.
+    let mut parts: Vec<Vec<&Tok>> = vec![Vec::new()];
+    let mut depth = 0i32;
+    for t in toks.iter().skip(1) {
+        match t {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            Tok::Sym(",") if depth == 0 => {
+                parts.push(Vec::new());
+                continue;
+            }
+            Tok::Sym(";") => break,
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(t);
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        let mut it = p.into_iter().peekable();
+        let mut global = false;
+        while let Some(Tok::Word(w)) = it.peek() {
+            match w.to_ascii_uppercase().as_str() {
+                "SESSION" | "LOCAL" => {}
+                "GLOBAL" | "PERSIST" | "PERSIST_ONLY" => global = true,
+                _ => break,
+            }
+            it.next();
+        }
+        let Some(Tok::Word(name)) = it.next() else { continue };
+        let lower = name.to_ascii_lowercase();
+        let name = if let Some(r) = lower.strip_prefix("@@") {
+            match r.split_once('.') {
+                Some(("global" | "persist" | "persist_only", n)) => {
+                    global = true;
+                    n.to_string()
+                }
+                Some((_, n)) => n.to_string(),
+                None => r.to_string(),
+            }
+        } else if lower.starts_with('@') {
+            continue; // a user variable
+        } else {
+            lower
+        };
+        if global || !matches!(name.as_str(), "autocommit" | "foreign_key_checks") {
+            continue;
+        }
+        if !matches!(it.next(), Some(Tok::Sym("=") | Tok::Sym(":="))) {
+            continue;
+        }
+        let v = match it.next() {
+            Some(Tok::Num(n)) => n.clone(),
+            Some(Tok::Word(w)) | Some(Tok::Str(w)) => w.to_ascii_uppercase(),
+            other => format!("{:?}", other),
+        };
+        let on = match v.as_str() {
+            "1" | "ON" | "TRUE" | "DEFAULT" => true,
+            "0" | "OFF" | "FALSE" => false,
+            _ => return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v)),
+        };
+        if it.next().is_some() {
+            return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v));
+        }
+        out.push((name, on));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod session_set_tests {
+    use super::session_sets;
+
+    #[test]
+    fn set_reads_assignments_not_substrings() {
+        assert_eq!(session_sets("SET autocommit=FALSE").unwrap(), vec![("autocommit".into(), false)]);
+        assert_eq!(session_sets("SET autocommit = 0, foreign_key_checks = OFF").unwrap(), vec![("autocommit".into(), false), ("foreign_key_checks".into(), false)]);
+        assert_eq!(session_sets("SET @@session.autocommit=1").unwrap(), vec![("autocommit".into(), true)]);
+        assert_eq!(session_sets("SET SESSION foreign_key_checks='ON'").unwrap(), vec![("foreign_key_checks".into(), true)]);
+        assert!(session_sets("SET @note='autocommit=1'").unwrap().is_empty());
+        assert!(session_sets("SET @note='foreign_key_checks=0', NAMES utf8mb4").unwrap().is_empty());
+        assert!(session_sets("SET GLOBAL autocommit=0").unwrap().is_empty());
+        assert!(session_sets("SET sql_mode=(SELECT REPLACE(@@sql_mode,'autocommit=0',''))").unwrap().is_empty());
+        assert!(session_sets("SET autocommit=2").is_err());
+        assert!(session_sets("SET autocommit='maybe'").is_err());
+    }
 }

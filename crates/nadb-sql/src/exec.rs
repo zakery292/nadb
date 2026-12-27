@@ -123,6 +123,8 @@ pub struct Session {
     pub user: String,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
+    /// SET autocommit = 0 on this connection (@@autocommit reads it).
+    pub manual_commit: bool,
 }
 
 pub(crate) fn qualify(s: &Session, name: &str) -> String {
@@ -253,7 +255,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         Stmt::Update(u) => return crate::query::update(u, cat, rd, ctx, s),
         Stmt::Delete(d) => return crate::query::delete(d, cat, rd, ctx, s),
         Stmt::Select(_) | Stmt::Show(_) => return Err("a read: run it with query::select / query::show_stmt".into()),
-        Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Use(_) => Outcome::default(),
+        Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) => Outcome::default(),
         Stmt::Other(w) => return Err(format!("{} is not a write statement nadb executes", w)),
     };
     Ok((batch, out))

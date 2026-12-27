@@ -214,7 +214,7 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
                 walk(o, f);
             }
         }
-        Expr::Lit(_) | Expr::Col(..) | Expr::Keyword(..) | Expr::Star => {}
+        Expr::Lit(_) | Expr::Col(..) | Expr::Keyword(..) | Expr::Star | Expr::Subquery(_) | Expr::Exists(_) => {}
     }
 }
 
@@ -223,7 +223,11 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
 fn refs(e: &Expr, sources: &[Source]) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     let mut ok = true;
+    let mut sub = false;
     walk(e, &mut |x| {
+        if matches!(x, Expr::Subquery(_) | Expr::Exists(_)) {
+            sub = true;
+        }
         if let Expr::Col(q, n) = x {
             if n.starts_with('@') {
                 return;
@@ -234,6 +238,11 @@ fn refs(e: &Expr, sources: &[Source]) -> Option<Vec<usize>> {
             }
         }
     });
+    // A subquery may read any outer source (correlated): evaluated only
+    // once every source is bound.
+    if sub {
+        out.extend(0..sources.len());
+    }
     ok.then_some(out)
 }
 
@@ -330,6 +339,8 @@ pub(crate) fn map_funcs(e: &Expr, f: &dyn Fn(&str, &[Expr]) -> Option<Expr>) -> 
 pub(crate) fn value_lit(v: &Value) -> Expr {
     Expr::Lit(match v {
         Value::Null => Lit::Null,
+        // As 0x...: bytes that are not UTF-8 survive (subquery results).
+        Value::Bytes(b) => Lit::Num(format!("0x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>())),
         Value::Text(t) => Lit::Str(t.clone()),
         other => match other.to_text() {
             Some(t) => Lit::Num(t),
@@ -916,7 +927,147 @@ fn lookup(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Val
 // ---------- SELECT ----------
 
 /// Run a SELECT. Reads only; `rd` should be one consistent state.
+/// Runs subqueries for one statement (installed around select, update and
+/// delete). Columns the subquery's own tables do not have come from the
+/// outer row; a subquery that takes none is run once per statement.
+fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
+    let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
+    move |sel, outer, exists, ctx| {
+        let (mut bound, correlated) = bind_outer(sel, cat, s, outer)?;
+        if exists && bound.limit.is_none() && bound.order_by.is_empty() {
+            bound.limit = Some(1);
+        }
+        let key = if correlated { None } else { Some(format!("{}{:?}", exists, bound)) };
+        if let Some(hit) = key.as_ref().and_then(|k| cache.borrow().get(k).cloned()) {
+            return Ok(hit);
+        }
+        // The subquery's collations are its own; the outer ones come back after.
+        let saved = ctx.modes.clone();
+        let rs = select(&bound, cat, rd, ctx, s);
+        ctx.modes = saved;
+        let rs = rs?;
+        let out = (rs.columns.len(), rs.rows.clone());
+        if let Some(k) = key {
+            cache.borrow_mut().insert(k, out.clone());
+        }
+        Ok(out)
+    }
+}
+
+/// `sel` with every column its own tables do not have replaced by the outer
+/// row's value; true if any was (a correlated subquery).
+fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Result<(Select, bool), String> {
+    let inner = match &sel.from {
+        Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
+        None => Vec::new(),
+    };
+    let aliases: Vec<String> = sel.items.iter().filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
+    let mut correlated = false;
+    let mut fix = |e: &Expr| -> Expr {
+        map_cols(e, &mut |q, n| {
+            if n.starts_with('@') || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
+                return None;
+            }
+            let v = outer(q, n)?;
+            correlated = true;
+            Some(value_lit(&v))
+        })
+    };
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = fix(e);
+        }
+    }
+    for j in b.joins.iter_mut() {
+        j.on = j.on.as_ref().map(&mut fix);
+    }
+    b.filter = b.filter.as_ref().map(&mut fix);
+    b.group_by = b.group_by.iter().map(&mut fix).collect();
+    b.having = b.having.as_ref().map(&mut fix);
+    b.order_by = b.order_by.iter().map(|(e, d)| (fix(e), *d)).collect();
+    Ok((b, correlated))
+}
+
+/// A copy of `e` with columns replaced where `f` answers (nested subqueries
+/// are left to their own binding).
+fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option<Expr>) -> Expr {
+    macro_rules! m {
+        ($x:expr) => {
+            Box::new(map_cols($x, f))
+        };
+    }
+    match e {
+        Expr::Col(q, n) => f(q.as_deref(), n).unwrap_or_else(|| e.clone()),
+        Expr::Func(n, args) => Expr::Func(n.clone(), args.iter().map(|a| map_cols(a, f)).collect()),
+        Expr::Unary(o, a) => Expr::Unary(o, m!(a)),
+        Expr::Binary(o, a, b) => {
+            let a = m!(a);
+            Expr::Binary(o.clone(), a, m!(b))
+        }
+        Expr::In { e, list, not } => {
+            let e2 = m!(e);
+            Expr::In { e: e2, list: list.iter().map(|a| map_cols(a, f)).collect(), not: *not }
+        }
+        Expr::Between { e, lo, hi, not } => {
+            let (e2, lo2) = (m!(e), m!(lo));
+            Expr::Between { e: e2, lo: lo2, hi: m!(hi), not: *not }
+        }
+        Expr::Like { e, pat, not } => {
+            let e2 = m!(e);
+            Expr::Like { e: e2, pat: m!(pat), not: *not }
+        }
+        Expr::Is { e, what, not } => Expr::Is { e: m!(e), what: what.clone(), not: *not },
+        Expr::Case { operand, arms, otherwise } => {
+            let operand = operand.as_ref().map(|o| m!(o));
+            let arms = arms.iter().map(|(a, b)| (map_cols(a, f), map_cols(b, f))).collect();
+            Expr::Case { operand, arms, otherwise: otherwise.as_ref().map(|o| m!(o)) }
+        }
+        Expr::Cast { e, ty } => Expr::Cast { e: m!(e), ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: m!(e), path: path.clone(), unquote: *unquote },
+        other => other.clone(),
+    }
+}
+
+/// Does the statement hold a subquery (then it reads tables even without
+/// FROM)?
+pub fn uses_subquery(sel: &Select) -> bool {
+    let mut found = false;
+    let mut look = |e: &Expr| walk(e, &mut |x| found |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
+    for it in &sel.items {
+        if let SelItem::Expr(e, _) = it {
+            look(e);
+        }
+    }
+    sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().filter_map(|j| j.on.as_ref())).for_each(&mut look);
+    found
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let runner = subquery_runner(cat, rd, s);
+    crate::eval::with_subqueries(&runner, || select_top(sel, cat, rd, ctx, s))
+}
+
+fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    // Session settings read the connection's values (review of dee7926:
+    // @@autocommit was always 1).
+    let owned;
+    let sel = if format!("{:?}", sel.items).to_ascii_lowercase().contains("@@") {
+        let mut b = sel.clone();
+        for it in b.items.iter_mut() {
+            if let SelItem::Expr(e, _) = it {
+                *e = map_cols(e, &mut |_, n| match n.to_ascii_lowercase().trim_start_matches("@@").trim_start_matches("session.") {
+                    "autocommit" if n.starts_with("@@") => Some(value_lit(&Value::Int(!s.manual_commit as i64))),
+                    "foreign_key_checks" if n.starts_with("@@") => Some(value_lit(&Value::Int(!s.no_fk_checks as i64))),
+                    _ => None,
+                });
+            }
+        }
+        owned = b;
+        &owned
+    } else {
+        sel
+    };
     let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
     if names_info {
         let is = crate::infoschema::build(cat, rd);
@@ -1384,6 +1535,11 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let runner = subquery_runner(cat, rd, s);
+    crate::eval::with_subqueries(&runner, || update_inner(u, cat, rd, ctx, s))
+}
+
+fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let (t, rows) = matching(&u.table, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
     let targets: Vec<(usize, Expr)> = u.sets.iter().map(|(c, e)| t.column(c).map(|i| (i, with_session(e, s))).ok_or_else(|| format!("unknown column {} in {}", c, t.name))).collect::<Result<_, _>>()?;
     for (ci, _) in &targets {
@@ -1500,6 +1656,11 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
 }
 
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let runner = subquery_runner(cat, rd, s);
+    crate::eval::with_subqueries(&runner, || delete_inner(d, cat, rd, ctx, s))
+}
+
+fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let (t, rows) = matching(&d.table, &d.filter, &d.order_by, d.limit, cat, rd, ctx, s)?;
     let mut batch = Batch::default();
     let mut out = Outcome::default();
@@ -1733,6 +1894,48 @@ mod tests {
         }
         .unwrap_or_else(|e| panic!("{}: {}", sql, e));
         rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
+    }
+
+    #[test]
+    fn subqueries_scalar_exists_and_in() {
+        let db = Mem::default();
+        for sql in [
+            "CREATE TABLE r (id INT PRIMARY KEY, dev VARCHAR(20), read_at DATETIME NULL, bid BINARY(4))",
+            "CREATE TABLE m (id INT PRIMARY KEY, rid INT, kind VARCHAR(10), created_at DATETIME, INDEX(rid))",
+            "INSERT INTO r VALUES (1,'d1',NULL,X'00ff0001'),(2,'d1','2026-01-02 00:00:00',X'00ff0002'),(3,'d2',NULL,X'00ff0003')",
+            "INSERT INTO m VALUES (1,1,'platform','2026-01-01 00:00:00'),(2,1,'user','2026-01-01 00:00:00'),(3,2,'platform','2026-01-01 00:00:00'),(4,2,'platform','2026-01-03 00:00:00')",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        // Correlated scalar in the select list, outer table by alias.
+        assert_eq!(q(&db, "SELECT o.id, (SELECT COUNT(*) FROM m x WHERE x.rid = o.id) AS n FROM r AS o ORDER BY o.id"), vec![vec!["1", "2"], vec!["2", "2"], vec!["3", "0"]]);
+        // Correlated EXISTS reading two outer columns.
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM r WHERE r.dev = 'd1' AND EXISTS (SELECT 1 FROM m WHERE m.rid = r.id AND m.kind = 'platform' AND (r.read_at IS NULL OR m.created_at > r.read_at))"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT id FROM r WHERE NOT EXISTS (SELECT 1 FROM m WHERE m.rid = r.id)"), vec![vec!["3"]]);
+        // IN / NOT IN, empty set, binary values.
+        assert_eq!(q(&db, "SELECT id FROM r WHERE id IN (SELECT rid FROM m WHERE kind = 'user')"), vec![vec!["1"]]);
+        assert_eq!(q(&db, "SELECT id FROM r WHERE id NOT IN (SELECT rid FROM m) ORDER BY id"), vec![vec!["3"]]);
+        assert!(q(&db, "SELECT id FROM r WHERE id IN (SELECT rid FROM m WHERE kind = 'none')").is_empty());
+        assert_eq!(q(&db, "SELECT id FROM r WHERE NULL NOT IN (SELECT rid FROM m WHERE kind = 'none') ORDER BY id").len(), 3);
+        assert_eq!(q(&db, "SELECT id FROM r WHERE bid IN (SELECT bid FROM r WHERE id >= 2) ORDER BY id"), vec![vec!["2"], vec!["3"]]);
+        // Uncorrelated, no FROM, ORDER BY + LIMIT inside.
+        assert_eq!(q(&db, "SELECT (SELECT MAX(created_at) FROM m), (SELECT 5)"), vec![vec!["2026-01-03 00:00:00", "5"]]);
+        assert_eq!(q(&db, "SELECT id, (SELECT kind FROM m WHERE m.rid = r.id ORDER BY m.id DESC LIMIT 1) FROM r ORDER BY id"), vec![vec!["1", "user"], vec!["2", "platform"], vec!["3", "NULL"]]);
+        // Inner columns win over outer ones of the same name.
+        assert_eq!(q(&db, "SELECT id, (SELECT COUNT(*) FROM m WHERE id > 2) FROM r WHERE id = 1"), vec![vec!["1", "2"]]);
+        // Writes.
+        run(&db, "UPDATE r SET dev = 'd9' WHERE id IN (SELECT rid FROM m WHERE kind = 'user')").unwrap();
+        assert_eq!(q(&db, "SELECT dev FROM r WHERE id = 1"), vec![vec!["d9"]]);
+        run(&db, "DELETE FROM m WHERE rid IN (SELECT id FROM r WHERE dev = 'd9')").unwrap();
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM m"), vec![vec!["2"]]);
+        // Errors as MySQL.
+        let cat = Catalog::load(&db).unwrap();
+        let err = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap_err()
+        };
+        assert!(err("SELECT (SELECT id FROM r)").contains("more than 1 row"));
+        assert!(err("SELECT (SELECT id, dev FROM r LIMIT 1)").contains("1 column"));
     }
 
     fn reads(db: &Mem, sql: &str) -> usize {

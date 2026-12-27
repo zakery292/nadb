@@ -539,6 +539,19 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("COMMIT") {
             self.skip_to_semicolon();
             Stmt::Commit
+        } else if self.is_kw("SAVEPOINT") {
+            self.bump();
+            Stmt::Savepoint(self.ident()?)
+        } else if self.is_kw("ROLLBACK") && (self.is_kw_at(1, "TO") || (self.is_kw_at(1, "WORK") && self.is_kw_at(2, "TO"))) {
+            self.bump();
+            self.eat_kw("WORK");
+            self.expect_kw("TO")?;
+            self.eat_kw("SAVEPOINT");
+            Stmt::RollbackTo(self.ident()?)
+        } else if self.is_kw("RELEASE") && self.is_kw_at(1, "SAVEPOINT") {
+            self.bump();
+            self.bump();
+            Stmt::ReleaseSavepoint(self.ident()?)
         } else if self.is_kw("ROLLBACK") && !self.is_kw_at(1, "TO") {
             self.skip_to_semicolon();
             Stmt::Rollback
@@ -1200,6 +1213,12 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("IN") {
                 self.expect_sym("(")?;
+                if self.is_kw("SELECT") {
+                    let sel = self.select()?;
+                    self.expect_sym(")")?;
+                    l = Expr::In { e: Box::new(l), list: vec![Expr::Subquery(Box::new(sel))], not };
+                    continue;
+                }
                 let mut list = vec![self.expr()?];
                 while self.eat_sym(",") {
                     list.push(self.expr()?);
@@ -1294,6 +1313,19 @@ impl<'a> Parser<'a> {
         }
         match self.peek().clone() {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
+            Tok::Sym("(") if self.is_kw_at(1, "SELECT") => {
+                self.bump();
+                let sel = self.select()?;
+                self.expect_sym(")")?;
+                Ok(Expr::Subquery(Box::new(sel)))
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT") => {
+                self.bump();
+                self.bump();
+                let sel = self.select()?;
+                self.expect_sym(")")?;
+                Ok(Expr::Exists(Box::new(sel)))
+            }
             Tok::Sym("(") => {
                 self.bump();
                 let e = self.expr()?;

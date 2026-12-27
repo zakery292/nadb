@@ -29,6 +29,12 @@ pub enum Expr {
     /// `col -> '$.path'` (false) or `col ->> '$.path'` (true).
     Json { e: Box<Expr>, path: String, unquote: bool },
     Star,
+    /// `(SELECT ...)` as a value: one column, at most one row (NULL if none).
+    /// As the only item of an IN list, `x IN (SELECT ...)`: the rows' first
+    /// column. Correlated columns come from the outer row.
+    Subquery(Box<Select>),
+    /// `EXISTS (SELECT ...)`.
+    Exists(Box<Select>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +298,10 @@ pub enum Stmt {
     Begin,
     Commit,
     Rollback,
+    /// SAVEPOINT name / ROLLBACK TO [SAVEPOINT] name / RELEASE SAVEPOINT name.
+    Savepoint(String),
+    RollbackTo(String),
+    ReleaseSavepoint(String),
     Use(String),
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
