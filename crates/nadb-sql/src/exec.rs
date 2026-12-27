@@ -1827,7 +1827,7 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a'"), vec!["2"]);
         // The index serves an equality on the bytes; another collation asked
         // for reads around it.
-let plan = |sql: &str| format!("{:?}", crate::explain::explain(&crate::parse_script(sql).unwrap().remove(0).stmt, None, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().rows);
+let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::parse_script(sql).unwrap().remove(0).stmt, None, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().rows);
         assert!(plan("SELECT id FROM bx WHERE vb = 'a'").contains("\"ref\""), "{}", plan("SELECT id FROM bx WHERE vb = 'a'"));
         run(&db, "CREATE TABLE kb (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_bin, w VARCHAR(10), KEY (v))").unwrap();
         run(&db, "INSERT INTO kb VALUES (1, 'k5', 'K5'), (2, 'K5', 'k5'), (3, 'k5 ', 'x')").unwrap();
@@ -1845,6 +1845,23 @@ let plan = |sql: &str| format!("{:?}", crate::explain::explain(&crate::parse_scr
         assert_eq!(r("SELECT id FROM bx WHERE vb IN ('a', 'b')"), vec!["2"]);
         assert_eq!(r("SELECT vb = 'a', (SELECT b.vb = 'a'), (SELECT (SELECT b.vb = 'a') FROM (SELECT 1 j) y) FROM bx b ORDER BY id"), vec!["0,0,0", "1,1,1"]);
         assert_eq!(r("SELECT COUNT(DISTINCT vb), COUNT(*) FROM bx"), vec!["2,2"]);
+        // P186 sent back: LIKE on bytes counts bytes; a binary against a _bin
+        // text compares bytes without padding; a subquery's binary column
+        // decides the collation it is compared under.
+        run(&db, "CREATE TABLE b2 (id INT PRIMARY KEY, vb VARBINARY(10), ui VARCHAR(10) COLLATE utf8mb4_bin, ci VARCHAR(10), ub VARCHAR(10) COLLATE utf8mb4_bin, f INT DEFAULT 0)").unwrap();
+        run(&db, "INSERT INTO b2 VALUES (1, 'é', 'a ', 'A', 'a', 0), (2, 'e', 'a', 'a', 'A', 0), (3, 'a', 'x', 'a ', 'b', 0)").unwrap();
+        assert_eq!(r("SELECT id FROM b2 WHERE vb LIKE '_' ORDER BY id"), vec!["2", "3"]);
+        assert_eq!(r("SELECT ui k, COUNT(*) FROM b2 GROUP BY k ORDER BY HEX(k)"), vec!["a ,2", "x,1"]);
+        assert_eq!(r("SELECT ui k FROM b2 ORDER BY LENGTH(k) DESC, k"), vec!["a ", "a", "x"]);
+        assert_eq!(r("SELECT id, ui AS id2 FROM b2 ORDER BY -id2, id"), vec!["1,a ", "2,a", "3,x"]);
+        assert_eq!(r("SELECT id FROM b2 WHERE vb LIKE '__' ORDER BY id"), vec!["1"]);
+        assert_eq!(r("SELECT a.id, b.id FROM b2 a JOIN b2 b ON a.ui = b.vb ORDER BY 1, 2"), vec!["2,3"]);
+        assert_eq!(r("SELECT a.id, b.id FROM b2 a JOIN b2 b ON b.vb = a.ui ORDER BY 1, 2"), vec!["2,3"]);
+        assert_eq!(r("SELECT id FROM b2 WHERE ci = (SELECT MAX(z.vb) FROM b2 z WHERE z.id = 3) ORDER BY id"), vec!["2"]);
+        assert_eq!(r("SELECT id FROM b2 WHERE ci = (SELECT MIN(z.ub) FROM b2 z) ORDER BY id"), vec!["1"]);
+        assert_eq!(r("SELECT id FROM b2 WHERE (SELECT MIN(z.ub) FROM b2 z) = ci ORDER BY id"), vec!["1"]);
+        assert_eq!(run(&db, "UPDATE b2 SET f = 1 WHERE ci = (SELECT MIN(z.vb) FROM bx z)").unwrap().affected, 1);
+        assert_eq!(run(&db, "DELETE FROM b2 WHERE ci = (SELECT MAX(z.vb) FROM bx z WHERE z.id = 1)").unwrap().affected, 1);
         // P186: nor do values that differ in trailing spaces only.
         run(&db, "INSERT INTO bx (id, vb) VALUES (3, 'a ')").unwrap();
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a' ORDER BY id"), vec!["2"]);

@@ -3043,6 +3043,57 @@ pub(crate) fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option
     }
 }
 
+/// A scalar subquery compared with something, whose column has a binary
+/// collation, marked with it (eval::OF_COLLATION), as MySQL compares it
+/// under its column's collation (P186: ci = (SELECT MAX(z.vb) ...) and
+/// ci = (SELECT MAX(z.ub) ...) compared folded).
+pub(crate) fn mark_subqueries(e: &Expr, cat: &Catalog, s: &Session) -> Expr {
+    let of = |sub: &Select| -> Option<TextMode> {
+        let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
+        let from = sub.from.as_ref()?;
+        let sources = resolve_sources(from, &sub.joins, cat, s).ok()?;
+        let ctx = Ctx { modes: modes_for(&sources), ..Ctx::default() };
+        crate::eval::expr_mode(item, &ctx).filter(|m| matches!(m, TextMode::Exact { .. }))
+    };
+    let mark = |x: &Expr| -> Expr {
+        let x = mark_subqueries(x, cat, s);
+        match &x {
+            Expr::Subquery(sub) => match of(sub) {
+                Some(m) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str(if m == (TextMode::Exact { pad: true }) { "utf8mb4_bin" } else { "utf8mb4_0900_bin" }.into()))]),
+                None => x,
+            },
+            _ => x,
+        }
+    };
+    match e {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "<=>") => Expr::Binary(o.clone(), Box::new(mark(a)), Box::new(mark(b))),
+        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), Box::new(mark_subqueries(a, cat, s)), Box::new(mark_subqueries(b, cat, s))),
+        Expr::Unary(o, a) => Expr::Unary(o, Box::new(mark_subqueries(a, cat, s))),
+        Expr::Func(n, a) if n != crate::eval::OF_COLLATION => Expr::Func(n.clone(), a.iter().map(|x| mark_subqueries(x, cat, s)).collect()),
+        Expr::Case { operand, arms, otherwise } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(mark_subqueries(o, cat, s))),
+            arms: arms.iter().map(|(w, v)| (mark_subqueries(w, cat, s), mark_subqueries(v, cat, s))).collect(),
+            otherwise: otherwise.as_ref().map(|o| Box::new(mark_subqueries(o, cat, s))),
+        },
+        other => other.clone(),
+    }
+}
+
+fn mark_select(sel: &Select, cat: &Catalog, s: &Session) -> Select {
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = mark_subqueries(e, cat, s);
+        }
+    }
+    b.filter = b.filter.as_ref().map(|e| mark_subqueries(e, cat, s));
+    b.having = b.having.as_ref().map(|e| mark_subqueries(e, cat, s));
+    for j in b.joins.iter_mut() {
+        j.ons_mut().for_each(|e| *e = mark_subqueries(e, cat, s));
+    }
+    b
+}
+
 /// Does the expression hold a subquery?
 pub fn has_subquery(e: &Expr) -> bool {
     let mut found = false;
@@ -3084,6 +3135,13 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let runner = subquery_runner(cat, rd, s);
+    let marked;
+    let sel = if uses_subquery(sel) {
+        marked = mark_select(sel, cat, s);
+        &marked
+    } else {
+        sel
+    };
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
         expanded = crate::views::expand(sel, cat, s)?;
@@ -4086,6 +4144,16 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         .order_by
         .iter()
         .map(|(e, d)| {
+            // An alias inside an expression (ORDER BY HEX(k), k an alias)
+            // stands for what it names, where no table's column has that
+            // name (P186 sent back: it was 1054).
+            let inside;
+            let e = if alias_of(e).is_none() {
+                inside = map_cols(e, &mut |q, n| if q.is_none() && locate(&sources, None, n).is_none() { cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).map(|i| exprs[i].clone()) } else { None });
+                &inside
+            } else {
+                e
+            };
             let x = alias_of(e).map_or(e, |i| &exprs[i]);
             let y = sort_form(x, &sources);
             (if y == *x { e.clone() } else { y }, *d)
@@ -4973,6 +5041,13 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
+    let marked;
+    let u = if u.filter.as_ref().is_some_and(has_subquery) {
+        marked = Update { filter: u.filter.as_ref().map(|e| mark_subqueries(e, cat, s)), ..u.clone() };
+        &marked
+    } else {
+        u
+    };
     crate::eval::with_subqueries(&runner, || update_inner(u, cat, rd, ctx, s))
 }
 
@@ -5444,6 +5519,13 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
+    let marked;
+    let d = if d.filter.as_ref().is_some_and(has_subquery) {
+        marked = Delete { filter: d.filter.as_ref().map(|e| mark_subqueries(e, cat, s)), ..d.clone() };
+        &marked
+    } else {
+        d
+    };
     crate::eval::with_subqueries(&runner, || delete_inner(d, cat, rd, ctx, s))
 }
 

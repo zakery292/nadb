@@ -47,6 +47,10 @@ pub const OF_MEMBERS: &str = "of members";
 /// A TIME column of a row further out (its value, cast): compared as a
 /// column is, which reads a text next to it as a time (MySQL).
 pub const AS_COLUMN: &str = "as column";
+/// A scalar subquery whose column has a binary collation: (subquery,
+/// collation). It is the subquery's value, compared under that collation
+/// as a column's would be (query::mark_subqueries).
+pub const OF_COLLATION: &str = "of collation";
 
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
@@ -77,7 +81,10 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
         if let Some(m) = column_mode(e, &f) {
             {
                 match got {
-                    // A binary collation decides over another.
+                    // A binary collation decides over another; of two, the
+                    // one without padding (a BINARY or VARBINARY against a
+                    // _bin column compares bytes: P186, 'a ' <> 'a').
+                    Some(TextMode::Exact { pad: true }) if m == (TextMode::Exact { pad: false }) => got = Some(m),
                     Some(TextMode::Exact { .. }) => {}
                     Some(_) if matches!(m, TextMode::Exact { .. }) => got = Some(m),
                     Some(g) if g != m => return Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", g.describe(), m.describe(), op)),
@@ -127,6 +134,10 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
         },
         // BINARY x and CAST(x AS BINARY): byte by byte.
         Expr::Cast { ty, .. } if ty.split('(').next().is_some_and(|h| h.trim() == "binary") => Some(TextMode::Exact { pad: false }),
+        Expr::Func(n, a) if n == OF_COLLATION => match a.get(1) {
+            Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
+            _ => None,
+        },
         Expr::Func(n, a) if n == "nullif" => of(&mut a.iter().take(1)),
         Expr::Func(n, a) if n == "if" => of(&mut a.iter().skip(1)),
         Expr::Func(n, a) if OF_ARGS.contains(&n.as_str()) => of(&mut a.iter()),
@@ -723,8 +734,16 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Like { e, pat, not } => {
             let exact = matches!(mode_of(e, pat, "LIKE", ctx)?, Some(TextMode::Exact { .. }));
             let (v, p) = (ev(e, ctx)?, ev(pat, ctx)?);
-            match (v.to_text(), p.to_text()) {
-                (Some(t), Some(p)) => Value::Int((like(&t, &p, exact) != *not) as i64),
+            // A binary string matches byte by byte: '_' is one byte (P186:
+            // vb LIKE '_' matched the two bytes of 'é').
+            let bytes = |v: &Value| match v {
+                Value::Bytes(b) => Some(b.iter().map(|&x| x as char).collect::<String>()),
+                v => v.to_text().map(|t| t.bytes().map(|x| x as char).collect()),
+            };
+            let binary = matches!(v, Value::Bytes(_)) || matches!(p, Value::Bytes(_));
+            let (t, p) = if binary { (bytes(&v), bytes(&p)) } else { (v.to_text(), p.to_text()) };
+            match (t, p) {
+                (Some(t), Some(p)) => Value::Int((like(&t, &p, exact || binary) != *not) as i64),
                 _ => Value::Null,
             }
         }
@@ -1112,7 +1131,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "uuid" => Value::Text(ctx.uuid()),
         // An ENUM or SET where a number is wanted (query::by_number).
-        OF_MEMBERS | AS_COLUMN => arg(0),
+        OF_MEMBERS | AS_COLUMN | OF_COLLATION => arg(0),
         ENUM_NUMBER | SET_NUMBER => match arg(0) {
             Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),
             v => v,
