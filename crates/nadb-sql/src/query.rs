@@ -1770,6 +1770,20 @@ mod tests {
         run(&db, "INSERT INTO ci VALUES (1, 'Abc', 'Abc'), (2, 'abc ', 'abc ')").unwrap();
         assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE a = 'ABC'"), vec![vec!["2"]], "padded: trailing space ignored");
         assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE b = 'ABC'"), vec![vec!["1"]], "no pad: 'abc ' differs");
+        // Two columns of different collations: refused both ways round,
+        // as MySQL; the same collation on both sides is fine.
+        run(&db, "CREATE TABLE app.bt (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_bin)").unwrap();
+        run(&db, "CREATE TABLE app.ft (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)").unwrap();
+        run(&db, "INSERT INTO bt VALUES (1, 'A')").unwrap();
+        run(&db, "INSERT INTO ft VALUES (1, 'a')").unwrap();
+        for on in ["bt.v = ft.v", "ft.v = bt.v", "bt.v <=> ft.v", "ft.v IN (bt.v)"] {
+            let sql = format!("SELECT bt.id FROM bt JOIN ft ON {}", on);
+            let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
+            let Stmt::Select(sel) = stmt else { panic!() };
+            let e = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err();
+            assert!(e.contains("Illegal mix of collations"), "{}: {}", on, e);
+        }
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM bt b1 JOIN bt b2 ON b1.v = b2.v"), vec![vec!["1"]]);
         // A join: each side's qualifier finds its own collation.
         assert_eq!(q(&db, "SELECT ci.id FROM ci JOIN acc ON acc.u = 'alice' WHERE ci.a = 'abc' ORDER BY ci.id"), vec![vec!["1"], vec!["2"]]);
     }

@@ -33,12 +33,18 @@ impl std::fmt::Debug for Modes {
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
 /// 'alice' too, so ALTER/DROP USER touched both accounts).
-fn mode_of(a: &Expr, b: &Expr, ctx: &Ctx) -> Option<TextMode> {
+/// Two columns of different collations: MySQL's "Illegal mix of
+/// collations" (review of 5eb7a31: taking the first column's made
+/// `b.v = f.v` and `f.v = b.v` disagree).
+fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
     let one = |e: &Expr| match (e, &ctx.modes.0) {
         (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
         _ => None,
     };
-    one(a).or_else(|| one(b))
+    match (one(a), one(b)) {
+        (Some(x), Some(y)) if x != y => Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", x.describe(), y.describe(), op)),
+        (x, y) => Ok(x.or(y)),
+    }
 }
 
 /// `compare` under a collation: exact (code points) or folded, with or
@@ -318,7 +324,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 _ => {}
             }
             let (x, y) = (ev(a, ctx)?, ev(b, ctx)?);
-            let m = mode_of(a, b, ctx);
+            let m = if matches!(op.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") { mode_of(a, b, op, ctx)? } else { None };
             let compare = |x: &Value, y: &Value| compare_in(x, y, m);
             match op.as_str() {
                 "=" => boolv(compare(&x, &y).map(|o| o == Ordering::Equal)),
@@ -356,7 +362,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             let mut saw_null = false;
             for item in list {
                 let w = ev(item, ctx)?;
-                match compare_in(&v, &w, mode_of(e, item, ctx)) {
+                match compare_in(&v, &w, mode_of(e, item, "IN", ctx)?) {
                     Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
                     None => saw_null = true,
                     _ => {}
@@ -370,7 +376,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         }
         Expr::Between { e, lo, hi, not } => {
             let (v, l, h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
-            let m = mode_of(e, e, ctx);
+            let m = mode_of(e, lo, "BETWEEN", ctx)?.or(mode_of(e, hi, "BETWEEN", ctx)?);
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 _ => None,

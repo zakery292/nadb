@@ -39,6 +39,15 @@ impl TextMode {
             TextMode::Exact { pad }
         }
     }
+    /// For messages: what kind of comparison it is.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            TextMode::Exact { pad: true } => "binary, pad space",
+            TextMode::Exact { pad: false } => "binary, no pad",
+            TextMode::Folded { pad: true } => "case-insensitive, pad space",
+            TextMode::Folded { pad: false } => "case-insensitive, no pad",
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self {
             TextMode::Exact { .. } => "exact",

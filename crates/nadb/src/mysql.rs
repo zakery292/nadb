@@ -692,6 +692,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("cannot add or update a child row") => (1452, "23000"),
         _ if d.contains("failed to open the referenced table") => (1824, "HY000"),
         _ if d.contains("duplicate column name") => (1060, "42S21"),
+        _ if d.contains("illegal mix of collations") => (1267, "HY000"),
         _ if d.contains("duplicate key name") => (1061, "42000"),
         _ if d.contains("check that column/key exists") => (1091, "42000"),
         _ if d.contains("multiple primary key defined") => (1068, "42000"),
