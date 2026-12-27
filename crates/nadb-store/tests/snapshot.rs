@@ -285,3 +285,50 @@ fn key_counts_match_visible_rows_across_flushes_and_compactions() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn historical_views_keep_versions_across_page_splits_and_rollback() {
+    let dir = tmp("shared");
+    let mut s = Store::open(&dir, Options::default()).unwrap();
+    for v in 1..=800u64 {
+        s.write(b"k".to_vec(), v, (v % 3 != 0).then(|| v.to_le_bytes().to_vec()));
+        s.set_applied(v);
+    }
+    let before = s.view(800).unwrap();
+    for at in 0..=800u64 {
+        let v = s.view(at).unwrap();
+        let expected = (at % 3 != 0).then(|| at.to_le_bytes().to_vec());
+        assert_eq!(v.get(b"k"), expected);
+        assert_eq!(v.count_range(b"k", b"l"), usize::from(expected.is_some()));
+        assert_eq!(v.rows().collect::<Vec<_>>(), expected.map(|x| (b"k".to_vec(), x)).into_iter().collect::<Vec<_>>());
+    }
+    s.rollback(400).unwrap();
+    s.write(b"k".to_vec(), 800, None);
+    s.set_applied(800);
+    assert_eq!(s.view(800).unwrap().get(b"k"), None);
+    assert_eq!(before.get(b"k"), Some(800u64.to_le_bytes().to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_keeps_frozen_and_active_roots_when_versions_are_reused() {
+    let dir = tmp("roots");
+    let mut s = Store::open(&dir, small()).unwrap();
+    s.write(b"a".to_vec(), 1, Some(vec![1]));
+    s.set_applied(1);
+    s.write(b"b".to_vec(), 2, Some(vec![2; 5000]));
+    s.set_applied(2); // Flush pending.
+    s.write(b"a".to_vec(), 3, None);
+    s.set_applied(3);
+    let v = s.view(3).unwrap();
+    assert_eq!(s.view(2).unwrap().get(b"a"), Some(vec![1]));
+    s.rollback(1).unwrap();
+    s.write(b"c".to_vec(), 2, Some(vec![3]));
+    s.set_applied(2);
+    assert_eq!(s.view(2).unwrap().get(b"b"), None);
+    assert_eq!(s.view(2).unwrap().count_range(b"a", b"d"), 2);
+    assert_eq!(v.get(b"a"), None);
+    assert_eq!(v.count_range(b"a", b"d"), 1);
+    assert_eq!(v.rows().collect::<Vec<_>>(), vec![(b"b".to_vec(), vec![2; 5000])]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

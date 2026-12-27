@@ -28,9 +28,10 @@ try "level 0 merges only its newest table" "                self.l0.clone()
             } else {"
 try "lower overlap misses the edge tables" "self.levels[target - 1].iter().filter(|t| t.overlaps(&lo, &hi))" "self.levels[target - 1].iter().filter(|t| t.first_key > lo && t.last_key < hi)"
 try "merge tie keeps older source" ".then(o.src.cmp(&self.src))" ".then(self.src.cmp(&o.src))"
-try "rollback forgets frozen memtable filter" "                if k.1 .0 <= to {
-                    self.mem.insert(k.clone(), v.clone());" "                if true {
-                    self.mem.insert(k.clone(), v.clone());"
+try "rollback forgets the memtable filter" ".flat_map(|m| m.iter()).filter(|r| r.ver <= to)" ".flat_map(|m| m.iter())"
+try "rollback drops the frozen memtable" "imm.iter().chain([&mem]).flat_map" "[&mem].into_iter().flat_map"
+try "view get ignores its version in the memtable" "if let Some(r) = m.get(key, self.at) {" "if let Some(r) = m.get(key, Version::MAX) {"
+try "view count ignores its version" "if *ver <= self.at && decided" "if decided"
 try "flush checkpoint uses current applied" "                self.checkpoint = applied;" "                self.checkpoint = self.applied;"
 cp $ORIG $F
 cargo build --release -q -p nadb-store && cargo test --release -q -p nadb-store --no-run 2>/dev/null; cmp -s $F $ORIG && echo "restored and rebuilt"

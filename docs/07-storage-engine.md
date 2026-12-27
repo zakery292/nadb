@@ -50,7 +50,11 @@ data/store/
 ```
 
 - **Memtable**: an in-memory ordered map of (key, version) → value or
-  tombstone. Applied log entries go here.
+  tombstone. Applied log entries go here. A snapshot holds a reference to
+  the sorted page directory. Writers use copy-on-write on the directory
+  and changed pages (up to 128 record references each). The records are
+  immutable. Reads still filter by snapshot version, including when
+  versions of one key span several pages.
 - **Flush**: when the memtable passes a size limit, it is written as a new
   table (temp file, fsync, rename, fsync directory). Then the manifest is
   rewritten with the new table and **checkpoint = the highest applied index
@@ -145,8 +149,8 @@ segments is adopted as the first segment.
 base, the Peacekeeper offers its state instead (`Snapshot` message, at most
 once per heartbeat). A data node fetches it over the client port
 (`SNAPSHOT`): the sender streams every live key at one durably committed
-version, read on its own thread from a frozen *view* of the store (copied
-memtables plus shared table files; a table deleted by a later compaction
+version, read on its own thread from a frozen *view* of the store (shared
+memtable roots and table files; a table deleted by a later compaction
 stays readable through the open handle), so its event loop never scans. The
 receiver loads the rows into `store.incoming`, makes it durable and marks it.
 Installing then pauses the core briefly and does, in order:
