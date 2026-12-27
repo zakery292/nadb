@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// Compares nadb with MySQL: random and fixed statements on both, every
+// answer side by side. See usage below, README.md, and known.js for the
+// differences that are known.
+const fs = require('fs');
+const path = require('path');
+const { parse, address } = require('./lib/args');
+const { makeDatabase } = require('./lib/server');
+const { runPart, SHOWN } = require('./lib/run');
+const known = require('./known');
+
+const parts = fs.readdirSync(path.join(__dirname, 'parts')).filter((f) => f.endsWith('.js')).sort()
+  .flatMap((f) => require('./parts/' + f));
+
+const usage = `node compare.js [NADB_HOST:PORT] [MYSQL_HOST:PORT] [options]
+
+Addresses also come from NADB and MYSQL; accounts from NADB_USER, NADB_PWD,
+MYSQL_USER, MYSQL_PWD (user root without them). Passwords only that way.
+
+  --seconds N     how long each random part runs (default 20)
+  --jobs N        parts at the same time (default 3)
+  --seed S        another seed gives other statements (default 1);
+                  "random" takes one from the clock and prints it
+  --only a,b      only these parts
+  --db NAME       the database to work in, on both (default compat). Tables of
+                  the parts are dropped there; two runs at once need two names
+  --repeat P/S/R.N  run that one statement again, with the tables it needs, and
+                  print everything as SQL (a difference prints this line)
+  --plant         spoil about every tenth right answer of nadb and see that
+                  the comparison notices: a test of this tool, not of nadb
+  --allow-open    end with 0 when only open differences are left
+  --json FILE     write what was found
+  --list          the parts and the known differences
+
+Every difference is counted as known (accepted, documented), open (a named
+defect, not fixed yet) or new. Ends with 0 when all are known, 1 when one is
+open (see --allow-open) or new, 2 when it could not run.
+
+Parts: ${parts.map((p) => p.name).join(', ')}`;
+
+const { words, opt, number, stop } = parse(process.argv.slice(2), {
+  values: ['seconds', 'jobs', 'seed', 'only', 'db', 'repeat', 'json'], flags: ['plant', 'list', 'allow-open'], usage,
+});
+
+async function main() {
+  if (opt.list) {
+    for (const p of parts) console.log(`${p.name.padEnd(12)} ${p.about}`);
+    console.log('\nKnown differences:');
+    for (const k of known) console.log(`  ${k.open ? 'OPEN ' : 'known'} ${k.id}: ${k.reason}`);
+    return 0;
+  }
+  const nadb = words[0] || process.env.NADB, mysql = words[1] || process.env.MYSQL;
+  if (!nadb || !mysql || words.length > 2) stop('Two addresses are needed: nadb and MySQL.');
+  const run = {
+    nadb: address(nadb, process.env.NADB_USER, process.env.NADB_PWD),
+    mysql: address(mysql, process.env.MYSQL_USER, process.env.MYSQL_PWD),
+    db: opt.db || 'compat', seconds: number('seconds', 20), plant: !!opt.plant, log: console.log, at: null,
+    seed: opt.seed === 'random' ? String(Date.now() % 1e6) : opt.seed || '1',
+  };
+  if (!/^\w+$/.test(run.db)) stop('--db is a plain name: letters, digits, _');
+  let chosen = parts;
+  const named = (n) => parts.find((p) => p.name === n) || stop(`No part is called ${n}`);
+  if (opt.only) chosen = opt.only.split(',').map(named);
+  if (opt.repeat) {
+    const m = /^([\w-]+)\/([\w-]+)\/(\d+)\.(\d+)$/.exec(opt.repeat) || stop('--repeat takes PART/SEED/ROUND.NUMBER');
+    chosen = [named(m[1])]; run.seed = m[2]; run.at = [Number(m[3]), Number(m[4])];
+  }
+  for (const at of [run.nadb, run.mysql]) await makeDatabase(at, run.db);
+
+  console.log(`seed ${run.seed}, ${chosen.length} parts, ${run.seconds} s for each random one`);
+  const t0 = Date.now(), tallies = [], queue = [...chosen], again = run.db === 'compat' ? '' : ` --db ${run.db}`;
+  const worker = async () => {
+    for (let p; (p = queue.shift());) {
+      const t = await runPart(p, run);
+      tallies.push(t);
+      report(t, again, run);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(number('jobs', 3), chosen.length) }, worker));
+
+  const sum = (f) => tallies.reduce((n, t) => n + f(t), 0);
+  const total = (which) => {
+    const all = {};
+    for (const t of tallies) for (const [id, k] of Object.entries(t[which])) (all[id] ||= { count: 0, example: k.example }).count += k.count;
+    return all;
+  };
+  const count = (list) => Object.values(list).reduce((n, k) => n + k.count, 0);
+  const seen = total('known'), open = total('open'), fresh = tallies.flatMap((t) => t.fresh), missed = sum((t) => t.missed.length);
+  console.log('');
+  for (const k of known) if (seen[k.id]) console.log(`known  ${String(seen[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`);
+  for (const k of known) if (open[k.id]) { console.log(`OPEN   ${String(open[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`); show(open[k.id].example, again, run); }
+  console.log(`${sum((t) => t.statements)} statements in ${((Date.now() - t0) / 1000).toFixed(0)} s, ${sum((t) => t.refusedByBoth)} of them refused by both: ${fresh.length} new differences, ${count(open)} open (${Object.keys(open).length} causes), ${count(seen)} known`);
+  if (run.plant) console.log(`${sum((t) => t.planted)} answers spoiled on purpose, ${missed} of them not noticed, ${sum((t) => t.excused.length)} would pass as known (an entry of known.js may be too wide)`);
+  if (opt.json) {
+    fs.writeFileSync(opt.json, JSON.stringify({
+      at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, known: seen, open, new: fresh,
+      parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),
+    }, null, 2));
+  }
+  return fresh.length || (count(open) && !opt['allow-open']) || missed ? 1 : 0;
+}
+
+function report(t, again, run) {
+  const count = (list) => Object.values(list).reduce((n, x) => n + x.count, 0), k = count(t.known), o = count(t.open);
+  console.log(`${t.fresh.length || o || t.missed.length ? 'DIFFERS' : 'same   '} ${t.part.name.padEnd(12)} ${String(t.statements).padStart(6)} statements, ${t.fresh.length} new, ${o} open, ${k} known (${(t.ms / 1000).toFixed(0)} s)`);
+  // One example of each shape first: one cause can give hundreds.
+  const shapes = new Map();
+  for (const d of t.fresh) { const s = d.kind + d.sql.replace(/'[^']*'|\d+/g, '#').slice(0, 40); if (!shapes.has(s)) shapes.set(s, d); }
+  for (const d of [...shapes.values()].slice(0, SHOWN)) show(d, again, run);
+  if (t.fresh.length > SHOWN) console.log(`  ... ${t.fresh.length} in all; --json FILE keeps every one`);
+  for (const m of [...t.missed, ...t.excused].slice(0, SHOWN)) console.log(`  planted "${m.what}" ${m.why}: ${m.sql}`);
+}
+
+const show = (d, again, run) => console.log(`  ${d.kind}: ${d.sql}\n    nadb:   ${d.nadb}\n    mysql:  ${d.mysql}\n    repeat: node compare.js${again} --repeat ${d.part}/${run.seed}/${d.where}`);
+
+main().then((code) => process.exit(code), (e) => { console.error('could not run:', e.code || '', e.message); process.exit(2); });

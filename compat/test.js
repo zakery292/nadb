@@ -1,0 +1,68 @@
+// Tests of the tools themselves, without a server: node --test test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const { compare, reason } = require('./lib/compare');
+const { random } = require('./lib/random');
+const { Tally } = require('./lib/run');
+const known = require('./known');
+
+const rows = (r, types = r[0] ? r[0].map(() => 'int') : ['int']) => ({ rows: r, types, names: types.map((_, i) => 'c' + i) });
+const kind = (a, b, how) => (compare(a, b, how) || {}).kind;
+
+test('the same answer is the same', () => {
+  assert.equal(compare(rows([[1, 'a'], [2, null]]), rows([[1, 'a'], [2, null]])), null);
+  assert.equal(compare({ done: 'ok 1 changed 0' }, { done: 'ok 1 changed 0' }), null);
+  assert.equal(compare({ error: 1062, message: 'x' }, { error: 1062, message: 'y' }), null);
+  assert.equal(compare(rows([[0.1 + 0.2]]), rows([[0.3]])), null);
+  assert.equal(compare(rows([[Buffer.from('a')]]), rows([[Buffer.from('a')]])), null);
+});
+
+test('one altered answer is noticed, whatever was altered', () => {
+  const right = rows([[1, 'a'], [2, 'b']]);
+  assert.equal(kind(rows([[1, 'a'], [2, 'B']]), right), 'wrong');
+  assert.equal(kind(rows([[1, 'a'], [2, null]]), right), 'wrong');
+  assert.equal(kind(rows([[1, 'a']]), right), 'wrong');
+  assert.equal(kind(rows([[2, 'b'], [1, 'a']]), right), 'wrong');
+  assert.equal(kind(rows([[1, 'a'], [2, 'b'], [3, 'c']]), right), 'wrong');
+  assert.equal(kind(rows([[0]]), rows([[null]])), 'wrong');
+  assert.equal(kind(rows([[1.0001]]), rows([[1]])), 'wrong');
+  assert.equal(kind({ error: 1235, message: '' }, right), 'refused');
+  assert.equal(kind(right, { error: 1093, message: '' }), 'accepted');
+  assert.equal(kind({ error: 1064, message: '' }, { error: 1093, message: '' }), 'code');
+  assert.equal(kind({ done: 'ok 2 changed 0' }, { done: 'ok 1 changed 0' }), 'wrong');
+  assert.equal(kind({ error: 'no answer', message: '' }, { error: 'no answer', message: '' }), 'code');
+});
+
+test('digits, types and names are kinds of their own', () => {
+  assert.equal(kind(rows([['1.50']]), rows([['1.5']])), 'digits');
+  assert.equal(kind(rows([['100']]), rows([['1']])), 'wrong');
+  assert.equal(kind(rows([['2026-01-01 00:00:10']]), rows([['2026-01-01 00:00:10.000000']])), 'digits');
+  assert.equal(kind(rows([['1']], ['text']), rows([[1]])), 'type');
+  assert.equal(kind({ ...rows([[1]]), names: ['x'] }, rows([[1]]), { names: true }), 'name');
+});
+
+test('a known difference is excused only as it is described', () => {
+  const minusZero = compare(rows([['0']], ['text']), rows([['-0']], ['text'])), sql = 'SELECT id, CONCAT(-s) v FROM nf ORDER BY id';
+  assert.ok(reason('numbers', sql, minusZero));
+  assert.equal(reason('joins', sql, minusZero), undefined);
+  assert.equal(reason('numbers', sql, compare(rows([['7']], ['text']), rows([['-7']], ['text']))), undefined);
+  assert.equal(new Set(known.map((k) => k.id)).size, known.length, 'two entries with one name');
+  for (const k of known) assert.ok(k.kind && k.reason && (k.part || k.nadb || k.mysql || k.when), `${k.id} is too wide`);
+});
+
+test('a new, an open and a known difference are counted apart', async () => {
+  const t = new Tally({ name: 'joinwrites' }, {});
+  await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { done: 'ok 2 changed 2' }, '0.0');
+  await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { error: 1093, message: '' }, '0.1');
+  await t.judge('DROP TABLE wa', { done: 'ok 1 changed 0' }, { done: 'ok 0 changed 0' }, '0.2');
+  assert.deepEqual([t.fresh.length, Object.keys(t.known), Object.keys(t.open)], [1, ['write-reads-its-own-table'], ['drop-table-count']]);
+  assert.equal(t.fresh[0].where, '0.0');
+});
+
+test('a seed makes the same statements again', () => {
+  for (const part of [require('./parts/nesting'), require('./parts/dates'), require('./parts/json')]) {
+    const make = (seed) => Array.from({ length: 50 }, (_, i) => part.next(random(seed, part.name, 3, i), i));
+    assert.deepEqual(make(1), make(1));
+    assert.notDeepEqual(make(1), make(2));
+  }
+});

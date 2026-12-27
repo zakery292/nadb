@@ -1,0 +1,51 @@
+# compat: nadb next to MySQL
+
+Two tools. Both take a nadb and a MySQL (8.0) and measure; neither guesses.
+`npm install` here first (Node 20 or later).
+
+| | |
+|---|---|
+| `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
+| `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
+| `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, while nodes fail |
+| `npm test` | Tests of the tools themselves; needs no server |
+
+Addresses are `HOST:PORT`. Passwords are taken from the environment only:
+`NADB_USER`, `NADB_PWD`, `MYSQL_PWD`, and for `compare.js` `NADB`, `MYSQL`,
+`MYSQL_USER` too. Both tools work in the database `compat` (`--db NAME`) and
+**drop their tables there**. Give two runs at once two names.
+
+## compare.js
+
+`parts/` makes the statements, `fixed/*.sql` are written by hand. All tables
+and rows are made up. `node compare.js --list` shows the parts and the known
+differences; `--help` shows the options.
+
+- `--seconds 120` runs longer, `--seed 7` asks other questions, `--only
+  joins,dates` picks parts, `--jobs 1` is kinder to a small machine.
+- A difference prints its statement and a line such as `--repeat
+  numbers/7/3.41`, which makes the tables again and asks that one thing. In
+  one round a seed always gives the same statements; how many rounds fit in
+  the time depends on the machine.
+- `known.js` names differences by reason. **Accepted** ones are documented, or
+  MySQL's own answer is the odd one. **Open** ones are defects with a name:
+  counted in one line each, and the run still ends with 1. `--allow-open` ends
+  with 0 when nothing but open ones is left, to catch only what is new.
+  Take an entry out when its defect is fixed; do not widen one to get a
+  quiet run.
+- `--plant` spoils about every tenth right answer (a value, a row, an error)
+  and counts what was not noticed, or would pass as known.
+
+What it cannot see: a statement both refuse, a mistake both make, and whatever
+no part asks about.
+
+## check.js
+
+Each feature in `features.js` has a small set of statements and one result:
+`same`, `different`, `refused` (nadb does not run it), or `no mysql` (MySQL
+refuses it itself). `same` means: same for these statements. For `SHOW` and
+`EXPLAIN` only the titles of the columns are compared. Without `--against` it
+can only say `answered` or `refused`.
+
+`--json ../ui/compat.json` is what the console shows. The features are in it
+as a group, "MySQL features", only when they were compared with a MySQL.

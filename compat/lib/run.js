@@ -1,0 +1,141 @@
+// Runs one part against both servers and keeps the count.
+//
+// A part is a module in parts/. Random parts only make text; everything that
+// touches a server is here:
+//   { name, about, tables, perRound, setup(r), next(r, i) }
+//        setup: the statements that make and fill the tables of a round
+//        next:  number i of the round: one statement, or { sql, params, after: [SELECT ...] }, where
+//               `after` reads back what a write left behind
+//   { name, about, tables, file }          a fixed list, fixed/<file>.sql: one
+//        statement a line, {db} is the database, `-- with [1]` its parameters
+//   { name, about, tables, run(ctx) }      anything else (row locks)
+// Optional: tol (for doubles), names (compare column names too).
+const fs = require('fs');
+const path = require('path');
+const { Server } = require('./server');
+const { random } = require('./random');
+const { compare, reason, text } = require('./compare');
+
+const SHOWN = 6; // new differences printed in full for each part
+
+// MySQL's plan can change its answer (a lost row, a trailing space). When a
+// value is wrong, MySQL is asked again without its joins by hash, its merged
+// subqueries and the like; if it then agrees with nadb, the difference says so.
+const PLAIN = "SET optimizer_switch = 'semijoin=off,materialization=off,block_nested_loop=off,derived_merge=off,subquery_to_derived=off,condition_fanout_filter=off,use_index_extensions=off,skip_scan=off,index_condition_pushdown=off,mrr=off'";
+const plans = (mysql, sql, params) => async () => {
+  if (!/^\(?SELECT\b/.test(sql)) return [];
+  await mysql.ask(PLAIN);
+  const other = await mysql.ask(sql, params);
+  await mysql.ask('SET optimizer_switch = DEFAULT');
+  return [other];
+};
+
+class Tally {
+  constructor(part, opt) {
+    this.part = part; this.opt = opt; this.statements = 0; this.refusedByBoth = 0;
+    this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
+  }
+
+  /** Count one pair of answers; true when they are the same. */
+  async judge(sql, a, b, where, r, again) {
+    const how = { tol: this.part.tol, names: this.part.names };
+    this.statements++;
+    let d = compare(a, b, how);
+    if (this.opt.plant && !d && r.chance(0.1)) this.plant(sql, a, b, how, where, r);
+    if (!d) { if (a.error) this.refusedByBoth++; return true; }
+    if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
+    const k = reason(this.part.name, sql, d);
+    const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
+    if (!k) this.fresh.push(found);
+    else {
+      const list = k.open ? this.open : this.known;
+      (list[k.id] ||= { count: 0, example: found }).count++;
+    }
+    return false;
+  }
+
+  /** --plant: spoil nadb's answer and see that it is noticed, and not
+   *  excused by a rule for known differences. */
+  plant(sql, a, b, how, where, r) {
+    const [what, spoiled] = spoil(a, r);
+    this.planted++;
+    const d = compare(spoiled, b, how);
+    const k = d && reason(this.part.name, sql, d);
+    if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
+    else if (k && !k.open) this.excused.push({ what, where, sql, why: `would pass as known, "${k.id}"` });
+  }
+}
+
+/** A copy of an answer with one thing wrong in it. */
+function spoil(a, r) {
+  if (a.done) return ['another count of rows', { done: /\d/.test(a.done) ? a.done.replace(/\d+/, (n) => +n + 1) : 'ok 0 changed 0' }];
+  if (a.error) return ['an answer for an error', { rows: [], types: [], names: [] }];
+  if (!a.rows.length) return ['a row too many', { ...a, rows: [a.types.map(() => null)] }];
+  return r.one(
+    () => ['the last row lost', { ...a, rows: a.rows.slice(0, -1) }],
+    () => ['a refusal', { error: 1105, message: 'planted' }],
+    () => {
+      const rows = a.rows.map((x) => [...x]), row = r.pick(rows), i = r.below(row.length), v = row[i];
+      row[i] = v === null ? 0 : typeof v === 'number' ? (v === 0 ? 1 : -v) : typeof v === 'string' ? v + 'x' : null;
+      return ['one value changed', { ...a, rows }];
+    });
+}
+
+const fixed = (file) => fs.readFileSync(path.join(__dirname, '..', 'fixed', file + '.sql'), 'utf8')
+  .split(/;[ \t]*(?:\n|$)/).map((s) => s.replace(/^\s*(--.*\n\s*)*/, '').trim()).filter((s) => s && !/^--/.test(s));
+
+/** opt: { nadb, mysql, db, seed, seconds, plant, at: [round, number] or null, log } */
+async function runPart(part, opt) {
+  const tally = new Tally(part, opt), t0 = Date.now();
+  const nadb = await new Server('nadb', opt.nadb, opt.db).open();
+  const mysql = await new Server('mysql', opt.mysql, opt.db).open().catch((e) => { nadb.close(); throw e; });
+  const both = (sql, params) => Promise.all([nadb.ask(sql, params), mysql.ask(sql, params)]);
+  const drop = async () => { for (const t of [...(part.tables || [])].reverse()) await both(`DROP TABLE IF EXISTS ${t}`); };
+  const say = (sql, a, b) => { if (opt.at) opt.log(`${sql};${a ? `\n  -- nadb:  ${text(a)}\n  -- mysql: ${text(b)}` : ''}`); };
+  try {
+    if (part.run) await part.run({ tally, opt, random, open: async (at) => new Server(at, opt[at], opt.db).open() });
+    else if (part.file) {
+      const list = fixed(part.file);
+      for (let i = 0; i < list.length && (!opt.at || i <= opt.at[1]); i++) {
+        const [sql, params] = list[i].replace(/\{db\}/g, opt.db).split(' -- with ');
+        const [a, b] = await both(sql, params && JSON.parse(params));
+        say(list[i], a, b);
+        await tally.judge(list[i], a, b, `0.${i}`, random(opt.seed, part.name, i, 'plant'), plans(mysql, sql, params && JSON.parse(params)));
+      }
+    } else await rounds();
+    await drop();
+  } finally { nadb.close(); mysql.close(); }
+  tally.ms = Date.now() - t0;
+  return tally;
+
+  async function rounds() {
+    const end = Date.now() + opt.seconds * 1000;
+    let lost = 0;
+    for (let round = opt.at ? opt.at[0] : 0; opt.at ? round === opt.at[0] : Date.now() < end; round++) {
+      await drop();
+      for (const sql of part.setup(random(opt.seed, part.name, round, 'setup'))) {
+        const [a, b] = await both(sql);
+        say(sql);
+        if (!await tally.judge(sql, a, b, `${round}.0`, random('setup'))) return; // no use going on without the tables
+      }
+      for (let i = 0; i < part.perRound && (opt.at ? i <= opt.at[1] : Date.now() < end); i++) {
+        const r = random(opt.seed, part.name, round, i);
+        const made = part.next(r, i), q = typeof made === 'string' ? { sql: made } : made;
+        // A repeat of a read needs its tables only, not the reads before it.
+        if (opt.at && !q.after && i < opt.at[1]) continue;
+        const [a, b] = await both(q.sql, q.params);
+        say(q.sql, a, b);
+        const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
+        let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, q.sql, q.params));
+        for (const look of (good && q.after) || []) {
+          const [x, y] = await both(look);
+          if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); break; }
+        }
+        if (a.error === 'no answer' && ++lost >= 3) return;
+        if (!good && q.after) break; // the tables are no longer the same: next round
+      }
+    }
+  }
+}
+
+module.exports = { runPart, Tally, SHOWN };
