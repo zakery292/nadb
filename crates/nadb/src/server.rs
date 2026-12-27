@@ -234,6 +234,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Open transactions on this Peacekeeper (doc 10): their writes and the
     // shared state their writes read, checked again at COMMIT.
     let mut txs: HashMap<u64, Tx> = HashMap::new();
+    let mut tx_dropped: HashMap<u64, String> = HashMap::new();
     // Auto-increment values handed out inside open transactions, per
     // counter key, so two transactions never take the same id.
     let mut ai_reserved: HashMap<Vec<u8>, u64> = HashMap::new();
@@ -446,6 +447,15 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::TxReads { tx, log }) => {
                 if let Some(t) = txs.get_mut(&tx) {
                     t.log.absorb(log);
+                }
+                if txs.contains_key(&tx) && tx_held(&txs) > crate::answer::budget() {
+                    // Its answer is sent: the transaction is rolled back and
+                    // its next statement told why.
+                    txs.remove(&tx);
+                    if tx_dropped.len() > 10_000 {
+                        tx_dropped.clear();
+                    }
+                    tx_dropped.insert(tx, tx_too_large());
                 }
             }
             Some(Ev::Sql { db, text, stmt, prep, reply, tx }) => {
@@ -694,7 +704,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Some(t.batch.clone())
                         }
                         None => {
-                            let _ = reply.send(TX_LOST.into());
+                            let _ = reply.send(tx_lost(&mut tx_dropped, id));
                             continue;
                         }
                     },
@@ -727,11 +737,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (serializable): a value read then written back stays right.
                         let log = std::cell::RefCell::new(TxLog::default());
                         let rd = TxReader { base: &vr, batch: &tb, reserved: &none, log: tx.map(|_| &log) };
-                        let res = match &stmt {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
                             _ => unreachable!(),
-                        };
+                        }))
+                        .unwrap_or_else(|p| Err(panic_detail(p)));
                         drop(rd);
                         if let Some(id) = tx {
                             let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
@@ -760,9 +771,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // (review of dee7926: SAVEPOINT was accepted and did
                         // nothing, ROLLBACK TO was a syntax error).
                         (Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_), Some(id)) => {
-                            let txs_bytes_now: usize = txs.values().map(|t| t.bytes).sum();
+                            let txs_bytes_now: usize = tx_held(&txs);
                             let ans = match txs.get_mut(&id) {
-                                None => TX_LOST.to_string(),
+                                None => tx_lost(&mut tx_dropped, id),
                                 Some(t) => {
                                     t.used = Instant::now();
                                     let find = |t: &Tx, n: &str| t.savepoints.iter().rposition(|(m, _)| m.eq_ignore_ascii_case(n));
@@ -818,7 +829,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         (Stmt::Commit, Some(id)) => match txs.remove(&id) {
                             None => {
-                                let _ = reply.send(TX_LOST.into());
+                                let _ = reply.send(tx_lost(&mut tx_dropped, id));
                             }
                             Some(t) => {
                                 // Everything before it is applied (COMMIT is not an INSERT,
@@ -855,7 +866,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"CREATE, ALTER and DROP inside a transaction are not supported yet: COMMIT first\"}".into());
                         }
                         (_, Some(id)) if !txs.contains_key(&id) => {
-                            let _ = reply.send(TX_LOST.into());
+                            let _ = reply.send(tx_lost(&mut tx_dropped, id));
                         }
                         _ => {
                             if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
@@ -876,7 +887,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // shared state said, to check again at COMMIT.
                 let tx_log = std::cell::RefCell::new(TxLog::default());
                 let empty_batch = Batch::default();
-                let step: Result<bool, String> = {
+                // A panic in a statement fails that statement, not the loop
+                // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
+                let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: r.tx.map(|_| &tx_log) };
                 match &r.stmt {
@@ -924,6 +937,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         true
                     }),
                 }
+                })) {
+                    Ok(x) => x,
+                    Err(p) => Err(panic_detail(p)),
                 };
                 // Read an unconfirmed statement: hold the answer until it is confirmed.
                 let depends_on = if overlay.is_empty() { None } else { sql_inflight.back().map(|f| f.0) };
@@ -941,14 +957,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if let Some(t) = r.tx.and_then(|id| txs.get_mut(&id)) {
                             t.log.absorb(tx_log.take());
                         }
-                        sql_running = Some(r); // more slices next turn
+                        if r.tx.is_some() && tx_held(&txs) > crate::answer::budget() {
+                            // What it read is past the budget: the transaction goes.
+                            txs.remove(&r.tx.unwrap());
+                            answer(&r.reply, tx_too_large(), &mut deferred);
+                        } else {
+                            sql_running = Some(r); // more slices next turn
+                        }
                     }
-                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch) => {
+                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch, tx_log.borrow().bytes) => {
                         // The statement is undone; the transaction stays open.
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred);
                     }
                     Ok(true) if r.tx.is_some() => match txs.get_mut(&r.tx.unwrap()) {
-                        None => answer(&r.reply, TX_LOST.into(), &mut deferred),
+                        None => answer(&r.reply, tx_lost(&mut tx_dropped, r.tx.unwrap()), &mut deferred),
                         Some(t) => {
                             // Kept in the transaction until COMMIT; nothing is proposed.
                             for (k, v) in &r.batch.changes {
@@ -2074,10 +2096,30 @@ fn savepoint_over_budget(held: &usize, _id: u64) -> bool {
 }
 
 /// Would these writes take the node's open transactions past the budget?
-fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch) -> bool {
+fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch, add_log: usize) -> bool {
     let add: usize = add.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() * if txs.get(&id).is_some_and(|t| !t.savepoints.is_empty()) { 2 } else { 1 };
-    let held: usize = txs.values().map(|t| t.bytes).sum();
-    held + add > crate::answer::budget()
+    tx_held(txs) + add + add_log > crate::answer::budget()
+}
+
+/// Bytes the open transactions hold: writes, undo, savepoints, read logs.
+fn tx_held(txs: &HashMap<u64, Tx>) -> usize {
+    txs.values().map(|t| t.bytes + t.log.bytes).sum()
+}
+
+/// The answer for a transaction that was rolled back for its size.
+fn tx_too_large() -> String {
+    format!("{{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together, counting the rows they read); it was rolled back\"}}", crate::answer::budget() >> 20)
+}
+
+/// A caught panic as a statement error.
+pub(crate) fn panic_detail(p: Box<dyn std::any::Any + Send>) -> String {
+    let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
+    format!("internal error while running the statement ({}); nothing was changed", m)
+}
+
+/// Why a transaction is gone: told once, to its next statement.
+fn tx_lost(dropped: &mut HashMap<u64, String>, id: u64) -> String {
+    dropped.remove(&id).unwrap_or_else(|| TX_LOST.to_string())
 }
 
 impl Tx {
@@ -2136,15 +2178,58 @@ impl Tx {
 /// they held. COMMIT reads them again; any difference fails it.
 #[derive(Default)]
 pub(crate) struct TxLog {
-    gets: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    scans: Vec<(Vec<u8>, Vec<u8>, usize, u64)>,
+    /// Key -> hash of the value read (None: absent). Once per key (review
+    /// of e51ef46: every repeated read kept a full copy of a 4 MiB row, 166
+    /// reads OOM'd a 768 MiB leader).
+    gets: HashMap<Vec<u8>, Option<u64>>,
+    /// (start, end, limit) -> hash of the page read.
+    scans: HashMap<(Vec<u8>, Vec<u8>, usize), u64>,
+    /// Two reads of one key or page saw different contents: COMMIT fails.
+    stale: bool,
+    /// Bytes the log holds (charged to the open-transaction budget).
+    bytes: usize,
 }
 
 impl TxLog {
     fn absorb(&mut self, o: TxLog) {
-        self.gets.extend(o.gets);
-        self.scans.extend(o.scans);
+        self.stale |= o.stale;
+        for (k, v) in o.gets {
+            self.note_get(k, v);
+        }
+        for ((st, e, l), h) in o.scans {
+            self.note_scan(st, e, l, h);
+        }
     }
+
+    fn note_get(&mut self, k: Vec<u8>, v: Option<u64>) {
+        match self.gets.get(&k) {
+            Some(old) => self.stale |= *old != v,
+            None => {
+                self.bytes += k.len() + 64;
+                self.gets.insert(k, v);
+            }
+        }
+    }
+
+    fn note_scan(&mut self, st: Vec<u8>, e: Vec<u8>, l: usize, h: u64) {
+        let key = (st, e, l);
+        match self.scans.get(&key) {
+            Some(old) => self.stale |= *old != h,
+            None => {
+                self.bytes += key.0.len() + key.1.len() + 80;
+                self.scans.insert(key, h);
+            }
+        }
+    }
+}
+
+fn value_hash(v: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in (v.len() as u32).to_le_bytes().iter().chain(v) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 impl Tx {
@@ -2152,12 +2237,15 @@ impl Tx {
         if catalog_gen != self.catalog_gen {
             return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
         }
+        if self.log.stale {
+            return Some("a row this transaction read twice was changed in between by another transaction; it was rolled back, try it again".into());
+        }
         for (k, v) in &self.log.gets {
-            if now.get(k) != *v {
+            if now.get(k).map(|x| value_hash(&x)) != *v {
                 return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again".into());
             }
         }
-        for (s, e, limit, h) in &self.log.scans {
+        for ((s, e, limit), h) in &self.log.scans {
             if page_hash(&now.scan(s, e, *limit)) != *h {
                 return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again".into());
             }
@@ -2221,7 +2309,7 @@ impl Reader for TxReader<'_> {
             };
         }
         if let Some(l) = self.log {
-            l.borrow_mut().gets.push((k.to_vec(), v.clone()));
+            l.borrow_mut().note_get(k.to_vec(), v.as_deref().map(value_hash));
         }
         v
     }
@@ -2237,7 +2325,7 @@ impl Reader for TxReader<'_> {
         loop {
             let page = self.base.scan(&from, end, limit);
             if let Some(l) = self.log {
-                l.borrow_mut().scans.push((from.clone(), end.to_vec(), limit, page_hash(&page)));
+                l.borrow_mut().note_scan(from.clone(), end.to_vec(), limit, page_hash(&page));
             }
             let full = page.len() == limit && limit > 0;
             let bound = if full {

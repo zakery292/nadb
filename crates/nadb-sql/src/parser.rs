@@ -1492,6 +1492,18 @@ impl<'a> Parser<'a> {
                             return Ok(Expr::Func(name, rem.into_iter().collect()));
                         }
                     }
+                    // POSITION(sub IN s), the standard form (review of 56dc6bc).
+                    if name == "position" {
+                        let sub = self.expr_bitor()?;
+                        let s = if self.eat_kw("IN") {
+                            self.expr()?
+                        } else {
+                            self.expect_sym(",")?;
+                            self.expr()?
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(name, vec![sub, s]));
+                    }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
                     }

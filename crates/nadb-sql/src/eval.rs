@@ -717,7 +717,7 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
                 return Ok(t(String::new()));
             }
             let len = if a.len() > 2 { int(2).max(0) } else { n };
-            t(s[start as usize..(start + len).min(n) as usize].iter().collect())
+            t(s[start as usize..start.saturating_add(len).min(n) as usize].iter().collect())
         }
         "left" => t(text(0).chars().take(int(1).max(0) as usize).collect()),
         "right" => {
@@ -732,17 +732,26 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let n = n as usize;
+            // Past max_allowed_packet MySQL answers NULL (with a warning).
             if n > 16 << 20 {
-                return Err("Result of lpad() was larger than max_allowed_packet".into());
+                return Ok(Value::Null);
             }
             if s.len() >= n {
                 return Ok(t(s[..n].iter().collect()));
             }
             let pad = chars(&text(2));
             if pad.is_empty() {
+                return Ok(t(String::new()));
+            }
+            // The limit is on bytes, not characters (review of 56dc6bc: a 4-byte
+            // pad made a nominally 16 MiB result about 64 MiB).
+            let k = n - s.len();
+            let pad_bytes: usize = pad.iter().map(|c| c.len_utf8()).sum();
+            let bytes = (k / pad.len()) * pad_bytes + pad[..k % pad.len()].iter().map(|c| c.len_utf8()).sum::<usize>() + s.iter().map(|c| c.len_utf8()).sum::<usize>();
+            if bytes > 16 << 20 {
                 return Ok(Value::Null);
             }
-            let fill: String = pad.iter().cycle().take(n - s.len()).collect();
+            let fill: String = pad.iter().cycle().take(k).collect();
             let s: String = s.into_iter().collect();
             t(if name == "lpad" { fill + &s } else { s + &fill })
         }
@@ -750,14 +759,14 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             let s = text(0);
             let n = int(1).max(0) as usize;
             if s.len().saturating_mul(n) > 16 << 20 {
-                return Err("Result of repeat() was larger than max_allowed_packet".into());
+                return Ok(Value::Null);
             }
             t(s.repeat(n))
         }
         "space" => {
             let n = int(0).max(0) as usize;
             if n > 16 << 20 {
-                return Err("Result of space() was larger than max_allowed_packet".into());
+                return Ok(Value::Null);
             }
             t(" ".repeat(n))
         }
@@ -769,7 +778,11 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             if from < 1 {
                 return Ok(Value::Int(0));
             }
-            let (sub, s) = (chars(&sub.to_lowercase()), chars(&s.to_lowercase()));
+            // Case folded, accents kept, one character at a time so positions
+            // stay the same (as MySQL 8.0 answers: LOCATE('É','xcafé') = 5,
+            // LOCATE('e','café') = 0; STRCMP folds accents too).
+            let fc = |x: &str| x.chars().map(|c| c.to_lowercase().collect::<String>()).collect::<Vec<String>>();
+            let (sub, s) = (fc(&sub), fc(&s));
             let start = (from - 1) as usize;
             if sub.is_empty() {
                 return Ok(Value::Int(if start <= s.len() { from } else { 0 }));
@@ -792,7 +805,7 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
                 return Ok(t(s.into_iter().collect()));
             }
             let start = pos as usize - 1;
-            let end = if len < 0 { s.len() } else { (start + len as usize).min(s.len()) };
+            let end = if len < 0 { s.len() } else { start.saturating_add(len.min(i64::MAX) as usize).min(s.len()) };
             t(s[..start].iter().collect::<String>() + &text(3) + &s[end..].iter().collect::<String>())
         }
         "reverse" => t(text(0).chars().rev().collect()),
@@ -820,7 +833,7 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
         }
         "ascii" => Value::Int(text(0).bytes().next().map_or(0, |b| b as i64)),
         "strcmp" => {
-            let (x, y) = (text(0).to_lowercase(), text(1).to_lowercase());
+            let (x, y) = (fold(&text(0)), fold(&text(1)));
             Value::Int(match x.cmp(&y) {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,

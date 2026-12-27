@@ -683,6 +683,9 @@ pub fn bind(sql: &str, at: &[usize], lits: &[String]) -> String {
 /// MySQL error code and SQLSTATE for one of nadb's error answers.
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     let d = detail.to_ascii_lowercase();
+    if d.starts_with("multi-statement transaction required more than") {
+        return (1197, "HY000");
+    }
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
@@ -694,7 +697,6 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("duplicate entry") => (1062, "23000"),
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
-        _ if d.starts_with("multi-statement transaction required more than") => (1197, "HY000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
         _ if d.starts_with("expression of generated column") => (3102, "HY000"),
         _ if d.starts_with("default value expression of column") => (3769, "HY000"),
@@ -1781,7 +1783,8 @@ impl Conn {
                 let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit };
                 let cat = nadb_sql::catalog::Catalog::default();
                 let rd = Empty;
-                match nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s) {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
+                match res {
                     Ok(rs) => {
                         let json = local_result_json(&rs);
                         return self.answer(&json, binary, more, false);

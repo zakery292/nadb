@@ -54,6 +54,15 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 - Open transactions of a node together hold at most the answer budget
   (1/8 of memory, 16 to 256 MiB) of writes and undo: a statement past it is
   refused with 1197 and undone; the transaction stays open.
+- Inside a transaction each key or page read is recorded once, as a hash
+  (not a copy of the row); a key read twice that changed in between fails
+  the COMMIT. The read record counts against the same budget: a read that
+  takes it past rolls the transaction back, and its next statement says
+  why (1197).
+- SAVEPOINT names are at most 64 characters (1059), and savepoints count
+  against the budget too.
+- A panic while running a statement fails that statement ("internal
+  error ... nothing was changed"); the connection and the node go on.
 - Generated columns, DEFAULT expressions and CHECK constraints with a
   subquery are refused at CREATE / ALTER (3102, 3769, 3814).
 - A schema change since BEGIN fails the COMMIT; CREATE/DROP inside a

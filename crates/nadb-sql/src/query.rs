@@ -1657,6 +1657,32 @@ enum AggState {
 /// GROUP_CONCAT's arguments: the values, the ORDER BY keys (with DESC),
 /// the separator (parser marks them with keywords).
 fn concat_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<String>) {
+    let (vals, order, sep) = concat_args_raw(args);
+    // ORDER BY n names the n-th value (review of 56dc6bc: it sorted by the constant).
+    let order = order
+        .into_iter()
+        .map(|(e, d)| match e {
+            Expr::Lit(Lit::Num(n)) => match n.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).and_then(|i| vals.iter().filter(|v| !matches!(v, Expr::Keyword(..))).nth(i)) {
+                Some(v) => (*v, d),
+                None => (e, d),
+            },
+            e => (e, d),
+        })
+        .collect();
+    (vals, order, sep)
+}
+
+/// An ORDER BY position of GROUP_CONCAT past its values (1054, as MySQL).
+fn concat_order_error(args: &[Expr]) -> Option<String> {
+    let (vals, order, _) = concat_args_raw(args);
+    let n = vals.iter().filter(|v| !matches!(v, Expr::Keyword(..))).count();
+    order.iter().find_map(|(e, _)| match e {
+        Expr::Lit(Lit::Num(k)) if k.parse::<usize>().map_or(true, |i| i == 0 || i > n) => Some(format!("Unknown column '{}' in 'order clause'", k)),
+        _ => None,
+    })
+}
+
+fn concat_args_raw(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<String>) {
     let mut vals = Vec::new();
     let mut order = Vec::new();
     let mut sep = None;
@@ -1692,6 +1718,9 @@ impl AggState {
             "min" => AggState::MinMax { best: None, max: false },
             "max" => AggState::MinMax { best: None, max: true },
             "group_concat" => {
+                if let Some(e) = concat_order_error(args) {
+                    return Err(e);
+                }
                 let (_, order, sep) = concat_args(args);
                 AggState::Concat { parts: Vec::new(), distinct: set(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
             }
@@ -1798,7 +1827,11 @@ impl AggState {
                                     (true, true) => std::cmp::Ordering::Equal,
                                     (true, false) => std::cmp::Ordering::Less,
                                     (false, true) => std::cmp::Ordering::Greater,
-                                    _ => compare(&a.0[i], &b.0[i]).unwrap_or(std::cmp::Ordering::Equal),
+                                    // Text as the default collation orders it (case and accents folded).
+                                    _ => match (&a.0[i], &b.0[i]) {
+                                        (Value::Text(x), Value::Text(y)) => crate::value::fold(x).cmp(&crate::value::fold(y)),
+                                        (x, y) => compare(x, y).unwrap_or(std::cmp::Ordering::Equal),
+                                    },
                                 };
                                 let o = if *d { o.reverse() } else { o };
                                 if o != std::cmp::Ordering::Equal {
@@ -2277,6 +2310,15 @@ mod tests {
         assert_eq!(q(&db, "SELECT SUBSTRING('Sakila', -5, 3), SUBSTRING('Sakila' FROM -4 FOR 2), LEFT('foobarbar', 5), RIGHT('foobarbar', 4)"), vec![vec!["aki", "ki", "fooba", "rbar"]]);
         assert_eq!(q(&db, "SELECT LPAD('hi', 4, '??'), LOCATE('bar', 'foobarbar', 5), INSERT('Quadratic', 3, 4, 'What'), TRIM(TRAILING 'xyz' FROM 'barxxyzxyz')"), vec![vec!["??hi", "7", "QuWhattic", "barx"]]);
         assert_eq!(q(&db, "SELECT CONCAT_WS(',', 'a', NULL, 'b'), LEFT(NULL, 2), STRCMP('B', 'a')"), vec![vec!["a,b", "NULL", "1"]]);
+        // Review of 56dc6bc, each checked against MySQL 8.0.
+        assert_eq!(q(&db, "SELECT GROUP_CONCAT(x ORDER BY 1) FROM g WHERE k = 1"), vec![vec!["a,b"]]);
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT GROUP_CONCAT(x ORDER BY 2) FROM g").unwrap().remove(0).stmt else { panic!() };
+        assert!(select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap_err().contains("Unknown column '2'"));
+        assert_eq!(q(&db, "SELECT POSITION('a' IN 'banana'), POSITION('n', 'banana'), POSITION('z' IN CONCAT('a', 'z'))"), vec![vec!["2", "3", "2"]]);
+        assert_eq!(q(&db, "SELECT SUBSTRING('abc', 2, 9223372036854775807), INSERT('abc', 2, 9223372036854775807, 'x')"), vec![vec!["bc", "ax"]]);
+        assert_eq!(q(&db, "SELECT STRCMP('é', 'e'), LOCATE('e', 'café'), LOCATE('É', 'xcafé'), RPAD('ab', 3, '')"), vec![vec!["0", "0", "5", ""]]);
+        assert_eq!(q(&db, "SELECT LPAD('x', 5000000, '🙂') IS NULL, LPAD('x', 4000000, 'é') IS NULL"), vec![vec!["1", "0"]]);
     }
 
     #[test]
