@@ -233,7 +233,8 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   form: names sorted by length and then bytes, the last of a repeated name,
   `", "` and `": "`. JSON functions and paths are not evaluated yet. A number
   or binary value is taken as text, where MySQL wants a CAST.
-- `USING` after joins in brackets (write it as `ON`).
+- `SELECT *` over `USING` gives the shared column twice (MySQL once, first).
+- `USING` where joins in brackets are the right side (write it as `ON`).
 - Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

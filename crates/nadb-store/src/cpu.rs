@@ -1,0 +1,189 @@
+//! The CPU that long queries may use, all of them together: the machine's
+//! CPUs less one, which stays free for the event loop, commits and short
+//! statements. A thread that opted in (`Share`) takes a slot once its read
+//! turns out long, and so does every thread helping it. Slots are given in
+//! the order asked for, handed on every few hundred rows while others wait,
+//! and never kept while waiting for another thread. Threads that did not opt
+//! in (the event loop runs reads too) never wait here.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
+
+/// Rows a read goes through before it counts as long and asks for a slot
+/// (an ordinary lookup never does), and between looks at the queue: a few
+/// milliseconds, as each hand-over costs a thread switch.
+pub(crate) const LONG: usize = 512;
+pub(crate) const TURN: usize = 4096;
+
+struct Gate {
+    /// Free slots and who waits. A freed slot goes straight to the first
+    /// waiter, so slots are free only when nobody waits.
+    state: Mutex<(usize, VecDeque<(Thread, Arc<AtomicBool>)>)>,
+    waiting: AtomicUsize,
+}
+
+impl Gate {
+    fn new(slots: usize) -> Gate {
+        Gate { state: Mutex::new((slots, VecDeque::new())), waiting: AtomicUsize::new(0) }
+    }
+    fn take(&self) {
+        let mine = Arc::new(AtomicBool::new(false));
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.0 > 0 {
+                s.0 -= 1;
+                return;
+            }
+            s.1.push_back((std::thread::current(), mine.clone()));
+            self.waiting.store(s.1.len(), Relaxed);
+        }
+        while !mine.load(Acquire) {
+            std::thread::park();
+        }
+    }
+    fn give(&self) {
+        let mut s = self.state.lock().unwrap();
+        match s.1.pop_front() {
+            Some((t, theirs)) => {
+                self.waiting.store(s.1.len(), Relaxed);
+                theirs.store(true, Release);
+                t.unpark();
+            }
+            None => s.0 += 1,
+        }
+    }
+}
+
+/// How many threads may work on long queries at once.
+pub fn slots() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).max(1))
+}
+
+fn gate() -> &'static Gate {
+    static G: OnceLock<Gate> = OnceLock::new();
+    G.get_or_init(|| Gate::new(slots()))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Exempt,
+    Idle,
+    Running,
+}
+
+thread_local! {
+    static STATE: Cell<State> = const { Cell::new(State::Exempt) };
+}
+
+/// While this lives the thread keeps to the shared CPU.
+pub struct Share(());
+
+impl Share {
+    pub fn join() -> Share {
+        STATE.set(State::Idle);
+        Share(())
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        pause();
+        STATE.set(State::Exempt);
+    }
+}
+
+pub(crate) fn shares() -> bool {
+    STATE.get() != State::Exempt
+}
+
+/// Wait for a slot, unless this thread has one or needs none.
+pub(crate) fn run() {
+    if STATE.get() == State::Idle {
+        gate().take();
+        STATE.set(State::Running);
+    }
+}
+
+/// Give the slot back: before waiting for anything.
+pub(crate) fn pause() {
+    if STATE.get() == State::Running {
+        STATE.set(State::Idle);
+        gate().give();
+    }
+}
+
+/// Now and then in a long read: have a slot, and let the next in line go first.
+pub(crate) fn turn() {
+    if STATE.get() == State::Running && gate().waiting.load(Relaxed) > 0 {
+        pause();
+    }
+    run();
+}
+
+/// `wait` blocks on another thread: without the slot, then with it again.
+pub(crate) fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+    let had = STATE.get() == State::Running;
+    pause();
+    let r = wait();
+    if had {
+        run();
+    }
+    r
+}
+
+/// Gives the slot back when dropped, also when unwinding.
+pub(crate) struct PauseOnDrop;
+
+impl Drop for PauseOnDrop {
+    fn drop(&mut self) {
+        pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_admits_so_many_and_in_order() {
+        let g = Gate::new(2);
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        g.take();
+                        peak.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                        now.fetch_sub(1, SeqCst);
+                        g.give();
+                    }
+                });
+            }
+        });
+        assert!(peak.into_inner() <= 2);
+        assert_eq!(g.state.lock().unwrap().0, 2, "every slot came back");
+        // First come, first served.
+        g.take();
+        g.take();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for i in 0..5 {
+                let (g, order) = (&g, &order);
+                s.spawn(move || {
+                    g.take();
+                    order.lock().unwrap().push(i);
+                    g.give();
+                });
+                while g.waiting.load(SeqCst) != i + 1 {
+                    std::thread::yield_now();
+                }
+            }
+            g.give();
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+    }
+}

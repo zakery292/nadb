@@ -724,6 +724,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     .name("query".into())
                     .spawn(move || {
                         crate::prio::background();
+                        // A long query runs on CPU shared with the others.
+                        let _cpu = nadb_store::cpu::Share::join();
                         let t0 = Instant::now();
                         let at = view.at;
                         let session = Session { database: db, ..Default::default() };

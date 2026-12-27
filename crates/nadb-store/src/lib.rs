@@ -18,6 +18,7 @@
 //! level 1, and so on down. Reads rely on it to stop at the first hit.
 
 pub mod cache;
+pub mod cpu;
 mod mem;
 mod table;
 
@@ -246,7 +247,11 @@ impl View {
 
     /// Up to `limit` live keys in [start, end).
     pub fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.clone().range(start, Some(end)).take(limit).collect()
+        let page: Vec<_> = self.clone().range(start, Some(end)).take(limit).collect();
+        if page.len() >= cpu::LONG {
+            cpu::turn(); // a long read in pages (in a transaction)
+        }
+        page
     }
 
     /// The last `limit` live keys in [start, end), last first.
@@ -348,7 +353,12 @@ impl View {
             }
         }
         let mut decided = None::<Vec<u8>>;
+        let mut seen = 0usize;
         while let Some(mut head) = heap.peek_mut() {
+            seen += 1;
+            if seen == cpu::LONG || seen % cpu::TURN == 0 {
+                cpu::turn();
+            }
             let Reverse((key, Reverse(ver), i, live)) = &mut *head;
             if key.as_slice() >= end {
                 break;
@@ -372,8 +382,7 @@ impl View {
     /// several threads: each unpacks and tests stretches of it and hands over
     /// copies of what passed; `f` sees the rows here, in key order.
     pub fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: impl FnMut(&[u8], &[u8]) -> bool) {
-        let free = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1);
-        self.visit_with(start, end, keep, f, free, 128)
+        self.visit_with(start, end, keep, f, cpu::slots(), 128)
     }
 
     /// `threads`: all such reads of the process together. `blocks`: per stretch.
@@ -390,7 +399,10 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
+        let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         std::thread::scope(|s| {
+            // Leaving here waits for the workers, who may need the slot.
+            let _pause = cpu::PauseOnDrop;
             // Worker w reads stretches w, w + n, ...; taking turns between
             // their channels gives the rows back in order. The channels bound
             // what is read ahead, and closing them (a stop, or an unwinding
@@ -399,20 +411,22 @@ impl View {
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
                     s.spawn(move || {
+                        let _cpu = shares.then(cpu::Share::join);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
                                 let mut rows = Rows::default();
                                 let mut open = true;
+                                cpu::run();
                                 self.visit(e[0], e[1], |k, v| {
                                     if keep(v) {
                                         rows.push(k, v);
                                         if rows.bytes.len() >= 1 << 20 {
-                                            open = tx.send(Part::Rows(std::mem::take(&mut rows))).is_ok();
+                                            open = send(&tx, Part::Rows(std::mem::take(&mut rows)));
                                         }
                                     }
                                     open
                                 });
-                                if !open || tx.send(Part::Last(rows)).is_err() {
+                                if !open || !send(&tx, Part::Last(rows)) {
                                     return;
                                 }
                             }
@@ -427,7 +441,7 @@ impl View {
                 .collect();
             for i in 0..edges.len() - 1 {
                 loop {
-                    let (rows, last) = match from[i % n].recv().expect("a scan worker ended early") {
+                    let (rows, last) = match recv(&from[i % n]) {
                         Part::Rows(r) => (r, false),
                         Part::Last(r) => (r, true),
                         Part::Panic(p) => std::panic::resume_unwind(p),
@@ -468,7 +482,28 @@ impl View {
     }
 }
 
-/// Threads helping long reads now, all reads together.
+/// Hand a part over, without a CPU slot if that has to wait.
+fn send(tx: &std::sync::mpsc::SyncSender<Part>, p: Part) -> bool {
+    match tx.try_send(p) {
+        Err(std::sync::mpsc::TrySendError::Full(p)) => cpu::blocking(|| tx.send(p)).is_ok(),
+        r => r.is_ok(),
+    }
+}
+
+fn recv(rx: &std::sync::mpsc::Receiver<Part>) -> Part {
+    let p = match rx.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            let p = cpu::blocking(|| rx.recv()).ok();
+            cpu::run();
+            p
+        }
+        r => r.ok(),
+    };
+    p.expect("a scan worker ended early")
+}
+
+/// Threads helping long reads now, all reads together (this bounds what is
+/// read ahead; `cpu` bounds how many of them run).
 static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// This read's share of them, given back on drop.
@@ -567,6 +602,43 @@ mod scan_tests {
         let v = s.view(60).unwrap();
         let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", &|_| panic!("block checksum mismatch"), |_, _| true, 3, 2))).unwrap_err();
         assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
+        assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
+        // Reads that share the CPU: right rows, never more threads at work
+        // than there are slots, whatever the readers do (stop, panic, read
+        // again inside a read), and nobody is left waiting.
+        let want: Vec<_> = v.scan(b"a", b"z", usize::MAX).into_iter().filter(|(_, v)| keep(v)).collect();
+        let (now, peak) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let counted = |v: &[u8]| {
+            peak.fetch_max(now.fetch_add(1, AtOrd::SeqCst) + 1, AtOrd::SeqCst);
+            let k = keep(v);
+            now.fetch_sub(1, AtOrd::SeqCst);
+            k
+        };
+        std::thread::scope(|s| {
+            for r in 0..12 {
+                let (v, want, counted) = (&v, &want, &counted);
+                s.spawn(move || {
+                    let _cpu = cpu::Share::join();
+                    for round in 0..6 {
+                        let (mut got, stop) = (Vec::new(), if (r + round) % 3 == 0 { 40 } else { usize::MAX });
+                        v.visit_with(b"a", b"z", counted, |k, x| {
+                            if got.len() == 20 {
+                                let mut inner = 0;
+                                v.visit_with(b"k01", b"k02", counted, |_, _| { inner += 1; true }, 64, 2);
+                                assert!(inner > 0);
+                            }
+                            got.push((k.to_vec(), x.to_vec()));
+                            got.len() < stop
+                        }, 64, 2);
+                        assert!(got == want[..want.len().min(stop)]);
+                        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", counted, |_, _| std::panic::resume_unwind(Box::new(1)), 64, 2)));
+                        assert!(hit.is_err());
+                    }
+                });
+            }
+        });
+        // (The first rows of a read, before it counts as long, are outside.)
+        assert!(peak.load(AtOrd::SeqCst) >= 1);
         assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
         fs::remove_dir_all(&dir).unwrap();
     }

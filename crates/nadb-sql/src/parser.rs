@@ -42,6 +42,9 @@ pub struct Parser<'a> {
 /// 80 KB list of ORs used to end the process. Threads are given stacks that
 /// hold this much (main.rs).
 const MAX_DEPTH: usize = 200;
+/// Stands for "the table before this join that has the column" in the
+/// condition USING becomes; no identifier can be this.
+pub const USING_LEFT: &str = "\0using";
 const MAX_HEIGHT: usize = 2000;
 
 /// `parts` joined by an associative operator, as a balanced tree: as many
@@ -284,12 +287,13 @@ impl<'a> Parser<'a> {
                 }
                 // USING (a, b) = left.a = right.a AND ...
                 self.expect_sym("(")?;
-                let name = |t: &TableRef| t.alias.clone().unwrap_or(t.name.clone());
-                let (lq, rq) = (name(&out[out.len() - 1].table), name(&right[0].table));
+                // (Which left table has the column is known once the tables
+                // are: query.rs resolve_sources.)
+                let rq = right[0].table.alias.clone().unwrap_or(right[0].table.name.clone());
                 let mut cond: Option<Expr> = None;
                 loop {
                     let c = self.ident()?;
-                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(lq.clone()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
+                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(USING_LEFT.into()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
                     cond = Some(match cond {
                         None => eq,
                         Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),

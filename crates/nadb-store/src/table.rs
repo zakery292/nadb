@@ -2,8 +2,8 @@
 //!
 //! File: data blocks, then the block index, then the bloom filter, then the
 //! table's last key, then an 80-byte footer.
-//! Block on disk: u8 codec (0 = raw, 1 = LZ4), u32 raw length, payload, then
-//! a u64 checksum of everything before it in the block.
+//! Block on disk: u8 codec (raw or LZ4, and which checksum), u32 raw length,
+//! payload, then a u64 checksum of everything before it in the block.
 //! Records inside a raw block: u32 klen, key, u64 version, u8 flag
 //! (1 = value, 0 = tombstone), [u32 vlen, value].
 //! Record order: key ascending, version descending. All versions of one key
@@ -52,8 +52,36 @@ const FOOTER: u64 = 80;
 /// Raw bytes per block before compression.
 const BLOCK: usize = 16 << 10;
 const BLOOM_K: u64 = 7;
-const RAW: u8 = 0;
-const LZ4: u8 = 1;
+/// Codecs. The first two are read only: their checksum is `fnv64`, a byte at
+/// a time, which cost a scan as much as unpacking did.
+const RAW_FNV: u8 = 0;
+const LZ4_FNV: u8 = 1;
+const RAW: u8 = 2;
+const LZ4: u8 = 3;
+/// Most a scan reads from a file at once.
+const AHEAD: usize = 256 << 10;
+
+/// Block checksum: four lanes of 64-bit words. Each step is reversible, so
+/// damage within one word (8 bytes) always changes the result, and any other
+/// does but for one in about 2^64.
+fn sum64(data: &[u8]) -> u64 {
+    const P: [u64; 4] = [0x9e37_79b1_85eb_ca87, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x85eb_ca77_c2b2_ae63];
+    let mut h = P;
+    let mut words = data.chunks_exact(32);
+    for w in &mut words {
+        for i in 0..4 {
+            h[i] = (h[i] ^ u64::from_le_bytes(w[i * 8..i * 8 + 8].try_into().unwrap())).wrapping_mul(P[i]).rotate_left(29);
+        }
+    }
+    let mut t = data.len() as u64;
+    for x in h {
+        t = (t ^ x).wrapping_mul(P[0]).rotate_left(31);
+    }
+    for &b in words.remainder() {
+        t = (t ^ b as u64).wrapping_mul(P[1]).rotate_left(27);
+    }
+    t ^ (t >> 32)
+}
 
 struct IdxEntry {
     key: Vec<u8>,
@@ -190,7 +218,7 @@ impl TableWriter {
         disk.extend_from_slice(&(self.block.len() as u32).to_le_bytes());
         disk.extend_from_slice(payload);
         self.w.write_all(&disk)?;
-        self.w.write_all(&fnv64(&disk).to_le_bytes())?;
+        self.w.write_all(&sum64(&disk).to_le_bytes())?;
         let (key, ver) = self.first.take().expect("block without a first record");
         self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
         self.off += disk.len() as u64 + 8;
@@ -345,6 +373,38 @@ pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
     Ok(Table { id, uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
+/// Check a block as read from disk and unpack it into `out`.
+fn unpack(block: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let (disk, sum) = block.split_at(block.len() - 8);
+    let want = match disk.first() {
+        Some(&(RAW_FNV | LZ4_FNV)) => fnv64(disk),
+        _ => sum64(disk),
+    };
+    if want != u64::from_le_bytes(sum.try_into().unwrap()) {
+        return Err(corrupt("block checksum mismatch"));
+    }
+    if disk.len() < 5 {
+        return Err(corrupt("block header truncated"));
+    }
+    let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
+    let len = match disk[0] {
+        RAW | RAW_FNV => {
+            out.clear();
+            out.extend_from_slice(&disk[5..]);
+            out.len()
+        }
+        LZ4 | LZ4_FNV => {
+            out.resize(raw_len, 0);
+            lz4_flex::block::decompress_into(&disk[5..], out).map_err(|_| corrupt("block does not decompress"))?
+        }
+        _ => return Err(corrupt("unknown block codec")),
+    };
+    if len != raw_len {
+        return Err(corrupt("block length mismatch"));
+    }
+    Ok(())
+}
+
 /// Borrow the fields so a key scan can step over values without copying them.
 fn record<'a>(data: &'a [u8], p: &mut usize) -> io::Result<(&'a [u8], Version, Option<&'a [u8]>)> {
     let mut take = |n: usize| -> io::Result<&'a [u8]> {
@@ -373,6 +433,12 @@ pub(super) struct Keys<'a> {
     block: usize,
     data: Vec<u8>,
     pos: usize,
+    /// Blocks as read from the file, up to `ahead_end`, the next one at
+    /// `ahead_pos`; twice as many each time, so a short read stays short.
+    ahead: Vec<u8>,
+    ahead_pos: usize,
+    ahead_end: usize,
+    more: usize,
     /// Of the current record, in `data`.
     val: std::ops::Range<usize>,
 }
@@ -386,7 +452,7 @@ impl<'a> Keys<'a> {
     pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
         let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
         let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
-        Self { tables, block, data: Vec::new(), pos: 0, val: 0..0 }
+        Self { tables, block, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
     }
 
     pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
@@ -395,9 +461,22 @@ impl<'a> Keys<'a> {
             if self.block == t.index.len() {
                 self.tables = &self.tables[1..];
                 self.block = 0;
+                self.ahead_end = 0;
                 continue;
             }
-            self.data = t.block_data(self.block).unwrap_or_else(|e| panic!("nadb-store: table {} block {}: {e}", t.id, self.block));
+            let read = if self.block == self.ahead_end {
+                self.ahead_pos = 0;
+                t.read_blocks(self.block, self.more, &mut self.ahead).map(|n| {
+                    self.ahead_end = self.block + n;
+                    self.more = (n * 2).max(1);
+                })
+            } else {
+                Ok(())
+            };
+            let len = t.index[self.block].len as usize + 8;
+            read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data))
+                .unwrap_or_else(|e| panic!("nadb-store: table {} block {}: {e}", t.id, self.block));
+            self.ahead_pos += len;
             self.block += 1;
             self.pos = 0;
         }
@@ -434,32 +513,29 @@ impl Table {
         self.first_key.as_slice() <= hi && self.last_key.as_slice() >= lo
     }
 
-    fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
-        let e = &self.index[i];
-        let mut buf = vec![0u8; e.len as usize + 8];
-        self.file.read_exact_at(&mut buf, e.off)?;
-        BLOCKS_READ.fetch_add(1, AtOrd::Relaxed);
-        BLOCK_BYTES_READ.fetch_add(buf.len() as u64, AtOrd::Relaxed);
-        let (disk, sum) = buf.split_at(e.len as usize);
-        if fnv64(disk) != u64::from_le_bytes(sum.try_into().unwrap()) {
-            return Err(corrupt("block checksum mismatch"));
-        }
-        if disk.len() < 5 {
-            return Err(corrupt("block header truncated"));
-        }
-        let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
-        let data = match disk[0] {
-            RAW => {
-                buf.copy_within(5..e.len as usize, 0);
-                buf.truncate(e.len as usize - 5);
-                buf
+    /// Read up to `want` blocks from block `i` on, as they are on disk, in
+    /// one go; gives how many.
+    fn read_blocks(&self, i: usize, want: usize, buf: &mut Vec<u8>) -> io::Result<usize> {
+        let from = self.index[i].off;
+        let (mut n, mut len) = (0, 0);
+        for e in self.index[i..].iter().take(want) {
+            let end = len + e.len as usize + 8;
+            if n > 0 && (end > AHEAD || e.off != from + len as u64) {
+                break;
             }
-            LZ4 => lz4_flex::block::decompress(&disk[5..], raw_len).map_err(|_| corrupt("block does not decompress"))?,
-            _ => return Err(corrupt("unknown block codec")),
-        };
-        if data.len() != raw_len {
-            return Err(corrupt("block length mismatch"));
+            (n, len) = (n + 1, end);
         }
+        buf.resize(len, 0);
+        self.file.read_exact_at(buf, from)?;
+        BLOCKS_READ.fetch_add(n as u64, AtOrd::Relaxed);
+        BLOCK_BYTES_READ.fetch_add(len as u64, AtOrd::Relaxed);
+        Ok(n)
+    }
+
+    fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
+        let (mut buf, mut data) = (Vec::new(), Vec::new());
+        self.read_blocks(i, 1, &mut buf)?;
+        unpack(&buf, &mut data)?;
         Ok(data)
     }
 
@@ -617,6 +693,44 @@ impl Iterator for LevelIter {
             }
             self.i += 1;
             self.cur = Some(self.tables.get(self.i)?.iter());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_block_is_noticed_and_old_ones_are_read() {
+        let raw: Vec<u8> = (0..5000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+        let packed = lz4_flex::block::compress(&raw);
+        let mut out = vec![9; 77];
+        for (codec, body) in [(RAW, &raw), (LZ4, &packed), (RAW_FNV, &raw), (LZ4_FNV, &packed)] {
+            let mut b = vec![codec];
+            b.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            b.extend_from_slice(body);
+            let sum = if codec < 2 { fnv64(&b) } else { sum64(&b) };
+            b.extend_from_slice(&sum.to_le_bytes());
+            unpack(&b, &mut out).unwrap();
+            assert!(out == raw, "codec {codec}");
+            // Any one byte (the codec, a length and the sum included), a
+            // swap of two words, a zeroed stretch.
+            for i in (0..b.len()).step_by(if b.len() > 9000 { 97 } else { 1 }).chain(0..5) {
+                let mut d = b.clone();
+                d[i] ^= 1 << (i % 8);
+                assert!(unpack(&d, &mut out).is_err(), "codec {codec} byte {i}");
+            }
+            for (i, j) in [(8, 40), (8, 16), (64, 128)] {
+                let mut d = b.clone();
+                for k in 0..8 {
+                    d.swap(i + k, j + k);
+                }
+                assert!(d == b || unpack(&d, &mut out).is_err(), "codec {codec} words {i} {j}");
+            }
+            let mut d = b.clone();
+            d[100..200].fill(0);
+            assert!(d == b || unpack(&d, &mut out).is_err());
         }
     }
 }

@@ -224,3 +224,15 @@ now runs on its own thread over a view.
    order equals key order; secondary indexes as extra keys; then SQL (doc 08).
 5. A simulated filesystem behind a trait, so the simulator covers the engine
    with the same crash model as the log (doc 00 rule zero).
+
+## Reading long ranges cheaply
+
+A scan reads up to 256 KiB of neighbouring blocks per system call (one
+block first, then twice as many each time), unpacks into one buffer, and
+checks each block with a checksum of 64-bit words. The first format's
+byte-at-a-time FNV took as long as LZ4: over 1.9 GB of blocks (13.8 GB
+unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes
+0.16 s and one reused buffer brings unpacking to 3.3 s. A filter over
+2.55 M rows of 39 columns went from 1.6 to 1.1-1.2 CPU seconds. Blocks
+written before keep their codec byte and sum and are read as they are; a
+merge rewrites them. An older binary cannot read the new blocks.

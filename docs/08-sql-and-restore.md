@@ -171,13 +171,20 @@ character) are not a goal; the parity report notes the mapping.
   else, and only the columns the statement uses are decoded. A long
   read is split over several threads, each unpacking and testing stretches
   of the table; the rows that pass come back in key order to the one thread
-  that does the rest (grouping, sums, sorting). All reads together use at
-  most the CPUs less one for this; with none free a read runs on its own
-  thread alone. Finished parts waiting for that thread are at most three
+  that does the rest (grouping, sums, sorting). Helper threads are
+  at most the CPUs less one, all reads together; with none free a read runs
+  on its own thread alone. Finished parts waiting for that thread are at most three
   per helper, each about 1 MiB or one row if a row is larger, so rows of
   megabytes can hold that much more memory than the budget counts. In a
   transaction the rows are read in pages by one thread,
   and COMMIT checks them again.
+- **CPU budget.** Long queries, their helpers included, run on at most the
+  CPUs less one at any moment. A read asks for a slot after 512 rows, so
+  lookups never queue; slots go round in order every few thousand rows and
+  are never held while waiting. (4 CPUs, 12 full scans at once: 3.98 cores
+  before, 2.74 after; one-row reads beside them p95 6.2 → 3.7 ms, writes
+  7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: UPDATE and
+  DELETE, which read on the event loop, and work before the 512th row.
 - **Joins in brackets** (`a LEFT JOIN (b JOIN c ON ...) ON ...`) join as one:
   when no combination of the group matches, all its tables are NULL. Checked
   against MySQL 8.0 with 30,000 random join trees, no difference.

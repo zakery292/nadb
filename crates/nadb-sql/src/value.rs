@@ -619,7 +619,8 @@ impl Raw<'_> {
 
 /// Show `f` each non-NULL column of an encoded row (columns ascending, as
 /// `row_encode` writes them) until it returns false.
-pub fn row_cells<'a>(b: &'a [u8], f: &mut dyn FnMut(usize, Raw<'a>) -> Result<bool, String>) -> Result<(), String> {
+#[inline]
+pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<bool, String>) -> Result<(), String> {
     let bad = || "corrupt row".to_string();
     if b.first() != Some(&1) || b.len() < 3 {
         return Err(bad());

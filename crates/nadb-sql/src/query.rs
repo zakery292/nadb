@@ -154,7 +154,7 @@ impl std::ops::Deref for Sources {
 type Row = Vec<Option<Vec<Value>>>;
 
 fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<Sources, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<Source> = Vec::new();
     let mut add = |t: &TableRef, left: bool, on: Option<Expr>| -> Result<(), String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let (db, full) = if crate::infoschema::is_info_schema(&db) {
@@ -164,6 +164,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             (db, full)
         };
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
+        let on = on.map(|e| using_left(&e, &out)).transpose()?;
         out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
         Ok(())
     };
@@ -188,6 +189,31 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         }
     }
     Ok(Sources { list: out, found: Vec::new().into() })
+}
+
+/// USING's condition with its left columns given to the table before the
+/// join that has them.
+fn using_left(on: &Expr, before: &[Source]) -> Result<Expr, String> {
+    let mut err = None;
+    let e = map_cols(on, &mut |q, n| {
+        if q != Some(crate::parser::USING_LEFT) {
+            return None;
+        }
+        // (One joined USING this column already equals an earlier one.)
+        let mut has = before.iter().filter(|s| {
+            let joined = |on: &Expr| matches!(on, Expr::Binary(_, l, r) if matches!((&**l, &**r), (Expr::Col(Some(_), a), Expr::Col(Some(b), c)) if a.eq_ignore_ascii_case(n) && c.eq_ignore_ascii_case(n) && b.eq_ignore_ascii_case(&s.binding)));
+            let mut parts = Vec::new();
+            s.on.iter().for_each(|e| conjuncts(e, &mut parts));
+            s.def.column(n).is_some() && !parts.iter().any(joined)
+        });
+        match (has.next(), has.next()) {
+            (Some(s), None) => return Some(Expr::Col(Some(s.binding.clone()), n.to_string())),
+            (Some(_), Some(_)) => err = Some(format!("Column '{}' in from clause is ambiguous", n)),
+            _ => err = Some(format!("Unknown column '{}' in 'from clause'", n)),
+        }
+        None
+    });
+    err.map_or(Ok(e), Err)
 }
 
 /// Which source and column a reference names.
@@ -1406,7 +1432,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
     let mut correlated = false;
     let mut fix = |e: &Expr| -> Expr {
         map_cols(e, &mut |q, n| {
-            if n.starts_with('@') || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
+            if n.starts_with('@') || q == Some(crate::parser::USING_LEFT) || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
                 return None;
             }
             let v = outer(q, n)?;
@@ -3047,6 +3073,22 @@ mod tests {
         assert_eq!(q(&db, sql), vec![vec!["Ann", "p1", "Ann"], vec!["Ann", "p2", "Ann"], vec!["Bob", "NULL", "NULL"], vec!["Cy", "NULL", "NULL"], vec!["Di", "NULL", "NULL"]]);
         assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN (posts p JOIN users w ON w.id = p.user_id) ON p.user_id = u.id WHERE w.id IS NULL ORDER BY u.id"), vec![vec!["Cy"], vec!["Di"]]);
         assert_eq!(q(&db, "SELECT u.name, p.title FROM users u JOIN (posts p LEFT JOIN users w ON w.id = 99) ON p.user_id = u.id ORDER BY p.id"), vec![vec!["Ann", "p1"], vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    #[test]
+    fn using_finds_the_left_table_with_the_column() {
+        let db = setup();
+        run(&db, "CREATE TABLE ua (id INT PRIMARY KEY, x INT)").unwrap();
+        run(&db, "CREATE TABLE ub (bid INT PRIMARY KEY, aid INT)").unwrap();
+        run(&db, "CREATE TABLE uc (id INT PRIMARY KEY, x INT)").unwrap();
+        run(&db, "INSERT INTO ua VALUES (1,7)").unwrap();
+        run(&db, "INSERT INTO ub VALUES (10,1)").unwrap();
+        run(&db, "INSERT INTO uc VALUES (100,7),(1,7)").unwrap();
+        for from in ["(ua JOIN ub ON ub.aid = ua.id) JOIN uc USING (x)", "ua JOIN ub ON ub.aid = ua.id JOIN uc USING (x)"] {
+            assert_eq!(q(&db, &format!("SELECT ua.id, ub.bid, uc.id FROM {} ORDER BY 3", from)), vec![vec!["1", "10", "1"], vec!["1", "10", "100"]]);
+        }
+        assert_eq!(q(&db, "SELECT ua.id, uc.id FROM ua JOIN uc USING (id, x)"), vec![vec!["1", "1"]]);
+        assert_eq!(q(&db, "SELECT z.id FROM ua JOIN uc USING (id) JOIN ua z USING (id)"), vec![vec!["1"]]);
     }
 
     #[test]
