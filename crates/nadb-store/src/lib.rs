@@ -1365,7 +1365,9 @@ impl Store {
             return Err(io::Error::other(format!("rollback to {} is below the history horizon {}; this node needs a rebuild", to, self.horizon)));
         }
         self.gen += 1;
-        self.pending.clear();
+        // (A MANIFEST job is counted as out until it is back; an older one
+        // than the one below writes nothing.)
+        self.pending.retain(|j| matches!(j, Job::Manifest { .. }));
         self.flushing = false;
         self.compacting = false;
         // Into a new memtable: views out there keep the old one.
