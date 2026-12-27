@@ -499,25 +499,35 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Cmd::Get { key, at } => {
                         let at = at.unwrap_or(store.applied());
                         let tail = format!("\"at\":{},\"node\":{},\"role\":\"{}\"", at, node.id(), role_name(&node));
-                        let _ = reply.send(match store.get(key.as_bytes(), at) {
-                            Ok(Some((ver, v))) => format!("{{\"ok\":true,\"found\":true,\"value\":\"{}\",\"version\":{},{}}}", esc(&String::from_utf8_lossy(&v)), ver, tail),
-                            Ok(None) => format!("{{\"ok\":true,\"found\":false,{}}}", tail),
-                            Err(t) => too_old(t.horizon),
-                        });
+                        let answer = move |ver: u64, v: Vec<u8>| format!("{{\"ok\":true,\"found\":true,\"value\":\"{}\",\"version\":{},{}}}", esc(&String::from_utf8_lossy(&v)), ver, tail);
+                        match store.get(key.as_bytes(), at) {
+                            Ok(Some((ver, v))) => off_loop(v.len(), reply.clone(), move || answer(ver, v)),
+                            Ok(None) => {
+                                let _ = reply.send(format!("{{\"ok\":true,\"found\":false,\"at\":{},\"node\":{},\"role\":\"{}\"}}", at, node.id(), role_name(&node)));
+                            }
+                            Err(t) => {
+                                let _ = reply.send(too_old(t.horizon));
+                            }
+                        }
                     }
                     Cmd::Scan { prefix, limit, at } => {
                         let at = at.unwrap_or(store.applied());
                         let end = prefix_end(prefix.as_bytes());
-                        let _ = reply.send(match store.scan(prefix.as_bytes(), end.as_deref(), at, limit) {
+                        match store.scan(prefix.as_bytes(), end.as_deref(), at, limit) {
                             Ok(rows) => {
-                                let rows: Vec<String> = rows
-                                    .iter()
-                                    .map(|(k, ver, v)| format!("[\"{}\",\"{}\",{}]", esc(&String::from_utf8_lossy(k)), esc(&String::from_utf8_lossy(v)), ver))
-                                    .collect();
-                                format!("{{\"ok\":true,\"at\":{},\"count\":{},\"rows\":[{}]}}", at, rows.len(), rows.join(","))
+                                let bytes = rows.iter().map(|(k, _, v)| k.len() + v.len()).sum();
+                                off_loop(bytes, reply.clone(), move || {
+                                    let rows: Vec<String> = rows
+                                        .iter()
+                                        .map(|(k, ver, v)| format!("[\"{}\",\"{}\",{}]", esc(&String::from_utf8_lossy(k)), esc(&String::from_utf8_lossy(v)), ver))
+                                        .collect();
+                                    format!("{{\"ok\":true,\"at\":{},\"count\":{},\"rows\":[{}]}}", at, rows.len(), rows.join(","))
+                                });
                             }
-                            Err(t) => too_old(t.horizon),
-                        });
+                            Err(t) => {
+                                let _ = reply.send(too_old(t.horizon));
+                            }
+                        }
                     }
                     Cmd::Tables => {
                         let rd = StoreReader { store: &store, at: store.applied() };
@@ -1319,6 +1329,28 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
             }
             wrote = Instant::now();
         }
+    }
+}
+
+/// Send an answer built by `make`: on this thread when it is small, else on
+/// a background thread. Turning a 15 MiB value into JSON took the loop
+/// 37-73 ms per GET (the read itself 2 ms), and six such GETs at once on
+/// one CPU stretched turns to 0.9 s (review of f1afac6). What `make` owns
+/// is already copied out of the store, so it needs nothing from the loop.
+fn off_loop(bytes: usize, reply: mpsc::Sender<String>, make: impl FnOnce() -> String + Send + 'static) {
+    if bytes < 64 * 1024 {
+        let _ = reply.send(make());
+        return;
+    }
+    let spawned = thread::Builder::new().name("answer".into()).spawn({
+        let reply = reply.clone();
+        move || {
+            crate::prio::background();
+            let _ = reply.send(make());
+        }
+    });
+    if spawned.is_err() {
+        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"cannot start a thread for the answer; try again\"}".into());
     }
 }
 
