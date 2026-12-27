@@ -400,8 +400,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Ok(view) => {
                         eprintln!("nadb: sending a snapshot at index {}", at);
                         let term = term.unwrap();
-                        let count = serving.clone();
-                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let slot = Slot::take(&serving);
                         thread::Builder::new()
                             .name("snapshot-send".into())
                             .spawn(move || {
@@ -410,7 +409,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     Ok(rows) => eprintln!("nadb: snapshot at index {} sent ({} rows)", at, rows),
                                     Err(()) => eprintln!("nadb: snapshot at index {}: the receiver went away", at),
                                 }
-                                count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                drop(slot);
                             })
                             .unwrap();
                     }
@@ -595,17 +594,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // table never holds up the loop (doc 07 §6).
                                 Ok(view) => {
                                     let (from, end) = count_range(t);
-                                    let busy = counting.clone();
-                                    busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let slot = Slot::take(&counting);
                                     thread::Builder::new()
                                         .name("count".into())
                                         .spawn(move || {
                                             crate::prio::background();
                                             let t0 = Instant::now();
-                                            let rows = view.count_range(&from, &end);
-                                            let ms = t0.elapsed().as_millis();
-                                            let _ = reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&name), rows, at, ms));
-                                            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                            let ans = slot.answer(|| {
+                                                let rows = view.count_range(&from, &end);
+                                                let ms = t0.elapsed().as_millis();
+                                                format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&name), rows, at, ms)
+                                            });
+                                            let _ = reply.send(ans);
                                         })
                                         .unwrap();
                                 }
@@ -641,14 +641,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                             }
                             (Some(t), Some(Ok(idx))) => match store.view(at) {
                                 Ok(view) => {
-                                    let busy = counting.clone();
-                                    busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let slot = Slot::take(&counting);
                                     thread::Builder::new()
                                         .name("checksum".into())
                                         .spawn(move || {
                                             crate::prio::background();
-                                            let _ = reply.send(checksum_json(&t, &idx, view, &name, at));
-                                            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                            let _ = reply.send(slot.answer(|| checksum_json(&t, &idx, view, &name, at)));
                                         })
                                         .unwrap();
                                 }
@@ -718,8 +716,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     continue;
                 };
                 let cat = catalog.clone().unwrap_or_default();
-                let busy = querying.clone();
-                busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let slot = Slot::take(&querying);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut ctx = Ctx::new(wall, random_seed());
                 let back = ev_tx.clone();
@@ -751,7 +748,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis()),
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
-                        busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        drop(slot);
                     })
                     .unwrap();
             }
@@ -2111,6 +2108,29 @@ fn tx_too_large() -> String {
     format!("{{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together, counting the rows they read); it was rolled back\"}}", crate::answer::budget() >> 20)
 }
 
+/// One of a limited number of worker threads: given back when dropped, so
+/// also when the work panics (review of 05101f1: four counts over a corrupt
+/// block took all four count slots until the node was restarted).
+struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Slot {
+    fn take(of: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Slot {
+        of.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Slot(of.clone())
+    }
+
+    /// Do the work and give the slot back; a panic becomes an error answer.
+    fn answer(self, work: impl FnOnce() -> String) -> String {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|p| format!("{{\"ok\":false,\"error\":\"internal\",\"detail\":\"{}\"}}", esc(&panic_detail(p))))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A caught panic as a statement error.
 pub(crate) fn panic_detail(p: Box<dyn std::any::Any + Send>) -> String {
     let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
@@ -2450,6 +2470,16 @@ mod display_tests {
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_worker_gives_its_slot_back() {
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = Slot::take(&used);
+        assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let ans = slot.answer(|| panic!("block checksum mismatch"));
+        assert!(ans.contains("\"ok\":false") && ans.contains("block checksum mismatch"), "{}", ans);
+        assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn only_plain_counts_bypass_scan() {

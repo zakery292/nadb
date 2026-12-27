@@ -18,21 +18,20 @@
 //! level 1, and so on down. Reads rely on it to stop at the first hit.
 
 pub mod cache;
+mod mem;
 mod table;
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
+pub use mem::Mem;
 pub use table::{order, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
 use table::{fnv64, open_table, table_path, write_table, write_tables, LevelIter};
-
-pub type Mem = BTreeMap<(Vec<u8>, Reverse<Version>), Option<Vec<u8>>>;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -64,7 +63,7 @@ pub struct TooOld {
 }
 
 pub enum Job {
-    Flush { gen: u64, id: u64, data: Arc<Mem>, applied: Version },
+    Flush { gen: u64, id: u64, data: Mem, applied: Version },
     /// Merge `inputs` (newest data first) into new tables for level
     /// `target`. `bottom`: no deeper level holds any of these keys, so delete
     /// markers may be dropped.
@@ -85,7 +84,7 @@ impl Job {
     pub fn run(self, dir: &Path) -> Done {
         match self {
             Job::Flush { gen, id, data, applied } => {
-                let recs = data.iter().map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() });
+                let recs = data.iter().map(Arc::unwrap_or_clone);
                 Done::Flushed { gen, id, applied, table: write_table(dir, id, recs) }
             }
             Job::Compact { gen, inputs, target, horizon, bottom, ids, table_size } => {
@@ -210,9 +209,9 @@ const OLD_MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
 #[derive(Clone)]
 pub struct View {
     pub at: Version,
-    /// Memtable copies (newest first), each in engine order. Shared, so a
-    /// View is cheap to clone and to read many times (queries).
-    mems: Vec<Arc<Vec<Rec>>>,
+    /// The memtables (newest first), shared with the store: they may hold
+    /// versions above `at`, which every read skips.
+    mems: Vec<Mem>,
     l0: Vec<Arc<Table>>,
     levels: Vec<Vec<Arc<Table>>>,
 }
@@ -227,8 +226,7 @@ impl View {
     /// The value of `key` at the view's version (newest source first).
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         for m in &self.mems {
-            let i = m.partition_point(|r| r.key.as_slice() < key);
-            if let Some(r) = m.get(i).filter(|r| r.key == key) {
+            if let Some(r) = m.get(key, self.at) {
                 return r.val.clone();
             }
         }
@@ -258,7 +256,7 @@ impl View {
             return 0;
         }
         enum Source<'a> {
-            Mem(std::slice::Iter<'a, Rec>),
+            Mem(mem::MemIter),
             Disk(table::Keys<'a>),
         }
         impl Source<'_> {
@@ -276,8 +274,7 @@ impl View {
 
         let mut sources = Vec::new();
         for m in &self.mems {
-            let from = m.partition_point(|r| r.key.as_slice() < start);
-            sources.push(Source::Mem(m[from..].iter()));
+            sources.push(Source::Mem(m.seek(start, Version::MAX)));
         }
         for t in &self.l0 {
             sources.push(Source::Disk(table::Keys::new(std::slice::from_ref(t), start)));
@@ -323,8 +320,7 @@ impl View {
         let end: Option<Vec<u8>> = end.map(|e| e.to_vec());
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in self.mems {
-            let from = m.partition_point(|r| r.key.as_slice() < start);
-            srcs.push(Box::new((from..m.len()).map(move |i| m[i].clone())));
+            srcs.push(Box::new(m.seek(start, Version::MAX).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
             srcs.push(Box::new(t.seek(start, u64::MAX)));
@@ -347,8 +343,7 @@ pub struct Store {
     dir: PathBuf,
     opts: Options,
     mem: Mem,
-    mem_bytes: usize,
-    imm: Option<Arc<Mem>>,
+    imm: Option<Mem>,
     /// Level 0, newest first.
     l0: Vec<Arc<Table>>,
     /// Levels 1.. (index 0 = level 1), each sorted by key, ranges disjoint.
@@ -408,18 +403,13 @@ pub struct Stats {
     pub blocks_read: u64,
 }
 
-fn rec_bytes(key: &[u8], val: &Option<Vec<u8>>) -> usize {
-    key.len() + val.as_ref().map_or(0, |v| v.len()) + 48
-}
-
 impl Store {
     pub fn open(dir: &Path, opts: Options) -> io::Result<Store> {
         fs::create_dir_all(dir)?;
         let mut s = Store {
             dir: dir.to_path_buf(),
             opts,
-            mem: Mem::new(),
-            mem_bytes: 0,
+            mem: Mem::default(),
             imm: None,
             l0: Vec::new(),
             levels: Vec::new(),
@@ -588,7 +578,7 @@ impl Store {
     /// memtable is already well past its limit. Callers that can wait (the
     /// Peacekeeper starting a new statement) should, so memory stays bounded.
     pub fn backlogged(&self) -> bool {
-        self.imm.is_some() && self.mem_bytes >= 4 * self.opts.mem_limit
+        self.imm.is_some() && self.mem.bytes() >= 4 * self.opts.mem_limit
     }
 
     pub fn stats(&self) -> Stats {
@@ -598,7 +588,7 @@ impl Store {
             horizon: self.horizon,
             tables: self.all_tables().count(),
             table_bytes: self.all_tables().map(|t| t.size).sum(),
-            mem_bytes: self.mem_bytes + self.imm.as_ref().map_or(0, |m| m.iter().map(|(k, v)| rec_bytes(&k.0, v)).sum()),
+            mem_bytes: self.mem.bytes() + self.imm.as_ref().map_or(0, |m| m.bytes()),
             level_tables: std::iter::once(self.l0.len()).chain(self.levels.iter().map(|l| l.len())).collect(),
             gets: self.gets.load(AtOrd::Relaxed),
             blocks_read: BLOCKS_READ.load(AtOrd::Relaxed),
@@ -612,8 +602,7 @@ impl Store {
     /// Record a change at `ver` (None = delete). `ver` must be above `applied`.
     pub fn write(&mut self, key: Vec<u8>, ver: Version, val: Option<Vec<u8>>) {
         assert!(ver > self.applied, "nadb-store: write at {} but already applied {}", ver, self.applied);
-        self.mem_bytes += rec_bytes(&key, &val);
-        self.mem.insert((key, Reverse(ver)), val);
+        self.mem.insert(Rec { key, ver, val });
     }
 
     /// Everything up to `ver` has been written; may schedule a flush or compaction.
@@ -650,10 +639,9 @@ impl Store {
     }
 
     fn schedule(&mut self) {
-        if !self.flushing && self.imm.is_none() && (self.mem_bytes >= self.opts.mem_limit || (self.force_flush && !self.mem.is_empty())) {
+        if !self.flushing && self.imm.is_none() && (self.mem.bytes() >= self.opts.mem_limit || (self.force_flush && !self.mem.is_empty())) {
             self.force_flush = false;
-            let data = Arc::new(std::mem::take(&mut self.mem));
-            self.mem_bytes = 0;
+            let data = std::mem::take(&mut self.mem);
             self.imm = Some(data.clone());
             self.flushing = true;
             let id = self.next_file.fetch_add(1, AtOrd::SeqCst);
@@ -848,9 +836,9 @@ impl Store {
             return Err(TooOld { horizon: self.horizon });
         }
         self.gets.fetch_add(1, AtOrd::Relaxed);
-        let probe = |m: &Mem| m.range((key.to_vec(), Reverse(at))..).next().filter(|(k, _)| k.0 == key).map(|(k, v)| (k.1 .0, v.clone()));
+        let probe = |m: &Mem| m.get(key, at).map(|r| (r.ver, r.val.clone()));
         let hit = probe(&self.mem)
-            .or_else(|| self.imm.as_deref().and_then(probe))
+            .or_else(|| self.imm.as_ref().and_then(probe))
             .or_else(|| self.l0.iter().find_map(|t| t.get(key, at)).map(|r| (r.ver, r.val)))
             .or_else(|| {
                 self.levels.iter().find_map(|lv| {
@@ -869,9 +857,9 @@ impl Store {
         }
         // Walk memtables in place: copying their whole range per call cost
         // ~0.4 s per page while a big load had a large memtable (dev restore).
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(mem_range(&self.mem, start, end))];
+        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(self.mem.seek(start, Version::MAX).map(Arc::unwrap_or_clone))];
         if let Some(imm) = &self.imm {
-            srcs.push(Box::new(mem_range(imm, start, end)));
+            srcs.push(Box::new(imm.seek(start, Version::MAX).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
             srcs.push(Box::new(t.seek(start, u64::MAX)));
@@ -897,20 +885,14 @@ impl Store {
     }
 
     /// A frozen copy of the state at `at` that another thread can read while
-    /// this store moves on: the memtables are copied (they are small), the
-    /// tables shared. A table file deleted by a later compaction stays
+    /// this store moves on. Nothing is copied: later writes copy the few
+    /// memtable chunks they touch, the tables never change. A table file deleted by a later compaction stays
     /// readable through the handle the view holds.
     pub fn view(&self, at: Version) -> Result<View, TooOld> {
         if at < self.horizon || at > self.applied {
             return Err(TooOld { horizon: self.horizon });
         }
-        let copy = |m: &Mem| -> Vec<Rec> {
-            m.iter().filter(|((_, Reverse(v)), _)| *v <= at).map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() }).collect()
-        };
-        let mut mems = vec![Arc::new(copy(&self.mem))];
-        if let Some(imm) = &self.imm {
-            mems.push(Arc::new(copy(imm)));
-        }
+        let mems = std::iter::once(&self.mem).chain(&self.imm).cloned().collect();
         Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone() })
     }
 
@@ -927,15 +909,11 @@ impl Store {
         self.pending.clear();
         self.flushing = false;
         self.compacting = false;
-        self.mem.retain(|k, _| k.1 .0 <= to);
-        if let Some(imm) = self.imm.take() {
-            for (k, v) in imm.iter() {
-                if k.1 .0 <= to {
-                    self.mem.insert(k.clone(), v.clone());
-                }
-            }
+        // Into a new memtable: views out there keep the old one.
+        let (mem, imm) = (std::mem::take(&mut self.mem), self.imm.take());
+        for r in imm.iter().chain([&mem]).flat_map(|m| m.iter()).filter(|r| r.ver <= to) {
+            self.mem.insert(Arc::unwrap_or_clone(r));
         }
-        self.mem_bytes = self.mem.iter().map(|(k, v)| rec_bytes(&k.0, v)).sum();
         // Rewrite each table holding versions above `to` without them, in
         // place: a filtered table covers no more keys, so levels stay disjoint.
         let mut removed = Vec::new();
@@ -971,13 +949,6 @@ impl Store {
         }
         Ok(())
     }
-}
-
-/// Records of a memtable from `start` up to `end`, borrowed lazily.
-fn mem_range<'a>(m: &'a Mem, start: &[u8], end: Option<&'a [u8]>) -> impl Iterator<Item = Rec> + 'a {
-    m.range((Bound::Included((start.to_vec(), Reverse(u64::MAX))), Bound::Unbounded))
-        .take_while(move |((k, _), _)| end.map_or(true, |e| k.as_slice() < e))
-        .map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() })
 }
 
 /// Durably install MANIFEST version `seq` unless a newer one is already in
