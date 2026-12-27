@@ -1152,12 +1152,16 @@ fn hex(b: &[u8]) -> String {
 
 /// A value as JSON. Integers beyond 2^53 and decimals are strings, so a
 /// browser does not round them.
-fn value_json(v: &nadb_sql::value::Value) -> String {
-    use nadb_sql::value::Value;
+fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> String {
+    use nadb_sql::value::{Kind, Value};
     match v {
         Value::Null => "null".into(),
         Value::Int(i) if i.unsigned_abs() <= 1 << 53 => i.to_string(),
         Value::UInt(u) if *u <= 1 << 53 => u.to_string(),
+        // A FLOAT column holds a 32-bit value: show the fewest digits that
+        // read back as the same 32-bit value, as MySQL does (407.7, not
+        // 407.70001220703125, the same stored number printed as a double).
+        Value::Float(f) if f.is_finite() && matches!(kind, Kind::Float { single: true }) => format!("{}", *f as f32),
         Value::Float(f) if f.is_finite() => format!("{}", f),
         Value::Float(_) => "null".into(),
         Value::Bytes(b) => match std::str::from_utf8(b) {
@@ -1192,7 +1196,7 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, af
     let mut rows = Vec::with_capacity(page.len());
     for (_, v) in &page {
         match nadb_sql::value::row_decode(v, t.columns.len()) {
-            Ok(vals) => rows.push(format!("[{}]", vals.iter().map(value_json).collect::<Vec<_>>().join(","))),
+            Ok(vals) => rows.push(format!("[{}]", vals.iter().zip(&t.columns).map(|(v, c)| value_json(v, &c.kind)).collect::<Vec<_>>().join(","))),
             Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&e)),
         }
     }
@@ -1201,4 +1205,21 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, af
         "{{\"ok\":true,\"table\":\"{}\",\"at\":{},\"columns\":[{}],\"rows\":[{}],\"next\":{}}}",
         esc(&t.name), rd.at, cols.join(","), rows.join(","), next.unwrap_or("null".into())
     )
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::value_json;
+    use nadb_sql::value::{Kind, Value};
+
+    #[test]
+    fn single_floats_show_as_mysql_shows_them() {
+        let single = Kind::Float { single: true };
+        let double = Kind::Float { single: false };
+        let stored = Value::Float(407.7f32 as f64);
+        assert_eq!(value_json(&stored, &single), "407.7");
+        assert_eq!(value_json(&Value::Float(54.2f32 as f64), &single), "54.2");
+        assert_eq!(value_json(&Value::Float(0.1), &double), "0.1");
+        assert_eq!(value_json(&Value::Float(406.0f32 as f64), &single), "406");
+    }
 }
