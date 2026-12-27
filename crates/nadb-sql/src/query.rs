@@ -1898,6 +1898,17 @@ mod tests {
             assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE n = 1 ORDER BY id", t))), "1,2", "{}", t);
         }
         assert_eq!(merge_ranges(&[(vec![1], vec![5]), (vec![1], vec![5]), (vec![3], vec![7]), (vec![9], vec![10])]), vec![(vec![1], vec![7]), (vec![9], vec![10])]);
+        // DECIMAL against an integer is exact, indexed or not.
+        for (t, key) in [("dscan", ""), ("dix", ", KEY kd (d)")] {
+            run(&db, &format!("CREATE TABLE app.{} (id INT PRIMARY KEY, d DECIMAL(20,0), e DECIMAL(22,2){})", t, key)).unwrap();
+            run(&db, &format!("INSERT INTO {} VALUES (1, 9007199254740992, 9007199254740992.50), (2, 9007199254740993, 9007199254740993.00)", t)).unwrap();
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE d = 9007199254740993", t))), "2", "{}", t);
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE d = 9007199254740992", t))), "1", "{}", t);
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE e = 9007199254740993", t))), "2", "{}", t);
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {} WHERE d < e ORDER BY id", t))), "1", "{}", t);
+            run(&db, &format!("DELETE FROM {} WHERE d = 9007199254740993", t)).unwrap();
+            assert_eq!(col(q(&db, &format!("SELECT id FROM {}", t))), "1", "{}", t);
+        }
         // A literal on its own still compares folded.
         assert_eq!(col(q(&db, "SELECT 'a' LIKE 'A'")), "1");
         // A join: each side's qualifier finds its own collation.

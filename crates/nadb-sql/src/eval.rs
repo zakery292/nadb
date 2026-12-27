@@ -181,6 +181,16 @@ fn boolv(b: Option<bool>) -> Value {
     }
 }
 
+/// An integer or decimal as (digits, scale); None for anything else.
+fn exact(v: &Value) -> Option<(i128, u8)> {
+    match v {
+        Value::Int(i) => Some((*i as i128, 0)),
+        Value::UInt(u) => Some((*u as i128, 0)),
+        Value::Dec(x, s) => Some((*x, *s)),
+        _ => None,
+    }
+}
+
 fn is_numeric(v: &Value) -> bool {
     matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))
 }
@@ -193,6 +203,16 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     let int = |v: &Value| matches!(v, Value::Int(_) | Value::UInt(_));
     if int(a) && int(b) {
         return Some(a.as_i128()?.cmp(&b.as_i128()?));
+    }
+    // Integers and decimals compare exactly, at the larger scale (review
+    // of 93887c0: through f64, DECIMAL 9007199254740992 equalled the
+    // integer ...993 on a full scan while the index told them apart).
+    if let (Some((x, xs)), Some((y, ys))) = (exact(a), exact(b)) {
+        let s = xs.max(ys);
+        let up = |v: i128, from: u8| 10i128.checked_pow((s - from) as u32).and_then(|m| v.checked_mul(m));
+        if let (Some(x), Some(y)) = (up(x, xs), up(y, ys)) {
+            return Some(x.cmp(&y));
+        }
     }
     if is_numeric(a) || is_numeric(b) {
         return a.as_f64()?.partial_cmp(&b.as_f64()?);
