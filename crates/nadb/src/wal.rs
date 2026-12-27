@@ -492,7 +492,7 @@ mod tests {
         let (_, _, es) = Wal::open(&d).unwrap();
         assert_eq!(es.len(), 4);
         assert_eq!(es[3].term, 2);
-        assert_eq!(es[3].payload.as_deref(), Some(&b"new"[..]));
+        assert_eq!(es[3].payload.as_deref().map(|p| &p[..]), Some(&b"new"[..]));
         let _ = fs::remove_dir_all(&d);
     }
 

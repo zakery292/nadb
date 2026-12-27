@@ -114,7 +114,7 @@ impl Checker {
             self.fail(now, format!("ACK req {} at index {} but the Peacekeeper has no such entry", req, index));
             return;
         };
-        if e.payload.as_deref() != Some(payload) || e.checksum != entry_checksum(e.term, e.index, payload) {
+        if e.payload.as_deref().map(|p| &p[..]) != Some(payload) || e.checksum != entry_checksum(e.term, e.index, payload) {
             self.fail(now, format!("ACK req {} at index {} points at a different entry", req, index));
             return;
         }

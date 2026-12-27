@@ -37,13 +37,15 @@ pub struct Entry {
     /// witness can prove what was committed without holding it.
     pub checksum: u64,
     /// Row changes. `None` on a witness copy. An empty payload is a no-op.
-    pub payload: Option<Vec<u8>>,
+    /// Shared: the log, the disk writer, each follower's send and the apply
+    /// step hold the same bytes (each clone of an 8 MiB entry was a copy).
+    pub payload: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Entry {
     pub fn new(term: Term, index: Index, payload: Vec<u8>) -> Self {
         let checksum = entry_checksum(term, index, &payload);
-        Entry { term, index, checksum, payload: Some(payload) }
+        Entry { term, index, checksum, payload: Some(std::sync::Arc::new(payload)) }
     }
 
     /// The copy sent to a witness: everything except the row data.

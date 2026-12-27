@@ -99,7 +99,7 @@ impl<'a> Dec<'a> {
         let checksum = self.u64()?;
         let payload = match self.u8()? {
             0 => None,
-            1 => Some(self.bytes()?),
+            1 => Some(std::sync::Arc::new(self.bytes()?)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad payload flag")),
         };
         let e = Entry { term, index, checksum, payload };
