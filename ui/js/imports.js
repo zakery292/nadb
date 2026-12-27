@@ -75,7 +75,7 @@ export function mountImports(root, cluster) {
     st.busy = true;
     const [imp, prog, drv] = await Promise.all([readAll(node.base, 'nadb_system.imports'), readAll(node.base, 'nadb_system.import_progress'), getJson(`${node.base}/compat.json`, TIMEOUT_MS)]);
     st.busy = false;
-    st.drivers = Array.isArray(drv.results) ? drv : null;
+    st.drivers = cleanDrivers(drv);
     if (!imp.ok && imp.error === 'no_table') { st.data = { imports: [], progress: [] }; st.error = null; }
     else if (!imp.ok) { st.error = `Could not read the imports from ${node.label}: ${imp.error}.`; }
     else {
@@ -93,7 +93,9 @@ export function mountImports(root, cluster) {
   }
 
   function render() {
-    drivers.replaceChildren(driverReport(st.drivers));
+    // A bad report file must not stop the import records below it.
+    try { drivers.replaceChildren(driverReport(st.drivers)); }
+    catch (e) { drivers.replaceChildren(el('p', { class: 'error', text: `The saved report could not be shown: ${e && e.message}` })); }
     if (st.error) meta.textContent = st.error;
     else if (!st.data) meta.textContent = 'Reading the import records\u2026';
     else meta.textContent = `Read from ${st.source}; refreshed every ${POLL_MS / 1000} s.`;
@@ -205,6 +207,24 @@ function doneText(r) {
   return parts.join(' \u00b7 ') + '.';
 }
 
+/** The report file as read, or null when there is none. Hand-made or
+ *  corrupt files are reduced to well-formed checks, and the per-driver
+ *  totals are counted from those checks rather than trusted (review of
+ *  0739086: {"results":[null]} threw and stopped the screen). */
+function cleanDrivers(d) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.results)) return null;
+  const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+  const results = d.results.filter((r) => r && typeof r === 'object').map((r) => ({
+    group: str(r.group) || 'other', name: str(r.name) || '(unnamed check)', pass: r.pass === true, why: str(r.why), ms: typeof r.ms === 'number' ? r.ms : 0,
+  }));
+  const groups = {};
+  for (const r of results) {
+    const g = (groups[r.group] ||= { passed: 0, total: 0 });
+    g.total++; if (r.pass) g.passed++;
+  }
+  return { at: str(d.at), compared_with_mysql: d.compared_with_mysql === true, results, groups };
+}
+
 /** The saved compat/check.js report: per driver passed of total, the
  *  failures with their reasons, and every check. */
 function driverReport(d) {
@@ -213,6 +233,7 @@ function driverReport(d) {
       el('span', { class: 'big-num', text: 'not measured on this console' }),
       el('span', { class: 'what', text: 'Run: cd compat && node check.js HOST:MYSQL_PORT --json ../ui/compat.json (against a cluster with no accounts yet, or as an account allowed everything). No figure is shown until then.' }));
   }
+  if (!d.results.length) return el('p', { class: 'error', text: 'The saved report (ui/compat.json) holds no readable checks, so there is no figure. Run check.js again.' });
   const when = new Date(d.at);
   const groups = Object.entries(d.groups || {});
   const failed = d.results.filter((r) => !r.pass);
