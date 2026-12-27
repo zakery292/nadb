@@ -30,9 +30,10 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<` ..., as in MySQL. The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
+| Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
-| User variables | `SET @x = <expression without a subquery>`, read in any statement; `:=` inside a query is not supported |
+| User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement; `:=` inside a query is not supported |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
 | `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected. A column that is not grouped is not refused (no 1140 / 1055) |
 | `GREATEST`, `LEAST` | Numbers, texts and dates |
@@ -240,12 +241,23 @@ Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
   does nothing.
 - JSON columns are checked (3140; 3157 past 100 levels) and kept in MySQL's
   form: names sorted by length and then bytes, the last of a repeated name,
-  `", "` and `": "`. JSON functions and paths are not evaluated yet.
+  `", "` and `": "`. 
+- JSON functions follow MySQL 8.0: `->`, `->>`, `JSON_EXTRACT` with every path
+  form (`[last]`, `[1 to 3]`, `*`, `**`), `_SET`, `_INSERT`, `_REPLACE`,
+  `_REMOVE`, `_ARRAY_APPEND`, `_ARRAY_INSERT`, `_CONTAINS`, `_CONTAINS_PATH`,
+  `_OVERLAPS`, `MEMBER OF`, `_SEARCH`, `_LENGTH`, `_KEYS`, `_DEPTH`, `_TYPE`,
+  `_VALID`, `_OBJECT`, `_ARRAY`, `_MERGE_PATCH`, `_MERGE_PRESERVE`, `_QUOTE`,
+  `_UNQUOTE`, `_PRETTY`, `_VALUE` (with `RETURNING`), `_ARRAYAGG`,
+  `_OBJECTAGG`. JSON compares by JSON's types: `j->'$.a' = '1'` is false for
+  the number 1; texts from JSON are case-sensitive.
+  Different from MySQL: JSON next to a DATE or DATETIME column compares as
+  text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL;
+  `JSON_SEARCH` writes `$[1]` where MySQL writes `$[last]`; binary data is
+  refused; `DEFAULT ... ON EMPTY`, `JSON_TABLE`, the storage functions and
+  indexes on array members (`MULTI-VALUED`) are missing.
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it
   was: `HOUR(IF(x, d, 'text'))` and `UNIX_TIMESTAMP(IF(...))` can differ where
   the text is no date.
-- `AVG` of whole numbers and decimals answers a number, not MySQL's DECIMAL
-  (`5`, not `5.0000`).
 - `SELECT *` over `USING` gives the shared column twice (MySQL once, first).
 - `USING` where joins in brackets are the right side (write it as `ON`).
 - Whole features that are missing: `ROADMAP.md` M2 and M3.

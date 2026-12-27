@@ -15,6 +15,9 @@ pub enum Value {
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
+    /// JSON, as its normalized text (jsonfn.rs). Only while an expression is
+    /// worked out: rows and results hold it as Text, in a column of Kind::Json.
+    Json(String),
 }
 
 /// How text compares (doc 08 §5): parity of behaviour, under nadb's names.
@@ -24,6 +27,14 @@ pub enum TextMode {
     Exact { pad: bool },
     /// Case folded and accents removed (from every *_ci).
     Folded { pad: bool },
+}
+
+/// Collations a query may name: what MySQL 8.0 has for these character sets.
+pub fn known_collation(c: &str) -> bool {
+    const ALL: &str = " ascii_bin ascii_general_ci binary latin1_bin latin1_danish_ci latin1_general_ci latin1_general_cs latin1_german1_ci latin1_german2_ci latin1_spanish_ci latin1_swedish_ci utf8mb3_bin utf8mb3_croatian_ci utf8mb3_czech_ci utf8mb3_danish_ci utf8mb3_esperanto_ci utf8mb3_estonian_ci utf8mb3_general_ci utf8mb3_general_mysql500_ci utf8mb3_german2_ci utf8mb3_hungarian_ci utf8mb3_icelandic_ci utf8mb3_latvian_ci utf8mb3_lithuanian_ci utf8mb3_persian_ci utf8mb3_polish_ci utf8mb3_romanian_ci utf8mb3_roman_ci utf8mb3_sinhala_ci utf8mb3_slovak_ci utf8mb3_slovenian_ci utf8mb3_spanish2_ci utf8mb3_spanish_ci utf8mb3_swedish_ci utf8mb3_tolower_ci utf8mb3_turkish_ci utf8mb3_unicode_520_ci utf8mb3_unicode_ci utf8mb3_vietnamese_ci utf8mb4_0900_ai_ci utf8mb4_0900_as_ci utf8mb4_0900_as_cs utf8mb4_0900_bin utf8mb4_bg_0900_ai_ci utf8mb4_bg_0900_as_cs utf8mb4_bin utf8mb4_bs_0900_ai_ci utf8mb4_bs_0900_as_cs utf8mb4_croatian_ci utf8mb4_cs_0900_ai_ci utf8mb4_cs_0900_as_cs utf8mb4_czech_ci utf8mb4_danish_ci utf8mb4_da_0900_ai_ci utf8mb4_da_0900_as_cs utf8mb4_de_pb_0900_ai_ci utf8mb4_de_pb_0900_as_cs utf8mb4_eo_0900_ai_ci utf8mb4_eo_0900_as_cs utf8mb4_esperanto_ci utf8mb4_estonian_ci utf8mb4_es_0900_ai_ci utf8mb4_es_0900_as_cs utf8mb4_es_trad_0900_ai_ci utf8mb4_es_trad_0900_as_cs utf8mb4_et_0900_ai_ci utf8mb4_et_0900_as_cs utf8mb4_general_ci utf8mb4_german2_ci utf8mb4_gl_0900_ai_ci utf8mb4_gl_0900_as_cs utf8mb4_hr_0900_ai_ci utf8mb4_hr_0900_as_cs utf8mb4_hungarian_ci utf8mb4_hu_0900_ai_ci utf8mb4_hu_0900_as_cs utf8mb4_icelandic_ci utf8mb4_is_0900_ai_ci utf8mb4_is_0900_as_cs utf8mb4_ja_0900_as_cs utf8mb4_ja_0900_as_cs_ks utf8mb4_latvian_ci utf8mb4_la_0900_ai_ci utf8mb4_la_0900_as_cs utf8mb4_lithuanian_ci utf8mb4_lt_0900_ai_ci utf8mb4_lt_0900_as_cs utf8mb4_lv_0900_ai_ci utf8mb4_lv_0900_as_cs utf8mb4_mn_cyrl_0900_ai_ci utf8mb4_mn_cyrl_0900_as_cs utf8mb4_nb_0900_ai_ci utf8mb4_nb_0900_as_cs utf8mb4_nn_0900_ai_ci utf8mb4_nn_0900_as_cs utf8mb4_persian_ci utf8mb4_pl_0900_ai_ci utf8mb4_pl_0900_as_cs utf8mb4_polish_ci utf8mb4_romanian_ci utf8mb4_roman_ci utf8mb4_ro_0900_ai_ci utf8mb4_ro_0900_as_cs utf8mb4_ru_0900_ai_ci utf8mb4_ru_0900_as_cs utf8mb4_sinhala_ci utf8mb4_sk_0900_ai_ci utf8mb4_sk_0900_as_cs utf8mb4_slovak_ci utf8mb4_slovenian_ci utf8mb4_sl_0900_ai_ci utf8mb4_sl_0900_as_cs utf8mb4_spanish2_ci utf8mb4_spanish_ci utf8mb4_sr_latn_0900_ai_ci utf8mb4_sr_latn_0900_as_cs utf8mb4_sv_0900_ai_ci utf8mb4_sv_0900_as_cs utf8mb4_swedish_ci utf8mb4_tr_0900_ai_ci utf8mb4_tr_0900_as_cs utf8mb4_turkish_ci utf8mb4_unicode_520_ci utf8mb4_unicode_ci utf8mb4_vietnamese_ci utf8mb4_vi_0900_ai_ci utf8mb4_vi_0900_as_cs utf8mb4_zh_0900_as_cs ";
+    let c = c.to_ascii_lowercase();
+    let c = c.strip_prefix("utf8_").map_or(c.clone(), |x| format!("utf8mb3_{}", x));
+    !c.contains(' ') && ALL.contains(&format!(" {} ", c))
 }
 
 impl TextMode {
@@ -153,6 +164,11 @@ pub fn parse_number(s: &str) -> Option<Value> {
     if let Ok(v) = t.parse::<u64>() {
         return Some(Value::UInt(v));
     }
+    // Larger whole numbers are decimals, up to the 38 digits one holds.
+    let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+    if (19..=38).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse().ok().map(|v| Value::Dec(v, 0));
+    }
     None
 }
 
@@ -205,6 +221,7 @@ impl Value {
             }
             Value::Float(v) => Some(*v),
             Value::Text(t) => Some(parse_number(t).and_then(|v| v.as_f64()).unwrap_or(0.0)),
+            Value::Json(t) => crate::jsonfn::as_number(t).as_f64(),
             _ => None,
         }
     }
@@ -217,6 +234,7 @@ impl Value {
             // (Half to even, as MySQL rounds a DOUBLE: 2.5e0 is 2.)
             Value::Float(v) => Some(v.round_ties_even() as i128),
             Value::Text(t) => parse_number(t).and_then(|v| v.as_i128()),
+            Value::Json(t) => crate::jsonfn::strict_number(t).and_then(|v| v.as_i128()),
             _ => None,
         }
     }
@@ -244,7 +262,7 @@ impl Value {
                     format!("{}", v)
                 }
             }
-            Value::Text(t) => t.clone(),
+            Value::Text(t) | Value::Json(t) => t.clone(),
             Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         })
     }
@@ -253,6 +271,17 @@ impl Value {
     pub fn coerce(self, kind: &Kind) -> Result<Value, String> {
         if self.is_null() {
             return Ok(Value::Null);
+        }
+        if let Value::Json(t) = self {
+            let number = |to: &str| crate::jsonfn::strict_number(&t).ok_or_else(|| format!("Invalid JSON value for CAST to {}", to));
+            return match kind {
+                Kind::Json => Ok(Value::Text(t)),
+                Kind::Int { .. } | Kind::Bit { .. } | Kind::Year => number("INTEGER")?.coerce(kind),
+                Kind::Dec { .. } => number("DECIMAL")?.coerce(kind),
+                Kind::Float { .. } => number("DOUBLE")?.coerce(kind),
+                Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => Value::Text(crate::jsonfn::unquoted(&t)).coerce(kind),
+                Kind::Text { .. } | Kind::Bytes { .. } => Value::Text(t).coerce(kind),
+            };
         }
         match kind {
             Kind::Int { .. } | Kind::Bit { .. } => {
@@ -284,7 +313,7 @@ impl Value {
                         Some(n) => return n.coerce(kind),
                         None => return Err(format!("{:?} is not a number", t)),
                     },
-                    Value::Bytes(_) | Value::Null => return Err("not a number".into()),
+                    Value::Bytes(_) | Value::Json(_) | Value::Null => return Err("not a number".into()),
                 };
                 let r = rescale(v, s, *scale);
                 if r.unsigned_abs() >= pow10(*precision as u32) as u128 {
@@ -423,7 +452,7 @@ pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>
                     let k = if b >> 63 == 1 { !b } else { b ^ (1 << 63) };
                     out.extend_from_slice(&k.to_be_bytes());
                 }
-                Value::Text(t) => {
+                Value::Text(t) | Value::Json(t) => {
                     let mut t: &str = t;
                     let owned;
                     if let Some(p) = prefix {
@@ -549,7 +578,7 @@ pub fn row_encode(vals: &[Value]) -> Vec<u8> {
                 o.push(4);
                 o.extend_from_slice(&x.to_le_bytes());
             }
-            Value::Text(t) => {
+            Value::Text(t) | Value::Json(t) => {
                 o.push(5);
                 o.extend_from_slice(&(t.len() as u32).to_le_bytes());
                 o.extend_from_slice(t.as_bytes());

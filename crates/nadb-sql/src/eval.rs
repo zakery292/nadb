@@ -53,19 +53,26 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
             None => Ok(Some(m)),
         };
     }
-    let Some(f) = &ctx.modes.0 else { return Ok(None) };
+    let f = |q: Option<&str>, n: &str| ctx.modes.0.as_ref().and_then(|f| f(q, n));
     let mut got: Option<TextMode> = None;
     for e in es {
-        if let Expr::Col(q, n) = e {
-            if let Some(m) = f(q.as_deref(), n) {
+        if let Some(m) = match e {
+            Expr::Col(q, n) => f(q.as_deref(), n),
+            _ => None,
+        } {
+            {
                 match got {
+                    // A binary collation decides over another.
+                    Some(TextMode::Exact { .. }) => {}
+                    Some(_) if matches!(m, TextMode::Exact { .. }) => got = Some(m),
                     Some(g) if g != m => return Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", g.describe(), m.describe(), op)),
                     _ => got = Some(m),
                 }
             }
         }
     }
-    Ok(got)
+    // A text from JSON is exact, but among columns theirs decides.
+    Ok(got.or_else(|| es.iter().any(|e| json_text(e)).then_some(TextMode::Exact { pad: true })))
 }
 
 /// The collation an expression compares under: a column's own; None for
@@ -76,8 +83,31 @@ pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
             _ => None,
         },
+        _ if json_text(e) => Some(TextMode::Exact { pad: true }),
         (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
         _ => None,
+    }
+}
+
+/// Does it compare exactly whatever column it meets (a _bin collation)?
+pub fn always_exact(e: &Expr, ctx: &Ctx) -> bool {
+    !json_text(e) && matches!(expr_mode(e, ctx), Some(TextMode::Exact { .. }))
+}
+
+/// Is this a text that comes from JSON? Those compare exactly (MySQL gives
+/// them utf8mb4_bin), but not with a column, whose collation decides.
+fn json_text(e: &Expr) -> bool {
+    let sub = |e: &Expr| json_text(e);
+    match e {
+        Expr::Json { .. } => true,
+        Expr::Func(n, a) => match n.as_str() {
+            "json_unquote" | "json_extract" | crate::jsonfn::AS_JSON | crate::jsonfn::JSON_TEXT => !matches!(a.first(), Some(Expr::Lit(_))),
+            "concat" | "concat_ws" | "upper" | "lower" | "ucase" | "lcase" | "trim" | "ltrim" | "rtrim" | "substring" | "substr" | "left" | "right" | "replace" | "coalesce" | "ifnull" | "nullif" | "min" | "max" | "any_value" => a.iter().any(sub),
+            "if" => a.iter().skip(1).any(sub),
+            _ => false,
+        },
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(sub),
+        _ => false,
     }
 }
 
@@ -95,6 +125,9 @@ pub fn text_key(t: &str, mode: Option<TextMode>) -> String {
 /// `compare` under a collation: exact (code points) or folded, with or
 /// without trailing-space padding. Numbers and NULLs as `compare`.
 pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Ordering> {
+    if matches!(a, Value::Json(_)) || matches!(b, Value::Json(_)) {
+        return crate::jsonfn::compare(a, b);
+    }
     let Some(mode) = mode else { return compare(a, b) };
     if a.is_null() || b.is_null() || is_numeric(a) || is_numeric(b) {
         return compare(a, b);
@@ -173,7 +206,7 @@ pub fn lit_value(l: &Lit) -> Value {
             let h = &n[2..];
             Value::Bytes((0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect())
         }
-        Lit::Num(n) => parse_number(n).unwrap_or(Value::Text(n.clone())),
+        Lit::Num(n) => parse_number(n).or_else(|| n.parse().ok().map(Value::Float)).unwrap_or_else(|| Value::Text(n.clone())),
         Lit::Str(s) => Value::Text(s.clone()),
     }
 }
@@ -211,6 +244,9 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     if a.is_null() || b.is_null() {
         return None;
     }
+    if matches!(a, Value::Json(_)) || matches!(b, Value::Json(_)) {
+        return crate::jsonfn::compare(a, b);
+    }
     let int = |v: &Value| matches!(v, Value::Int(_) | Value::UInt(_));
     if int(a) && int(b) {
         return Some(a.as_i128()?.cmp(&b.as_i128()?));
@@ -233,70 +269,74 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 }
 
 pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
+    arith_as(op, a, b, &|| false)
+}
+
+fn range(kind: &str, op: &str, a: &Value, b: &Value) -> String {
+    format!("{} value is out of range in '({} {} {})'", kind, a.to_text().unwrap_or_default(), op, b.to_text().unwrap_or_default())
+}
+
+/// `rounded`: does either side hold digits beyond its type's (a quotient)?
+/// Those may go where 38 digits do not hold them; any others are an error,
+/// never a wrong number (review of 5dd197f).
+fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<Value, String> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
     let ints = |v: &Value| matches!(v, Value::Int(_) | Value::UInt(_));
     if ints(&a) && ints(&b) && op != "/" {
         let (x, y) = (a.as_i128().unwrap(), b.as_i128().unwrap());
+        // Unsigned if either side is (% : the left), and then not negative.
+        let mut unsigned = matches!(a, Value::UInt(_)) || matches!(b, Value::UInt(_));
         let r = match op {
             "+" => x + y,
             "-" => x - y,
-            "*" => x * y,
-            "div" => {
-                if y == 0 {
-                    return Ok(Value::Null);
-                }
-                x / y
-            }
+            // (Two 64-bit numbers: 128 bits hold any product but -2^63 * 2^64.)
+            "*" => x.checked_mul(y).ok_or_else(|| range("BIGINT", op, &a, &b))?,
+            "div" | "%" | "mod" if y == 0 => return Ok(Value::Null),
+            "div" => x / y,
             "%" | "mod" => {
-                if y == 0 {
-                    return Ok(Value::Null);
-                }
+                unsigned = matches!(a, Value::UInt(_));
                 x % y
             }
             _ => return Err(format!("unknown operator {}", op)),
         };
-        return Ok(if r >= i64::MIN as i128 && r <= i64::MAX as i128 { Value::Int(r as i64) } else { Value::UInt(r as u64) });
+        return match unsigned {
+            true => u64::try_from(r).map(Value::UInt).map_err(|_| range("BIGINT UNSIGNED", op, &a, &b)),
+            false => i64::try_from(r).map(Value::Int).map_err(|_| range("BIGINT", op, &a, &b)),
+        };
     }
     if let (Some(x), Some(y)) = (exact(&a), exact(&b)) {
-        if let Some(v) = exact_arith(op, x, y) {
-            return Ok(v);
-        }
+        return exact_arith(op, x, y, rounded).ok_or_else(|| range(if op == "div" { "BIGINT" } else { "DECIMAL" }, op, &a, &b));
     }
     let (x, y) = (as_float(&a).ok_or("not a number")?, as_float(&b).ok_or("not a number")?);
-    Ok(match op {
-        "+" => Value::Float(x + y),
-        "-" => Value::Float(x - y),
-        "*" => Value::Float(x * y),
-        "/" => {
-            if y == 0.0 {
-                Value::Null
-            } else {
-                Value::Float(x / y)
-            }
-        }
+    if matches!(op, "/" | "div" | "%" | "mod") && y == 0.0 {
+        return Ok(Value::Null);
+    }
+    let r = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => x / y,
         "div" => {
-            if y == 0.0 {
-                Value::Null
-            } else {
-                Value::Int((x / y).trunc() as i64)
+            let r = (x / y).trunc();
+            if r.abs() >= 9.3e18 {
+                return Err(range("BIGINT", op, &a, &b));
             }
+            return Ok(Value::Int(r as i64));
         }
-        "%" | "mod" => {
-            if y == 0.0 {
-                Value::Null
-            } else {
-                Value::Float(x % y)
-            }
-        }
+        "%" | "mod" => x % y,
         _ => return Err(format!("unknown operator {}", op)),
-    })
+    };
+    if r.is_infinite() && x.is_finite() && y.is_finite() {
+        return Err(range("DOUBLE", op, &a, &b));
+    }
+    Ok(Value::Float(r))
 }
 
-/// Arithmetic on integers and decimals without rounding to a float; None
-/// where 38 digits do not hold it (then it is done in floats).
-fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Value> {
+/// Arithmetic on integers and decimals; None where 38 digits do not hold
+/// the result.
+fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8), rounded: &dyn Fn() -> bool) -> Option<Value> {
     let up = |v: i128, by: u8| 10i128.checked_pow(u32::from(by)).and_then(|m| v.checked_mul(m));
     if matches!(op, "/" | "div" | "%" | "mod") && y == 0 {
         return Some(Value::Null);
@@ -304,13 +344,15 @@ fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Val
     let s = xs.max(ys);
     match op {
         "*" => {
-            // Digits beyond 30 are dropped first where they do not fit.
             let (mut x, mut xs, mut y, mut ys) = (x, xs, y, ys);
+            let mut least = None;
             loop {
                 if let Some(v) = x.checked_mul(y) {
                     return Some(Value::Dec(v, xs + ys));
                 }
-                if xs.max(ys) <= 9 {
+                // No decimal shows more than 30 digits after the point.
+                let least = *least.get_or_insert_with(|| (xs + ys).min(if rounded() { 10 } else { 30 }));
+                if xs + ys <= least {
                     return None;
                 }
                 if xs >= ys {
@@ -325,32 +367,52 @@ fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Val
         "/" => {
             let words = |s: u8| s.div_ceil(9) * 9;
             let more = 4u8.saturating_sub(words(xs) - xs + words(ys) - ys);
-            let mut s = words(words(xs) + words(ys) + more);
-            loop {
-                // x/10^xs / (y/10^ys) at scale s
-                if let Some(n) = up(x, s + ys - xs.min(s + ys)) {
-                    return Some(Value::Dec(n / y, s));
-                }
-                if s <= xs + 4 {
-                    return None;
-                }
-                s -= 1;
+            let s = words(words(xs) + words(ys) + more);
+            // x/10^xs / (y/10^ys) at scale s
+            let by = s + ys - xs.min(s + ys);
+            if let Some(n) = up(x, by) {
+                return Some(Value::Dec(n / y, s));
             }
+            // Digit by digit, as many as fit.
+            let (mut q, mut r, mut got) = (x / y, x % y, i32::from(xs) - i32::from(ys));
+            while got < i32::from(s) {
+                let Some(r10) = r.checked_mul(10) else { break };
+                let Some(next) = q.checked_mul(10).and_then(|q| q.checked_add(r10 / y)) else { break };
+                (q, r, got) = (next, r10 % y, got + 1);
+            }
+            (got >= i32::from(xs) + 4).then_some(Value::Dec(q, got as u8))
         }
         _ => {
-            let (x, y) = (up(x, s - xs)?, up(y, s - ys)?);
-            Some(match op {
-                "+" => Value::Dec(x.checked_add(y)?, s),
-                "-" => Value::Dec(x.checked_sub(y)?, s),
-                "div" => Value::Int(i64::try_from(x / y).ok()?),
-                "%" | "mod" => Value::Dec(x % y, s),
-                _ => return None,
-            })
+            let at = |s: u8| {
+                let to = |v: i128, from: u8| if s >= from { up(v, s - from) } else { Some(crate::value::rescale(v, from, s)) };
+                let (x, y) = (to(x, xs)?, to(y, ys)?);
+                Some(match op {
+                    "+" => Value::Dec(x.checked_add(y)?, s),
+                    "-" => Value::Dec(x.checked_sub(y)?, s),
+                    "div" => Value::Int(i64::try_from(x / y).ok()?),
+                    "%" | "mod" => Value::Dec(x % y, s),
+                    _ => return None,
+                })
+            };
+            at(s).or_else(|| if matches!(op, "+" | "-") && s > 10 && rounded() { (10..s).rev().find_map(at) } else { None })
         }
     }
 }
 
-fn like(text: &str, pat: &str, exact: bool) -> bool {
+/// Does the expression hold a quotient (more digits than its type shows)?
+fn has_quotient(e: &Expr) -> bool {
+    match e {
+        Expr::Binary(o, a, b) => o == "/" || has_quotient(a) || has_quotient(b),
+        Expr::Unary(_, a) => has_quotient(a),
+        // (An aggregate worked out before: it may be an AVG.)
+        Expr::Col(q, _) => q.as_deref() == Some("\u{1}agg"),
+        Expr::Func(_, a) => a.iter().any(has_quotient),
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(has_quotient),
+        _ => false,
+    }
+}
+
+pub(crate) fn like(text: &str, pat: &str, exact: bool) -> bool {
     // % = any run, _ = one character, \ escapes; folded unless the column's
     // collation is binary.
     let f = |s: &str| if exact { s.to_string() } else { fold(s) };
@@ -468,7 +530,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Unary(op, x) => {
             let v = ev(x, ctx)?;
             match *op {
-                "-" => arith("-", Value::Int(0), v)?,
+                // (-u of an unsigned number is a signed one.)
+                "-" => match v {
+                    Value::UInt(u) if u <= 1 << 63 => Value::Int((u as i64).wrapping_neg()),
+                    Value::UInt(u) => return Err(format!("BIGINT value is out of range in '-({})'", u)),
+                    v => arith("-", Value::Int(0), v)?,
+                },
                 "not" => boolv(truth(&v).map(|b| !b)),
                 "~" => match v.as_i128() {
                     Some(i) => Value::UInt(!(i as u64)),
@@ -537,7 +604,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                     }
                     _ => Value::Null,
                 },
-                _ => arith(op, x, y)?,
+                _ => arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?,
             }
         }
         Expr::In { e, list, not } => {
@@ -615,7 +682,14 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
             cast(v, ty)?
         }
-        Expr::Json { .. } => return Err("JSON paths are not evaluated yet".into()),
+        Expr::Json { e, path, unquote } => {
+            let v = [ev(e, ctx)?, Value::Text(path.clone())];
+            let v = crate::jsonfn::func("json_extract", &v).expect("a JSON function")?;
+            match v {
+                Value::Json(t) if *unquote => Value::Text(crate::jsonfn::unquoted(&t)),
+                v => v,
+            }
+        }
         Expr::Star => return Err("* is not a value".into()),
         Expr::Func(name, args) => {
             let mut vals = Vec::with_capacity(args.len());
@@ -692,11 +766,12 @@ pub(crate) fn leading_number(t: &str) -> Value {
     parse_number(t[..n].trim_end_matches('.').trim_start_matches('+')).unwrap_or(Value::Int(0))
 }
 
-fn cast(v: Value, ty: &str) -> Result<Value, String> {
+pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
     let size = || ty.split_once('(').and_then(|(_, a)| a.split(')').next()?.trim().parse::<usize>().ok());
     let number = |v: Value| match v {
         Value::Text(t) => leading_number(&t),
         Value::Bytes(b) => leading_number(&String::from_utf8_lossy(&b)),
+        Value::Json(t) => crate::jsonfn::as_number(&t),
         v => v,
     };
     let Some(kind) = cast_kind(ty) else {
@@ -709,17 +784,24 @@ fn cast(v: Value, ty: &str) -> Result<Value, String> {
             _ => t,
         }));
     };
+    let v = match v {
+        Value::Json(t) if matches!(kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. }) => Value::Text(crate::jsonfn::unquoted(&t)),
+        v => v,
+    };
     Ok(match kind {
         Kind::Date => crate::dates::cast_date(&v, None),
         Kind::DateTime { fsp } => crate::dates::cast_date(&v, Some(fsp)),
         Kind::Time { fsp } => crate::dates::cast_time(&v, fsp),
         Kind::Int { unsigned, .. } => {
             // A text gives the integer it starts with, a number rounds.
+            let whole = matches!(v, Value::Text(_) | Value::Int(_) | Value::UInt(_));
             let v = match v {
                 Value::Text(t) => leading_number(t.trim_start().split(['.', 'e', 'E']).next().unwrap_or("")),
                 v => number(v),
             };
             let i = v.as_i128().unwrap_or(0);
+            // (Whole numbers wrap, others stop at the largest.)
+            let i = if !unsigned && !whole { i.min(i64::MAX as i128) } else { i };
             if unsigned {
                 // (A negative one wraps, as in MySQL.)
                 Value::UInt(if i < 0 { i.max(i64::MIN as i128) as i64 as u64 } else { i.min(u64::MAX as i128) as u64 })
@@ -746,9 +828,9 @@ fn cast(v: Value, ty: &str) -> Result<Value, String> {
             if y == 0 || (1901..=2155).contains(&y) { Value::Int(y as i64) } else { Value::Null }
         }
         Kind::Json => match v {
-            Value::Text(t) => Value::Text(crate::json::normalize(&t)?),
+            Value::Text(t) => Value::Json(crate::json::normalize(&t)?),
             Value::Bytes(_) => return v.coerce(&kind),
-            v => Value::Text(v.to_text().unwrap_or_default()),
+            v => Value::Json(crate::jsonfn::json_of(&v)?),
         },
         Kind::Bytes { .. } => {
             let mut b = match v {
@@ -764,8 +846,16 @@ fn cast(v: Value, ty: &str) -> Result<Value, String> {
     })
 }
 
+/// With more digits after the point, if 38 hold them.
+fn widen(v: i128, from: u8, to: u8) -> Value {
+    match 10i128.checked_pow(u32::from(to - from)).and_then(|m| v.checked_mul(m)) {
+        Some(v) => Value::Dec(v, to),
+        None => Value::Dec(v, from),
+    }
+}
+
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
-    if let Some(r) = crate::dates::func(name, &a, &ctx.now) {
+    if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)) {
         return r;
     }
     let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
@@ -793,13 +883,14 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
             match best {
                 Value::Int(_) | Value::UInt(_) | Value::Dec(..) if float => Value::Float(best.as_f64().unwrap_or(0.0)),
-                Value::Int(i) if scale > 0 => Value::Dec(i as i128 * 10i128.pow(scale as u32), scale),
-                Value::UInt(i) if scale > 0 => Value::Dec(i as i128 * 10i128.pow(scale as u32), scale),
-                Value::Dec(d, s) if s < scale => Value::Dec(d * 10i128.pow((scale - s) as u32), scale),
+                Value::Int(i) if scale > 0 => widen(i as i128, 0, scale),
+                Value::UInt(i) if scale > 0 => widen(i as i128, 0, scale),
+                Value::Dec(d, s) if s < scale => widen(d, s, scale),
                 v => v,
             }
         }
         "coalesce" => a.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null),
+        "isnull" => Value::Int(i64::from(arg(0).is_null())),
         "ifnull" => {
             if arg(0).is_null() {
                 arg(1)
@@ -903,8 +994,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         }
         "collate" => arg(0),
         SCALE => match (arg(0), arg(1).as_i128()) {
-            (Value::Dec(v, s), Some(d)) if s as i128 != d => Value::Dec(crate::value::rescale(v, s, d as u8), d as u8),
-            (Value::Int(v), Some(d)) => Value::Dec(crate::value::rescale(v as i128, 0, d as u8), d as u8),
+            (Value::Dec(v, s), Some(d)) if s as i128 > d => Value::Dec(crate::value::rescale(v, s, d as u8), d as u8),
+            (Value::Dec(v, s), Some(d)) => widen(v, s, d as u8),
+            (Value::Int(v), Some(d)) => widen(v as i128, 0, d as u8),
             (v, _) => v,
         },
         "uuid" => Value::Text(ctx.uuid()),
@@ -912,7 +1004,6 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
         }
         "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
-        "json_object" | "json_array" => return Err(format!("{}() is not evaluated yet", name)),
         other => return Err(format!("function {}() is not supported yet", other)),
     })
 }

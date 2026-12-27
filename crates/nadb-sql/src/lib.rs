@@ -12,6 +12,7 @@ pub mod dates;
 pub mod fsum;
 pub mod infoschema;
 pub mod json;
+pub mod jsonfn;
 pub mod lexer;
 pub mod parser;
 pub mod query;

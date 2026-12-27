@@ -693,6 +693,26 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
     }
+    // (What names the kind of failure decides, whatever text follows it.)
+    for (text, code, state) in [
+        ("invalid json text in argument", 3141, "22032"),
+        ("invalid json path expression", 3143, "42000"),
+        ("invalid data type for json data in argument", 3146, "22032"),
+        ("in this situation, path expressions may not", 3149, "42000"),
+        ("the path expression '$' is not allowed", 3153, "42000"),
+        ("the oneorall argument to", 3154, "42000"),
+        ("invalid json value for cast", 3156, "22018"),
+        ("json documents may not contain null member names", 3158, "22032"),
+        ("a path expression is not a path to a cell", 3165, "42000"),
+        ("incorrect type for argument", 3064, "HY000"),
+        ("incorrect parameter count in the call to native function", 1582, "42000"),
+        ("unknown collation: '", 1273, "HY000"),
+        ("value is out of range in '", 1690, "22003"),
+    ] {
+        if d.contains(text) {
+            return (code, state);
+        }
+    }
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
@@ -778,6 +798,9 @@ const MAX_STMTS: usize = 1024;
 const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
 
+/// Memory the user variables of one connection may take.
+const MAX_VARS: usize = 16 << 20;
+
 struct Conn {
     io: Io,
     sql: SqlConn,
@@ -802,6 +825,8 @@ struct Conn {
     saved: HashMap<String, bool>,
     /// User variables, as SQL literals.
     vars: HashMap<String, String>,
+    /// Their share of the result memory.
+    vars_held: nadb_sql::query::Charge,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
@@ -929,6 +954,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     autocommit: true,
                     saved: HashMap::new(),
                     vars: HashMap::new(),
+                    vars_held: Default::default(),
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
@@ -956,6 +982,16 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
 impl Conn {
     fn status(&self) -> u16 {
         (if self.autocommit { ST_AUTOCOMMIT } else { 0 }) | if self.in_tx { ST_IN_TRANS } else { 0 }
+    }
+
+    /// Count the user variables' memory: a connection keeps them.
+    fn hold_vars(&mut self) -> Result<(), String> {
+        let n: usize = self.vars.iter().map(|(k, v)| k.len() + v.len() + 64).sum();
+        if n > MAX_VARS {
+            return Err(format!("the user variables of a connection can hold {} MiB together", MAX_VARS >> 20));
+        }
+        self.vars_held = Default::default();
+        self.vars_held.add(n)
     }
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
@@ -1508,6 +1544,7 @@ impl Conn {
                     self.autocommit = true;
                     self.saved.clear();
                     self.vars.clear();
+                    self.vars_held = Default::default();
                     self.last_insert_id = 0;
                     self.stmts.clear();
                     self.ok(0, 0, false, "");
@@ -1804,10 +1841,18 @@ impl Conn {
                         _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
                     };
                     match local {
-                        Ok(v) if self.vars.len() < 1000 || self.vars.contains_key(&name) => {
-                            self.vars.insert(name, nadb_sql::query::literal_text(&v));
+                        Ok(v) => {
+                            let old = self.vars.insert(name.clone(), nadb_sql::query::literal_text(&v));
+                            if let Err(e) = self.hold_vars() {
+                                match old {
+                                    Some(o) => self.vars.insert(name, o),
+                                    None => self.vars.remove(&name),
+                                };
+                                let _ = self.hold_vars();
+                                self.err(1038, "HY001", &e);
+                                return false;
+                            }
                         }
-                        Ok(_) => {}
                         // (A dump saves settings nadb may not have.)
                         Err(e) if e.starts_with("unknown column @@") => {
                             self.vars.insert(name, "NULL".into());

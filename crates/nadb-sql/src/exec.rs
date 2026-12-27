@@ -183,7 +183,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
                 Value::Text(ctx.now_at(fsp)).coerce(&c.kind)
             }
         }
-        Some(Dflt::Expr(e)) => eval(e, &|_, _| None, ctx)?.coerce(&c.kind),
+        Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e), &|_, _| None, ctx)?.coerce(&c.kind),
         None => Ok(Value::Null),
     }
 }
@@ -297,7 +297,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             if c.generated.is_some() {
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
-            let v = eval(expr, &|_, _| None, ctx)?;
+            let v = eval(&crate::query::for_values(expr), &|_, _| None, ctx)?;
             vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         // Defaults, auto-increment.
@@ -359,7 +359,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 let mut new = old.clone();
                 for (ci, e) in &upsert {
                     let proposed = &vals;
-                    let e = crate::query::map_funcs(e, &|n, args| match (n, args) {
+                    let e = crate::query::map_funcs(&crate::query::for_table(e, &t), &|n, args| match (n, args) {
                         ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
                         _ => None,
                     });
@@ -578,7 +578,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if matches!(expr, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) || c.generated.is_some() {
             continue;
         }
-        let v = eval(expr, &|_, _| None, ctx)?;
+        let v = eval(&crate::query::for_values(expr), &|_, _| None, ctx)?;
         vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
     }
     for (ci, c) in t.columns.iter().enumerate() {

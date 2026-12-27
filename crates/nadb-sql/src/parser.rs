@@ -1362,7 +1362,7 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
     fn expr_cmp(&mut self) -> R<Expr> {
-        let mut l = self.expr_bitor()?;
+        let mut l = self.predicate()?;
         let mut links = 0;
         loop {
             // Each turn wraps `l` once more.
@@ -1371,7 +1371,7 @@ impl<'a> Parser<'a> {
             if let Tok::Sym(s) = self.peek().clone() {
                 if matches!(s, "=" | "<=>" | ">=" | ">" | "<=" | "<" | "<>" | "!=") {
                     self.bump();
-                    let r = self.expr_bitor()?;
+                    let r = self.predicate()?;
                     l = Expr::Binary(if s == "!=" { "<>".into() } else { s.into() }, Box::new(l), Box::new(r));
                     continue;
                 }
@@ -1390,37 +1390,52 @@ impl<'a> Parser<'a> {
                 l = Expr::Is { e: Box::new(l), what, not };
                 continue;
             }
-            let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE"));
-            if not {
-                self.bump();
-            }
-            if self.eat_kw("IN") {
-                self.expect_sym("(")?;
-                if self.is_kw("SELECT") {
-                    let sel = self.select()?;
-                    self.expect_sym(")")?;
-                    l = Expr::In { e: Box::new(l), list: vec![Expr::Subquery(Box::new(sel))], not };
-                    continue;
-                }
-                let mut list = vec![self.expr()?];
-                while self.eat_sym(",") {
-                    list.push(self.expr()?);
-                }
+            return Ok(l);
+        }
+    }
+    /// `x [NOT] IN / BETWEEN / LIKE / MEMBER OF`: bound tighter than = and <
+    /// (a = b IN (1, 2) is a = (b IN (1, 2))).
+    fn predicate(&mut self) -> R<Expr> {
+        let l = self.expr_bitor()?;
+        let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE"));
+        if not {
+            self.bump();
+        }
+        if not || ["IN", "BETWEEN", "LIKE", "MEMBER"].iter().any(|k| self.is_kw(k)) {
+            self.tall(self.height + 1)?;
+        }
+        if self.eat_kw("IN") {
+            self.expect_sym("(")?;
+            if self.is_kw("SELECT") {
+                let sel = self.select()?;
                 self.expect_sym(")")?;
-                l = Expr::In { e: Box::new(l), list, not };
-            } else if self.eat_kw("BETWEEN") {
-                let lo = self.expr_bitor()?;
-                self.expect_kw("AND")?;
-                let hi = self.expr_bitor()?;
-                l = Expr::Between { e: Box::new(l), lo: Box::new(lo), hi: Box::new(hi), not };
-            } else if self.eat_kw("LIKE") {
-                let pat = self.expr_bitor()?;
-                l = Expr::Like { e: Box::new(l), pat: Box::new(pat), not };
-            } else if not {
-                return self.err("expected IN, BETWEEN or LIKE after NOT");
-            } else {
-                return Ok(l);
+                return Ok(Expr::In { e: Box::new(l), list: vec![Expr::Subquery(Box::new(sel))], not });
             }
+            let mut list = vec![self.expr()?];
+            while self.eat_sym(",") {
+                list.push(self.expr()?);
+            }
+            self.expect_sym(")")?;
+            Ok(Expr::In { e: Box::new(l), list, not })
+        } else if self.eat_kw("BETWEEN") {
+            let lo = self.expr_bitor()?;
+            self.expect_kw("AND")?;
+            let hi = self.expr_bitor()?;
+            Ok(Expr::Between { e: Box::new(l), lo: Box::new(lo), hi: Box::new(hi), not })
+        } else if !not && self.is_kw("MEMBER") && (matches!(self.peek_at(1), Tok::Sym("(")) || matches!(self.peek_at(1), Tok::Word(w) if w.eq_ignore_ascii_case("OF"))) {
+            self.bump();
+            self.eat_kw("OF");
+            self.expect_sym("(")?;
+            let list = self.expr()?;
+            self.expect_sym(")")?;
+            Ok(Expr::Func(crate::jsonfn::MEMBER_OF.into(), vec![l, list]))
+        } else if self.eat_kw("LIKE") {
+            let pat = self.expr_bitor()?;
+            Ok(Expr::Like { e: Box::new(l), pat: Box::new(pat), not })
+        } else if not {
+            self.err("expected IN, BETWEEN or LIKE after NOT")
+        } else {
+            Ok(l)
         }
     }
     fn binary_level(&mut self, ops: &[&'static str], words: &[&str], next: fn(&mut Self) -> R<Expr>) -> R<Expr> {
@@ -1517,7 +1532,13 @@ impl<'a> Parser<'a> {
             } else if self.eat_sym("->>") {
                 e = Expr::Json { e: Box::new(e), path: self.string()?, unquote: true };
             } else if self.eat_kw("COLLATE") {
-                e = Expr::Func("collate".into(), vec![e, Expr::Lit(Lit::Str(self.ident()?))]);
+                e = {
+                    let c = self.ident()?;
+                    if !crate::value::known_collation(&c) {
+                        return self.err(format!("Unknown collation: '{}'", c));
+                    }
+                    Expr::Func("collate".into(), vec![e, Expr::Lit(Lit::Str(c))])
+                };
             } else {
                 return Ok(e);
             }
@@ -1578,17 +1599,7 @@ impl<'a> Parser<'a> {
                         self.bump();
                         let e = self.expr()?;
                         let ty = if self.eat_kw("AS") || self.eat_sym(",") {
-                            let start = self.pos();
-                            let mut depth = 0;
-                            while !(depth == 0 && matches!(self.peek(), Tok::Sym(")"))) {
-                                match self.bump() {
-                                    Tok::Sym("(") => depth += 1,
-                                    Tok::Sym(")") => depth -= 1,
-                                    Tok::End => return self.err("unterminated CAST"),
-                                    _ => {}
-                                }
-                            }
-                            self.src[start..self.pos()].trim().to_ascii_lowercase()
+                            self.cast_type()?
                         } else if self.eat_kw("USING") {
                             format!("using {}", self.ident()?)
                         } else {
@@ -1675,6 +1686,10 @@ impl<'a> Parser<'a> {
                             args.push(self.expr()?);
                         }
                     }
+                    if name == "json_value" && self.eat_kw("RETURNING") {
+                        let ty = self.cast_type()?;
+                        args.push(Expr::Lit(Lit::Str(ty)));
+                    }
                     // GROUP_CONCAT(... ORDER BY k [ASC|DESC], ... SEPARATOR 's'): marked arguments.
                     if name == "group_concat" {
                         if self.eat_kw("ORDER") {
@@ -1717,6 +1732,20 @@ impl<'a> Parser<'a> {
             }
             _ => self.err("expected an expression"),
         }
+    }
+    /// The type in CAST(... AS type), as written, up to the closing bracket.
+    fn cast_type(&mut self) -> R<String> {
+        let start = self.pos();
+        let mut depth = 0;
+        while !(depth == 0 && matches!(self.peek(), Tok::Sym(")"))) {
+            match self.bump() {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                Tok::End => return self.err("unterminated CAST"),
+                _ => {}
+            }
+        }
+        Ok(self.src[start..self.pos()].trim().to_ascii_lowercase())
     }
     fn column_ref(&mut self) -> R<Expr> {
         let a = self.ident()?;

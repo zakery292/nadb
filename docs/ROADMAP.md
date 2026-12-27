@@ -54,7 +54,7 @@ by counting what the reference application's code uses.
 
 | Id | What |
 |---|---|
-| ⬜ M2.1 | JSON: `->`, `->>`, `JSON_EXTRACT`, `JSON_UNQUOTE`, `JSON_SET`, `JSON_CONTAINS`, `JSON_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_ARRAYAGG` (the most used gap) |
+| ✅ M2.1 | JSON: `->`, `->>`, `JSON_EXTRACT`, `JSON_UNQUOTE`, `JSON_SET`, `JSON_CONTAINS`, `JSON_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_ARRAYAGG` (the most used gap) |
 | ⬜ M2.2 | `UPDATE ... JOIN`, `DELETE ... JOIN` |
 | ⬜ M2.3 | Window functions |
 | ⬜ M2.4 | `GET_LOCK` / `RELEASE_LOCK` |

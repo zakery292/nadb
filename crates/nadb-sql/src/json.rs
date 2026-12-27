@@ -22,6 +22,13 @@ pub fn normalize(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The characters of one string literal; None if it is not one.
+pub fn unescape(s: &str) -> Option<String> {
+    let mut p = Parser { s, b: s.as_bytes(), i: 0, depth: 0 };
+    let out = if p.b.first() == Some(&b'"') { p.raw_string().ok()? } else { return None };
+    (p.i == s.len()).then_some(out)
+}
+
 struct Parser<'a> {
     s: &'a str,
     b: &'a [u8],
@@ -110,7 +117,7 @@ impl Parser<'_> {
                 let mut v = String::new();
                 self.value(&mut v)?;
                 let mut quoted = String::with_capacity(name.len() + 2);
-                quote(&name, &mut quoted);
+                escaped(&name, &mut quoted);
                 members.insert((name.len(), name), (quoted, v));
                 self.space();
                 if self.eat(b'}') {
@@ -138,7 +145,7 @@ impl Parser<'_> {
 
     fn string(&mut self, out: &mut String) -> Result<(), String> {
         let s = self.raw_string()?;
-        quote(&s, out);
+        escaped(&s, out);
         Ok(())
     }
 
@@ -267,7 +274,8 @@ impl Parser<'_> {
     }
 }
 
-fn quote(s: &str, out: &mut String) {
+/// `s` as a string literal.
+pub fn escaped(s: &str, out: &mut String) {
     out.push('"');
     let mut from = 0;
     for (i, c) in s.bytes().enumerate() {

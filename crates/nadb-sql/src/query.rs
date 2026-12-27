@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::jsonfn;
 use crate::ast::*;
 use crate::catalog::*;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
@@ -102,7 +103,7 @@ impl Drop for Charge {
 pub fn value_bytes(v: &Value) -> usize {
     std::mem::size_of::<Value>()
         + match v {
-            Value::Text(t) => t.len(),
+            Value::Text(t) | Value::Json(t) => t.len(),
             Value::Bytes(b) => b.len(),
             _ => 0,
         }
@@ -246,6 +247,8 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
     let t: Vec<(String, String, Arc<TableDef>)> = sources.iter().map(|s| (s.binding.clone(), s.short.clone(), s.def.clone())).collect();
     let mode = |d: &TableDef, n: &str| d.column(n).and_then(|c| match &d.columns[c].kind {
         Kind::Text { mode, .. } => Some(*mode),
+        // (JSON's text is exact.)
+        Kind::Json => Some(TextMode::Exact { pad: false }),
         _ => None,
     });
     crate::eval::Modes(Some(Arc::new(move |q: Option<&str>, n: &str| match q {
@@ -341,7 +344,7 @@ fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "bit_and", "bit_or", "std", "stddev", "variance"];
+const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "std", "stddev", "variance"];
 
 fn is_agg(e: &Expr) -> bool {
     matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
@@ -427,6 +430,7 @@ pub(crate) fn value_lit(v: &Value) -> Expr {
         // As 0x...: bytes that are not UTF-8 survive (subquery results).
         Value::Bytes(b) => Lit::Num(format!("0x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>())),
         Value::Text(t) => Lit::Str(t.clone()),
+        Value::Json(t) => return Expr::Func(jsonfn::AS_JSON.into(), vec![Expr::Lit(Lit::Str(t.clone()))]),
         other => match other.to_text() {
             Some(t) => Lit::Num(t),
             None => Lit::Null,
@@ -439,7 +443,7 @@ pub fn literal_text(v: &Value) -> String {
     match v {
         Value::Null => "NULL".into(),
         Value::Bytes(b) => format!("0x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
-        Value::Text(t) => format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''")),
+        Value::Text(t) | Value::Json(t) => format!("'{}'", t.replace('\\', "\\\\").replace('\'', "''")),
         // (With an exponent, so that it stays a float.)
         Value::Float(f) => format!("({:e})", f),
         n => format!("({})", n.to_text().unwrap_or_default()),
@@ -515,6 +519,7 @@ pub fn expr_text(e: &Expr) -> String {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
         Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().map(expr_text).collect::<Vec<_>>().join(",")),
+        Expr::Json { e, path, unquote } => format!("{}{}'{}'", expr_text(e), if *unquote { "->>" } else { "->" }, path),
         Expr::Star => "*".into(),
         Expr::Keyword(k, _) => k.clone(),
         _ => "?column?".into(),
@@ -635,7 +640,16 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
 /// The type of a computed column where its values do not tell: dates, and
 /// what CAST names.
 fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    if is_json(e, sources) {
+        return Some(Kind::Json);
+    }
     match e {
+        Expr::Func(n, a) if n == "json_value" => match a.get(2) {
+            Some(Expr::Lit(Lit::Str(ty))) => crate::eval::cast_kind(ty),
+            _ => None,
+        },
+        _ if is_bool(e) => Some(Kind::Int { bits: 64, unsigned: false }),
+        Expr::Func(n, _) if matches!(n.as_str(), "json_length" | "json_depth") => Some(Kind::Int { bits: 64, unsigned: false }),
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty),
         // The first or last of a column is of its type.
         Expr::Func(n, a) if matches!(n.as_str(), "min" | "max" | "any_value") => match a.last() {
@@ -670,6 +684,7 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     // In arithmetic a text is a float.
     let part = |e: &Expr| match e {
         Expr::Lit(Lit::Str(_)) => Some(FLOAT),
+        e if is_json(e, sources) => Some(FLOAT),
         Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
             Some(Kind::Text { .. }) => Some(FLOAT),
             _ => of(e),
@@ -677,7 +692,12 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         _ => of(e),
     };
     match e {
-        Expr::Lit(Lit::Num(n)) if !n.starts_with("0x") && !n.starts_with("0X") => Some(if n.contains(['e', 'E']) { FLOAT } else { n.split_once('.').map_or(INT, |(_, f)| dec(f.len().min(30) as u8)) }),
+        Expr::Lit(Lit::Num(n)) if !n.starts_with("0x") && !n.starts_with("0X") => Some(match n.split_once('.') {
+            _ if n.contains(['e', 'E']) => FLOAT,
+            Some((_, f)) => dec(f.len().min(30) as u8),
+            None if n.parse::<i64>().is_err() && n.parse::<u64>().is_err() => dec(0),
+            None => INT,
+        }),
         Expr::Lit(Lit::Bool(_)) => Some(INT),
         Expr::Col(q, n) if !n.starts_with('@') => {
             let (s, c) = locate(sources, q.as_deref(), n)?;
@@ -751,10 +771,155 @@ fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
             Value::UInt(u) => (i128::from(*u), 0),
             _ => return,
         };
-        if s > *scale || pad && s < *scale {
+        if s > *scale {
             *v = Value::Dec(crate::value::rescale(x, s, *scale), *scale);
+        } else if let (true, Some(x)) = (pad && s < *scale, 10i128.checked_pow(u32::from(*scale - s)).and_then(|m| x.checked_mul(m))) {
+            // (Where 38 digits do not hold them, fewer are shown.)
+            *v = Value::Dec(x, *scale);
         }
     }
+}
+
+/// Is the value JSON (MySQL's type of it)?
+fn is_json(e: &Expr, sources: &Sources) -> bool {
+    let of = |e: &Expr| is_json(e, sources);
+    // All of them, NULLs aside.
+    let all = |es: &[&Expr]| es.iter().any(|e| of(e)) && es.iter().all(|e| of(e) || matches!(e, Expr::Lit(Lit::Null)));
+    match e {
+        Expr::Json { unquote, .. } => !unquote,
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| sources[s].def.columns[c].kind == Kind::Json),
+        Expr::Cast { ty, .. } => ty == "json",
+        Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
+        Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("coalesce" | "ifnull", a) => all(&a.iter().collect::<Vec<_>>()),
+            ("if", [_, x, y]) => all(&[x, y]),
+            ("nullif", [x, _]) => of(x),
+            ("min" | "max" | "any_value", a) => a.last().is_some_and(of),
+            // (The proposed value of a column, in ON DUPLICATE KEY UPDATE.)
+            ("values", [x]) => of(x),
+            (jsonfn::AS_JSON | jsonfn::JSON_BOOL | jsonfn::JSON_DATE, _) => true,
+            ("json_extract" | "json_set" | "json_insert" | "json_replace" | "json_remove" | "json_array_append" | "json_array_insert" | "json_object" | "json_array" | "json_merge" | "json_merge_preserve" | "json_merge_patch" | "json_search" | "json_keys" | "json_arrayagg" | "json_objectagg", _) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Does MySQL call this true or false, not 1 or 0?
+fn is_bool(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Lit::Bool(_)) | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Exists(_) | Expr::Unary("not", _) => true,
+        Expr::Binary(o, ..) => matches!(o.as_str(), "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "xor"),
+        Expr::Func(n, _) => matches!(n.as_str(), "isnull" | "json_contains" | "json_contains_path" | "json_valid" | "json_overlaps" | jsonfn::MEMBER_OF),
+        _ => false,
+    }
+}
+
+/// `e` with its JSON made plain: a column's text becomes JSON where an
+/// expression uses it as such, and what meets JSON (a comparison, a value
+/// put into a document) says whether it is a truth value or a date.
+fn as_json(e: &Expr, sources: &Sources) -> Expr {
+    let mut any = false;
+    walk(e, &mut |x| any |= matches!(x, Expr::Json { .. } | Expr::Col(..) | Expr::Cast { .. } | Expr::Func(..)) && (is_json(x, sources) || matches!(x, Expr::Func(n, _) if n.starts_with("json_") || n == jsonfn::MEMBER_OF)));
+    if any { json_in(e, sources) } else { e.clone() }
+}
+
+fn json_in(e: &Expr, sources: &Sources) -> Expr {
+    let wrap = |f: &str, e: Expr| Expr::Func(f.into(), vec![e]);
+    let json = |e: &Expr| is_json(e, sources);
+    let column = |e: &Expr| matches!(e, Expr::Col(..)) || matches!(e, Expr::Func(n, _) if n == "values");
+    // An operand: a JSON column as JSON.
+    let col = |e: &Expr| if column(e) && json(e) { wrap(jsonfn::AS_JSON, e.clone()) } else { json_in(e, sources) };
+    // A value that becomes JSON.
+    let val = |e: &Expr| {
+        if is_bool(e) {
+            wrap(jsonfn::JSON_BOOL, json_in(e, sources))
+        } else if date_kind(e, sources).is_some() {
+            wrap(jsonfn::JSON_DATE, json_in(e, sources))
+        } else {
+            col(e)
+        }
+    };
+    let bx = |e: &Expr| Box::new(json_in(e, sources));
+    let list = |es: &[&Expr]| es.iter().any(|e| json(e));
+    // One of several, not all JSON: JSON's text.
+    let one = |all: bool, some: bool, x: &Expr| if all { col(x) } else if some { wrap(jsonfn::JSON_TEXT, col(x)) } else { json_in(x, sources) };
+    match e {
+        Expr::Binary(o, a, b) => {
+            let (a, b) = match o.as_str() {
+                "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" if json(a) || json(b) => (val(a), val(b)),
+                _ => (col(a), col(b)),
+            };
+            Expr::Binary(o.clone(), Box::new(a), Box::new(b))
+        }
+        Expr::Unary(o, a) => Expr::Unary(o, Box::new(col(a))),
+        Expr::In { e, list: l, not } if json(e) || list(&l.iter().collect::<Vec<_>>()) => Expr::In { e: Box::new(val(e)), list: l.iter().map(val).collect(), not: *not },
+        Expr::In { e, list, not } => Expr::In { e: bx(e), list: list.iter().map(|x| json_in(x, sources)).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } if list(&[e, lo, hi]) => Expr::Between { e: Box::new(val(e)), lo: Box::new(val(lo)), hi: Box::new(val(hi)), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: bx(e), lo: bx(lo), hi: bx(hi), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: bx(e), pat: bx(pat), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: Box::new(col(e)), what: what.clone(), not: *not },
+        Expr::Case { operand, arms, otherwise } => {
+            let whole = json(e);
+            let some = arms.iter().any(|(_, v)| json(v)) || otherwise.as_deref().is_some_and(json);
+            let on = operand.as_ref().is_some_and(|o| json(o) || arms.iter().any(|(w, _)| json(w)));
+            Expr::Case {
+                operand: operand.as_ref().map(|o| Box::new(if on { val(o) } else { json_in(o, sources) })),
+                arms: arms.iter().map(|(w, v)| (if on { val(w) } else { col(w) }, one(whole, some, v))).collect(),
+                otherwise: otherwise.as_ref().map(|v| Box::new(one(whole, some, v))),
+            }
+        }
+        Expr::Cast { e, ty } => Expr::Cast { e: Box::new(if ty == "json" { val(e) } else { col(e) }), ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: Box::new(col(e)), path: path.clone(), unquote: *unquote },
+        Expr::Func(n, a) => {
+            // Which arguments are values to put into a document.
+            let value = |i: usize| match n.as_str() {
+                "json_object" | "json_objectagg" => i % 2 == 1,
+                "json_array" | "json_arrayagg" => true,
+                "json_set" | "json_insert" | "json_replace" | "json_array_append" | "json_array_insert" => i > 0 && i.is_multiple_of(2),
+                jsonfn::MEMBER_OF => i == 0,
+                "nullif" => a.iter().any(json),
+                _ => false,
+            };
+            let whole = json(e);
+            let some = a.iter().skip(usize::from(n == "if")).any(json);
+            let args = a.iter().enumerate().map(|(i, x)| match n.as_str() {
+                _ if value(i) => val(x),
+                "coalesce" | "ifnull" | "greatest" | "least" => one(whole, some, x),
+                "if" if i > 0 => one(whole, some, x),
+                _ if n.starts_with("json_") || n == jsonfn::MEMBER_OF => col(x),
+                "if" | "sum" | "avg" | "min" | "max" | "any_value" | "count" | "abs" | "round" | "floor" | "ceil" | "ceiling" => col(x),
+                _ => json_in(x, sources),
+            });
+            Expr::Func(n.clone(), args.collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// An expression of a write to `t`, ready to be evaluated.
+pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Expr {
+    as_json(e, &one_source(t))
+}
+
+/// A value of INSERT ... VALUES, ready to be evaluated.
+pub(crate) fn for_values(e: &Expr) -> std::borrow::Cow<'_, Expr> {
+    if matches!(e, Expr::Lit(_)) { std::borrow::Cow::Borrowed(e) } else { std::borrow::Cow::Owned(as_json(e, &Sources::default())) }
+}
+
+fn one_source(t: &Arc<TableDef>) -> Sources {
+    let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
+    let src = Source { def: t.clone(), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), need: None };
+    Sources { list: vec![src], found: Vec::new().into() }
+}
+
+/// An expression with its dates and its JSON made plain.
+fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
+    // (WHERE j: is the document other than 0?)
+    if matches!(e, Expr::Col(..)) && is_json(e, sources) && condition {
+        return Ok(Expr::Func(jsonfn::AS_JSON.into(), vec![e.clone()]));
+    }
+    as_dates(&as_json(e, sources), sources)
 }
 
 /// What is compared with a date is compared as one: a constant becomes the
@@ -1089,6 +1254,9 @@ fn exact(v: &Value, kind: &Kind) -> Option<Value> {
     if v.is_null() {
         return None;
     }
+    if matches!(v, Value::Json(_)) {
+        return None; // compared by JSON's rules, not the column's
+    }
     let text_col = matches!(kind, Kind::Text { .. } | Kind::Json | Kind::Bytes { .. });
     if text_col != matches!(v, Value::Text(_) | Value::Bytes(_)) {
         return None;
@@ -1134,6 +1302,8 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 };
                 let cond = match op {
                     "=" => Cond::Eq(vec![v]),
+                    // (A range under another collation is not one of the key's.)
+                    _ if crate::eval::always_exact(other, ctx) => continue,
                     "<" => Cond::Range { lo: None, hi: Some((v, false)) },
                     "<=" => Cond::Range { lo: None, hi: Some((v, true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
@@ -1763,6 +1933,8 @@ fn truthy(v: &Value) -> bool {
         Value::Float(f) => *f != 0.0,
         Value::Text(_) => crate::eval::as_float(v).is_some_and(|f| f != 0.0),
         Value::Bytes(b) => !b.is_empty(),
+        // (MySQL asks whether the value is JSON's 0.)
+        Value::Json(_) => jsonfn::compare(v, &Value::Int(0)) != Some(std::cmp::Ordering::Equal),
     }
 }
 
@@ -1784,7 +1956,7 @@ impl<'a> Grouping<'a> {
             _ => None,
         };
         let arg = |e: &Expr| match e {
-            Expr::Func(f, args) if f != "group_concat" && args.len() == 1 => col(&args[0]),
+            Expr::Func(f, args) if f != "group_concat" && !f.starts_with("json_") && args.len() == 1 => col(&args[0]),
             _ => None,
         };
         Grouping { by, modes, aggs, by_col: by.iter().map(col).collect(), agg_col: aggs.iter().map(arg).collect() }
@@ -2129,7 +2301,15 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         let rs = select(&bound, cat, rd, ctx, s);
         ctx.modes = saved;
         let rs = rs?;
-        let out = (rs.columns.len(), rs.rows.clone());
+        let mut rows = rs.rows.clone();
+        for (i, _) in rs.columns.iter().enumerate().filter(|(_, c)| c.kind == Some(Kind::Json)) {
+            for r in &mut rows {
+                if let Value::Text(t) = &mut r[i] {
+                    r[i] = Value::Json(std::mem::take(t));
+                }
+            }
+        }
+        let out = (rs.columns.len(), rows);
         if let Some(k) = key {
             cache.borrow_mut().insert(k, out.clone());
         }
@@ -2653,11 +2833,12 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
     // What is compared with a date is compared as one.
-    let dated = |e: &Expr| as_dates(e, &sources);
+    let dated = |e: &Expr| typed(e, &sources, false);
+    let test = |e: &Expr| typed(e, &sources, true);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     let sel = &Select {
-        filter: sel.filter.as_ref().map(dated).transpose()?,
-        having: sel.having.as_ref().map(dated).transpose()?,
+        filter: sel.filter.as_ref().map(test).transpose()?,
+        having: sel.having.as_ref().map(test).transpose()?,
         group_by: sel.group_by.iter().map(dated).collect::<Result<_, _>>()?,
         order_by: sel.order_by.iter().map(|(e, d)| Ok((dated(e)?, *d))).collect::<Result<_, String>>()?,
         ..sel.clone()
@@ -2712,7 +2893,12 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         .iter()
         .map(|(e, d)| {
             let x = alias_of(e).map_or(e, |i| &exprs[i]);
-            (if matches!(date_kind(x, &sources), Some(Kind::Time { .. })) { time_us(x.clone()) } else { e.clone() }, *d)
+            let y = match date_kind(x, &sources) {
+                Some(Kind::Time { .. }) => time_us(x.clone()),
+                _ if matches!(x, Expr::Col(..)) && is_json(x, &sources) => Expr::Func(jsonfn::AS_JSON.into(), vec![x.clone()]),
+                _ => e.clone(),
+            };
+            (y, *d)
         })
         .collect();
     let sel = &Select { order_by: timed, ..sel.clone() };
@@ -2904,7 +3090,18 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         out_rows.sort_by(by_order);
     }
     let mut rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(v, _)| v).skip(sel.offset as usize).take(sel.limit.map(|l| l as usize).unwrap_or(usize::MAX)).collect();
-    for (i, c) in cols.iter().enumerate() {
+    for (i, c) in cols.iter_mut().enumerate() {
+        if c.table.is_empty() {
+            // (What a subquery gives is known by its values.)
+            if c.kind.is_none() && rows.iter().any(|r| matches!(r[i], Value::Json(_))) && rows.iter().all(|r| matches!(r[i], Value::Json(_) | Value::Null)) {
+                c.kind = Some(Kind::Json);
+            }
+            for r in &mut rows {
+                if let Value::Json(t) = &mut r[i] {
+                    r[i] = Value::Text(std::mem::take(t));
+                }
+            }
+        }
         if let (true, Some(k @ Kind::Dec { .. })) = (c.table.is_empty(), &c.kind) {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &exprs[i]));
         }
@@ -2932,6 +3129,7 @@ fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
     match v {
         Value::Null => part('N', ""),
         Value::Text(t) => part('T', &crate::eval::text_key(t, mode)),
+        Value::Json(t) => part('J', &jsonfn::key(t)),
         Value::Bytes(b) => part('B', &b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
         n => part('V', &number_key(n)),
     }
@@ -2940,7 +3138,7 @@ fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
 /// A number as the same text for every equal value: 1, 1.0, 1.00 and 1e0
 /// agree, and integers stay exact (review of dfbd0c0: through f64,
 /// 9007199254740992 and ...993 were one group).
-fn number_key(v: &Value) -> String {
+pub(crate) fn number_key(v: &Value) -> String {
     // A decimal from integer digits and a scale, trailing zeros dropped.
     fn dec(mut x: i128, mut scale: u8) -> String {
         while scale > 0 && x % 10 == 0 {
@@ -2979,6 +3177,8 @@ enum AggState {
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
+    /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
+    Json { parts: Vec<(Option<String>, String)> },
     Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, desc: Vec<bool>, sep: String },
 }
 
@@ -3045,6 +3245,12 @@ impl AggState {
             "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set() },
             "min" => AggState::MinMax { best: None, at: 0, max: false },
             "max" => AggState::MinMax { best: None, at: 0, max: true },
+            "json_arrayagg" | "json_objectagg" => {
+                if args.len() != if name == "json_arrayagg" { 1 } else { 2 } {
+                    return Err(format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase()));
+                }
+                AggState::Json { parts: Vec::new() }
+            }
             "group_concat" => {
                 if let Some(e) = concat_order_error(args) {
                     return Err(e);
@@ -3111,6 +3317,13 @@ impl AggState {
                     self.take(v, at, charge)?;
                 }
             }
+            AggState::Json { parts } => {
+                let name = if let [k, _] = &vals[..] { Some(jsonfn::member_name(k)?) } else { None };
+                let v = jsonfn::json_of(&vals[vals.len() - 1])?;
+                jsonfn::fits_inside(&v)?;
+                charge.add((v.len() + name.as_ref().map_or(0, |n| n.len())) * 2 + 64)?;
+                parts.push((name, v));
+            }
             AggState::Concat { parts, distinct, .. } => {
                 if !any_null && first_seen(distinct)? {
                     let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
@@ -3137,7 +3350,7 @@ impl AggState {
                     (*best, *from) = (Some(v.clone()), at);
                 }
             }
-            AggState::Concat { .. } => {}
+            AggState::Concat { .. } | AggState::Json { .. } => {}
         }
         Ok(())
     }
@@ -3193,6 +3406,7 @@ impl AggState {
             },
             AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
             AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
+            AggState::Json { parts } => jsonfn::gathered(parts),
             AggState::Concat { mut parts, desc, sep, .. } => {
                 if parts.is_empty() {
                     Value::Null
@@ -3235,6 +3449,10 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
             text = Value::Float(crate::eval::leading_number(t).as_f64().unwrap_or(0.0));
             &text
         }
+        Value::Json(_) => {
+            text = Value::Float(v.as_f64().unwrap_or(0.0));
+            &text
+        }
         other => other,
     };
     match (v, &mut *acc) {
@@ -3254,9 +3472,18 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
                 }
             }
         },
+        // (A sum of integers is a decimal: it does not overflow at 64 bits.)
+        (Value::UInt(u), None) => *acc = Some(Value::Dec(i128::from(*u), 0)),
         (v, None) => *acc = Some(v.clone()),
         (Value::Int(b), Some(Value::Int(a))) if a.checked_add(*b).is_some() => *a += b,
-        (v, Some(_)) => *acc = Some(arith("+", acc.take().unwrap_or(Value::Null), v.clone())?),
+        (v, Some(_)) => {
+            let wide = |v: Value| match v {
+                Value::Int(i) => Value::Dec(i128::from(i), 0),
+                Value::UInt(u) => Value::Dec(u.into(), 0),
+                v => v,
+            };
+            *acc = Some(arith("+", wide(acc.take().unwrap_or(Value::Null)), wide(v.clone()))?);
+        }
     }
     Ok(())
 }
@@ -3269,8 +3496,9 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        conjuncts(&as_dates(&with_session(f, s), &sources)?, &mut conds);
+        conjuncts(&typed(&with_session(f, s), &sources, true)?, &mut conds);
     }
+    let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(e, &sources), *d)).collect::<Vec<_>>();
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
@@ -3325,7 +3553,7 @@ pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 
 fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let (t, rows) = matching(&u.table, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
-    let targets: Vec<(usize, Expr)> = u.sets.iter().map(|(c, e)| t.column(c).map(|i| (i, with_session(e, s))).ok_or_else(|| format!("unknown column {} in {}", c, t.name))).collect::<Result<_, _>>()?;
+    let targets: Vec<(usize, Expr)> = u.sets.iter().map(|(c, e)| t.column(c).map(|i| (i, for_table(&with_session(e, s), &t))).ok_or_else(|| format!("unknown column {} in {}", c, t.name))).collect::<Result<_, _>>()?;
     for (ci, _) in &targets {
         if t.columns[*ci].generated.is_some() {
             return Err(format!("column {} is generated and cannot be set", t.columns[*ci].name));
@@ -3674,6 +3902,18 @@ mod tests {
         }
     }
 
+    fn q_err(db: &Mem, sql: &str) -> String {
+        let mut p = match crate::parse_script(sql) {
+            Ok(p) => p,
+            Err(e) => return e.msg,
+        };
+        let Stmt::Select(sel) = p.remove(0).stmt else { panic!("not a SELECT: {}", sql) };
+        match select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::default(), &sess()) {
+            Err(e) => e,
+            Ok(r) => panic!("{} gave {:?}", sql, r.rows),
+        }
+    }
+
     fn q(db: &Mem, sql: &str) -> Vec<Vec<String>> {
         let cat = Catalog::load(db).unwrap();
         let rs = match crate::parse_script(sql).unwrap().remove(0).stmt {
@@ -3901,6 +4141,85 @@ mod tests {
         assert!(q(&db, "SELECT 1 AS k HAVING k = 2").is_empty());
         let Stmt::Select(sel) = crate::parse_script("SELECT id FROM users HAVING age = 30").unwrap().remove(0).stmt else { unreachable!() };
         assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("unknown column age"));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_an_error() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE n (id INT PRIMARY KEY, u BIGINT UNSIGNED, s INT)").unwrap();
+        for e in [
+            "9223372036854775807 * 9223372036854775807",
+            "9223372036854775807 + 1",
+            "18446744073709551615 + 1",
+            "-9223372036854775808 DIV -1",
+            "CAST(1 AS UNSIGNED) - 2",
+            "1e308 * 10",
+            "CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) * CAST('3.0000000000' AS DECIMAL(11,10))",
+        ] {
+            let r = run(&db, &format!("INSERT INTO n VALUES (1, {}, 0)", e));
+            assert!(r.as_ref().is_err_and(|m| m.contains("value is out of range in '")), "{}: {:?}", e, r);
+        }
+        for (e, want) in [
+            ("CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) / CAST('3.0000000000' AS DECIMAL(11,10))", "4115226300411522630.04115226300000"),
+            ("9223372036854775807 * 2.0", "18446744073709551614.0"),
+            ("(1/3) * (1/3) * (1/3) * (1/3)", "0.0123456789629630"),
+            ("-CAST(3 AS UNSIGNED)", "-3"),
+        ] {
+            assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want]], "{}", e);
+        }
+        run(&db, "INSERT INTO n VALUES (1, 18446744073709551615, 5), (2, 18446744073709551615, 5)").unwrap();
+        assert_eq!(q(&db, "SELECT SUM(u) FROM n"), vec![vec!["36893488147419103230"]]);
+        assert!(q_err(&db, "SELECT 'a' COLLATE utf8mb4_no_such_ci = 'A'").contains("Unknown collation: 'utf8mb4_no_such_ci'"));
+        // IN, LIKE and BETWEEN bind tighter than =.
+        assert_eq!(q(&db, "SELECT 1 = 2 IN (1, 2), 3 = 1 LIKE '1', 5 = 5 BETWEEN 0 AND 1"), vec![vec!["1", "0", "0"]]);
+    }
+
+    /// Every answer is MySQL 8.0's (thousands more are compared by script).
+    #[test]
+    fn json_in_queries() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE j (id INT PRIMARY KEY, d JSON, t DATETIME, s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, KEY(s))").unwrap();
+        run(&db, r#"INSERT INTO j VALUES (1, '{"a":1,"n":"Hi","l":[1,"x",{"k":null}],"f":false}', '2026-01-02 03:04:05', 'hi'), (2, JSON_ARRAY(1, true, 1.50, NULL), NULL, 'B'), (3, NULL, NULL, NULL)"#).unwrap();
+        let one = |e: &str| q(&db, &format!("SELECT {} FROM j WHERE id = 1", e)).remove(0).remove(0);
+        for (e, want) in [
+            ("d->'$.a'", "1"),
+            ("d->>'$.n'", "Hi"),
+            ("d->'$.n'", "\"Hi\""),
+            ("d->'$.l[last].k'", "null"),
+            ("d->'$.zz'", "NULL"),
+            ("JSON_EXTRACT(d, '$.a', '$.l[0 to 1]')", "[1, 1, \"x\"]"),
+            ("JSON_EXTRACT(d, '$**.k')", "[null]"),
+            ("d->'$.a' = 1", "1"),
+            ("d->'$.a' = '1'", "0"),
+            ("d->'$.f' = false", "1"),
+            ("d->>'$.n' = 'hi'", "0"),
+            ("d->>'$.n' = s", "1"),
+            ("d->'$.a' + 1", "2"),
+            ("JSON_SET(d->'$.l', '$[1]', JSON_OBJECT('b', id = 1, 'at', t), '$[9]', d->'$.f')", "[1, {\"b\": true, \"at\": \"2026-01-02 03:04:05.000000\"}, {\"k\": null}, false]"),
+            ("JSON_REMOVE(d, '$.l', '$.n')", "{\"a\": 1, \"f\": false}"),
+            ("JSON_CONTAINS(d, '\"x\"', '$.l')", "1"),
+            ("JSON_SEARCH(d, 'one', 'x')", "\"$.l[1]\""),
+            ("JSON_ARRAY_APPEND('{\"q\":[1]}', '$.q', 'z')", "{\"q\": [1, \"z\"]}"),
+            ("1 MEMBER OF(d->'$.l')", "1"),
+            ("COALESCE(d->'$.zz', 'none')", "none"),
+            ("CONCAT(d->'$.n', '!')", "\"Hi\"!"),
+            ("(SELECT JSON_ARRAYAGG(id) FROM j)", "[1, 2, 3]"),
+            ("(SELECT JSON_OBJECTAGG(id, s) FROM j)", "{\"1\": \"hi\", \"2\": \"B\", \"3\": null}"),
+            ("JSON_VALUE(d, '$.a' RETURNING SIGNED) + 1", "2"),
+        ] {
+            assert_eq!(one(e), want, "{}", e);
+        }
+        assert_eq!(q(&db, "SELECT d FROM j WHERE id = 2"), vec![vec!["[1, true, 1.50, null]"]]);
+        assert_eq!(q(&db, "SELECT id FROM j WHERE d"), vec![vec!["1"], vec!["2"]]);
+        assert_eq!(q(&db, "SELECT x.v->'$.a' FROM (SELECT d v FROM j) x WHERE x.v->'$.a' IN (1, 2)"), vec![vec!["1"]]);
+        run(&db, "UPDATE j SET d = JSON_SET(d, '$.a', d->'$.a' + 1.5, '$.copy', d) WHERE JSON_EXTRACT(d, '$.n') = 'Hi'").unwrap();
+        assert_eq!(one("d->'$.copy.l[0]'"), "1");
+        run(&db, "INSERT INTO j (id, d) VALUES (3, '[7]') ON DUPLICATE KEY UPDATE d = JSON_OBJECT('new', VALUES(d))").unwrap();
+        assert_eq!(q(&db, "SELECT d FROM j WHERE id = 3"), vec![vec!["{\"new\": [7]}"]]);
+        for (e, want) in [("JSON_EXTRACT(d, 'a')", "Invalid JSON path expression"), ("JSON_EXTRACT('{', '$')", "Invalid JSON text in argument 1 to function json_extract"), ("JSON_OBJECT(NULL, 1)", "NULL member names"), ("JSON_OBJECT('a')", "Incorrect parameter count"), ("JSON_REMOVE(d, '$')", "not allowed")] {
+            assert!(q_err(&db, &format!("SELECT {} FROM j", e)).contains(want), "{}", e);
+        }
+        assert!(run(&db, "UPDATE j SET id = d->'$.n' WHERE id = 1").unwrap_err().contains("Invalid JSON value for CAST to INTEGER"));
     }
 
     #[test]
@@ -4463,18 +4782,19 @@ mod tests {
         run(&db, "INSERT INTO ci VALUES (1, 'Abc', 'Abc'), (2, 'abc ', 'abc ')").unwrap();
         assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE a = 'ABC'"), vec![vec!["2"]], "padded: trailing space ignored");
         assert_eq!(q(&db, "SELECT COUNT(*) FROM ci WHERE b = 'ABC'"), vec![vec!["1"]], "no pad: 'abc ' differs");
-        // Two columns of different collations: refused both ways round,
-        // as MySQL; the same collation on both sides is fine.
-        run(&db, "CREATE TABLE app.bt (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_bin)").unwrap();
-        run(&db, "CREATE TABLE app.ft (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)").unwrap();
+        // A binary collation decides over another, both ways round; two others
+        // are refused (both measured on MySQL 8.0).
+        run(&db, "CREATE TABLE app.bt (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_bin, KEY(v))").unwrap();
+        run(&db, "CREATE TABLE app.ft (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, KEY(v))").unwrap();
         run(&db, "INSERT INTO bt VALUES (1, 'A')").unwrap();
-        run(&db, "INSERT INTO ft VALUES (1, 'a')").unwrap();
-        for on in ["bt.v = ft.v", "ft.v = bt.v", "bt.v <=> ft.v", "ft.v IN (bt.v)", "bt.v IN ('A', ft.v)", "bt.v IN (ft.v, 'A')", "'a' BETWEEN bt.v AND ft.v", "'a' BETWEEN ft.v AND bt.v"] {
-            let sql = format!("SELECT bt.id FROM bt JOIN ft ON {}", on);
-            let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
-            let Stmt::Select(sel) = stmt else { panic!() };
-            let e = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err();
-            assert!(e.contains("Illegal mix of collations"), "{}: {}", on, e);
+        run(&db, "INSERT INTO ft VALUES (1, 'a'), (2, 'A')").unwrap();
+        for (on, ids) in [("bt.v = ft.v", "2"), ("ft.v = bt.v", "2"), ("bt.v <=> ft.v", "2"), ("ft.v IN (bt.v)", "2"), ("bt.v < ft.v", "1"), ("ft.v > bt.v", "1"), ("'a' BETWEEN bt.v AND ft.v", "1")] {
+            for from in ["bt JOIN ft", "ft JOIN bt"] {
+                assert_eq!(q(&db, &format!("SELECT ft.id FROM {} ON {}", from, on)), vec![vec![ids]], "{} {}", from, on);
+            }
+        }
+        for on in ["a = b", "b = a", "b IN (a)", "a IN ('A', b)", "'a' BETWEEN a AND b", "'a' BETWEEN b AND a"] {
+            assert!(q_err(&db, &format!("SELECT id FROM ci WHERE {}", on)).contains("Illegal mix of collations"), "{}", on);
         }
         assert_eq!(q(&db, "SELECT COUNT(*) FROM bt b1 JOIN bt b2 ON b1.v = b2.v"), vec![vec!["1"]]);
 
