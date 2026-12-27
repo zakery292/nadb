@@ -58,6 +58,12 @@ struct Cte {
     used: bool,
 }
 
+/// A number for a WITH query's result, unique in the process.
+pub(crate) fn next_cte_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a recursive WITH query names itself as, inside: a held table.
 pub const CTE_SELF: &str = "\u{1}cte:";
 
@@ -452,8 +458,7 @@ impl<'a> Parser<'a> {
                 if used && body.union.is_empty() {
                     return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
                 }
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = next_cte_id();
                 self.ctes.push(Cte { id, name, cols, body: Some(body), used });
                 if !self.eat_sym(",") {
                     break;

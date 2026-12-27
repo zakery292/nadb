@@ -2875,13 +2875,27 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         // MySQL 8.0.14+ (review of 62b5950: (WITH c AS (SELECT t.id) ...)
         // was 1054): bound before it is run.
         let outer_bound;
+        // This row's WITH results, let go when it is done.
+        let mut row_ctes: HashMap<u64, u64> = HashMap::new();
         let (sel, derived_outer) = if has_derived(sel) {
-            let (b, c) = bind_derived(sel, cat, s, outer, &ctx.modes)?;
+            let (b, c) = bind_derived(sel, cat, rd, s, outer, &ctx.modes, &mut row_ctes)?;
             outer_bound = b;
             (&outer_bound, c)
         } else {
             (sel, false)
         };
+        struct Forget(Vec<u64>);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                CTES.with(|c| {
+                    let mut c = c.borrow_mut();
+                    for id in &self.0 {
+                        c.1.remove(id);
+                    }
+                })
+            }
+        }
+        let _forget = Forget(row_ctes.into_values().collect());
         // Derived tables first, so binding sees their columns.
         let held;
         let (sel, cat, rd): (&Select, &Catalog, &dyn Reader) = if has_derived(sel) {
@@ -2937,24 +2951,66 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
 /// (innermost first; a query with derived tables of its own is bound only
 /// in those); true if any was. Such a table is not shared with the other
 /// places its WITH name stands (it is this row's).
-fn bind_derived(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes) -> Result<(Select, bool), String> {
+fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes, ids: &mut HashMap<u64, u64>) -> Result<(Select, bool), String> {
     let mut b = sel.clone();
     let mut any = false;
     for t in b.from.iter_mut().chain(b.joins.iter_mut().map(|j| &mut j.table)) {
         let Some(sub) = t.sub.as_mut() else { continue };
-        let (mut q, mut c) = bind_derived(sub, cat, s, outer, modes)?;
-        if !has_derived(&q) && recursive_self(&q).is_none() {
+        let (mut q, mut c) = bind_derived(sub, cat, rd, s, outer, modes, ids)?;
+        if let Some(own) = recursive_self(&q) {
+            let (q2, c2) = bind_recursive(&q, &own, t.cols.as_deref(), cat, rd, s, outer, modes)?;
+            q = q2;
+            c |= c2;
+        } else if !has_derived(&q) {
             let (q2, c2) = bind_outer(&q, cat, s, outer, modes)?;
             q = q2;
             c |= c2;
         }
         if c {
             **sub = q;
-            t.shared = None;
+            // This row's own result: shared by the places that name it in
+            // this row (review of 2be1523: UUID() differed), made anew
+            // for the next row.
+            t.shared = t.shared.map(|id| *ids.entry(id).or_insert_with(crate::parser::next_cte_id));
             any = true;
         }
     }
     Ok((b, any))
+}
+
+/// A recursive WITH query bound to the outer row: its first members as any
+/// query, the others against a stand-in for the name itself (its column
+/// names, from the WITH list or the first member).
+fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, rd: &dyn Reader, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes) -> Result<(Select, bool), String> {
+    let reads = |m: &Select| recursive_self(&Select { union: Vec::new(), ..m.clone() }).is_some();
+    let mut head = q.clone();
+    let members = std::mem::take(&mut head.union);
+    let k = members.iter().position(|(_, m)| reads(m)).unwrap_or(members.len());
+    head.union = members[..k].to_vec();
+    let (mut out, mut any) = bind_outer(&head, cat, s, outer, modes)?;
+    let cols: Vec<String> = match names {
+        Some(n) => n.to_vec(),
+        None => head
+            .items
+            .iter()
+            .map(|i| match i {
+                SelItem::Expr(_, Some(a)) => Some(a.clone()),
+                SelItem::Expr(Expr::Col(_, n), None) => Some(n.clone()),
+                SelItem::Expr(e, None) => Some(expr_text(e)),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
+    };
+    let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
+    let defs = cols.iter().map(|n| ColDef { name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
+    for (op, m) in &members[k..] {
+        let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
+        out.union.push((*op, mb));
+        any |= c;
+    }
+    Ok((out, any))
 }
 
 /// `sel` with every column its own tables do not have replaced by the outer

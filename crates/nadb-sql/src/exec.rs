@@ -1569,6 +1569,10 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r("SELECT e.id, (WITH c AS (SELECT e.id AS v) SELECT v FROM c) FROM emp e WHERE e.id < 3 ORDER BY e.id"), vec!["1,1", "2,2"]);
         assert_eq!(r("SELECT e.id, (WITH c AS (SELECT e.id AS v) SELECT a.v + b.v FROM c a JOIN c b) FROM emp e WHERE e.id < 3 ORDER BY e.id"), vec!["1,2", "2,4"]);
         assert_eq!(r("SELECT e.id, (SELECT COUNT(*) FROM (SELECT id FROM emp x WHERE x.boss = e.id) d) FROM emp e ORDER BY e.id"), vec!["1,2", "2,1", "3,1", "4,0", "5,0"]);
+        // Review of 2be1523: one result per outer row, and recursive ones.
+        assert_eq!(r("SELECT e.id, (WITH t AS (SELECT e.id AS n, UUID() AS u) SELECT a.u = b.u FROM t a JOIN t b) FROM (SELECT 1 AS id UNION ALL SELECT 2) e ORDER BY e.id"), vec!["1,1", "2,1"]);
+        assert_eq!(r("SELECT e.id, (WITH t AS (SELECT e.id AS n, UUID() AS u) SELECT u FROM t) = (WITH t AS (SELECT 1 AS n, UUID() AS u) SELECT u FROM t) FROM (SELECT 1 AS id) e"), vec!["1,0"]);
+        assert_eq!(r("SELECT e.id, (WITH RECURSIVE c (n) AS (SELECT e.id UNION ALL SELECT n + 1 FROM c WHERE n < e.id + 1) SELECT MAX(n) FROM c) FROM (SELECT 1 AS id UNION ALL SELECT 2) e ORDER BY e.id"), vec!["1,2", "2,3"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
     }
