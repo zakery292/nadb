@@ -65,13 +65,33 @@ is checked against the stored hash (constant-time compare). A MySQL 8
 client that answers for `caching_sha2_password` is asked to switch to
 `mysql_native_password` (AuthSwitchRequest), which mysql2, the mysql CLI and
 Connector/J all accept. Wrong or missing password, unknown account: 1045 as
-MySQL. When the accounts cannot be read (no Peacekeeper) the login is
-refused, not let through.
+MySQL. Reading the accounts is retried for up to 10 s through an election;
+if they still cannot be read the login is refused with 1105 "accounts
+cannot be read now; try again" (not 1045: the password was never checked),
+never let through.
 
 Bootstrap: with no account defined the port is open, as before; the first
-`CREATE USER` closes it. Dropping the last account opens it again. The host
+`CREATE USER` closes it. Dropping the last account opens it again. A
+connection that logged in while the port was open is closed (1045) once an
+account exists. It re-reads the accounts at most once a second for plain
+reads (SELECT, SHOW, DESCRIBE, EXPLAIN) outside `nadb_system`, and before
+every other statement, prepare and long-data packet; long data that arrives
+while the accounts cannot be read is dropped and the next execute of that
+statement is refused (1105), never run with the plain parameter. The host
 part is stored and shown but not matched against the client address yet
 (every account behaves as `'%'`).
+
+## Limits
+
+| Limit | Value | Over it |
+|---|---|---|
+| MySQL connections per node | 1000 (MySQL's max_connections) | 1040 Too many connections |
+| Client-port connections per node | 4000 (each MySQL connection also holds one) | `busy` |
+| Prepared statements per connection | 1024 (max_prepared_stmt_count) | 1461 |
+| Prepared statement text per connection | 64 MiB | 1153 |
+| Long data per connection | 64 MiB (max_allowed_packet) | 1153 at the next execute |
+| Writing an answer to a client | 60 s per write (net_write_timeout); a partial write restarts it | connection closed |
+| Large answers (over 64 KB) waiting to be built | 256 MiB, on a pool of 4 threads | `busy` (retryable) |
 
 ## Grants
 
