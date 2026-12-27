@@ -195,14 +195,33 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut job_txs = Vec::new();
     // A third, in order, makes MANIFEST versions durable (never on the event loop).
     for name in ["store-flush", "store-compact", "store-manifest"] {
-        let (job_tx, job_rx) = mpsc::sync_channel::<Job>(16);
+        // Unbounded: handing a job over must never block the event loop. With
+        // 16 slots it did, for 393 ms at the end of a 9 M-row load (and one
+        // election): every trivial level move queues a manifest, and the
+        // manifest thread was busy syncing and deleting replaced tables.
+        // Flushes and compactions run one at a time anyway.
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (ev_tx, dir) = (ev_tx.clone(), opts.dir.join("store"));
+        let manifests = name == "store-manifest";
         thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
-                        return;
+                    let mut batch = vec![job];
+                    if manifests {
+                        // Each manifest holds the whole state: write the newest
+                        // queued one first, and the older ones only delete their
+                        // replaced tables (a manifest older than the one written
+                        // is skipped), which the newest leaves out as well.
+                        while let Ok(j) = job_rx.try_recv() {
+                            batch.push(j);
+                        }
+                        batch.reverse();
+                    }
+                    for job in batch {
+                        if ev_tx.send(Ev::Store(job.run(&dir))).is_err() {
+                            return;
+                        }
                     }
                 }
             })
