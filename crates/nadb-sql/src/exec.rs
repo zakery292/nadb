@@ -1573,6 +1573,15 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r("SELECT e.id, (WITH t AS (SELECT e.id AS n, UUID() AS u) SELECT a.u = b.u FROM t a JOIN t b) FROM (SELECT 1 AS id UNION ALL SELECT 2) e ORDER BY e.id"), vec!["1,1", "2,1"]);
         assert_eq!(r("SELECT e.id, (WITH t AS (SELECT e.id AS n, UUID() AS u) SELECT u FROM t) = (WITH t AS (SELECT 1 AS n, UUID() AS u) SELECT u FROM t) FROM (SELECT 1 AS id) e"), vec!["1,0"]);
         assert_eq!(r("SELECT e.id, (WITH RECURSIVE c (n) AS (SELECT e.id UNION ALL SELECT n + 1 FROM c WHERE n < e.id + 1) SELECT MAX(n) FROM c) FROM (SELECT 1 AS id UNION ALL SELECT 2) e ORDER BY e.id"), vec!["1,2", "2,3"]);
+        // Review of e873cbe: rows two levels out; a WITH read again deeper; a union of WITH reads.
+        let e3 = "(SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3) e";
+        assert_eq!(r(&format!("SELECT e.id, (SELECT (SELECT e.id + f.k) FROM (SELECT 2 k) f) FROM {} ORDER BY 1", e3)), vec!["1,3", "2,4", "3,5"]);
+        assert_eq!(r(&format!("SELECT e.id, (SELECT (WITH RECURSIVE c(n) AS (SELECT f.k UNION ALL SELECT n + e.id FROM c WHERE n < 10) SELECT COUNT(*) FROM c) FROM (SELECT 2 k) f) FROM {} ORDER BY 1", e3)), vec!["1,9", "2,5", "3,4"]);
+        assert_eq!(r(&format!("SELECT e.id, (WITH a AS (SELECT e.id v), b AS (SELECT v + 1 v FROM a UNION ALL SELECT v FROM a) SELECT SUM(b.v) FROM b JOIN a) FROM {} ORDER BY 1", e3)), vec!["1,3", "2,5", "3,7"]);
+        assert_eq!(r(&format!("SELECT e.id, (WITH RECURSIVE c(n) AS (SELECT e.id UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT CONCAT(COUNT(*), ':', SUM(n), ':', (SELECT MIN(n) FROM c)) FROM c) FROM {} ORDER BY 1", e3)), vec!["1,5:15:1", "2,4:14:2", "3,3:12:3"]);
+        // A nearer table's column wins over a farther one of the same name.
+        assert_eq!(r(&format!("SELECT e.id, (SELECT (SELECT id FROM (SELECT 9 AS id) g) FROM (SELECT 2 k) f) FROM {} ORDER BY 1", e3)), vec!["1,9", "2,9", "3,9"]);
+        assert_eq!(r(&format!("SELECT e.id, (SELECT (SELECT id) FROM (SELECT 7 AS id) f) FROM {} ORDER BY 1", e3)), vec!["1,7", "2,7", "3,7"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
     }

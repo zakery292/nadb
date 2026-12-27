@@ -2858,10 +2858,14 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
 /// outer row; a subquery that takes none is run once per statement.
 fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
     let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
-    move |sel, outer, exists, ctx| {
+    move |sel, near, exists, ctx| {
         if let Some(none) = explain::evaluates() {
             return Ok(none);
         }
+        // The row around it first, then the rows further out (a subquery
+        // two levels in may name the outermost row, as MySQL).
+        let chained = |q: Option<&str>, n: &str| near(q, n).or_else(|| OUTER_ROWS.with(|o| o.borrow().iter().rev().find_map(|m| m.get(&(q.map(str::to_ascii_lowercase), n.to_ascii_lowercase())).cloned())));
+        let outer: &dyn Fn(Option<&str>, &str) -> Option<Value> = &chained;
         let block = explain::number();
         // (A write's subqueries still name views.)
         let expanded;
@@ -2917,7 +2921,24 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
             (cat, rd)
         };
         let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
-        let correlated = correlated || derived_outer;
+        // What its own subqueries name of the rows outside it, held for
+        // them while it runs.
+        let mut deeper: Vec<(Option<String>, String)> = Vec::new();
+        nested_cols(&bound, &mut deeper);
+        let passed: HashMap<(Option<String>, String), Value> = deeper.into_iter().filter_map(|(q, n)| outer(q.as_deref(), &n).map(|v| ((q.map(|q| q.to_ascii_lowercase()), n.to_ascii_lowercase()), v))).collect();
+        let correlated = correlated || derived_outer || !passed.is_empty();
+        struct Passed(bool);
+        impl Drop for Passed {
+            fn drop(&mut self) {
+                if self.0 {
+                    OUTER_ROWS.with(|o| o.borrow_mut().pop());
+                }
+            }
+        }
+        let _passed = Passed(!passed.is_empty());
+        if !passed.is_empty() {
+            OUTER_ROWS.with(|o| o.borrow_mut().push(passed));
+        }
         explain::subquery(correlated, block);
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
@@ -2947,6 +2968,55 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
     }
 }
 
+thread_local! {
+    /// Values of rows further out that running subqueries hand to theirs.
+    static OUTER_ROWS: std::cell::RefCell<Vec<HashMap<(Option<String>, String), Value>>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// The columns named in the subqueries inside `sel` (at any depth, derived
+/// tables' queries too), not in `sel`'s own expressions.
+fn nested_cols(sel: &Select, out: &mut Vec<(Option<String>, String)>) {
+    fn of_select(sel: &Select, out: &mut Vec<(Option<String>, String)>) {
+        for e in select_exprs(sel) {
+            walk(e, &mut |x| match x {
+                Expr::Col(q, n) if !n.starts_with('@') => out.push((q.clone(), n.clone())),
+                Expr::Subquery(s) | Expr::Exists(s) => of_select(s, out),
+                _ => {}
+            });
+        }
+        for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+            if let Some(s) = &t.sub {
+                of_select(s, out);
+            }
+        }
+        for (_, m) in &sel.union {
+            of_select(m, out);
+        }
+    }
+    for e in select_exprs(sel) {
+        walk(e, &mut |x| {
+            if let Expr::Subquery(s) | Expr::Exists(s) = x {
+                of_select(s, out);
+            }
+        });
+    }
+    for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+        if let Some(s) = &t.sub {
+            of_select(s, out);
+        }
+    }
+    for (_, m) in &sel.union {
+        nested_cols(m, out);
+    }
+}
+
+/// A SELECT's own expressions (list, joins, WHERE, GROUP BY, HAVING, ORDER BY).
+fn select_exprs(sel: &Select) -> Vec<&Expr> {
+    let mut v: Vec<&Expr> = sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None }).collect();
+    v.extend(sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())));
+    v
+}
+
 /// `sel` with the outer row's columns put in its derived tables' queries
 /// (innermost first; a query with derived tables of its own is bound only
 /// in those); true if any was. Such a table is not shared with the other
@@ -2972,6 +3042,15 @@ fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer
             // this row (review of 2be1523: UUID() differed), made anew
             // for the next row.
             t.shared = t.shared.map(|id| *ids.entry(id).or_insert_with(crate::parser::next_cte_id));
+            any = true;
+        }
+    }
+    // A union's members have derived tables of their own (review of
+    // e873cbe: b AS (SELECT .. FROM a UNION ALL SELECT .. FROM a)).
+    for (_, m) in b.union.iter_mut() {
+        let (mb, c) = bind_derived(m, cat, rd, s, outer, modes, ids)?;
+        if c {
+            *m = mb;
             any = true;
         }
     }
