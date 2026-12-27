@@ -698,6 +698,16 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
         }
         Expr::Star => return Err("* is not a value".into()),
+        // Text compared under the operands' collation, as `=` and IN
+        // (review of 23ef1b7: a utf8mb4_bin column matched folded).
+        Expr::Func(name, args) if name == "field" || name == "find_in_set" => {
+            let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(ev(a, ctx)?);
+            }
+            field_like(name, &vals, mode)
+        }
         Expr::Func(name, args) => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -1018,36 +1028,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
         "mod" => arith("mod", arg(0), arg(1))?,
         "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "sign" | "truncate" | "rand" => math_func(name, &a, ctx)?,
-        "field" => {
-            // 1-based position of the first argument among the rest; 0 if absent or NULL.
-            let x = arg(0);
-            if x.is_null() {
-                return Ok(Value::Int(0));
-            }
-            let numbers = a.iter().all(|v| v.is_null() || is_numeric(v));
-            let pos = a.iter().skip(1).position(|v| {
-                !v.is_null()
-                    && if numbers {
-                        compare(v, &x) == Some(Ordering::Equal)
-                    } else {
-                        crate::value::fold(&v.to_text().unwrap_or_default()) == crate::value::fold(&x.to_text().unwrap_or_default())
-                    }
-            });
-            Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
-        }
+        "field" | "find_in_set" => field_like(name, &a, None),
         "elt" => match arg(0).as_i128() {
             Some(n) if n >= 1 && (n as usize) < a.len() => a[n as usize].clone(),
-            _ => Value::Null,
-        },
-        "find_in_set" => match (arg(0).to_text(), arg(1).to_text()) {
-            (Some(x), Some(list)) => {
-                if x.contains(',') {
-                    Value::Int(0)
-                } else {
-                    let fx = crate::value::fold(&x);
-                    Value::Int(list.split(',').position(|e| crate::value::fold(e) == fx).map(|p| p as i64 + 1).unwrap_or(0))
-                }
-            }
             _ => Value::Null,
         },
         "substring_index" => match (arg(0).to_text(), arg(1).to_text(), arg(2).as_i128()) {
@@ -1414,12 +1397,18 @@ fn substring_index(t: &str, d: &str, n: i128) -> String {
 fn format_number(x: &Value, d: u8) -> String {
     let fixed = match exact(x) {
         Some((v, s)) => {
-            let r = crate::value::rescale(v, s, d);
+            // More places than the number has: digits appended as text (in
+            // i128 a 38-digit number times 10^d overflowed; review of 23ef1b7).
+            // Fewer: divided, so it cannot overflow.
+            let r = if d >= s { v } else { crate::value::rescale(v, s, d) };
+            let pad = d.saturating_sub(s) as usize;
+            let d = d.min(s);
             let neg = r < 0;
             let digits = r.unsigned_abs().to_string();
             let digits = if digits.len() <= d as usize { format!("{}{}", "0".repeat(d as usize + 1 - digits.len()), digits) } else { digits };
             let (int, frac) = digits.split_at(digits.len() - d as usize);
-            format!("{}{}{}{}", if neg { "-" } else { "" }, int, if d > 0 { "." } else { "" }, frac)
+            let dot = if d as usize + pad > 0 { "." } else { "" };
+            format!("{}{}{}{}{}", if neg { "-" } else { "" }, int, dot, frac, "0".repeat(pad))
         }
         None => format!("{:.*}", d as usize, as_float(x).unwrap_or(0.0)),
     };
@@ -1457,18 +1446,74 @@ fn conv(n: &str, from: i128, to: i128) -> Option<String> {
     if !(2..=36).contains(&fb) || !(2..=36).contains(&tb) {
         return None;
     }
-    let t = n.trim();
-    let (neg, digits) = match t.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, t),
+    // As MySQL's strtoull / strtoll (review of 23ef1b7): a sign either
+    // way; past the range the result saturates, never wraps.
+    let t = n.trim_start();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
     };
     let mut v: u64 = 0;
+    let mut over = false;
     for c in digits.chars() {
         match c.to_digit(fb as u32) {
-            Some(d) => v = v.wrapping_mul(fb as u64).wrapping_add(d as u64),
+            Some(d) => match v.checked_mul(fb as u64).and_then(|x| x.checked_add(d as u64)) {
+                Some(x) => v = x,
+                None => over = true,
+            },
             None => break,
         }
     }
-    let v = if neg { v.wrapping_neg() } else { v };
+    let v = if from < 0 {
+        // Signed: clamped to the BIGINT range.
+        let m = if over { u64::MAX } else { v };
+        if neg {
+            if m > i64::MAX as u64 + 1 { i64::MIN as u64 } else { (m as i64).wrapping_neg() as u64 }
+        } else if m > i64::MAX as u64 {
+            i64::MAX as u64
+        } else {
+            m
+        }
+    } else if over {
+        u64::MAX
+    } else if neg {
+        v.wrapping_neg()
+    } else {
+        v
+    };
     Some(if to < 0 && (v as i64) < 0 { format!("-{}", to_base((v as i64).unsigned_abs(), tb as u32)) } else { to_base(v, tb as u32) })
+}
+
+/// FIELD and FIND_IN_SET: the 1-based place of the first argument, 0 if it
+/// is not there. Text compares under `mode` (the operands' collation).
+fn field_like(name: &str, a: &[Value], mode: Option<TextMode>) -> Value {
+    let same = |x: &str, y: &str| compare_in(&Value::Text(x.to_string()), &Value::Text(y.to_string()), mode) == Some(Ordering::Equal);
+    let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
+    if name == "find_in_set" {
+        return match (arg(0).to_text(), arg(1).to_text()) {
+            (Some(x), Some(list)) if !x.contains(',') => Value::Int(list.split(',').position(|e| same(e, &x)).map(|p| p as i64 + 1).unwrap_or(0)),
+            (Some(_), Some(_)) => Value::Int(0),
+            _ => Value::Null,
+        };
+    }
+    let x = arg(0);
+    if x.is_null() {
+        return Value::Int(0);
+    }
+    // As MySQL: all strings compare as strings, all numbers as numbers,
+    // and a mix as doubles (FIELD('01', 1) = 1; review of 23ef1b7).
+    let texts = a.iter().all(|v| v.is_null() || matches!(v, Value::Text(_) | Value::Bytes(_)));
+    let numbers = a.iter().all(|v| v.is_null() || is_numeric(v));
+    let pos = a.iter().skip(1).position(|v| {
+        !v.is_null()
+            && if texts {
+                same(&v.to_text().unwrap_or_default(), &x.to_text().unwrap_or_default())
+            } else if numbers {
+                compare(v, &x) == Some(Ordering::Equal)
+            } else {
+                as_float(v).unwrap_or(0.0) == as_float(&x).unwrap_or(0.0)
+            }
+    });
+    Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
 }

@@ -5988,6 +5988,19 @@ mod tests {
             ("LOG(2,8)", "3"),
             ("LN(0)", "NULL"),
             ("RAND() BETWEEN 0 AND 1", "1"),
+            // Review of 23ef1b7, answers from MySQL 8.0.45:
+            ("FORMAT(99999999999999999999999999999999999999,2)", "99,999,999,999,999,999,999,999,999,999,999,999,999.00"),
+            ("FORMAT(99999999999999999999.99,30)", "99,999,999,999,999,999,999.990000000000000000000000000000"),
+            ("CONV('18446744073709551616',10,10)", "18446744073709551615"),
+            ("CONV('18446744073709551617',10,10)", "18446744073709551615"),
+            ("CONV('+15',10,16)", "F"),
+            // (Signed input, from a negative base: clamped to BIGINT.)
+            ("CONV('99999999999999999999',-10,-10)", "9223372036854775807"),
+            ("CONV('-99999999999999999999',-10,-10)", "-9223372036854775808"),
+            ("FIELD('01',1,2)", "1"),
+            ("FIELD(1,'01',2)", "1"),
+            ("FIELD('foo',0,1)", "1"),
+            ("FIELD('a','A','b')", "1"),
         ] {
             assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want.to_string()]], "{}", e);
         }
@@ -6007,6 +6020,10 @@ mod tests {
             [["1", "2", "4.571428571428571"], ["2", "NULL", "NULL"], ["3", "0", "NULL"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>()
         );
         assert!(q_err(&db, "SELECT STDDEV(DISTINCT x) FROM t").contains("DISTINCT"));
+        // Review of 23ef1b7: a binary column compares exactly here too.
+        run(&db, "CREATE TABLE f (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_bin, w VARCHAR(20))").unwrap();
+        run(&db, "INSERT INTO f VALUES (1, 'A', 'A')").unwrap();
+        assert_eq!(q(&db, "SELECT FIELD(v,'a'), FIND_IN_SET(v,'a,b'), FIND_IN_SET('a',v), FIELD(w,'a'), FIND_IN_SET(w,'a,b'), FIELD(v,'A') FROM f"), vec![["0", "0", "0", "1", "1", "1"].iter().map(|s| s.to_string()).collect::<Vec<_>>()]);
     }
 
     /// Variance worked out on three threads (parts merged) is the one
