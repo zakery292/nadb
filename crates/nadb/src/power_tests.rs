@@ -690,7 +690,9 @@ impl Group {
         }
         for t in 0..5 {
             go_on!();
-            for j in self.up(i).store.take_jobs() {
+            let up = self.up(i);
+            let jobs = if matches!(up.install, Some(Install::Committing)) { Vec::new() } else { up.store.take_jobs_upto(up.node.durable_index()) };
+            for j in jobs {
                 let kind = match j {
                     Job::Flush { .. } => 0,
                     Job::Compact { .. } => 1,
@@ -1003,5 +1005,5 @@ fn power_cut_one_node() {
 #[test]
 #[ignore = "fails until the fixes that follow"]
 fn power_cut_all_nodes() {
-    run("all", &[], 60, |seed, dir| group_seed(seed, dir, true));
+    run("all", &[5, 112], 60, |seed, dir| group_seed(seed, dir, true));
 }

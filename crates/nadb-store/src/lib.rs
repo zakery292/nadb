@@ -1025,9 +1025,9 @@ impl Store {
         }
     }
     /// Background jobs handed out and not yet finished (a store must be idle
-    /// before its directory is replaced).
+    /// before its directory is replaced). A flush not handed out does not count.
     pub fn busy(&self) -> bool {
-        self.flushing || self.compacting || self.manifest_jobs > 0 || self.manifest_dirty || !self.manifest_ckpts.is_empty() || !self.pending.is_empty()
+        self.flushing || self.compacting || self.manifest_jobs > 0 || self.manifest_dirty || !self.manifest_ckpts.is_empty()
     }
     pub fn horizon(&self) -> Version {
         self.horizon
@@ -1102,7 +1102,6 @@ impl Store {
             self.force_flush = false;
             let data = std::mem::take(&mut self.mem);
             self.imm = Some(data.clone());
-            self.flushing = true;
             let id = self.next_file.fetch_add(1, AtOrd::SeqCst);
             self.pending.push(Job::Flush { gen: self.gen, id, data, applied: self.applied });
         }
@@ -1186,7 +1185,18 @@ impl Store {
 
     /// Jobs to run in the background; hand each result to `finish`.
     pub fn take_jobs(&mut self) -> Vec<Job> {
-        std::mem::take(&mut self.pending)
+        self.take_jobs_upto(Version::MAX)
+    }
+
+    /// The same, but a flush with changes above `durable` waits. The tables
+    /// must hold only what can never be taken back: after a power cut the
+    /// replicated log may go on differently above that, and what the
+    /// checkpoint covers is not read from it again.
+    pub fn take_jobs_upto(&mut self, durable: Version) -> Vec<Job> {
+        let (wait, go): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|j| matches!(j, Job::Flush { applied, .. } if *applied > durable));
+        self.pending = wait;
+        self.flushing |= go.iter().any(|j| matches!(j, Job::Flush { .. }));
+        go
     }
 
     pub fn finish(&mut self, done: Done) -> io::Result<()> {

@@ -1527,7 +1527,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             seen_term = node.term();
         }
-        for job in store.take_jobs() {
+        // (None while a snapshot takes this store's place: its files would
+        // land in the new one.)
+        let jobs = if matches!(install, Some(Install::Committing)) { Vec::new() } else { store.take_jobs_upto(node.durable_index()) };
+        for job in jobs {
             let tx = &job_txs[match job {
                 Job::Flush { .. } => 0,
                 Job::Compact { .. } => 1,
