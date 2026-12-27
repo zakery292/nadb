@@ -285,10 +285,12 @@ impl Node {
                 self.fetching = None;
                 self.install_snapshot(index, term);
             }
-            Input::SnapshotFailed { index } => {
-                if self.fetching == Some(index) {
-                    self.fetching = None;
-                }
+            Input::SnapshotFailed { .. } => {
+                // The driver runs one fetch at a time, so after any failure
+                // none is in flight, even if a newer offer arrived meanwhile
+                // (the driver ignores offers while it fetches): accept the
+                // next offer, whatever its index.
+                self.fetching = None;
             }
         }
         self.check_invariants();

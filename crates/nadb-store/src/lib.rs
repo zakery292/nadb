@@ -199,16 +199,23 @@ impl View {
     /// Every live key at the view's version with its value, in key order:
     /// one streaming merge over all sources.
     pub fn rows(self) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        self.range(&[], None)
+    }
+
+    /// Live keys in [start, end) at the view's version, in key order.
+    pub fn range(self, start: &[u8], end: Option<&[u8]>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         let at = self.at;
+        let end: Option<Vec<u8>> = end.map(|e| e.to_vec());
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in self.mems {
-            srcs.push(Box::new(m.into_iter()));
+            let st = start.to_vec();
+            srcs.push(Box::new(m.into_iter().filter(move |r| r.key.as_slice() >= st.as_slice())));
         }
         for t in &self.tables {
-            srcs.push(Box::new(t.iter()));
+            srcs.push(Box::new(t.seek(start, u64::MAX)));
         }
         let mut decided: Option<Vec<u8>> = None;
-        Merge::new(srcs).filter_map(move |r| {
+        Merge::new(srcs).take_while(move |r| end.as_ref().map_or(true, |e| r.key < *e)).filter_map(move |r| {
             if r.ver > at || decided.as_deref() == Some(&r.key[..]) {
                 return None;
             }
@@ -435,6 +442,9 @@ impl Store {
     /// (tables plus MANIFEST, on this thread).
     pub fn finish_load(&mut self, at: Version) -> io::Result<()> {
         self.applied = at;
+        // The snapshot holds only the state at `at`: reads further back must
+        // say the history is gone, not answer from a state that never had it.
+        self.horizon = at;
         self.force_flush = true;
         self.schedule();
         self.run_jobs_now()?;

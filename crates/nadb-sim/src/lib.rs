@@ -142,6 +142,9 @@ struct SimNode {
     /// node's log reaches it again, entries it lost may exist on one data
     /// node only, so the group still counts as impaired.
     rejoin_at: Index,
+    /// A snapshot fetch is running; like the server, further offers are
+    /// ignored until it ends.
+    fetching: bool,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -165,6 +168,8 @@ struct Client {
 }
 
 const TICK: Micros = 1_000;
+/// How long past the end a lagging data node may take to catch up.
+const DRAIN: Micros = 30_000_000;
 /// A healthy run uses well under 1M events; far more means a message storm.
 const MAX_EVENTS: u64 = 3_000_000;
 /// Caps memory: a storm fills the queue long before it burns the event budget.
@@ -227,6 +232,7 @@ impl Sim {
                 slow_disk_until: 0,
                 stalled_until: 0,
                 rejoin_at: 0,
+                fetching: false,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
@@ -347,7 +353,9 @@ impl Sim {
     pub fn run(mut self) -> Report {
         let end = self.cfg.fault_time + self.cfg.heal_time;
         while let Some(((at, _), ev)) = self.queue.pop_first() {
-            if at > end {
+            // Past the end, keep running (no clients, no faults) while a data
+            // node is still catching up, up to DRAIN: slow is fine, stuck is not.
+            if at > end && (self.converged() || at > end + DRAIN) {
                 break;
             }
             self.now = at;
@@ -379,7 +387,7 @@ impl Sim {
                 break;
             }
         }
-        self.now = end;
+        self.now = self.now.max(end);
         self.final_checks();
         for v in self.checker.violations.clone() {
             let t = v
@@ -443,6 +451,9 @@ impl Sim {
                 }
             }
             Event::SnapshotDone { node, inc, from, index, term } => {
+                if self.nodes[node as usize].inc == inc {
+                    self.nodes[node as usize].fetching = false;
+                }
                 if self.alive(node) && self.nodes[node as usize].inc == inc {
                     self.finish_fetch(node, from, index, term);
                 }
@@ -586,6 +597,10 @@ impl Sim {
                     self.log(|| format!("node {} log base -> {} (term {})", id, index, term));
                 }
                 Output::FetchSnapshot { from, index, term } => {
+                    if self.nodes[id as usize].fetching {
+                        continue;
+                    }
+                    self.nodes[id as usize].fetching = true;
                     let inc = self.nodes[id as usize].inc;
                     let lat = self.rng.between(1_000, 80_000);
                     self.schedule(self.now + lat, Event::SnapshotDone { node: id, inc, from, index, term });
@@ -640,8 +655,22 @@ impl Sim {
 
     // ---------------------------------------------------------------- clients
 
+    /// Every live data node has applied everything committed anywhere.
+    fn converged(&self) -> bool {
+        let top = self.nodes.iter().filter_map(|n| n.node.as_ref()).map(|x| x.commit_index()).max().unwrap_or(0);
+        self.data_nodes().iter().all(|&d| !self.alive(d) || self.nodes[d as usize].applied.len() as Index >= top)
+    }
+
+    /// Clients stop sending for the last part of the heal phase, so the end
+    /// check can require every data node to have caught up (a node stuck
+    /// behind would otherwise be rescued by the next write's compaction).
+    fn quiet_from(&self) -> Micros {
+        let end = self.cfg.fault_time + self.cfg.heal_time;
+        end - (self.cfg.heal_time / 5).min(1_000_000)
+    }
+
     fn client_go(&mut self, c: usize) {
-        if self.clients[c].busy.is_some() {
+        if self.clients[c].busy.is_some() || self.now >= self.quiet_from() {
             return;
         }
         let level = match self.rng.below(10) {
@@ -717,6 +746,7 @@ impl Sim {
         }
         n.inc += 1;
         n.stalled_until = 0;
+        n.fetching = false;
         let lost = n.disk.crash(&mut self.rng).lost;
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
@@ -970,6 +1000,15 @@ impl Sim {
                     self.checker.violations.push(format!("node {} still recovering at the end", i))
                 }
                 _ => {}
+            }
+        }
+        // Quiet tail: every data node must have applied everything committed.
+        let top = self.nodes.iter().filter_map(|n| n.node.as_ref()).map(|x| x.commit_index()).max().unwrap_or(0);
+        for d in self.data_nodes() {
+            let have = self.nodes[d as usize].applied.len() as Index;
+            if self.alive(d) && have < top {
+                self.checker.violations.push(format!(
+                    "CONVERGENCE: data node {} applied {} of {} after the quiet end of the run and {} s more", d, have, top, DRAIN / 1_000_000));
             }
         }
         // Every data node's engine must agree on the common prefix.

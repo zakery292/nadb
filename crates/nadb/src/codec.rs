@@ -203,10 +203,15 @@ pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
 }
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    read_frame_max(r, 64 << 20)
+}
+
+/// As `read_frame`, refusing bodies over `max` bytes.
+pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let n = u32::from_le_bytes(len) as usize;
-    if n > 64 << 20 {
+    if n > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
     let mut body = vec![0u8; n];

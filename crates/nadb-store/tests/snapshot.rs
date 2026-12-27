@@ -35,6 +35,10 @@ fn bulk_load_is_durable_at_its_version() {
     let rows = s.scan(b"", None, 777, usize::MAX).unwrap();
     assert_eq!(rows.len(), 5_000);
     assert_eq!(s.get(b"k004321", 777).unwrap().unwrap().1, 4321u32.to_le_bytes().to_vec());
+    // Reads before the snapshot's version: history unavailable, never "missing".
+    assert!(s.get(b"k004321", 776).is_err(), "a read before the snapshot must be refused");
+    assert!(s.scan(b"", None, 100, 10).is_err(), "a scan before the snapshot must be refused");
+    assert_eq!(s.horizon(), 777);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -131,5 +135,9 @@ fn a_view_survives_compaction_and_later_writes() {
     let want: Vec<(Vec<u8>, Vec<u8>)> = expect.into_iter().map(|(k, _, v)| (k, v)).collect();
     assert_eq!(got.len(), want.len());
     assert!(got == want, "view rows differ from the scan at its version");
+    let part: Vec<(Vec<u8>, Vec<u8>)> = s.view(s.applied()).unwrap().range(b"k00100", Some(b"k00200")).collect();
+    let part_want = s.scan(b"k00100", Some(b"k00200"), s.applied(), usize::MAX).unwrap();
+    assert_eq!(part.len(), part_want.len());
+    assert!(part.iter().zip(&part_want).all(|(a, b)| a.0 == b.0 && a.1 == b.2));
     let _ = std::fs::remove_dir_all(&dir);
 }

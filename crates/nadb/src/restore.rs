@@ -219,4 +219,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     for e in other.iter().take(10) {
         println!("other error: {}", e);
     }
+    // Automated migrations rely on the exit code: anything short of full
+    // parity is a failure.
+    if bad_tables > 0 || !other.is_empty() {
+        eprintln!("restore: NOT at parity ({} tables differ, {} other errors)", bad_tables, other.len());
+        std::process::exit(1);
+    }
 }

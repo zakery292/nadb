@@ -23,9 +23,14 @@ use std::time::Duration;
 use nadb_core::{Index, Term};
 use nadb_store::{Options, Store};
 
-use crate::codec::{fnv64, read_frame};
+use crate::codec::{fnv64, read_frame_max};
 
 pub const PAGE_ROWS: usize = 4_096;
+/// A page closes once it holds this many bytes; a single bigger row gets a
+/// page of its own. Frames up to `MAX_FRAME` are accepted, far above any row
+/// (statements are capped at 64 MiB).
+pub const PAGE_BYTES: usize = 8 << 20;
+pub const MAX_FRAME: usize = 512 << 20;
 
 pub fn header(at: Index, term: Term) -> Vec<u8> {
     let mut b = vec![0u8];
@@ -72,9 +77,12 @@ pub fn send(view: nadb_store::View, term: Term, tx: &std::sync::mpsc::SyncSender
         buf.clear();
         tx.send(p).map_err(|_| ())
     };
+    let mut bytes = 0usize;
     for row in view.rows() {
+        bytes += row.0.len() + row.1.len() + 8;
         buf.push(row);
-        if buf.len() == PAGE_ROWS {
+        if buf.len() == PAGE_ROWS || bytes >= PAGE_BYTES {
+            bytes = 0;
             flush(&mut buf, &mut rows, &mut sum)?;
         }
     }
@@ -187,7 +195,7 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     w.write_all(b"SNAPSHOT\n")?;
     w.flush()?;
     let mut r = BufReader::with_capacity(1 << 20, stream);
-    let h = read_frame(&mut r)?;
+    let h = read_frame_max(&mut r, MAX_FRAME)?;
     let mut hb: &[u8] = &h;
     match take(&mut hb, 1)?[0] {
         0 => {}
@@ -199,7 +207,7 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let mut store = Store::open(&inc, Options::default())?;
     let (mut rows, mut sum) = (0u64, 0u64);
     loop {
-        let f = read_frame(&mut r)?;
+        let f = read_frame_max(&mut r, MAX_FRAME)?;
         let mut b: &[u8] = &f;
         match take(&mut b, 1)?[0] {
             1 => {

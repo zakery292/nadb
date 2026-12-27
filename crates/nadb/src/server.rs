@@ -190,8 +190,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, mpsc::Sender<String>)> = std::collections::VecDeque::new();
     let mut sql_inflight: Option<(u64, String, mpsc::Sender<String>)> = None;
     let mut sql_running: Option<Running> = None;
-    // Row counts run a page per loop turn at a fixed version: exact, and the loop keeps beating.
-    let mut counts: std::collections::VecDeque<CountJob> = std::collections::VecDeque::new();
+    // Row counts run on their own threads over a frozen view (exact, at one version).
+    let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
     // Core inputs held back while a snapshot install has the core paused.
@@ -389,18 +389,31 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if catalog.is_none() {
                             catalog = Catalog::load(&rd).ok();
                         }
+                        let at = rd.at;
                         match catalog.as_ref().and_then(|c| c.get(&name)) {
-                            Some(t) if counts.len() < 64 => counts.push_back(CountJob {
-                                name: name.clone(),
-                                from: nadb_sql::catalog::prefix(t.id, 0),
-                                end: nadb_sql::catalog::prefix(t.id, 1),
-                                at: rd.at,
-                                rows: 0,
-                                reply: reply.clone(),
-                            }),
-                            Some(_) => {
+                            Some(_) if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             }
+                            Some(t) => match store.view(at) {
+                                // Counted on its own thread over a frozen view: a big
+                                // table never holds up the loop (doc 07 §6).
+                                Ok(view) => {
+                                    let (from, end) = (nadb_sql::catalog::prefix(t.id, 0), nadb_sql::catalog::prefix(t.id, 1));
+                                    let busy = counting.clone();
+                                    busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    thread::Builder::new()
+                                        .name("count".into())
+                                        .spawn(move || {
+                                            let rows = view.range(&from, Some(&end)).count();
+                                            let _ = reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{}}}", esc(&name), rows, at));
+                                            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                        })
+                                        .unwrap();
+                                }
+                                Err(t) => {
+                                    let _ = reply.send(too_old(t.horizon));
+                                }
+                            },
                             None => {
                                 let _ = reply.send(format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&name)));
                             }
@@ -446,7 +459,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Stmt::Insert(ins) => {
                         let mut res = Ok(false);
                         while r.next_row < ins.rows.len() {
-                            let end = (r.next_row + 200).min(ins.rows.len());
+                            // Small chunks: the 5 ms budget is checked between them, and
+                            // a 200-row chunk of a many-index table ran past 1 s.
+                            let end = (r.next_row + 16).min(ins.rows.len());
                             match exec::insert_rows(ins, &ins.rows[r.next_row..end], cat, &rd, &mut r.ctx, &session, &mut r.batch) {
                                 Ok(o) => {
                                     r.out.affected += o.affected;
@@ -485,28 +500,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                         next_req += 1;
                         outs.extend(node.step(now(), Input::Write { req, payload: r.batch.encode(), level: Durability::Default }));
                         sql_inflight = Some((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
-                    }
-                }
-            }
-        }
-        if let Some(job) = counts.front_mut() {
-            what = "row count page";
-            match store.scan(&job.from, Some(&job.end), job.at, 2_000) {
-                Err(e) => {
-                    let _ = job.reply.send(format!("{{\"ok\":false,\"error\":\"too_old\",\"horizon\":{}}}", e.horizon));
-                    counts.pop_front();
-                }
-                Ok(page) => {
-                    job.rows += page.len() as u64;
-                    match page.last() {
-                        Some((k, _, _)) if page.len() == 2_000 => {
-                            job.from = k.clone();
-                            job.from.push(0);
-                        }
-                        _ => {
-                            let _ = job.reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{}}}", esc(&job.name), job.rows, job.at));
-                            counts.pop_front();
-                        }
                     }
                 }
             }
@@ -1049,14 +1042,6 @@ struct Running {
     reply: mpsc::Sender<String>,
 }
 
-struct CountJob {
-    name: String,
-    from: Vec<u8>,
-    end: Vec<u8>,
-    at: u64,
-    rows: u64,
-    reply: mpsc::Sender<String>,
-}
 
 fn unhex(h: &str) -> Option<Vec<u8>> {
     if h.len() % 2 != 0 {

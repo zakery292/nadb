@@ -1,0 +1,35 @@
+#!/bin/bash
+# Wipe a cluster and load SQL dumps into it again, in order, stopping at the
+# first restore that is not at parity.
+#   scripts/reload.sh DUMP_DIR db1 db2 ...    loads DUMP_DIR/<db>.sql as database <db>
+# Runs scripts/hosts-cluster.sh wipe + deploy + start (NADB_CLUSTER, NADB_BIN,
+# NADB_SERVE_ARGS as there), waits for a Peacekeeper, then `nadb restore` for
+# each dump. Reports go to DUMP_DIR/restore-<db>.txt.
+# NADB_LOAD_HOST=user@host: the dumps are on that machine (DUMP_DIR is a path
+# there) and each restore runs there, with the binary deployed to
+# ~/nadb-run/nadb (it must be a cluster host, or have a copy there).
+set -u
+dir=${1:?usage: $0 DUMP_DIR db1 [db2 ...]}; shift
+[ $# -gt 0 ] || { echo "name at least one database"; exit 2; }
+here="$(dirname "$0")"
+BIN=${NADB_BIN:-"$here/../target/release/nadb"}
+: "${NADB_CLUSTER:?set NADB_CLUSTER (see scripts/hosts-cluster.sh)}"
+LOAD=${NADB_LOAD_HOST:-}
+on_load() { if [ -n "$LOAD" ]; then ssh -o BatchMode=yes "$LOAD" "$1"; else bash -c "$1"; fi; }
+for db in "$@"; do on_load "test -r $dir/$db.sql" || { echo "missing $dir/$db.sql"; exit 2; }; done
+RBIN=$BIN; [ -n "$LOAD" ] && RBIN='~/nadb-run/nadb'
+
+"$here/hosts-cluster.sh" wipe && "$here/hosts-cluster.sh" deploy && "$here/hosts-cluster.sh" start || exit 1
+for _ in $(seq 60); do
+  "$BIN" status 2>/dev/null | grep -q '"role":"peacekeeper"' && break
+  sleep 1
+done
+total=$(date +%s)
+for db in "$@"; do
+  t=$(date +%s)
+  on_load "NADB_CLUSTER='$NADB_CLUSTER' $RBIN restore $dir/$db.sql --db $db > $dir/restore-$db.txt 2>&1"
+  rc=$?
+  echo "$db: $(on_load "grep -E 'tables restored' $dir/restore-$db.txt | tail -1") ($(( $(date +%s) - t )) s, exit $rc)"
+  [ $rc -eq 0 ] || { echo "stopping: $db is not at parity (see $dir/restore-$db.txt)"; exit 1; }
+done
+echo "all loaded in $(( $(date +%s) - total )) s"

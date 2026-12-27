@@ -44,4 +44,5 @@ try "leader durable = commit (not instant)" "            self.instant_commit
             self.durable_known" "            self.commit
         } else {
             self.durable_known" --mode chaos
+# (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)
 cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored
