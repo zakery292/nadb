@@ -39,6 +39,9 @@ pub struct Parser<'a> {
     /// A RIGHT JOIN was turned round in the FROM being read: its tables'
     /// bindings in written order, which `SELECT *` keeps.
     swapped: Option<Vec<String>>,
+    /// The bindings of the last table factor read, in written order (a
+    /// bracketed RIGHT JOIN inside it has its tables turned round).
+    factor_order: Vec<String>,
 }
 
 /// Nesting a statement may have, and how tall an expression's tree may get
@@ -69,7 +72,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new() })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -254,26 +257,28 @@ impl<'a> Parser<'a> {
     fn table_factor(&mut self) -> R<Vec<Join>> {
         let sub = self.is_kw_at(1, "SELECT") || (matches!(self.peek_at(1), Tok::Sym("(")) && self.is_kw_at(2, "SELECT"));
         if !matches!(self.peek(), Tok::Sym("(")) || sub {
-            return Ok(vec![Join { kind: JoinKind::Inner, table: self.from_ref()?, on: None, groups: Vec::new() }]);
+            let table = self.from_ref()?;
+            self.factor_order = vec![table.alias.clone().unwrap_or_else(|| table.name.clone())];
+            return Ok(vec![Join { kind: JoinKind::Inner, table, on: None, groups: Vec::new() }]);
         }
         self.bump();
         let tables = self.nested(Self::table_list)?;
         self.expect_sym(")")?;
+        // (table_list left its written order here.)
         Ok(tables)
     }
 
     /// The tables of a FROM with their joins, in written order (the first
     /// one's kind means nothing).
     fn table_list(&mut self) -> R<Vec<Join>> {
-        let bind = |j: &Join| j.table.alias.clone().unwrap_or_else(|| j.table.name.clone());
         let mut out = self.table_factor()?;
-        let mut order: Vec<String> = out.iter().map(bind).collect();
+        let mut order: Vec<String> = std::mem::take(&mut self.factor_order);
         let mut left = 0; // where the left side of the next join starts
         loop {
             let kind = if self.eat_sym(",") {
                 left = out.len();
                 out.extend(self.table_factor()?);
-                order.extend(out[left..].iter().map(bind));
+                order.append(&mut self.factor_order);
                 continue;
             } else if self.eat_kw("LEFT") {
                 self.eat_kw("OUTER");
@@ -285,7 +290,7 @@ impl<'a> Parser<'a> {
                 self.eat_kw("OUTER");
                 self.expect_kw("JOIN")?;
                 let mut r = self.table_factor()?;
-                order.extend(r.iter().map(bind));
+                order.append(&mut self.factor_order);
                 if !self.eat_kw("ON") {
                     return self.err("RIGHT JOIN needs ON here (USING with RIGHT JOIN is not supported yet)");
                 }
@@ -309,12 +314,13 @@ impl<'a> Parser<'a> {
                 JoinKind::Inner
             } else {
                 if self.swapped.is_some() {
-                    self.swapped = Some(order);
+                    self.swapped = Some(order.clone());
                 }
+                self.factor_order = order;
                 return Ok(out);
             };
             let mut right = self.table_factor()?;
-            order.extend(right.iter().map(bind));
+            order.append(&mut self.factor_order);
             let on = if self.eat_kw("ON") {
                 Some(self.expr()?)
             } else if self.eat_kw("USING") {

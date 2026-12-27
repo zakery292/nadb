@@ -24,17 +24,19 @@ struct Flags {
     fold: bool,
     multi: bool,
     dot_nl: bool,
+    /// 'u': only LF ends a line (else CR and CRLF do too, as ICU).
+    unix: bool,
 }
 
 fn flags(mode: Option<TextMode>, match_type: Option<&str>) -> Result<Flags, String> {
-    let mut f = Flags { fold: !matches!(mode, Some(TextMode::Exact { .. })), multi: false, dot_nl: false };
+    let mut f = Flags { fold: !matches!(mode, Some(TextMode::Exact { .. })), multi: false, dot_nl: false, unix: false };
     for c in match_type.unwrap_or("").chars() {
         match c {
             'c' => f.fold = false,
             'i' => f.fold = true,
             'm' => f.multi = true,
             'n' => f.dot_nl = true,
-            'u' => {}
+            'u' => f.unix = true,
             _ => return Err(format!("Incorrect arguments to regexp: match type '{}'", c)),
         }
     }
@@ -51,7 +53,7 @@ fn compile(pat: &str, f: Flags) -> Result<Regex, String> {
     if let Some(r) = CACHE.with(|c| c.borrow().get(&(pat.to_string(), f)).cloned()) {
         return Ok(r);
     }
-    let r = RegexBuilder::new(pat).case_insensitive(f.fold).multi_line(f.multi).dot_matches_new_line(f.dot_nl).size_limit(1 << 22).build().map_err(bad)?;
+    let r = RegexBuilder::new(pat).case_insensitive(f.fold).multi_line(f.multi).dot_matches_new_line(f.dot_nl).crlf(!f.unix).size_limit(1 << 22).build().map_err(bad)?;
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 64 {
@@ -78,6 +80,53 @@ fn chars_before(t: &str, b: usize) -> i128 {
     t[..b].chars().count() as i128
 }
 
+/// The `occ`th match (1-based) at or after byte `from`, matched in the
+/// whole text so `^` still means its start (review of 005f001: matching a
+/// slice made `^b` match 'ab' from position 2).
+fn nth_at<'t>(re: &Regex, t: &'t str, from: usize, occ: usize) -> Option<regex::Captures<'t>> {
+    let mut at = from;
+    for k in 1..=occ {
+        let c = re.captures_at(t, at)?;
+        if k == occ {
+            return Some(c);
+        }
+        let m = c.get(0).unwrap();
+        at = if m.end() > m.start() { m.end() } else { t[m.end()..].chars().next().map_or(t.len() + 1, |ch| m.end() + ch.len_utf8()) };
+        if at > t.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// ICU's replacement text in the regex crate's: `$n` is group n (`$1a` is
+/// group 1 then 'a'), `\x` is x as it is (so `\$` is a dollar sign).
+fn icu_replacement(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len() + 8);
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.next() {
+                Some('$') => out.push_str("$$"),
+                Some(x) => out.push(x),
+                None => out.push('\\'),
+            },
+            '$' if it.peek().is_some_and(|d| d.is_ascii_digit()) => {
+                out.push_str("${");
+                while let Some(d) = it.peek().copied().filter(|d| d.is_ascii_digit()) {
+                    out.push(d);
+                    it.next();
+                }
+                out.push('}');
+            }
+            '$' if it.peek() == Some(&'{') => out.push('$'),
+            '$' => out.push_str("$$"),
+            x => out.push(x),
+        }
+    }
+    out
+}
+
 /// One REGEXP function. `a` holds its evaluated arguments; `mode` the
 /// collation of subject and pattern together.
 pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, String> {
@@ -89,7 +138,15 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
             Ok(())
         }
     };
-    // Optional arguments given as NULL make the result NULL, as MySQL.
+    // The argument count first (REGEXP_LIKE(NULL) is 1582, not NULL);
+    // then a NULL argument makes the result NULL, as MySQL.
+    let (min, max) = match name {
+        "regexp_like" => (2, 3),
+        "regexp_instr" => (2, 6),
+        "regexp_substr" => (2, 5),
+        _ => (3, 6),
+    };
+    need(min, max)?;
     if a.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -110,8 +167,8 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
                 return Err("Incorrect arguments to regexp_instr: return_option must be 1 or 0.".into());
             }
             let Some(from) = byte_at(&t, pos)? else { return Ok(Value::Int(0)) };
-            let hit = re.find_iter(&t[from..]).nth((occ - 1) as usize).map(|m| if ret == 1 { m.end() } else { m.start() });
-            Ok(Value::Int(hit.map_or(0, |b| (chars_before(&t, from + b) + 1) as i64)))
+            let hit = nth_at(&re, &t, from, occ as usize).map(|c| c.get(0).unwrap()).map(|m| if ret == 1 { m.end() } else { m.start() });
+            Ok(Value::Int(hit.map_or(0, |b| (chars_before(&t, b) + 1) as i64)))
         }
         "regexp_substr" => {
             need(2, 5)?;
@@ -119,32 +176,42 @@ pub fn call(name: &str, a: &[Value], mode: Option<TextMode>) -> Result<Value, St
             let re = compile(&text(1), f)?;
             let (pos, occ) = (int(2, 1), int(3, 1).max(1));
             let Some(from) = byte_at(&t, pos)? else { return Ok(Value::Null) };
-            let hit = re.find_iter(&t[from..]).nth((occ - 1) as usize).map(|m| m.as_str().to_string());
+            let hit = nth_at(&re, &t, from, occ as usize).map(|c| c.get(0).unwrap().as_str().to_string());
             Ok(hit.map_or(Value::Null, Value::Text))
         }
         "regexp_replace" => {
             need(3, 6)?;
             let (t, f) = (text(0), flags(mode, a.get(5).and_then(|v| v.to_text()).as_deref())?);
             let re = compile(&text(1), f)?;
-            let rep = text(2);
+            let rep = icu_replacement(&text(2));
+            // 0: every match; a negative occurrence is the first (as MySQL).
             let (pos, occ) = (int(3, 1), int(4, 0));
+            if pos < 1 {
+                return Err("Incorrect parameters in the call to native function 'regexp_replace'".into());
+            }
             let Some(from) = byte_at(&t, pos)? else { return Ok(Value::Text(t)) };
-            let (head, tail) = t.split_at(from);
-            let out = if occ <= 0 {
-                re.replace_all(tail, rep.as_str()).into_owned()
-            } else {
-                match re.captures_iter(tail).nth((occ - 1) as usize) {
-                    Some(c) => {
-                        let m = c.get(0).unwrap();
-                        let mut s = tail[..m.start()].to_string();
-                        c.expand(&rep, &mut s);
-                        s.push_str(&tail[m.end()..]);
-                        s
-                    }
-                    None => tail.to_string(),
+            let (mut out, mut done) = (t[..from].to_string(), from);
+            let mut k = 0;
+            let mut at = from;
+            while at <= t.len() {
+                let Some(c) = re.captures_at(&t, at) else { break };
+                let m = c.get(0).unwrap();
+                k += 1;
+                if occ <= 0 && occ != 0 && k > 1 {
+                    break;
                 }
-            };
-            Ok(Value::Text(format!("{}{}", head, out)))
+                if occ == 0 || k == occ.max(1) as usize {
+                    out.push_str(&t[done..m.start()]);
+                    c.expand(&rep, &mut out);
+                    done = m.end();
+                    if occ != 0 {
+                        break;
+                    }
+                }
+                at = if m.end() > m.start() { m.end() } else { t[m.end()..].chars().next().map_or(t.len() + 1, |ch| m.end() + ch.len_utf8()) };
+            }
+            out.push_str(&t[done..]);
+            Ok(Value::Text(out))
         }
         _ => Err(format!("function {}() is not supported yet", name)),
     }
@@ -190,6 +257,22 @@ mod tests {
         assert_eq!(c("regexp_replace", &[t("aXbX"), t("x"), t("-"), i(3)]), t("aXb-"));
         // What `regex` lacks is an error, not a wrong answer.
         assert!(call("regexp_like", &[t("aa"), t("(a)\\1")], None).unwrap_err().starts_with("Illegal argument"));
+        // Review of 005f001, against MySQL 8.0.45.
+        assert_eq!(c("regexp_like", &[t("a\rb"), t("^b"), t("m")]), i(1));
+        assert_eq!(c("regexp_like", &[t("a\rb"), t("^b"), t("mu")]), i(0));
+        assert_eq!(c("regexp_replace", &[t("ab12cd"), t("([0-9]+)"), t("[\\1]")]), t("ab[1]cd"));
+        assert_eq!(c("regexp_replace", &[t("ab12cd"), t("([0-9]+)"), t("[$1]")]), t("ab[12]cd"));
+        assert_eq!(c("regexp_replace", &[t("ab12cd"), t("([0-9]+)"), t("$1a\\$")]), t("ab12a$cd"));
+        assert_eq!(c("regexp_replace", &[t("a1b2c3"), t("[0-9]"), t("X"), i(1), i(-1)]), t("aXb2c3"));
+        assert_eq!(c("regexp_replace", &[t("a1b2c3"), t("[0-9]"), t("X"), i(1), i(0)]), t("aXbXcX"));
+        assert_eq!(c("regexp_replace", &[t("a1b2c3"), t("[0-9]"), t("X"), i(3), i(2)]), t("a1b2cX"));
+        assert_eq!(c("regexp_substr", &[t("ab"), t("^b"), i(2)]), Value::Null);
+        assert_eq!(c("regexp_replace", &[t("ab"), t("^b"), t("X"), i(2)]), t("ab"));
+        assert_eq!(c("regexp_instr", &[t("ab"), t("b"), i(2)]), i(2));
+        assert_eq!(c("regexp_replace", &[t("abc"), t("x*"), t("-")]), t("-a-b-c-"));
+        assert!(call("regexp_like", &[Value::Null], None).unwrap_err().contains("parameter count"));
+        assert!(call("regexp_replace", &[Value::Null], None).unwrap_err().contains("parameter count"));
+        assert!(call("regexp_replace", &[t("a1"), t("[0-9]"), t("X"), i(0)], None).unwrap_err().starts_with("Incorrect parameters"));
         assert!(call("regexp_like", &[t("a"), t("a(?=b)")], None).is_err());
         assert!(call("regexp_like", &[t("a"), t("a"), t("z")], None).is_err());
         assert!(call("regexp_instr", &[t("a"), t("a"), i(0)], None).is_err());

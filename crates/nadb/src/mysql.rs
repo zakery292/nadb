@@ -771,6 +771,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("a path expression is not a path to a cell", 3165, "42000"),
         ("incorrect type for argument", 3064, "HY000"),
         ("incorrect parameter count in the call to native function", 1582, "42000"),
+        ("incorrect parameters in the call to native function", 1583, "42000"),
         ("unknown collation: '", 1273, "HY000"),
         ("value is out of range in '", 1690, "22003"),
         ("value found during parsing", 1367, "22007"),

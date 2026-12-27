@@ -1410,6 +1410,11 @@ mod tests {
         // After a comma, only the last table is its left side.
         assert_eq!(r("SELECT COUNT(*) FROM c, a RIGHT JOIN b ON a.id = b.aid"), vec!["4"]);
         assert!(crate::parse_script("SELECT * FROM a RIGHT JOIN b USING (id)").is_err());
+        // In brackets too (review of 005f001: b's columns came first).
+        assert_eq!(r("SELECT * FROM (a RIGHT JOIN b ON a.id = b.aid) ORDER BY b.id"), vec!["1,a1,10,1", "NULL,NULL,11,3"]);
+        assert_eq!(r("SELECT * FROM (a RIGHT JOIN b ON a.id = b.aid) JOIN c ON c.id = b.id ORDER BY b.id"), vec!["1,a1,10,1,10"]);
+        assert_eq!(r("SELECT * FROM (a RIGHT JOIN b ON a.id = b.aid) RIGHT JOIN c ON c.id = b.id ORDER BY c.id"), vec!["1,a1,10,1,10", "NULL,NULL,NULL,NULL,12"]);
+        assert_eq!(r("SELECT * FROM c JOIN (a RIGHT JOIN b ON a.id = b.aid) ON c.id = b.id"), vec!["10,1,a1,10,1"]);
     }
 
     /// ROADMAP M3.3: REGEXP / RLIKE / NOT REGEXP and the REGEXP_ functions in SQL.
