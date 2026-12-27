@@ -29,6 +29,7 @@ mod snapshot;
 mod sysinfo;
 mod wal;
 mod limits;
+mod locks;
 mod prio;
 mod answer;
 #[cfg(feature = "alloc-trace")]
@@ -496,11 +497,17 @@ pub struct SqlConn {
     pub who: String,
     /// The node whose MySQL port this serves (`via:<node>` on each frame).
     pub via: Option<nadb_core::NodeId>,
+    /// Named locks are held over this connection: it is not replaced by
+    /// another when it is lost, but `dropped` (locks.rs).
+    pub pinned: bool,
+    pub dropped: bool,
 }
+
+pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection held (GET_LOCK) are gone, and so is the connection";
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new(), via: None }
+        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new(), via: None, pinned: false, dropped: false }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -563,6 +570,41 @@ impl SqlConn {
     /// Run one statement on the Peacekeeper. Retries only when the statement
     /// certainly did not run (sent to a node that is not the Peacekeeper).
     pub fn run(&mut self, db: &str, text: &str) -> String {
+        self.ask(|c| c.once(db, text))
+    }
+
+    /// Is the connection that holds named locks gone? Looked at before a
+    /// statement that is answered without the Peacekeeper.
+    pub fn lost_locks(&mut self) -> bool {
+        if self.pinned {
+            let gone = self.conn.as_ref().is_none_or(|(s, _)| {
+                let _ = s.set_nonblocking(true);
+                let r = s.peek(&mut [0u8]);
+                let _ = s.set_nonblocking(false);
+                !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            });
+            if gone {
+                (self.conn, self.pinned, self.dropped) = (None, false, true);
+            }
+        }
+        self.dropped
+    }
+
+    /// One request of a line (not SQL), on the same connection as the
+    /// statements.
+    pub fn line(&mut self, line: &str) -> String {
+        self.ask(|c| {
+            let (w, r) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+            w.write_all(format!("{}\n", line).as_bytes())?;
+            let mut l = String::new();
+            if r.read_line(&mut l)? == 0 {
+                return Err(std::io::Error::other("connection closed"));
+            }
+            Ok(l.trim().to_string())
+        })
+    }
+
+    fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
         for attempt in 0..40 {
             if self.conn.is_none() {
                 self.connect(None);
@@ -571,7 +613,13 @@ impl SqlConn {
                     continue;
                 }
             }
-            match self.once(db, text) {
+            let answer = send(self);
+            let lost = answer.as_ref().map_or(true, |r| field(r, "error") == Some("not_leader"));
+            if self.pinned && lost {
+                (self.conn, self.pinned, self.dropped) = (None, false, true);
+                return format!("{{\"ok\":false,\"error\":\"locks_lost\",\"detail\":\"{}\"}}", LOCKS_LOST);
+            }
+            match answer {
                 Ok(r) if field(&r, "error") == Some("not_leader") => {
                     let hint = field(&r, "leader").filter(|l| *l != "null").map(String::from);
                     self.conn = None;

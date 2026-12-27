@@ -57,7 +57,7 @@ by counting what the reference application's code uses.
 | ✅ M2.1 | JSON: `->`, `->>`, `JSON_EXTRACT`, `JSON_UNQUOTE`, `JSON_SET`, `JSON_CONTAINS`, `JSON_LENGTH`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_ARRAYAGG` (the most used gap) |
 | ✅ M2.2 | `UPDATE ... JOIN`, `DELETE ... JOIN` |
 | ⬜ M2.3 | Window functions |
-| ⬜ M2.4 | `GET_LOCK` / `RELEASE_LOCK` |
+| ✅ M2.4 | `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `IS_FREE_LOCK`, `IS_USED_LOCK`, `DO`: 30 steps with three connections answered as MySQL | 10 |
 | ⬜ M2.5 | Views |
 | ⬜ M2.6 | `SELECT ... FOR UPDATE`: accepted, and conflicts are found at COMMIT. Check that it is enough for the places that use it; `SKIP LOCKED` skips nothing |
 

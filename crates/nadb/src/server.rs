@@ -191,8 +191,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        let (shared, me_id) = (shared_catalog.clone(), me.id);
-        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared, me_id)).unwrap();
+        let (shared, me_id, keep) = (shared_catalog.clone(), me.id, keep.clone());
+        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared, me_id, keep)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
@@ -1695,6 +1695,32 @@ const MAX_CLIENTS: usize = 4000;
 
 const NO_ROOM: &[u8] = b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"the server cannot start another thread now; try again\"}\n";
 
+/// Gives a connection's named locks back when it ends.
+struct EndLocks<'a>(&'a crate::locks::Locks, u64);
+impl Drop for EndLocks<'_> {
+    fn drop(&mut self) {
+        self.0.end(self.1);
+    }
+}
+
+/// `LOCK <get|release|all|free|used> <name in hex, or -> <ms to wait> <id>`,
+/// from a MySQL port (mysql.rs), answered on the connection's own thread.
+fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut u64, keep: &Keepalive) -> String {
+    let p: Vec<&str> = rest.split_whitespace().collect();
+    let [op, name, ms, id] = p[..] else { return "{\"ok\":false,\"error\":\"syntax\"}".into() };
+    let term = || keep.leader_term.load(Ordering::Relaxed);
+    let wait = Duration::from_millis(ms.parse::<u64>().unwrap_or(0).min(5000));
+    match locks.run(op, name, wait, conn, id.parse().unwrap_or(0), *since, &term) {
+        crate::locks::Got::Value(v) => {
+            let held = locks.holds(conn);
+            *since = if held == 0 { 0 } else if *since == 0 { term() } else { *since };
+            format!("{{\"ok\":true,\"value\":{},\"held\":{}}}", v.map_or("null".into(), |v| v.to_string()), held)
+        }
+        crate::locks::Got::Deadlock => "{\"ok\":false,\"error\":\"lock_deadlock\"}".into(),
+        crate::locks::Got::NotLeader => "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into(),
+    }
+}
+
 struct ClientSlot;
 impl Drop for ClientSlot {
     fn drop(&mut self) {
@@ -1702,7 +1728,8 @@ impl Drop for ClientSlot {
     }
 }
 
-fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId) {
+fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>) {
+    let locks = Arc::new(crate::locks::Locks::default());
     for mut stream in l.incoming().flatten() {
         if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
             CLIENTS.fetch_sub(1, Ordering::AcqRel);
@@ -1711,6 +1738,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
         }
         let ev = ev.clone();
         let shared = shared.clone();
+        let (keep, locks) = (keep.clone(), locks.clone());
+        crate::locks::keepalive(&stream);
         let slot = ClientSlot;
         let spare = stream.try_clone();
         let started = crate::limits::thread("client", crate::STACK, move || {
@@ -1733,6 +1762,9 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let conn = CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _locks = EndLocks(&locks, conn);
+            // The term its named locks were given in (0: it holds none).
+            let mut since = 0;
             'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -1754,7 +1786,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                 }
                 let (tx_reply, rx) = crate::answer::channel();
                 // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
-                let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("SQL ") {
+                let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
+                    let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
+                    (None, Duration::from_secs(10))
+                } else if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
                     let n: usize = match it.next().and_then(|n| n.parse().ok()) {
                         Some(n) if n <= 64 << 20 => n,
@@ -1790,13 +1825,19 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     if std::io::Read::read_exact(&mut r, &mut body).is_err() {
                         return;
                     }
+                    // (Its locks ended with the term they were given in, also if
+                    // this node leads again.)
+                    if since != 0 && since != keep.leader_term.load(Ordering::Relaxed) {
+                        let _ = r.get_ref().write_all(b"{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}\n");
+                        break;
+                    }
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
                         Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
-                    (Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }, SQL_WAIT)
+                    (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), SQL_WAIT)
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -1810,7 +1851,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     // answer; a whole table can take minutes. Anything else
                     // answers within a loop turn or two.
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
-                    (Ev::Client { line: l, reply: tx_reply }, Duration::from_secs(if slow { 1800 } else { 10 }))
+                    (Some(Ev::Client { line: l, reply: tx_reply }), Duration::from_secs(if slow { 1800 } else { 10 }))
                 };
                 // (Started before the first request is handed over: if it cannot
                 // start, nothing has been done that the client is not told of.)
@@ -1846,7 +1887,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         }
                     }
                 }
-                if ev.send(ev_msg).is_err() {
+                if ev_msg.is_some_and(|m| ev.send(m).is_err()) {
                     break;
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

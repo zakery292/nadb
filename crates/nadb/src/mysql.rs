@@ -793,6 +793,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         "syntax" => (1064, "42000"),
         "busy" => (1040, "08004"),
         "conflict" | "transaction_lost" => (1213, "40001"),
+        "locks_lost" => (1053, "08S01"),
         "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
         _ if d.contains("duplicate entry") => (1062, "23000"),
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
@@ -998,6 +999,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
         let spawned = crate::limits::thread("mysql-conn", crate::STACK, move || {
                 let _open = Open;
                 crate::prio::background();
+                crate::locks::keepalive(&s);
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                 let Ok(w) = s.try_clone() else { return };
@@ -1058,6 +1060,117 @@ impl Conn {
         }
         self.vars_held = Default::default();
         self.vars_held.add(n)
+    }
+
+    /// The value of an expression that reads no table.
+    fn value_of(&self, text: &str) -> Result<nadb_sql::value::Value, String> {
+        match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
+            Ok(nadb_sql::ast::Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
+                nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &self.session()).map(|r| r.rows[0][0].clone())
+            }
+            _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
+        }
+    }
+
+    /// `sql` with its calls of the lock functions (GET_LOCK ...) made, and
+    /// their values in their place. They run once, before the statement.
+    fn with_locks(&mut self, sql: &str) -> Result<Option<String>, (u16, &'static str, String)> {
+        use nadb_sql::lexer::Tok;
+        const CALLS: [(&str, &str); 5] = [("GET_LOCK", "get"), ("RELEASE_LOCK", "release"), ("RELEASE_ALL_LOCKS", "all"), ("IS_FREE_LOCK", "free"), ("IS_USED_LOCK", "used")];
+        if !contains_ci(sql, "_LOCK") {
+            return Ok(None);
+        }
+        let Ok(toks) = nadb_sql::lexer::tokenize(sql) else { return Ok(None) };
+        let word = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case(x));
+        let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
+        let (mut out, mut at, mut i, mut depth) = (String::new(), 0, 0, 0i32);
+        while i < toks.len() {
+            let Some((name, op)) = CALLS.into_iter().find(|c| word(i, c.0) && sym(i + 1, "(")) else {
+                depth += i32::from(sym(i, "(")) - i32::from(sym(i, ")"));
+                i += 1;
+                continue;
+            };
+            // Its arguments, up to the bracket that ends them.
+            let (mut j, mut d, mut from, mut args) = (i + 2, 0, i + 2, Vec::new());
+            loop {
+                if d == 0 && (sym(j, ",") || sym(j, ")")) {
+                    if j > from {
+                        args.push(&sql[toks[from].start..toks[j - 1].end]);
+                    }
+                    from = j + 1;
+                    if sym(j, ")") {
+                        break;
+                    }
+                }
+                d += i32::from(sym(j, "(")) - i32::from(sym(j, ")"));
+                j += 1;
+                if j >= toks.len() {
+                    return Ok(None); // (The parser says what is wrong.)
+                }
+            }
+            if args.len() != match op { "get" => 2, "all" => 0, _ => 1 } {
+                return Err((1582, "42000", format!("Incorrect parameter count in the call to native function '{}'", name)));
+            }
+            let mut vals = Vec::new();
+            for a in args {
+                vals.push(self.value_of(a).map_err(|e| (1235, "42000", format!("{}: {}", name, e)))?);
+            }
+            let v = self.lock(op, vals.first().and_then(|v| v.to_text()), vals.get(1).and_then(|v| v.as_f64()))?;
+            // (A selected call keeps its text as the column's title.)
+            let item = depth == 0 && word(0, "SELECT") && (i == 1 || sym(i - 1, ",")) && !(0..i).any(|k| word(k, "FROM"));
+            let last = matches!(toks.get(j + 1).map(|t| &t.tok), None | Some(Tok::End | Tok::Sym("," | ";"))) || word(j + 1, "FROM");
+            out.push_str(&sql[at..toks[i].start]);
+            out.push_str(&v);
+            if item && last {
+                out.push_str(&format!(" AS `{}`", sql[toks[i].start..toks[j].end].replace('`', "``")));
+            }
+            at = toks[j].end;
+            i = j + 1;
+        }
+        Ok((at > 0).then(|| out + &sql[at..]))
+    }
+
+    /// One lock function: its value as a literal.
+    fn lock(&mut self, op: &str, name: Option<String>, secs: Option<f64>) -> Result<String, (u16, &'static str, String)> {
+        let name = name.unwrap_or_default().to_lowercase();
+        if name.chars().count() > 64 {
+            return Err((4163, "42000", format!("User-level lock name '{}' should not exceed 64 characters.", name)));
+        }
+        if op != "all" && name.is_empty() {
+            return Err((3057, "42000", format!("Incorrect user-level lock name '{}'.", name)));
+        }
+        let hex: String = if op == "all" { "-".into() } else { name.bytes().map(|b| format!("{:02x}", b)).collect() };
+        // A negative time waits without an end. In steps of a second, to
+        // notice a client that went away.
+        let secs = secs.unwrap_or(0.0);
+        let end = (secs >= 0.0).then(|| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.round().min(1e8)));
+        loop {
+            let left = end.map_or(1000, |e| e.saturating_duration_since(std::time::Instant::now()).as_millis().min(1000));
+            let ans = self.sql.line(&format!("LOCK {} {} {} {}", op, hex, left, self.id));
+            let f = |k: &str| crate::field(&ans, k);
+            if f("ok") != Some("true") {
+                return Err(match f("error") {
+                    Some("lock_deadlock") => (3058, "HY000", "Deadlock found when trying to get user-level lock; try rolling back transaction/releasing locks and restarting lock acquisition.".into()),
+                    e => {
+                        let (c, s) = error_code(e.unwrap_or(""), f("detail").unwrap_or(""));
+                        (c, s, f("detail").or(e).unwrap_or("no answer").to_string())
+                    }
+                });
+            }
+            self.sql.pinned = f("held") != Some("0");
+            let v = f("value").unwrap_or("null").to_string();
+            if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
+                return Ok(v);
+            }
+            let s = self.io.r.get_ref();
+            let _ = s.set_nonblocking(true);
+            let gone = matches!(s.peek(&mut [0u8]), Ok(0));
+            let _ = s.set_nonblocking(false);
+            if gone {
+                self.closing = true;
+                return Err((1317, "70100", "Query execution was interrupted".into()));
+            }
+        }
     }
 
     fn session(&self) -> nadb_sql::exec::Session {
@@ -1628,6 +1741,9 @@ impl Conn {
                         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
                         let _ = self.sql.run(&db, "ROLLBACK");
                     }
+                    if self.sql.pinned {
+                        let _ = self.lock("all", None, None);
+                    }
                     self.sql.tx = None;
                     self.sql.nofk = false;
                     self.in_tx = false;
@@ -1764,6 +1880,8 @@ impl Conn {
                 other => self.err(1047, "08S01", &format!("command 0x{:02x} is not supported", other)),
             }
             self.io.flush()?;
+            // (Its locks are gone with the Peacekeeper that gave them.)
+            self.closing |= self.sql.dropped;
             if self.closing {
                 return Ok(());
             }
@@ -1846,6 +1964,38 @@ impl Conn {
         }
         let with_vars = if acct.is_some() { None } else { put_vars(sql, &self.vars) };
         let sql = with_vars.as_deref().unwrap_or(sql);
+        if self.sql.lost_locks() {
+            self.err(1053, "08S01", crate::LOCKS_LOST);
+            return false;
+        }
+        let with_locks = match self.with_locks(sql) {
+            Ok(s) => s,
+            Err((code, state, msg)) => {
+                self.err(code, state, &msg);
+                return false;
+            }
+        };
+        let sql = with_locks.as_deref().unwrap_or(sql);
+        // DO: a SELECT whose answer is not sent.
+        if let Some(rest) = sql.trim_start().get(..3).filter(|w| w[..2].eq_ignore_ascii_case("DO") && w.ends_with(char::is_whitespace)).map(|_| &sql.trim_start()[3..]) {
+            let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+            let text = format!("SELECT {}", rest);
+            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)) {
+                if let Err((code, msg)) = self.check_stmt(&st) {
+                    self.err(code, "42000", &msg);
+                    return false;
+                }
+            }
+            let ans = self.sql.run(&db, &text);
+            if crate::field(&ans, "ok") == Some("true") {
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            let (kind, detail) = (crate::field(&ans, "error").unwrap_or(""), crate::field(&ans, "detail").unwrap_or(""));
+            let (code, state) = error_code(kind, detail);
+            self.err(code, state, detail);
+            return false;
+        }
         if let Some(st) = acct {
             self.open_checked = None; // it may create the first account
             return self.account_stmt(st, more);
@@ -1899,13 +2049,7 @@ impl Conn {
                 let mut set = Vec::new();
                 for (name, text) in var_sets(sql) {
                     let text = put_vars(&text, &self.vars).unwrap_or(text);
-                    let local = match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
-                        Ok(Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
-                            let s = self.session();
-                            nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &s).map(|r| r.rows[0][0].clone())
-                        }
-                        _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
-                    };
+                    let local = self.value_of(&text);
                     match local {
                         Ok(v) => set.push((name, nadb_sql::query::literal_text(&v))),
                         // (A dump saves settings nadb may not have.)

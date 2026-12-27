@@ -88,6 +88,18 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits
 with unknown outcome): the total was exact both times.
 
+## Named locks
+
+`GET_LOCK` and its kin are kept in the Peacekeeper's memory and belong to the
+connection, as in MySQL: names without case, taken several times, waited for
+(a circle of waiters is 3058), given back when the connection ends. The calls
+in a statement are made once, before it runs, so their arguments cannot name
+columns. When the Peacekeeper changes, the locks are gone: a connection that
+held one gets 1053 at its next statement and is closed, and the new
+Peacekeeper gives the lock to the next who asks (measured: 0.5 to 0.8 s after
+a kill). As with any lock that is not checked at the write itself, the old
+holder may still be at work outside the database for that moment.
+
 ## Accounts
 
 `crates/nadb/src/auth.rs`. `CREATE USER [IF NOT EXISTS] 'u'[@'h'] IDENTIFIED
