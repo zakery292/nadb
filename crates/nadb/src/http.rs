@@ -14,7 +14,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,14 +76,14 @@ fn handle(stream: TcpStream, ev: &SyncSender<Ev>, ui: Option<&Path>) -> std::io:
         p if p.starts_with("/api/") => return respond(&mut w, 404, "application/json", br#"{"ok":false,"error":"no such endpoint"}"#),
         p => return static_file(&mut w, ui, p),
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crate::answer::channel();
     let t0 = Instant::now();
     if ev.send(Ev::Client { line, reply: tx }).is_err() {
         return respond(&mut w, 503, "application/json", br#"{"ok":false,"error":"node is shutting down"}"#);
     }
     // Counts run on their own thread over a frozen view: a big table may take minutes.
     match rx.recv_timeout(Duration::from_secs(600)) {
-        Ok(body) => respond(&mut w, 200, "application/json", with_ms(&body, t0.elapsed().as_millis()).as_bytes()),
+        Ok(body) => respond(&mut w, 200, "application/json", with_ms(body.as_str(), t0.elapsed().as_millis()).as_bytes()),
         Err(_) => respond(&mut w, 504, "application/json", br#"{"ok":false,"error":"timeout"}"#),
     }
 }

@@ -36,7 +36,7 @@ pub(crate) enum Ev {
     /// `at`: when the listener read it off the wire (to measure how long
     /// it waits for the loop).
     Peer { from: NodeId, msg: Message, at: Instant },
-    Client { line: String, reply: mpsc::Sender<String> },
+    Client { line: String, reply: crate::answer::Reply },
     Flushed { seq: u64 },
     Store(Done),
     /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
@@ -44,7 +44,7 @@ pub(crate) enum Ev {
     /// catalog generation `.0` (doc 08 §4b); the loop uses them only if the
     /// catalog has not changed since.
     /// `tx`: the transaction it belongs to (`SQL <n> <db> tx:<id>`), if any.
-    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: mpsc::Sender<String>, tx: SqlOpts },
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: crate::answer::Reply, tx: SqlOpts },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
     SnapshotReq { tx: SyncSender<Vec<u8>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
@@ -224,10 +224,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Event loop.
-    let mut pending: BTreeMap<u64, mpsc::Sender<String>> = BTreeMap::new();
+    let mut pending: BTreeMap<u64, crate::answer::Reply> = BTreeMap::new();
     let mut next_req: u64 = 1;
     #[allow(clippy::type_complexity)]
-    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, mpsc::Sender<String>, SqlOpts)> = std::collections::VecDeque::new();
+    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)> = std::collections::VecDeque::new();
     // Open transactions on this Peacekeeper (doc 10): their writes and the
     // shared state their writes read, checked again at COMMIT.
     let mut txs: HashMap<u64, Tx> = HashMap::new();
@@ -245,7 +245,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
-    let mut sql_inflight: std::collections::VecDeque<(u64, String, mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
     let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
     // Committed entries a follower has yet to apply: applied in 5 ms slices
     // between other work, not all in the turn they commit in (a full
@@ -257,7 +257,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Answers decided against the overlay with nothing of their own to write
     // (an error, an INSERT IGNORE that skipped every row): held until the
     // statement they read (by req) is confirmed, since it might never commit.
-    let mut deferred: std::collections::VecDeque<(u64, mpsc::Sender<String>, String)> = std::collections::VecDeque::new();
+    let mut deferred: std::collections::VecDeque<(u64, crate::answer::Reply, String)> = std::collections::VecDeque::new();
     let mut sql_running: Option<Running> = None;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -850,7 +850,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // Read an unconfirmed statement: hold the answer until it is confirmed.
                 let depends_on = if overlay.is_empty() { None } else { sql_inflight.back().map(|f| f.0) };
-                let answer = |reply: &mpsc::Sender<String>, text: String, deferred: &mut std::collections::VecDeque<(u64, mpsc::Sender<String>, String)>| match depends_on {
+                let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>| match depends_on {
                     Some(req) => deferred.push_back((req, reply.clone(), text)),
                     None => {
                         let _ = reply.send(text);
@@ -1337,21 +1337,23 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
 /// 37-73 ms per GET (the read itself 2 ms), and six such GETs at once on
 /// one CPU stretched turns to 0.9 s (review of f1afac6). What `make` owns
 /// is already copied out of the store, so it needs nothing from the loop.
-fn off_loop(bytes: usize, reply: mpsc::Sender<String>, make: impl FnOnce() -> String + Send + 'static) {
+fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> String + Send + 'static) {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, OnceLock};
-    type Work = (usize, mpsc::Sender<String>, Box<dyn FnOnce() -> String + Send>);
+    type Work = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);
     // A fixed pool of 4 (review of 4a6d60b: one thread per answer had no
     // cap), and at most 256 MiB of answers waiting for it; past that a
     // large read is refused as busy (retryable) rather than held in memory.
     static POOL: OnceLock<Mutex<mpsc::Sender<Work>>> = OnceLock::new();
     static WAITING: AtomicUsize = AtomicUsize::new(0);
-    const MAX_WAITING: usize = 256 << 20;
+    const MAX_WAITING: usize = crate::answer::BUDGET;
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
         return;
     }
-    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > MAX_WAITING {
+    // Inputs waiting to be formatted plus answers not yet written (answer.rs)
+    // share one budget.
+    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > MAX_WAITING || !crate::answer::room(WAITING.load(Ordering::Acquire)) {
         WAITING.fetch_sub(bytes, Ordering::AcqRel);
         let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers being built; try again\"}".into());
         return;
@@ -1366,8 +1368,9 @@ fn off_loop(bytes: usize, reply: mpsc::Sender<String>, make: impl FnOnce() -> St
                 loop {
                     let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok((n, reply, make)) = next else { return };
-                    let _ = reply.send(make());
+                    let text = make();
                     WAITING.fetch_sub(n, Ordering::AcqRel);
+                    let _ = reply.send(text);
                 }
             });
         }
@@ -1487,7 +1490,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             // Requests are pipelined: this thread reads (and prepares) the next
             // request while a writer thread waits for earlier answers and
             // writes them back in request order. At most 16 outstanding.
-            let mut writer: Option<(mpsc::SyncSender<(mpsc::Receiver<String>, Duration)>, thread::JoinHandle<()>)> = None;
+            let mut writer: Option<(mpsc::SyncSender<(mpsc::Receiver<crate::answer::Answer>, Duration)>, thread::JoinHandle<()>)> = None;
             // Answers owed on this connection. A non-SQL request (COUNT,
             // STATUS, GET, ...) waits until it is zero, so it sees every
             // statement sent before it on the connection.
@@ -1511,7 +1514,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     let _ = stream_frames(&mut w, rx);
                     return;
                 }
-                let (tx_reply, rx) = mpsc::channel();
+                let (tx_reply, rx) = crate::answer::channel();
                 // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
                 let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
@@ -1558,7 +1561,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     break;
                 }
                 if writer.is_none() {
-                    let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<String>, Duration)>(16);
+                    let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<crate::answer::Answer>, Duration)>(16);
                     let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
                         Ok(s) => s,
                         Err(_) => return,
@@ -1849,7 +1852,7 @@ fn reads_json(store: &Store) -> String {
 
 /// The statements these answers were decided against may not have
 /// committed. Nothing of theirs was written, so they can simply run again.
-fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, mpsc::Sender<String>, String)>) {
+fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>) {
     for (_, reply, _) in deferred.drain(..) {
         let _ = reply.send("{\"ok\":false,\"error\":\"retry\",\"detail\":\"decided against an earlier statement that was not confirmed; nothing was written, run it again\"}".into());
     }
@@ -1860,7 +1863,7 @@ fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, mpsc::Sender<St
 /// flight: only an INSERT, only while every unapplied log entry is one of
 /// them (their batches are in the overlay, so nothing is unseen), and at
 /// most 8 at a time. A statement that changes the catalog waits for all.
-fn sql_may_start(node: &Node, store: &Store, overlay: &std::collections::VecDeque<(u64, Batch)>, inflight: &std::collections::VecDeque<(u64, String, mpsc::Sender<String>)>, next: Option<&Stmt>, have_catalog: bool) -> bool {
+fn sql_may_start(node: &Node, store: &Store, overlay: &std::collections::VecDeque<(u64, Batch)>, inflight: &std::collections::VecDeque<(u64, String, crate::answer::Reply)>, next: Option<&Stmt>, have_catalog: bool) -> bool {
     let all_applied = node.applied_index() == node.last_index() && store.applied() == node.last_index();
     if overlay.is_empty() {
         // Statements still waiting only for their confirmation are applied already.
@@ -1964,7 +1967,7 @@ struct Running {
     batch: Batch,
     out: exec::Outcome,
     ctx: Ctx,
-    reply: mpsc::Sender<String>,
+    reply: crate::answer::Reply,
     tx: Option<u64>,
     nofk: bool,
 }
