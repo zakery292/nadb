@@ -518,10 +518,15 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Client { line, reply }) => {
                 match parse_command(&line) {
                     Cmd::Write { op, level } => {
-                        let req = next_req;
-                        next_req += 1;
-                        pending.insert(req, reply);
-                        outs = node.step(now(), Input::Write { req, payload: kv::encode(&op), level });
+                        let payload = kv::encode(&op);
+                        if payload.len() > crate::codec::MAX_ENTRY {
+                            let _ = reply.send(entry_too_large(payload.len()));
+                        } else {
+                            let req = next_req;
+                            next_req += 1;
+                            pending.insert(req, reply);
+                            outs = node.step(now(), Input::Write { req, payload, level });
+                        }
                     }
                     Cmd::Barrier => {
                         // An empty entry: its confirmation means every entry before
@@ -1084,11 +1089,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, outcome_json(&r.out, None), &mut deferred);
                     }
                     Ok(true) => {
-                        let req = next_req;
-                        next_req += 1;
-                        outs.extend(node.step(now(), Input::Write { req, payload: r.batch.encode(), level: Durability::Default }));
-                        sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
-                        overlay.push_back((node.last_index(), std::mem::take(&mut r.batch)));
+                        let payload = r.batch.encode();
+                        if payload.len() > crate::codec::MAX_ENTRY {
+                            answer(&r.reply, entry_too_large(payload.len()), &mut deferred);
+                        } else {
+                            let req = next_req;
+                            next_req += 1;
+                            outs.extend(node.step(now(), Input::Write { req, payload, level: Durability::Default }));
+                            sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
+                            overlay.push_back((node.last_index(), std::mem::take(&mut r.batch)));
+                        }
                     }
                 }
             }
@@ -1483,6 +1493,9 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                 last_hb = Some((hb, first.clone()));
             }
             note(q, 0, first.len());
+            if oversize(&first) {
+                continue;
+            }
             if write_frame(&mut w, &first).is_err() {
                 break 'conn;
             }
@@ -1493,6 +1506,9 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                             last_hb = Some((hb, m.clone()));
                         }
                         note(q, 0, m.len());
+                        if oversize(&m) {
+                            continue;
+                        }
                         if write_frame(&mut w, &m).is_err() {
                             break 'conn;
                         }
@@ -1640,7 +1656,17 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
             if !ids.contains(&from) {
                 return;
             }
-            while let Ok(frame) = read_frame(&mut r) {
+            loop {
+                let frame = match read_frame(&mut r) {
+                    Ok(f) => f,
+                    // Said, not a silent reconnect: a frame this node will not
+                    // read leaves it behind for as long as it is resent.
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 match decode_message(&frame) {
                     Ok(msg) => {
                         // A higher term ends this node's heartbeat repeats at
@@ -1671,6 +1697,24 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// A peer message no peer would read (over codec::MAX_PEER_FRAME): not sent,
+/// so the connection stays up for the rest, and said every 10 s. Writes are
+/// refused before they grow this large (codec::MAX_ENTRY); one can only be
+/// an entry logged before that check, and the follower stays behind on it
+/// (recovering one is not built: ROADMAP R).
+fn oversize(frame: &[u8]) -> bool {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if frame.len() <= crate::codec::MAX_PEER_FRAME {
+        return false;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if now >= SAID.load(Ordering::Relaxed) + 10 {
+        SAID.store(now, Ordering::Relaxed);
+        eprintln!("nadb: not sending a {} MiB message to a peer (over {} MiB): an entry this large predates the size check, and that peer stays behind on it", frame.len() >> 20, crate::codec::MAX_PEER_FRAME >> 20);
+    }
+    true
 }
 
 fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>) -> std::io::Result<()> {
@@ -2267,6 +2311,16 @@ fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> Strin
     format!(
         "{{\"ok\":false,\"error\":\"not_leader\",\"leader\":{}}}",
         node.leader_hint().and_then(|h| client_addr.get(&h)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into())
+    )
+}
+
+/// A write too large for one log entry (codec::MAX_ENTRY): refused before
+/// it is proposed, so nothing is written. Worded as MySQL's 1197.
+fn entry_too_large(bytes: usize) -> String {
+    format!(
+        "{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage: its writes are {} MiB, and one write must reach every data node in one piece; split it into smaller statements or transactions\"}}",
+        crate::codec::MAX_ENTRY >> 20,
+        bytes >> 20
     )
 }
 

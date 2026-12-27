@@ -202,8 +202,18 @@ pub fn write_frame(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
     w.write_all(body)
 }
 
+/// The largest frame a peer reads (an Append carries whole log entries).
+pub const MAX_PEER_FRAME: usize = 64 << 20;
+
+/// The largest log entry a write may become: what fits one peer frame with
+/// room for the message around it. A larger one could never reach the
+/// other data nodes: it was committed by the Peacekeeper and the witness
+/// alone and a data follower stayed one entry behind for good (review of
+/// b00aae3: INSERT ... SELECT of 8 x 8 MiB). It is refused instead.
+pub const MAX_ENTRY: usize = MAX_PEER_FRAME - (1 << 20);
+
 pub fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
-    read_frame_max(r, 64 << 20)
+    read_frame_max(r, MAX_PEER_FRAME)
 }
 
 /// As `read_frame`, refusing bodies over `max` bytes.

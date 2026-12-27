@@ -958,8 +958,14 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
             Value::Json(_) => json = true,
         }
     }
-    if text || (bytes && (int || uint || dec || float)) || (json && (text || bytes || int || uint || dec || float)) {
-        return if chars.max(len) <= 16_383 { "text".into() } else { "longtext".into() };
+    // Binary with anything else stays binary: text could not take the bytes
+    // (review of 04c0a29: X'FF' UNION 'a' refused the whole statement).
+    if bytes {
+        let n = len.max(chars * 4).max(24); // room for numbers and text written out
+        return if n <= 65_535 { "blob".into() } else { "longblob".into() };
+    }
+    if text || (json && (text || int || uint || dec || float)) {
+        return if chars <= 16_383 { "text".into() } else { "longtext".into() };
     }
     if json {
         return "json".into();
@@ -982,8 +988,10 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
     if int {
         return "bigint".into();
     }
-    // Only NULLs (or no rows): MySQL makes NULL a BINARY(0).
-    "varbinary(1)".into()
+    // Only NULLs, or no rows: nothing says what it holds (MySQL knows the
+    // expression's type: CONCAT(v, '!') is a varchar). TEXT takes text and
+    // numbers alike (review of 04c0a29: varbinary(1) refused 'long').
+    "text".into()
 }
 
 #[cfg(test)]
@@ -1267,6 +1275,11 @@ mod tests {
         // Computed columns get wide types (no later value is refused).
         run(&db, "CREATE TABLE d (PRIMARY KEY (id)) SELECT id, CONCAT(t, '!') AS s, v * 2 AS dbl, 0.1e0 AS f, UNHEX('ff') AS b FROM a").unwrap();
         run(&db, "INSERT INTO d VALUES (3, REPEAT('z', 500), 1, 1, UNHEX(REPEAT('ab', 300)))").unwrap();
+        // Review of 04c0a29: a computed column of no rows still takes text.
+        run(&db, "CREATE TABLE empty (PRIMARY KEY (id)) AS SELECT id, CONCAT(t, '!') AS x FROM a WHERE id < 0").unwrap();
+        run(&db, "INSERT INTO empty VALUES (2, 'long')").unwrap();
+        run(&db, "CREATE TABLE mix (PRIMARY KEY (id)) AS SELECT 1 AS id, X'FF' AS x UNION ALL SELECT 2, 'a'").unwrap();
+        assert_eq!(rows(&db, "SELECT HEX(x) FROM mix ORDER BY id"), vec![vec!["FF".to_string()], vec!["61".to_string()]]);
         // An empty result still makes the table; options after the body.
         run(&db, "CREATE TABLE h (PRIMARY KEY (id)) ENGINE=InnoDB AS SELECT * FROM a WHERE 1 = 0").unwrap();
         assert_eq!(Catalog::load(&db).unwrap().get("app.h").unwrap().columns.len(), 6);
