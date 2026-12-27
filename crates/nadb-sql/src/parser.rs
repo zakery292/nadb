@@ -2102,7 +2102,16 @@ impl<'a> Parser<'a> {
         self.eat_kw("INTO");
         let table = self.table_name()?;
         let paren_select = |p: &Self| matches!(p.peek(), Tok::Sym("(")) && (p.sel_at(1) || matches!(p.peek_at(1), Tok::Sym("(")));
-        let columns = if matches!(self.peek(), Tok::Sym("(")) && !paren_select(self) { Some(self.name_list()?) } else { None };
+        let columns = if matches!(self.peek(), Tok::Sym("(")) && matches!(self.peek_at(1), Tok::Sym(")")) {
+            // INSERT INTO t () VALUES (): no columns named.
+            self.bump();
+            self.bump();
+            Some(Vec::new())
+        } else if matches!(self.peek(), Tok::Sym("(")) && !paren_select(self) {
+            Some(self.name_list()?)
+        } else {
+            None
+        };
         let mut rows = Vec::new();
         let mut select = None;
         if self.sel_at(0) || paren_select(self) {

@@ -186,6 +186,15 @@ pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {
     parts.iter().map(|p| vals[p.col].to_text().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("-")
 }
 
+/// A NOT NULL column with no DEFAULT that an INSERT leaves out: 1364, as
+/// MySQL in strict mode (it was 1048, "cannot be NULL").
+fn omitted_required(c: &ColDef) -> Result<(), String> {
+    if c.default.is_none() && !c.nullable && !c.auto_increment {
+        return Err(format!("Field '{}' doesn't have a default value", c.name));
+    }
+    Ok(())
+}
+
 pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
         Some(Dflt::Value(l)) => match lit_value(l).coerce(&c.kind)? {
@@ -318,6 +327,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
+        // VALUES () (every row empty): every column its default, as MySQL.
+        None if every_row_empty(ins) => Vec::new(),
         None => (0..t.columns.len()).collect(),
     };
     // The alias checked as MySQL does (review of b00aae3: each was a write).
@@ -377,6 +388,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
             if vals[ci].is_some() || c.generated.is_some() {
                 continue;
             }
+            omitted_required(c)?;
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         let mut own_id = None;
@@ -617,6 +629,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             Some(v) => v,
             None => return Ok(None),
         },
+        None if every_row_empty(ins) => Vec::new(),
         None => (0..t.columns.len()).collect(),
     };
     let ai_col = t.auto_inc_column();
@@ -683,6 +696,11 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     Ok(Some(Prepared { table: name, rows }))
 }
 
+/// INSERT INTO t VALUES (), (): rows that give no value at all.
+fn every_row_empty(ins: &ast::Insert) -> bool {
+    ins.select.is_none() && !ins.rows.is_empty() && ins.rows.iter().all(|r| r.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// One row as `insert_rows` builds it, for rows whose values are all given.
 fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool) -> Result<Option<PreparedRow>, String> {
@@ -704,6 +722,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if vals[ci].is_some() || c.generated.is_some() {
             continue;
         }
+        omitted_required(c)?;
         vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
     }
     let mut ai = None;
@@ -1692,5 +1711,22 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         d.ok("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)");
         d.ok("INSERT INTO t VALUES (-5, 1), (NULL, 2), (0, 3), (-3, 4)");
         assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "-5|1, -3|4, 1|2, 2|3");
+    }
+
+    /// ROADMAP M3.7: INSERT ... VALUES ().
+    #[test]
+    fn insert_empty_rows() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE e (id INT AUTO_INCREMENT PRIMARY KEY, v INT DEFAULT 7, s VARCHAR(5) DEFAULT 'x', n INT)").unwrap();
+        run(&db, "INSERT INTO e VALUES ()").unwrap();
+        run(&db, "INSERT INTO e VALUES (), ()").unwrap();
+        run(&db, "INSERT INTO e () VALUES ()").unwrap();
+        assert_eq!(rows(&db, "SELECT id, v, s, n FROM e ORDER BY id").into_iter().map(|r| r.join(",")).collect::<Vec<_>>(), vec!["1,7,x,NULL", "2,7,x,NULL", "3,7,x,NULL", "4,7,x,NULL"]);
+        // Every row empty or none: mixed is a count mismatch.
+        assert!(run(&db, "INSERT INTO e VALUES (), (9, 9, 'y', 9)").is_err());
+        assert!(run(&db, "INSERT INTO e (v) VALUES ()").is_err());
+        run(&db, "CREATE TABLE f (id INT PRIMARY KEY, v INT NOT NULL)").unwrap();
+        let e = run(&db, "INSERT INTO f VALUES ()").unwrap_err();
+        assert!(e.contains("doesn't have a default value"), "{}", e);
     }
 }
