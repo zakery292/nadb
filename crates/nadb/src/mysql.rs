@@ -728,7 +728,14 @@ struct Prepared {
     at: Vec<usize>,
     types: Vec<(u8, bool)>,
     long: HashMap<usize, Vec<u8>>,
+    /// Long data went over MAX_LONG_DATA: the next execute is refused.
+    too_long: bool,
 }
+
+/// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
+const MAX_STMTS: usize = 1024;
+const MAX_STMT_TEXT: usize = 64 << 20;
+const MAX_LONG_DATA: usize = 64 << 20;
 
 struct Conn {
     io: Io,
@@ -1410,12 +1417,22 @@ impl Conn {
                     self.query(&text, None);
                 }
                 0x16 => {
+                    // Limits per connection (review of 2e9d8d7: prepared text
+                    // and long data grew without bound, also on a stale open
+                    // login after accounts existed).
+                    if !self.open_still(false, true) {
+                        // answered (and closing if accounts now exist)
+                    } else if self.stmts.len() >= MAX_STMTS {
+                        self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
+                    } else if self.prepared_bytes().0 + body.len() > MAX_STMT_TEXT {
+                        self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
+                    } else {
                     let sql = String::from_utf8_lossy(body).into_owned();
                     let at = placeholders(&sql);
                     let id = self.next_stmt;
                     self.next_stmt += 1;
                     let n = at.len();
-                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new() });
+                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new(), too_long: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -1432,6 +1449,7 @@ impl Conn {
                         }
                         self.eof(false);
                     }
+                    }
                 }
                 0x17 => {
                     if body.len() < 9 {
@@ -1440,6 +1458,11 @@ impl Conn {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         match self.stmts.get_mut(&id) {
                             None => self.err(1243, "HY000", "unknown prepared statement"),
+                            Some(st) if st.too_long => {
+                                st.too_long = false;
+                                st.long.clear();
+                                self.err(1153, "08S01", &format!("Got a packet bigger than 'max_allowed_packet' bytes (long data over {} MiB on this connection)", MAX_LONG_DATA >> 20));
+                            }
                             Some(st) => {
                                 let n = st.at.len();
                                 let lits = if n == 0 { Ok(Vec::new()) } else { decode_params(&body[9..], n, &mut st.types, &st.long) };
@@ -1460,7 +1483,17 @@ impl Conn {
                     if body.len() >= 6 {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         let p = u16::from_le_bytes([body[4], body[5]]) as usize;
-                        if let Some(st) = self.stmts.get_mut(&id) {
+                        // No answer to this packet, so a refusal shows at execute.
+                        if !self.open_still(false, false) {
+                            if self.closing {
+                                return Ok(());
+                            }
+                        } else if self.prepared_bytes().1 + body.len() - 6 > MAX_LONG_DATA {
+                            if let Some(st) = self.stmts.get_mut(&id) {
+                                st.long.clear();
+                                st.too_long = true;
+                            }
+                        } else if let Some(st) = self.stmts.get_mut(&id) {
                             st.long.entry(p).or_default().extend_from_slice(&body[6..]);
                         }
                     }
@@ -1476,6 +1509,7 @@ impl Conn {
                     if body.len() >= 4 {
                         if let Some(st) = self.stmts.get_mut(&u32::from_le_bytes(body[0..4].try_into().unwrap())) {
                             st.long.clear();
+                            st.too_long = false;
                         }
                     }
                     self.ok(0, 0, false, "");
@@ -1507,6 +1541,43 @@ impl Conn {
         }
     }
 
+    /// A connection that logged in while no account existed: still valid?
+    /// Looks at the accounts when `due` (else trusts the last look, under a
+    /// second old). Once accounts exist the connection is closed; `answer`
+    /// false for packets MySQL never answers (long data).
+    fn open_still(&mut self, due: bool, answer: bool) -> bool {
+        let stale = self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if !self.open_login || !(due || stale) {
+            return true;
+        }
+        match self.accounts() {
+            Ok(None) => {
+                self.open_checked = Some(std::time::Instant::now());
+                true
+            }
+            Ok(Some(_)) => {
+                if answer {
+                    self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
+                }
+                self.closing = true;
+                false
+            }
+            Err(e) => {
+                if answer {
+                    self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
+                }
+                false
+            }
+        }
+    }
+
+    /// Bytes this connection holds in prepared statements (text and long data).
+    fn prepared_bytes(&self) -> (usize, usize) {
+        let text = self.stmts.values().map(|p| p.sql.len()).sum();
+        let long = self.stmts.values().flat_map(|p| p.long.values()).map(|v| v.len()).sum();
+        (text, long)
+    }
+
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         // Logged in while no account existed: valid only while that is
@@ -1524,19 +1595,8 @@ impl Conn {
         let plain_read = matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN");
         let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || sql.to_ascii_lowercase().contains(crate::auth::SYSTEM_DB);
         let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if self.open_login && due {
-            match self.accounts() {
-                Ok(None) => self.open_checked = Some(std::time::Instant::now()),
-                Ok(Some(_)) => {
-                    self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
-                    self.closing = true;
-                    return false;
-                }
-                Err(e) => {
-                    self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
-                    return false;
-                }
-            }
+        if !self.open_still(due, true) {
+            return false;
         }
         if let Some(st) = acct {
             self.open_checked = None; // it may create the first account
