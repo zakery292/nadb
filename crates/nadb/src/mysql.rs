@@ -774,6 +774,11 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("unknown collation: '", 1273, "HY000"),
         ("value is out of range in '", 1690, "22003"),
         ("value found during parsing", 1367, "22007"),
+        ("references invalid table(s) or column(s)", 1356, "HY000"),
+        ("' is not view", 1347, "HY000"),
+        ("select contains a variable or parameter", 1351, "HY000"),
+        ("of the insert is not insertable-into", 1471, "HY000"),
+        ("is not updatable", 1288, "HY000"),
         ("you cannot use the window function '", 3593, "HY000"),
         ("you cannot use the alias '", 3594, "HY000"),
         ("legacy position indication", 3592, "HY000"),
@@ -856,6 +861,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
         _ if d.starts_with("unknown table '") && d.ends_with("in multi delete") => (1109, "42S02"),
+        _ if d.starts_with("unknown table '") => (1051, "42S02"),
         _ if d.contains("too many strings for column") => (1097, "HY000"),
         _ if d.starts_with("primary key/partition key update is not allowed") => (1706, "HY000"),
         _ if d.starts_with("the target table") && d.ends_with("is not updatable") => (1288, "HY000"),
@@ -1234,21 +1240,23 @@ impl Conn {
     }
 
     fn session(&self) -> nadb_sql::exec::Session {
-        nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit }
+        nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit }
     }
 
     /// What the Peacekeeper needs to know of this connection to run `sql`:
     /// nothing, unless it asks (LAST_INSERT_ID(), USER(), @@autocommit).
     fn asks(&self, sql: &str) -> String {
-        const OF: [&str; 7] = ["last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
+        // (A view is its creator's.)
+        const OF: [&str; 8] = ["view", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
         if sql.len() > 1 << 20 || !OF.iter().any(|w| has(w)) {
             return String::new();
         }
-        let user: String = self.user.bytes().map(|b| format!("{:02x}", b)).collect();
-        format!(" id:{} rc:{} fr:{} cid:{} user:{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, if self.autocommit { "" } else { " manual" })
+        let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
+        let user = hex(&self.user);
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" })
     }
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
@@ -1478,6 +1486,64 @@ impl Conn {
         })
     }
 
+    /// Run a statement whose own needs were checked. Views it reads are read
+    /// with their definer's rights (or the caller's: SQL SECURITY INVOKER):
+    /// the node says what that takes, and runs it once that was checked.
+    fn run_checked(&mut self, db: &str, sql: &str) -> String {
+        let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
+        match self.my_grants() {
+            Ok(None) => return self.sql.run(db, sql),
+            Ok(Some(_)) => {}
+            Err((c, m)) => return refuse(c, &m),
+        }
+        self.sql.views = Some(String::new());
+        let mut ans = self.sql.run(db, sql);
+        // (Again only if the views changed in between.)
+        for _ in 0..5 {
+            if !ans.starts_with("{\"ok\":false,\"error\":\"views\"") {
+                break;
+            }
+            let mut list = Vec::new();
+            if let Some(J::Arr(rows)) = parse_json(&ans).as_ref().and_then(|j| j.get("needs")) {
+                for r in rows {
+                    if let J::Arr(c) = r {
+                        let t = |k: usize| c.get(k).and_then(|v| v.str()).map(String::from);
+                        list.push(nadb_sql::views::Need { view: t(0).unwrap_or_default(), account: t(1), table: t(2).unwrap_or_default() });
+                    }
+                }
+            }
+            if let Err((c, m)) = self.check_views(&list) {
+                ans = refuse(c, &m);
+                break;
+            }
+            self.sql.views = Some(crate::server::needs_digest(&list));
+            ans = self.sql.run(db, sql);
+        }
+        self.sql.views = None;
+        ans
+    }
+
+    fn check_views(&mut self, list: &[nadb_sql::views::Need]) -> Result<(), (u16, String)> {
+        let mut rows: HashMap<Option<String>, Option<Vec<crate::auth::GrantRow>>> = HashMap::new();
+        for n in list {
+            if !rows.contains_key(&n.account) {
+                let of = match &n.account {
+                    None => self.my_grants()?,
+                    Some(a) => {
+                        let (u, h) = a.rsplit_once('@').unwrap_or((a, "%"));
+                        self.grants_table_rows(u, h)?
+                    }
+                };
+                rows.insert(n.account.clone(), of);
+            }
+            let (db, t) = n.table.split_once('.').unwrap_or(("", &n.table));
+            if rows[&n.account].as_ref().is_some_and(|r| !crate::auth::allows(r, "SELECT", db, Some(t))) {
+                return Err((1356, format!("View '{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", n.view)));
+            }
+        }
+        Ok(())
+    }
+
     /// What a statement needs (doc 06): checked before it is sent.
     fn check_stmt(&mut self, st: &nadb_sql::ast::Stmt) -> Result<(), (u16, String)> {
         use nadb_sql::ast::Stmt;
@@ -1577,7 +1643,26 @@ impl Conn {
                     needs.push(("REFERENCES", pd, Some(pn)));
                 }
             }
-            Stmt::DropTable { names, .. } => {
+            // (CREATE stands for CREATE VIEW, which nadb does not grant by itself.)
+            Stmt::CreateView(v) => {
+                let (d, n) = split(&v.name);
+                needs.push(("CREATE", d.clone(), Some(n.clone())));
+                if v.replace {
+                    needs.push(("DROP", d.clone(), Some(n)));
+                }
+                // Its tables are in its own database unless they say.
+                for t in nadb_sql::query::tables_read(&v.select) {
+                    let td = t.db.clone().unwrap_or_else(|| d.clone());
+                    if !td.eq_ignore_ascii_case("information_schema") {
+                        needs.push(("SELECT", td, Some(t.name.clone())));
+                    }
+                }
+                // Another account's rights are not one's own to give.
+                if v.definer.as_ref().is_some_and(|d| *d != format!("{}@{}", self.user, self.host)) {
+                    needs.push(("CREATE USER", "*".into(), None));
+                }
+            }
+            Stmt::DropTable { names, .. } | Stmt::DropView { names, .. } => {
                 for x in names {
                     let (d, n) = split(x);
                     needs.push(("DROP", d, Some(n)));
@@ -2066,7 +2151,7 @@ impl Conn {
                     return false;
                 }
             }
-            let ans = self.sql.run(&db, &text);
+            let ans = self.run_checked(&db, &text);
             if crate::field(&ans, "ok") == Some("true") {
                 self.ok(0, 0, more, "");
                 return true;
@@ -2253,10 +2338,10 @@ impl Conn {
             _ => {}
         }
         // DDL commits what is open first (as MySQL).
-        if self.sql.tx.is_some() && matches!(parsed, Ok(Some(Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_)))) && !self.end_tx("COMMIT", more) {
+        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl()) && !self.end_tx("COMMIT", more) {
             return false;
         }
-        let ddl = matches!(parsed, Ok(Some(Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_))));
+        let ddl = matches!(&parsed, Ok(Some(st)) if st.is_ddl());
         let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
         // autocommit=0: every statement is in a transaction until COMMIT.
         if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false) {
@@ -2264,7 +2349,7 @@ impl Conn {
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         self.sql.who = self.asks(sql);
-        let ans = self.sql.run(&db, sql);
+        let ans = self.run_checked(&db, sql);
         self.sql.who.clear();
         if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
             // The whole transaction is gone, as after a MySQL deadlock.

@@ -53,7 +53,7 @@ pub(super) fn refuse(e: &Expr) -> Result<(), String> {
 }
 
 /// `e` with what `f` gives in place of each part it gives something for.
-pub(super) fn replace(e: &Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr {
+pub(crate) fn replace(e: &Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr {
     if let Some(x) = f(e) {
         return x;
     }
@@ -260,7 +260,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let mut out = select_from(&second_step, &held.cat, &held, ctx, s)?;
     for (c, (e, title)) in out.columns.iter_mut().zip(&items) {
         let from = inner.0.iter().position(|x| x == e).map(|i| &kept[i]).filter(|_| matches!(e, Expr::Col(..)));
-        *c = Column { kind: c.kind.clone(), mode: c.mode, nullable: from.is_none_or(|f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
+        *c = Column { kind: c.kind.clone(), mode: c.mode, whole: c.whole, nullable: from.is_none_or(|f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
         // (An integer a window gives is shown as a BIGINT.)
         if let (Some(Kind::Int { bits, .. }), None) = (&mut c.kind, from) {
             *bits = 64;
@@ -553,14 +553,22 @@ impl Plan {
             p = q;
         }
         drop(keyed);
-        charge.sub(charge.0.load(Ordering::Relaxed).saturating_sub(used));
+        // What the values hold stays charged: each is a copy of its own.
+        let held: usize = out.iter().map(|v| crate::query::value_bytes(v) - std::mem::size_of::<Value>()).sum();
+        charge.sub(charge.0.load(Ordering::Relaxed).saturating_sub(used + held));
         Ok((out, sorted))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn part_values(&self, rows: &[Vec<Value>], at: &[usize], p: usize, q: usize, peers: &[(usize, usize)], out: &mut [Value], ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
         let n = q - p;
-        let value = |i: usize| rows[at[i]][self.args[0]].clone();
+        // (Charged before the copy is made: a frame may give one long value
+        // to every row.)
+        let copy = |v: &Value| -> Result<Value, String> {
+            charge.add(crate::query::value_bytes(v) - std::mem::size_of::<Value>())?;
+            Ok(v.clone())
+        };
+        let value = |i: usize| copy(&rows[at[i]][self.args[0]]);
         let mut dense = 0;
         for i in p..q {
             let (a, b) = peers[i - p];
@@ -579,7 +587,11 @@ impl Plan {
                 }
                 "lag" | "lead" => {
                     let from = if self.name == "lag" { i.checked_sub(self.n).filter(|j| *j >= p) } else { i.checked_add(self.n).filter(|j| *j < q) };
-                    from.map(value).unwrap_or_else(|| self.args.get(1).map_or(Value::Null, |d| rows[at[i]][*d].clone()))
+                    match (from, self.args.get(1)) {
+                        (Some(j), _) => value(j)?,
+                        (None, Some(d)) => copy(&rows[at[i]][*d])?,
+                        _ => Value::Null,
+                    }
                 }
                 _ => break,
             };
@@ -594,12 +606,13 @@ impl Plan {
             let hi = self.edge(&self.end, false, rows, at, p, q, i, peers[i - p], ctx)?;
             let (lo, hi) = (lo, hi.max(lo));
             let v = match (&last, self.name.as_str()) {
-                (Some((f, v)), _) if *f == (lo, hi) => v.clone(),
-                (_, "first_value") => if lo < hi { value(lo) } else { Value::Null },
-                (_, "last_value") => if lo < hi { value(hi - 1) } else { Value::Null },
-                (_, "nth_value") => if self.n <= hi - lo { value(lo + self.n - 1) } else { Value::Null },
+                (Some((f, v)), _) if *f == (lo, hi) => copy(v)?,
+                (_, "first_value") => if lo < hi { value(lo)? } else { Value::Null },
+                (_, "last_value") => if lo < hi { value(hi - 1)? } else { Value::Null },
+                (_, "nth_value") => if self.n <= hi - lo { value(lo + self.n - 1)? } else { Value::Null },
                 _ => sliding.value(self, rows, at, lo, hi, ctx, charge)?,
             };
+            // (`last` is one copy more, not one per row.)
             out[at[i]] = v.clone();
             last = Some(((lo, hi), v));
         }
@@ -765,8 +778,19 @@ impl Sliding {
             },
         };
         match all {
-            Part::Agg(a) => a.finish(),
-            Part::Best(r) => Ok(r.map_or(Value::Null, |r| rows[r][p.args[0]].clone())),
+            Part::Agg(a) => {
+                let v = a.finish()?;
+                charge.add(crate::query::value_bytes(&v) - std::mem::size_of::<Value>())?;
+                Ok(v)
+            }
+            Part::Best(r) => match r {
+                Some(r) => {
+                    let v = &rows[r][p.args[0]];
+                    charge.add(crate::query::value_bytes(v) - std::mem::size_of::<Value>())?;
+                    Ok(v.clone())
+                }
+                None => Ok(Value::Null),
+            },
         }
     }
 }

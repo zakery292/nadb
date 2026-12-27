@@ -40,11 +40,21 @@ pub struct Column {
     pub nullable: bool,
     /// The collation of a computed text.
     pub mode: Option<TextMode>,
+    /// A computed integer (which has no `kind`): is it unsigned?
+    pub whole: Option<bool>,
 }
 
 impl Column {
+    /// Its type as a view's column.
+    pub(crate) fn shown_kind(&self) -> Kind {
+        self.kind.clone().unwrap_or_else(|| match self.whole {
+            Some(unsigned) => Kind::Int { bits: 64, unsigned },
+            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None },
+        })
+    }
+
     fn computed(name: String) -> Column {
-        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None }
+        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None, whole: None }
     }
 }
 
@@ -307,7 +317,7 @@ fn value_in(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Va
 
 // ---------- expression helpers ----------
 
-fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     f(e);
     match e {
         Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } => walk(a, f),
@@ -390,7 +400,7 @@ fn is_agg(e: &Expr) -> bool {
     matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
 }
 
-fn has_agg(e: &Expr) -> bool {
+pub(crate) fn has_agg(e: &Expr) -> bool {
     let mut found = false;
     walk(e, &mut |x| found |= is_agg(x));
     found
@@ -2698,6 +2708,14 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
 fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
     let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
     move |sel, outer, exists, ctx| {
+        // (A write's subqueries still name views.)
+        let expanded;
+        let sel = if crate::views::named(sel, cat, s) {
+            expanded = crate::views::expand(sel, cat, s)?;
+            &expanded
+        } else {
+            sel
+        };
         // Derived tables first, so binding sees their columns.
         let held;
         let (sel, cat, rd): (&Select, &Catalog, &dyn Reader) = if has_derived(sel) {
@@ -2859,6 +2877,13 @@ pub fn uses_subquery(sel: &Select) -> bool {
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let runner = subquery_runner(cat, rd, s);
+    let expanded;
+    let sel = if crate::views::named(sel, cat, s) {
+        expanded = crate::views::expand(sel, cat, s)?;
+        &expanded
+    } else {
+        sel
+    };
     crate::eval::with_subqueries(&runner, || {
         if let Some(r) = count_whole_table(sel, cat, rd, s) {
             return r;
@@ -2929,6 +2954,12 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     let charge = Arc::new(Charge(AtomicUsize::new(0)));
     charge.add(rows.iter().map(|r| row_bytes(r)).sum())?;
     drop(first.charge);
+    // Rows up to here are told apart: once every member's types are known, as
+    // `1` and '1' are one row where a later member makes the column text.
+    let mut distinct = 0;
+    let mut texts: Vec<bool> = columns.iter().map(|c| text_mode(c).is_some()).collect();
+    // The types a column has in its members.
+    let mut kinds: Vec<Vec<Option<Kind>>> = columns.iter().map(|c| vec![c.kind.clone()]).collect();
     for (all, m) in members {
         let r = select(&m, cat, rd, ctx, s);
         ctx.modes = saved.clone();
@@ -2937,6 +2968,10 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             return Err("The used SELECT statements have a different number of columns".into());
         }
         for (i, (c, o)) in columns.iter_mut().zip(&r.columns).enumerate() {
+            texts[i] |= text_mode(o).is_some();
+            if !kinds[i].contains(&o.kind) {
+                kinds[i].push(o.kind.clone());
+            }
             c.mode = match (text_mode(c), text_mode(o)) {
                 (_, b @ Some(TextMode::Exact { .. })) => b,
                 (a, b) => a.or(b),
@@ -2946,24 +2981,47 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
                 let int = |rows: &[Vec<Value>]| rows.iter().any(|r| !r[i].is_null()).then(|| rows.iter().all(|r| matches!(r[i], Value::Int(_) | Value::Null))).unwrap_or(false).then_some(Kind::Int { bits: 64, unsigned: false });
                 c.kind = with_signs(&c.kind.take().or_else(|| int(&rows)), &o.kind.clone().or_else(|| int(&r.rows)));
             }
+            c.whole = c.whole.zip(o.whole).map(|(a, b)| a && b);
             c.nullable |= o.nullable;
         }
         charge.add(r.rows.iter().map(|r| row_bytes(r)).sum())?;
         rows.extend(r.rows);
         if !all {
-            let mut seen = std::collections::HashSet::new();
-            let modes: Vec<_> = columns.iter().map(text_mode).collect();
-            rows.retain(|r| seen.insert(distinct_key_in(r, &modes)));
+            distinct = rows.len();
         }
     }
-    for (i, c) in columns.iter().enumerate() {
-        if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
+    for (i, c) in columns.iter_mut().enumerate() {
+        // Numbers of several types: all as a float if there is one, else as
+        // decimals of the most digits (1 and 1.50: 1.00 and 1.50).
+        let number = |k: &Option<Kind>| matches!(k, None | Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year));
+        if !texts[i] && (c.kind.is_none() || kinds[i].len() > 1) && kinds[i].iter().all(number) && !rows.iter().any(|r| matches!(r[i], Value::Text(_) | Value::Bytes(_) | Value::Json(_))) {
+            let float = kinds[i].iter().any(|k| matches!(k, Some(Kind::Float { .. }))) || rows.iter().any(|r| matches!(r[i], Value::Float(_)));
+            let declared = kinds[i].iter().filter_map(|k| if let Some(Kind::Dec { scale, .. }) = k { Some(*scale) } else { None });
+            let scale = declared.chain(rows.iter().filter_map(|r| if let Value::Dec(_, s) = &r[i] { Some(*s) } else { None })).max();
+            if float {
+                c.kind = Some(Kind::Float { single: false, unsigned: false });
+                rows.iter_mut().filter(|r| !r[i].is_null()).for_each(|r| r[i] = r[i].as_f64().map_or(Value::Null, Value::Float));
+            } else if let Some(scale) = scale {
+                let k = Kind::Dec { precision: 38, scale, unsigned: false };
+                rows.iter_mut().for_each(|r| fit_scale(&mut r[i], &k, &Expr::Star));
+                c.kind = Some(k);
+            }
+        } else if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &Expr::Star));
         }
         // (A number next to a text is one.)
-        if c.kind.is_none() && rows.iter().any(|r| matches!(r[i], Value::Text(_))) {
+        if c.kind.is_none() && (texts[i] || rows.iter().any(|r| matches!(r[i], Value::Text(_)))) {
             rows.iter_mut().for_each(|r| as_text(&mut r[i]));
         }
+    }
+    if distinct > 0 {
+        let mut seen = std::collections::HashSet::new();
+        let modes: Vec<_> = columns.iter().map(text_mode).collect();
+        let mut at = 0;
+        rows.retain(|r| {
+            at += 1;
+            at > distinct || seen.insert(distinct_key_in(r, &modes))
+        });
     }
     Ok(ResultSet { columns, rows, charge: Some(charge) })
 }
@@ -3098,7 +3156,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             .enumerate()
             .map(|(ci, c)| ColDef {
                 name: c.name.clone(),
-                kind: c.kind.clone().unwrap_or_else(|| guess_kind(rs.rows.iter().map(|r| &r[ci]), c.mode)),
+                kind: c.kind.clone().unwrap_or_else(|| if rs.rows.is_empty() { c.shown_kind() } else { guess_kind(rs.rows.iter().map(|r| &r[ci]), c.mode) }),
                 nullable: true,
                 default: None,
                 generated: None,
@@ -3106,10 +3164,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
                 auto_increment: false,
             })
             .collect();
-        ov.hold(&t.name, columns, rs.rows.iter());
-        if let Some(c) = rs.charge.clone() {
-            ov._charges.push(c);
-        }
+        // (Each row is let go as it is held: never both in full.)
+        ov._charges.extend(rs.charge);
+        ov.hold(&t.name, columns, rs.rows.into_iter());
         t.db = Some(DERIVED_DB.to_string());
     }
     Ok((out, ov))
@@ -3137,6 +3194,32 @@ pub fn tables_read(sel: &Select) -> Vec<&TableRef> {
     let mut out = Vec::new();
     tables_of_select(sel, &mut out);
     out
+}
+
+/// Every table a statement reads (what an UPDATE or DELETE changes, and
+/// what stands in its FROM, is read too).
+pub fn tables_of_stmt(st: &Stmt) -> Vec<&TableRef> {
+    match st {
+        Stmt::Select(sel) => tables_read(sel),
+        Stmt::Insert(i) => {
+            let mut out = tables_in_exprs(i.rows.iter().flatten().chain(i.on_duplicate.iter().map(|(_, e)| e)));
+            out.extend(i.select.iter().flat_map(|s| tables_read(s)));
+            out
+        }
+        Stmt::CreateTable(ct) => ct.select.iter().flat_map(|s| tables_read(s)).collect(),
+        Stmt::CreateView(v) => tables_read(&v.select),
+        Stmt::Update(u) => {
+            let mut out = tables_in_exprs(u.sets.iter().map(|(_, _, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e)));
+            out.extend(tables_joined(&u.table, &u.joins));
+            out
+        }
+        Stmt::Delete(x) => {
+            let mut out = tables_in_exprs(x.filter.iter().chain(x.order_by.iter().map(|(e, _)| e)));
+            out.extend(tables_joined(&x.table, &x.joins));
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Tables read by subqueries in these expressions.
@@ -3248,7 +3331,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     any = true;
                     for c in &src.def.columns {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None });
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -3262,12 +3345,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None }
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None }
                     }
                     // Titled as written, before session values were put in.
                     _ => Column {
                         kind: made_kind(e, &sources),
                         mode: crate::eval::expr_mode(e, ctx),
+                        whole: matches!(num_kind(e, &sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, &sources).is_some()),
                         ..Column::computed(match written {
                             SelItem::Expr(w, _) => expr_text(w),
                             _ => expr_text(e),
@@ -4086,6 +4170,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
     crate::eval::with_subqueries(&runner, || update_inner(u, cat, rd, ctx, s))
 }
@@ -4446,6 +4531,9 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
 /// Is this a read of a few rows by unique keys, of one table, or of nadb's
 /// own small tables?
 pub fn is_point_read(sel: &Select, cat: &Catalog, s: &Session) -> bool {
+    if crate::views::named(sel, cat, s) {
+        return crate::views::expand(sel, cat, s).is_ok_and(|e| is_point_read(&e, cat, s));
+    }
     let Some(from) = &sel.from else { return true };
     let everything = Expr::Lit(Lit::Bool(true));
     let f = sel.filter.as_ref().unwrap_or(&everything);
@@ -4547,6 +4635,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
 }
 
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
     crate::eval::with_subqueries(&runner, || delete_inner(d, cat, rd, ctx, s))
 }
@@ -4599,7 +4688,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
-        cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))
+        cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| format!("table {} does not exist", full))
     };
     Ok(match sh {
         Show::Databases => {
@@ -4615,9 +4704,11 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         Show::Tables { db, like, full } => {
             let db = db.clone().unwrap_or_else(|| s.database.clone());
             let head = format!("Tables_in_{}", db);
-            let names: Vec<String> = cat.tables.keys().filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
+            let mut names: Vec<String> = cat.tables.keys().chain(cat.views.keys()).filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
+            names.sort();
             if *full {
-                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n), text("BASE TABLE")]).collect(), charge: None }
+                let kind = |n: &str| text(if cat.views.contains_key(&format!("{}.{}", db, n)) { "VIEW" } else { "BASE TABLE" });
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None }
             } else {
                 ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None }
             }
@@ -4679,8 +4770,14 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                 simple(&["Field", "Type", "Null", "Key", "Default", "Extra"], rows)
             }
         }
-        Show::CreateTable(tr) => {
+        Show::CreateTable(tr) | Show::CreateView(tr) => {
             let t = table_of(tr)?;
+            if let Some(v) = cat.views.get(&t.name) {
+                return Ok(simple(&["View", "Create View", "character_set_client", "collation_connection"], vec![vec![text(tr.name.clone()), text(v.create_sql()), text("utf8mb4"), text("utf8mb4_0900_ai_ci")]]));
+            }
+            if matches!(sh, Show::CreateView(_)) {
+                return Err(format!("'{}' is not VIEW", t.name));
+            }
             let sql = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
@@ -5344,6 +5441,11 @@ mod tests {
         // Numbers of either sign type are the same value; mixed column types.
         assert_eq!(q(&db, "SELECT 1 UNION SELECT CAST(1 AS UNSIGNED)"), vec![vec!["1"]]);
         assert_eq!(q(&db, "SELECT id FROM n UNION ALL SELECT body FROM n ORDER BY 1").len(), 4);
+        // Told apart as what the column becomes (review of 2eb4b74).
+        assert_eq!(q(&db, "SELECT 1 UNION SELECT '1'"), vec![vec!["1"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM (SELECT 1.0 a UNION SELECT '1.0' UNION ALL SELECT 1) u"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT 1 UNION ALL SELECT 1.50 UNION SELECT 1.0"), vec![vec!["1.00"], vec!["1.50"]]);
+        assert_eq!(q(&db, "SELECT 1 UNION SELECT 1.0 UNION SELECT body FROM n WHERE id > 9"), vec![vec!["1"], vec!["1.0"]]);
         // In subqueries, EXISTS, derived tables; correlated members.
         assert_eq!(q(&db, "SELECT id FROM m WHERE body IN (SELECT body FROM n UNION SELECT 'c') ORDER BY id"), vec![vec!["2"], vec!["3"]]);
         assert_eq!(q(&db, "SELECT COUNT(*) FROM m WHERE EXISTS (SELECT 1 FROM n WHERE n.body = m.body UNION ALL SELECT 1 FROM n WHERE m.body = 'd')"), vec![vec!["2"]]);
@@ -6210,6 +6312,63 @@ mod tests {
         assert!(matches!(kind("SELECT COALESCE(n, 0) FROM b"), Some(Kind::Dec { scale: 0, .. })));
         assert!(!matches!(kind("SELECT COALESCE(n, n) FROM b"), Some(Kind::Dec { .. })));
         assert!(matches!(kind("SELECT n FROM b UNION ALL SELECT CAST(0 AS SIGNED)"), Some(Kind::Dec { scale: 0, .. })));
+    }
+
+    #[test]
+    fn views() {
+        let mut db = Mem::default();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, n VARCHAR(10), KEY (g))",
+            "INSERT INTO t VALUES (1,1,'a'),(2,1,'b'),(3,2,'c'),(4,NULL,'d')",
+            "CREATE VIEW v AS SELECT * FROM t WHERE id < 4",
+            "CREATE VIEW c (k, many) AS SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g",
+            "CREATE DEFINER = 'x'@'%' SQL SECURITY INVOKER VIEW w AS SELECT v.id, UPPER(n) un, g + 1 h FROM v",
+            // (`*` stays what it was.)
+            "ALTER TABLE t ADD COLUMN more INT DEFAULT 9 FIRST",
+        ] {
+            run(&mut db, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        }
+        let ask = |db: &Mem, sql: &str| q(db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>().join(" ");
+        assert_eq!(ask(&db, "SELECT * FROM v ORDER BY id DESC"), "3,2,c 2,1,b 1,1,a");
+        assert_eq!(ask(&db, "SELECT many FROM c WHERE k = 1"), "2");
+        assert_eq!(ask(&db, "SELECT x.un, x.h FROM w x WHERE x.id > 1 AND h = 2"), "B,2");
+        assert_eq!(ask(&db, "SELECT id AS h FROM w ORDER BY h DESC LIMIT 1"), "3");
+        assert_eq!(ask(&db, "SELECT h, COUNT(*) FROM w GROUP BY h HAVING COUNT(*) > 1"), "2,2");
+        assert_eq!(ask(&db, "SELECT a.id, b.id FROM v a JOIN v b ON b.id = a.id + 1 ORDER BY 1"), "1,2 2,3");
+        assert_eq!(ask(&db, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM w WHERE w.id = t.id AND w.h = 3)"), "3");
+        // Merged into the query: by its table's keys.
+        let cat = Catalog::load(&db).unwrap();
+        for (sql, few) in [("SELECT un FROM w WHERE id = 2", true), ("SELECT un FROM w WHERE un = 'B'", false), ("SELECT * FROM c WHERE k = 1", false)] {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            assert_eq!(is_point_read(&sel, &cat, &sess()), few, "{}", sql);
+        }
+        // What reading it takes, and as whom.
+        let Stmt::Select(sel) = crate::parse_script("SELECT 1 FROM t WHERE id IN (SELECT id FROM w)").unwrap().remove(0).stmt else { panic!() };
+        let needs = crate::views::needs(&tables_read(&sel), &cat, &sess());
+        let short: Vec<String> = needs.iter().map(|n| format!("{} {} {}", n.view, n.account.as_deref().unwrap_or("-"), n.table)).collect();
+        assert_eq!(short, ["app.w - app.v", "app.v root@% app.t"]);
+        for (sql, why) in [
+            ("CREATE VIEW v AS SELECT 1", "already exists"),
+            ("CREATE TABLE v (id INT PRIMARY KEY)", "already exists"),
+            ("CREATE OR REPLACE VIEW t AS SELECT 1", "is not VIEW"),
+            ("CREATE OR REPLACE VIEW v AS SELECT * FROM v", "does not exist"),
+            ("CREATE OR REPLACE VIEW v AS SELECT id FROM w", "does not exist"),
+            ("CREATE VIEW z AS SELECT id, id FROM t", "Duplicate column name"),
+            ("CREATE VIEW z AS SELECT @x", "variable"),
+            ("CREATE VIEW z (a) AS SELECT id, g FROM t", "different column counts"),
+            ("INSERT INTO v VALUES (1)", "not insertable-into"),
+            ("UPDATE v SET n = 'x'", "not updatable"),
+            ("DELETE FROM v", "not updatable"),
+            ("DROP VIEW t", "is not VIEW"),
+            ("DROP VIEW nosuch", "Unknown table"),
+        ] {
+            let e = run(&mut db, sql).unwrap_err();
+            assert!(e.contains(why), "{}: {}", sql, e);
+        }
+        run(&mut db, "DROP TABLE t").unwrap();
+        assert!(q_err(&db, "SELECT * FROM w").contains("references invalid table"), "{}", q_err(&db, "SELECT * FROM w"));
+        run(&mut db, "DROP VIEW IF EXISTS v, c, w, nosuch").unwrap();
+        assert!(Catalog::load(&db).unwrap().views.is_empty());
     }
 
     #[test]

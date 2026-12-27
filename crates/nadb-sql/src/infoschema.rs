@@ -62,7 +62,7 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
             ("MATCH_OPTION", false), ("UPDATE_RULE", false), ("DELETE_RULE", false), ("TABLE_NAME", false), ("REFERENCED_TABLE_NAME", false),
         ],
     ),
-    ("views", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("VIEW_DEFINITION", false)]),
+    ("views", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("VIEW_DEFINITION", false), ("CHECK_OPTION", false), ("IS_UPDATABLE", false), ("DEFINER", false), ("SECURITY_TYPE", false), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false)]),
     ("triggers", &[("TRIGGER_SCHEMA", false), ("TRIGGER_NAME", false), ("EVENT_OBJECT_TABLE", false)]),
     ("routines", &[("ROUTINE_SCHEMA", false), ("ROUTINE_NAME", false), ("ROUTINE_TYPE", false)]),
     ("engines", &[("ENGINE", false), ("SUPPORT", false), ("COMMENT", false), ("TRANSACTIONS", false), ("XA", false), ("SAVEPOINTS", false)]),
@@ -133,8 +133,13 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         data.entry("schemata").or_default().push(vec![s("def"), s(&d), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), null.clone(), s("NO")]);
     }
     data.entry("engines").or_default().push(vec![s("nadb"), s("DEFAULT"), s("replicated LSM store"), s("YES"), s("NO"), s("NO")]);
-    for (full, t) in &cat.tables {
+    for (full, t) in cat.tables.iter().chain(cat.views.iter().map(|(n, v)| (n, &v.def))) {
         let Some((db, name)) = full.split_once('.') else { continue };
+        let view = cat.views.get(full);
+        if let Some(v) = view {
+            data.entry("views").or_default().push(vec![s("def"), s(db), s(name), s(&v.text), s("NONE"), s("NO"), s(&v.definer), s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]);
+            data.entry("tables").or_default().push([s("def"), s(db), s(name), s("VIEW")].into_iter().chain(std::iter::repeat_n(null.clone(), 16)).chain([s("VIEW")]).collect());
+        }
         if t.id >= BASE {
             continue;
         }
@@ -143,11 +148,13 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             Kind::Text { .. } => Some("utf8mb4_bin"),
             _ => None,
         };
+        if view.is_none() {
         data.entry("tables").or_default().push(vec![
             s("def"), s(db), s(name), s("BASE TABLE"), s("nadb"), n(10), s("Dynamic"), n(0), n(0), n(0), n(0), n(0), n(0),
             t.auto_increment_start.map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s("utf8mb4_0900_ai_ci"), null.clone(), s(""),
             s(t.comment.as_deref().unwrap_or("")),
         ]);
+        }
         for (ci, c) in t.columns.iter().enumerate() {
             let key = if t.pk.iter().any(|p| p.col == ci) {
                 "PRI"

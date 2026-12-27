@@ -19,5 +19,6 @@ pub mod parser;
 pub mod query;
 pub mod split;
 pub mod value;
+pub mod views;
 
 pub use parser::{parse_script, ParseError, Parsed, Parser};

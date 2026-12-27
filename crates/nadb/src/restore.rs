@@ -198,7 +198,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
         let named = match &parsed {
             Stmt::CreateTable(ct) => vec![ct.name.as_str()],
             Stmt::Insert(i) => vec![i.table.as_str()],
-            Stmt::DropTable { names, .. } => names.iter().map(|n| n.as_str()).collect(),
+            Stmt::DropTable { names, .. } | Stmt::DropView { names, .. } => names.iter().map(|n| n.as_str()).collect(),
+            Stmt::CreateView(v) => vec![v.name.as_str()],
             _ => Vec::new(),
         };
         if let Some(q) = named.iter().find(|n| n.contains('.')) {
@@ -220,6 +221,12 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 continue;
             }
             Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_) | Stmt::Use(_) | Stmt::AlterTable(_) => unreachable!("mapped to Other above"),
+            // (No rows of its own: created, or told as an error.)
+            Stmt::CreateView(v) => {
+                stats.views.insert(v.name.clone());
+                (None, 0)
+            }
+            Stmt::DropView { .. } => (None, 0),
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
             Stmt::DropTable { names, .. } => {
@@ -792,7 +799,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     println!("Feature parity (MySQL → nadb):");
     println!("  {:>5} secondary indexes  → ordered index ranges in the engine", totals[0]);
     println!("  {:>5} unique keys        → enforced on every write (case-insensitive where MySQL was)", totals[1]);
-    println!("  {:>5} foreign keys       → stored with their rules; enforcement on writes not built yet", totals[2]);
+    println!("  {:>5} foreign keys       → enforced on every write", totals[2]);
+    if !stats.views.is_empty() {
+        println!("  {:>5} views              → read-only, with the columns they were created with", stats.views.len());
+    }
     println!("  {:>5} generated columns  → computed on the Peacekeeper, identical on every node", totals[3]);
     println!("  {:>5} auto-increment     → counters in the catalog, decided by the Peacekeeper", totals[8]);
     println!("  {:>5} auto timestamps    → time decided once per statement, shipped in the log", totals[7]);
@@ -878,6 +888,8 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
 /// Statement counts the parity report does not keep per table.
 #[derive(Default)]
 struct RunStats {
+    /// Views the dump defines.
+    views: std::collections::BTreeSet<String>,
     t0: Option<Instant>,
     /// Every statement read from the dump (applied, skipped or not).
     statements: u64,

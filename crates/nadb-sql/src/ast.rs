@@ -315,6 +315,31 @@ pub enum Stmt {
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
     Other(String),
+    /// CREATE [OR REPLACE] VIEW, ALTER VIEW.
+    CreateView(CreateView),
+    DropView { names: Vec<String>, if_exists: bool },
+}
+
+impl Stmt {
+    /// Does it change what tables or views there are?
+    pub fn is_ddl(&self) -> bool {
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateView {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    /// OR REPLACE, or ALTER.
+    pub replace: bool,
+    pub alter: bool,
+    /// `user@host`, when it is written.
+    pub definer: Option<String>,
+    pub invoker: bool,
+    /// The SELECT as written, and parsed.
+    pub text: String,
+    pub select: Box<Select>,
 }
 
 /// A table named in a query: optional database, name, optional alias.
@@ -419,6 +444,8 @@ pub enum Show {
     Tables { db: Option<String>, like: Option<String>, full: bool },
     Columns { table: TableRef, full: bool },
     CreateTable(TableRef),
+    /// SHOW CREATE VIEW.
+    CreateView(TableRef),
     Index(TableRef),
     Variables { like: Option<String> },
     /// SHOW WARNINGS / STATUS / ENGINES / ...: answered with an empty set.

@@ -495,6 +495,8 @@ pub struct SqlConn {
     pub nofk: bool,
     /// What the statement asks of its connection (LAST_INSERT_ID() ...).
     pub who: String,
+    /// The account's rights are limited (`views:<checked>` on each frame).
+    pub views: Option<String>,
     /// The node whose MySQL port this serves (`via:<node>` on each frame).
     pub via: Option<nadb_core::NodeId>,
     /// Named locks are held over this connection: it is not replaced by
@@ -507,7 +509,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new(), via: None, pinned: false, dropped: false }
+        SqlConn { members, conn: None, tx: None, nofk: false, who: String::new(), views: None, via: None, pinned: false, dropped: false }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -522,7 +524,8 @@ impl SqlConn {
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
         let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
-        let tx = format!("{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.who);
+        let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
+        let tx = format!("{}{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, views, self.who);
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), db, tx);

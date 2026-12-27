@@ -346,6 +346,7 @@ pub struct Catalog {
     pub tables: BTreeMap<String, Arc<TableDef>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: BTreeMap<String, String>,
+    pub views: BTreeMap<String, Arc<crate::views::View>>,
 }
 
 impl Catalog {
@@ -382,6 +383,7 @@ impl Catalog {
                 _ => break,
             }
         }
+        cat.views = crate::views::load(rd)?;
         Ok(cat)
     }
 

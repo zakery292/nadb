@@ -605,7 +605,7 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                let raw = self.windows.then(|| self.src[from..self.toks[self.p - 1].end].to_string());
+                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. })).then(|| self.src[from..self.toks[self.p - 1].end].to_string());
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {
                     Some(match self.bump() {
@@ -860,6 +860,11 @@ impl<'a> Parser<'a> {
             like(self)?;
             return Ok(Show::Columns { table, full });
         }
+        if self.is_kw("CREATE") && self.is_kw_at(1, "VIEW") {
+            self.bump();
+            self.bump();
+            return Ok(Show::CreateView(self.table_ref(false)?));
+        }
         if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
             self.bump();
             self.bump();
@@ -913,6 +918,21 @@ impl<'a> Parser<'a> {
                 names.push(self.table_name()?);
             }
             Stmt::DropTable { names, if_exists }
+        } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
+            Stmt::CreateView(self.create_view()?)
+        } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {
+            self.bump();
+            self.bump();
+            let if_exists = self.eat_kw("IF");
+            if if_exists {
+                self.expect_kw("EXISTS")?;
+            }
+            let mut names = vec![self.table_name()?];
+            while self.eat_sym(",") {
+                names.push(self.table_name()?);
+            }
+            let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
+            Stmt::DropView { names, if_exists }
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "TABLE") {
             let at = self.p;
             self.bump();
@@ -977,6 +997,100 @@ impl<'a> Parser<'a> {
             return self.err("expected ';' after the statement");
         }
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// CREATE or ALTER, and VIEW after what may stand before it?
+    fn view_next(&self) -> bool {
+        (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "("))).any(|i| self.is_kw_at(i, "VIEW"))
+            && ["OR", "ALGORITHM", "DEFINER", "SQL", "VIEW"].iter().any(|k| self.is_kw_at(1, k))
+    }
+
+    fn create_view(&mut self) -> R<CreateView> {
+        let alter = self.is_kw("ALTER");
+        self.bump();
+        let mut replace = alter;
+        if self.eat_kw("OR") {
+            self.expect_kw("REPLACE")?;
+            replace = true;
+        }
+        if self.eat_kw("ALGORITHM") {
+            self.expect_sym("=")?;
+            if !(self.eat_kw("UNDEFINED") || self.eat_kw("MERGE") || self.eat_kw("TEMPTABLE")) {
+                return self.err("expected UNDEFINED, MERGE or TEMPTABLE");
+            }
+        }
+        let mut definer = None;
+        if self.eat_kw("DEFINER") {
+            self.expect_sym("=")?;
+            definer = self.definer()?;
+        }
+        let mut invoker = false;
+        if self.eat_kw("SQL") {
+            self.expect_kw("SECURITY")?;
+            invoker = self.eat_kw("INVOKER");
+            if !invoker {
+                self.expect_kw("DEFINER")?;
+            }
+        }
+        self.expect_kw("VIEW")?;
+        let name = self.table_name()?;
+        let mut columns = None;
+        if self.eat_sym("(") {
+            let mut names = vec![self.ident()?];
+            while self.eat_sym(",") {
+                names.push(self.ident()?);
+            }
+            self.expect_sym(")")?;
+            columns = Some(names);
+        }
+        self.expect_kw("AS")?;
+        let from = self.toks[self.p].start;
+        let select = Box::new(self.select_paren()?);
+        let text = self.src[from..self.toks[self.p - 1].end].to_string();
+        // (Views are not written through: there is nothing to check.)
+        if self.eat_kw("WITH") {
+            let _ = self.eat_kw("CASCADED") || self.eat_kw("LOCAL");
+            self.expect_kw("CHECK")?;
+            self.expect_kw("OPTION")?;
+        }
+        Ok(CreateView { name, columns, replace, alter, definer, invoker, text, select })
+    }
+
+    /// `user@host`, or None for CURRENT_USER.
+    fn definer(&mut self) -> R<Option<String>> {
+        let name = |p: &mut Self| match p.peek().clone() {
+            Tok::Str(s) => {
+                p.bump();
+                Ok(s)
+            }
+            _ => p.ident(),
+        };
+        if self.eat_kw("CURRENT_USER") {
+            if self.eat_sym("(") {
+                self.expect_sym(")")?;
+            }
+            return Ok(None);
+        }
+        let user = name(self)?;
+        let host = if self.eat_sym("@") {
+            name(self)?
+        } else if let Tok::Word(w) = self.peek().clone() {
+            // (@localhost and @`%` may come as one word.)
+            match w.strip_prefix('@') {
+                Some("") => {
+                    self.bump();
+                    name(self)?
+                }
+                Some(h) => {
+                    self.bump();
+                    h.to_string()
+                }
+                None => "%".into(),
+            }
+        } else {
+            "%".into()
+        };
+        Ok(Some(format!("{}@{}", user, host)))
     }
 
     fn create_table(&mut self) -> R<CreateTable> {

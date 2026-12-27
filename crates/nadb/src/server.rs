@@ -764,6 +764,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                     continue;
                 };
                 let cat = catalog.clone().unwrap_or_default();
+                if let Some(first) = views_first(&stmt, &cat, &opts, &db) {
+                    let _ = reply.send(first);
+                    continue;
+                }
                 // A read of a few rows by key does not wait behind long ones, nor
                 // does one of the accounts (a MySQL connection makes them
                 // before a statement: inserts waited seconds for them).
@@ -810,6 +814,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = sql_queue.pop_front() {
+                    if let Some(first) = catalog.as_ref().and_then(|cat| views_first(&stmt, cat, &opts, &db)) {
+                        let _ = reply.send(first);
+                        continue;
+                    }
                     let tx = opts.tx;
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                     // Prepared rows count only if the catalog is the one they were built against.
@@ -915,7 +923,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         (Stmt::Begin | Stmt::Commit | Stmt::Rollback, None) => {
                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                         }
-                        (Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_), Some(_)) => {
+                        (st, Some(_)) if st.is_ddl() => {
                             let _ = reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"CREATE, ALTER and DROP inside a transaction are not supported yet: COMMIT first\"}".into());
                         }
                         (_, Some(id)) if !txs.contains_key(&id) => {
@@ -934,7 +942,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && (matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_)) || matches!(&r.stmt, Stmt::Insert(i) if i.select.is_some()) || matches!(&r.stmt, Stmt::CreateTable(c) if c.select.is_some()))) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && (matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_)) || matches!(&r.stmt, Stmt::Insert(i) if i.select.is_some()) || matches!(&r.stmt, Stmt::CreateTable(c) if c.select.is_some()) || matches!(r.stmt, Stmt::CreateView(_)))) {
                 let cat = catalog.as_ref().unwrap();
                 let session = r.opts.session(&r.db);
                 if !nadb_sql::query::is_point_write(&r.stmt, cat, &session) {
@@ -1859,6 +1867,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                             // From a node's own MySQL port, which counts what
                             // it sends its client itself.
                             route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
+                        } else if let Some(v) = t.strip_prefix("views:") {
+                            tx.views = Some(v.to_string());
                         } else if t == "nofk" {
                             tx.nofk = true;
                         } else {
@@ -1868,9 +1878,9 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
                                 Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                                 Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
-                                Some(("user", v)) => {
+                                Some((w @ ("user" | "host"), v)) => {
                                     let b: Vec<u8> = v.as_bytes().chunks(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).collect();
-                                    who.user = String::from_utf8_lossy(&b).into_owned();
+                                    *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
                                 }
                                 _ => who.manual_commit |= t == "manual",
                             }
@@ -2395,6 +2405,36 @@ pub(crate) struct SqlOpts {
     who: Option<Box<Session>>,
     /// The connection it came on.
     conn: u64,
+    /// The account's rights are limited: reading a view waits until what it
+    /// needs (`views::Need`) was checked. Some("") at first, then the
+    /// digest of the list that was found right.
+    views: Option<String>,
+}
+
+/// What must be checked first of the views `stmt` reads: the answer to send
+/// in its place, or None.
+fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<String> {
+    let right = opts.views.as_ref()?;
+    if cat.views.is_empty() {
+        return None;
+    }
+    let list = nadb_sql::views::needs(&nadb_sql::query::tables_of_stmt(stmt), cat, &opts.session(db));
+    if list.is_empty() || *right == needs_digest(&list) {
+        return None;
+    }
+    let rows: Vec<String> = list.iter().map(|n| format!("[\"{}\",{},\"{}\"]", esc(&n.view), n.account.as_ref().map_or("null".into(), |a| format!("\"{}\"", esc(a))), esc(&n.table))).collect();
+    Some(format!("{{\"ok\":false,\"error\":\"views\",\"needs\":[{}]}}", rows.join(",")))
+}
+
+pub(crate) fn needs_digest(list: &[nadb_sql::views::Need]) -> String {
+    let mut b = Vec::new();
+    for n in list {
+        for p in [Some(&n.view), n.account.as_ref(), Some(&n.table)] {
+            b.extend_from_slice(&p.map_or(u32::MAX, |p| p.len() as u32).to_be_bytes());
+            b.extend_from_slice(p.map_or("", |p| p.as_str()).as_bytes());
+        }
+    }
+    crate::auth::sha1(&b).iter().map(|x| format!("{:02x}", x)).collect()
 }
 
 impl SqlOpts {

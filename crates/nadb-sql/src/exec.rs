@@ -128,6 +128,8 @@ pub struct Session {
     /// CONNECTION_ID() and USER(), for drivers that ask.
     pub connection_id: u64,
     pub user: String,
+    /// Where it connects from, as its account says (`%`: anywhere).
+    pub host: String,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
     /// SET autocommit = 0 on this connection (@@autocommit reads it).
@@ -200,10 +202,12 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     let mut batch = Batch::default();
     let out = match stmt {
         Stmt::AlterTable(a) => return crate::alter::alter(a, cat, rd, ctx, s),
+        Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
+        Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
             let name = qualify(s, &ct.name);
-            if cat.get(&name).is_some() {
+            if cat.get(&name).is_some() || cat.views.contains_key(&name) {
                 if ct.if_not_exists {
                     return Ok((batch, Outcome { note: Some(format!("table {} already exists", name)), ..Default::default() }));
                 }
@@ -232,7 +236,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                     if *if_exists {
                         continue;
                     }
-                    return Err(format!("table {} does not exist", name));
+                    return Err(format!("Unknown table '{}'", name));
                 };
                 if !s.no_fk_checks {
                     let all: Vec<String> = names.iter().map(|n| qualify(s, n)).collect();
@@ -285,6 +289,9 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
 /// pieces between heartbeats and still become one atomic batch.
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     let name = qualify(s, &ins.table);
+    if cat.views.contains_key(&name) {
+        return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
+    }
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
@@ -904,7 +911,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
 /// A column type as CREATE TABLE writes it, collation and SET included
 /// (value::type_name is for drivers: it gives neither).
-fn ddl_type(k: &Kind) -> String {
+pub(crate) fn ddl_type(k: &Kind) -> String {
     use crate::value::TextMode;
     let coll = |m: &TextMode| match m {
         TextMode::Exact { pad: true } => " COLLATE utf8mb4_bin",
