@@ -15,11 +15,16 @@
 //! skipped on open. A log from before segments (one file `log`) is adopted as
 //! the first segment.
 //!
+//! The segment is filled with zeros ahead of the records (`make_room`), so a
+//! sync writes data only and not the file's new length too: about a third of
+//! the time. Zeros after the last record are no record and no damage.
+//!
 //! Hard state (term, vote) and the log base are small and written
 //! synchronously, each to two alternating slots (see below).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use nadb_core::{Entry, HardState, Index, Term};
@@ -28,6 +33,9 @@ use crate::codec::{fnv64, Dec, Enc};
 
 /// Start a new segment past this size.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
+/// Zeros written ahead at a time, and the least there should be.
+const ROOM: u64 = 1 << 20;
+const ROOM_LEFT: u64 = 64 << 10;
 
 struct Segment {
     first: Index,
@@ -53,6 +61,10 @@ pub struct Wal {
     unsynced: Vec<File>,
     dir_dirty: bool,
     seg_limit: u64,
+    /// The last segment's file is this long, zeros after its records.
+    room: u64,
+    /// Where its records ended at the last sync.
+    synced: u64,
 }
 
 fn seg_path(wdir: &Path, first: Index) -> PathBuf {
@@ -138,7 +150,7 @@ impl Wal {
             let mut buf = Vec::new();
             f.read_to_end(&mut buf)?;
             let (es, offs, good) = read_segment(&buf, first);
-            if good < buf.len() {
+            if good < buf.len() && buf[good..].iter().any(|b| *b != 0) {
                 eprintln!("nadb: log segment {} had {} bytes of torn or corrupt tail; cut back", first, buf.len() - good);
                 f.set_len(good as u64)?;
                 f.sync_data()?;
@@ -171,7 +183,8 @@ impl Wal {
         let active = segs.last().unwrap();
         let mut f = OpenOptions::new().read(true).write(true).open(&active.path)?;
         f.seek(SeekFrom::Start(active.end))?;
-        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit };
+        let (room, synced) = (f.metadata()?.len(), active.end);
+        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced };
         debug_assert_eq!(w.last_index(), base.0 + entries.len() as Index);
         Ok((w, base, entries))
     }
@@ -190,7 +203,10 @@ impl Wal {
         let path = seg_path(&self.wdir(), first);
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
         let old = std::mem::replace(&mut self.file, BufWriter::with_capacity(1 << 20, f));
-        self.unsynced.push(old.into_inner().map_err(|e| e.into_error())?);
+        let old = old.into_inner().map_err(|e| e.into_error())?;
+        old.set_len(self.segs.last().unwrap().end)?;
+        self.unsynced.push(old);
+        (self.room, self.synced) = (0, 0);
         self.segs.push(Segment { first, path, offsets: Vec::new(), end: 0 });
         self.dir_dirty = true;
         Ok(())
@@ -239,6 +255,7 @@ impl Wal {
         seg.end = cut;
         let f = OpenOptions::new().read(true).write(true).open(&seg.path)?;
         f.set_len(cut)?;
+        (self.room, self.synced) = (cut, cut);
         let mut f = f;
         f.seek(SeekFrom::Start(cut))?;
         self.file = BufWriter::with_capacity(1 << 20, f);
@@ -273,6 +290,7 @@ impl Wal {
             self.file = BufWriter::with_capacity(1 << 20, f);
             self.segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             self.unsynced.clear();
+            (self.room, self.synced) = (0, 0);
             File::open(self.wdir())?.sync_all()?;
             return Ok(());
         }
@@ -292,9 +310,26 @@ impl Wal {
         self.set_base(base)
     }
 
+    /// Zeros past the records, when little is left. Not in a bulk load: it
+    /// would write everything twice.
+    fn make_room(&mut self) {
+        let end = self.segs.last().unwrap().end;
+        let small = end - self.synced < ROOM_LEFT;
+        self.synced = end;
+        if small && end + ROOM_LEFT > self.room {
+            let from = self.room.max(end);
+            // (A full disk: it goes on without.)
+            if self.file.get_ref().write_all_at(&vec![0; ROOM as usize], from).is_ok() {
+                self.room = from + ROOM;
+            }
+        }
+        self.room = self.room.max(end);
+    }
+
     /// Make everything written so far durable.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
+        self.make_room();
         for f in self.unsynced.drain(..) {
             f.sync_data()?;
         }
@@ -496,6 +531,49 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Where the records of a segment end: the rest is room.
+    fn records_end(p: &Path) -> u64 {
+        let b = fs::read(p).unwrap();
+        b.iter().rposition(|x| *x != 0).map_or(0, |i| i as u64 + 1)
+    }
+
+    #[test]
+    fn room_ahead_of_the_records() {
+        let d = tmpdir("room");
+        let p = {
+            let (mut w, _, _) = Wal::open(&d).unwrap();
+            w.append(&es(1, 3, 1)).unwrap();
+            w.sync().unwrap();
+            d.join("wal").join(&segs(&d)[0])
+        };
+        let len = fs::metadata(&p).unwrap().len();
+        assert!(len >= ROOM && records_end(&p) < 1000);
+        // It is no damage, is used, and is not made again.
+        {
+            let (mut w, _, got) = Wal::open(&d).unwrap();
+            assert_eq!(got.len(), 3);
+            for i in 4..=50 {
+                w.append(&[Entry::new(1, i, vec![7; 100])]).unwrap();
+                w.sync().unwrap();
+            }
+            assert_eq!(fs::metadata(&p).unwrap().len(), len);
+            w.truncate(20).unwrap();
+            w.append(&[Entry::new(2, 20, b"x".to_vec())]).unwrap();
+            w.sync().unwrap();
+        }
+        let (mut w, _, got) = Wal::open(&d).unwrap();
+        assert_eq!((got.len(), got[19].term), (20, 2));
+        // Records that never reached the disk, later ones that did.
+        w.append(&[Entry::new(2, 21, vec![9; 100]), Entry::new(2, 22, vec![9; 100])]).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let end = records_end(&p);
+        OpenOptions::new().write(true).open(&p).unwrap().write_all_at(&[0; 150], end - 260).unwrap();
+        assert_eq!(Wal::open(&d).unwrap().2.len(), 20);
+        assert_eq!(fs::metadata(&p).unwrap().len(), records_end(&p));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn torn_tail_is_cut() {
         let d = tmpdir("torn");
@@ -506,7 +584,7 @@ mod tests {
         }
         // Chop the last record in half, as a crash mid-write would.
         let p = d.join("wal").join(&segs(&d)[0]);
-        let len = fs::metadata(&p).unwrap().len();
+        let len = records_end(&p);
         OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 50).unwrap();
         let (mut w, _, got) = Wal::open(&d).unwrap();
         assert_eq!(got.len(), 2);
@@ -632,7 +710,7 @@ mod tests {
         let names = segs(&d);
         assert!(names.len() >= 3);
         let p = d.join("wal").join(&names[1]);
-        let len = fs::metadata(&p).unwrap().len();
+        let len = records_end(&p);
         OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 30).unwrap();
         let (w, _, got) = Wal::open_with(&d, 1_000).unwrap();
         assert!(got.iter().enumerate().all(|(i, e)| e.index == i as Index + 1));

@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use nadb_sql::catalog::Reader;
+use nadb_sql::catalog::{ParWork, Reader};
 use nadb_sql::exec::Batch;
+
+use crate::rowlocks::Ranges;
 
 #[derive(Default)]
 pub struct Overlay {
@@ -13,7 +15,9 @@ pub struct Overlay {
     top: BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)>,
     entries: VecDeque<Entry>,
     bytes: usize,
-    catalogs: usize,
+    /// How many of them no statement may run over: they change the catalog
+    /// or are very large.
+    closed: usize,
 }
 
 struct Entry {
@@ -22,17 +26,26 @@ struct Entry {
     keys: Vec<Vec<u8>>,
     bytes: usize,
     catalog: bool,
+    /// Its keys are not kept: laying out 100,000 would hold up the loop.
+    large: bool,
 }
+
+const LARGE: usize = 10_000;
 
 impl Overlay {
     pub fn push(&mut self, index: u64, conn: u64, b: Batch) {
         let catalog = b.touches_catalog();
+        if b.changes.len() > LARGE {
+            self.closed += 1;
+            self.entries.push_back(Entry { index, conn, keys: Vec::new(), bytes: 0, catalog, large: true });
+            return;
+        }
         let bytes = b.changes.iter().map(|(k, v)| 2 * k.len() + v.as_ref().map_or(0, |v| v.len()) + 96).sum();
         let keys = b.changes.keys().cloned().collect();
         b.changes.into_iter().for_each(|(k, v)| drop(self.top.insert(k, (index, v))));
         self.bytes += bytes;
-        self.catalogs += usize::from(catalog);
-        self.entries.push_back(Entry { index, conn, keys, bytes, catalog });
+        self.closed += usize::from(catalog);
+        self.entries.push_back(Entry { index, conn, keys, bytes, catalog, large: false });
     }
 
     /// The store holds everything up to `index` now.
@@ -45,7 +58,7 @@ impl Overlay {
                 }
             }
             self.bytes -= e.bytes;
-            self.catalogs -= usize::from(e.catalog);
+            self.closed -= usize::from(e.catalog || e.large);
         }
     }
 
@@ -70,7 +83,17 @@ impl Overlay {
     }
 
     pub fn touches_catalog(&self) -> bool {
-        self.catalogs > 0
+        self.entries.iter().any(|e| e.catalog)
+    }
+
+    /// May a statement run over them?
+    pub fn open(&self) -> bool {
+        self.closed == 0
+    }
+
+    /// What each entry past `at` wrote (None: not kept).
+    pub fn since(&self, at: u64) -> impl Iterator<Item = (u64, Option<&[Vec<u8>]>)> {
+        self.entries.iter().filter(move |e| e.index > at).map(|e| (e.index, (!e.large).then_some(e.keys.as_slice())))
     }
 
     /// Did connection `conn` send one of them?
@@ -124,6 +147,92 @@ impl Reader for OverlayReader<'_> {
         }
         out.truncate(limit);
         out
+    }
+}
+
+/// What was written while a statement looked for its rows on a thread, to
+/// tell whether they are still what it found.
+#[derive(Default)]
+pub struct Recent {
+    entries: VecDeque<(u64, Vec<Vec<u8>>)>,
+    keys: usize,
+    /// Not kept up to this entry.
+    lost: u64,
+}
+
+impl Recent {
+    const KEYS: usize = 50_000;
+
+    pub fn note(&mut self, index: u64, keys: Option<&[Vec<u8>]>) {
+        if self.lost >= index || self.entries.back().is_some_and(|e| e.0 >= index) {
+            return;
+        }
+        let Some(keys) = keys.filter(|k| self.keys + k.len() <= Self::KEYS) else {
+            *self = Recent { lost: index, ..Recent::default() };
+            return;
+        };
+        self.keys += keys.len();
+        self.entries.push_back((index, keys.to_vec()));
+    }
+
+    pub fn clear(&mut self) {
+        *self = Recent::default();
+    }
+
+    /// Did an entry past `at` write a key in `seen`, or one of `own`?
+    pub fn changed(&self, at: u64, seen: &Ranges, own: &Batch) -> bool {
+        self.lost > at || self.entries.iter().filter(|e| e.0 > at).any(|e| e.1.iter().any(|k| seen.has(k) || own.changes.contains_key(k)))
+    }
+}
+
+/// Notes the ranges read through it, whatever was found there.
+pub struct Watched<'a> {
+    pub base: &'a dyn Reader,
+    pub seen: std::cell::RefCell<Ranges>,
+}
+
+impl Watched<'_> {
+    fn note(&self, start: &[u8], end: &[u8]) {
+        self.seen.borrow_mut().note(start, end);
+    }
+}
+
+impl Reader for Watched<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.note(key, &[key, &[0]].concat());
+        self.base.get(key)
+    }
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let page = self.base.scan(start, end, limit);
+        match page.last() {
+            Some((k, _)) if page.len() == limit => self.note(start, &[k.as_slice(), &[0]].concat()),
+            _ => self.note(start, end),
+        }
+        page
+    }
+    fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let page = self.base.scan_rev(start, end, limit);
+        match page.last() {
+            Some((k, _)) if page.len() == limit => self.note(k, end),
+            _ => self.note(start, end),
+        }
+        page
+    }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.note(start, end);
+        self.base.visit(start, end, f)
+    }
+    fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.note(start, end);
+        self.base.visit_where(start, end, keep, f)
+    }
+    fn parallel(&self, start: &[u8], end: &[u8], work: &ParWork) -> bool {
+        self.note(start, end);
+        self.base.parallel(start, end, work)
+    }
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        self.note(start, end);
+        self.base.count(start, end)
     }
 }
 
@@ -187,6 +296,28 @@ mod tests {
                     assert_eq!(r.scan_rev(&s, &e, n), all.scan_rev(&s, &e, n));
                 }
                 assert_eq!(r.get(&s), all.get(&s));
+            }
+            // What is noted of a read covers every write that would change it.
+            let w = Watched { base: &all, seen: Default::default() };
+            let (s, e, n) = (vec![1, rnd(24) as u8], vec![1, rnd(26) as u8], 1 + rnd(6) as usize);
+            if s < e {
+                let read = |r: &dyn Reader, how: u64| match how {
+                    0 => r.scan(&s, &e, n),
+                    1 => r.scan_rev(&s, &e, n),
+                    _ => r.get(&s).map(|v| (s.clone(), v)).into_iter().collect(),
+                };
+                let how = rnd(3);
+                let before = read(&w, how);
+                let (k, v) = (vec![1, rnd(24) as u8], (rnd(2) > 0).then(|| vec![200]));
+                let mut recent = Recent::default();
+                recent.note(100, Some(&[k.clone()]));
+                let clash = recent.changed(99, &w.seen.borrow(), &Batch::default());
+                assert!(!recent.changed(100, &w.seen.borrow(), &Batch::default()));
+                match v {
+                    Some(v) => drop(all.0.insert(k, v)),
+                    None => drop(all.0.remove(&k)),
+                }
+                assert!(clash || read(&all, how) == before);
             }
             over.applied(99);
             assert!(over.is_empty() && over.top.is_empty() && over.bytes == 0);

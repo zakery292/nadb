@@ -30,7 +30,7 @@ use nadb_store::{Done, Job, Store};
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
-use crate::overlay::{Overlay, OverlayReader};
+use crate::overlay::{Overlay, OverlayReader, Recent, Watched};
 use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
 use crate::wal::{self, Wal};
@@ -39,6 +39,8 @@ pub(crate) enum Ev {
     /// `at`: when the listener read it off the wire (to measure how long
     /// it waits for the loop).
     Peer { from: NodeId, msg: Message, at: Instant },
+    /// A peer's message waits, and the loop slept.
+    Wake,
     Client { line: String, reply: crate::answer::Reply },
     Flushed { seq: u64 },
     Store(Done),
@@ -106,6 +108,8 @@ pub struct ServeOpts {
     pub cluster: Vec<Member>,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
     pub election_ms: u64,
+    /// When an SQL write is confirmed.
+    pub durability: Durability,
     /// Read-only HTTP JSON API (and the console's files) on this address.
     pub http: Option<String>,
     /// Directory of static files served at / by the HTTP listener.
@@ -187,10 +191,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Listeners.
     let shared_catalog: SharedCatalog = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
     {
-        let ev_tx = peer_tx.clone();
+        let (wake, ev_tx) = (ev_tx.clone(), peer_tx.clone());
         let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
-        thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, ids, keep) }).unwrap();
+        thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, wake, ids, keep) }).unwrap();
     }
     {
         let ev_tx = ev_tx.clone();
@@ -287,6 +291,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // statement they read (by req) is confirmed, since it might never commit.
     let mut deferred: std::collections::VecDeque<(u64, crate::answer::Reply, String)> = std::collections::VecDeque::new();
     let mut sql_running: Option<Running> = None;
+    // Writes that look for their rows on a thread while others go on, and
+    // what was written meanwhile.
+    let mut searching: Vec<Running> = Vec::new();
+    let mut recent = Recent::default();
     // Statements that wait for rows another transaction holds (rowlocks.rs),
     // and whether one may have ended since they were looked at.
     let mut waiting: Vec<Waiting> = Vec::new();
@@ -368,11 +376,17 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(ev)
         } else {
             peer_streak = 0;
-            match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
+            // A peer's message wakes it: a write waits for one on each side,
+            // and each lay up to a millisecond until the next tick.
+            keep.asleep.store(true, Ordering::SeqCst);
+            let ev = peer_rx.try_recv().ok().or_else(|| match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
+                Ok(Ev::Wake) => peer_rx.try_recv().ok(),
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
-            }
+            });
+            keep.asleep.store(false, Ordering::SeqCst);
+            ev
         };
         // While an install has the core paused, its inputs wait.
         let ev = match ev {
@@ -387,6 +401,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             turn = Instant::now();
         }
         what = match &ev {
+            Some(Ev::Wake) => "idle",
             Some(Ev::Peer { .. }) => "peer message",
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
@@ -410,6 +425,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 outs = node.step(now(), Input::Receive { from, msg })
             }
+            Some(Ev::Wake) => {}
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
             Some(Ev::SnapshotReq { tx }) => {
@@ -479,7 +495,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             Some(Ev::Wrote { seq, done }) => {
                 // (Another seq: the Peacekeeper changed meanwhile.)
-                if let Some(r) = sql_running.as_mut().filter(|r| r.away == Some(seq)) {
+                if let Some(r) = searching.iter_mut().chain(sql_running.as_mut()).find(|r| r.away == Some(seq)) {
                     r.back = Some(done);
                 }
             }
@@ -719,7 +735,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         // Those that waited for a transaction that has ended run again, each
         // before others that want the same rows.
-        if relook && !waiting.is_empty() && !sql_queue.iter().any(|q| q.5.woken) && !sql_running.as_ref().is_some_and(|r| r.opts.woken) {
+        if relook && !waiting.is_empty() && !sql_queue.iter().any(|q| q.5.woken) && !searching.iter().chain(&sql_running).any(|r| r.opts.woken) {
             relook = false;
             let mut go: Vec<Waiting> = Vec::new();
             for w in std::mem::take(&mut waiting) {
@@ -742,7 +758,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         // SQL writes run one at a time on the Peacekeeper, against a fully
         // applied log, so each statement sees every earlier one (doc 08 §4).
         if node.role() != Role::Leader {
-            if let Some(r) = sql_running.take() {
+            recent.clear();
+            for r in searching.drain(..).chain(sql_running.take()) {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
             while let Some((_, _, _, _, reply, _)) = sql_queue.pop_front() {
@@ -774,7 +791,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // all that anyone was told of, but not past an earlier statement
             // of their own connection.
             while applied {
-                let mut before: HashSet<u64> = sql_running.iter().map(|r| r.opts.conn).collect();
+                let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).collect();
                 let next = sql_queue.iter().position(|q| {
                     let go = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
                     before.insert(q.5.conn);
@@ -858,15 +875,50 @@ pub fn serve(opts: ServeOpts) -> ! {
             // Writes, one after another, for some milliseconds.
             let writes = Instant::now();
             while writes.elapsed() < Duration::from_millis(3) {
-                let mut before: HashSet<u64> = HashSet::new();
-                let at = if sql_running.is_some() { None } else { sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2)) };
-                let next = match (&sql_running, at) {
+                if searching.is_empty() {
+                    recent.clear();
+                }
+                // One that has found its rows goes first. Were they, or
+                // anything it looked at, changed meanwhile, it looks again,
+                // and in the end alone.
+                if sql_running.is_none() {
+                    if let Some(i) = searching.iter().position(|r| r.back.is_some()) {
+                        let r = &searching[i];
+                        if !sql_may_start(&node, &store, &overlay, sql_inflight.len(), &Stmt::Commit, false) {
+                            break;
+                        }
+                        let (res, _, seen) = r.back.as_ref().unwrap();
+                        let none = Batch::default();
+                        let own = res.as_ref().map_or(&none, |d| &d.0);
+                        let ids = own.changes.keys().any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
+                        let again = ids || recent.changed(r.at, seen, own);
+                        let r = searching.remove(i);
+                        if again {
+                            sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
+                        } else {
+                            sql_running = Some(r);
+                        }
+                    }
+                }
+                let mut before: HashSet<u64> = searching.iter().map(|r| r.opts.conn).collect();
+                // (A search sees what was confirmed, so that must be applied.)
+                let no_search = searching.len() >= SEARCHES || store.applied() < acked;
+                let at = if sql_running.is_some() {
+                    None
+                } else {
+                    sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0)))
+                };
+                let (stmt, alone) = match (&sql_running, at) {
                     (Some(r), _) if r.away.is_some() && r.back.is_none() => break,
-                    (Some(r), _) => (&r.stmt, r.opts.session(&r.db)),
-                    (None, Some(i)) => (&sql_queue[i].2, sql_queue[i].5.session(&sql_queue[i].0)),
+                    (Some(r), _) => (&r.stmt, false),
+                    (None, Some(i)) => {
+                        let q = &sql_queue[i];
+                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5.session(&q.0)));
+                        (&q.2, q.2.is_ddl() || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                    }
                     (None, None) => break,
                 };
-                if catalog.is_none() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), next.0, &next.1, catalog.as_ref()) {
+                if catalog.is_none() || alone && !searching.is_empty() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), stmt, alone) {
                     break;
                 }
                 let base = StoreReader { store: &store, at: store.applied() };
@@ -977,7 +1029,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, rows: None });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None });
                                         }
                                     }
                                 }
@@ -996,7 +1048,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                                 t.used = Instant::now();
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, rows: None });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None });
                         }
                     }
                 }
@@ -1013,10 +1065,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                         what = "starting a write";
                         write_seq += 1;
                         r.away = Some(write_seq);
+                        r.at = view.at;
+                        r.reserved = ai_reserved.clone();
                         let (seq, cat, back) = (write_seq, cat.clone(), ev_tx.clone());
                         let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
                         let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
-                        let note = notes_reads(r, &txs);
+                        let note = r.tx.is_some();
                         let started = crate::limits::thread("write", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
@@ -1025,17 +1079,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let none = Batch::default();
                                 let at = view.at;
                                 let vr = ViewReader(view);
+                                let vr = Watched { base: &vr, seen: Default::default() };
                                 let rd = TxReader { base: &vr, batch: in_tx.as_deref().unwrap_or(&none), reserved: &reserved, log: note.then_some(&log) };
-                                carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at)
-                            }))
-                            .unwrap_or_else(|p| Err(panic_detail(p)));
+                                let res = carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at);
+                                (res, vr.seen.into_inner())
+                            }));
+                            // (What a panic saw is not known: not looked at again.)
+                            let (res, seen) = res.unwrap_or_else(|p| (Err(panic_detail(p)), Default::default()));
                             // (The loop adds to the transaction's writes: not a copy.)
                             drop(in_tx);
-                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner()) });
+                            let _ = back.send(Ev::Wrote { seq, done: (res, log.into_inner(), seen) });
                         });
                         if let Err(e) = started {
                             no_thread("write", &e);
-                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default()));
+                            r.back = Some((Err("the server cannot start another thread now; try again".into()), TxLog::default(), Default::default()));
+                        }
+                        if searches_beside(&r.stmt, &r.opts, catalog.as_ref(), &r.db) {
+                            overlay.since(r.at).for_each(|(i, keys)| recent.note(i, keys));
+                            searching.extend(sql_running.take());
                         }
                     }
                 }
@@ -1051,13 +1112,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let tx_log = std::cell::RefCell::new(TxLog::default());
                 let empty_batch = Batch::default();
                 let note = notes_reads(&r, &txs);
+                let mut seen = crate::rowlocks::Ranges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
                 let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
-                if let Some((res, log)) = r.back.take() {
+                if let Some((res, log, s)) = r.back.take() {
                     tx_log.replace(log);
+                    seen = s;
                     (r.batch, r.out, r.rows) = res?;
                     return Ok(true);
                 }
@@ -1114,7 +1177,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Err(p) => Err(panic_detail(p)),
                 };
                 // Read an unconfirmed statement: hold the answer until it is confirmed.
-                let depends_on = if overlay.is_empty() { None } else { sql_inflight.back().map(|f| f.0) };
+                let depends_on = if overlay.is_empty() && opts.durability == Durability::Default { None } else { sql_inflight.back().map(|f| f.0) };
                 let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>| match depends_on {
                     Some(req) => deferred.push_back((req, reply.clone(), text)),
                     None => {
@@ -1126,6 +1189,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut want = Locks::default();
                 if !matches!(step, Ok(false)) && (r.tx.is_some() || !txs.is_empty()) && !matches!(r.stmt, Stmt::Commit) && !r.stmt.is_ddl() {
                     want = wanted(&r, &tx_log.borrow());
+                    if r.tx.is_none() {
+                        want.read(&seen, locks_exclusive(&r.stmt));
+                    }
                 }
                 let nowait = matches!(&r.stmt, Stmt::Select(s) if s.lock.is_some_and(|l| l.nowait));
                 match step {
@@ -1143,7 +1209,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             answer(&r.reply, format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} statements are waiting for locks; try again\"}}", QUERIES_WAITING), &mut deferred);
                         } else {
                             let since = r.opts.waits_since.unwrap_or_else(Instant::now);
-                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want });
+                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want });
                         }
                     }
                     Err(e) => {
@@ -1199,9 +1265,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                         } else {
                             let req = next_req;
                             next_req += 1;
-                            outs.extend(node.step(now(), Input::Write { req, payload, level: Durability::Default }));
+                            outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
                             sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
                             overlay.push(node.last_index(), r.opts.conn, std::mem::take(&mut r.batch));
+                            if !searching.is_empty() {
+                                overlay.since(node.last_index() - 1).for_each(|(i, keys)| recent.note(i, keys));
+                            }
                         }
                     }
                 }
@@ -1500,6 +1569,8 @@ type Outgoing = (Instant, Vec<u8>, u64);
 #[derive(Default)]
 struct Keepalive {
     since: StartInstant,
+    /// The loop waits for an event: a peer's message must wake it.
+    asleep: std::sync::atomic::AtomicBool,
     /// `since`-relative time the loop last started a turn.
     loop_ms: AtomicU64,
     /// The term while this node is Peacekeeper, 0 otherwise (as of the start
@@ -1751,11 +1822,11 @@ fn addr_label(a: &str) -> &str {
     a
 }
 
-fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     for stream in l.incoming().flatten() {
         let ev = ev.clone();
         let ids = ids.clone();
-        let keep = keep.clone();
+        let (keep, wake) = (keep.clone(), wake.clone());
         let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
             let _ = stream.set_nodelay(true);
             let mut r = BufReader::with_capacity(256 * 1024, stream);
@@ -1793,6 +1864,9 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
                         }
                         if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
                             return;
+                        }
+                        if keep.asleep.swap(false, Ordering::SeqCst) {
+                            let _ = wake.try_send(Ev::Wake);
                         }
                     }
                     Err(e) => {
@@ -2382,20 +2456,29 @@ fn is_read(st: &Stmt) -> bool {
 const IN_FLIGHT: usize = 512;
 const IN_FLIGHT_BYTES: usize = 64 << 20;
 
+/// Writes that look for their rows at the same time, and how often one does
+/// so beside others.
+const SEARCHES: usize = 8;
+const SEARCH_TRIES: u8 = 3;
+
 /// May a write start now? Once the log is applied in full, any. With
-/// statements in flight, one that reads a few keys: it sees their writes
-/// through the overlay, if every entry not applied is one of them. One that
-/// changes the catalog, or that looks for its rows on a thread of its own
-/// (over a frozen view), waits for all.
-fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize, next: &Stmt, session: &Session, catalog: Option<&Catalog>) -> bool {
+/// statements in flight, one that sees their writes through the overlay, if
+/// every entry not applied is one of them. One that must run alone (it
+/// changes the catalog, or looks for its rows with no write beside it) waits
+/// for all.
+fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize, next: &Stmt, alone: bool) -> bool {
     if inflight >= IN_FLIGHT {
         return false;
     }
     if overlay.is_empty() {
         return node.applied_index() == node.last_index() && store.applied() == node.last_index();
     }
-    let Some(cat) = catalog.filter(|_| !overlay.touches_catalog() && overlay.bytes() < IN_FLIGHT_BYTES) else { return false };
-    overlay.last() == Some(node.last_index()) && overlay.len() as u64 == node.last_index().saturating_sub(store.applied()) && !next.is_ddl() && !on_a_thread(next, cat, session)
+    !alone && !next.is_ddl() && overlay.open() && overlay.bytes() < IN_FLIGHT_BYTES && overlay.last() == Some(node.last_index()) && overlay.len() as u64 == node.last_index().saturating_sub(store.applied())
+}
+
+/// Does it look for its rows on a thread while other writes go on?
+fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
+    opts.tries < SEARCH_TRIES && !st.is_ddl() && cat.is_some_and(|c| on_a_thread(st, c, &opts.session(db)))
 }
 
 /// Does a write look for its rows on a thread (it may take long)?
@@ -2480,7 +2563,7 @@ fn tables_json(c: &Catalog) -> String {
 
 /// A write statement being executed in slices on the Peacekeeper.
 /// What an UPDATE or DELETE does, and what it read.
-type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog);
+type Written = (Result<(Batch, exec::Outcome, Option<String>), String>, TxLog, crate::rowlocks::Ranges);
 
 struct Running {
     db: String,
@@ -2497,6 +2580,9 @@ struct Running {
     /// It looks for its rows on a thread: which one, and what came back.
     away: Option<u64>,
     back: Option<Written>,
+    /// ... over the state of which entry, with which ids given out.
+    at: u64,
+    reserved: HashMap<Vec<u8>, u64>,
     /// The answer of a locking read.
     rows: Option<String>,
 }
@@ -2514,6 +2600,10 @@ struct Waiting {
     want: Locks,
     /// The transactions in its way: it waits while one of them is open.
     behind: Vec<u64>,
+}
+
+fn locks_exclusive(st: &Stmt) -> bool {
+    matches!(st, Stmt::Select(s) if s.lock.is_some_and(|l| !l.share))
 }
 
 fn locks_rows(st: &Stmt) -> bool {
@@ -2536,7 +2626,7 @@ fn blockers(txs: &HashMap<u64, Tx>, want: &Locks, me: Option<u64>) -> Vec<u64> {
 fn wanted(r: &Running, log: &TxLog) -> Locks {
     let mut want = Locks::default();
     r.batch.changes.keys().for_each(|k| want.key(k, true));
-    let exclusive = matches!(&r.stmt, Stmt::Select(s) if s.lock.is_some_and(|l| !l.share));
+    let exclusive = locks_exclusive(&r.stmt);
     log.gets.keys().for_each(|k| want.key(k, exclusive));
     log.scans.iter().for_each(|((from, _, _), (_, to))| want.add(from, to, exclusive));
     want
@@ -2570,6 +2660,8 @@ pub(crate) struct SqlOpts {
     /// It waited for a row: since when, and may it go now?
     waits_since: Option<Instant>,
     woken: bool,
+    /// It looked for its rows on a thread this often, and they changed.
+    tries: u8,
 }
 
 /// What must be checked first of the views `stmt` reads: the answer to send

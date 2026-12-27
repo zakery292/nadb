@@ -69,14 +69,14 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--id", "--dir", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -132,7 +132,7 @@ fn real_main() {
         Some("serve") => {
             let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
             let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("status") => status(&cluster()),
         Some("top") => top::run(cluster(), flag("--once")),
@@ -198,6 +198,15 @@ fn real_main() {
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             std::process::exit(2);
         }
+    }
+}
+
+/// When an SQL write is confirmed (`--durability`, doc 02 §2).
+fn durability(given: Option<String>) -> nadb_core::Durability {
+    match given.as_deref() {
+        None | Some("default") => nadb_core::Durability::Default,
+        Some("instant") => nadb_core::Durability::Instant,
+        Some(_) => die("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)"),
     }
 }
 

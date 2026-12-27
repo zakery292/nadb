@@ -22,7 +22,7 @@ Rules:
 - **The order never changes.** `--instant` skips the *wait*, not the queue: it waits until everything up to and including its position is flushed on a majority. One fsync covers every entry queued behind it (group commit), so this stays cheap under load.
 - **No silent downgrade.** If a majority cannot be reached, default and `--instant` writes stall and then fail with a clear error. They never quietly become `fast` (flaw L1 in doc 01).
 - **Degraded mode.** When an ack counts on a node that holds no data (a witness, doc 03), only one data node really holds the write. In that state the default level is automatically raised to `flushed` on the remaining data node, so a confirmed write is never in only one machine's memory. Every write reports which state it committed in.
-- A connection or session can set its level once (`SET nadb_durability = instant`) or per statement.
+- For SQL the level is the server's: `nadb serve --durability instant`, the same on every node. (Not built: `SET nadb_durability` for one connection or statement.)
 
 ## 3. Peacekeeper election (correction 4)
 

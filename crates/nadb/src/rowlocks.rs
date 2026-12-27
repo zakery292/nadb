@@ -38,6 +38,22 @@ impl Ranges {
         self.0.range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(end))).next_back().is_some_and(|(_, e)| e.as_slice() > start)
     }
 
+    pub fn has(&self, k: &[u8]) -> bool {
+        self.0.range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(k))).next_back().is_some_and(|(_, e)| e.as_slice() > k)
+    }
+
+    /// Adds a range; of very many, only from the first to the last.
+    pub fn note(&mut self, start: &[u8], end: &[u8]) {
+        if self.0.len() >= 100_000 {
+            let (from, to) = (self.0.first_key_value().unwrap().0.clone(), self.0.last_key_value().unwrap().1.clone());
+            self.0.clear();
+            self.0.insert(from, to);
+        }
+        if !self.has(start) || !self.hits(end, &[end, &[0]].concat()) {
+            self.add(start.to_vec(), end.to_vec());
+        }
+    }
+
     fn meets(&self, o: &Ranges) -> bool {
         let (few, many) = if self.0.len() <= o.0.len() { (self, o) } else { (o, self) };
         few.0.iter().any(|(s, e)| many.hits(s, e))
@@ -63,6 +79,10 @@ impl Locks {
         let mut end = k.to_vec();
         end.push(0);
         self.add(k, &end, exclusive);
+    }
+
+    pub fn read(&mut self, seen: &Ranges, exclusive: bool) {
+        seen.0.iter().for_each(|(s, e)| self.add(s, e, exclusive));
     }
 
     pub fn is_empty(&self) -> bool {
