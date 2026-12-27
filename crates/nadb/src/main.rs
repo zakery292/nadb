@@ -59,7 +59,7 @@ fn main() {
     }
 }
 
-const STACK: usize = 32 << 20;
+pub const STACK: usize = 32 << 20;
 
 fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

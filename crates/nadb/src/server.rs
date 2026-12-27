@@ -230,6 +230,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let (ev_tx, dir) = (ev_tx.clone(), opts.dir.join("store"));
         thread::Builder::new()
             .name(name.into())
+            .stack_size(4 * SMALL_STACK)
             .spawn(move || {
                 crate::prio::background();
                 while let Ok(job) = job_rx.recv() {
@@ -932,7 +933,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let (seq, cat, back) = (write_seq, cat.clone(), ev_tx.clone());
                         let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
                         let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
-                        let started = thread::Builder::new().name("write".into()).spawn(move || {
+                        let started = crate::limits::thread("write", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
                             let log = std::cell::RefCell::new(TxLog::default());
@@ -1274,7 +1275,8 @@ fn count_range(t: &nadb_sql::catalog::TableDef) -> (Vec<u8>, Vec<u8>) {
 
 /// Threads for preparing one INSERT: the cores but one (the loop's).
 fn prep_threads() -> usize {
-    thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).max(1)
+    // (Fewer under an address-space limit, limits.rs.)
+    nadb_store::cpu::slots()
 }
 
 fn prepare_on_threads(ins: &nadb_sql::ast::Insert, shared: &SharedCatalog, s: &Session) -> Option<(u64, exec::Prepared)> {
@@ -1501,7 +1503,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
 /// again; it ended the whole node once (scan report on 1f48d7e).
 fn on_thread(name: &str, reply: crate::answer::Reply, work: impl FnOnce(crate::answer::Reply) + Send + 'static) {
     let refused = reply.clone();
-    if let Err(e) = thread::Builder::new().name(name.into()).spawn(move || work(reply)) {
+    if let Err(e) = crate::limits::thread(name, crate::STACK, move || work(reply)) {
         no_thread(name, &e);
         let _ = refused.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"the server cannot start another thread now; try again\"}".into());
     }
@@ -1691,6 +1693,8 @@ impl Drop for Owed<'_> {
 static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_CLIENTS: usize = 4000;
 
+const NO_ROOM: &[u8] = b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"the server cannot start another thread now; try again\"}\n";
+
 struct ClientSlot;
 impl Drop for ClientSlot {
     fn drop(&mut self) {
@@ -1708,7 +1712,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
         let ev = ev.clone();
         let shared = shared.clone();
         let slot = ClientSlot;
-        let _ = thread::Builder::new().name("client".into()).spawn(move || {
+        let spare = stream.try_clone();
+        let started = crate::limits::thread("client", crate::STACK, move || {
             let _slot = slot;
             crate::prio::background();
             let _ = stream.set_nodelay(true);
@@ -1816,7 +1821,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         Err(_) => return,
                     }));
                     let owed = owed.clone();
-                    let h = thread::Builder::new().name("client-writer".into()).stack_size(SMALL_STACK).spawn(move || {
+                    let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
                         for (rx, wait) in wrx {
                             let _settle = Owed(&owed);
                             let resp = rx
@@ -1832,7 +1837,13 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     });
                     match h {
                         Ok(h) => writer = Some((wtx, h)),
-                        Err(e) => return no_thread("client-writer", &e),
+                        Err(e) => {
+                            // (Nothing of the request has been done.)
+                            no_thread("client-writer", &e);
+                            let mut s = r.get_ref();
+                            let _ = s.write_all(NO_ROOM);
+                            return;
+                        }
                     }
                 }
                 if ev.send(ev_msg).is_err() {
@@ -1849,6 +1860,14 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                 let _ = h.join();
             }
         });
+        if let (Err(e), Ok(mut s)) = (started, spare) {
+            no_thread("client", &e);
+            // The request is read first: closing with it unread would reset
+            // the connection and lose the answer.
+            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+            let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
+            let _ = s.write_all(NO_ROOM);
+        }
     }
 }
 

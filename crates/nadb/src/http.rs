@@ -15,7 +15,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::SyncSender;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::server::Ev;
@@ -23,10 +22,20 @@ use crate::server::Ev;
 pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>) {
     for stream in l.incoming().flatten() {
         let (ev, ui) = (ev.clone(), ui.clone());
-        let _ = thread::Builder::new().name("http".into()).stack_size(crate::server::SMALL_STACK * 2).spawn(move || {
+        let spare = stream.try_clone();
+        let started = crate::limits::thread("http", crate::server::SMALL_STACK * 2, move || {
             crate::prio::background();
             let _ = handle(stream, &ev, ui.as_deref());
         });
+        // No thread (address space short): answer busy instead of dropping
+        // the connection silently, as the client and MySQL paths do.
+        if let Err(e) = started {
+            crate::server::no_thread("http", &e);
+            if let Ok(mut s) = spare {
+                let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = respond(&mut s, 503, "application/json", br#"{"ok":false,"error":"busy","detail":"the server cannot start another thread now; try again"}"#);
+            }
+        }
     }
 }
 

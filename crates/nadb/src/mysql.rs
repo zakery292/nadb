@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
 
 use crate::cluster::Member;
 use crate::SqlConn;
@@ -822,6 +821,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
         _ if d.starts_with("unknown table '") && d.ends_with("in multi delete") => (1109, "42S02"),
+        _ if d.contains("too many strings for column") => (1097, "HY000"),
+        _ if d.starts_with("primary key/partition key update is not allowed") => (1706, "HY000"),
         _ if d.starts_with("the target table") && d.ends_with("is not updatable") => (1288, "HY000"),
         _ if d.contains("cannot be null") => (1048, "23000"),
         _ if d.contains("out of range") => (1264, "22003"),
@@ -994,9 +995,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
         }
         let members = members.clone();
         let spare = s.try_clone();
-        let spawned = thread::Builder::new()
-            .name("mysql-conn".into())
-            .spawn(move || {
+        let spawned = crate::limits::thread("mysql-conn", crate::STACK, move || {
                 let _open = Open;
                 crate::prio::background();
                 let _ = s.set_nodelay(true);

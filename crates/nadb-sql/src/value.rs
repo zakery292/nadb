@@ -132,7 +132,7 @@ impl Members {
         match t {
             "" => 0,
             _ if !self.set => self.at(t).map_or(0, |i| i as u64 + 1),
-            _ => t.split(',').filter_map(|x| self.at(x)).fold(0, |n, i| n | 1 << i),
+            _ => t.split(',').filter_map(|x| self.at(x)).fold(0, |n, i| n | 1u64.checked_shl(i as u32).unwrap_or(0)),
         }
     }
 }

@@ -100,6 +100,11 @@ fn default_collation(charset: &str) -> String {
 /// a subquery (MySQL refuses them at CREATE / ALTER: 3102, 3769, 3814).
 /// Review of 146589d: they were accepted and every INSERT then failed.
 pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
+    // A bit for each member, in 64 (review of 80e1ed8: 65 were taken, and
+    // reading the 65th as a number overflowed).
+    if let Some(c) = ct.columns.iter().find(|c| c.ty.base == crate::ast::Base::Set && c.ty.members.len() > 64) {
+        return Err(format!("Too many strings for column {} and SET", c.name));
+    }
     for c in &ct.columns {
         if c.generated.as_ref().is_some_and(|(e, _)| crate::query::has_subquery(e)) {
             return Err(format!("Expression of generated column '{}' contains a disallowed function.", c.name));

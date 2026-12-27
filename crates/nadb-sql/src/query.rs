@@ -4160,6 +4160,16 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
                 None => found.push(Found { si: *si, set: vec![*ci], at: HashMap::new(), rows: Vec::new() }),
             }
         }
+        // One name moving a row away under the other would lose the other's
+        // assignment (review of 80e1ed8): refused, as in MySQL.
+        for (i, a) in found.iter().enumerate() {
+            for b in &found[i + 1..] {
+                let (x, y) = (&sources[a.si], &sources[b.si]);
+                if x.def.name == y.def.name && a.set.iter().chain(&b.set).any(|c| x.def.pk.iter().any(|p| p.col == *c)) {
+                    return Err(format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'", x.binding, y.binding));
+                }
+            }
+        }
         let mut c2 = ctx.clone();
         join_rows(&sources, &conds, rd, ctx, &mut |row| {
             // The row to write, by table: its key if it is new here.
@@ -5830,6 +5840,29 @@ mod tests {
         // A DATE next to a DATETIME, also where a bracketed join hands the condition down.
         let (n, _) = rows("SELECT COUNT(*) FROM l JOIN (r JOIN l AS x ON x.id = r.id) ON l.d = r.m WHERE l.id < 28");
         assert_eq!(n, "500");
+    }
+
+    #[test]
+    fn a_table_updated_under_two_names_keeps_its_keys() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, y INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,10), (2,20), (3,30)").unwrap();
+        for set in ["p.id = p.id + 10, q.y = q.y + 1", "p.y = 1, q.id = q.id + 10"] {
+            assert!(run(&db, &format!("UPDATE t p JOIN t q ON q.id = p.id + 1 SET {}", set)).unwrap_err().contains("updated both as 'p' and 'q'"));
+        }
+        assert_eq!(q(&db, "SELECT id, y FROM t ORDER BY id"), vec![vec!["1", "10"], vec!["2", "20"], vec!["3", "30"]]);
+        run(&db, "UPDATE t p JOIN t q ON q.id = p.id + 1 SET p.id = p.id + 10").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM t ORDER BY id"), vec![vec!["3"], vec!["11"], vec!["12"]]);
+    }
+
+    #[test]
+    fn a_set_has_at_most_64_members() {
+        let db = Mem::default();
+        let table = |n: usize| format!("CREATE TABLE s{} (id INT PRIMARY KEY, s SET({}))", n, (1..=n).map(|i| format!("'m{}'", i)).collect::<Vec<_>>().join(","));
+        assert!(run(&db, &table(65)).unwrap_err().contains("Too many strings for column s"));
+        run(&db, &table(64)).unwrap();
+        run(&db, "INSERT INTO s64 VALUES (1, 'm64,m1')").unwrap();
+        assert_eq!(q(&db, "SELECT s FROM s64 WHERE s + 0 <> 0"), vec![vec!["m1,m64"]]);
     }
 
     #[test]

@@ -7,12 +7,14 @@
 //! several threads 1.3 to 4 times slower. (A container's memory limit counts
 //! memory in use and is not meant.)
 
+use std::io::{Error, ErrorKind};
 use std::sync::OnceLock;
+use std::thread::{Builder, JoinHandle};
 
 const GIB: u64 = 1 << 30;
 
 /// The address space this process may reserve, if that is limited.
-fn space() -> Option<u64> {
+pub fn space() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -46,6 +48,26 @@ pub fn connections(most: usize) -> usize {
     share(space().map(|s| s / 3), 66 << 20, 2, most)
 }
 
+/// What must stay free beside a new thread's stack: its signal stack, the
+/// allocator's next piece, and room for the threads already at work.
+fn spare(space: u64, stack: usize) -> u64 {
+    (if stack > crate::server::SMALL_STACK { space / 8 } else { space / 16 }) + stack as u64
+}
+
+/// Start a thread for a client, unless what is left of a limited address
+/// space is short: then an error, as when the system starts none. Asking the
+/// system until it says no is too late: a thread whose signal stack does not
+/// fit ends the process (review of 80e1ed8: twenty requests under 1 GiB).
+pub fn thread<T: Send + 'static>(name: &str, stack: usize, work: impl FnOnce() -> T + Send + 'static) -> std::io::Result<JoinHandle<T>> {
+    if let Some(s) = space() {
+        let used = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmSize:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) << 10;
+        if used + spare(s, stack) > s {
+            return Err(Error::new(ErrorKind::OutOfMemory, format!("{} MiB of the address space limit of {} MiB are in use", used >> 20, s >> 20)));
+        }
+    }
+    Builder::new().name(name.into()).stack_size(stack).spawn(work)
+}
+
 /// First thing in a server, before it starts threads.
 pub fn keep() {
     let Some(s) = space() else { return };
@@ -72,5 +94,7 @@ mod tests {
         assert_eq!(share(Some(3 * GIB), GIB / 4, 2, 16), 12);
         assert_eq!(share(Some(GIB / 8), GIB / 4, 2, 16), 2);
         assert_eq!(share(Some(1 << 39), GIB / 4, 2, 16), 16);
+        assert_eq!(spare(GIB, 32 << 20), (128 + 32) << 20);
+        assert_eq!(spare(GIB, crate::server::SMALL_STACK), (64 + 1) << 20);
     }
 }
