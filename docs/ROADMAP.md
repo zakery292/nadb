@@ -148,7 +148,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 |---|---|
 | ✅ P1 | Filters and grouping over 2.55 M rows: about 0.3 s and 0.55 s on three CPUs |
 | ⬜ P2 | CPU per scanned row: about three times that of a B-tree database on narrow rows |
-| ⬜ P3 | Batching and pipelining writes; the event loop on more than one thread |
+| 🔨 P3 | Done: writes by key (`INSERT`, `UPDATE`, `DELETE`, `COMMIT`) start while up to 512 earlier ones wait for confirmation (`overlay.rs`), 3 to 5 times the rate at 8 to 128 connections. Open: writes that search for their rows still wait for all others, one connection is held by two network trips and an fsync, the event loop is one thread |
 | ⬜ P4 | Joins and transaction reads on several threads |
 | ✅ P5 | `GROUP BY` with only `MIN`/`MAX` of the next index column: a seek per group (08) |
 

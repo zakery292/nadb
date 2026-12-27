@@ -30,6 +30,7 @@ use nadb_store::{Done, Job, Store};
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
+use crate::overlay::{Overlay, OverlayReader};
 use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
 use crate::wal::{self, Wal};
@@ -270,7 +271,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
     let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
-    let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
+    let mut overlay = Overlay::default();
+    // The last entry a client was told of: a read sees at least that
+    // (MAX: a new Peacekeeper, which must have applied all it holds).
+    let mut acked = u64::MAX;
     // Committed entries a follower has yet to apply: applied in 5 ms slices
     // between other work, not all in the turn they commit in (a full
     // pipeline of eight prepared batches held a follower's loop for 168 ms
@@ -719,8 +723,13 @@ pub fn serve(opts: ServeOpts) -> ! {
             relook = false;
             let mut go: Vec<Waiting> = Vec::new();
             for w in std::mem::take(&mut waiting) {
-                if go.iter().any(|g| g.want.clash(&w.want)) || !blockers(&txs, &w.want, w.opts.tx).is_empty() {
+                if w.behind.iter().any(|b| txs.contains_key(b)) {
                     waiting.push(w);
+                    continue;
+                }
+                let behind = blockers(&txs, &w.want, w.opts.tx);
+                if !behind.is_empty() || go.iter().any(|g| g.want.clash(&w.want)) {
+                    waiting.push(Waiting { behind, ..w });
                 } else {
                     go.push(w);
                 }
@@ -746,32 +755,32 @@ pub fn serve(opts: ServeOpts) -> ! {
             txs.clear();
             ai_reserved.clear();
             overlay.clear();
-                    fail_deferred(&mut deferred);
-        } else if !store.backlogged() && !node.is_recovering() && sql_may_start(&node, &store, &overlay, &sql_inflight, sql_running.as_ref().map(|r| &r.stmt).or(sql_queue.front().map(|q| &q.2)), catalog.is_some()) {
-            let base = StoreReader { store: &store, at: store.applied() };
-            let rd = OverlayReader { base: &base, overlay: &overlay };
-            if catalog.is_none() {
-                catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+            acked = u64::MAX;
+            fail_deferred(&mut deferred);
+        } else if !store.backlogged() && !node.is_recovering() {
+            if acked == u64::MAX {
+                acked = node.last_index();
             }
-            publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
-            // Reads (SELECT, SHOW) start here like any statement, so they see
-            // everything sent before them, then run on their own thread over a
-            // frozen view while the loop goes on.
-            // (Those past an UPDATE that still looks for its rows see the
-            // state before it, as in MySQL.)
-            loop {
-                let next = match &sql_running {
-                    _ if !overlay.is_empty() || store.applied() != node.last_index() => None,
-                    None => Some(0),
-                    // Past the writes that wait for it too, but not past an
-                    // earlier statement of the read's own connection.
-                    Some(r) if r.away.is_some() && r.back.is_none() => {
-                        let mut before = HashSet::from([r.opts.conn]);
-                        sql_queue.iter().position(|q| !before.contains(&q.5.conn) && (is_read(&q.2) || !before.insert(q.5.conn)))
-                    }
-                    Some(_) => None,
-                };
-                let Some(i) = next.filter(|&i| sql_queue.get(i).is_some_and(|q| is_read(&q.2))) else { break };
+            let applied = store.applied() >= acked && !overlay.touches_catalog();
+            if applied {
+                if catalog.is_none() {
+                    let base = StoreReader { store: &store, at: store.applied() };
+                    catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+                }
+                publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+            }
+            // Reads (SELECT, SHOW) run on their own threads over a frozen
+            // view while the loop goes on: past the writes that wait, seeing
+            // all that anyone was told of, but not past an earlier statement
+            // of their own connection.
+            while applied {
+                let mut before: HashSet<u64> = sql_running.iter().map(|r| r.opts.conn).collect();
+                let next = sql_queue.iter().position(|q| {
+                    let go = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
+                    before.insert(q.5.conn);
+                    go
+                });
+                let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, opts) = sql_queue.remove(i).unwrap();
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
@@ -846,8 +855,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                         drop(slot);
                     }));
             }
+            // Writes, one after another, for some milliseconds.
+            let writes = Instant::now();
+            while writes.elapsed() < Duration::from_millis(3) {
+                let mut before: HashSet<u64> = HashSet::new();
+                let at = if sql_running.is_some() { None } else { sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2)) };
+                let next = match (&sql_running, at) {
+                    (Some(r), _) if r.away.is_some() && r.back.is_none() => break,
+                    (Some(r), _) => (&r.stmt, r.opts.session(&r.db)),
+                    (None, Some(i)) => (&sql_queue[i].2, sql_queue[i].5.session(&sql_queue[i].0)),
+                    (None, None) => break,
+                };
+                if catalog.is_none() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), next.0, &next.1, catalog.as_ref()) {
+                    break;
+                }
+                let base = StoreReader { store: &store, at: store.applied() };
+                let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
-                if let Some((db, text, stmt, prep, reply, opts)) = sql_queue.pop_front() {
+                if let Some((db, text, stmt, prep, reply, opts)) = at.and_then(|i| sql_queue.remove(i)) {
                     if let Some(first) = catalog.as_ref().and_then(|cat| views_first(&stmt, cat, &opts, &db)) {
                         let _ = reply.send(first);
                         continue;
@@ -934,9 +959,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // so it starts only then): check what the transaction's
                                 // writes read is still so, then write it all as one entry.
                                 relook = true;
-                                let base = StoreReader { store: &store, at: store.applied() };
                                 let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                                match t.conflict(&base, current, now_cat.as_deref()) {
+                                match t.conflict(&rd, current, now_cat.as_deref()) {
                                     Some(why) => {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
@@ -945,7 +969,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                         for (k, v) in b.changes.iter_mut() {
                                             if is_counter(k) {
                                                 let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
-                                                let now = base.get(k).map(|x| counter_value(&x)).unwrap_or(0);
+                                                let now = rd.get(k).map(|x| counter_value(&x)).unwrap_or(0);
                                                 *v = Some(mine.max(now).to_le_bytes().to_vec());
                                             }
                                         }
@@ -953,7 +977,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts::default(), away: None, back: None, rows: None });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, rows: None });
                                         }
                                     }
                                 }
@@ -981,10 +1005,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
-            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && (matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) || matches!(&r.stmt, Stmt::Insert(i) if i.select.is_some()) || matches!(&r.stmt, Stmt::CreateTable(c) if c.select.is_some()) || matches!(r.stmt, Stmt::CreateView(_)))) {
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
                 let cat = catalog.as_ref().unwrap();
                 let session = r.opts.session(&r.db);
-                if !nadb_sql::query::is_point_write(&r.stmt, cat, &session) {
+                if on_a_thread(&r.stmt, cat, &session) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -1119,7 +1143,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             answer(&r.reply, format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} statements are waiting for locks; try again\"}}", QUERIES_WAITING), &mut deferred);
                         } else {
                             let since = r.opts.waits_since.unwrap_or_else(Instant::now);
-                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, waits_since: Some(since), ..r.opts }, want });
+                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want });
                         }
                     }
                     Err(e) => {
@@ -1177,10 +1201,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                             next_req += 1;
                             outs.extend(node.step(now(), Input::Write { req, payload, level: Durability::Default }));
                             sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
-                            overlay.push_back((node.last_index(), std::mem::take(&mut r.batch)));
+                            overlay.push(node.last_index(), r.opts.conn, std::mem::take(&mut r.batch));
                         }
                     }
                 }
+            }
             }
         }
         if let Some(Install::Draining { index, term }) = install {
@@ -1240,9 +1265,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
-                Output::Ack { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
+                Output::Ack { req, index, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, ok, reply) = sql_inflight.remove(i).unwrap();
+                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
                     let _ = reply.send(ok);
                     while deferred.front().is_some_and(|d| d.0 <= req) {
                         let (_, reply, text) = deferred.pop_front().unwrap();
@@ -1257,6 +1283,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
                 Output::Ack { req, index, level, degraded } => {
+                    acked = if acked == u64::MAX { acked } else { acked.max(index) };
                     if let Some(r) = pending.remove(&req) {
                         let _ = r.send(format!(
                             "{{\"ok\":true,\"index\":{},\"level\":\"{:?}\",\"degraded\":{},\"node\":{}}}",
@@ -1282,9 +1309,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     } else {
                         apply_q.push_back(entry);
                     }
-                    while overlay.front().is_some_and(|(i, _)| *i <= store.applied()) {
-                        overlay.pop_front();
-                    }
+                    overlay.applied(store.applied());
                 }
                 Output::Rollback { to } => {
                     // Queued entries up to the rollback point are kept; the
@@ -1337,9 +1362,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     break;
                 }
             }
-            while overlay.front().is_some_and(|(i, _)| *i <= store.applied()) {
-                overlay.pop_front();
-            }
+            overlay.applied(store.applied());
         }
         if node.term() != seen_term {
             let quiet: Vec<String> = heard.iter().map(|(id, t)| format!("{}:{}ms", id, t.elapsed().as_millis())).collect();
@@ -2350,49 +2373,40 @@ fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, crate::answer::
     }
 }
 
-/// A statement may start now. With nothing in flight: once the log is fully
-/// applied (each statement sees every earlier one). With statements in
-/// flight: only an INSERT, only while every unapplied log entry is one of
-/// them (their batches are in the overlay, so nothing is unseen), and at
-/// most 8 at a time. A statement that changes the catalog waits for all.
 fn is_read(st: &Stmt) -> bool {
     matches!(st, Stmt::Select(_) | Stmt::Show(_)) && !locks_rows(st)
 }
 
-fn sql_may_start(node: &Node, store: &Store, overlay: &std::collections::VecDeque<(u64, Batch)>, inflight: &std::collections::VecDeque<(u64, String, crate::answer::Reply)>, next: Option<&Stmt>, have_catalog: bool) -> bool {
-    let all_applied = node.applied_index() == node.last_index() && store.applied() == node.last_index();
-    if overlay.is_empty() {
-        // Statements still waiting only for their confirmation are applied already.
-        return all_applied && (inflight.len() < 8 || inflight.is_empty());
-    }
-    if !have_catalog || inflight.len() >= 8 || !matches!(next, Some(Stmt::Insert(_))) || overlay.iter().any(|(_, b)| b.touches_catalog()) {
+/// Entries of statements proposed and not confirmed, and the bytes of those
+/// not applied: more wait.
+const IN_FLIGHT: usize = 512;
+const IN_FLIGHT_BYTES: usize = 64 << 20;
+
+/// May a write start now? Once the log is applied in full, any. With
+/// statements in flight, one that reads a few keys: it sees their writes
+/// through the overlay, if every entry not applied is one of them. One that
+/// changes the catalog, or that looks for its rows on a thread of its own
+/// (over a frozen view), waits for all.
+fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize, next: &Stmt, session: &Session, catalog: Option<&Catalog>) -> bool {
+    if inflight >= IN_FLIGHT {
         return false;
     }
-    let unapplied = node.last_index().saturating_sub(store.applied());
-    overlay.back().is_some_and(|(i, _)| *i == node.last_index()) && overlay.len() as u64 == unapplied && overlay.iter().all(|(i, _)| *i > store.applied())
+    if overlay.is_empty() {
+        return node.applied_index() == node.last_index() && store.applied() == node.last_index();
+    }
+    let Some(cat) = catalog.filter(|_| !overlay.touches_catalog() && overlay.bytes() < IN_FLIGHT_BYTES) else { return false };
+    overlay.last() == Some(node.last_index()) && overlay.len() as u64 == node.last_index().saturating_sub(store.applied()) && !next.is_ddl() && !on_a_thread(next, cat, session)
 }
 
-/// The store at its applied index with the batches of statements still in
-/// flight on top, newest first. Only point reads (what an INSERT does);
-/// scans see the store alone, and only run when nothing is in flight.
-struct OverlayReader<'a> {
-    base: &'a StoreReader<'a>,
-    overlay: &'a std::collections::VecDeque<(u64, Batch)>,
-}
-
-impl Reader for OverlayReader<'_> {
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        for (_, b) in self.overlay.iter().rev() {
-            if let Some(v) = b.changes.get(key) {
-                return v.clone();
-            }
-        }
-        self.base.get(key)
-    }
-    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        debug_assert!(self.overlay.is_empty(), "scan while statements are in flight");
-        self.base.scan(start, end, limit)
-    }
+/// Does a write look for its rows on a thread (it may take long)?
+fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
+    let looks = match st {
+        Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
+        Stmt::Insert(i) => i.select.is_some(),
+        Stmt::CreateTable(c) => c.select.is_some(),
+        _ => false,
+    };
+    looks && !nadb_sql::query::is_point_write(st, cat, session)
 }
 
 struct StoreReader<'a> {
@@ -2498,6 +2512,8 @@ struct Waiting {
     reply: crate::answer::Reply,
     opts: SqlOpts,
     want: Locks,
+    /// The transactions in its way: it waits while one of them is open.
+    behind: Vec<u64>,
 }
 
 fn locks_rows(st: &Stmt) -> bool {

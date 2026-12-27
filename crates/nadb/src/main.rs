@@ -30,6 +30,7 @@ mod sysinfo;
 mod wal;
 mod limits;
 mod locks;
+mod overlay;
 mod rowlocks;
 mod prio;
 mod answer;
