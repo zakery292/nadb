@@ -212,6 +212,18 @@ impl Scan<'_> {
     }
 }
 
+/// `IDENTIFIED [WITH plugin]`: only the plugins nadb answers as (native;
+/// caching_sha2 clients are switched to native at login).
+fn plugin_ok(p: &mut Scan) -> Result<(), String> {
+    if p.kw("WITH") {
+        let plugin = p.name().unwrap_or_default();
+        if !plugin.eq_ignore_ascii_case("mysql_native_password") && !plugin.eq_ignore_ascii_case("caching_sha2_password") {
+            return Err(format!("nadb does not run the {} authentication plugin yet", plugin));
+        }
+    }
+    Ok(())
+}
+
 /// None when `sql` is not an account statement; Some(Err) when it is one
 /// nadb does not run (or cannot read).
 pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
@@ -224,11 +236,8 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
         let if_not_exists = p.kw("IF") && p.kw("NOT") && p.kw("EXISTS");
         let Some((user, host)) = p.account() else { return Some(Err("CREATE USER: expected an account name".into())) };
         let password = if p.kw("IDENTIFIED") {
-            if p.kw("WITH") {
-                let plugin = p.name().unwrap_or_default();
-                if !plugin.eq_ignore_ascii_case("mysql_native_password") && !plugin.eq_ignore_ascii_case("caching_sha2_password") {
-                    return unsupported(&format!("the {} authentication plugin", plugin));
-                }
+            if let Err(e) = plugin_ok(&mut p) {
+                return Some(Err(e));
             }
             if !p.kw("BY") {
                 return unsupported("IDENTIFIED ... AS (a stored hash)");
@@ -251,7 +260,14 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
         }
         let if_exists = p.kw("IF") && p.kw("EXISTS");
         let Some((user, host)) = p.account() else { return Some(Err("ALTER USER: expected an account name".into())) };
-        if !(p.kw("IDENTIFIED") && (p.kw("WITH") && p.name().is_some() || true) && p.kw("BY")) {
+        if !p.kw("IDENTIFIED") {
+            return unsupported("ALTER USER other than IDENTIFIED BY");
+        }
+        // Review of 431126e: the plugin name was read and ignored here.
+        if let Err(e) = plugin_ok(&mut p) {
+            return Some(Err(e));
+        }
+        if !p.kw("BY") {
             return unsupported("ALTER USER other than IDENTIFIED BY");
         }
         let Some(password) = p.name() else { return Some(Err("ALTER USER: expected a password".into())) };
@@ -334,6 +350,8 @@ mod tests {
         assert_eq!(parse("SET PASSWORD = 'z'"), Some(Ok(UserStmt::SetPassword { user: None, password: "z".into() })));
         assert!(matches!(parse("CREATE USER a IDENTIFIED BY 'x' PASSWORD EXPIRE"), Some(Err(_))));
         assert!(matches!(parse("CREATE USER a IDENTIFIED WITH auth_socket"), Some(Err(_))));
+        assert!(matches!(parse("ALTER USER a IDENTIFIED WITH auth_socket BY 'x'"), Some(Err(_))));
+        assert!(matches!(parse("ALTER USER a IDENTIFIED WITH mysql_native_password BY 'x'"), Some(Ok(UserStmt::Alter { .. }))));
         assert_eq!(parse("CREATE TABLE t (a INT)"), None);
         assert_eq!(parse("SET autocommit = 0"), None);
     }

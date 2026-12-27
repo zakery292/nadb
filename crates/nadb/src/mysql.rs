@@ -1043,15 +1043,18 @@ impl Conn {
                 }
             }
             UserStmt::Drop { users, if_exists } => {
-                for (u, h) in users {
-                    let sql = format!("DELETE FROM users WHERE user = {} AND host = {}", lit(u), lit(h));
-                    match run(self, &sql) {
-                        Ok(j) if changed(&j) > 0 || *if_exists => {}
-                        Err(e) if e.contains("does not exist") && *if_exists => {}
-                        Ok(_) | Err(_) => return Err((1396, failed("DROP USER", u, h))),
-                    }
+                // All or nothing, as MySQL (review of 431126e: one DELETE per
+                // name left earlier names dropped when a later one failed).
+                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
+                let missing: Vec<String> = users.iter().filter(|(u, h)| !existing.iter().any(|(eu, eh, _)| eu == u && eh == h)).map(|(u, h)| format!("'{}'@'{}'", u, h)).collect();
+                if !missing.is_empty() && !*if_exists {
+                    return Err((1396, format!("Operation DROP USER failed for {}", missing.join(","))));
                 }
-                Ok(())
+                let cond: Vec<String> = users.iter().map(|(u, h)| format!("(user = {} AND host = {})", lit(u), lit(h))).collect();
+                if existing.is_empty() {
+                    return Ok(());
+                }
+                run(self, &format!("DELETE FROM users WHERE {}", cond.join(" OR "))).map(|_| ()).map_err(|e| (1105, e))
             }
         })();
         self.sql.tx = saved;
