@@ -10,8 +10,9 @@ From a node:
 
     nadb serve ... --http 0.0.0.0:7300 --ui /path/to/nadb/ui
 
-then open `http://<node>:7300/`. When no addresses are given, the console watches
-the node that served it.
+then open `http://<node>:7300/`. Any node will do: the
+console asks it who the cluster's members are and shows them all, also when
+one has moved to another machine. There is no list to type.
 
 From anywhere else (the API allows any origin), for example:
 
@@ -21,10 +22,10 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
 
 ## Query string and storage
 
-- `nodes`: comma-separated HTTP addresses (`host:port` or full URLs) of the nodes to
-  watch. If it is missing, the console uses the list saved in this browser
-  (localStorage key `nadb.console.nodes`). If nothing is saved, it uses the page's own host.
-  The Nodes field in the header edits the list. Choosing Watch saves it and updates the address bar.
+- `nodes`: comma-separated HTTP addresses (`host:port` or full URLs) to start from. Needed
+  only when no node serves the page, or when several nodes run on one machine (the members'
+  addresses do not tell their console ports). Without a node behind the page, the Nodes field
+  in the header edits the list and Watch saves it in this browser (`nadb.console.nodes`).
 - `#/cluster` (the default), `#/tables/<database.table>` and `#/imports` link straight to a screen.
 
 ## What it does

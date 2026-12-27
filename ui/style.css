@@ -103,6 +103,7 @@ input[type="search"], input[type="text"] { min-width: 0; }
 .health[data-state="bad"] .state-dot { background: var(--down); border-radius: 1px; }
 .health[data-state="bad"] .state-word { color: var(--down); }
 .health[data-state="warn"] .state-word { color: var(--warn); }
+.nodes-form[hidden] { display: none; }
 .nodes-form { grid-area: form; display: flex; align-items: center; gap: .4rem; }
 .nodes-form label { color: var(--muted); }
 .nodes-form input { width: min(34rem, 42vw); font-family: var(--mono); font-size: .84rem; }

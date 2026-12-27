@@ -63,8 +63,44 @@ export class Cluster {
     const now = Date.now();
     this.round++;
     results.forEach((r, i) => this.absorb(nodes[i], r, now));
+    await this.follow(now);
+    if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
     this.derive(now);
     this.emit();
+  }
+
+  /**
+   * The nodes know who their members are: when one moved to another machine,
+   * watch it there (once it answers there as that node), and let go of an
+   * address that is down and belongs to no member. Members are looked for on
+   * the console port of the node that named them; several nodes on one host
+   * cannot be told apart that way, so then the list is left alone.
+   */
+  async follow(now) {
+    const from = this.peacekeeper() || this.nodes.find((n) => n.up && n.status.members);
+    const members = (from && from.status.members) || [];
+    if (!members.length || (this.nodes.every((n) => n.up) && this.nodes.length >= members.length)) return;
+    const host = (m) => m.addr.replace(/:\d+$/, '');
+    if (new Set(members.map(host)).size !== members.length) return;
+    const nodes = this.nodes;
+    const here = (m) => nodes.find((n) => (n.up ? n.status.node === m.id : new URL(n.base).hostname === host(m)));
+    const port = new URL(from.base).port;
+    const missing = members.filter((m) => !here(m));
+    const found = (await Promise.all(missing.map(async (m) => {
+      const base = `http://${host(m)}${port ? ':' + port : ''}`;
+      const r = await getJson(base + '/api/status', TIMEOUT_MS);
+      return r.ok && r.node === m.id ? base : null;
+    }))).filter(Boolean);
+    if (nodes !== this.nodes) return;
+    const all = found.length === missing.length;
+    const kept = nodes.filter((n) => n.up || !all || members.some((m) => here(m) === n));
+    if (!found.length && kept.length === nodes.length) return;
+    // (Nodes already watched keep their history.)
+    const have = new Map(kept.map((n) => [n.base, n]));
+    this.setNodes([...have.keys(), ...found]);
+    this.nodes = this.nodes.map((n) => have.get(n.base) || n);
+    this.log(now, 'info', `Watching all ${this.nodes.length} members the cluster names.`);
+    if (this.onMoved) this.onMoved(this.nodes.map((n) => n.base));
   }
 
   absorb(n, r, now) {

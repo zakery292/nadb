@@ -54,6 +54,17 @@ back, which drivers and ORMs already retry. This is optimistic and
 serializable: no lost updates, no write skew. It aborts some interleavings
 that MySQL would serialize by waiting on row locks; it never blocks.
 
+- Until it writes or runs a locking read, a transaction's SELECTs all read
+  one moment (a store view and the catalog of its first SELECT), and its
+  COMMIT is not checked: a transaction that only reads always commits, however
+  many others write (before: 0 of 301 reports beside a writer committed).
+  While it has read at most 64 KiB in 64 reads and none of that has changed,
+  the moment moves on to the present, so that a write after it meets fewer
+  changed rows. MySQL keeps the first moment then; both are what a
+  transaction begun at that moment would see. From the first write or
+  locking read on, it reads the present and COMMIT checks every read, as
+  above. `WITH CONSISTENT SNAPSHOT` takes the moment at the first SELECT, not
+  at BEGIN; READ COMMITTED is accepted and gives the same single moment.
 - Auto-increment ids handed out inside open transactions are reserved, so
   concurrent inserting transactions do not collide on ids (an id is never
   handed out twice, also when the same transaction inserts again later).

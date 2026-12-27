@@ -842,7 +842,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                     continue;
                 };
-                let cat = catalog.clone().unwrap_or_default();
+                // (Published above: shared, not a copy per read.)
+                let cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone().unwrap_or_default();
+                let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
+                    Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
+                    None => (view, cat),
+                };
                 if let Some(first) = views_first(&stmt, &cat, &opts, &db) {
                     let _ = reply.send(first);
                     continue;
@@ -957,7 +962,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default() });
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), snap: None, wrote: false });
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -1067,6 +1072,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         _ => {
                             if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                                 t.used = Instant::now();
+                                // From here its reads are of the present, and COMMIT checks them.
+                                (t.wrote, t.snap) = (true, None);
                             }
                             sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None });
                         }
@@ -2315,7 +2322,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -2340,6 +2347,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         lp.join(","),
         reads,
         peers.join(","),
+        client_addr.iter().map(|(id, a)| format!("{{\"id\":{},\"addr\":\"{}\"}}", id, esc(a))).collect::<Vec<_>>().join(","),
         crate::sysinfo::snapshot(dir)
     )
 }
@@ -2756,6 +2764,11 @@ struct Tx {
     /// The connection it belongs to, and the rows it holds.
     conn: u64,
     locks: Locks,
+    /// What its SELECTs read, from the first one until it writes or locks:
+    /// the store and the catalog of one moment.
+    snap: Option<(nadb_store::View, std::sync::Arc<Catalog>)>,
+    /// It ran a write or a locking read.
+    wrote: bool,
 }
 
 fn change_bytes(k: &[u8], v: &Option<Vec<u8>>) -> usize {
@@ -2818,6 +2831,26 @@ fn tx_lost(dropped: &mut HashMap<u64, String>, id: u64) -> String {
 }
 
 impl Tx {
+    /// What its next plain SELECT reads, `view` and `cat` being the present.
+    /// Before it writes or locks, all its SELECTs read one moment, so a
+    /// transaction that only reads sees a consistent state and always
+    /// commits. While it has read little and nothing of that has changed,
+    /// that moment moves on to the present: it could as well have begun
+    /// now, and a write after it meets fewer rows changed since.
+    fn reads_from(&mut self, view: nadb_store::View, cat: std::sync::Arc<Catalog>, now: &dyn Reader) -> (nadb_store::View, std::sync::Arc<Catalog>) {
+        if self.wrote {
+            return (view, cat);
+        }
+        if let Some((v, c)) = &self.snap {
+            let little = self.log.read <= 64 << 10 && self.log.gets.len() + self.log.scans.len() <= 64;
+            if v.at == view.at || !little || !std::sync::Arc::ptr_eq(c, &cat) || self.log.changed(now).is_some() {
+                return (v.clone(), c.clone());
+            }
+        }
+        self.snap = Some((view.clone(), cat.clone()));
+        (view, cat)
+    }
+
     /// A statement's writes, saving what they replace while a savepoint is open.
     fn absorb(&mut self, changes: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
         let batch = std::sync::Arc::make_mut(&mut self.batch);
@@ -2884,17 +2917,31 @@ pub(crate) struct TxLog {
     stale: bool,
     /// Bytes the log holds (charged to the open-transaction budget).
     bytes: usize,
+    /// Bytes of the rows read: what looking at them again would cost.
+    read: usize,
 }
 
 impl TxLog {
     fn absorb(&mut self, o: TxLog) {
         self.stale |= o.stale;
+        self.read += o.read;
         for (k, v) in o.gets {
             self.note_get(k, v);
         }
         for ((st, e, l), (h, to)) in o.scans {
             self.note_scan(st, e, l, h, to);
         }
+    }
+
+    /// Is any of it no longer so?
+    fn changed(&self, now: &dyn Reader) -> Option<&'static str> {
+        if self.gets.iter().any(|(k, v)| now.get(k).map(|x| value_hash(&x)) != *v) {
+            return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again");
+        }
+        if self.scans.iter().any(|((s, e, limit), (h, _))| page_hash(&now.scan(s, e, *limit)) != *h) {
+            return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again");
+        }
+        None
     }
 
     fn note_get(&mut self, k: Vec<u8>, v: Option<u64>) {
@@ -2993,24 +3040,21 @@ impl Tx {
     }
 
     fn conflict(&self, now: &dyn Reader, catalog_gen: u64, now_cat: Option<&Catalog>) -> Option<String> {
+        if !self.wrote {
+            return None; // it only read, and all of it at one moment
+        }
         if catalog_gen != self.catalog_gen && self.schema_changed_under(now_cat) {
             return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
         }
         if self.log.stale {
             return Some("a row this transaction read twice was changed in between by another transaction; it was rolled back, try it again".into());
         }
-        for (k, v) in &self.log.gets {
-            if now.get(k).map(|x| value_hash(&x)) != *v {
-                return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again".into());
-            }
-        }
-        for ((s, e, limit), (h, _)) in &self.log.scans {
-            if page_hash(&now.scan(s, e, *limit)) != *h {
-                return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again".into());
-            }
-        }
-        None
+        self.log.changed(now).map(String::from)
     }
+}
+
+fn page_bytes(page: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    page.iter().map(|(k, v)| k.len() + v.len()).sum()
 }
 
 fn page_hash(page: &[(Vec<u8>, Vec<u8>)]) -> u64 {
@@ -3068,7 +3112,9 @@ impl Reader for TxReader<'_> {
             };
         }
         if let Some(l) = self.log {
-            l.borrow_mut().note_get(k.to_vec(), v.as_deref().map(value_hash));
+            let mut l = l.borrow_mut();
+            l.read += v.as_ref().map_or(0, |v| v.len());
+            l.note_get(k.to_vec(), v.as_deref().map(value_hash));
         }
         v
     }
@@ -3125,7 +3171,9 @@ impl Reader for TxReader<'_> {
                 // may have pushed shared ones out (review of 0f28e78).
                 let from = if out.len() >= limit { lo.clone().max(out[limit - 1].0.clone()) } else { lo.clone() };
                 page.retain(|(k, _)| *k >= from);
-                l.borrow_mut().note_scan(from, hi.clone(), page.len() + 1, page_hash(&page), hi.clone());
+                let mut l = l.borrow_mut();
+                l.read += page_bytes(&page);
+                l.note_scan(from, hi.clone(), page.len() + 1, page_hash(&page), hi.clone());
             }
             if !full || out.len() >= limit {
                 break;
@@ -3155,7 +3203,9 @@ impl Reader for TxReader<'_> {
                 end.to_vec()
             };
             if let Some(l) = self.log {
-                l.borrow_mut().note_scan(from.clone(), end.to_vec(), limit, page_hash(&page), bound.clone());
+                let mut l = l.borrow_mut();
+                l.read += page_bytes(&page);
+                l.note_scan(from.clone(), end.to_vec(), limit, page_hash(&page), bound.clone());
             }
             let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
             for (k, v) in self.batch.changes.range(from.clone()..bound.clone()) {
