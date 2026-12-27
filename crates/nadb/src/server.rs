@@ -226,6 +226,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // change can be explained afterwards (nothing recorded them before).
     let mut seen_term = 0u64;
     let mut last_wait_note = Instant::now() - Duration::from_secs(10);
+    let mut peer_streak = 0u32;
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
@@ -307,9 +308,17 @@ pub fn serve(opts: ServeOpts) -> ! {
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
         let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
             Some(ev)
+        } else if let Some(ev) = (peer_streak >= 64).then(|| ev_rx.try_recv().ok()).flatten() {
+            // Peer messages first, but not forever: after 64 in a row, one
+            // waiting other event (a client read, a finished store job), so
+            // a steady stream of log entries cannot starve them.
+            peer_streak = 0;
+            Some(ev)
         } else if let Ok(ev) = peer_rx.try_recv() {
+            peer_streak += 1;
             Some(ev)
         } else {
+            peer_streak = 0;
             match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
