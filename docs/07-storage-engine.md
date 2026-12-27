@@ -123,6 +123,15 @@ buffer once leases exist).
 - On open: read the manifest, check every named table's footer checksum,
   rebuild the memtable by replaying log entries **above the checkpoint**.
 - The log can therefore be cut below the checkpoint (log compaction, §6).
+- **The tables hold only what can never be taken back.** A flush waits until
+  all in it is on the disks of a majority (`take_jobs_upto`). A write may be
+  confirmed from memory; if every node then loses power, the log may end below
+  it and go on differently. What the checkpoint covers is not read from the
+  log again, so a table with such a write would keep it, and hide the new one.
+- The GC horizon never passes the checkpoint: a store that is behind its own
+  horizon could not be read after a cut.
+- On open, the directory is synced before a stray file is deleted. After a
+  killed process the new MANIFEST may be in the kernel's memory only.
 
 ## 6. Log compaction and snapshots (stage 2, built)
 
@@ -161,7 +170,9 @@ Installing then pauses the core briefly and does, in order:
 3. swap the store directories and reopen.
 
 A crash after step 2 is finished on start-up (the marker names the base); a
-crash before it drops the copy. The core always drops its log tail on an
+crash before it drops the copy. The copy's directory entry is synced when the
+copy is begun, the marker goes only once the swap is on the disk, and a copy that is
+thrown away loses its marker first. The core always drops its log tail on an
 install, even a matching one, so the driver and the core never need to agree
 on whether to keep it. A witness, which holds no data, just moves its base.
 
@@ -196,6 +207,7 @@ now runs on its own thread over a view.
   random versions above the horizon.
 - **Crash test**: stop at every point of a flush and a compaction (files
   half-written, manifest not yet renamed); reopen; the reference must still match.
+- **Power cuts and disk errors** (`tests/power.rs`): doc 00, T4.
 - **Corruption**: flip bytes in tables; open must refuse or report, never
   return wrong data.
 - **Levels**: three shuffled passes of overwrites and deletes over 3,000
@@ -220,8 +232,8 @@ now runs on its own thread over a view.
    restores, more than one compaction at a time, and the encodings embedded
    time-series stores use for time-series tables.
 4. ~~Rows, columns and secondary indexes on top~~ (built, doc 08).
-5. A simulated filesystem behind a trait, so the simulator covers the engine
-   with the same crash model as the log (doc 00 rule zero).
+5. ~~A simulated filesystem, so that crashes in the engine are covered~~ (done
+   otherwise: real files, recorded and cut, doc 00 T4).
 
 ## Reading long ranges cheaply
 

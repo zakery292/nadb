@@ -1,6 +1,6 @@
 # 00 — Testing charter
 
-Status: in force. T1, T2 and the engine's crash tests run; T5 is partly built (random comparisons with MySQL); T3 is run by hand (kills, load, thread shortage); T4 on real files, T6, T7, T8, T9 and T11 are not built. Status of the work: `ROADMAP.md`. This charter comes **before** the design, because it changes how the code must be written.
+Status: in force. T1, T2 and the engine's crash tests run; T4 runs on the real files (below; cutting the power of a virtual machine is still to do); T5 is partly built (random comparisons with MySQL); T3 is run by hand (kills, load, thread shortage); T6, T7, T8, T9 and T11 are not built. Status of the work: `ROADMAP.md`. This charter comes **before** the design, because it changes how the code must be written.
 
 The owner's bar: test the way SQLite does. SQLite is trusted because:
 - it has three independent test harnesses, including TH3 with 100% MC/DC branch coverage
@@ -44,3 +44,45 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 3. A failing seed is never "flaky". It is a bug until proven otherwise.
 4. Test code lives beside the code it tests, and the simulator is part of the product, not an add-on.
 5. A separate build box runs the long jobs: nightly simulation, fuzzing, Jepsen-style runs, benchmarks.
+
+## Power cuts and disk errors (T4, as built)
+
+`kill -9` keeps the kernel's page cache, so it says nothing about a power
+cut. All durable code (log, hard state, log base, tables, MANIFEST, snapshot
+installs) changes files through one thin layer, `nadb-store/src/disk.rs`: the
+`std::fs` calls after a look at one flag. A test watches a directory there
+and records every change of a real run in order. `crates/nadb-power` then
+works out what the disk may hold after a cut at any change:
+
+- each unsynced sector (512 bytes), or each 4 KiB page, is old or new
+  (whichever state it passed through), on its own
+- a file's length is one it had since its last sync; what was not written is zeros
+- a name made, renamed or removed without a sync of its directory may be
+  lost; changes to one name keep their order, others have none
+- after a failed sync, what it was to write is lost even if a later one succeeds.
+
+Recording and replaying costs one run for many cuts, and the code under test
+does its normal calls. A simulated file system would have needed its own
+reads, listing and renames, and could be wrong where the kernel is not.
+
+| Test | What runs | What must hold |
+|---|---|---|
+| `power_cut_log`, `disk_errors_log` | append, sync, cut, roll, base, install, term and vote; six lives each, ended by a cut or a kill | nothing synced is missing or changed, nothing cut off comes back, term and vote never go back |
+| `power_cut_store`, `disk_errors_store` | writes, flushes, compactions, rollbacks, jobs in any order | the store opens, at or past the checkpoint it promised, in a state it had |
+| `power_cut_install` | a snapshot copied and installed, or dropped; cut at every change | the node's own state or the other's, whole |
+| `power_cut_one_node` | three nodes of the real core, log, store and snapshot code on virtual time; one at a time fails | nothing confirmed is lost at any level |
+| `power_cut_all_nodes` | the same, all fail at once (or all but one) | no `instant` write is lost; others only from the end; every node has exactly the rows of the log |
+| `scripts/power.sh servers` | three real servers that record their changes, killed and put back as after a cut, or given an I/O error or a full disk | the same, and a node with a disk error stops |
+
+The simulator (T1) models a disk that loses the end of the log. It has no
+files and no engine checkpoint, so it could not see any of the faults found
+here. `cargo test` runs about a minute of seeds, among them those that found
+something; `scripts/power.sh FROM TO` runs more. `scripts/power-mutants.sh`
+plants bugs (a sync left out, a checksum not tested, two steps swapped, an
+error ignored) and expects each to be caught.
+
+Not covered: a disk that says "synced" and lies, a sector torn inside its 512
+bytes (or a 4 KiB drive that loses both slots of the hard state in one
+write), and a start after a failed sync without a restart of the machine:
+the kernel then shows data that is not on the disk, and no program can tell.
+After a disk error, restart the machine or replace the disk.

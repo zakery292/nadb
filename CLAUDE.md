@@ -15,12 +15,13 @@ crates/nadb-core   consensus: node state machine (pure, no I/O), elections, log,
 crates/nadb-sim    deterministic simulator: seeds × topologies, fault injection, invariant checks
 crates/nadb-store  storage: memtable → L0 → L1..L6 tables (LZ4 blocks, bloom filters), checkpoint, history
 crates/nadb-sql    parser, catalog, executor (INSERT/CREATE/…), canonical checksum
+crates/nadb-power  what a power cut or disk error leaves of the files (tests)
 crates/nadb        the server and CLI: event loop, WAL, client/HTTP API, restore, status/top
 ui/                web console (plain JS modules, served by `--ui ui`)
 viewer/            simulator trace viewer
 docs/ROADMAP.md    what is done and what is next: update its row in the same commit
 docs/00-10         design docs: read the relevant one before changing an area
-scripts/           local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, mutants.sh, store-mutants.sh
+scripts/           local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, mutants.sh, store-mutants.sh, power.sh, power-mutants.sh
 ```
 
 ## Rules
@@ -31,7 +32,9 @@ scripts/           local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, muta
 - **Correctness is tested, not assumed.** A consensus change needs simulator
   seeds (`scripts/seeds.sh`) and, if it fixes a bug, a unit test that fails
   without the fix. Store changes run `scripts/store-mutants.sh`, consensus
-  changes `scripts/mutants.sh`.
+  changes `scripts/mutants.sh`. Durable files change only through
+  `nadb_store::disk`; a change to what is synced when runs
+  `scripts/power-mutants.sh`.
 - **Restores must prove parity:** row counts and content checksums identical,
   and a non-zero exit on any difference, skipped statement or error.
 - **Public repo:** no secrets, LAN addresses, hostnames, personal or company

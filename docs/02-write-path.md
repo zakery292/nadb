@@ -39,6 +39,8 @@ Rules:
 
 ## 5. Recovery
 
+- A node that starts makes durable what it finds before it speaks for it: after a killed process the end of the log may be in the kernel's memory only.
+- A cut of the log is synced before anything is written in its place. Sectors reach the disk in any order, and an old entry behind a new one of the same length would read as part of the log.
 - A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
 - If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
 - A node whose log has entries from a dead term that never committed truncates them back to the point where its log agrees with the Peacekeeper's.

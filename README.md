@@ -24,6 +24,7 @@ port take no login.
 | `crates/nadb` | The server and the command line. |
 | `ui`, `compat` | The web console; the MySQL driver checks. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
+| `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
 | `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |
 
 ## Running
@@ -70,8 +71,10 @@ writes accepted again in ~300 ms (bench reconnects: longest stall 261 ms,
 150,000/150,000 writes verified). Eight kill rounds under load with
 `--verify`: every acknowledged write present on the new Peacekeeper.
 
-Caveat: `kill -9` keeps the OS page cache, so it does not test power loss.
-That needs a fault-injecting filesystem or VM power-off (to do).
+`kill -9` keeps the OS page cache, so it does not test power loss. That is
+`scripts/power.sh` (docs/00, T4): it records the file changes of real runs and
+checks what a power cut at any of them can leave. Cutting the power of a
+virtual machine is to do.
 
 ## Storage engine (crates/nadb-store, doc 07)
 
