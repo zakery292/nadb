@@ -1565,6 +1565,10 @@ mod tests {
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 0.5 FROM c WHERE n < 3) SELECT COUNT(*), SUM(n) FROM c"), vec!["3,6"]);
         assert_eq!(r("WITH t AS (SELECT RAND() v) SELECT a.v = b.v FROM t a JOIN t b"), vec!["1"]);
         assert_eq!(r("WITH t AS (SELECT UUID() v) SELECT (SELECT v FROM t) = (SELECT v FROM t)"), vec!["1"]);
+        // Review of 62b5950: a WITH query in a subquery reads the outer row.
+        assert_eq!(r("SELECT e.id, (WITH c AS (SELECT e.id AS v) SELECT v FROM c) FROM emp e WHERE e.id < 3 ORDER BY e.id"), vec!["1,1", "2,2"]);
+        assert_eq!(r("SELECT e.id, (WITH c AS (SELECT e.id AS v) SELECT a.v + b.v FROM c a JOIN c b) FROM emp e WHERE e.id < 3 ORDER BY e.id"), vec!["1,2", "2,4"]);
+        assert_eq!(r("SELECT e.id, (SELECT COUNT(*) FROM (SELECT id FROM emp x WHERE x.boss = e.id) d) FROM emp e ORDER BY e.id"), vec!["1,2", "2,1", "3,1", "4,0", "5,0"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
     }

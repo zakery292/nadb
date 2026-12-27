@@ -2869,6 +2869,17 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         } else {
             sel
         };
+        // A derived table (a WITH name's too) may read the outer row, as
+        // MySQL 8.0.14+ (review of 62b5950: (WITH c AS (SELECT t.id) ...)
+        // was 1054): bound before it is run.
+        let outer_bound;
+        let (sel, derived_outer) = if has_derived(sel) {
+            let (b, c) = bind_derived(sel, cat, s, outer, &ctx.modes)?;
+            outer_bound = b;
+            (&outer_bound, c)
+        } else {
+            (sel, false)
+        };
         // Derived tables first, so binding sees their columns.
         let held;
         let (sel, cat, rd): (&Select, &Catalog, &dyn Reader) = if has_derived(sel) {
@@ -2890,6 +2901,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
             (cat, rd)
         };
         let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
+        let correlated = correlated || derived_outer;
         explain::subquery(correlated, block);
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
@@ -2917,6 +2929,30 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         }
         Ok(out)
     }
+}
+
+/// `sel` with the outer row's columns put in its derived tables' queries
+/// (innermost first; a query with derived tables of its own is bound only
+/// in those); true if any was. Such a table is not shared with the other
+/// places its WITH name stands (it is this row's).
+fn bind_derived(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes) -> Result<(Select, bool), String> {
+    let mut b = sel.clone();
+    let mut any = false;
+    for t in b.from.iter_mut().chain(b.joins.iter_mut().map(|j| &mut j.table)) {
+        let Some(sub) = t.sub.as_mut() else { continue };
+        let (mut q, mut c) = bind_derived(sub, cat, s, outer, modes)?;
+        if !has_derived(&q) && recursive_self(&q).is_none() {
+            let (q2, c2) = bind_outer(&q, cat, s, outer, modes)?;
+            q = q2;
+            c |= c2;
+        }
+        if c {
+            **sub = q;
+            t.shared = None;
+            any = true;
+        }
+    }
+    Ok((b, any))
 }
 
 /// `sel` with every column its own tables do not have replaced by the outer
