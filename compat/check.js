@@ -87,6 +87,22 @@ check('mysql2', 'binary data round trip (Buffer)', async ({ c }) => {
   const [rows] = await c.query("SELECT raw FROM m_items WHERE sku = 'a'");
   return Buffer.isBuffer(rows[0].raw) && rows[0].raw.equals(buf);
 }, eq(true));
+check('mysql2', 'binary parameter echoed by SELECT stays a Buffer', async ({ c }) => {
+  const [[r]] = await c.execute('SELECT ? AS a, ? AS b', [Buffer.from([0, 1, 255]), Buffer.from('abc')]);
+  return [Buffer.isBuffer(r.a) && r.a.equals(Buffer.from([0, 1, 255])), Buffer.isBuffer(r.b) && r.b.toString() === 'abc'];
+}, eq([true, true]));
+check('mysql2', 'foreign keys: ER_NO_REFERENCED_ROW_2 1452 and ER_ROW_IS_REFERENCED_2 1451', async ({ c }) => {
+  await c.query('DROP TABLE IF EXISTS m_child');
+  await c.query('DROP TABLE IF EXISTS m_parent');
+  await c.query('CREATE TABLE m_parent (id INT PRIMARY KEY)');
+  await c.query('CREATE TABLE m_child (id INT PRIMARY KEY, p INT, KEY kp (p), CONSTRAINT fk_p FOREIGN KEY (p) REFERENCES m_parent (id))');
+  await c.query('INSERT INTO m_parent VALUES (1)');
+  await c.query('INSERT INTO m_child VALUES (1, 1)');
+  const codes = [];
+  try { await c.query('INSERT INTO m_child VALUES (2, 999)'); codes.push('no error'); } catch (e) { codes.push(e.errno); }
+  try { await c.query('DELETE FROM m_parent WHERE id = 1'); codes.push('no error'); } catch (e) { codes.push(e.errno); }
+  return codes;
+}, eq([1452, 1451]));
 check('mysql2', 'JSON column comes back parsed', async ({ c }) => {
   await c.query(`UPDATE m_items SET data = '{"k":[1,2],"s":"x"}' WHERE sku = 'a'`);
   return (await c.query("SELECT data FROM m_items WHERE sku = 'a'"))[0][0].data;
@@ -124,6 +140,39 @@ check('mysql2', 'ROLLBACK undoes the transaction', async ({ c }) => {
   try { await c.rollback(); } catch (e) { /* counted below */ }
   return (await c.query("SELECT COUNT(*) AS n FROM m_items WHERE sku = 'tx2'"))[0][0].n;
 }, eq(0));
+check('mysql2', 'transaction sees its own writes; others do not until COMMIT', async ({ c, pool }) => {
+  await c.beginTransaction();
+  await c.query("INSERT INTO m_items (sku, qty) VALUES ('tx3', 7)");
+  const inside = (await c.query("SELECT qty FROM m_items WHERE sku = 'tx3'"))[0].length;
+  const outside = (await pool.query("SELECT qty FROM m_items WHERE sku = 'tx3'"))[0].length;
+  await c.commit();
+  const after = (await pool.query("SELECT qty FROM m_items WHERE sku = 'tx3'"))[0].length;
+  await c.query("DELETE FROM m_items WHERE sku = 'tx3'");
+  return [inside, outside, after];
+}, eq([1, 0, 1]));
+check('mysql2', 'no lost updates: 10 concurrent read-modify-write transactions', async ({ pool }) => {
+  await pool.query('DROP TABLE IF EXISTS m_counter');
+  await pool.query('CREATE TABLE m_counter (id INT PRIMARY KEY, n INT NOT NULL)');
+  await pool.query('INSERT INTO m_counter VALUES (1, 0)');
+  const one = async () => {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [[row]] = await conn.query('SELECT n FROM m_counter WHERE id = 1 FOR UPDATE');
+        await conn.query('UPDATE m_counter SET n = ? WHERE id = 1', [row.n + 1]);
+        await conn.commit();
+        return;
+      } catch (e) {
+        await conn.rollback().catch(() => {});
+        if (e.errno !== 1213 && e.errno !== 1205) throw e;
+      } finally { conn.release(); }
+    }
+    throw new Error('gave up after 50 tries');
+  };
+  await Promise.all(Array.from({ length: 10 }, one));
+  return (await pool.query('SELECT n FROM m_counter WHERE id = 1'))[0][0].n;
+}, eq(10));
 check('mysql2', 'execute() reuses a statement 200 times', async ({ c }) => {
   let sum = 0;
   for (let i = 0; i < 200; i++) sum += (await c.execute('SELECT ? + 1 AS n', [i]))[0][0].n;

@@ -22,6 +22,7 @@ use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, 
 use crate::cluster::Member;
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
+use std::collections::HashMap;
 use nadb_store::{Done, Job, Store};
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
@@ -38,13 +39,17 @@ pub(crate) enum Ev {
     /// `prep`: the INSERT's rows prepared on the connection's threads against
     /// catalog generation `.0` (doc 08 §4b); the loop uses them only if the
     /// catalog has not changed since.
-    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: mpsc::Sender<String> },
+    /// `tx`: the transaction it belongs to (`SQL <n> <db> tx:<id>`), if any.
+    Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, prep: Option<(u64, exec::Prepared)>, reply: mpsc::Sender<String>, tx: SqlOpts },
     /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
     SnapshotReq { tx: SyncSender<Vec<u8>> },
     /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
     SnapFetched { index: Index, result: Result<(Index, Term), String> },
     /// The disk thread made the log base of an installed snapshot durable.
     BaseInstalled { index: Index, term: Term },
+    /// What a read inside a transaction read, for its COMMIT check; sent by
+    /// the query thread before it answers, so it lands before the next statement.
+    TxReads { tx: u64, log: TxLog },
 }
 
 enum DiskOp {
@@ -202,7 +207,14 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut pending: BTreeMap<u64, mpsc::Sender<String>> = BTreeMap::new();
     let mut next_req: u64 = 1;
     #[allow(clippy::type_complexity)]
-    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    let mut sql_queue: std::collections::VecDeque<(String, String, Stmt, Option<(u64, exec::Prepared)>, mpsc::Sender<String>, SqlOpts)> = std::collections::VecDeque::new();
+    // Open transactions on this Peacekeeper (doc 10): their writes and the
+    // shared state their writes read, checked again at COMMIT.
+    let mut txs: HashMap<u64, Tx> = HashMap::new();
+    // Auto-increment values handed out inside open transactions, per
+    // counter key, so two transactions never take the same id.
+    let mut ai_reserved: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut last_tx_sweep = Instant::now();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
@@ -271,6 +283,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
+            Some(Ev::TxReads { .. }) => "transaction reads",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
             Some(Ev::SnapFetched { .. }) => "snapshot fetched",
@@ -343,7 +356,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 outs = node.step(now(), Input::SnapshotInstalled { index, term });
                 released.extend(held.drain(..));
             }
-            Some(Ev::Sql { db, text, stmt, prep, reply }) => {
+            Some(Ev::TxReads { tx, log }) => {
+                if let Some(t) = txs.get_mut(&tx) {
+                    t.log.absorb(log);
+                }
+            }
+            Some(Ev::Sql { db, text, stmt, prep, reply, tx }) => {
                 match stmt {
                     Err(e) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"syntax\",\"detail\":\"{}\"}}", esc(&e)));
@@ -361,7 +379,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                sql_queue.push_back((db, text, stmt, prep, reply));
+                                sql_queue.push_back((db, text, stmt, prep, reply, tx));
                             }
                         }
                     },
@@ -518,9 +536,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             if let Some(r) = sql_running.take() {
                 let _ = r.reply.send(not_leader_json(&node, &client_addr)); // never proposed: safe to retry
             }
-            while let Some((_, _, _, _, reply)) = sql_queue.pop_front() {
+            while let Some((_, _, _, _, reply, _)) = sql_queue.pop_front() {
                 let _ = reply.send(not_leader_json(&node, &client_addr));
             }
+            // Open transactions lived on this node's turn as Peacekeeper.
+            txs.clear();
+            ai_reserved.clear();
             overlay.clear();
                     fail_deferred(&mut deferred);
         } else if !store.backlogged() && !node.is_recovering() && sql_may_start(&node, &store, &overlay, &sql_inflight, sql_running.as_ref().map(|r| &r.stmt).or(sql_queue.front().map(|q| &q.2)), catalog.is_some()) {
@@ -534,7 +555,22 @@ pub fn serve(opts: ServeOpts) -> ! {
             // everything sent before them, then run on their own thread over a
             // frozen view while the loop goes on.
             while sql_running.is_none() && sql_queue.front().is_some_and(|q| matches!(q.2, Stmt::Select(_) | Stmt::Show(_))) && overlay.is_empty() && store.applied() == node.last_index() {
-                let (db, _text, stmt, _prep, reply) = sql_queue.pop_front().unwrap();
+                let (db, _text, stmt, _prep, reply, opts) = sql_queue.pop_front().unwrap();
+                let tx = opts.tx;
+                // In a transaction a read sees the transaction's own writes.
+                let tx_batch = match tx {
+                    None => None,
+                    Some(id) => match txs.get_mut(&id) {
+                        Some(t) => {
+                            t.used = Instant::now();
+                            Some(Batch { changes: t.batch.changes.clone() })
+                        }
+                        None => {
+                            let _ = reply.send(TX_LOST.into());
+                            continue;
+                        }
+                    },
+                };
                 if querying.load(std::sync::atomic::Ordering::SeqCst) >= 16 {
                     let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"16 queries are running; try again\"}".into());
                     continue;
@@ -548,18 +584,29 @@ pub fn serve(opts: ServeOpts) -> ! {
                 busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut ctx = Ctx::new(wall, random_seed());
+                let back = ev_tx.clone();
                 thread::Builder::new()
                     .name("query".into())
                     .spawn(move || {
                         let t0 = Instant::now();
                         let at = view.at;
                         let session = Session { database: db, ..Default::default() };
-                        let rd = ViewReader(view);
+                        let vr = ViewReader(view);
+                        let none = HashMap::new();
+                        let tb = tx_batch.unwrap_or_default();
+                        // In a transaction every read is checked again at COMMIT
+                        // (serializable): a value read then written back stays right.
+                        let log = std::cell::RefCell::new(TxLog::default());
+                        let rd = TxReader { base: &vr, batch: &tb, reserved: &none, log: tx.map(|_| &log) };
                         let res = match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
                             _ => unreachable!(),
                         };
+                        drop(rd);
+                        if let Some(id) = tx {
+                            let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
+                        }
                         let _ = reply.send(match res {
                             Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis()),
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
@@ -569,21 +616,87 @@ pub fn serve(opts: ServeOpts) -> ! {
                     .unwrap();
             }
             if sql_running.is_none() {
-                if let Some((db, text, stmt, prep, reply)) = sql_queue.pop_front() {
+                if let Some((db, text, stmt, prep, reply, opts)) = sql_queue.pop_front() {
+                    let tx = opts.tx;
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                     // Prepared rows count only if the catalog is the one they were built against.
                     let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
-                    let prep = prep.filter(|(g, _)| *g == current).map(|(_, p)| exec::Committing::new(p));
-                    sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply });
+                    let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
+                    match (&stmt, tx) {
+                        (Stmt::Begin, Some(id)) => {
+                            txs.insert(id, Tx { batch: Batch::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now() });
+                            let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
+                        }
+                        (Stmt::Rollback, Some(id)) => {
+                            txs.remove(&id);
+                            let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
+                        }
+                        (Stmt::Commit, Some(id)) => match txs.remove(&id) {
+                            None => {
+                                let _ = reply.send(TX_LOST.into());
+                            }
+                            Some(t) => {
+                                // Everything before it is applied (COMMIT is not an INSERT,
+                                // so it starts only then): check what the transaction's
+                                // writes read is still so, then write it all as one entry.
+                                let base = StoreReader { store: &store, at: store.applied() };
+                                match t.conflict(&base, current) {
+                                    Some(why) => {
+                                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
+                                    }
+                                    None => {
+                                        let mut b = t.batch;
+                                        for (k, v) in b.changes.iter_mut() {
+                                            if is_counter(k) {
+                                                let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
+                                                let now = base.get(k).map(|x| counter_value(&x)).unwrap_or(0);
+                                                *v = Some(mine.max(now).to_le_bytes().to_vec());
+                                            }
+                                        }
+                                        if b.is_empty() {
+                                            let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
+                                        } else {
+                                            // Proposed by the statement path below, like any batch.
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, nofk: false });
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        (Stmt::Begin | Stmt::Commit | Stmt::Rollback, None) => {
+                            let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
+                        }
+                        (Stmt::CreateTable(_) | Stmt::DropTable { .. }, Some(_)) => {
+                            let _ = reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"CREATE and DROP inside a transaction are not supported yet: COMMIT first\"}".into());
+                        }
+                        (_, Some(id)) if !txs.contains_key(&id) => {
+                            let _ = reply.send(TX_LOST.into());
+                        }
+                        _ => {
+                            if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
+                                t.used = Instant::now();
+                            }
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, nofk: opts.nofk });
+                        }
+                    }
                 }
             }
             if let Some(mut r) = sql_running.take() {
                 what = "executing a statement slice";
                 let cat = catalog.as_ref().unwrap();
-                let session = Session { database: r.db.clone(), ..Default::default() };
+                let session = Session { database: r.db.clone(), no_fk_checks: r.nofk, ..Default::default() };
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
                 let budget = Instant::now();
-                let step: Result<bool, String> = match &r.stmt {
+                // In a transaction: read through its writes, and note what the
+                // shared state said, to check again at COMMIT.
+                let tx_log = std::cell::RefCell::new(TxLog::default());
+                let empty_batch = Batch::default();
+                let step: Result<bool, String> = {
+                let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &t.batch).unwrap_or(&empty_batch);
+                let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: r.tx.map(|_| &tx_log) };
+                match &r.stmt {
+                    // A transaction's checked writes, ready to propose.
+                    Stmt::Commit => Ok(true),
                     Stmt::Insert(ins) if r.prep.is_some() => {
                         what = "committing prepared rows";
                         let c = r.prep.as_mut().unwrap();
@@ -625,6 +738,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         r.out = o;
                         true
                     }),
+                }
                 };
                 // Read an unconfirmed statement: hold the answer until it is confirmed.
                 let depends_on = if overlay.is_empty() { None } else { sql_inflight.back().map(|f| f.0) };
@@ -638,7 +752,28 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Err(e) => {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
                     }
-                    Ok(false) => sql_running = Some(r), // more slices next turn
+                    Ok(false) => {
+                        if let Some(t) = r.tx.and_then(|id| txs.get_mut(&id)) {
+                            t.log.absorb(tx_log.take());
+                        }
+                        sql_running = Some(r); // more slices next turn
+                    }
+                    Ok(true) if r.tx.is_some() => match txs.get_mut(&r.tx.unwrap()) {
+                        None => answer(&r.reply, TX_LOST.into(), &mut deferred),
+                        Some(t) => {
+                            // Kept in the transaction until COMMIT; nothing is proposed.
+                            for (k, v) in &r.batch.changes {
+                                if let (true, Some(v)) = (is_counter(k), v) {
+                                    let e = ai_reserved.entry(k.clone()).or_insert(0);
+                                    *e = (*e).max(counter_value(v));
+                                }
+                            }
+                            t.batch.changes.extend(std::mem::take(&mut r.batch.changes));
+                            t.log.absorb(tx_log.take());
+                            t.used = Instant::now();
+                            answer(&r.reply, outcome_json(&r.out, None), &mut deferred);
+                        }
+                    },
                     Ok(true) if r.batch.is_empty() => {
                         answer(&r.reply, outcome_json(&r.out, None), &mut deferred);
                     }
@@ -657,6 +792,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                 send_disk(&disk_tx, DiskOp::Install(index, term));
                 install = Some(Install::Committing);
             }
+        }
+        if last_tx_sweep.elapsed() >= Duration::from_secs(1) {
+            last_tx_sweep = Instant::now();
+            // A transaction idle for 10 minutes is rolled back (its client is gone).
+            txs.retain(|_, t| t.used.elapsed() < Duration::from_secs(600));
         }
         if install.is_none() && last_compact.elapsed() >= Duration::from_secs(1) {
             last_compact = Instant::now();
@@ -839,7 +979,7 @@ fn prep_threads() -> usize {
     thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).max(1)
 }
 
-fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCatalog) -> Option<(u64, exec::Prepared)> {
+fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCatalog, nofk: bool) -> Option<(u64, exec::Prepared)> {
     let (gen, cat) = {
         let g = shared.lock().unwrap_or_else(|p| p.into_inner());
         (g.0, g.1.clone()?)
@@ -847,7 +987,7 @@ fn prepare_on_threads(ins: &nadb_sql::ast::Insert, db: &str, shared: &SharedCata
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     let now = Ctx::new(wall, 1).now;
     // Errors are left to the loop's serial path, which words them the same.
-    exec::prepare_insert(ins, &cat, &Session { database: db.to_string(), ..Default::default() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
+    exec::prepare_insert(ins, &cat, &Session { database: db.to_string(), no_fk_checks: nofk, ..Default::default() }, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
 }
 
 /// A change to the catalog was applied: prepared rows built against the old
@@ -1041,8 +1181,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     let _ = stream_frames(&mut w, rx);
                     return;
                 }
-                let (tx, rx) = mpsc::channel();
-                // "SQL <bytes> <database>" then exactly <bytes> of statement text.
+                let (tx_reply, rx) = mpsc::channel();
+                // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
                 let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
                     let n: usize = match it.next().and_then(|n| n.parse().ok()) {
@@ -1050,6 +1190,14 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         _ => return,
                     };
                     let db = it.next().unwrap_or("main").to_string();
+                    let mut tx = SqlOpts::default();
+                    for t in it {
+                        if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
+                            tx.tx = Some(id);
+                        } else if t == "nofk" {
+                            tx.nofk = true;
+                        }
+                    }
                     let mut body = vec![0u8; n];
                     if std::io::Read::read_exact(&mut r, &mut body).is_err() {
                         return;
@@ -1057,10 +1205,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     let text = String::from_utf8_lossy(&body).into_owned();
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &db, &shared),
+                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &db, &shared, tx.nofk),
                         _ => None,
                     };
-                    (Ev::Sql { db, text, stmt, prep, reply: tx }, Duration::from_secs(120))
+                    (Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }, Duration::from_secs(120))
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -1074,7 +1222,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     // answer; a whole table can take minutes. Anything else
                     // answers within a loop turn or two.
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
-                    (Ev::Client { line: l, reply: tx }, Duration::from_secs(if slow { 1800 } else { 10 }))
+                    (Ev::Client { line: l, reply: tx_reply }, Duration::from_secs(if slow { 1800 } else { 10 }))
                 };
                 if ev.send(ev_msg).is_err() {
                     break;
@@ -1332,7 +1480,12 @@ fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String {
             if j > 0 {
                 rows.push(',');
             }
-            rows.push_str(&value_json(v, rs.columns.get(j).and_then(|c| c.kind.as_ref()).unwrap_or(&any)));
+            match (v, rs.columns.get(j).and_then(|c| c.kind.as_ref())) {
+                // A computed byte value: as hex, so the MySQL port answers it
+                // as binary (review: echoed binary parameters became text).
+                (nadb_sql::value::Value::Bytes(b), None) => rows.push_str(&format!("{{\"hex\":\"{}\"}}", hex(b))),
+                (v, k) => rows.push_str(&value_json(v, k.unwrap_or(&any))),
+            }
         }
         rows.push(']');
     }
@@ -1478,6 +1631,149 @@ struct Running {
     out: exec::Outcome,
     ctx: Ctx,
     reply: mpsc::Sender<String>,
+    tx: Option<u64>,
+    nofk: bool,
+}
+
+const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
+
+/// Per-statement options from the frame: `tx:<id>` (the transaction it is
+/// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SqlOpts {
+    tx: Option<u64>,
+    nofk: bool,
+}
+
+/// An open transaction (doc 10).
+struct Tx {
+    batch: Batch,
+    log: TxLog,
+    /// Catalog generation at BEGIN: a schema change since fails the COMMIT.
+    catalog_gen: u64,
+    used: Instant,
+}
+
+/// The shared state a transaction's statements read (not its own writes):
+/// point reads with the value seen, and scanned pages with a hash of what
+/// they held. COMMIT reads them again; any difference fails it.
+#[derive(Default)]
+pub(crate) struct TxLog {
+    gets: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    scans: Vec<(Vec<u8>, Vec<u8>, usize, u64)>,
+}
+
+impl TxLog {
+    fn absorb(&mut self, o: TxLog) {
+        self.gets.extend(o.gets);
+        self.scans.extend(o.scans);
+    }
+}
+
+impl Tx {
+    fn conflict(&self, now: &dyn Reader, catalog_gen: u64) -> Option<String> {
+        if catalog_gen != self.catalog_gen {
+            return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
+        }
+        for (k, v) in &self.log.gets {
+            if now.get(k) != *v {
+                return Some("a row this transaction read was changed by another transaction that committed first; it was rolled back, try it again".into());
+            }
+        }
+        for (s, e, limit, h) in &self.log.scans {
+            if page_hash(&now.scan(s, e, *limit)) != *h {
+                return Some("rows this transaction scanned were changed by another transaction that committed first; it was rolled back, try it again".into());
+            }
+        }
+        None
+    }
+}
+
+fn page_hash(page: &[(Vec<u8>, Vec<u8>)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (k, v) in page {
+        for b in (k.len() as u32).to_le_bytes().iter().chain(k).chain(&(v.len() as u32).to_le_bytes()).chain(v) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Auto-increment counter keys (catalog prefix, then 'A').
+fn is_counter(k: &[u8]) -> bool {
+    k.len() > 6 && k[..6] == [0, 0, 0, 0, 0, 0] && k[6] == b'A'
+}
+
+fn counter_value(v: &[u8]) -> u64 {
+    v.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0)
+}
+
+/// What a statement reads: a transaction's own writes (`batch`) over the
+/// shared state, auto-increment counters raised past ids reserved by open
+/// transactions, and (in a transaction) a note of each shared read.
+struct TxReader<'a> {
+    base: &'a dyn Reader,
+    batch: &'a Batch,
+    reserved: &'a HashMap<Vec<u8>, u64>,
+    log: Option<&'a std::cell::RefCell<TxLog>>,
+}
+
+impl Reader for TxReader<'_> {
+    fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+        if let Some(v) = self.batch.changes.get(k) {
+            return v.clone();
+        }
+        let v = self.base.get(k);
+        if is_counter(k) {
+            return match self.reserved.get(k) {
+                Some(r) => Some(counter_value(v.as_deref().unwrap_or(&[])).max(*r).to_le_bytes().to_vec()),
+                None => v,
+            };
+        }
+        if let Some(l) = self.log {
+            l.borrow_mut().gets.push((k.to_vec(), v.clone()));
+        }
+        v
+    }
+
+    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.scan(start, end, limit);
+        }
+        // Page through the shared state, laying the batch over each stretch,
+        // until `limit` rows (deletions in the batch can thin a page out).
+        let mut out = Vec::new();
+        let mut from = start.to_vec();
+        loop {
+            let page = self.base.scan(&from, end, limit);
+            if let Some(l) = self.log {
+                l.borrow_mut().scans.push((from.clone(), end.to_vec(), limit, page_hash(&page)));
+            }
+            let full = page.len() == limit && limit > 0;
+            let bound = if full {
+                let mut b = page.last().unwrap().0.clone();
+                b.push(0);
+                b
+            } else {
+                end.to_vec()
+            };
+            let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
+            for (k, v) in self.batch.changes.range(from.clone()..bound.clone()) {
+                match v {
+                    Some(v) => merged.insert(k.clone(), v.clone()),
+                    None => merged.remove(k),
+                };
+            }
+            out.extend(merged);
+            if !full || out.len() >= limit {
+                break;
+            }
+            from = bound;
+        }
+        out.truncate(limit);
+        out
+    }
 }
 
 

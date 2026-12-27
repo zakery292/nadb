@@ -324,7 +324,10 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
         // Computed: integers as BIGINT, other numbers as DOUBLE, else text.
         let all_int = !sample.is_empty() && sample.iter().all(|v| matches!(v, J::Num(s) if !s.contains(['.', 'e', 'E'])));
         let all_num = !sample.is_empty() && sample.iter().all(|v| matches!(v, J::Num(_)));
-        return if all_int {
+        let any_bytes = sample.iter().any(|v| matches!(v, J::Obj(_)));
+        return if any_bytes {
+            bin(251, u32::MAX)
+        } else if all_int {
             num(8, 21, false)
         } else if all_num {
             ColType { decimals: 31, ..num(5, 22, false) }
@@ -601,6 +604,9 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
             6 => "NULL".into(),
             7 | 10 | 12 => {
                 let len = take(&mut i, 1)?[0] as usize;
+                if !matches!(len, 0 | 4 | 7 | 11) {
+                    return Err(format!("invalid date/time parameter length {}", len));
+                }
                 let d = take(&mut i, len)?;
                 let g = |k: usize| d.get(k).copied().unwrap_or(0) as u32;
                 let y = if len >= 2 { u16::from_le_bytes([d[0], d[1]]) } else { 0 };
@@ -616,6 +622,9 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
             }
             11 => {
                 let len = take(&mut i, 1)?[0] as usize;
+                if !matches!(len, 0 | 8 | 12) {
+                    return Err(format!("invalid TIME parameter length {}", len));
+                }
                 let d = take(&mut i, len)?;
                 if len == 0 {
                     "'00:00:00'".into()
@@ -634,6 +643,10 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
                 // DECIMAL/NEWDECIMAL arrive as text: keep them numbers.
                 if matches!(t, 0 | 246) && std::str::from_utf8(d).is_ok_and(|s| s.parse::<f64>().is_ok()) {
                     String::from_utf8_lossy(d).into_owned()
+                } else if matches!(t, 249..=252) {
+                    // BLOB parameters (a Buffer in mysql2) are bytes, even
+                    // when they happen to be valid UTF-8.
+                    format!("X'{}'", d.iter().map(|b| format!("{:02x}", b)).collect::<String>())
                 } else {
                     quote(d)
                 }
@@ -673,8 +686,11 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     match kind {
         "syntax" => (1064, "42000"),
         "busy" => (1040, "08004"),
+        "conflict" | "transaction_lost" => (1213, "40001"),
         "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
         _ if d.contains("duplicate entry") => (1062, "23000"),
+        _ if d.contains("cannot add or update a child row") => (1452, "23000"),
+        _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
         _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
         _ if d.contains("already exists") => (1050, "42S01"),
         _ if d.contains("unknown column") => (1054, "42S22"),
@@ -712,7 +728,6 @@ struct Conn {
     id: u32,
     last_insert_id: u64,
     in_tx: bool,
-    tx_writes: u64,
     autocommit: bool,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
@@ -721,6 +736,13 @@ struct Conn {
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Transaction ids: unique per process start, connection and count.
+fn new_tx_id(conn: u32) -> u64 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    (t ^ ((conn as u64) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ N.fetch_add(1, Ordering::Relaxed) as u64
+}
 
 pub fn listen(l: TcpListener, members: Vec<Member>) {
     for s in l.incoming().flatten() {
@@ -739,7 +761,6 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     id,
                     last_insert_id: 0,
                     in_tx: false,
-                    tx_writes: 0,
                     autocommit: true,
                     found_rows: false,
                     stmts: HashMap::new(),
@@ -747,6 +768,12 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                 };
                 if c.handshake().is_ok() {
                     let _ = c.serve();
+                }
+                // A client that leaves mid-transaction: roll it back now
+                // rather than leaving it open until it expires.
+                if c.sql.tx.is_some() {
+                    let db = if c.db.is_empty() { "main".to_string() } else { c.db.clone() };
+                    let _ = c.sql.run(&db, "ROLLBACK");
                 }
             })
             .ok();
@@ -969,42 +996,56 @@ impl Conn {
                 return true;
             }
             Ok(Some(Stmt::Begin)) => {
-                self.in_tx = true;
-                self.tx_writes = 0;
-                self.ok(0, 0, more, "");
-                return true;
-            }
-            Ok(Some(Stmt::Commit)) => {
-                self.in_tx = false;
-                self.ok(0, 0, more, "");
-                return true;
-            }
-            Ok(Some(Stmt::Rollback)) => {
-                let wrote = self.tx_writes;
-                self.in_tx = false;
-                self.tx_writes = 0;
-                if wrote > 0 {
-                    self.err(1196, "HY000", &format!("nadb has no transactions yet: the {} change(s) made since BEGIN were already committed and cannot be rolled back", wrote));
+                // MySQL commits an open transaction when a new one begins.
+                if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
                     return false;
                 }
-                self.ok(0, 0, more, "");
-                return true;
+                return self.begin_tx(more, true);
+            }
+            Ok(Some(Stmt::Commit)) => {
+                if !self.autocommit {
+                    // autocommit=0: the next statement opens the next transaction.
+                    let ok = self.sql.tx.is_none() || self.end_tx("COMMIT", true);
+                    if ok {
+                        self.ok(0, 0, more, "");
+                    }
+                    return ok;
+                }
+                if self.sql.tx.is_none() {
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                return self.end_tx("COMMIT", more) && self.ok_after(more);
+            }
+            Ok(Some(Stmt::Rollback)) => {
+                if self.sql.tx.is_none() {
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                return self.end_tx("ROLLBACK", more) && self.ok_after(more);
             }
             Ok(Some(Stmt::Other(w))) if w == "SET" => {
                 let l = sql.to_ascii_lowercase().replace(' ', "");
+                if l.contains("foreign_key_checks=0") || l.contains("foreign_key_checks=off") {
+                    self.sql.nofk = true;
+                } else if l.contains("foreign_key_checks=1") || l.contains("foreign_key_checks=on") {
+                    self.sql.nofk = false;
+                }
                 if l.contains("autocommit=0") || l.contains("autocommit=off") {
                     self.autocommit = false;
-                    self.in_tx = true;
-                } else if l.contains("autocommit=1") || l.contains("autocommit=on") {
+                } else if (l.contains("autocommit=1") || l.contains("autocommit=on")) && !self.autocommit {
+                    // Turning autocommit back on commits the open transaction.
                     self.autocommit = true;
-                    self.in_tx = false;
+                    if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
+                        return false;
+                    }
                 }
                 self.ok(0, 0, more, "");
                 return true;
             }
             Ok(Some(Stmt::Select(sel))) if sel.from.is_none() => {
                 // Session-only: answer here, with this connection's session.
-                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone() };
+                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone(), no_fk_checks: self.sql.nofk };
                 let cat = nadb_sql::catalog::Catalog::default();
                 let rd = Empty;
                 match nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s) {
@@ -1038,13 +1079,55 @@ impl Conn {
             _ => {}
         }
         let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
+        // autocommit=0: every statement is in a transaction until COMMIT.
+        if !self.autocommit && self.sql.tx.is_none() && !self.begin_tx(more, false) {
+            return false;
+        }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         let ans = self.sql.run(&db, sql);
-        let ok = self.answer(&ans, binary, more, is_write);
-        if ok && is_write && self.in_tx {
-            self.tx_writes += 1;
+        if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
+            // The whole transaction is gone, as after a MySQL deadlock.
+            self.sql.tx = None;
+            self.in_tx = false;
         }
-        ok
+        self.answer(&ans, binary, more, is_write)
+    }
+
+    /// Open a transaction on the Peacekeeper. `reply`: answer OK here.
+    fn begin_tx(&mut self, more: bool, reply: bool) -> bool {
+        let id = new_tx_id(self.id);
+        self.sql.tx = Some(id);
+        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        let ans = self.sql.run(&db, "BEGIN");
+        if !ans.contains("\"ok\":true") {
+            self.sql.tx = None;
+            return self.answer(&ans, false, more, false);
+        }
+        self.in_tx = true;
+        if reply {
+            self.ok(0, 0, more, "");
+        }
+        true
+    }
+
+    /// COMMIT or ROLLBACK the open transaction; on an error, answer it.
+    fn end_tx(&mut self, what: &str, more: bool) -> bool {
+        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        let ans = self.sql.run(&db, what);
+        self.sql.tx = None;
+        self.in_tx = false;
+        if ans.contains("\"ok\":true") {
+            return true;
+        }
+        if what == "ROLLBACK" && ans.contains("transaction_lost") {
+            return true; // gone already: rolled back either way
+        }
+        self.answer(&ans, false, more, false)
+    }
+
+    fn ok_after(&mut self, more: bool) -> bool {
+        self.ok(0, 0, more, "");
+        true
     }
 
     /// Turn a JSON answer into packets.
@@ -1153,6 +1236,7 @@ fn local_result_json(rs: &nadb_sql::query::ResultSet) -> String {
                     Value::Int(i) => i.to_string(),
                     Value::UInt(u) => u.to_string(),
                     Value::Float(f) => format!("{}", f),
+                    Value::Bytes(b) => format!("{{\"hex\":\"{}\"}}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
                     other => format!("\"{}\"", esc(&other.to_text().unwrap_or_default())),
                 })
                 .collect();
@@ -1203,6 +1287,34 @@ mod tests {
         b2.extend_from_slice(&[1, b'x']);
         b2.extend_from_slice(&[4, 0xea, 0x07, 1, 2]);
         assert_eq!(decode_params(&b2, 4, &mut types, &HashMap::new()).unwrap(), vec!["-3", "'x'", "NULL", "'2026-01-02 00:00:00'"]);
+    }
+
+    /// Review finding (75d5edb): a short temporal parameter panicked the
+    /// connection thread. Every length is now checked; no input panics.
+    #[test]
+    fn malformed_params_are_errors() {
+        for t in [7u8, 10, 11, 12] {
+            for len in 0u8..14 {
+                let mut b = vec![0, 1, t, 0, len];
+                b.extend(std::iter::repeat_n(1u8, len as usize));
+                let _ = decode_params(&b, 1, &mut Vec::new(), &HashMap::new());
+                let _ = decode_params(&b[..b.len().saturating_sub(1)], 1, &mut Vec::new(), &HashMap::new());
+            }
+        }
+        assert!(decode_params(&[0, 1, 11, 0, 1, 0], 1, &mut Vec::new(), &HashMap::new()).is_err());
+        // Random bytes for every type: errors, never a panic.
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for _ in 0..20000 {
+            let n = (x % 4) as usize + 1;
+            let mut b = Vec::new();
+            for _ in 0..(x % 40) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b.push(x as u8);
+            }
+            let _ = decode_params(&b, n, &mut Vec::new(), &HashMap::new());
+        }
     }
 
     #[test]

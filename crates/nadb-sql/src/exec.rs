@@ -121,6 +121,8 @@ pub struct Session {
     /// CONNECTION_ID() and USER(), for drivers that ask.
     pub connection_id: u64,
     pub user: String,
+    /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
+    pub no_fk_checks: bool,
 }
 
 pub(crate) fn qualify(s: &Session, name: &str) -> String {
@@ -255,9 +257,11 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     let name = qualify(s, &ins.table);
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
-    if !ins.on_duplicate.is_empty() {
-        return Err("INSERT ... ON DUPLICATE KEY UPDATE is not supported yet".into());
-    }
+    let upsert: Vec<(usize, &Expr)> = ins
+        .on_duplicate
+        .iter()
+        .map(|(c, e)| t.column(c).map(|i| (i, e)).ok_or_else(|| format!("unknown column {} in ON DUPLICATE KEY UPDATE", c)))
+        .collect::<Result<_, _>>()?;
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
         None => (0..t.columns.len()).collect(),
@@ -323,6 +327,58 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
         }
         let pk = pk_bytes(&t, &vals);
         let rk = row_key(&t, &pk);
+        if !upsert.is_empty() {
+            // ON DUPLICATE KEY UPDATE: the row this one collides with (the
+            // primary key first, then unique keys in order) gets the
+            // assignments; VALUES(col) is this row's proposed value.
+            let existing = {
+                let l = Layered { base: rd, batch };
+                if l.get(&rk).is_some() {
+                    Some(pk.clone())
+                } else {
+                    t.indexes.iter().filter(|ix| ix.unique).find_map(|ix| {
+                        let (k, _, u) = index_entry(&t, ix, &vals, &pk);
+                        if u { l.get(&k) } else { None }
+                    })
+                }
+            };
+            if let Some(old_pk) = existing {
+                let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
+                let old = row_decode(&bytes, t.columns.len())?;
+                let mut new = old.clone();
+                for (ci, e) in &upsert {
+                    let proposed = &vals;
+                    let e = crate::query::map_funcs(e, &|n, args| match (n, args) {
+                        ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
+                        _ => None,
+                    });
+                    let snapshot = new.clone();
+                    let look = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
+                    let v = eval(&e, &look, ctx)?;
+                    new[*ci] = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+                }
+                let set: Vec<usize> = upsert.iter().map(|(c, _)| *c).collect();
+                match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx)? {
+                    Some(written) => {
+                        if !s.no_fk_checks {
+                            crate::fk::check_child(cat, &t, &written, Some(&old), rd, batch)?;
+                            crate::fk::parent_changes(cat, &t, &old, Some(&written), rd, batch, ctx, 0)?;
+                        }
+                        out.affected += 2;
+                        out.matched += 2;
+                        if let Some(ai) = ai_col {
+                            if let Some(i) = written[ai].as_i128().filter(|&i| i > 0) {
+                                counter = counter.max(i as u64);
+                                out.last_insert_id = i as u64;
+                            }
+                        }
+                    }
+                    None => out.matched += 1,
+                }
+                continue;
+            }
+            out.matched += 1;
+        }
         let entries: Vec<(Vec<u8>, Vec<u8>, bool, &IdxDef)> = t
             .indexes
             .iter()
@@ -347,15 +403,25 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 return Err(d);
             }
             // REPLACE: delete the row with this key, and any row it collides with on a unique key.
-            remove_row(&t, &rk, rd, batch)?;
-            let others: Vec<Vec<u8>> = {
+            let mut gone: Vec<Vec<u8>> = vec![rk.clone()];
+            {
                 let l = Layered { base: rd, batch };
-                entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).collect()
-            };
-            for other_pk in others {
-                remove_row(&t, &row_key(&t, &other_pk), rd, batch)?;
+                gone.extend(entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).map(|other| row_key(&t, &other)));
+            }
+            for g in gone {
+                if !s.no_fk_checks {
+                    // A REPLACE deletes: the deleted row's children see a delete.
+                    if let Some(b) = (Layered { base: rd, batch }).get(&g) {
+                        let old = row_decode(&b, t.columns.len())?;
+                        crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
+                    }
+                }
+                remove_row(&t, &g, rd, batch)?;
             }
             out.affected += 1;
+        }
+        if !s.no_fk_checks {
+            crate::fk::check_child(cat, &t, &vals, None, rd, batch)?;
         }
         batch.put(rk, row_encode(&vals));
         for (k, v, _, _) in entries {
@@ -407,6 +473,10 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
+        return Ok(None);
+    }
+    // Foreign keys are checked row by row on the serial path.
+    if !s.no_fk_checks && (!t.foreign_keys.is_empty() || ins.replace) {
         return Ok(None);
     }
     let literal = |e: &Expr| match e {

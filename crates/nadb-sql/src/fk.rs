@@ -1,0 +1,276 @@
+//! Foreign keys (doc 04: always on; doc 08 §9). Checked when a statement
+//! writes, against the state the statement sees (the store under its own
+//! batch, so rows written earlier in the same statement count):
+//!
+//! - a child row written (INSERT, or UPDATE of its key columns) must find
+//!   its parent row, unless a key column is NULL;
+//! - a parent row deleted, or updated so its referenced columns change,
+//!   applies each child's ON DELETE / ON UPDATE: RESTRICT and NO ACTION
+//!   refuse while children exist, CASCADE deletes or updates them, SET NULL
+//!   clears their key columns. Cascades go 15 levels deep, as MySQL.
+//!
+//! `SET FOREIGN_KEY_CHECKS = 0` (Session::no_fk_checks) turns all of this
+//! off for a connection, as in MySQL: dumps load children before parents.
+
+use std::sync::Arc;
+
+use crate::ast::FkAction;
+use crate::catalog::*;
+use crate::eval::{compare, Ctx};
+use crate::exec::{pk_bytes, row_key, Batch, Layered};
+use crate::value::*;
+
+const MAX_DEPTH: usize = 15;
+
+/// A foreign key resolved against the catalog.
+struct Link {
+    child: Arc<TableDef>,
+    name: String,
+    cols: Vec<usize>,
+    parent: Arc<TableDef>,
+    ref_cols: Vec<usize>,
+    on_delete: FkAction,
+    on_update: FkAction,
+}
+
+fn table_db(t: &TableDef) -> &str {
+    t.name.split_once('.').map(|(d, _)| d).unwrap_or("")
+}
+
+fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Option<Link> {
+    let fk = &child.foreign_keys[i];
+    let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(child), fk.ref_table) };
+    let parent = cat.get(&full).or_else(|| cat.tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full)).map(|(_, v)| v))?.clone();
+    let cols: Option<Vec<usize>> = fk.columns.iter().map(|c| child.column(c)).collect();
+    let ref_cols: Option<Vec<usize>> = fk.ref_columns.iter().map(|c| parent.column(c)).collect();
+    Some(Link {
+        child: child.clone(),
+        name: fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", child.name.rsplit('.').next().unwrap_or(""), i + 1)),
+        cols: cols?,
+        parent,
+        ref_cols: ref_cols?,
+        on_delete: fk.on_delete.clone().unwrap_or(FkAction::NoAction),
+        on_update: fk.on_update.clone().unwrap_or(FkAction::NoAction),
+    })
+}
+
+/// The keys `t` declares.
+fn outgoing(cat: &Catalog, t: &Arc<TableDef>) -> Vec<Link> {
+    (0..t.foreign_keys.len()).filter_map(|i| resolve(cat, t, i)).collect()
+}
+
+/// Keys in other tables (or this one) that point at `t`.
+fn incoming(cat: &Catalog, t: &TableDef) -> Vec<Link> {
+    let mut out = Vec::new();
+    for c in cat.tables.values() {
+        for i in 0..c.foreign_keys.len() {
+            if let Some(l) = resolve(cat, c, i) {
+                if l.parent.id == t.id {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Which name the referenced key has (information_schema).
+pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
+    let idx: Vec<Option<usize>> = cols.iter().map(|c| t.column(c)).collect();
+    let same = |parts: &[Part]| parts.len() == idx.len() && parts.iter().zip(&idx).all(|(p, c)| Some(p.col) == *c);
+    if same(&t.pk) {
+        return "PRIMARY".into();
+    }
+    t.indexes.iter().find(|ix| ix.unique && same(&ix.parts)).or_else(|| t.indexes.iter().find(|ix| ix.parts.len() >= idx.len() && ix.parts.iter().zip(&idx).all(|(p, c)| Some(p.col) == *c))).map(|ix| ix.name.clone()).unwrap_or_else(|| "PRIMARY".into())
+}
+
+/// Rows of `t` whose columns `cols` equal `vals` (via an index whose
+/// leading parts are those columns when there is one, else a scan).
+fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rd: &dyn Reader, batch: &Batch, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>, String> {
+    let l = Layered { base: rd, batch };
+    let mut out = Vec::new();
+    let exact: Option<Vec<Value>> = cols.iter().zip(vals).map(|(c, v)| v.clone().coerce(&t.columns[*c].kind).ok()).collect();
+    let Some(exact) = exact else { return Ok(out) };
+    // The primary key itself.
+    if t.pk.len() == cols.len() && t.pk.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none()) {
+        let mut row = vec![Value::Null; t.columns.len()];
+        for (c, v) in cols.iter().zip(&exact) {
+            row[*c] = v.clone();
+        }
+        let pk = pk_bytes(t, &row);
+        if let Some(b) = l.get(&row_key(t, &pk)) {
+            out.push((pk, row_decode(&b, t.columns.len())?));
+        }
+        return Ok(out);
+    }
+    let matches = |row: &[Value]| cols.iter().zip(&exact).all(|(c, v)| compare(&row[*c], v) == Some(std::cmp::Ordering::Equal));
+    let ix = t.indexes.iter().find(|ix| ix.parts.len() >= cols.len() && ix.parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none()));
+    let (start, end, by_index) = match ix {
+        Some(ix) => {
+            let mut k = prefix(t.id, ix.id);
+            for (p, v) in ix.parts.iter().zip(&exact) {
+                key_encode(&mut k, v, &t.columns[p.col].kind, None, p.desc);
+            }
+            let e = prefix_end(&k);
+            (k, e, Some(ix))
+        }
+        None => (prefix(t.id, 0), prefix(t.id, 1), None),
+    };
+    for (k, v) in merged_scan(rd, batch, &start, &end) {
+        let (pk, row) = match by_index {
+            None => (k[6..].to_vec(), row_decode(&v, t.columns.len())?),
+            Some(ix) => {
+                let pk = if v.is_empty() { entry_pk(t, ix, &k).ok_or("index entry is unreadable")? } else { v.clone() };
+                let Some(b) = l.get(&row_key(t, &pk)) else { continue };
+                (pk, row_decode(&b, t.columns.len())?)
+            }
+        };
+        if matches(&row) {
+            out.push((pk, row));
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn entry_pk(t: &TableDef, ix: &IdxDef, k: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 6;
+    for p in &ix.parts {
+        at += key_part_len(&k[at..], &t.columns[p.col].kind, p.desc)?;
+    }
+    Some(k[at..].to_vec())
+}
+
+/// Every live key in [start, end): the store under the batch.
+fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut m: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut from = start.to_vec();
+    loop {
+        let page = rd.scan(&from, end, 1000);
+        let full = page.len() == 1000;
+        if let Some((k, _)) = page.last() {
+            from = k.clone();
+            from.push(0);
+        }
+        m.extend(page);
+        if !full {
+            break;
+        }
+    }
+    for (k, v) in batch.changes.range(start.to_vec()..end.to_vec()) {
+        match v {
+            Some(v) => m.insert(k.clone(), v.clone()),
+            None => m.remove(k),
+        };
+    }
+    m.into_iter().collect()
+}
+
+fn show_vals(vals: &[Value]) -> String {
+    vals.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("-")
+}
+
+/// A child row about to be written: each of its keys must find a parent.
+/// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
+pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
+    for l in outgoing(cat, t) {
+        let vals: Vec<Value> = l.cols.iter().map(|c| row[*c].clone()).collect();
+        if vals.iter().any(|v| v.is_null()) {
+            continue;
+        }
+        if let Some(o) = old {
+            if l.cols.iter().all(|c| compare(&o[*c], &row[*c]) == Some(std::cmp::Ordering::Equal)) {
+                continue;
+            }
+        }
+        if rows_with(&l.parent, &l.ref_cols, &vals, rd, batch, 1)?.is_empty() {
+            return Err(format!(
+                "Cannot add or update a child row: a foreign key constraint fails ({} `{}` FOREIGN KEY ({}) REFERENCES {} ({}), value {})",
+                l.child.name, l.name,
+                l.cols.iter().map(|c| l.child.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
+                l.parent.name,
+                l.ref_cols.iter().map(|c| l.parent.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
+                show_vals(&vals)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A parent row is going away (`new` None) or changing to `new`: apply each
+/// referencing key's action to its children, writing into `batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Option<&[Value]>, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
+    let links = incoming(cat, t);
+    if links.is_empty() {
+        return Ok(());
+    }
+    if depth >= MAX_DEPTH {
+        return Err("Foreign key cascade delete/update exceeds max depth of 15".into());
+    }
+    for l in links {
+        let before: Vec<Value> = l.ref_cols.iter().map(|c| old[*c].clone()).collect();
+        if before.iter().any(|v| v.is_null()) {
+            continue;
+        }
+        let after: Option<Vec<Value>> = new.map(|n| l.ref_cols.iter().map(|c| n[*c].clone()).collect());
+        if let Some(a) = &after {
+            if a.iter().zip(&before).all(|(x, y)| compare(x, y) == Some(std::cmp::Ordering::Equal)) {
+                continue; // the referenced values did not change
+            }
+        }
+        let action = if after.is_some() { &l.on_update } else { &l.on_delete };
+        let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault);
+        let children = rows_with(&l.child, &l.cols, &before, rd, batch, if restrict { 1 } else { usize::MAX })?;
+        // A row referencing itself, being deleted: not a child left behind.
+        let children: Vec<_> = children.into_iter().filter(|(_, r)| !(l.child.id == t.id && new.is_none() && r.as_slice() == old)).collect();
+        if children.is_empty() {
+            continue;
+        }
+        if restrict {
+            return Err(format!(
+                "Cannot delete or update a parent row: a foreign key constraint fails ({} `{}` FOREIGN KEY ({}) REFERENCES {})",
+                l.child.name, l.name,
+                l.cols.iter().map(|c| l.child.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
+                l.parent.name
+            ));
+        }
+        for (pk, row) in children {
+            match (action, &after) {
+                (FkAction::Cascade, None) => {
+                    parent_changes(cat, &l.child, &row, None, rd, batch, ctx, depth + 1)?;
+                    crate::exec::remove_row(&l.child, &row_key(&l.child, &pk), rd, batch)?;
+                }
+                (FkAction::Cascade, Some(a)) => {
+                    let mut n = row.clone();
+                    for (c, v) in l.cols.iter().zip(a) {
+                        n[*c] = v.clone().coerce(&l.child.columns[*c].kind)?;
+                    }
+                    rewrite_child(cat, &l.child, &pk, &row, n, &l.cols, rd, batch, ctx, depth)?;
+                }
+                (FkAction::SetNull, _) => {
+                    let mut n = row.clone();
+                    for c in &l.cols {
+                        if !l.child.columns[*c].nullable {
+                            return Err(format!("foreign key {} is ON ... SET NULL but column {} is NOT NULL", l.name, l.child.columns[*c].name));
+                        }
+                        n[*c] = Value::Null;
+                    }
+                    rewrite_child(cat, &l.child, &pk, &row, n, &l.cols, rd, batch, ctx, depth)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_child(cat: &Catalog, t: &Arc<TableDef>, pk: &[u8], old: &[Value], new: Vec<Value>, set: &[usize], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
+    // The child may be a parent of others in turn.
+    parent_changes(cat, t, old, Some(&new), rd, batch, ctx, depth + 1)?;
+    crate::query::rewrite_row(t, pk, old, new, set, rd, batch, ctx)?;
+    Ok(())
+}

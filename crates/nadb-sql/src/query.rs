@@ -223,28 +223,35 @@ fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
 }
 
 fn with_session(e: &Expr, s: &Session) -> Expr {
+    map_funcs(e, &|n, args| session_value(n, args, s).map(|v| value_lit(&v)))
+}
+
+/// A copy of `e` with every function call `f` answers replaced by its answer.
+pub(crate) fn map_funcs(e: &Expr, f: &dyn Fn(&str, &[Expr]) -> Option<Expr>) -> Expr {
+    let m = |x: &Expr| Box::new(map_funcs(x, f));
     match e {
-        Expr::Func(n, args) => match session_value(n, args, s) {
-            Some(v) => value_lit(&v),
-            None => Expr::Func(n.clone(), args.iter().map(|a| with_session(a, s)).collect()),
+        Expr::Func(n, args) => match f(n, args) {
+            Some(x) => x,
+            None => Expr::Func(n.clone(), args.iter().map(|a| map_funcs(a, f)).collect()),
         },
-        Expr::Unary(o, a) => Expr::Unary(o, Box::new(with_session(a, s))),
-        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), Box::new(with_session(a, s)), Box::new(with_session(b, s))),
-        Expr::In { e, list, not } => Expr::In { e: Box::new(with_session(e, s)), list: list.iter().map(|a| with_session(a, s)).collect(), not: *not },
-        Expr::Between { e, lo, hi, not } => Expr::Between { e: Box::new(with_session(e, s)), lo: Box::new(with_session(lo, s)), hi: Box::new(with_session(hi, s)), not: *not },
-        Expr::Like { e, pat, not } => Expr::Like { e: Box::new(with_session(e, s)), pat: Box::new(with_session(pat, s)), not: *not },
-        Expr::Is { e, what, not } => Expr::Is { e: Box::new(with_session(e, s)), what: what.clone(), not: *not },
+        Expr::Unary(o, a) => Expr::Unary(o, m(a)),
+        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), m(a), m(b)),
+        Expr::In { e, list, not } => Expr::In { e: m(e), list: list.iter().map(|a| map_funcs(a, f)).collect(), not: *not },
+        Expr::Between { e, lo, hi, not } => Expr::Between { e: m(e), lo: m(lo), hi: m(hi), not: *not },
+        Expr::Like { e, pat, not } => Expr::Like { e: m(e), pat: m(pat), not: *not },
+        Expr::Is { e, what, not } => Expr::Is { e: m(e), what: what.clone(), not: *not },
         Expr::Case { operand, arms, otherwise } => Expr::Case {
-            operand: operand.as_ref().map(|o| Box::new(with_session(o, s))),
-            arms: arms.iter().map(|(a, b)| (with_session(a, s), with_session(b, s))).collect(),
-            otherwise: otherwise.as_ref().map(|o| Box::new(with_session(o, s))),
+            operand: operand.as_ref().map(|o| m(o)),
+            arms: arms.iter().map(|(a, b)| (map_funcs(a, f), map_funcs(b, f))).collect(),
+            otherwise: otherwise.as_ref().map(|o| m(o)),
         },
-        Expr::Cast { e, ty } => Expr::Cast { e: Box::new(with_session(e, s)), ty: ty.clone() },
+        Expr::Cast { e, ty } => Expr::Cast { e: m(e), ty: ty.clone() },
+        Expr::Json { e, path, unquote } => Expr::Json { e: m(e), path: path.clone(), unquote: *unquote },
         other => other.clone(),
     }
 }
 
-fn value_lit(v: &Value) -> Expr {
+pub(crate) fn value_lit(v: &Value) -> Expr {
     Expr::Lit(match v {
         Value::Null => Lit::Null,
         Value::Text(t) => Lit::Str(t.clone()),
@@ -1241,58 +1248,16 @@ pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
             };
             vals[*ci] = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
         }
-        for (ci, c) in t.columns.iter().enumerate() {
-            if let Some((e, _)) = &c.generated {
-                let snapshot = vals.clone();
-                let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
-            }
-        }
-        let changed = vals.iter().zip(&old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));
-        if !changed {
-            continue;
-        }
-        // ON UPDATE CURRENT_TIMESTAMP columns not set explicitly.
-        for (ci, c) in t.columns.iter().enumerate() {
-            if c.on_update_now && !targets.iter().any(|(t, _)| *t == ci) {
-                vals[ci] = Value::Text(ctx.now.clone()).coerce(&c.kind)?;
-            }
-        }
-        for (ci, c) in t.columns.iter().enumerate() {
-            if !c.nullable && vals[ci].is_null() {
-                return Err(format!("column {} cannot be NULL", c.name));
-            }
+        let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
+        let Some(vals) = rewrite_row(&t, &old_pk, &old, vals, &set, rd, &mut batch, ctx)? else { continue };
+        if !s.no_fk_checks {
+            crate::fk::check_child(cat, &t, &vals, Some(&old), rd, &batch)?;
+            crate::fk::parent_changes(cat, &t, &old, Some(&vals), rd, &mut batch, ctx, 0)?;
         }
         if let Some(ai) = ai_col {
             if let Some(i) = vals[ai].as_i128().filter(|&i| i > 0) {
                 ai_max = ai_max.max(i as u64);
             }
-        }
-        let new_pk = pk_bytes(&t, &vals);
-        let new_rk = row_key(&t, &new_pk);
-        let old_rk = row_key(&t, &old_pk);
-        // Old entries out, then check the new keys, then write.
-        remove_row(&t, &old_rk, rd, &mut batch)?;
-        let l = Layered { base: rd, batch: &batch };
-        if new_pk != old_pk && l.get(&new_rk).is_some() {
-            return Err(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)));
-        }
-        let entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)> = t
-            .indexes
-            .iter()
-            .enumerate()
-            .map(|(i, ix)| {
-                let (k, v, u) = index_entry(&t, ix, &vals, &new_pk);
-                (k, v, u, i)
-            })
-            .collect();
-        if let Some((_, _, _, i)) = entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()) {
-            let ix = &t.indexes[*i];
-            return Err(format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name));
-        }
-        batch.put(new_rk, row_encode(&vals));
-        for (k, v, _, _) in entries {
-            batch.put(k, v);
         }
         out.affected += 1;
     }
@@ -1307,12 +1272,78 @@ pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
     Ok((batch, out))
 }
 
+/// Replace one row (`old`, under `old_pk`) by `vals` after an assignment to
+/// the columns `set`: generated and ON UPDATE columns follow, NOT NULL and
+/// key checks run, the old index entries go and the new ones come. None if
+/// nothing changed (nothing is written then). Used by UPDATE and by
+/// INSERT ... ON DUPLICATE KEY UPDATE.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
+    for (ci, c) in t.columns.iter().enumerate() {
+        if let Some((e, _)) = &c.generated {
+            let snapshot = vals.clone();
+            let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
+            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+        }
+    }
+    let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));
+    if !changed {
+        return Ok(None);
+    }
+    // ON UPDATE CURRENT_TIMESTAMP columns not set explicitly.
+    for (ci, c) in t.columns.iter().enumerate() {
+        if c.on_update_now && !set.contains(&ci) {
+            vals[ci] = Value::Text(ctx.now.clone()).coerce(&c.kind)?;
+        }
+    }
+    for (ci, c) in t.columns.iter().enumerate() {
+        if !c.nullable && vals[ci].is_null() {
+            return Err(format!("column {} cannot be NULL", c.name));
+        }
+    }
+    let new_pk = pk_bytes(t, &vals);
+    let new_rk = row_key(t, &new_pk);
+    let old_rk = row_key(t, old_pk);
+    // Old entries out, then check the new keys, then write.
+    remove_row(t, &old_rk, rd, batch)?;
+    let l = Layered { base: rd, batch };
+    if new_pk != old_pk && l.get(&new_rk).is_some() {
+        return Err(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)));
+    }
+    let entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)> = t
+        .indexes
+        .iter()
+        .enumerate()
+        .map(|(i, ix)| {
+            let (k, v, u) = index_entry(t, ix, &vals, &new_pk);
+            (k, v, u, i)
+        })
+        .collect();
+    if let Some((_, _, _, i)) = entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()) {
+        let ix = &t.indexes[*i];
+        return Err(format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name));
+    }
+    batch.put(new_rk, row_encode(&vals));
+    for (k, v, _, _) in entries {
+        batch.put(k, v);
+    }
+    Ok(Some(vals))
+}
+
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let (t, rows) = matching(&d.table, &d.filter, &d.order_by, d.limit, cat, rd, ctx, s)?;
     let mut batch = Batch::default();
     let mut out = Outcome::default();
-    for (pk, _) in rows {
-        remove_row(&t, &row_key(&t, &pk), rd, &mut batch)?;
+    for (pk, vals) in rows {
+        let rk = row_key(&t, &pk);
+        // Already gone (a cascade from an earlier row of this statement).
+        if (Layered { base: rd, batch: &batch }).get(&rk).is_none() {
+            continue;
+        }
+        if !s.no_fk_checks {
+            crate::fk::parent_changes(cat, &t, &vals, None, rd, &mut batch, ctx, 0)?;
+        }
+        remove_row(&t, &rk, rd, &mut batch)?;
         out.affected += 1;
     }
     Ok((batch, out))
@@ -1644,6 +1675,86 @@ mod tests {
             run(&db, &format!("INSERT INTO ci VALUES ({}, 'k{}')", 100 + i, i)).unwrap();
         }
         assert!(reads(&db, "SELECT id FROM ci WHERE v = 'k7'") < 10);
+    }
+
+    #[test]
+    fn insert_on_duplicate_key_update() {
+        let db = setup();
+        // New row: inserted. Colliding on the unique email: updated.
+        let o = run(&db, "INSERT INTO users (email, name, age) VALUES ('e@x', 'Eve', 20) ON DUPLICATE KEY UPDATE name = VALUES(name)").unwrap();
+        assert_eq!((o.affected, o.last_insert_id), (1, 5));
+        let o = run(&db, "INSERT INTO users (email, name, age) VALUES ('A@X', 'Annie', 99) ON DUPLICATE KEY UPDATE name = VALUES(name), age = age + 1").unwrap();
+        assert_eq!((o.affected, o.last_insert_id), (2, 1), "updated: 2 affected, the row's id");
+        assert_eq!(q(&db, "SELECT name, age, email FROM users WHERE id = 1"), vec![vec!["Annie", "31", "a@x"]]);
+        // Same values again: matched, nothing changed.
+        let o = run(&db, "INSERT INTO users (id, email, name) VALUES (1, 'a@x', 'Annie') ON DUPLICATE KEY UPDATE name = VALUES(name)").unwrap();
+        assert_eq!((o.affected, o.matched), (0, 1));
+        // By primary key, and assignments see earlier ones.
+        run(&db, "INSERT INTO users (id, email) VALUES (2, 'zz@x') ON DUPLICATE KEY UPDATE age = 50, name = CONCAT(name, age)").unwrap();
+        assert_eq!(q(&db, "SELECT name, age, email FROM users WHERE id = 2"), vec![vec!["Bob50", "50", "b@x"]]);
+        // An update that collides with another row's unique key is refused.
+        assert!(run(&db, "INSERT INTO users (id, email) VALUES (2, 'q@x') ON DUPLICATE KEY UPDATE email = 'c@x'").unwrap_err().contains("duplicate"));
+        // Several rows, some new, some not, one statement.
+        let o = run(&db, "INSERT INTO users (email, age) VALUES ('f@x', 1), ('b@x', 2), ('f@x', 3) ON DUPLICATE KEY UPDATE age = VALUES(age)").unwrap();
+        assert_eq!(o.affected, 1 + 2 + 2);
+        assert_eq!(q(&db, "SELECT age FROM users WHERE email IN ('f@x', 'b@x') ORDER BY id"), vec![vec!["2"], vec!["3"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE age = 2"), vec![vec!["1"]], "index entries follow");
+    }
+
+    fn run_as(db: &Mem, sql: &str, s: &Session) -> Result<Outcome, String> {
+        let stmt = crate::parse_script(sql).map_err(|e| e.to_string())?.remove(0).stmt;
+        let cat = Catalog::load(db)?;
+        let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1 };
+        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, s)?;
+        for (k, v) in b.changes {
+            match v {
+                Some(v) => db.0.borrow_mut().insert(k, v),
+                None => db.0.borrow_mut().remove(&k),
+            };
+        }
+        Ok(o)
+    }
+
+    /// Review finding (75d5edb): foreign keys were declared but not enforced.
+    #[test]
+    fn foreign_keys_are_enforced() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE app.org (id INT NOT NULL, code INT, PRIMARY KEY (id), UNIQUE KEY uc (code))").unwrap();
+        run(&db, "CREATE TABLE app.team (id INT NOT NULL, org_id INT, org_code INT, PRIMARY KEY (id), KEY ko (org_id), CONSTRAINT fk_org FOREIGN KEY (org_id) REFERENCES org (id) ON DELETE CASCADE ON UPDATE CASCADE, CONSTRAINT fk_code FOREIGN KEY (org_code) REFERENCES org (code) ON DELETE SET NULL)").unwrap();
+        run(&db, "CREATE TABLE app.member (id INT NOT NULL, team_id INT NOT NULL, PRIMARY KEY (id), CONSTRAINT fk_team FOREIGN KEY (team_id) REFERENCES team (id))").unwrap();
+        run(&db, "CREATE TABLE app.node (id INT NOT NULL, parent INT, PRIMARY KEY (id), KEY kp (parent), FOREIGN KEY (parent) REFERENCES node (id) ON DELETE CASCADE)").unwrap();
+        run(&db, "INSERT INTO org VALUES (1, 10), (2, 20)").unwrap();
+        // A child needs its parent; NULL keys need nothing.
+        assert!(run(&db, "INSERT INTO team VALUES (1, 9, NULL)").unwrap_err().contains("Cannot add or update a child row"));
+        run(&db, "INSERT INTO team VALUES (1, 1, 10), (2, 2, 20), (3, NULL, NULL)").unwrap();
+        run(&db, "INSERT INTO member VALUES (1, 1), (2, 2)").unwrap();
+        assert!(run(&db, "UPDATE member SET team_id = 99 WHERE id = 1").unwrap_err().contains("child row"));
+        // RESTRICT (no action given): a team with members stays.
+        assert!(run(&db, "DELETE FROM team WHERE id = 1").unwrap_err().contains("Cannot delete or update a parent row"));
+        // ON UPDATE CASCADE follows the new id.
+        run(&db, "UPDATE org SET id = 5 WHERE id = 2").unwrap();
+        assert_eq!(q(&db, "SELECT org_id FROM team WHERE id = 2"), vec![vec!["5"]]);
+        // ON DELETE SET NULL on the unique-key reference.
+        run(&db, "UPDATE org SET code = NULL WHERE id = 5").unwrap_err(); // fk_code has no ON UPDATE: restrict
+        // ON DELETE CASCADE, but the cascade meets member's RESTRICT: all refused.
+        assert!(run(&db, "DELETE FROM org WHERE id = 1").unwrap_err().contains("parent row"));
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM team"), vec![vec!["3"]]);
+        run(&db, "DELETE FROM member").unwrap();
+        run(&db, "DELETE FROM org WHERE id = 1").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["2"], vec!["3"]], "cascaded");
+        // A self-referencing tree: deleting the root takes the whole tree.
+        run(&db, "INSERT INTO node VALUES (1, NULL), (2, 1), (3, 2), (4, 2), (5, NULL)").unwrap();
+        let o = run(&db, "DELETE FROM node WHERE id = 1").unwrap();
+        assert_eq!(o.affected, 1);
+        assert_eq!(q(&db, "SELECT id FROM node"), vec![vec!["5"]]);
+        // A REPLACE that deletes a parent applies its ON DELETE.
+        run(&db, "INSERT INTO team VALUES (7, 5, 20)").unwrap();
+        run(&db, "REPLACE INTO org VALUES (5, 21)").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM team ORDER BY id"), vec![vec!["3"]], "teams of the replaced org cascaded");
+        // Checks off: anything goes, as MySQL with FOREIGN_KEY_CHECKS=0.
+        let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
+        run_as(&db, "INSERT INTO member VALUES (9, 999)", &off).unwrap();
+        assert_eq!(q(&db, "SELECT team_id FROM member WHERE id = 9"), vec![vec!["999"]]);
     }
 
     #[test]

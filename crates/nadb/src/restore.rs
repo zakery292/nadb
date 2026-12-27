@@ -142,6 +142,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     let mut conn = SqlConn::new(members.clone());
+    // As the dump itself says (SET FOREIGN_KEY_CHECKS=0): tables load in
+    // name order, children before their parents.
+    conn.nofk = true;
     let mut tally: BTreeMap<String, TableTally> = BTreeMap::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
     let mut other_errors: Vec<String> = Vec::new();
@@ -188,6 +191,19 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Stmt::Show(_) => Stmt::Other("SHOW".into()),
             other => other,
         };
+        // Restore loads into --db: a statement naming a database itself
+        // would put rows somewhere the checks do not look.
+        let named = match &parsed {
+            Stmt::CreateTable(ct) => vec![ct.name.as_str()],
+            Stmt::Insert(i) => vec![i.table.as_str()],
+            Stmt::DropTable { names, .. } => names.iter().map(|n| n.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(q) = named.iter().find(|n| n.contains('.')) {
+            stats.unsupported.push(format!("statement names a database itself ({}): restore loads into --db only", q));
+            other_errors.push(format!("statement names table {} with its database; restore loads into --db, not applied", q));
+            continue;
+        }
         let (table, rows) = match &parsed {
             Stmt::Other(w) => {
                 // Only statements known to carry no data may be passed over;

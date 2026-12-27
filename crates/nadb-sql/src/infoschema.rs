@@ -215,7 +215,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             let rule = |a: &Option<crate::ast::FkAction>| a.as_ref().map(|x| format!("{:?}", x).to_ascii_uppercase().replace("SETNULL", "SET NULL").replace("NOACTION", "NO ACTION").replace("SETDEFAULT", "SET DEFAULT")).unwrap_or("NO ACTION".into());
             data.entry("table_constraints").or_default().push(vec![s("def"), s(db), s(&fname), s(db), s(name), s("FOREIGN KEY"), s("YES")]);
             data.entry("referential_constraints").or_default().push(vec![
-                s("def"), s(db), s(&fname), s("def"), s(&rdb), s("PRIMARY"), s("NONE"), s(&rule(&fk.on_update)), s(&rule(&fk.on_delete)), s(name), s(&rt),
+                s("def"), s(db), s(&fname), s("def"), s(&rdb), s(&cat.get(&format!("{}.{}", rdb, rt)).map(|p| crate::fk::referenced_key(p, &fk.ref_columns)).unwrap_or_else(|| "PRIMARY".into())), s("NONE"), s(&rule(&fk.on_update)), s(&rule(&fk.on_delete)), s(name), s(&rt),
             ]);
         }
     }

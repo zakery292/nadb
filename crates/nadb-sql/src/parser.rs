@@ -104,11 +104,12 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    /// `name` or `db`.`name` (the database part is dropped).
+    /// `name` or `db`.`name` (kept as "db.name": the statement then
+    /// names that database, whatever the session's is).
     fn table_name(&mut self) -> R<String> {
-        let mut n = self.ident()?;
+        let n = self.ident()?;
         if self.eat_sym(".") {
-            n = self.ident()?;
+            return Ok(format!("{}.{}", n, self.ident()?));
         }
         Ok(n)
     }

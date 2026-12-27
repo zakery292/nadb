@@ -20,8 +20,35 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
 | Session | `USE`, `SET` (accepted; `autocommit` tracked), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection |
-| Transactions | `BEGIN`/`COMMIT` accepted; every statement commits on its own. `ROLLBACK` after a write in the transaction is an **error** (the writes are already committed), never a silent success |
+| Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SET autocommit = 0/1` |
+| Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
+
+## Transactions
+
+Kept on the Peacekeeper (`server.rs`, `Tx`). A transaction's writes collect
+in its own batch; its statements read through that batch, so it sees its own
+writes and nobody else does until COMMIT. Every read of shared state inside
+the transaction (point reads with the value seen, scanned pages with a hash)
+is recorded. COMMIT runs when everything before it is applied, reads them
+all again, and writes the batch as one log entry only if nothing changed:
+otherwise it fails with 1213 (SQLSTATE 40001) and the transaction is rolled
+back, which drivers and ORMs already retry. This is optimistic and
+serializable: no lost updates, no write skew. It aborts some interleavings
+that MySQL would serialize by waiting on row locks; it never blocks.
+
+- Auto-increment ids handed out inside open transactions are reserved, so
+  concurrent inserting transactions do not collide on ids.
+- A schema change since BEGIN fails the COMMIT; CREATE/DROP inside a
+  transaction is refused.
+- A leader change drops open transactions: the next statement answers 1213
+  "transaction lost". A transaction idle for 10 minutes is rolled back; a
+  client that disconnects mid-transaction has it rolled back at once.
+
+`compat/bank.js`: 16 connections move money between 20 accounts for 20 s
+(3,103 commits, 4,745 conflicts retried) and, in a second run, with the
+Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits
+with unknown outcome): the total was exact both times.
 
 ## Measured compatibility
 
@@ -38,12 +65,15 @@ First run, 2026-12-27, local 2-data + witness cluster:
 | mysql2 | 26 / 27 (96.3 %) |
 | Sequelize | 20 / 23 (87.0 %) |
 
-Failing, and why:
+Same day, after transactions, `ON DUPLICATE KEY UPDATE`, foreign keys and
+the review fixes (the list grew by 6 checks):
 
-- `ROLLBACK` undoes a transaction (mysql2) and Sequelize's managed transaction
-  rolled back on an error: no multi-statement transactions yet.
-- Sequelize `upsert()`: `INSERT ... ON DUPLICATE KEY UPDATE` not supported yet.
-- Sequelize `sync({ alter: true })`: `ALTER TABLE` not supported yet.
+| Group | Passed |
+|---|---|
+| mysql2 | 31 / 31 (100 %) |
+| Sequelize | 22 / 23 (95.7 %) |
+
+Failing: Sequelize `sync({ alter: true })` (`ALTER TABLE` not supported yet).
 
 ## Known gaps (open)
 
@@ -56,7 +86,7 @@ Failing, and why:
   when one side is a column. Found by review of 36f73b5.
 - No user accounts, password checks or grants (doc 06).
 - No TLS.
-- Transactions, `ON DUPLICATE KEY UPDATE`, `ALTER TABLE`, `REPLACE`, views,
+- `ALTER TABLE`, views,
   subqueries, `UNION`, `RIGHT JOIN`, window functions.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.

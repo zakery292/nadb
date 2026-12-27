@@ -451,11 +451,15 @@ fn print_scan(r: &str) {
 pub struct SqlConn {
     members: Vec<Member>,
     conn: Option<(TcpStream, BufReader<TcpStream>)>,
+    /// The transaction statements belong to (`tx:<id>` on each frame).
+    pub tx: Option<u64>,
+    /// SET FOREIGN_KEY_CHECKS = 0 (`nofk` on each frame).
+    pub nofk: bool,
 }
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None }
+        SqlConn { members, conn: None, tx: None, nofk: false }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -469,8 +473,9 @@ impl SqlConn {
     }
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
+        let tx = format!("{}{}", self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" });
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
-        let mut frame = format!("SQL {} {}\n", text.len(), db).into_bytes();
+        let mut frame = format!("SQL {} {}{}\n", text.len(), db, tx).into_bytes();
         frame.extend_from_slice(text.as_bytes());
         w.write_all(&frame)?;
         let mut line = String::new();
@@ -486,8 +491,9 @@ impl SqlConn {
         if self.conn.is_none() {
             self.connect(None);
         }
+        let opts = if self.nofk { " nofk" } else { "" };
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
-        let mut frame = format!("SQL {} {}\n", text.len(), db).into_bytes();
+        let mut frame = format!("SQL {} {}{}\n", text.len(), db, opts).into_bytes();
         frame.extend_from_slice(text.as_bytes());
         w.write_all(&frame)
     }
