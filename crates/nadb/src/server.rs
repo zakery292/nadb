@@ -825,7 +825,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0 });
+                            let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0 });
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
                         // Savepoints: a copy of the transaction's writes, by name
@@ -897,7 +898,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // so it starts only then): check what the transaction's
                                 // writes read is still so, then write it all as one entry.
                                 let base = StoreReader { store: &store, at: store.applied() };
-                                match t.conflict(&base, current) {
+                                let now_cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+                                match t.conflict(&base, current, now_cat.as_deref()) {
                                     Some(why) => {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
@@ -2448,8 +2450,11 @@ struct Tx {
     /// Shared with the statements reading it (no copy per read).
     batch: std::sync::Arc<Batch>,
     log: TxLog,
-    /// Catalog generation at BEGIN: a schema change since fails the COMMIT.
+    /// Catalog generation at BEGIN, and the catalog then: a schema change
+    /// since fails the COMMIT only if it changed a table the transaction
+    /// read or wrote (None: unknown, so any change fails it).
     catalog_gen: u64,
+    began_with: Option<std::sync::Arc<Catalog>>,
     used: Instant,
     /// SAVEPOINTs in order: name and the undo log's length then.
     savepoints: Vec<(String, usize)>,
@@ -2632,8 +2637,28 @@ fn value_hash(v: &[u8]) -> u64 {
 }
 
 impl Tx {
-    fn conflict(&self, now: &dyn Reader, catalog_gen: u64) -> Option<String> {
-        if catalog_gen != self.catalog_gen {
+    /// The tables this transaction read or wrote: the table id that starts
+    /// each key of its writes and reads (0, the catalog's own, left out).
+    fn tables_used(&self) -> HashSet<u32> {
+        let id = |k: &[u8]| k.get(..4).map(|b| u32::from_be_bytes(b.try_into().unwrap())).filter(|&i| i != 0);
+        self.batch.changes.keys().filter_map(|k| id(k)).chain(self.log.gets.keys().filter_map(|k| id(k))).chain(self.log.scans.keys().filter_map(|(a, _, _)| id(a))).collect()
+    }
+
+    /// As MySQL, whose metadata locks hold back only DDL on tables a
+    /// transaction used: another session's CREATE TABLE while this one is
+    /// open (a migration on a second connection) is no conflict; a change
+    /// to a table it used is (the change is not waited for, as MySQL would:
+    /// this transaction is rolled back instead).
+    fn schema_changed_under(&self, now: Option<&Catalog>) -> bool {
+        let (Some(was), Some(now)) = (self.began_with.as_deref(), now) else { return true };
+        self.tables_used().into_iter().any(|id| {
+            let Some((name, def)) = was.tables.iter().find(|(_, t)| t.id == id) else { return true };
+            now.get(name).is_none_or(|n| n.id != def.id || now.create_sql.get(name) != was.create_sql.get(name))
+        })
+    }
+
+    fn conflict(&self, now: &dyn Reader, catalog_gen: u64, now_cat: Option<&Catalog>) -> Option<String> {
+        if catalog_gen != self.catalog_gen && self.schema_changed_under(now_cat) {
             return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
         }
         if self.log.stale {
