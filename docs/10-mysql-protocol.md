@@ -91,7 +91,7 @@ part is stored and shown but not matched against the client address yet
 | Prepared statement text per connection | 64 MiB | 1153 |
 | Long data per connection | 64 MiB (max_allowed_packet) | 1153 at the next execute |
 | Writing an answer to a client | 60 s per write (net_write_timeout); a partial write restarts it | connection closed |
-| Large answers (over 64 KB) waiting to be built | 256 MiB, on a pool of 4 threads | `busy` (retryable) |
+| Large answers (64 KB or more), from built until written to the client | 256 MiB per node (formatted on a pool of 4 threads) | `busy` (retryable) |
 
 ## Grants
 
