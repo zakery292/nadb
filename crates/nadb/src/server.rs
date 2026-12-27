@@ -148,7 +148,11 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Outbound peer threads.
-    let keep = Arc::new(Keepalive::default());
+    let keep = Arc::new(Keepalive {
+        heard: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, AtomicU64::new(0))).collect(),
+        voters: opts.cluster.len(),
+        ..Keepalive::default()
+    });
     let mut peers: BTreeMap<NodeId, SyncSender<Outgoing>> = BTreeMap::new();
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
@@ -163,7 +167,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let ev_tx = peer_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
-        thread::Builder::new().name("peer-listen".into()).spawn(move || peer_listener(l, ev_tx, ids)).unwrap();
+        thread::Builder::new().name("peer-listen".into()).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, ids, keep) }).unwrap();
     }
     {
         let ev_tx = ev_tx.clone();
@@ -1190,8 +1194,32 @@ struct Keepalive {
     since: StartInstant,
     /// `since`-relative time the loop last started a turn.
     loop_ms: AtomicU64,
-    /// The term while this node is Peacekeeper, 0 otherwise.
+    /// The term while this node is Peacekeeper, 0 otherwise (as of the start
+    /// of the loop's current turn).
     leader_term: AtomicU64,
+    /// The highest real term in any message received from a peer, set by the
+    /// reader threads as messages arrive: repeats stop the moment a higher
+    /// term is seen, even while the loop is still in the turn that steps
+    /// down (review of f1afac6: 7 old-term heartbeats over 69 ms otherwise).
+    heard_term: AtomicU64,
+    /// When each peer was last heard from (`since`-relative ms, 0 = never),
+    /// set by the reader threads. Repeats need a majority heard within
+    /// KEEPALIVE_QUORUM: a Peacekeeper cut off from its replies must not
+    /// keep its followers from electing while its loop is too busy to run
+    /// the quorum check (review of f1afac6).
+    heard: BTreeMap<NodeId, AtomicU64>,
+    voters: usize,
+}
+
+impl Keepalive {
+    fn majority_heard(&self) -> bool {
+        let now = self.since.elapsed().as_millis() as u64;
+        let recent = self.heard.values().filter(|a| {
+            let t = a.load(Ordering::Relaxed);
+            t > 0 && now.saturating_sub(t) < KEEPALIVE_QUORUM
+        });
+        1 + recent.count() > self.voters / 2
+    }
 }
 
 struct StartInstant(Instant);
@@ -1208,6 +1236,7 @@ impl StartInstant {
 
 const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
 const KEEPALIVE_FOR: u64 = 1_000;
+const KEEPALIVE_QUORUM: u64 = 300;
 
 fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepalive>) {
     let mut last_hb: Option<(u64, Vec<u8>)> = None;
@@ -1249,6 +1278,8 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                         Some((t, frame))
                             if wrote.elapsed() >= KEEPALIVE_EVERY
                                 && *t == keep.leader_term.load(Ordering::Relaxed)
+                                && *t >= keep.heard_term.load(Ordering::Relaxed)
+                                && keep.majority_heard()
                                 && loop_age < KEEPALIVE_FOR =>
                         {
                             if write_frame(&mut w, frame).is_err() || w.flush().is_err() {
@@ -1295,10 +1326,11 @@ fn addr_label(a: &str) -> &str {
     a
 }
 
-fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
+fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     for stream in l.incoming().flatten() {
         let ev = ev.clone();
         let ids = ids.clone();
+        let keep = keep.clone();
         thread::spawn(move || {
             let _ = stream.set_nodelay(true);
             let mut r = BufReader::with_capacity(256 * 1024, stream);
@@ -1313,6 +1345,17 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
             while let Ok(frame) = read_frame(&mut r) {
                 match decode_message(&frame) {
                     Ok(msg) => {
+                        // A higher term ends this node's heartbeat repeats at
+                        // once, before the loop has read the message.
+                        let real = match &msg {
+                            Message::PreVote { .. } => 0, // proposes a term, changes none
+                            Message::PreVoteResp { current, .. } => *current,
+                            m => m.term(),
+                        };
+                        keep.heard_term.fetch_max(real, Ordering::Relaxed);
+                        if let Some(at) = keep.heard.get(&from) {
+                            at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
                         if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
                             return;
                         }

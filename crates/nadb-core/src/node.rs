@@ -92,6 +92,8 @@ pub struct Node {
     leader_since: Micros,
     /// Time of the previous Tick: a long gap means this node was stalled.
     last_tick: Micros,
+    /// The previous tick skipped the quorum check (it was stalled).
+    quorum_skipped: bool,
     votes: BTreeSet<NodeId>,
     /// Pre-vote round in progress: who said yes.
     prevotes: Option<BTreeSet<NodeId>>,
@@ -185,6 +187,7 @@ impl Node {
             heartbeat_due: 0,
             leader_since: 0,
             last_tick: 0,
+            quorum_skipped: false,
             votes: BTreeSet::new(),
             prevotes: None,
             leader_seen: None,
@@ -430,7 +433,12 @@ impl Node {
         // After a stall, what we "heard" is stale (replies are still queued,
         // unread), so a quorum check now would depose a healthy Peacekeeper.
         // Skip it for this one tick; it is a liveness rule, terms keep safety.
-        let stalled = self.last_tick > 0 && self.now > self.last_tick + self.cfg.election_timeout / 2;
+        // Once only: under sustained long turns every tick is "stalled", and a
+        // Peacekeeper that no longer hears a majority must still step down
+        // (review of f1afac6). Replies queued during a stall are read before
+        // the next tick by the server, so the second check sees them.
+        let stalled = self.last_tick > 0 && self.now > self.last_tick + self.cfg.election_timeout / 2 && !self.quorum_skipped;
+        self.quorum_skipped = stalled;
         self.last_tick = self.now;
         match self.role {
             Role::Leader => {
