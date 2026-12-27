@@ -66,7 +66,7 @@ pub enum Kind {
     Bytes { max: Option<u64> },
     Json,
     Date,
-    Time,
+    Time { fsp: u8 },
     DateTime { fsp: u8 },
     Year,
     Bit { bits: u8 },
@@ -98,7 +98,7 @@ impl Kind {
             Base::LongBlob => Kind::Bytes { max: None },
             Base::Json => Kind::Json,
             Base::Date => Kind::Date,
-            Base::Time => Kind::Time,
+            Base::Time => Kind::Time { fsp: a(0).unwrap_or(0).min(6) as u8 },
             Base::Datetime | Base::Timestamp => Kind::DateTime { fsp: a(0).unwrap_or(0).min(6) as u8 },
             Base::Year => Kind::Year,
         }
@@ -115,7 +115,8 @@ impl Kind {
             Kind::Bytes { .. } => "bytes".into(),
             Kind::Json => "json".into(),
             Kind::Date => "date".into(),
-            Kind::Time => "time".into(),
+            Kind::Time { fsp: 0 } => "time".into(),
+            Kind::Time { fsp } => format!("time/{}", fsp),
             Kind::DateTime { fsp } => format!("datetime/{}", fsp),
             Kind::Year => "year".into(),
             Kind::Bit { bits } => format!("bits{}", bits),
@@ -337,9 +338,9 @@ impl Value {
                 Value::Bytes(_) => Err("Cannot create a JSON value from a string with CHARACTER SET 'binary'.".into()),
                 _ => Err("Invalid JSON text: \"not a JSON text, may need CAST\" at position 0".into()),
             },
-            Kind::Date => norm_datetime(&self.to_text().unwrap_or_default(), None).map(Value::Text),
-            Kind::DateTime { fsp } => norm_datetime(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
-            Kind::Time => Ok(Value::Text(self.to_text().unwrap_or_default())),
+            Kind::Date => crate::dates::store_date(&self.to_text().unwrap_or_default(), None).map(Value::Text),
+            Kind::DateTime { fsp } => crate::dates::store_date(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
+            Kind::Time { fsp } => crate::dates::store_time(&self, *fsp).map(Value::Text),
             Kind::Year => {
                 let v = self.as_i128().ok_or("not a year")?;
                 if v != 0 && !(1901..=2155).contains(&v) {
@@ -349,49 +350,6 @@ impl Value {
             }
         }
     }
-}
-
-/// 'YYYY-MM-DD[ HH:MM:SS[.ffffff]]' normalised to the column's precision
-/// (fixed width, so text order = time order). fsp None = DATE.
-pub fn norm_datetime(s: &str, fsp: Option<u8>) -> Result<String, String> {
-    let s = s.trim();
-    let bad = || format!("{:?} is not a valid date/time", s);
-    let (date, time) = match s.split_once([' ', 'T']) {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
-    };
-    let d: Vec<&str> = date.split('-').collect();
-    if d.len() != 3 || d.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return Err(bad());
-    }
-    let (y, m, dd): (u32, u32, u32) = (d[0].parse().map_err(|_| bad())?, d[1].parse().map_err(|_| bad())?, d[2].parse().map_err(|_| bad())?);
-    if y > 9999 || m > 12 || dd > 31 {
-        return Err(bad());
-    }
-    let date = format!("{:04}-{:02}-{:02}", y, m, dd);
-    let Some(fsp) = fsp else { return Ok(date) };
-    let (mut hh, mut mi, mut ss, mut frac) = (0u32, 0u32, 0u32, String::new());
-    if let Some(t) = time {
-        let (hms, f) = t.split_once('.').unwrap_or((t, ""));
-        let p: Vec<&str> = hms.split(':').collect();
-        if p.is_empty() || p.len() > 3 {
-            return Err(bad());
-        }
-        hh = p[0].parse().map_err(|_| bad())?;
-        mi = p.get(1).map_or(Ok(0), |x| x.parse()).map_err(|_| bad())?;
-        ss = p.get(2).map_or(Ok(0), |x| x.parse()).map_err(|_| bad())?;
-        if hh > 23 || mi > 59 || ss > 59 || !f.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
-        }
-        frac = f.to_string();
-    }
-    let mut out = format!("{} {:02}:{:02}:{:02}", date, hh, mi, ss);
-    if fsp > 0 {
-        let mut f = frac;
-        f.truncate(fsp as usize);
-        out += &format!(".{:0<w$}", f, w = fsp as usize);
-    }
-    Ok(out)
 }
 
 /// Case folding plus removal of accents (Latin ranges), for `folded` text.
@@ -550,7 +508,8 @@ pub fn type_name(kind: &Kind) -> String {
         },
         Kind::Json => "json".into(),
         Kind::Date => "date".into(),
-        Kind::Time => "time".into(),
+        Kind::Time { fsp: 0 } => "time".into(),
+        Kind::Time { fsp } => format!("time({})", fsp),
         Kind::DateTime { fsp: 0 } => "datetime".into(),
         Kind::DateTime { fsp } => format!("datetime({})", fsp),
         Kind::Year => "year".into(),

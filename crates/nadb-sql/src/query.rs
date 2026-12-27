@@ -524,7 +524,8 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         let first = of(es.next()?)?;
         es.try_fold(first, |k, e| match (k, of(e)?) {
             (a, b) if a == b => Some(a),
-            (Kind::Time, _) | (_, Kind::Time) => None,
+            (Kind::Time { fsp: a }, Kind::Time { fsp: b }) => Some(Kind::Time { fsp: a.max(b) }),
+            (Kind::Time { .. }, _) | (_, Kind::Time { .. }) => None,
             (a, b) => {
                 let digits = |k: &Kind| if let Kind::DateTime { fsp } = k { *fsp } else { 0 };
                 Some(Kind::DateTime { fsp: digits(&a).max(digits(&b)) })
@@ -534,18 +535,33 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     match e {
         Expr::Col(q, n) if !n.starts_with('@') => {
             let (si, ci) = locate(sources, q.as_deref(), n)?;
-            Some(sources[si].def.columns[ci].kind.clone()).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time))
+            Some(sources[si].def.columns[ci].kind.clone()).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. }))
         }
         Expr::Keyword(k, _) => match k.as_str() {
             "CURRENT_DATE" => Some(Kind::Date),
-            "CURRENT_TIME" => Some(Kind::Time),
+            "CURRENT_TIME" => Some(Kind::Time { fsp: 0 }),
             "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP" => Some(Kind::DateTime { fsp: 0 }),
             _ => None,
         },
+        Expr::Cast { ty, .. } => crate::eval::cast_kind(ty).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
-            ("time" | "timediff" | "sec_to_time" | "maketime" | "curtime" | "current_time" | "utc_time", _) => Some(Kind::Time),
+            (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
+            ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
+            ("time" | "timediff" | "sec_to_time" | "maketime", a) => Some(Kind::Time {
+                fsp: a.iter().map(|x| match (of(x), x) {
+                    (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), _) => fsp,
+                    (Some(_), _) => 0,
+                    (_, Expr::Lit(Lit::Str(t) | Lit::Num(t))) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
+                    (_, Expr::Col(q, n)) => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
+                        Some(Kind::Int { .. } | Kind::Year | Kind::Bit { .. }) => 0,
+                        Some(Kind::Dec { scale, .. }) => (*scale).min(6),
+                        _ => 6,
+                    },
+                    _ => 6,
+                }).max().unwrap_or(0),
+            }),
             ("now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp", a) => Some(Kind::DateTime { fsp: digits(a.first()) }),
             (crate::dates::FIT, [_, k, ..]) => Some(if matches!(k, Expr::Lit(Lit::Null)) { Kind::Date } else { Kind::DateTime { fsp: digits(Some(k)) } }),
             ("timestamp", [x]) => Some(of(x).and_then(stamp).unwrap_or(Kind::DateTime {
@@ -583,7 +599,7 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }
             ("str_to_date", [_, Expr::Lit(Lit::Str(f))]) => Some(match crate::dates::format_makes(f) {
                 (true, false, _) => Kind::Date,
-                (false, true, _) => Kind::Time,
+                (false, true, d) => Kind::Time { fsp: d as u8 },
                 (_, _, d) => Kind::DateTime { fsp: d as u8 },
             }),
             ("addtime" | "subtime", [x, _]) => of(x),
@@ -600,17 +616,26 @@ fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
 }
 
+/// The type of a computed column where its values do not tell: dates, and
+/// what CAST names.
+fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    match e {
+        Expr::Cast { ty, .. } => crate::eval::cast_kind(ty),
+        _ => date_kind(e, sources),
+    }
+}
+
 /// What is compared with a date is compared as one: a constant becomes the
 /// date's own text ('2026-1-5', '2026-01-05T10:00', 20260105), so that an
 /// index still serves it; anything else is converted row by row.
 fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
-    let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time));
+    let kind = |e: &Expr| date_kind(e, sources).filter(|k| !matches!(k, Kind::Time { .. }));
     // `strict`: a text that is no date is an error (=, <, ...); elsewhere,
     // and as a number, it is the zero date.
     let fit_as = |e: Expr, k: &Kind, strict: bool| -> Result<Expr, String> {
         let fsp = if let Kind::DateTime { fsp } = k { Some(*fsp) } else { None };
         match &e {
-            Expr::Lit(Lit::Null) | Expr::Subquery(_) => Ok(e),
+            Expr::Lit(Lit::Null) => Ok(e),
             Expr::Lit(Lit::Str(t) | Lit::Num(t)) => match crate::dates::fit(&Value::Text(t.clone()), fsp) {
                 Some(t) => Ok(Expr::Lit(Lit::Str(t))),
                 None if !strict || matches!(e, Expr::Lit(Lit::Num(_))) => Ok(Expr::Lit(Lit::Str(crate::dates::zero_date(fsp)))),
@@ -628,24 +653,47 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     let go = |e: &Expr| as_dates(e, sources);
     let all = |es: &[Expr]| es.iter().map(go).collect::<Result<Vec<_>, _>>();
     let bx = |e: &Expr| go(e).map(Box::new);
+    // The two sides of a comparison (`eq`: = <=> <>).
+    let pair = |eq: bool, a: Expr, b: Expr| -> Result<(Expr, Expr), String> {
+        match (date_kind(&a, sources), date_kind(&b, sources)) {
+            (Some(Kind::Time { fsp }), kb) => return time_pair(eq, a, fsp, b, kb, sources, &fit),
+            (ka, Some(Kind::Time { fsp })) => return time_pair(eq, b, fsp, a, ka, sources, &fit).map(|(b, a)| (a, b)),
+            _ => {}
+        }
+        Ok(match (kind(&a), kind(&b)) {
+            // A column stays itself where it can: it may be indexed.
+            (Some(_), Some(k)) if !matches!(a, Expr::Col(..)) => (fit(a, &k)?, b),
+            (Some(k), _) => {
+                let b = fit_as(b, &k, true)?;
+                (a, b)
+            }
+            (None, Some(k)) => (fit_as(a, &k, true)?, b),
+            _ => (a, b),
+        })
+    };
+    // The date type of what is to be compared with a list, and each of it.
+    let is_time = |e: &Expr| matches!(date_kind(e, sources), Some(Kind::Time { .. }));
+    let number = |e: Expr| if date_kind(&e, sources).is_some() { Expr::Func(crate::dates::TIME_NUM.into(), vec![e]) } else { e };
     Ok(match e {
         Expr::Binary(o, a, b) => {
             // (A long list of ANDs is a balanced tree, so this is not deep.)
             let (mut a, mut b) = (go(a)?, go(b)?);
-            if matches!(o.as_str(), "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
-                match (kind(&a), kind(&b)) {
-                    // A column stays itself where it can: it may be indexed.
-                    (Some(_), Some(k)) if !matches!(a, Expr::Col(..)) => a = fit(a, &k)?,
-                    (Some(k), _) => b = fit_as(b, &k, true)?,
-                    (None, Some(k)) => a = fit_as(a, &k, true)?,
-                    _ => {}
-                }
+            match o.as_str() {
+                "=" | "<=>" | "<>" | "!=" => (a, b) = pair(true, a, b)?,
+                "<" | "<=" | ">" | ">=" => (a, b) = pair(false, a, b)?,
+                // In sums a date is the number yyyymmdd, a time hhmmss.
+                "+" | "-" | "*" | "/" | "%" | "div" | "mod" => (a, b) = (number(a), number(b)),
+                _ => {}
             }
             Expr::Binary(o.clone(), Box::new(a), Box::new(b))
         }
         Expr::Between { e, lo, hi, not } => {
             let (mut e, mut lo, mut hi) = (go(e)?, go(lo)?, go(hi)?);
-            if let Some(k) = kind(&e) {
+            if is_time(&e) || is_time(&lo) && is_time(&hi) {
+                if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
+                    [e, lo, hi] = all.try_into().expect("three");
+                }
+            } else if let Some(k) = kind(&e) {
                 (lo, hi) = (fit(lo, &k)?, fit(hi, &k)?);
             } else if let (Some(k), Some(_)) = (kind(&lo), kind(&hi)) {
                 (e, hi) = (fit(e, &k)?, fit(hi, &k)?);
@@ -653,8 +701,21 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             Expr::Between { e: Box::new(e), lo: Box::new(lo), hi: Box::new(hi), not: *not }
         }
         Expr::In { e, list, not } => {
-            let (e, mut list) = (go(e)?, all(list)?);
-            if let Some(k) = kind(&e) {
+            let (mut e, mut list) = (go(e)?, all(list)?);
+            if let ([x], false) = (list.as_slice(), matches!(list.as_slice(), [Expr::Subquery(_)])) {
+                let (a, b) = pair(true, e, x.clone())?;
+                (e, list) = (a, vec![b]);
+            } else if is_time(&e) {
+                // Constants as the column stores them, so that an index serves.
+                let fsp = if let Some(Kind::Time { fsp }) = date_kind(&e, sources) { fsp } else { 0 };
+                let stored: Option<Vec<Expr>> = list.iter().map(|x| if matches!(e, Expr::Col(..)) { time_lit(x, fsp) } else { None }).collect();
+                if let Some(l) = stored {
+                    list = l;
+                } else if let Some(mut l) = as_times(std::iter::once(&e).chain(&list), sources) {
+                    e = l.remove(0);
+                    list = l;
+                }
+            } else if let Some(k) = kind(&e) {
                 list = list.into_iter().map(|x| fit(x, &k)).collect::<Result<_, _>>()?;
             }
             Expr::In { e: Box::new(e), list, not: *not }
@@ -669,6 +730,9 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 }
             }
             if n == "nullif" && args.len() == 2 {
+                if let Some(t) = date_kind(&args[0], sources).and_then(|k| if let Kind::Time { fsp } = k { time_lit(&args[1], fsp) } else { None }) {
+                    args[1] = t;
+                }
                 if let Some(k) = kind(&args[0]) {
                     args[1] = fit(args[1].clone(), &k)?;
                 }
@@ -681,13 +745,52 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     args.extend(rest.into_iter().map(|x| fit(x, &k)).collect::<Result<Vec<_>, _>>()?);
                 }
             }
+            // The first, last or largest time is not that of the texts.
+            let back = |f: Expr, fsp: u8| Expr::Func(crate::dates::TIME_BACK.into(), vec![f, Expr::Lit(Lit::Num(fsp.to_string()))]);
+            match n.as_str() {
+                "min" | "max" => {
+                    if let Some(Kind::Time { fsp }) = args.last().and_then(|x| date_kind(x, sources)) {
+                        let x = args.pop().expect("one");
+                        args.push(Expr::Func(crate::dates::TIME_US.into(), vec![x]));
+                        return Ok(back(Expr::Func(n.clone(), args), fsp));
+                    }
+                }
+                "greatest" | "least" => {
+                    if let Some(Kind::Time { fsp }) = date_kind(&Expr::Func(n.clone(), args.clone()), sources) {
+                        if let Some(l) = as_times(args.iter(), sources) {
+                            return Ok(back(Expr::Func(n.clone(), l), fsp));
+                        }
+                    }
+                }
+                "sum" | "avg" => {
+                    if let Some(x) = args.pop() {
+                        args.push(number(x));
+                    }
+                }
+                _ => {}
+            }
             Expr::Func(n.clone(), args)
         }
-        Expr::Unary(o, a) => Expr::Unary(o, bx(a)?),
+        Expr::Unary(o, a) => {
+            let a = go(a)?;
+            Expr::Unary(o, Box::new(if *o == "-" { number(a) } else { a }))
+        }
         Expr::Like { e, pat, not } => Expr::Like { e: bx(e)?, pat: bx(pat)?, not: *not },
         Expr::Is { e, what, not } => Expr::Is { e: bx(e)?, what: what.clone(), not: *not },
         Expr::Case { operand, arms, otherwise } => {
             let k = kind(e);
+            // CASE tm WHEN '9:30': all as times, or as they are.
+            if let Some(o) = operand.as_ref().filter(|o| is_time(o)) {
+                let whens = arms.iter().map(|(a, _)| go(a)).collect::<Result<Vec<_>, _>>()?;
+                let o = go(o)?;
+                let mut all = as_times(std::iter::once(&o).chain(&whens), sources).unwrap_or_else(|| std::iter::once(o.clone()).chain(whens.iter().cloned()).collect());
+                let o = all.remove(0);
+                return Ok(Expr::Case {
+                    operand: Some(Box::new(o)),
+                    arms: all.into_iter().zip(arms).map(|(w, (_, v))| Ok((w, go(v)?))).collect::<Result<_, String>>()?,
+                    otherwise: otherwise.as_ref().map(|o| bx(o)).transpose()?,
+                });
+            }
             // CASE d WHEN '2026-3-1': compared as dates too.
             let on = operand.as_ref().and_then(|o| kind(o));
             let when = |x: &Expr| go(x).and_then(|x| if let Some(k) = &on { fit(x, k) } else { Ok(x) });
@@ -700,6 +803,75 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
         }
         Expr::Cast { e, ty } => Expr::Cast { e: bx(e)?, ty: ty.clone() },
         other => other.clone(),
+    })
+}
+
+/// A constant as a TIME(fsp) column stores it; None for what is no time (the
+/// two then compare as texts, as in MySQL).
+fn time_lit(e: &Expr, fsp: u8) -> Option<Expr> {
+    match e {
+        Expr::Lit(Lit::Null) => Some(e.clone()),
+        Expr::Lit(Lit::Str(t) | Lit::Num(t)) if !t.is_empty() => {
+            let v = if matches!(e, Expr::Lit(Lit::Num(_))) { parse_number(t)? } else { Value::Text(t.clone()) };
+            crate::dates::store_time(&v, fsp).ok().map(|t| Expr::Lit(Lit::Str(t)))
+        }
+        _ => None,
+    }
+}
+
+fn time_us(e: Expr) -> Expr {
+    Expr::Func(crate::dates::TIME_US.into(), vec![e])
+}
+
+/// All of them in microseconds, None if one is neither a time nor a constant
+/// that is one.
+fn as_times<'a>(all: impl Iterator<Item = &'a Expr>, sources: &Sources) -> Option<Vec<Expr>> {
+    all.map(|e| match date_kind(e, sources) {
+        Some(Kind::Time { .. }) => Some(time_us(e.clone())),
+        _ if matches!(e, Expr::Subquery(_)) => Some(time_us(e.clone())),
+        _ => time_lit(e, 6).map(time_us),
+    })
+    .collect()
+}
+
+/// A TIME (`a`) and what it is compared with: with a time or a constant that
+/// is one, as times; with a date, as today at that time; with a number, as
+/// the number hhmmss; with any other text, as text.
+#[allow(clippy::type_complexity)]
+fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &Sources, fit: &dyn Fn(Expr, &Kind) -> Result<Expr, String>) -> Result<(Expr, Expr), String> {
+    let col = matches!(a, Expr::Col(..));
+    match kb {
+        Some(Kind::Time { fsp: f }) if eq && f == fsp && col && matches!(b, Expr::Col(..)) => return Ok((a, b)),
+        Some(Kind::Time { .. }) => return Ok((time_us(a), time_us(b))),
+        Some(_) => {
+            let k = Kind::DateTime { fsp: 6 };
+            return Ok((fit(Expr::Func(crate::dates::TIME_TODAY.into(), vec![a]), &k)?, fit(b, &k)?));
+        }
+        None => {}
+    }
+    if let (true, true, Some(t)) = (eq, col, time_lit(&b, fsp)) {
+        return Ok((a, t));
+    }
+    let number = match &b {
+        Expr::Lit(Lit::Num(_)) => true,
+        Expr::Binary(o, ..) => matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "div" | "mod"),
+        Expr::Unary(o, _) => *o == "-",
+        Expr::Col(q, n) => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year | Kind::Bit { .. })),
+        _ => false,
+    };
+    if number {
+        return Ok((Expr::Func(crate::dates::TIME_NUM.into(), vec![a]), b));
+    }
+    // (Only a column reads a text as a time: TIME(x) < '9:30' compares texts.)
+    if !col && matches!(b, Expr::Lit(Lit::Str(_))) {
+        return Ok((a, b));
+    }
+    Ok(match as_times([&a, &b].into_iter(), sources) {
+        Some(mut l) => {
+            let b = l.pop().expect("two");
+            (l.pop().expect("two"), b)
+        }
+        None => (a, b),
     })
 }
 
@@ -742,7 +914,7 @@ fn text_key(kind: &Kind) -> TextKey {
         Kind::Text { mode: TextMode::Folded { pad: true }, .. } => TextKey::Same,
         Kind::Text { mode: TextMode::Folded { pad: false }, .. } => TextKey::Spaces,
         Kind::Text { mode: TextMode::Exact { .. }, .. } | Kind::Bytes { .. } | Kind::Json => TextKey::Never,
-        Kind::Date | Kind::DateTime { .. } | Kind::Time => TextKey::Spaces,
+        Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => TextKey::Spaces,
         _ => TextKey::No,
     }
 }
@@ -2301,7 +2473,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     // Titled as written, before session values were put in.
                     _ => Column {
-                        kind: date_kind(e, &sources),
+                        kind: made_kind(e, &sources),
                         ..Column::computed(match written {
                             SelItem::Expr(w, _) => expr_text(w),
                             _ => expr_text(e),
@@ -2316,6 +2488,27 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             }
         }
     }
+    // HAVING may name select aliases; without groups it filters rows, and
+    // names nothing but what is selected.
+    let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
+    let mut unknown = None;
+    let having = sel.having.as_ref().map(|h| {
+        map_cols(h, &mut |q, n| {
+            let found = (0..cols.len()).find(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| cols[i].table.eq_ignore_ascii_case(q)));
+            if found.is_none() && !n.starts_with('@') {
+                unknown = unknown.take().or(Some(n.to_string()));
+            }
+            found.map(|i| exprs[i].clone())
+        })
+    });
+    if let (false, Some(n)) = (grouped, unknown) {
+        return Err(format!("unknown column {} in the having clause", n));
+    }
+    let and = |a: Option<Expr>, b: Option<Expr>| match (a, b) {
+        (Some(a), Some(b)) => Some(Expr::Binary("and".into(), Box::new(a), Box::new(b))),
+        (a, b) => a.or(b),
+    };
+    let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
     // What is compared with a date is compared as one.
     let dated = |e: &Expr| as_dates(e, &sources);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
@@ -2362,7 +2555,6 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
     }
     let sources = sources;
-    let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
     // ORDER BY n / alias / expression, and GROUP BY the same.
     let alias_of = |e: &Expr| -> Option<usize> {
         match e {
@@ -2371,6 +2563,16 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             _ => None,
         }
     };
+    // Times are ordered as times, not as their texts.
+    let timed: Vec<(Expr, bool)> = sel
+        .order_by
+        .iter()
+        .map(|(e, d)| {
+            let x = alias_of(e).map_or(e, |i| &exprs[i]);
+            (if matches!(date_kind(x, &sources), Some(Kind::Time { .. })) { time_us(x.clone()) } else { e.clone() }, *d)
+        })
+        .collect();
+    let sel = &Select { order_by: timed, ..sel.clone() };
     let group_exprs: Vec<Expr> = sel.group_by.iter().map(|g| alias_of(g).map(|i| exprs[i].clone()).unwrap_or(g.clone())).collect();
     let mut filter = Vec::new();
     if let Some(f) = &sel.filter {
@@ -3467,10 +3669,109 @@ mod tests {
         let r = ask("SELECT DATE(dt), DATE_ADD(d, INTERVAL 1 DAY), DATE_ADD(d, INTERVAL 1 HOUR), COALESCE(d, d3), MAX(dt), CONCAT(d, '') FROM ev WHERE id = 1").unwrap();
         assert_eq!(r.columns.iter().map(|c| c.kind.clone()).collect::<Vec<_>>(), [Some(Kind::Date), Some(Kind::Date), Some(Kind::DateTime { fsp: 0 }), Some(Kind::DateTime { fsp: 3 }), Some(Kind::DateTime { fsp: 0 }), None]);
         assert_eq!(r.rows[0][3], Value::Text("2026-03-01 00:00:00.000".into()));
-        assert_eq!(ask("SELECT COUNT(*) FROM ev WHERE dt > 5 AND dt NOT IN ('nope') AND d BETWEEN 'a' AND 20270101").unwrap().rows[0][0], Value::Int(3));
+        assert_eq!(ask("SELECT COUNT(*) FROM ev WHERE dt > 5 AND dt NOT IN ('nope', 'x') AND d BETWEEN 'a' AND 20270101").unwrap().rows[0][0], Value::Int(3));
         let e = ask("SELECT id FROM ev WHERE dt > 'nope'").unwrap_err();
         assert!(e.contains("Incorrect DATETIME value: 'nope'"), "{}", e);
         assert!(run(&db, "DELETE FROM ev WHERE d < 'nope'").is_err());
+        assert!(ask("SELECT id FROM ev WHERE d IN ('nope')").is_err(), "one value is =");
+    }
+
+    #[test]
+    fn times_are_compared_as_times() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE w (id INT PRIMARY KEY, tm TIME, s VARCHAR(30), n INT, t3 TIME(3), d DATE, KEY(tm))").unwrap();
+        run(&db, "INSERT INTO w VALUES (1,'10:0','9:30',93000,'10:00:00.5','2026-03-01'),(2,'-5:0:0','10:0',0,'-5:0:0','2026-03-01'),(3,'100:00:00','nope',5,0,'2026-03-01'),(4,'','',100000,'9:0:0','2026-03-01'),(5,93000,'09:30:00',93000,'9:30:0','2026-03-01'),(6,NULL,NULL,NULL,NULL,NULL)").unwrap();
+        let ask = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { unreachable!() };
+            let r = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap();
+            r.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(",")
+        };
+        // Every answer is MySQL 8.0's.
+        for (cond, want) in [
+            ("tm = '10:0'", "1"),
+            ("tm > '9:30'", "1,3"),
+            ("tm < '-4:0'", "2"),
+            ("tm <> '10:0'", "2,3,4,5"),
+            ("tm <=> NULL", "6"),
+            ("tm = 'nope'", ""),
+            ("tm = s", "5"),
+            ("tm = n", "5"),
+            ("tm > 90000", "1,3,5"),
+            ("tm = t3", "2,5"),
+            ("tm BETWEEN '9:00' AND '10:30'", "1,5"),
+            ("tm IN ('9:30', 0)", "4,5"),
+            ("t3 = '10:00:00.500'", "1"),
+            ("tm = '2026-01-01 10:00:00'", "1"),
+            ("tm = (SELECT '10:0')", "1"),
+            ("tm IN (SELECT tm FROM w)", "1,2,3,4,5"),
+            ("tm + 0 > 93000", "1,3"),
+            ("NULLIF(tm, '10:0') IS NULL", "1,6"),
+            ("CASE tm WHEN '10:0' THEN 1 ELSE 0 END", "1"),
+            ("tm = CAST('10:0' AS TIME)", "1"),
+        ] {
+            assert_eq!(ask(&format!("SELECT id FROM w WHERE {} ORDER BY id", cond)), want, "{}", cond);
+        }
+        assert_eq!(ask("SELECT tm FROM w ORDER BY tm"), "NULL,-05:00:00,00:00:00,09:30:00,10:00:00,100:00:00");
+        assert_eq!(ask("SELECT MIN(tm), MAX(tm), SUM(tm), MAX(GREATEST(tm, t3)) FROM w"), "-05:00:00 100:00:00 1143000 100:00:00.000");
+        for bad in ["'nope'", "'839:00:00'", "'10:61'", "'2026-01-05'", "20260105", "'10:00:00abc'"] {
+            assert!(run(&db, &format!("INSERT INTO w (id, tm) VALUES (9, {})", bad)).unwrap_err().contains("Incorrect time value"), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn dates_are_stored_as_mysql_stores_them() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE s (id INT PRIMARY KEY, d DATE, dt DATETIME, d3 DATETIME(3))").unwrap();
+        let put = |v: &str| -> Result<String, String> {
+            run(&db, &format!("REPLACE INTO s VALUES (1, {0}, {0}, {0})", v))?;
+            Ok(q(&db, "SELECT CONCAT_WS('|', d, dt, d3) FROM s")[0][0].clone())
+        };
+        for (v, want) in [
+            ("'2026-12-31 23:59:59.9996'", "2027-01-01|2027-01-01 00:00:00|2027-01-01 00:00:00.000"),
+            ("'2026-01-05 10:00:00.789'", "2026-01-05|2026-01-05 10:00:01|2026-01-05 10:00:00.789"),
+            ("'2026/1/5'", "2026-01-05|2026-01-05 00:00:00|2026-01-05 00:00:00.000"),
+            ("20260105101112", "2026-01-05|2026-01-05 10:11:12|2026-01-05 10:11:12.000"),
+            ("'26-01-05'", "2026-01-05|2026-01-05 00:00:00|2026-01-05 00:00:00.000"),
+            ("'2026-01-05 10:00:00+02:00'", "2026-01-05|2026-01-05 08:00:00|2026-01-05 08:00:00.000"),
+            ("'0000-00-00'", "0000-00-00|0000-00-00 00:00:00|0000-00-00 00:00:00.000"),
+        ] {
+            assert_eq!(put(v).unwrap(), want, "{}", v);
+        }
+        for bad in ["'2026-02-30'", "'2026-01-05 garbage'", "'2026-01-05 25:00:00'", "'2026-01-05T10:00:00Z'", "''", "5"] {
+            assert!(put(bad).unwrap_err().contains("Incorrect date value"), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn having_without_groups_filters_rows() {
+        let db = setup();
+        assert_eq!(q(&db, "SELECT id FROM users HAVING id = 2"), vec![vec!["2"]]);
+        assert_eq!(q(&db, "SELECT id + 1 AS n FROM users WHERE id < 3 HAVING n = 3 LIMIT 1"), vec![vec!["3"]]);
+        assert_eq!(q(&db, "SELECT u.id FROM users u HAVING u.id > 3"), vec![vec!["4"]]);
+        assert!(q(&db, "SELECT id FROM users HAVING 0").is_empty());
+        assert!(q(&db, "SELECT 1 AS k HAVING k = 2").is_empty());
+        let Stmt::Select(sel) = crate::parse_script("SELECT id FROM users HAVING age = 30").unwrap().remove(0).stmt else { unreachable!() };
+        assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("unknown column age"));
+    }
+
+    #[test]
+    fn casts() {
+        let db = setup();
+        for (e, want) in [
+            ("CAST('12.7' AS SIGNED)", "12"),
+            ("CAST(12.7 AS SIGNED)", "13"),
+            ("CAST('3x' AS SIGNED)", "3"),
+            ("CAST(-5 AS UNSIGNED)", "18446744073709551611"),
+            ("CAST(2.675 AS DECIMAL(6,2))", "2.68"),
+            ("CAST(-99999 AS DECIMAL(4,1))", "-999.9"),
+            ("CAST('2026-1-5 10:00:00.7' AS DATETIME)", "2026-01-05 10:00:01"),
+            ("CAST('2026-1-5 23:00' AS DATE)", "2026-01-05"),
+            ("CAST('9:5' AS TIME)", "09:05:00"),
+            ("COALESCE(CAST('nope' AS DATE), 'none')", "none"),
+            ("CAST('abcdef' AS CHAR(3))", "abc"),
+        ] {
+            assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want]], "{}", e);
+        }
     }
 
     #[test]

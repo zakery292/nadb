@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::ast::{Expr, Lit};
-use crate::value::{fold, parse_number, TextMode, Value};
+use crate::value::{Kind, fold, parse_number, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
@@ -387,8 +387,9 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null)
         }
         Expr::Exists(sel) => Value::Int(!run_sub(sel, row, true, ctx)?.1.is_empty() as i64),
-        Expr::In { e, list, not } if matches!(list.as_slice(), [Expr::Subquery(_)]) => {
-            let Expr::Subquery(sel) = &list[0] else { unreachable!() };
+        Expr::In { e, list, not } if sub_list(list).is_some() => {
+            // (The rows of a subquery, each as `query::as_dates` wants it.)
+            let (sel, wrap) = sub_list(list).expect("checked");
             let (cols, rows) = run_sub(sel, row, false, ctx)?;
             if cols != 1 {
                 return Err(format!("Operand should contain 1 column(s), the subquery has {}", cols));
@@ -397,7 +398,16 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 // x IN (empty) is false and NOT IN true, even for a NULL x.
                 return Ok(Value::Int(*not as i64));
             }
-            let lits: Vec<Expr> = rows.into_iter().map(|mut r| crate::query::value_lit(&r.swap_remove(0))).collect();
+            let lits: Vec<Expr> = rows
+                .into_iter()
+                .map(|mut r| {
+                    let x = crate::query::value_lit(&r.swap_remove(0));
+                    match wrap {
+                        Some((f, rest)) => Expr::Func(f.clone(), std::iter::once(x).chain(rest.iter().cloned()).collect()),
+                        None => x,
+                    }
+                })
+                .collect();
             return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
         }
         Expr::Lit(l) => lit_value(l),
@@ -557,13 +567,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             if v.is_null() {
                 return Ok(Value::Null);
             }
-            if ty.starts_with("signed") || ty.starts_with("unsigned") || ty.starts_with("int") {
-                v.as_i128().map(|i| Value::Int(i as i64)).unwrap_or(Value::Int(0))
-            } else if ty.starts_with("decimal") || ty.starts_with("double") || ty.starts_with("float") {
-                v.as_f64().map(Value::Float).unwrap_or(Value::Float(0.0))
-            } else {
-                Value::Text(v.to_text().unwrap_or_default())
-            }
+            cast(v, ty)?
         }
         Expr::Json { .. } => return Err("JSON paths are not evaluated yet".into()),
         Expr::Star => return Err("* is not a value".into()),
@@ -574,6 +578,130 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
             func(name, vals, ctx)?
         }
+    })
+}
+
+/// `IN (SELECT ...)`: the subquery, and the function its rows go through.
+#[allow(clippy::type_complexity)]
+fn sub_list(list: &[Expr]) -> Option<(&crate::ast::Select, Option<(&String, &[Expr])>)> {
+    match list {
+        [Expr::Subquery(s)] => Some((s, None)),
+        [Expr::Func(f, a)] if matches!(f.as_str(), crate::dates::FIT | crate::dates::TIME_US) => match a.as_slice() {
+            [Expr::Subquery(s), rest @ ..] => Some((s, Some((f, rest)))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type a CAST names, None for a text.
+pub fn cast_kind(ty: &str) -> Option<Kind> {
+    let (head, args) = ty.split_once('(').unwrap_or((ty, ""));
+    let arg = |i: usize| args.split([',', ')']).nth(i).and_then(|x| x.trim().parse::<u8>().ok());
+    let fsp = arg(0).unwrap_or(0).min(6);
+    Some(match head.split_whitespace().next().unwrap_or("") {
+        "signed" | "int" | "integer" => Kind::Int { bits: 64, unsigned: false },
+        "unsigned" => Kind::Int { bits: 64, unsigned: true },
+        "decimal" | "dec" => Kind::Dec { precision: arg(0).unwrap_or(10).clamp(1, 38), scale: arg(1).unwrap_or(0).min(30) },
+        "double" | "real" => Kind::Float { single: false },
+        "float" => Kind::Float { single: true },
+        "date" => Kind::Date,
+        "datetime" => Kind::DateTime { fsp },
+        "time" => Kind::Time { fsp },
+        "year" => Kind::Year,
+        "json" => Kind::Json,
+        "binary" => Kind::Bytes { max: None },
+        _ => return None,
+    })
+}
+
+/// The number a text starts with ("12.5kg" is 12.5, "x" is 0).
+fn leading_number(t: &str) -> Value {
+    let t = t.trim_start();
+    let b = t.as_bytes();
+    let mut n = usize::from(b.first().is_some_and(|c| matches!(c, b'-' | b'+')));
+    let digits = |from: usize| b[from.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    n += digits(n);
+    if b.get(n) == Some(&b'.') {
+        n += 1 + digits(n + 1);
+    }
+    if matches!(b.get(n), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(b.get(n + 1), Some(b'-' | b'+')));
+        let d = digits(n + 1 + sign);
+        n += if d > 0 { 1 + sign + d } else { 0 };
+    }
+    parse_number(t[..n].trim_end_matches('.').trim_start_matches('+')).unwrap_or(Value::Int(0))
+}
+
+fn cast(v: Value, ty: &str) -> Result<Value, String> {
+    let size = || ty.split_once('(').and_then(|(_, a)| a.split(')').next()?.trim().parse::<usize>().ok());
+    let number = |v: Value| match v {
+        Value::Text(t) => leading_number(&t),
+        Value::Bytes(b) => leading_number(&String::from_utf8_lossy(&b)),
+        v => v,
+    };
+    let Some(kind) = cast_kind(ty) else {
+        let t = match v {
+            Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
+            v => v.to_text().unwrap_or_default(),
+        };
+        return Ok(Value::Text(match size() {
+            Some(n) if ty.starts_with("char") || ty.starts_with("nchar") => t.chars().take(n).collect(),
+            _ => t,
+        }));
+    };
+    Ok(match kind {
+        Kind::Date => crate::dates::cast_date(&v, None),
+        Kind::DateTime { fsp } => crate::dates::cast_date(&v, Some(fsp)),
+        Kind::Time { fsp } => crate::dates::cast_time(&v, fsp),
+        Kind::Int { unsigned, .. } => {
+            // A text gives the integer it starts with, a number rounds.
+            let v = match v {
+                Value::Text(t) => leading_number(t.trim_start().split(['.', 'e', 'E']).next().unwrap_or("")),
+                v => number(v),
+            };
+            let i = v.as_i128().unwrap_or(0);
+            if unsigned {
+                // (A negative one wraps, as in MySQL.)
+                Value::UInt(if i < 0 { i.max(i64::MIN as i128) as i64 as u64 } else { i.min(u64::MAX as i128) as u64 })
+            } else {
+                Value::Int(if i > i64::MAX as i128 { i.min(u64::MAX as i128) as u64 as i64 } else { i.max(i64::MIN as i128) as i64 })
+            }
+        }
+        Kind::Dec { precision, scale } => {
+            let v = number(v);
+            let low = v.as_f64().is_some_and(|f| f < 0.0);
+            match v.coerce(&kind) {
+                Ok(v) => v,
+                // Too large: the largest there is.
+                Err(_) => Value::Dec((10i128.pow(u32::from(precision)) - 1) * if low { -1 } else { 1 }, scale),
+            }
+        }
+        Kind::Float { .. } => number(v).coerce(&kind)?,
+        Kind::Year => {
+            let y = match &v {
+                Value::Text(t) if t.contains('-') => crate::dates::cast_date(&v, None).to_text().and_then(|t| t[..4].parse().ok()).unwrap_or(0),
+                _ => number(v).as_i128().unwrap_or(0),
+            };
+            let y = match y { 1..=69 => 2000 + y, 70..=99 => 1900 + y, y => y };
+            if y == 0 || (1901..=2155).contains(&y) { Value::Int(y as i64) } else { Value::Null }
+        }
+        Kind::Json => match v {
+            Value::Text(t) => Value::Text(crate::json::normalize(&t)?),
+            Value::Bytes(_) => return v.coerce(&kind),
+            v => Value::Text(v.to_text().unwrap_or_default()),
+        },
+        Kind::Bytes { .. } => {
+            let mut b = match v {
+                Value::Bytes(b) => b,
+                v => v.to_text().unwrap_or_default().into_bytes(),
+            };
+            if let Some(n) = size() {
+                b.resize(n, 0);
+            }
+            Value::Bytes(b)
+        }
+        _ => v,
     })
 }
 

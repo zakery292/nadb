@@ -235,6 +235,7 @@ impl Io {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.w.write_all(&self.out)?;
+        crate::sysinfo::SENT_CLIENTS.fetch_add(self.out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.out.clear();
         Ok(())
     }
@@ -364,7 +365,10 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
         "longblob" => bin(252, u32::MAX),
         "json" => bin(245, u32::MAX),
         "date" => bin(10, 10),
-        "time" => bin(11, 10),
+        "time" => {
+            let f = arg(0).unwrap_or(0);
+            ColType { decimals: f as u8, ..bin(11, 10 + if f > 0 { f + 1 } else { 0 }) }
+        }
         "datetime" => {
             let f = arg(0).unwrap_or(0);
             ColType { decimals: f as u8, ..bin(12, 19 + if f > 0 { f + 1 } else { 0 }) }
@@ -691,6 +695,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     }
     if d.contains("invalid json text: ") {
         return (3140, "22032");
+    }
+    if d.starts_with("column ") && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
+        return (1292, "22007");
     }
     if d.contains("incorrect datetime value: '") || d.contains("incorrect date value: '") {
         return (1525, "HY000");
@@ -1816,7 +1823,7 @@ impl Conn {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
                 match res {
                     Ok(rs) => {
-                        let json = local_result_json(&rs);
+                        let json = crate::server::result_json(&rs, 0, 0);
                         return self.answer(&json, binary, more, false);
                     }
                     Err(e) => {
@@ -1987,31 +1994,6 @@ impl nadb_sql::catalog::Reader for Empty {
     fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         Vec::new()
     }
-}
-
-fn local_result_json(rs: &nadb_sql::query::ResultSet) -> String {
-    use nadb_sql::value::Value;
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-    let cols: Vec<String> = rs.columns.iter().map(|c| format!("{{\"name\":\"{}\",\"table\":\"\",\"type\":null}}", esc(&c.name))).collect();
-    let rows: Vec<String> = rs
-        .rows
-        .iter()
-        .map(|r| {
-            let v: Vec<String> = r
-                .iter()
-                .map(|v| match v {
-                    Value::Null => "null".into(),
-                    Value::Int(i) => i.to_string(),
-                    Value::UInt(u) => u.to_string(),
-                    Value::Float(f) => format!("{}", f),
-                    Value::Bytes(b) => format!("{{\"hex\":\"{}\"}}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
-                    other => format!("\"{}\"", esc(&other.to_text().unwrap_or_default())),
-                })
-                .collect();
-            format!("[{}]", v.join(","))
-        })
-        .collect();
-    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}]}}", cols.join(","), rows.join(","))
 }
 
 #[cfg(test)]

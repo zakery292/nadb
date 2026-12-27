@@ -7,7 +7,9 @@
 //! space check (`df`) run on a background thread at most every 10 s, and
 //! the answer carries the last result.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,27 @@ const TICKS_PER_S: f64 = 100.0;
 /// at once do not shrink the interval to noise.
 const MIN_INTERVAL: Duration = Duration::from_millis(500);
 const DIR_EVERY: Duration = Duration::from_secs(10);
+
+/// Bytes sent since the process started: to other nodes (log, heartbeats),
+/// and to everyone else (clients, the console, snapshots to a new node).
+/// Cloud providers charge for what leaves a machine. TCP and IP headers and
+/// resent packets are not in it.
+pub static SENT_PEERS: AtomicU64 = AtomicU64::new(0);
+pub static SENT_CLIENTS: AtomicU64 = AtomicU64::new(0);
+
+/// A writer that adds what it writes to a counter.
+pub struct Counted<W>(pub W, pub &'static AtomicU64);
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 
 struct Prev {
     at: Instant,
@@ -87,7 +110,7 @@ pub fn snapshot(data_dir: &Path) -> String {
     };
 
     format!(
-        "{{\"cpu_pct\":{},\"rss_bytes\":{},\"threads\":{},\"sys_mem_total_bytes\":{},\"sys_mem_available_bytes\":{},\"swap_used_bytes\":{},\"load1\":{},\"cores\":{},\"disk_read_bytes_per_s\":{},\"disk_write_bytes_per_s\":{},\"fs_free_bytes\":{},\"fs_total_bytes\":{},\"data_dir_bytes\":{}}}",
+        "{{\"cpu_pct\":{},\"rss_bytes\":{},\"threads\":{},\"sys_mem_total_bytes\":{},\"sys_mem_available_bytes\":{},\"swap_used_bytes\":{},\"load1\":{},\"cores\":{},\"disk_read_bytes_per_s\":{},\"disk_write_bytes_per_s\":{},\"fs_free_bytes\":{},\"fs_total_bytes\":{},\"data_dir_bytes\":{},\"cpu_seconds\":{},\"up_seconds\":{},\"disk_written_bytes\":{},\"sent_peers_bytes\":{},\"sent_clients_bytes\":{}}}",
         f1(cpu),
         u(rss),
         u(threads),
@@ -101,7 +124,18 @@ pub fn snapshot(data_dir: &Path) -> String {
         u(fs_free),
         u(fs_total),
         u(dir_bytes),
+        // Totals since the process started, for costing.
+        stat.map(|s| format!("{:.2}", s.cpu_ticks as f64 / TICKS_PER_S)).unwrap_or("null".into()),
+        f0(stat.and_then(|s| Some(host_up()? - s.start_ticks as f64 / TICKS_PER_S)).map(|t| t.max(0.0))),
+        u(io.map(|i| i.1)),
+        SENT_PEERS.load(Ordering::Relaxed),
+        SENT_CLIENTS.load(Ordering::Relaxed),
     )
+}
+
+/// Seconds since the machine started.
+fn host_up() -> Option<f64> {
+    read("/proc/uptime")?.split_whitespace().next()?.parse().ok()
 }
 
 fn measure_dir(dir: PathBuf) {
@@ -166,9 +200,12 @@ fn f1(v: Option<f64>) -> String {
 struct Stat {
     cpu_ticks: u64,
     threads: u64,
+    /// When it started, in ticks since the machine did.
+    start_ticks: u64,
 }
 
-/// `/proc/self/stat`: utime + stime (fields 14, 15) and num_threads (20).
+/// `/proc/self/stat`: utime + stime (fields 14, 15), num_threads (20) and
+/// starttime (22).
 /// The command name (field 2) is in parentheses and may hold spaces.
 fn parse_stat(s: &str) -> Option<Stat> {
     let rest = &s[s.rfind(')')? + 1..];
@@ -177,7 +214,7 @@ fn parse_stat(s: &str) -> Option<Stat> {
     let utime: u64 = f.get(11)?.parse().ok()?;
     let stime: u64 = f.get(12)?.parse().ok()?;
     let threads: u64 = f.get(17)?.parse().ok()?;
-    Some(Stat { cpu_ticks: utime + stime, threads })
+    Some(Stat { cpu_ticks: utime + stime, threads, start_ticks: f.get(19)?.parse().ok()? })
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -240,7 +277,7 @@ mod tests {
     #[test]
     fn stat_fields_after_a_name_with_spaces_and_parens() {
         let s = "4242 (nadb (x) y) S 1 4242 4242 0 -1 4194560 1234 0 0 0 750 250 0 0 20 0 17 0 123456 987654321 2048 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n";
-        assert_eq!(parse_stat(s), Some(Stat { cpu_ticks: 1000, threads: 17 }));
+        assert_eq!(parse_stat(s), Some(Stat { cpu_ticks: 1000, threads: 17, start_ticks: 123456 }));
         assert_eq!(parse_stat("garbage"), None);
         assert_eq!(parse_stat("1 (x) S 1 2"), None);
     }
@@ -284,6 +321,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(!a.contains("\"rss_bytes\":null"), "{}", a);
             assert!(!a.contains("\"sys_mem_total_bytes\":null"), "{}", a);
+            assert!(!a.contains("\"cpu_seconds\":null") && !a.contains("\"up_seconds\":null"), "{}", a);
         }
     }
 }

@@ -166,7 +166,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 Kind::Dec { precision, scale } => (None, Some(*precision as u64), Some(*scale as u64), None),
                 Kind::Float { single } => (None, Some(if *single { 12 } else { 22 }), None, None),
                 Kind::DateTime { fsp } => (None, None, None, Some(*fsp as u64)),
-                Kind::Time => (None, None, None, Some(0)),
+                Kind::Time { fsp } => (None, None, None, Some(*fsp as u64)),
                 _ => (None, None, None, None),
             };
             let default = match &c.default {

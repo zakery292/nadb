@@ -155,6 +155,7 @@ fn respond(w: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::R
     let mut out = head.into_bytes();
     out.extend_from_slice(body);
     w.write_all(&out)?;
+    crate::sysinfo::SENT_CLIENTS.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
     w.flush()
 }
 

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
 use crate::cluster::Member;
+use crate::sysinfo::{Counted, SENT_CLIENTS, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
 use std::collections::{HashMap, HashSet};
@@ -1349,7 +1350,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let mut w = BufWriter::with_capacity(256 * 1024, stream);
+        let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
         if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
             continue;
         }
@@ -1591,7 +1592,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
             let Ok(write_half) = stream.try_clone() else { return };
-            let mut w = BufWriter::new(write_half);
+            let mut w = BufWriter::new(Counted(write_half, &SENT_CLIENTS));
             let mut r = BufReader::with_capacity(1 << 20, stream);
             let mut line = String::new();
             // Requests are pipelined: this thread reads (and prepares) the next
@@ -1670,7 +1671,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                 if writer.is_none() {
                     let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<crate::answer::Answer>, Duration)>(16);
                     let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
-                        Ok(s) => s,
+                        Ok(s) => Counted(s, &SENT_CLIENTS),
                         Err(_) => return,
                     }));
                     let owed = owed.clone();
@@ -1683,7 +1684,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                             // A client that stopped reading (write timeout) or went
                             // away: close the connection, which also ends the reader.
                             if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
-                                let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+                                let _ = w.get_ref().0.shutdown(std::net::Shutdown::Both);
                                 return;
                             }
                         }
@@ -1922,7 +1923,7 @@ impl Reader for ViewReader {
 }
 
 /// A query result: columns (name, table, type) and rows of JSON values.
-fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String {
+pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String {
     use nadb_sql::value::Kind;
     let cols: Vec<String> = rs
         .columns

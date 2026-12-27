@@ -89,7 +89,7 @@ pub fn canon(kind: &Kind, v: &Value, out: &mut Vec<u8>) {
                 None => odd(v, out),
             }
         }
-        Kind::Text { .. } | Kind::Json | Kind::Date | Kind::DateTime { .. } | Kind::Time => match v {
+        Kind::Text { .. } | Kind::Json | Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => match v {
             Value::Bytes(b) => put(out, T_TEXT, b),
             other => put(out, T_TEXT, other.to_text().unwrap_or_default().as_bytes()),
         },

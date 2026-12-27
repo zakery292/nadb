@@ -16,9 +16,10 @@ backup and node replacement are unproven (R).
 **Next goal:** two services of the reference application run on nadb in a
 development environment for a week without trouble (S1).
 
-**Order:** M → A → R → S. Access control waits for M because an unfinished
+**Order:** M → A → R → H → S. Access control waits for M because an unfinished
 driver cannot be used at all, while the test cluster is on a private network.
-Speed (P) is good enough for S and goes on beside the rest.
+S can start in a development
+environment before H is complete. Speed (P) is good enough for S and goes on beside the rest.
 
 ## Built
 
@@ -42,11 +43,11 @@ by counting what the reference application's code uses.
 
 | Id | What |
 |---|---|
-| 🔨 M1.1 | `HAVING` without `GROUP BY` is ignored |
-| 🔨 M1.2 | `TIME` columns are compared and sorted as text (`'9:30'`, negative, 100 hours and more) |
+| ✅ M1.1 | `HAVING` without `GROUP BY` is ignored |
+| ✅ M1.2 | `TIME` columns are compared and sorted as text (`'9:30'`, negative, 100 hours and more) |
 | ⬜ M1.3 | `expr COLLATE name` is ignored in a query |
-| ⬜ M1.4 | Number types: `AVG`, `ROUND`, `/` and `CAST(... AS DECIMAL)` give a float where MySQL gives a DECIMAL (`5` for `5.0000`); result columns of `SUM`, `MIN`, `MAX` lack their type |
-| ⬜ M1.5 | `CAST(... AS DATE / DATETIME / JSON)` gives the text back |
+| ⬜ M1.4 | Number types: `AVG`, `ROUND`, and `/` give a float where MySQL gives a DECIMAL (`5` for `5.0000`); result columns of `SUM`, `MIN`, `MAX` lack their type |
+| ✅ M1.5 | `CAST(... AS DATE / DATETIME / JSON)` gives the text back |
 | ⬜ M1.6 | User variables read as NULL |
 
 **M2. Missing, and used by the application's code**
@@ -109,6 +110,35 @@ refused with a clear error.
 | ✅ S0 | Copies of two services run on nadb and answer as on MySQL |
 | ⬜ S1 | The same two, in a development environment, for a week: no wrong answer, no lost write, no manual repair |
 | ⬜ S2 | The next services, one at a time |
+
+## H — Home and cloud together
+
+The target set-up: two data nodes at home, one data node and the witness in
+the cloud. It gives an offsite copy, and the home network can be switched off
+for maintenance while the database runs on in the cloud.
+
+Both do not come from the same settings. With four equal voters a majority is
+three, so switching the home network off leaves two of four and writes stop.
+The way through is to change who votes, before the work and after it:
+
+| | Voters | The fourth node | Survives |
+|---|---|---|---|
+| Normal | both home nodes, witness | the cloud data node gets every write and does not vote | any one node, or the internet connection; writes run at home speed |
+| Maintenance | cloud data node, witness, one home node | the other home node | the home network being off |
+
+While the home network is off, the cloud data node is the only one with the
+data, so its disk and the backup (R2) matter then.
+
+| Id | What | Doc |
+|---|---|---|
+| ✅ H1 | What a node costs: CPU seconds, average cores, bytes sent to nodes and to clients, on the console | 07 |
+| ⬜ H2 | A node that copies everything and does not vote (needs R3) | 09 |
+| ⬜ H3 | Hand over the lead on request, without lost writes | 02 |
+| ⬜ H4 | One command for the switch to maintenance and back, which refuses until the cloud node has caught up; the simulator runs it | 02, 09 |
+| ⬜ H5 | Send less over a paid line: compress what goes to a far node | 09 |
+| ⬜ H6 | Drill: home network off for an hour under load, then back | 00 |
+
+A2 (TLS) and A1 (logins) come before any node leaves the private network.
 
 ## P — Speed
 

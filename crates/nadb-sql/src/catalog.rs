@@ -316,7 +316,7 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
             Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
             Kind::Bit { .. } | Kind::Year => 9,
             Kind::Dec { .. } | Kind::Float { .. } => 17,
-            Kind::Date | Kind::Time | Kind::DateTime { .. } => 27,
+            Kind::Date | Kind::Time { .. } | Kind::DateTime { .. } => 27,
             Kind::Text { max_chars: Some(n), .. } => (*n as u64).min(255) + 2,
             _ => 300,
         }

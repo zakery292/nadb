@@ -44,6 +44,17 @@ function card(n, pk) {
     cores ? `of one core; the machine has ${cores} cores, load average ${sys.load1 ?? '\u2013'} over the last minute` : null,
     spark(h, 'cpu', { max: 100, unit: '%', label: 'CPU used by nadb' })));
 
+  // What it costs to run: totals since the node started, and the same for a
+  // 30-day month. A cloud charges for cores, for what is sent and for disk.
+  const up = sys.up_seconds;
+  if (sys.cpu_seconds != null && up > 0) {
+    const month = (v) => bytes(v * (30 * 86400) / up);
+    rows.push(metric('Cost to run', `${(sys.cpu_seconds / up).toFixed(2)} cores on average`,
+      `${num(Math.round(sys.cpu_seconds))} CPU seconds in ${span(up)} since it started. `
+      + (up < 3600 ? 'A monthly figure needs an hour of running.'
+        : `At this rate, 30 days take ${num(Math.round(sys.cpu_seconds / up * 720))} core hours, and send ${month(sys.sent_peers_bytes)} to other nodes and ${month(sys.sent_clients_bytes)} to clients.`), null));
+  }
+
   // Memory.
   const used = sys.sys_mem_total_bytes != null && sys.sys_mem_available_bytes != null ? sys.sys_mem_total_bytes - sys.sys_mem_available_bytes : null;
   rows.push(metric('Memory held by nadb', bytes(sys.rss_bytes),
@@ -98,12 +109,12 @@ function card(n, pk) {
     rows.push(metric('Data on disk', bytes(sys.data_dir_bytes), 'a witness keeps the log only, no tables', null));
   }
 
-  const span = h.length > 1 ? duration(h[h.length - 1].t - h[0].t) : null;
+  const shown = h.length > 1 ? duration(h[h.length - 1].t - h[0].t) : null;
   return el('article', { class: 'health-card' + (isPk ? ' keeper' : '') },
     title,
     el('p', { class: 'hc-role' }, el('span', { class: 'role ' + s.role, text: ROLE_TEXT[s.role] || s.role }),
       ` ${s.kind === 'witness' ? 'witness, no data' : 'data node'}, term ${num(s.term)}`,
-      span ? el('span', { class: 'muted small', text: ` \u00b7 sparklines: last ${span}` }) : null),
+      shown ? el('span', { class: 'muted small', text: ` \u00b7 sparklines: last ${shown}` }) : null),
     el('dl', { class: 'hc-metrics' }, ...rows));
 }
 
@@ -144,6 +155,10 @@ function spark(h, key, { max, unit, label }) {
   return g;
 }
 
+/** Seconds as days, hours or minutes. */
+function span(s) {
+  return s >= 172800 ? `${(s / 86400).toFixed(1)} days` : s >= 7200 ? `${(s / 3600).toFixed(1)} hours` : `${Math.max(1, Math.round(s / 60))} min`;
+}
 function fmt1(v) { return typeof v === 'number' ? v.toFixed(1) : '\u2013'; }
 function fmtRate(r) {
   if (r == null) return '\u2013';

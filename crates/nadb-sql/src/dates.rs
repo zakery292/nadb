@@ -77,10 +77,13 @@ fn fraction(b: &[u8]) -> (i64, usize, &[u8]) {
 
 impl Dt {
     fn parse(v: &Value) -> Option<Dt> {
-        let s = v.to_text()?;
+        Dt::parse_all(&v.to_text()?).map(|x| x.0)
+    }
+    /// The date `s` starts with, and whether that is all of it.
+    fn parse_all(s: &str) -> Option<(Dt, bool)> {
         let b = s.trim_start().as_bytes();
         let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-        let two = |y: i64, n: usize| if n > 2 { y } else if y < 70 { 2000 + y } else { 1900 + y };
+        let two = |y: i64, n: usize| if n != 2 { y } else if y < 70 { 2000 + y } else { 1900 + y };
         let mut x = Dt { y: 0, m: 0, d: 0, t: 0, timed: false, fsp: 0 };
         let (mut hms, mut rest) = ([0i64; 3], &b[digits..]);
         if matches!(digits, 6 | 8 | 12 | 14) {
@@ -129,7 +132,7 @@ impl Dt {
                 let (us, n, r) = fraction(f);
                 (x.t, x.fsp, rest) = (x.t + us, n, r);
                 if x.t >= DAY {
-                    return Dt::at(x.days()? * DAY + x.t, true, n);
+                    return Dt::at(x.days()? * DAY + x.t, true, n).map(|x| (x, r.trim_ascii().is_empty()));
                 }
             }
             // An offset, +hh:mm: the time in UTC.
@@ -137,11 +140,11 @@ impl Dt {
                 if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) {
                     let off = zone(&String::from_utf8_lossy(rest))?;
                     let _ = s;
-                    return Dt::at(x.micros()? - off, true, x.fsp);
+                    return Dt::at(x.micros()? - off, true, x.fsp).map(|x| (x, true));
                 }
             }
         }
-        Some(x)
+        Some((x, rest.trim_ascii().is_empty()))
     }
     /// Days since 1970, None for a date with a zero part.
     fn days(&self) -> Option<i64> {
@@ -187,6 +190,11 @@ fn time_text(us: i64, fsp: usize) -> String {
 /// A TIME value in microseconds with its digits of a second: of a date with
 /// time its time of day, else [-][days ]hh:mm[:ss[.frac]] or a number hhmmss.
 fn time_of(v: &Value) -> Option<(i64, usize)> {
+    time_all(v).map(|(t, fsp, _)| (t.clamp(-MAX_TIME, MAX_TIME), fsp))
+}
+
+/// As `time_of`, without a limit, and whether it is all of the text.
+fn time_all(v: &Value) -> Option<(i64, usize, bool)> {
     let s = v.to_text()?;
     let s = s.trim();
     let (neg, body) = s.strip_prefix('-').map_or((false, s), |b| (true, b));
@@ -195,7 +203,7 @@ fn time_of(v: &Value) -> Option<(i64, usize)> {
     // A date and a time after a space; a date alone reads as the number it
     // starts with (2026 is 20 min 26 s), as in MySQL.
     if digits >= 12 || (2..=4).contains(&digits) && b.get(digits).is_some_and(|c| c.is_ascii_punctuation() && !matches!(c, b':' | b'.')) && body.contains(' ') {
-        return Dt::parse(v).map(|x| (x.t, x.fsp));
+        return Dt::parse_all(s).map(|(x, all)| (x.t, x.fsp, all));
     }
     if matches!(v, Value::Int(n) if n.abs() > 8_385_959) {
         return None;
@@ -227,9 +235,9 @@ fn time_of(v: &Value) -> Option<(i64, usize)> {
         n / 10_000 * 3600 + n / 100 % 100 * 60 + n % 100
     };
     secs += hours * 3600;
-    let (us, fsp) = r.strip_prefix(b".").map_or((0, 0), |f| (fraction(f).0, fraction(f).1));
-    let t = (secs * 1_000_000 + us).min(MAX_TIME);
-    Some((if neg { -t } else { t }, fsp))
+    let (us, fsp, r) = r.strip_prefix(b".").map_or((0, 0, r), fraction);
+    let t = secs * 1_000_000 + us;
+    Some((if neg { -t } else { t }, fsp, r.trim_ascii().is_empty()))
 }
 
 const MAX_TIME: i64 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
@@ -590,6 +598,71 @@ pub fn fit(v: &Value, fsp: Option<u8>) -> Option<String> {
     })
 }
 
+/// Microseconds to `fsp` digits of a second, half away from zero.
+fn round_us(us: i64, fsp: u8) -> i64 {
+    let unit = 10i64.pow(6 - u32::from(fsp.min(6)));
+    (us.abs() + unit / 2) / unit * unit * us.signum()
+}
+
+/// A text as a DATE (`fsp` None) or DATETIME(fsp) column stores it: fixed
+/// width, so that text order is time order. All of it must be a date; what
+/// the column cannot hold of a second rounds, as in MySQL, also into the
+/// next day. A date with a zero part is taken (old dumps hold them).
+pub fn store_date(s: &str, fsp: Option<u8>) -> Result<String, String> {
+    // Nearly every value of a dump is already in that form.
+    let b = s.as_bytes();
+    let (width, digits) = fsp.map_or((10, 0), |f| (19 + if f > 0 { 1 + f as usize } else { 0 }, f as usize));
+    let shape = |i: usize| match i { 4 | 7 => b'-', 10 => b' ', 13 | 16 => b':', 19 => b'.', _ => b'0' };
+    if b.len() == width && b.iter().enumerate().all(|(i, c)| if shape(i) == b'0' { c.is_ascii_digit() } else { *c == shape(i) }) {
+        let two = |i: usize| i64::from(b[i] - b'0') * 10 + i64::from(b[i + 1] - b'0');
+        let (y, m, d) = (two(0) * 100 + two(2), two(5), two(8));
+        if m <= 12 && (d <= 28 || m == 0 && d <= 31 || m > 0 && d <= month_len(y, m)) && (width == 10 || two(11) < 24 && two(14) < 60 && two(17) < 60) {
+            return Ok(s.to_string());
+        }
+    }
+    let bad = || format!("Incorrect {} value: '{}'", if fsp.is_some() { "datetime" } else { "date" }, s);
+    let x = Dt::parse_all(s).filter(|x| x.1).ok_or_else(bad)?.0;
+    let x = match x.days() {
+        Some(day) => Dt::at(round_us(day * DAY + x.t + EPOCH * DAY, fsp.unwrap_or(0)) - EPOCH * DAY, fsp.is_some(), digits).ok_or_else(bad)?,
+        // (A part of a date may be zero only as a dump writes it, above.)
+        None if x.y + x.m + x.d == 0 => Dt { timed: fsp.is_some(), fsp: digits, ..x },
+        None => return Err(bad()),
+    };
+    Ok(x.text())
+}
+
+/// A value as a TIME(fsp) column stores it.
+pub fn store_time(v: &Value, fsp: u8) -> Result<String, String> {
+    let s = v.to_text().unwrap_or_default();
+    if s.is_empty() {
+        return Ok(time_text(0, fsp as usize));
+    }
+    match time_all(v) {
+        Some((t, _, true)) if round_us(t, fsp).abs() <= MAX_TIME => Ok(time_text(round_us(t, fsp), fsp as usize)),
+        _ => Err(format!("Incorrect time value: '{}'", s)),
+    }
+}
+
+/// CAST(v AS DATE / DATETIME(n) / TIME(n)): as stored, but what is no date
+/// answers NULL and text after it is dropped.
+pub fn cast_date(v: &Value, fsp: Option<u8>) -> Value {
+    let Some(x) = Dt::parse(v) else { return Value::Null };
+    // (A DATE drops the time, it does not round.)
+    store_date(&if fsp.is_some() { Dt { fsp: 6, ..x }.text() } else { x.date() }, fsp).map_or(Value::Null, Value::Text)
+}
+
+pub fn cast_time(v: &Value, fsp: u8) -> Value {
+    time_of(v).map_or(Value::Null, |(t, _)| Value::Text(time_text(round_us(t, fsp).clamp(-MAX_TIME, MAX_TIME), fsp as usize)))
+}
+
+/// Functions `query::as_dates` puts around TIME values, whose text is not in
+/// the order of time ("-01:00:00", "100:00:00"): microseconds, back to text,
+/// the number hhmmss, and today at that time.
+pub const TIME_US: &str = "as time";
+pub const TIME_BACK: &str = "time text";
+pub const TIME_NUM: &str = "time number";
+pub const TIME_TODAY: &str = "time today";
+
 /// The zero date, before all others.
 pub fn zero_date(fsp: Option<u8>) -> String {
     fit(&Value::Int(0), fsp).unwrap_or_default()
@@ -624,6 +697,33 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             _ => None,
         }
     };
+    match name {
+        TIME_US => return Some(Ok(int(time_of(arg(0)).map(|t| t.0)))),
+        TIME_BACK => return Some(Ok(txt(arg(0).as_i128().map(|t| time_text(t as i64, arg(1).as_i128().unwrap_or(0) as usize))))),
+        TIME_NUM => {
+            // (Of a date: yyyymmdd, or yyyymmddhhmmss.)
+            if let Some(x) = arg(0).to_text().filter(|t| t.as_bytes().get(4) == Some(&b'-')).and_then(|t| Dt::parse_all(&t)).map(|x| x.0) {
+                let day = i128::from(x.y * 10_000 + x.m * 100 + x.d);
+                let s = x.t / 1_000_000;
+                let n = day * 1_000_000 + i128::from(s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60);
+                return Some(Ok(match (x.timed, x.fsp) {
+                    (false, _) => Value::Int(day as i64),
+                    (_, 0) => Value::Int(n as i64),
+                    _ => Value::Dec(n * 1_000_000 + i128::from(x.t % 1_000_000), 6),
+                }));
+            }
+            return Some(Ok(time_of(arg(0)).map_or(Value::Null, |(t, fsp)| {
+                let s = t.abs() / 1_000_000;
+                let n = (s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60) * t.signum();
+                if fsp == 0 { Value::Int(n) } else { Value::Dec(i128::from(n) * 1_000_000 + i128::from(t % 1_000_000), 6) }
+            })))
+        }
+        TIME_TODAY => {
+            let day = Dt::parse(&Value::Text(now.to_string())).and_then(|d| d.days());
+            return Some(Ok(txt(time_of(arg(0)).and_then(|(t, fsp)| Dt::at(day? * DAY + t, true, fsp)).map(|d| d.text()))));
+        }
+        _ => {}
+    }
     if name == FIT {
         // (What is no date compares as the zero date.)
         let fsp = arg(1).as_i128().map(|f| f as u8);
