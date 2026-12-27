@@ -2353,6 +2353,12 @@ impl<'a> Parser<'a> {
         if self.eat_sym("!") {
             return Ok(Expr::Unary("not", Box::new(self.prefixed(Self::expr_unary)?)));
         }
+        // BINARY x: CAST(x AS BINARY), as MySQL (deprecated there, still read).
+        if self.is_kw("BINARY") && !matches!(self.peek_at(1), Tok::Sym(")" | "," | ";") | Tok::End) {
+            self.bump();
+            let e = self.prefixed(Self::expr_unary)?;
+            return Ok(Expr::Cast { e: Box::new(e), ty: "binary".into() });
+        }
         self.expr_postfix()
     }
     fn expr_postfix(&mut self) -> R<Expr> {

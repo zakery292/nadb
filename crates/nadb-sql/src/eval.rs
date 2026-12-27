@@ -89,6 +89,8 @@ fn mode_by(ctx: &Ctx) -> impl Fn(Option<&str>, &str) -> Option<TextMode> + '_ {
 pub(crate) const OF_ARGS: &[&str] = &[
     "concat", "concat_ws", "upper", "lower", "ucase", "lcase", "trim", "ltrim", "rtrim", "substring", "substr", "mid", "substring_index", "left", "right", "replace", "insert", "lpad", "rpad", "repeat", "reverse", "coalesce",
     "ifnull", "greatest", "least", "min", "max", "any_value", "group_concat",
+    // (Review of 62b5950: REGEXP_REPLACE(v_bin, 'A', 'A') = 'a' was 1.)
+    "regexp_replace", "regexp_substr", "elt",
 ];
 
 /// Functions that take their arguments as texts.
@@ -113,6 +115,8 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
             _ => None,
         },
+        // BINARY x and CAST(x AS BINARY): byte by byte.
+        Expr::Cast { ty, .. } if ty.split('(').next().is_some_and(|h| h.trim() == "binary") => Some(TextMode::Exact { pad: false }),
         Expr::Func(n, a) if n == "nullif" => of(&mut a.iter().take(1)),
         Expr::Func(n, a) if n == "if" => of(&mut a.iter().skip(1)),
         Expr::Func(n, a) if OF_ARGS.contains(&n.as_str()) => of(&mut a.iter()),

@@ -3726,7 +3726,13 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
         .map(|(ci, c)| ColDef {
             stamp: false,
             name: c.name.clone(),
-            kind: c.kind.clone().unwrap_or_else(|| if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) }),
+            kind: match (c.kind.clone(), c.mode) {
+                // A computed text's collation is its column's (REGEXP_REPLACE
+                // of a _bin column stays _bin when held).
+                (Some(Kind::Text { max_chars, max_bytes, members, .. }), Some(m)) if c.table.is_empty() => Kind::Text { max_chars, max_bytes, mode: m, members },
+                (Some(k), _) => k,
+                (None, _) => if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) },
+            },
             nullable: true,
             default: None,
             generated: None,
@@ -3829,21 +3835,21 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             if r.columns.len() != n {
                 return Err("The used SELECT statements have a different number of columns".into());
             }
-            // (Rows are counted in the round, as MySQL: the first row a
-            // recursive member gives is row 1.)
-            for (at, mut row) in r.rows.into_iter().enumerate() {
+            // (MySQL names every row written into a WITH result row 1:
+            // review of d21c65d, the second row of a round said row 2.)
+            for mut row in r.rows {
                 // Into the first members' column types, as MySQL (strict:
                 // a CHAR(1) column refuses 'ab', 1406).
                 // (A computed column too: 1 then n + 0.5 is 1, 2, 3, as MySQL.)
                 for (((v, c), w), d) in row.iter_mut().zip(&first.columns).zip(&width).zip(&defs) {
                     if let (Some(w), Value::Text(t)) = (w, &*v) {
                         if t.chars().count() > *w {
-                            return Err(format!("Data too long for column '{}' at row {}", c.name, at + 1));
+                            return Err(format!("Data too long for column '{}' at row 1", c.name));
                         }
                     }
                     {
                         let k = &d.kind;
-                        *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row {}", c.name, at + 1) } else if e.contains("too long") { format!("Data too long for column '{}' at row {}", c.name, at + 1) } else { format!("column {}: {}", c.name, e) })?;
+                        *v = std::mem::replace(v, Value::Null).coerce(k).map_err(|e| if e.contains("out of range") { format!("Out of range value for column '{}' at row 1", c.name) } else if e.contains("too long") { format!("Data too long for column '{}' at row 1", c.name) } else { format!("column {}: {}", c.name, e) })?;
                     }
                 }
                 if distinct && !seen.insert(distinct_key_in(&row, &modes)) {

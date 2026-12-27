@@ -1658,6 +1658,8 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT CAST('a' AS CHAR(3)) UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE LENGTH(n) < 3) SELECT n FROM c"), vec!["a", "ab", "abb"]);
         let e = fails("WITH RECURSIVE c (n) AS (SELECT NULL UNION ALL SELECT 'a' UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE n = 'a') SELECT n FROM c");
         assert!(e.contains("Data too long"), "{}", e);
+        let e = fails("WITH RECURSIVE c(n) AS (SELECT CAST(n AS CHAR(2)) FROM (SELECT 'a' AS n UNION ALL SELECT 'ab') x UNION ALL SELECT CONCAT(n, 'c') FROM c WHERE LENGTH(n) < 3) SELECT n FROM c");
+        assert!(e.contains("at row 1"), "{}", e);
         // Review of 843ec6e: into the first member's type; a name read twice runs once.
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 0.5 FROM c WHERE n < 3) SELECT COUNT(*), SUM(n) FROM c"), vec!["3,6"]);
         assert_eq!(r("WITH t AS (SELECT RAND() v) SELECT a.v = b.v FROM t a JOIN t b"), vec!["1"]);
@@ -1728,5 +1730,26 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         run(&db, "CREATE TABLE f (id INT PRIMARY KEY, v INT NOT NULL)").unwrap();
         let e = run(&db, "INSERT INTO f VALUES ()").unwrap_err();
         assert!(e.contains("doesn't have a default value"), "{}", e);
+    }
+
+    /// ROADMAP M3.7: the BINARY x operator.
+    #[test]
+    fn binary_prefix() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY, s VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO b VALUES (1, 'abc'), (2, 'ABC')").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        assert_eq!(r("SELECT 'a' = 'A', BINARY 'a' = 'A', 'a' = BINARY 'A', BINARY 'a' = 'a'"), vec!["1,0,0,1"]);
+        assert_eq!(r("SELECT id FROM b WHERE s = BINARY 'abc'"), vec!["1"]);
+        assert_eq!(r("SELECT id FROM b WHERE BINARY s LIKE '%B%'"), vec!["2"]);
+        assert_eq!(r("SELECT 'abc' REGEXP BINARY 'B', 'abc' REGEXP 'B'"), vec!["0,1"]);
+        assert_eq!(r("SELECT LENGTH(BINARY 'é'), BINARY('x') = 'x'"), vec!["2,1"]);
+        // Text functions keep their operands' collation (review of 62b5950).
+        run(&db, "CREATE TABLE rx (id INT PRIMARY KEY, v VARCHAR(5) COLLATE utf8mb4_bin, flag INT DEFAULT 0)").unwrap();
+        run(&db, "INSERT INTO rx (id, v) VALUES (1, 'A')").unwrap();
+        assert_eq!(r("SELECT REGEXP_REPLACE('A' COLLATE utf8mb4_bin, 'A', 'A') = 'a', REGEXP_SUBSTR(v, 'A') = 'a', REGEXP_REPLACE(v, 'A', 'A') = 'a', ELT(1, v) = 'a' FROM rx"), vec!["0,0,0,0"]);
+        run(&db, "UPDATE rx SET flag = 1 WHERE REGEXP_REPLACE(v, 'A', 'A') = 'a'").unwrap();
+        assert_eq!(r("SELECT flag FROM rx"), vec!["0"]);
+        assert_eq!(r("SELECT x = 'a' FROM (SELECT REGEXP_REPLACE(v, 'A', 'A') x FROM rx) d"), vec!["0"]);
     }
 }
