@@ -158,7 +158,8 @@ pub fn swap(dir: &Path) -> io::Result<()> {
     let _ = fs::remove_file(live.join("SNAPSHOT"));
     File::open(dir)?.sync_all()?;
     // Deleting a big store takes a while: not on the caller's thread.
-    std::thread::spawn(move || {
+    // (Start-up removes what is left.)
+    let _ = std::thread::Builder::new().name("remove-old".into()).spawn(move || {
         let _ = fs::remove_dir_all(&old);
     });
     Ok(())

@@ -8,6 +8,7 @@ pub mod eval;
 pub mod exec;
 pub mod fk;
 pub mod alter;
+pub mod dates;
 pub mod fsum;
 pub mod infoschema;
 pub mod json;

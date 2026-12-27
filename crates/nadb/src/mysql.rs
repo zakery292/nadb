@@ -692,6 +692,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
+    if d.contains("incorrect datetime value: '") || d.contains("incorrect date value: '") {
+        return (1525, "HY000");
+    }
     if d.contains("cannot create a json value from") {
         return (3144, "22032");
     }
@@ -873,22 +876,25 @@ impl Drop for Open {
     }
 }
 
+/// ER_CON_COUNT_ERROR, sent in place of the greeting.
+fn refuse(s: &mut TcpStream) {
+    let mut p = vec![0xff, 0x10, 0x04];
+    p.extend_from_slice(b"#08004Too many connections");
+    let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
+    f.push(0);
+    f.extend_from_slice(&p);
+    let _ = std::io::Write::write_all(s, &f);
+}
+
 pub fn listen(l: TcpListener, members: Vec<Member>) {
     for mut s in l.incoming().flatten() {
         if OPEN.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
             OPEN.fetch_sub(1, Ordering::AcqRel);
-            // ER_CON_COUNT_ERROR, sent in place of the greeting.
-            let msg = b"Too many connections";
-            let mut p = vec![0xff, 0x10, 0x04];
-            p.extend_from_slice(b"#08004");
-            p.extend_from_slice(msg);
-            let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
-            f.push(0);
-            f.extend_from_slice(&p);
-            let _ = std::io::Write::write_all(&mut s, &f);
+            refuse(&mut s);
             continue;
         }
         let members = members.clone();
+        let spare = s.try_clone();
         let spawned = thread::Builder::new()
             .name("mysql-conn".into())
             .spawn(move || {
@@ -927,7 +933,11 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     let _ = c.sql.run(&db, "ROLLBACK");
                 }
             });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
+            crate::server::no_thread("mysql-conn", &e);
+            if let Ok(mut s) = spare {
+                refuse(&mut s);
+            }
             OPEN.fetch_sub(1, Ordering::AcqRel); // the guard never ran
         }
     }

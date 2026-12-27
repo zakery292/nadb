@@ -367,10 +367,14 @@ impl View {
             // Leaving here waits for the helpers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
             for _ in 0..helpers.0 {
-                s.spawn(|| {
+                // (A thread that cannot be started: the others do its part.)
+                let help = std::thread::Builder::new().spawn_scoped(s, || {
                     let _cpu = shares.then(cpu::Share::join);
                     run()
                 });
+                if help.is_err() {
+                    break;
+                }
             }
             run();
         });
@@ -481,17 +485,17 @@ impl View {
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
-        std::thread::scope(|s| {
+        let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
             // Worker w reads stretches w, w + n, ...; taking turns between
             // their channels gives the rows back in order. The channels bound
             // what is read ahead, and closing them (a stop, or an unwinding
             // `f`) ends the workers.
-            let from: Vec<_> = (0..n)
+            let from: std::io::Result<Vec<_>> = (0..n)
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
-                    s.spawn(move || {
+                    std::thread::Builder::new().spawn_scoped(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
@@ -516,10 +520,12 @@ impl View {
                         if let Err(p) = std::panic::catch_unwind(read) {
                             let _ = tx.send(Part::Panic(p));
                         }
-                    });
-                    rx
+                    })?;
+                    Ok(rx)
                 })
                 .collect();
+            // (Dropping the channels ends the workers that did start.)
+            let Ok(from) = from else { return false };
             for i in 0..edges.len() - 1 {
                 loop {
                     let (rows, last) = match recv(&from[i % n]) {
@@ -528,14 +534,18 @@ impl View {
                         Part::Panic(p) => std::panic::resume_unwind(p),
                     };
                     if !rows.each(&mut f) {
-                        return;
+                        return true;
                     }
                     if last {
                         break;
                     }
                 }
             }
+            true
         });
+        if !read {
+            self.visit(start, end, |k, v| !keep(v) || f(k, v)); // not enough threads: here
+        }
     }
 
     /// Live keys in [start, end) at the view's version, in key order.
@@ -591,6 +601,11 @@ fn recv(rx: &std::sync::mpsc::Receiver<Part>) -> Part {
 /// Threads helping long reads now, all reads together (this bounds what is
 /// read ahead; `cpu` bounds how many of them run).
 static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Free something big on another thread (here, if there is none to be had).
+fn free<T: Send + 'static>(big: T) {
+    let _ = std::thread::Builder::new().name("free".into()).spawn(move || drop(big));
+}
 
 /// This read's share of them, given back on drop.
 struct Helpers(usize);
@@ -1156,7 +1171,7 @@ impl Store {
                 }
                 // Freeing a big memtable takes a while: not on the caller's thread.
                 if let Some(old) = self.imm.take() {
-                    std::thread::spawn(move || drop(old));
+                    free(old);
                 }
                 self.flushing = false;
                 self.checkpoint = applied;
@@ -1198,7 +1213,7 @@ impl Store {
                     take(lv);
                 }
                 if !gone.is_empty() {
-                    std::thread::spawn(move || drop(gone));
+                    free(gone);
                 }
                 let dst = &mut self.levels[target - 1];
                 dst.extend(tables.into_iter().map(Arc::new));

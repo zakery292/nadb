@@ -150,6 +150,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         thread::Builder::new().name("disk".into()).spawn(move || disk_loop(wal, disk_rx, ev_tx)).unwrap();
     }
 
+    answer_pool();
+
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
         heard: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, AtomicU64::new(0))).collect(),
@@ -401,7 +403,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         eprintln!("nadb: sending a snapshot at index {}", at);
                         let term = term.unwrap();
                         let slot = Slot::take(&serving);
-                        thread::Builder::new()
+                        // (Not started: the receiver sees its channel close and asks again.)
+                        let started = thread::Builder::new()
                             .name("snapshot-send".into())
                             .spawn(move || {
                                 crate::prio::background();
@@ -410,8 +413,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     Err(()) => eprintln!("nadb: snapshot at index {}: the receiver went away", at),
                                 }
                                 drop(slot);
-                            })
-                            .unwrap();
+                            });
+                        if let Err(e) = started {
+                            no_thread("snapshot-send", &e);
+                        }
                     }
                 }
             }
@@ -595,9 +600,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 Ok(view) => {
                                     let (from, end) = count_range(t);
                                     let slot = Slot::take(&counting);
-                                    thread::Builder::new()
-                                        .name("count".into())
-                                        .spawn(move || {
+                                    on_thread("count", reply, move |reply| {
                                             crate::prio::background();
                                             let t0 = Instant::now();
                                             let ans = slot.answer(|| {
@@ -606,8 +609,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                                 format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&name), rows, at, ms)
                                             });
                                             let _ = reply.send(ans);
-                                        })
-                                        .unwrap();
+                                        });
                                 }
                                 Err(t) => {
                                     let _ = reply.send(too_old(t.horizon));
@@ -642,13 +644,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                             (Some(t), Some(Ok(idx))) => match store.view(at) {
                                 Ok(view) => {
                                     let slot = Slot::take(&counting);
-                                    thread::Builder::new()
-                                        .name("checksum".into())
-                                        .spawn(move || {
+                                    on_thread("checksum", reply, move |reply| {
                                             crate::prio::background();
                                             let _ = reply.send(slot.answer(|| checksum_json(&t, &idx, view, &name, at)));
-                                        })
-                                        .unwrap();
+                                        });
                                 }
                                 Err(e) => {
                                     let _ = reply.send(too_old(e.horizon));
@@ -720,9 +719,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut ctx = Ctx::new(wall, random_seed());
                 let back = ev_tx.clone();
-                thread::Builder::new()
-                    .name("query".into())
-                    .spawn(move || {
+                on_thread("query", reply, move |reply| {
                         crate::prio::background();
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
@@ -751,8 +748,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
-                    })
-                    .unwrap();
+                    });
             }
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = sql_queue.pop_front() {
@@ -1115,13 +1111,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                             eprintln!("nadb: log is behind node {}'s log base {}: copying its state", from, index);
                             install = Some(Install::Fetching);
                             let (ev_tx, dir) = (ev_tx.clone(), opts.dir.clone());
-                            thread::Builder::new()
+                            let started = thread::Builder::new()
                                 .name("snapshot-fetch".into())
                                 .spawn(move || {
                                     let result = crate::snapshot::fetch(&addr, &dir).map_err(|e| e.to_string());
                                     let _ = ev_tx.send(Ev::SnapFetched { index, result });
-                                })
-                                .unwrap();
+                                });
+                            if let Err(e) = started {
+                                // Taken up at the loop's next turn, as a failed fetch.
+                                no_thread("snapshot-fetch", &e);
+                                released.push_back(Ev::SnapFetched { index, result: Err("no thread to fetch it".into()) });
+                            }
                         }
                     }
                 }
@@ -1408,20 +1408,39 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
     }
 }
 
+/// Answer on a thread of its own. If none can be started (a process or
+/// address-space limit) the request is refused as busy, which clients try
+/// again; it ended the whole node once (scan report on 1f48d7e).
+fn on_thread(name: &str, reply: crate::answer::Reply, work: impl FnOnce(crate::answer::Reply) + Send + 'static) {
+    let refused = reply.clone();
+    if let Err(e) = thread::Builder::new().name(name.into()).spawn(move || work(reply)) {
+        no_thread(name, &e);
+        let _ = refused.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"the server cannot start another thread now; try again\"}".into());
+    }
+}
+
+/// Log that a thread could not be started, at most once a second.
+pub(crate) fn no_thread(name: &str, e: &std::io::Error) {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+        *last = Some(Instant::now());
+        eprintln!("nadb: cannot start a {} thread: {}", name, e);
+    }
+}
+
+type AnswerWork = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);
+static ANSWERS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Send an answer built by `make`: on this thread when it is small, else on
 /// a background thread. Turning a 15 MiB value into JSON took the loop
 /// 37-73 ms per GET (the read itself 2 ms), and six such GETs at once on
 /// one CPU stretched turns to 0.9 s (review of f1afac6). What `make` owns
 /// is already copied out of the store, so it needs nothing from the loop.
 fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> String + Send + 'static) {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Mutex, OnceLock};
-    type Work = (usize, crate::answer::Reply, Box<dyn FnOnce() -> String + Send>);
     // A fixed pool of 4 (review of 4a6d60b: one thread per answer had no
     // cap), and at most 256 MiB of answers waiting for it; past that a
     // large read is refused as busy (retryable) rather than held in memory.
-    static POOL: OnceLock<Mutex<mpsc::Sender<Work>>> = OnceLock::new();
-    static WAITING: AtomicUsize = AtomicUsize::new(0);
     let max_waiting = crate::answer::budget();
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
@@ -1429,33 +1448,40 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     }
     // Inputs waiting to be formatted plus answers not yet written (answer.rs)
     // share one budget.
-    if WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > max_waiting || !crate::answer::room(WAITING.load(Ordering::Acquire)) {
-        WAITING.fetch_sub(bytes, Ordering::AcqRel);
+    if ANSWERS_WAITING.fetch_add(bytes, Ordering::AcqRel) + bytes > max_waiting || !crate::answer::room(ANSWERS_WAITING.load(Ordering::Acquire)) {
+        ANSWERS_WAITING.fetch_sub(bytes, Ordering::AcqRel);
         let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many large answers being built; try again\"}".into());
         return;
     }
-    let pool = POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Work>();
+    if let Err(mpsc::SendError((n, reply, _))) = answer_pool().lock().unwrap_or_else(|p| p.into_inner()).send((bytes, reply, Box::new(make))) {
+        ANSWERS_WAITING.fetch_sub(n, Ordering::AcqRel);
+        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"no thread for the answer; try again\"}".into());
+    }
+}
+
+/// The pool's threads, started with the server so that they are there.
+fn answer_pool() -> &'static std::sync::Mutex<mpsc::Sender<AnswerWork>> {
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<mpsc::Sender<AnswerWork>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<AnswerWork>();
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let rx = rx.clone();
-            let _ = thread::Builder::new().name("answer".into()).spawn(move || {
+            thread::Builder::new().name("answer".into()).spawn(move || {
                 crate::prio::background();
                 loop {
                     let next = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok((n, reply, make)) = next else { return };
                     let text = make();
-                    WAITING.fetch_sub(n, Ordering::AcqRel);
+                    ANSWERS_WAITING.fetch_sub(n, Ordering::AcqRel);
                     let _ = reply.send(text);
                 }
-            });
+            })
+            .unwrap();
         }
         Mutex::new(tx)
-    });
-    if let Err(mpsc::SendError((n, reply, _))) = pool.lock().unwrap_or_else(|p| p.into_inner()).send((bytes, reply, Box::new(make))) {
-        WAITING.fetch_sub(n, Ordering::AcqRel);
-        let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"no thread for the answer; try again\"}".into());
-    }
+    })
 }
 
 fn addr_label(a: &str) -> &str {
@@ -1467,7 +1493,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
         let ev = ev.clone();
         let ids = ids.clone();
         let keep = keep.clone();
-        thread::spawn(move || {
+        let started = thread::Builder::new().name("peer".into()).spawn(move || {
             let _ = stream.set_nodelay(true);
             let mut r = BufReader::with_capacity(256 * 1024, stream);
             let Ok(hello) = read_frame(&mut r) else { return };
@@ -1503,6 +1529,11 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc
                 }
             }
         });
+        if let Err(e) = started {
+            // The peer connects again; this thread must outlive the shortage.
+            no_thread("peer", &e);
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -1643,7 +1674,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         Err(_) => return,
                     }));
                     let owed = owed.clone();
-                    let h = thread::spawn(move || {
+                    let h = thread::Builder::new().name("client-writer".into()).spawn(move || {
                         for (rx, wait) in wrx {
                             let _settle = Owed(&owed);
                             let resp = rx
@@ -1657,7 +1688,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                             }
                         }
                     });
-                    writer = Some((wtx, h));
+                    match h {
+                        Ok(h) => writer = Some((wtx, h)),
+                        Err(e) => return no_thread("client-writer", &e),
+                    }
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if writer.as_ref().unwrap().0.send((rx, wait)).is_err() {

@@ -1,0 +1,803 @@
+//! MySQL's date and time functions. Dates are text in nadb ("2026-03-29",
+//! "2026-03-29 01:02:03.456"), so these read text and answer text; what
+//! cannot be read as a date answers NULL, as in MySQL. The session's time
+//! zone is UTC.
+
+use crate::value::Value;
+
+const DAY: i64 = 86_400_000_000; // microseconds
+const EPOCH: i64 = 719_528; // TO_DAYS('1970-01-01')
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Dt {
+    y: i64,
+    m: i64,
+    d: i64,
+    /// Time of day in microseconds.
+    t: i64,
+    /// Written with a time, and with this many digits of a second.
+    timed: bool,
+    fsp: usize,
+}
+
+fn days_of(y: i64, m: i64, d: i64) -> i64 {
+    // Days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn leap(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn month_len(y: i64, m: i64) -> i64 {
+    match m {
+        2 => 28 + i64::from(leap(y)),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The leading number of `b`, at most `max` digits, and the rest.
+fn number(b: &[u8], max: usize) -> Option<(i64, &[u8])> {
+    let n = b.iter().take(max).take_while(|c| c.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    Some((b[..n].iter().fold(0, |v, c| v * 10 + i64::from(c - b'0')), &b[n..]))
+}
+
+/// The digits after a point as microseconds, how many there were (at most
+/// 6; a seventh rounds), and the rest.
+fn fraction(b: &[u8]) -> (i64, usize, &[u8]) {
+    let n = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut us = 0;
+    for i in 0..6 {
+        us = us * 10 + b[..n].get(i).map_or(0, |c| i64::from(c - b'0'));
+    }
+    if n > 6 && b[6] >= b'5' {
+        us += 1;
+    }
+    (us, n.min(6), &b[n..])
+}
+
+impl Dt {
+    fn parse(v: &Value) -> Option<Dt> {
+        let s = v.to_text()?;
+        let b = s.trim_start().as_bytes();
+        let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        let two = |y: i64, n: usize| if n > 2 { y } else if y < 70 { 2000 + y } else { 1900 + y };
+        let mut x = Dt { y: 0, m: 0, d: 0, t: 0, timed: false, fsp: 0 };
+        let (mut hms, mut rest) = ([0i64; 3], &b[digits..]);
+        if matches!(digits, 6 | 8 | 12 | 14) {
+            // Without separators: [YY]YYMMDD[hhmmss].
+            let yl = if digits % 4 == 0 && digits != 12 || digits == 14 { 4 } else { 2 };
+            let part = |i: usize, n: usize| number(&b[i..i + n], n).map_or(0, |p| p.0);
+            (x.y, x.m, x.d) = (two(part(0, yl), yl), part(yl, 2), part(yl + 2, 2));
+            if digits > 8 {
+                hms = [part(yl + 4, 2), part(yl + 6, 2), part(yl + 8, 2)];
+                x.timed = true;
+            }
+        } else {
+            let (y, r) = number(b, 4)?;
+            let punct = |r: &[u8]| r.first().is_some_and(|c| c.is_ascii_punctuation());
+            if !punct(r) {
+                return None;
+            }
+            let (m, r) = number(&r[1..], 2)?;
+            if !punct(r) {
+                return None;
+            }
+            let (d, r) = number(&r[1..], 2)?;
+            (x.y, x.m, x.d, rest) = (two(y, digits), m, d, r);
+            let after = match rest.first() {
+                Some(b'T') => Some(&rest[1..]),
+                Some(c) if c.is_ascii_whitespace() => Some(rest.trim_ascii_start()),
+                _ => None,
+            };
+            if let Some((h, mut r)) = after.and_then(|r| number(r, 2)) {
+                (hms[0], x.timed) = (h, true);
+                for p in &mut hms[1..] {
+                    match r.strip_prefix(b":").and_then(|r| number(r, 2)) {
+                        Some((n, r2)) => (*p, r) = (n, r2),
+                        None => break,
+                    }
+                }
+                rest = r;
+            }
+        }
+        if x.m > 12 || x.d > 31 || x.m > 0 && x.d > month_len(x.y, x.m) || hms[0] > 23 || hms[1] > 59 || hms[2] > 59 {
+            return None;
+        }
+        x.t = (hms[0] * 3600 + hms[1] * 60 + hms[2]) * 1_000_000;
+        if x.timed {
+            if let Some(f) = rest.strip_prefix(b".") {
+                let (us, n, r) = fraction(f);
+                (x.t, x.fsp, rest) = (x.t + us, n, r);
+                if x.t >= DAY {
+                    return Dt::at(x.days()? * DAY + x.t, true, n);
+                }
+            }
+            // An offset, +hh:mm: the time in UTC.
+            if let [s @ (b'+' | b'-'), h1, h2, b':', m1, m2] = rest {
+                if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) {
+                    let off = zone(&String::from_utf8_lossy(rest))?;
+                    let _ = s;
+                    return Dt::at(x.micros()? - off, true, x.fsp);
+                }
+            }
+        }
+        Some(x)
+    }
+    /// Days since 1970, None for a date with a zero part.
+    fn days(&self) -> Option<i64> {
+        (self.m > 0 && self.d > 0).then(|| days_of(self.y, self.m, self.d))
+    }
+    fn micros(&self) -> Option<i64> {
+        Some(self.days()? * DAY + self.t)
+    }
+    /// From microseconds since 1970; None outside the years 0 to 9999.
+    fn at(us: i64, timed: bool, fsp: usize) -> Option<Dt> {
+        let (y, m, d) = civil(us.div_euclid(DAY));
+        (0..=9999).contains(&y).then_some(Dt { y, m, d, t: us.rem_euclid(DAY), timed, fsp })
+    }
+    fn date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.y, self.m, self.d)
+    }
+    fn text(&self) -> String {
+        if self.timed {
+            format!("{} {}", self.date(), time_text(self.t, self.fsp))
+        } else {
+            self.date()
+        }
+    }
+    /// 0 = Monday.
+    fn weekday(&self) -> Option<i64> {
+        Some((self.days()? + 3).rem_euclid(7))
+    }
+    fn day_of_year(&self) -> Option<i64> {
+        Some(self.days()? - days_of(self.y, 1, 1) + 1)
+    }
+}
+
+/// [-]hh:mm:ss[.frac] of microseconds (hours may pass 24).
+fn time_text(us: i64, fsp: usize) -> String {
+    let (n, s) = (us.abs(), us.abs() / 1_000_000);
+    let mut o = format!("{}{:02}:{:02}:{:02}", if us < 0 { "-" } else { "" }, s / 3600, s / 60 % 60, s % 60);
+    if fsp > 0 {
+        o += &format!(".{:06}", n % 1_000_000)[..fsp + 1];
+    }
+    o
+}
+
+/// A TIME value in microseconds with its digits of a second: of a date with
+/// time its time of day, else [-][days ]hh:mm[:ss[.frac]] or a number hhmmss.
+fn time_of(v: &Value) -> Option<(i64, usize)> {
+    let s = v.to_text()?;
+    let s = s.trim();
+    let (neg, body) = s.strip_prefix('-').map_or((false, s), |b| (true, b));
+    let b = body.as_bytes();
+    let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    // A date and a time after a space; a date alone reads as the number it
+    // starts with (2026 is 20 min 26 s), as in MySQL.
+    if digits >= 12 || (2..=4).contains(&digits) && b.get(digits).is_some_and(|c| c.is_ascii_punctuation() && !matches!(c, b':' | b'.')) && body.contains(' ') {
+        return Dt::parse(v).map(|x| (x.t, x.fsp));
+    }
+    if matches!(v, Value::Int(n) if n.abs() > 8_385_959) {
+        return None;
+    }
+    let (mut n, mut r) = number(b, 9)?;
+    let mut hours = 0;
+    if r.first() == Some(&b' ') {
+        hours = n * 24;
+        (n, r) = number(r.trim_ascii_start(), 9)?;
+    }
+    let mut secs = if r.first() == Some(&b':') {
+        let mut p = [0i64; 2];
+        for x in &mut p {
+            match r.strip_prefix(b":").and_then(|r| number(r, 2)) {
+                Some((v, r2)) => (*x, r) = (v, r2),
+                None => break,
+            }
+        }
+        if p[0] > 59 || p[1] > 59 {
+            return None;
+        }
+        n * 3600 + p[0] * 60 + p[1]
+    } else if hours > 0 {
+        n * 3600
+    } else {
+        if n % 100 > 59 || n / 100 % 100 > 59 {
+            return None;
+        }
+        n / 10_000 * 3600 + n / 100 % 100 * 60 + n % 100
+    };
+    secs += hours * 3600;
+    let (us, fsp) = r.strip_prefix(b".").map_or((0, 0), |f| (fraction(f).0, fraction(f).1));
+    let t = (secs * 1_000_000 + us).min(MAX_TIME);
+    Some((if neg { -t } else { t }, fsp))
+}
+
+const MAX_TIME: i64 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
+
+/// A time zone as microseconds east: +hh:mm, or UTC. Names answer NULL, as
+/// MySQL's without its time zone tables.
+fn zone(s: &str) -> Option<i64> {
+    let (sign, r) = match s.as_bytes().first()? {
+        b'+' => (1, &s[1..]),
+        b'-' => (-1, &s[1..]),
+        _ => return s.eq_ignore_ascii_case("SYSTEM").then_some(0),
+    };
+    let (h, m) = r.split_once(':')?;
+    if h.is_empty() || h.len() > 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let min = sign * (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?);
+    (m < "60" && (-839..=840).contains(&min)).then_some(min * 60_000_000)
+}
+
+/// WEEK()'s number and the year it belongs to, as MySQL counts them.
+/// `year`: weeks before the first belong to the year before (YEARWEEK).
+fn week(x: &Dt, mode: i64, year: bool) -> Option<(i64, i64)> {
+    let mode = mode & 7;
+    let monday = mode & 1 != 0;
+    let mut whole = mode & 2 != 0 || year;
+    let first_full = (mode & 4 != 0) == monday;
+    let day = x.days()?;
+    let mut first = days_of(x.y, 1, 1);
+    let mut wd = (first + EPOCH + 5 + i64::from(!monday)).rem_euclid(7);
+    let mut y = x.y;
+    let len = |y: i64| 365 + i64::from(leap(y));
+    let late = |wd: i64| if first_full { wd != 0 } else { wd >= 4 };
+    if x.m == 1 && x.d <= 7 - wd {
+        if !whole && late(wd) {
+            return Some((0, y));
+        }
+        whole = true;
+        y -= 1;
+        first -= len(y);
+        wd = (wd + 53 * 7 - len(y)).rem_euclid(7);
+    }
+    let days = if late(wd) { day - (first + 7 - wd) } else { day - (first - wd) };
+    if whole && days >= 52 * 7 {
+        wd = (wd + len(y)) % 7;
+        if !late(wd) {
+            return Some((1, y + 1));
+        }
+    }
+    Some((days / 7 + 1, y))
+}
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+fn format(x: &Dt, f: &str) -> Option<String> {
+    let mut o = String::new();
+    let mut it = f.chars();
+    let (h, mi, s) = (x.t / 3_600_000_000, x.t / 60_000_000 % 60, x.t / 1_000_000 % 60);
+    let h12 = (h + 11) % 12 + 1;
+    while let Some(c) = it.next() {
+        if c != '%' {
+            o.push(c);
+            continue;
+        }
+        let Some(c) = it.next() else {
+            o.push('%');
+            break;
+        };
+        match c {
+            'Y' => o += &format!("{:04}", x.y),
+            'y' => o += &format!("{:02}", x.y % 100),
+            'm' => o += &format!("{:02}", x.m),
+            'c' => o += &x.m.to_string(),
+            'M' => o += MONTHS.get(usize::try_from(x.m - 1).ok()?)?,
+            'b' => o += &MONTHS.get(usize::try_from(x.m - 1).ok()?)?[..3],
+            'd' => o += &format!("{:02}", x.d),
+            'e' => o += &x.d.to_string(),
+            'D' => {
+                let end = match x.d {
+                    11..=13 => "th",
+                    d => ["th", "st", "nd", "rd"].get((d % 10) as usize).copied().unwrap_or("th"),
+                };
+                o += &format!("{}{}", x.d, end);
+            }
+            'W' => o += DAYS[x.weekday()? as usize],
+            'a' => o += &DAYS[x.weekday()? as usize][..3],
+            'w' => o += &((x.weekday()? + 1) % 7).to_string(),
+            'j' => o += &format!("{:03}", x.day_of_year()?),
+            'H' => o += &format!("{:02}", h),
+            'k' => o += &h.to_string(),
+            'h' | 'I' => o += &format!("{:02}", h12),
+            'l' => o += &h12.to_string(),
+            'i' => o += &format!("{:02}", mi),
+            's' | 'S' => o += &format!("{:02}", s),
+            'f' => o += &format!("{:06}", x.t % 1_000_000),
+            'p' => o += if h < 12 { "AM" } else { "PM" },
+            'r' => o += &format!("{:02}:{:02}:{:02} {}", h12, mi, s, if h < 12 { "AM" } else { "PM" }),
+            'T' => o += &format!("{:02}:{:02}:{:02}", h, mi, s),
+            'U' => o += &format!("{:02}", week(x, 0, false)?.0),
+            'u' => o += &format!("{:02}", week(x, 1, false)?.0),
+            'V' => o += &format!("{:02}", week(x, 2, false)?.0),
+            'v' => o += &format!("{:02}", week(x, 3, false)?.0),
+            'X' => o += &format!("{:04}", week(x, 2, true)?.1),
+            'x' => o += &format!("{:04}", week(x, 3, true)?.1),
+            c => o.push(c),
+        }
+    }
+    Some(o)
+}
+
+/// What a STR_TO_DATE format makes: a date, a time, its digits of a second.
+pub fn format_makes(f: &str) -> (bool, bool, usize) {
+    let (mut date, mut time, mut frac) = (false, false, 0);
+    let mut it = f.chars();
+    while let Some(c) = it.next() {
+        if c == '%' {
+            match it.next() {
+                Some('f') => (time, frac) = (true, 6),
+                Some('H' | 'k' | 'h' | 'I' | 'l' | 'i' | 's' | 'S' | 'p' | 'r' | 'T') => time = true,
+                Some('%') | None => {}
+                Some(_) => date = true,
+            }
+        }
+    }
+    (date, time, frac)
+}
+
+fn str_to_date(s: &str, f: &str) -> Result<Option<String>, String> {
+    let (date, time, fsp) = format_makes(f);
+    let expanded = f.replace("%T", "%H:%i:%s").replace("%r", "%h:%i:%s %p");
+    let mut x = Dt { y: 0, m: 0, d: 0, t: 0, timed: time, fsp };
+    let (mut h, mut mi, mut se, mut us, mut pm, mut yday) = (0, 0, 0, 0, None, None);
+    let mut b = s.as_bytes();
+    let mut it = expanded.chars();
+    while let Some(c) = it.next() {
+        if c.is_ascii_whitespace() {
+            b = b.trim_ascii_start();
+            continue;
+        }
+        if c != '%' {
+            let mut buf = [0; 4];
+            match b.trim_ascii_start().strip_prefix(c.encode_utf8(&mut buf).as_bytes()) {
+                Some(r) => b = r,
+                None => return Ok(None),
+            }
+            continue;
+        }
+        let Some(c) = it.next() else { return Ok(None) };
+        b = b.trim_ascii_start();
+        let name = |list: &[&str], short: bool| {
+            list.iter().position(|n| {
+                let n = if short { &n[..3] } else { n };
+                b.len() >= n.len() && b[..n.len()].eq_ignore_ascii_case(n.as_bytes())
+            })
+        };
+        let num = |n: usize| number(b, n);
+        match c {
+            'M' | 'b' => {
+                let Some(i) = name(&MONTHS, c == 'b') else { return Ok(None) };
+                (x.m, b) = (i as i64 + 1, &b[if c == 'b' { 3 } else { MONTHS[i].len() }..]);
+            }
+            'W' | 'a' => {
+                let Some(i) = name(&DAYS, c == 'a') else { return Ok(None) };
+                b = &b[if c == 'a' { 3 } else { DAYS[i].len() }..];
+            }
+            'p' => {
+                pm = match b.get(..2) {
+                    Some(p) if p.eq_ignore_ascii_case(b"AM") => Some(0),
+                    Some(p) if p.eq_ignore_ascii_case(b"PM") => Some(12),
+                    _ => return Ok(None),
+                };
+                b = &b[2..];
+            }
+            'f' => {
+                let n = b.iter().take(6).take_while(|c| c.is_ascii_digit()).count();
+                if n == 0 {
+                    return Ok(None);
+                }
+                us = fraction(&b[..n]).0;
+                b = &b[n..];
+            }
+            'Y' | 'y' | 'm' | 'c' | 'd' | 'e' | 'D' | 'H' | 'k' | 'h' | 'I' | 'l' | 'i' | 's' | 'S' | 'j' => {
+                let Some((v, r)) = num(match c {
+                    'Y' => 4,
+                    'j' => 3,
+                    _ => 2,
+                }) else {
+                    return Ok(None);
+                };
+                let short = b.len() - r.len() <= 2;
+                b = r;
+                match c {
+                    'Y' | 'y' => x.y = if !short { v } else if v < 70 { 2000 + v } else { 1900 + v },
+                    'm' | 'c' => x.m = v,
+                    'd' | 'e' => x.d = v,
+                    'D' => (x.d, b) = (v, b.get(2..).unwrap_or(&[])),
+                    'i' => mi = v,
+                    's' | 'S' => se = v,
+                    'j' => yday = Some(v),
+                    _ => {
+                        if matches!(c, 'h' | 'I' | 'l') {
+                            if !(1..=12).contains(&v) {
+                                return Ok(None);
+                            }
+                            pm = pm.or(Some(0));
+                        }
+                        h = v;
+                    }
+                }
+            }
+            '%' => match b.strip_prefix(b"%") {
+                Some(r) => b = r,
+                None => return Ok(None),
+            },
+            c => return Err(format!("STR_TO_DATE with %{} is not supported yet", c)),
+        }
+    }
+    if let Some(p) = pm {
+        h = h % 12 + p;
+    }
+    if h > 23 || mi > 59 || se > 59 {
+        return Ok(None);
+    }
+    x.t = (h * 3600 + mi * 60 + se) * 1_000_000 + us;
+    if !date {
+        return Ok(Some(time_text(x.t, fsp)));
+    }
+    if let Some(j) = yday {
+        (x.y, x.m, x.d) = civil(days_of(x.y, 1, 1) + j - 1);
+    }
+    // (Zero parts are refused, as under MySQL's default sql_mode.)
+    let bad = !(1..=12).contains(&x.m) || x.d < 1 || x.d > month_len(x.y, x.m);
+    Ok((!bad).then(|| x.text()))
+}
+
+/// An interval as (months, microseconds, digits of a second it brings).
+fn interval(v: &Value, unit: &str) -> Result<Option<(i64, i64, usize)>, String> {
+    let sec = 1_000_000i64;
+    let sizes: &[i64] = match unit {
+        "microsecond" => &[1],
+        "second" | "minute" | "hour" | "day" | "week" | "month" | "quarter" | "year" => &[],
+        "second_microsecond" => &[sec, 1],
+        "minute_microsecond" => &[60 * sec, sec, 1],
+        "minute_second" => &[60 * sec, sec],
+        "hour_microsecond" => &[3600 * sec, 60 * sec, sec, 1],
+        "hour_second" => &[3600 * sec, 60 * sec, sec],
+        "hour_minute" => &[3600 * sec, 60 * sec],
+        "day_microsecond" => &[DAY, 3600 * sec, 60 * sec, sec, 1],
+        "day_second" => &[DAY, 3600 * sec, 60 * sec, sec],
+        "day_minute" => &[DAY, 3600 * sec, 60 * sec],
+        "day_hour" => &[DAY, 3600 * sec],
+        "year_month" => &[12, 1],
+        u => return Err(format!("unknown interval unit {}", u)),
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if sizes.len() > 1 {
+        let s = v.to_text().unwrap_or_default();
+        let mut parts: Vec<(i64, usize)> = Vec::new();
+        for p in s.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()) {
+            parts.push((p.parse().unwrap_or(0), p.len()));
+        }
+        parts.truncate(sizes.len());
+        let mut total = 0i64;
+        let skip = sizes.len() - parts.len(); // fewer parts are the last ones
+        for (i, (n, len)) in parts.iter().enumerate() {
+            let size = sizes[skip + i];
+            // Microseconds are written as a fraction: .5 is half a second.
+            let n = if size == 1 && unit.ends_with("microsecond") && *len < 6 { n * 10i64.pow(6 - *len as u32) } else { *n };
+            total = total.saturating_add(n.saturating_mul(size));
+        }
+        if s.trim_start().starts_with('-') {
+            total = -total;
+        }
+        let fsp = if unit.ends_with("microsecond") { 6 } else { 0 };
+        return Ok(Some(if unit == "year_month" { (total, 0, 0) } else { (0, total, fsp) }));
+    }
+    if unit == "second" {
+        let s = v.to_text().unwrap_or_default();
+        let s = s.trim();
+        if !s.contains(['e', 'E']) {
+            let (neg, b) = s.strip_prefix('-').map_or((false, s), |b| (true, b));
+            let whole = b.split('.').next().unwrap_or("");
+            let w: i64 = whole.bytes().take_while(u8::is_ascii_digit).fold(0i64, |v, c| v.saturating_mul(10).saturating_add(i64::from(c - b'0')));
+            let (us, n, _) = b.split_once('.').map_or((0, 0, &[][..]), |(_, f)| fraction(f.as_bytes()));
+            let t = w.saturating_mul(sec).saturating_add(us);
+            return Ok(Some((0, if neg { -t } else { t }, if matches!(v, Value::Text(_)) && n > 0 { 6 } else { n })));
+        }
+    }
+    let n = match v {
+        Value::Int(i) => *i,
+        // Text is cut at its first character that is no digit; numbers round.
+        Value::Text(s) => {
+            let s = s.trim();
+            let end = s.bytes().enumerate().take_while(|(i, c)| c.is_ascii_digit() || *i == 0 && matches!(c, b'-' | b'+')).count();
+            s[..end].parse().unwrap_or(0)
+        }
+        v => v.as_f64().unwrap_or(0.0).round() as i64,
+    };
+    let us = |size: i64| (0, n.saturating_mul(size), 0);
+    Ok(Some(match unit {
+        "microsecond" => (0, n, 6),
+        "second" => us(sec),
+        "minute" => us(60 * sec),
+        "hour" => us(3600 * sec),
+        "day" => us(DAY),
+        "week" => us(7 * DAY),
+        "month" => (n, 0, 0),
+        "quarter" => (n.saturating_mul(3), 0, 0),
+        _ => (n.saturating_mul(12), 0, 0),
+    }))
+}
+
+/// Units that keep a date a date.
+pub fn whole_days(unit: &str) -> bool {
+    matches!(unit, "day" | "week" | "month" | "quarter" | "year" | "year_month")
+}
+
+fn add(x: Dt, (months, us, fsp): (i64, i64, usize), timed: bool, sign: i64) -> Option<Dt> {
+    x.days()?;
+    let mut x = x;
+    if months != 0 {
+        let n = (x.y * 12 + x.m - 1).checked_add(sign.checked_mul(months)?)?;
+        if !(0..=119_999).contains(&n) {
+            return None;
+        }
+        (x.y, x.m) = (n / 12, n % 12 + 1);
+        x.d = x.d.min(month_len(x.y, x.m));
+    }
+    if us != 0 {
+        let t = x.micros()?.checked_add(sign.checked_mul(us)?)?;
+        x = Dt { timed: x.timed, fsp: x.fsp, ..Dt::at(t, true, 0)? };
+    }
+    x.timed |= timed;
+    x.fsp = x.fsp.max(fsp);
+    Some(x)
+}
+
+/// A value as a date column's own text, to be compared with one: a DATE has
+/// its midnight dropped, a DATETIME(fsp) gets a time and `fsp` digits (more
+/// only where they say something). None = no date.
+pub fn fit(v: &Value, fsp: Option<u8>) -> Option<String> {
+    if matches!(v.to_text().as_deref(), Some("0" | "0000-00-00" | "0000-00-00 00:00:00")) {
+        return Some(Dt { y: 0, m: 0, d: 0, t: 0, timed: fsp.is_some(), fsp: fsp.unwrap_or(0) as usize }.text());
+    }
+    let x = Dt::parse(v)?;
+    x.days()?;
+    let mut digits = 6;
+    while digits > 0 && x.t % 10i64.pow(7 - digits as u32) == 0 {
+        digits -= 1;
+    }
+    Some(match fsp {
+        None if x.t == 0 => x.date(),
+        None => Dt { timed: true, fsp: digits, ..x }.text(),
+        Some(f) => Dt { timed: true, fsp: digits.max(f as usize), ..x }.text(),
+    })
+}
+
+/// The zero date, before all others.
+pub fn zero_date(fsp: Option<u8>) -> String {
+    fit(&Value::Int(0), fsp).unwrap_or_default()
+}
+
+/// The function `query::as_dates` puts around what is compared with a date.
+pub const FIT: &str = "as date";
+
+/// A date or time function, None if `name` is none. `now` is the
+/// statement's time.
+pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>> {
+    let null = Value::Null;
+    let arg = |i: usize| a.get(i).unwrap_or(&null);
+    let text = |i: usize| arg(i).to_text();
+    let int = |v: Option<i64>| v.map_or(Value::Null, Value::Int);
+    let txt = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+    let dt = || Dt::parse(arg(0));
+    let tm = || time_of(arg(0)).map(|t| t.0.abs() / 1_000_000);
+    let part = |unit: &str, v: &Value| -> Option<i64> {
+        let t = || time_of(v).map(|t| t.0.abs());
+        let d = || Dt::parse(v);
+        match unit {
+            "year" => Some(d()?.y),
+            "quarter" => Some((d()?.m + 2) / 3),
+            "month" => Some(d()?.m),
+            "week" => week(&d()?, 0, false).map(|w| w.0),
+            "day" => Some(d()?.d),
+            "hour" => Some(t()? / 3_600_000_000),
+            "minute" => Some(t()? / 60_000_000 % 60),
+            "second" => Some(t()? / 1_000_000 % 60),
+            "microsecond" => Some(t()? % 1_000_000),
+            _ => None,
+        }
+    };
+    if name == FIT {
+        // (What is no date compares as the zero date.)
+        let fsp = arg(1).as_i128().map(|f| f as u8);
+        let zero = !arg(0).is_null() && (!arg(2).is_null() || !matches!(arg(0), Value::Text(_)));
+        return Some(Ok(fit(arg(0), fsp).or_else(|| zero.then(|| zero_date(fsp))).map_or(Value::Null, Value::Text)));
+    }
+    let n_args = match name {
+        "date" | "time" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter" | "dayofweek" | "weekday" | "dayofyear" | "weekofyear" | "dayname" | "monthname" | "last_day" | "to_days" | "from_days"
+        | "time_to_sec" | "sec_to_time" => 1..=1,
+        "week" | "yearweek" | "timestamp" | "from_unixtime" => 1..=2,
+        "unix_timestamp" | "curtime" | "current_time" | "utc_time" => 0..=1,
+        "datediff" | "timediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "addtime" | "subtime" => 2..=2,
+        "timestampdiff" | "timestampadd" | "convert_tz" | "maketime" => 3..=3,
+        "date_add" | "date_sub" | "adddate" | "subdate" => 2..=3,
+        _ => return None,
+    };
+    if !n_args.contains(&a.len()) {
+        return Some(Err(format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase())));
+    }
+    let r = match name {
+        "date" => txt(dt().filter(|x| x.days().is_some()).map(|x| x.date())),
+        "time" => txt(time_of(arg(0)).map(|(t, f)| time_text(t, f))),
+        "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "microsecond" => int(part(name, arg(0))),
+        "dayofmonth" => int(part("day", arg(0))),
+        "dayofweek" => int(dt().and_then(|x| Some((x.weekday()? + 1) % 7 + 1))),
+        "weekday" => int(dt().and_then(|x| x.weekday())),
+        "dayofyear" => int(dt().and_then(|x| x.day_of_year())),
+        "dayname" => txt(dt().and_then(|x| Some(DAYS[x.weekday()? as usize].to_string()))),
+        "monthname" => txt(dt().and_then(|x| Some(MONTHS.get(usize::try_from(x.m - 1).ok()?)?.to_string()))),
+        "week" | "yearweek" if a.len() == 2 && arg(1).is_null() => Value::Null,
+        "week" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, false)).map(|w| w.0)),
+        "weekofyear" => int(dt().and_then(|x| week(&x, 3, false)).map(|w| w.0)),
+        "yearweek" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, true)).map(|(w, y)| y * 100 + w)),
+        "last_day" => txt(dt().and_then(|x| (x.m > 0 && x.d > 0).then(|| Dt { d: month_len(x.y, x.m), ..x }.date()))),
+        "to_days" => int(dt().and_then(|x| Some(x.days()? + EPOCH))),
+        "from_days" => txt(arg(0).as_f64().and_then(|n| Dt::at((n.round() as i64 - EPOCH).checked_mul(DAY)?, false, 0)).map(|x| x.date())),
+        "makedate" => txt((|| {
+            let (y, n) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);
+            let y = if y < 70 { 2000 + y } else if y < 100 { 1900 + y } else { y };
+            (n > 0 && (0..=9999).contains(&y)).then(|| Dt::at(days_of(y, 1, 1).checked_add(n - 1)?.checked_mul(DAY)?, false, 0))?.map(|x| x.date())
+        })()),
+        "maketime" => txt((|| {
+            let (h, m) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);
+            let (s, f) = time_of(&Value::Text(format!("0:0:{}", text(2)?)))?;
+            ((0..60).contains(&m)).then(|| time_text(((h.abs().min(900) * 60 + m) * 60_000_000 + s).min(MAX_TIME) * if h < 0 { -1 } else { 1 }, f))
+        })()),
+        "datediff" => int(dt().and_then(|x| Some(x.days()? - Dt::parse(arg(1))?.days()?))),
+        "timediff" | "addtime" | "subtime" => {
+            let (Some(x), Some(y)) = (text(0), text(1)) else { return Some(Ok(Value::Null)) };
+            let dated = |s: &str| s.len() >= 10 && s.as_bytes()[4] == b'-';
+            if name == "timediff" {
+                if dated(&x) != dated(&y) {
+                    return Some(Ok(Value::Null));
+                }
+                let of = |v: &Value| if dated(&x) { Dt::parse(v).and_then(|x| Some((x.micros()?, x.fsp))) } else { time_of(v) };
+                txt(of(arg(0)).zip(of(arg(1))).map(|((p, f), (q, g))| time_text((p - q).clamp(-MAX_TIME, MAX_TIME), f.max(g))))
+            } else {
+                let Some((t, g)) = time_of(arg(1)).filter(|_| !dated(&y)) else { return Some(Ok(Value::Null)) };
+                let t = if name == "subtime" { -t } else { t };
+                if dated(&x) {
+                    txt(dt().and_then(|d| Dt::at(d.micros()? + t, true, d.fsp.max(g))).map(|d| d.text()))
+                } else {
+                    txt(time_of(arg(0)).map(|(p, f)| time_text((p + t).clamp(-MAX_TIME, MAX_TIME), f.max(g))))
+                }
+            }
+        }
+        "time_to_sec" => {
+            let neg = time_of(arg(0)).is_some_and(|t| t.0 < 0);
+            int(tm().map(|t| if neg { -t } else { t }))
+        }
+        "sec_to_time" => txt(text(0).and_then(|s| {
+            let (neg, b) = s.strip_prefix('-').map_or((false, &s[..]), |b| (true, b));
+            let (w, f) = b.split_once('.').unwrap_or((b, ""));
+            let (us, n, _) = fraction(f.as_bytes());
+            let t = (w.parse::<i64>().unwrap_or(0).min(4_000_000) * 1_000_000 + us).min(MAX_TIME);
+            Some(time_text(if neg { -t } else { t }, n))
+        })),
+        "curtime" | "current_time" | "utc_time" => {
+            let f = arg(0).as_i128().unwrap_or(0).clamp(0, 6) as usize;
+            txt(now.get(11..if f == 0 { 19 } else { 20 + f }).map(String::from))
+        }
+        "timestamp" => match a.len() {
+            1 => txt(dt().filter(|x| x.days().is_some()).map(|x| Dt { timed: true, ..x }.text())),
+            _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, x.fsp.max(f))).map(|x| x.text())),
+        },
+        "unix_timestamp" => {
+            let x = if a.is_empty() { Dt::parse(&Value::Text(now[..19].into())) } else { dt() };
+            match x.map(|x| (x.micros().unwrap_or(0), x.fsp)) {
+                None if a.first().is_some_and(|v| v.is_null()) => Value::Null,
+                None => Value::Int(0),
+                // Outside what a timestamp holds: 0.
+                Some((us, _)) if !(0..32_536_771_200_000_000).contains(&us) => Value::Int(0),
+                Some((us, 0)) => Value::Int(us / 1_000_000),
+                Some((us, f)) => Value::Dec(us as i128 / 10i128.pow(6 - f as u32), f as u8),
+            }
+        }
+        "from_unixtime" => {
+            let secs = match arg(0) {
+                Value::Null => return Some(Ok(Value::Null)),
+                Value::Dec(d, s) if *s <= 6 => Some((*d * 10i128.pow(6 - *s as u32), *s as usize)),
+                Value::Int(i) => Some((*i as i128 * 1_000_000, 0)),
+                v => v.as_f64().map(|f| ((f * 1e6).round() as i128, 6)),
+            };
+            let x = secs.filter(|(us, _)| (0..32_536_771_200_000_000).contains(us)).and_then(|(us, f)| Dt::at(us as i64, true, f));
+            match (x, a.len()) {
+                (x, 1) => txt(x.map(|x| x.text())),
+                (x, _) => txt(x.zip(text(1)).and_then(|(x, f)| format(&x, &f))),
+            }
+        }
+        "date_format" => txt(dt().zip(text(1)).and_then(|(x, f)| if f.is_empty() { None } else { format(&x, &f) })),
+        "str_to_date" => match (text(0), text(1)) {
+            (Some(s), Some(f)) => match str_to_date(&s, &f) {
+                Ok(r) => txt(r),
+                Err(e) => return Some(Err(e)),
+            },
+            _ => Value::Null,
+        },
+        "convert_tz" => txt((|| {
+            let (from, to) = (zone(&text(1)?)?, zone(&text(2)?)?);
+            let x = Dt { timed: true, ..dt()? };
+            let utc = x.micros()? - from;
+            // Outside what a timestamp holds, it is left as it is.
+            if !(0..32_536_771_200_000_000).contains(&utc) {
+                return Some(x.text());
+            }
+            Some(Dt::at(utc + to, true, x.fsp)?.text())
+        })()),
+        "extract" => {
+            let unit = text(0).unwrap_or_default();
+            if !matches!(unit.as_str(), "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second" | "microsecond" | "year_month") {
+                return Some(Err(format!("EXTRACT({}) is not supported yet", unit.to_uppercase())));
+            }
+            let sign = if whole_days(&unit) || time_of(arg(1)).is_none_or(|t| t.0 >= 0) { 1 } else { -1 };
+            int(if unit == "year_month" { Dt::parse(arg(1)).map(|x| x.y * 100 + x.m) } else { part(&unit, arg(1)) }.map(|v| v * sign))
+        }
+        "timestampdiff" => {
+            let unit = text(0).unwrap_or_default();
+            let (Some(x), Some(y)) = (Dt::parse(arg(1)), Dt::parse(arg(2))) else { return Some(Ok(Value::Null)) };
+            let (Some(p), Some(q)) = (x.micros(), y.micros()) else { return Some(Ok(Value::Null)) };
+            let months = || {
+                let (lo, hi, sign) = if p <= q { (x, y, 1) } else { (y, x, -1) };
+                let n = (hi.y * 12 + hi.m) - (lo.y * 12 + lo.m) - i64::from((hi.d, hi.t) < (lo.d, lo.t));
+                sign * n
+            };
+            Value::Int(match unit.as_str() {
+                "microsecond" => q - p,
+                "second" => (q - p) / 1_000_000,
+                "minute" => (q - p) / 60_000_000,
+                "hour" => (q - p) / 3_600_000_000,
+                "day" => (q - p) / DAY,
+                "week" => (q - p) / (7 * DAY),
+                "month" => months(),
+                "quarter" => months() / 3,
+                "year" => months() / 12,
+                u => return Some(Err(format!("unknown unit {} in TIMESTAMPDIFF", u))),
+            })
+        }
+        "date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd" => {
+            let day = Value::Text("day".into()); // ADDDATE(d, n)
+            let (x, n, unit) = match (name, a.len()) {
+                ("timestampadd", _) => (arg(2), arg(1), arg(0)),
+                ("adddate" | "subdate", 2) => (arg(0), arg(1), &day),
+                (_, 3) => (arg(0), arg(1), arg(2)),
+                _ => return Some(Err(format!("{} needs an INTERVAL", name.to_uppercase()))),
+            };
+            let unit = unit.to_text().unwrap_or_default();
+            let sign = if name.contains("sub") { -1 } else { 1 };
+            match interval(n, &unit) {
+                Err(e) => return Some(Err(e)),
+                Ok(None) => Value::Null,
+                Ok(Some(iv)) => txt(Dt::parse(x).and_then(|x| add(x, iv, !whole_days(&unit), sign)).map(|x| x.text())),
+            }
+        }
+        _ => return None,
+    };
+    Some(Ok(r))
+}

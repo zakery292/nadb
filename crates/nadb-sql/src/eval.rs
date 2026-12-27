@@ -578,8 +578,40 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
 }
 
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    if let Some(r) = crate::dates::func(name, &a, &ctx.now) {
+        return r;
+    }
     let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
     Ok(match name {
+        "greatest" | "least" => {
+            if a.len() < 2 {
+                return Err(format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase()));
+            }
+            if a.iter().any(|v| v.is_null()) {
+                return Ok(Value::Null);
+            }
+            let want = if name == "greatest" { Ordering::Greater } else { Ordering::Less };
+            // Texts among numbers: all are compared as texts, as MySQL does.
+            let mixed = a.iter().any(is_numeric) && !a.iter().all(is_numeric);
+            let a: Vec<Value> = if mixed { a.iter().map(|v| Value::Text(v.to_text().unwrap_or_default())).collect() } else { a };
+            // Numbers all take the widest type among them.
+            let scale = a.iter().map(|v| if let Value::Dec(_, s) = v { *s } else { 0 }).max().unwrap_or(0);
+            let float = a.iter().any(|v| matches!(v, Value::Float(_)));
+            let mut it = a.into_iter();
+            let mut best = it.next().unwrap();
+            for v in it {
+                if compare(&v, &best) == Some(want) {
+                    best = v;
+                }
+            }
+            match best {
+                Value::Int(_) | Value::UInt(_) | Value::Dec(..) if float => Value::Float(best.as_f64().unwrap_or(0.0)),
+                Value::Int(i) if scale > 0 => Value::Dec(i as i128 * 10i128.pow(scale as u32), scale),
+                Value::UInt(i) if scale > 0 => Value::Dec(i as i128 * 10i128.pow(scale as u32), scale),
+                Value::Dec(d, s) if s < scale => Value::Dec(d * 10i128.pow((scale - s) as u32), scale),
+                v => v,
+            }
+        }
         "coalesce" => a.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null),
         "ifnull" => {
             if arg(0).is_null() {

@@ -1453,7 +1453,32 @@ impl<'a> Parser<'a> {
         self.binary_level(&["<<", ">>"], &[], Self::expr_add)
     }
     fn expr_add(&mut self) -> R<Expr> {
-        self.binary_level(&["+", "-"], &[], Self::expr_mul)
+        // d + INTERVAL n unit is DATE_ADD(d, INTERVAL n unit).
+        let is_interval = |e: &Expr| matches!(e, Expr::Func(n, _) if n == "interval");
+        let mut spine = Vec::new();
+        let mut e = self.binary_level(&["+", "-"], &[], Self::expr_mul)?;
+        loop {
+            match e {
+                Expr::Binary(op, a, b) if op == "+" || op == "-" => {
+                    spine.push((op, b));
+                    e = *a;
+                }
+                first => {
+                    e = first;
+                    break;
+                }
+            }
+        }
+        for (op, b) in spine.into_iter().rev() {
+            let (date, iv) = if is_interval(&b) { (e, *b) } else if is_interval(&e) && op == "+" { (*b, e) } else {
+                e = Expr::Binary(op, Box::new(e), b);
+                continue;
+            };
+            let Expr::Func(_, mut args) = iv else { unreachable!() };
+            args.insert(0, date);
+            e = Expr::Func(if op == "+" { "date_add" } else { "date_sub" }.into(), args);
+        }
+        Ok(e)
     }
     fn expr_mul(&mut self) -> R<Expr> {
         self.binary_level(&["*", "/", "%"], &["DIV", "MOD"], Self::expr_xorbit)
@@ -1619,6 +1644,17 @@ impl<'a> Parser<'a> {
                         self.expect_sym(")")?;
                         return Ok(Expr::Func(name, vec![sub, s]));
                     }
+                    // The unit these begin with is no column.
+                    if matches!(name.as_str(), "timestampdiff" | "timestampadd" | "extract") {
+                        let unit = self.ident()?.to_ascii_lowercase();
+                        let unit = unit.strip_prefix("sql_tsi_").unwrap_or(&unit).to_string();
+                        args.push(Expr::Lit(Lit::Str(unit)));
+                        if name == "extract" {
+                            self.expect_kw("FROM")?;
+                        } else {
+                            self.expect_sym(",")?;
+                        }
+                    }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
                     }
@@ -1668,6 +1704,13 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_sym(")")?;
+                    if matches!(name.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") {
+                        if let Some(Expr::Func(i, iv)) = args.last().filter(|e| matches!(e, Expr::Func(i, _) if i == "interval")).cloned() {
+                            let _ = i;
+                            args.pop();
+                            args.extend(iv);
+                        }
+                    }
                     return Ok(Expr::Func(name, args));
                 }
                 self.column_ref()

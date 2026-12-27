@@ -519,7 +519,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .enumerate()
             .map(|(ci, rows)| {
                 let targets = &targets;
-                sc.spawn(move || -> ChunkOut {
+                let prepare = move || -> ChunkOut {
                     let mut ctx = Ctx { now: now.to_string(), rng: 1, ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
@@ -535,10 +535,12 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                         return Ok(None);
                     }
                     Ok(Some(out))
-                })
+                };
+                // Without a thread to spare, it is done on this one.
+                std::thread::Builder::new().spawn_scoped(sc, prepare).map_err(|_| prepare)
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err((0, "preparing rows failed".into())))).collect()
+        handles.into_iter().map(|h| h.map_or_else(|prepare| prepare(), |h| h.join().unwrap_or_else(|_| Err((0, "preparing rows failed".into()))))).collect()
     });
     let mut rows = Vec::with_capacity(n);
     let mut first_err: Option<(usize, String)> = None;

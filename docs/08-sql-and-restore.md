@@ -190,6 +190,13 @@ character) are not a goal; the parity report notes the mapping.
   reads through an index. If anything fails, it is done again by one thread.
   Over 2.55 M rows of 39 columns, 3 of 4 CPUs: `GROUP BY` with an average
   2.6 s → 0.56 s, a filtered count 0.6 → 0.3 s, a plain count 0.3 → 0.08 s.
+- **Short of threads.** If a thread cannot be started (a process or
+  address-space limit; each reserves 32 MB of address space for deep
+  statements), the statement is refused as `busy` (1040, safe to retry), a
+  new connection gets "Too many connections", and helpers of a scan or an
+  INSERT are done without. The node stays up. Tested with 24 clients on a
+  cluster limited to 95 and 135 threads: no wrong answer, no acknowledged
+  write lost; before, the Peacekeeper's process ended.
 - **CPU budget.** Long queries, their helpers included, run on at most the
   CPUs less one at any moment. A query asks for a slot after reading
   512 rows, all its reads together, so lookups never queue; slots go round in order every few thousand rows and
