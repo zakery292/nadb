@@ -48,6 +48,7 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("table_constraints", &[("CONSTRAINT_CATALOG", false), ("CONSTRAINT_SCHEMA", false), ("CONSTRAINT_NAME", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("CONSTRAINT_TYPE", false), ("ENFORCED", false)]),
+    ("check_constraints", &[("CONSTRAINT_CATALOG", false), ("CONSTRAINT_SCHEMA", false), ("CONSTRAINT_NAME", false), ("CHECK_CLAUSE", false)]),
     (
         "key_column_usage",
         &[
@@ -207,6 +208,10 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 data.entry("table_constraints").or_default().push(vec![s("def"), s(db), s(kname), s(db), s(name), s(if *kname == "PRIMARY" { "PRIMARY KEY" } else { "UNIQUE" }), s("YES")]);
             }
         }
+        for c in &t.checks {
+            data.entry("table_constraints").or_default().push(vec![s("def"), s(db), s(&c.name), s(db), s(name), s("CHECK"), s(if c.active() { "YES" } else { "NO" })]);
+            data.entry("check_constraints").or_default().push(vec![s("def"), s(db), s(&c.name), s(&format!("({})", c.src))]);
+        }
         for (fi, fk) in t.foreign_keys.iter().enumerate() {
             let fname = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", name, fi + 1));
             let (rdb, rt) = fk.ref_table.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((db.to_string(), fk.ref_table.clone()));
@@ -238,7 +243,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             pk: Vec::new(),
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
-            checks: 0,
+            checks: Vec::new(),
             comment: None,
             auto_increment_start: None,
         };

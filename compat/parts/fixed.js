@@ -10,4 +10,5 @@ module.exports = [
   list('writes', 'UPDATE and DELETE over joins, with their errors', ['ma', 'mb', 'mc']),
   list('text', 'collations through functions, joins, groups and subqueries', ['tca', 'tcb', 'tcq', 'tcr']),
   list('order', 'constants and user variables in ORDER BY and GROUP BY', ['ov']),
+  list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
 ];

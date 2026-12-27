@@ -249,7 +249,7 @@ pub fn lit_value(l: &Lit) -> Value {
     }
 }
 
-fn truth(v: &Value) -> Option<bool> {
+pub(crate) fn truth(v: &Value) -> Option<bool> {
     match v {
         Value::Null => None,
         other => Some(as_float(other).unwrap_or(0.0) != 0.0),

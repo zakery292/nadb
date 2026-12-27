@@ -76,7 +76,7 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 - A panic while running a statement fails that statement ("internal
   error ... nothing was changed"); the connection and the node go on.
 - Generated columns, DEFAULT expressions and CHECK constraints with a
-  subquery are refused at CREATE / ALTER (3102, 3769, 3814).
+  subquery are refused at CREATE / ALTER (3102, 3769, 3815).
 - A schema change since BEGIN fails the COMMIT; CREATE/DROP inside a
   transaction is refused.
 - A leader change drops open transactions: the next statement answers 1213
@@ -261,6 +261,27 @@ manage accounts (CREATE USER on `*.*`) sees all, as does everyone while there
 are no accounts. The table cannot be joined with others yet (1235), and does
 not exist for `nadb sql` and the HTTP API. `KILL` is not supported.
 
+## CHECK constraints
+
+`crates/nadb-sql/src/checks.rs`. A `CHECK` as a line of the table or behind a
+column is asked for every row an INSERT (also the prepared rows of a bulk
+INSERT), REPLACE, UPDATE, `ON DUPLICATE KEY UPDATE` or INSERT ... SELECT
+writes, after generated columns and NOT NULL, in the order of the names: 3819
+if it is false, NULL passes, `INSERT IGNORE` leaves the row out. `ALTER TABLE`
+has `ADD CHECK`, `DROP CHECK | CONSTRAINT` and `ALTER CHECK | CONSTRAINT name
+[NOT] ENFORCED`; the rows there are checked before one takes effect. Names,
+and what MySQL refuses (3812 to 3823, 3959), are as in MySQL.
+`information_schema.CHECK_CONSTRAINTS` gives the condition as it was written;
+MySQL writes it out anew (`` (`a` > 0) ``). `UPDATE IGNORE` fails on a row that
+MySQL would leave as it was.
+
+**Tables of an older nadb**, which kept a `CHECK` and did not ask it, open as
+before. From then on it holds for every row written. Rows there already are not
+looked at until an `ALTER TABLE` rewrites the table, which then fails with
+3819; find them with `SELECT ... WHERE NOT (condition)`. A constraint that nadb
+would refuse to create today (MySQL would have too) stays off, and
+`TABLE_CONSTRAINTS` lists it as not `ENFORCED`.
+
 ## Measured compatibility
 
 `compat/check.js` runs a fixed list of things applications do through mysql2
@@ -321,7 +342,7 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 ## Known gaps (open)
 
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
-  list): a `CHECK` is stored and **not enforced**; `START TRANSACTION READ
+  list): `START TRANSACTION READ
   ONLY` lets writes through; `SET time_zone` and `SET sql_mode` change
   nothing; named time zones in `CONVERT_TZ` give NULL; a DECIMAL of 39 to 65
   digits becomes a rounded number; `FOUND_ROWS()` does not know

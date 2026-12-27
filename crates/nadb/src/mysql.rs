@@ -809,6 +809,16 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
             return (code, state);
         }
     }
+    if d.starts_with("check constraint '") {
+        for (text, code) in [("' is violated.", 3819), ("auto-increment column.", 3818), ("cannot be dropped or renamed.", 3959), ("' is not found in the table.", 3821)] {
+            if d.ends_with(text) {
+                return (code, "HY000");
+            }
+        }
+        if d.contains("' refers to non-existing column '") {
+            return (3820, "HY000");
+        }
+    }
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
@@ -844,7 +854,15 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("column names list have different column counts") => (1353, "HY000"),
         _ if d.starts_with("expression of generated column") => (3102, "HY000"),
         _ if d.starts_with("default value expression of column") => (3769, "HY000"),
+        _ if d.starts_with("an expression of a check constraint") && d.ends_with("disallowed function.") => (3815, "HY000"),
+        _ if d.starts_with("an expression of a check constraint") && d.ends_with("system variable.") => (3816, "HY000"),
         _ if d.starts_with("an expression of a check constraint") => (3814, "HY000"),
+        _ if d.starts_with("an expression of non-boolean type specified to a check") => (3812, "HY000"),
+        _ if d.starts_with("column check constraint '") => (3813, "HY000"),
+        _ if d.starts_with("constraint '") && d.ends_with("does not exist.") => (3940, "HY000"),
+        _ if d.starts_with("duplicate check constraint name") => (3822, "HY000"),
+        _ if d.starts_with("column '") && d.contains("cannot be used in a check constraint") => (3823, "HY000"),
+        _ if d.starts_with("invalid use of group function") => (1111, "HY000"),
         _ if d.contains("operand should contain 1 column") => (1241, "21000"),
         _ if d.starts_with("variable '") && d.contains("can't be set to the value") => (1231, "42000"),
         _ if d.contains("cannot add or update a child row") => (1452, "23000"),

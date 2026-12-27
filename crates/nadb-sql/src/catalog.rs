@@ -90,7 +90,8 @@ pub struct TableDef {
     pub pk: Vec<Part>,
     pub indexes: Vec<IdxDef>,
     pub foreign_keys: Vec<ast::ForeignKey>,
-    pub checks: usize,
+    /// CHECK constraints, in the order they are asked (checks.rs).
+    pub checks: Vec<crate::checks::CheckDef>,
     pub comment: Option<String>,
     pub auto_increment_start: Option<u64>,
 }
@@ -105,8 +106,8 @@ pub(crate) fn default_collation(charset: &str) -> String {
     }
 }
 
-/// Generated columns, DEFAULT expressions and CHECK constraints cannot hold
-/// a subquery (MySQL refuses them at CREATE / ALTER: 3102, 3769, 3814).
+/// Generated columns and DEFAULT expressions cannot hold a subquery (MySQL
+/// refuses them at CREATE / ALTER: 3102, 3769; for CHECK see checks.rs).
 /// Review of 146589d: they were accepted and every INSERT then failed.
 pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     // A bit for each member, in 64 (review of 80e1ed8: 65 were taken, and
@@ -122,11 +123,6 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
             if crate::query::has_subquery(e) {
                 return Err(format!("Default value expression of column '{}' contains a disallowed function.", c.name));
             }
-        }
-    }
-    for ch in &ct.checks {
-        if crate::query::has_subquery(&ch.expr) {
-            return Err(format!("An expression of a check constraint '{}' contains disallowed function.", ch.name.as_deref().unwrap_or("")));
         }
     }
     Ok(())
@@ -212,17 +208,19 @@ impl TableDef {
         for p in &pk {
             columns[p.col].nullable = false; // primary key columns are NOT NULL
         }
-        Ok(TableDef {
+        let mut t = TableDef {
             id,
             name: full_name.to_string(),
             columns,
             pk,
             indexes,
             foreign_keys: ct.foreign_keys.clone(),
-            checks: ct.checks.len(),
+            checks: Vec::new(),
             comment: ct.option("COMMENT").map(String::from),
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
-        })
+        };
+        t.checks = crate::checks::defs(ct, &t);
+        Ok(t)
     }
 
     pub fn column(&self, name: &str) -> Option<usize> {

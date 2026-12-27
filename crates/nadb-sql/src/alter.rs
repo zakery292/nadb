@@ -56,7 +56,7 @@ struct Work {
     primary: Option<Index>,
     indexes: Vec<(String, Index)>,
     fks: Vec<(String, ForeignKey)>,
-    checks: Vec<(String, String)>,
+    checks: Vec<(String, Check)>,
     options: String,
 }
 
@@ -90,7 +90,8 @@ fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
     let toks = crate::lexer::tokenize(src).map_err(|e| format!("{:?}", e))?;
     let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(crate::lexer::Tok::Word(x)) if x.eq_ignore_ascii_case(w));
     let (mut primary, mut unique) = (false, false);
-    let mut cut: Vec<(usize, usize)> = Vec::new();
+    // (Its CHECKs are kept at table level too.)
+    let mut cut: Vec<(usize, usize)> = crate::checks::inline_spans(src)?;
     let mut i = 0;
     while i < toks.len() {
         if word(i, "PRIMARY") && word(i + 1, "KEY") {
@@ -110,6 +111,7 @@ fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
             i += 1;
         }
     }
+    cut.sort_unstable();
     if cut.is_empty() {
         return Ok((src.to_string(), false, false));
     }
@@ -282,14 +284,12 @@ impl Work {
                     let name = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", short, i + 1));
                     w.fks.push((name, fk));
                 }
-                Elem::Check(i) => {
-                    let name = ct.checks[*i].name.clone().unwrap_or_else(|| format!("{}_chk_{}", short, i + 1));
-                    w.checks.push((name, src.trim_start_matches(|c: char| c.is_whitespace()).to_string()));
-                }
+                Elem::Check(_) => {} // below, with those behind a column
             }
         }
         // Inline UNIQUE keys come after the others in the table, named after
         // their column (catalog.rs).
+        w.checks = crate::checks::names(ct, &short).into_iter().zip(ct.checks.iter().cloned()).collect();
         for n in inline_unique {
             w.indexes.push((n.clone(), single(IndexKind::Unique, &n)));
         }
@@ -307,7 +307,7 @@ impl Work {
         }
         el.extend(self.indexes.iter().map(|(n, ix)| index_sql(Some(n), ix)));
         el.extend(self.fks.iter().map(|(n, fk)| fk_sql(n, fk)));
-        el.extend(self.checks.iter().map(|(n, src)| if src.to_ascii_uppercase().starts_with("CONSTRAINT") { src.clone() } else { format!("CONSTRAINT {} {}", qi(n), src) }));
+        el.extend(self.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({}){}", qi(n), c.src, if c.enforced { "" } else { " /*!80016 NOT ENFORCED */" })));
         let mut s = format!("CREATE TABLE {} (\n  {}\n)", qi(&self.short), el.join(",\n  "));
         if !self.options.is_empty() {
             s.push(' ');
@@ -326,9 +326,48 @@ impl Work {
         Ok(())
     }
 
+    /// `defs` added; an unnamed one gets its name in `name_checks`.
+    fn add_checks(&mut self, defs: &[Check]) -> Result<(), String> {
+        for c in defs {
+            let name = c.name.clone().unwrap_or_default();
+            if !name.is_empty() && find(&self.checks, &name).is_some() {
+                return Err(format!("Duplicate check constraint name '{}'.", name));
+            }
+            self.checks.push((name, c.clone()));
+        }
+        Ok(())
+    }
+
+    /// The names of the checks added without one, once the other actions
+    /// are done: from the highest number left on, as MySQL.
+    fn name_checks(&mut self) {
+        let pre = format!("{}_chk_", self.short);
+        let mut max = self.checks.iter().filter_map(|(n, _)| n.strip_prefix(&pre).and_then(|x| x.parse::<u32>().ok())).max().unwrap_or(0);
+        for (n, _) in self.checks.iter_mut().filter(|(n, _)| n.is_empty()) {
+            max += 1;
+            *n = format!("{}{}", pre, max);
+        }
+    }
+
+    /// A column a check names cannot be renamed; nor dropped, unless the
+    /// check names no other: then it goes with the column.
+    fn checks_allow(&mut self, col: &str, drop: bool) -> Result<(), String> {
+        let alone = |e: &Expr| {
+            let mut other = false;
+            crate::query::walk(e, &mut |x| other |= matches!(x, Expr::Col(_, n) if !n.eq_ignore_ascii_case(col)));
+            !other
+        };
+        if let Some((n, _)) = self.checks.iter().find(|(_, c)| mentions(&c.expr, col) && !(drop && alone(&c.expr))) {
+            return Err(format!("Check constraint '{}' uses column '{}', hence column cannot be dropped or renamed.", n, col));
+        }
+        self.checks.retain(|(_, c)| !mentions(&c.expr, col));
+        Ok(())
+    }
+
     /// A column renamed: keys and foreign keys follow; an expression that
     /// names it (check, generated column) cannot be rewritten yet.
     fn rename_refs(&mut self, from: &str, to: &str, exprs: &[(String, Expr)]) -> Result<(), String> {
+        self.checks_allow(from, false)?;
         if let Some((what, _)) = exprs.iter().find(|(_, e)| mentions(e, from)) {
             return Err(format!("renaming column '{}' named by {} is not supported yet", from, what));
         }
@@ -359,6 +398,7 @@ impl Work {
         match a {
             AlterAction::Column { old, def, place } => {
                 let c = &def.columns[0];
+                self.add_checks(&def.checks)?;
                 let (src, primary, unique) = strip_inline(&def.elements.first().map(|(_, s)| s.clone()).unwrap_or_default())?;
                 if primary {
                     let same = self.primary.as_ref().is_some_and(|p| p.parts.len() == 1 && p.parts[0].column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(old.as_deref().unwrap_or(&c.name))));
@@ -413,6 +453,7 @@ impl Work {
             }
             AlterAction::DropColumn(n) => {
                 let i = self.col(n).ok_or_else(|| cant_drop(n))?;
+                self.checks_allow(n, true)?;
                 if let Some((what, _)) = exprs.iter().find(|(_, e)| mentions(e, n)) {
                     return Err(format!("Cannot drop column '{}': it is used by {}", n, what));
                 }
@@ -457,8 +498,16 @@ impl Work {
                 } else if let Some(i) = find(&self.indexes, n).filter(|i| self.indexes[*i].1.kind == IndexKind::Unique) {
                     self.indexes.remove(i);
                 } else {
-                    return Err(cant_drop(n));
+                    return Err(format!("Constraint '{}' does not exist.", n));
                 }
+            }
+            AlterAction::DropCheck(n) => {
+                let i = find(&self.checks, n).ok_or_else(|| format!("Check constraint '{}' is not found in the table.", n))?;
+                self.checks.remove(i);
+            }
+            AlterAction::Enforce { check, name, enforced } => {
+                let i = find(&self.checks, name).ok_or_else(|| if *check { format!("Check constraint '{}' is not found in the table.", name) } else { format!("Constraint '{}' does not exist.", name) })?;
+                self.checks[i].1.enforced = *enforced;
             }
             AlterAction::RenameIndex { from, to } => {
                 let i = find(&self.indexes, from).ok_or_else(|| format!("Key '{}' doesn't exist in table '{}'", from, self.short))?;
@@ -499,13 +548,7 @@ impl Work {
                     };
                     self.fks.push((name, fk));
                 }
-                Some((Elem::Check(i), src)) => {
-                    let name = def.checks[*i].name.clone().unwrap_or_else(|| format!("{}_chk_{}", self.short, self.checks.len() + 1));
-                    if find(&self.checks, &name).is_some() {
-                        return Err(format!("Duplicate check constraint name '{}'", name));
-                    }
-                    self.checks.push((name, src.clone()));
-                }
+                Some((Elem::Check(_), _)) => self.add_checks(&def.checks)?,
                 _ => return Err("ALTER TABLE ADD: nothing to add".into()),
             },
         }
@@ -556,18 +599,27 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
     };
     let mut w = Work::from(&ct, &old)?;
-    // Expressions that name columns: checks and generated columns.
-    let mut exprs: Vec<(String, Expr)> = ct.checks.iter().enumerate().map(|(i, c)| (format!("check {}", c.name.clone().unwrap_or_else(|| format!("{}_chk_{}", w.short, i + 1))), c.expr.clone())).collect();
-    exprs.extend(ct.columns.iter().filter_map(|c| c.generated.as_ref().map(|(e, _)| (format!("generated column {}", c.name), e.clone()))));
+    // Generated columns' expressions name columns too.
+    let exprs: Vec<(String, Expr)> = ct.columns.iter().filter_map(|c| c.generated.as_ref().map(|(e, _)| (format!("generated column {}", c.name), e.clone()))).collect();
+    // Does it change the checks and nothing else?
+    let mut checks_only = true;
     for act in &a.actions {
+        checks_only &= match act {
+            AlterAction::Add(def) => matches!(def.elements.first(), Some((Elem::Check(_), _))),
+            AlterAction::DropConstraint(n) => find(&w.fks, n).is_none() && find(&w.checks, n).is_some(),
+            AlterAction::DropCheck(_) | AlterAction::Enforce { .. } => true,
+            _ => false,
+        };
         w.apply(act, &exprs)?;
     }
+    w.name_checks();
     let sql = w.sql();
     let Some(Stmt::CreateTable(new_ct)) = crate::parse_script(&sql).map_err(|e| format!("ALTER TABLE built a statement nadb cannot read back ({}): {}", e, sql))?.into_iter().next().map(|p| p.stmt) else {
         return Err("ALTER TABLE built no CREATE TABLE".into());
     };
     crate::catalog::check_column_exprs(&new_ct)?;
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
+    crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
     cat2.tables.insert(name.clone(), new.clone());
     if !s.no_fk_checks {
@@ -588,6 +640,27 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
                 if (v.is_null() && !c.nullable) || (!v.is_null() && v.coerce(&c.kind).is_err()) {
                     return Err(format!("Invalid default value for '{}'", c.name));
                 }
+            }
+        }
+        let mut batch = Batch::default();
+        let mut v = old.id.to_be_bytes().to_vec();
+        v.extend_from_slice(sql.as_bytes());
+        batch.put(catalog_table_key(&name), v);
+        return Ok((batch, Outcome::default()));
+    }
+    // Only checks change: the rows are asked those now enforced and stay as
+    // they are, whatever the size of the table.
+    if checks_only {
+        let was = |n: &str| old.checks.iter().any(|c| c.active() && c.name.eq_ignore_ascii_case(n));
+        let fresh: Vec<&crate::checks::CheckDef> = new.checks.iter().filter(|c| c.active() && !was(&c.name)).collect();
+        if !fresh.is_empty() {
+            let mut bad = None;
+            rd.visit(&prefix(old.id, 0), &prefix(old.id, 1), &mut |_, v| {
+                bad = row_decode(v, new.columns.len()).and_then(|vals| crate::checks::check_some(&new, &fresh, &vals, ctx)).err();
+                bad.is_none()
+            });
+            if let Some(e) = bad {
+                return Err(e);
             }
         }
         let mut batch = Batch::default();
@@ -648,6 +721,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
                 return Err(format!("Invalid use of NULL value: column '{}' has NULL in existing rows", c.name));
             }
         }
+        crate::checks::check_row(&new, &vals, ctx)?;
         let pk = pk_bytes(&new, &vals);
         let rk = row_key(&new, &pk);
         if !seen.insert(rk.clone()) {

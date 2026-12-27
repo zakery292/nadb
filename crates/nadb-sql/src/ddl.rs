@@ -190,7 +190,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
             return Err(format!("Access denied: tables cannot be moved into database '{}'", db_of(&t)));
         }
         let map = |x: &str| if x == f { t.clone() } else { x.to_string() };
-        let own = rewrite_refs(&rename_own(&sql, short_of(&t))?, db_of(&f), db_of(&t), &map)?;
+        let own = rewrite_refs(&crate::checks::rename_own(&rename_own(&sql, short_of(&t))?, short_of(&f), short_of(&t))?, db_of(&f), db_of(&t), &map)?;
         for (n, (_, other)) in state.iter_mut() {
             *other = rewrite_refs(other, db_of(n), db_of(n), &map)?;
         }

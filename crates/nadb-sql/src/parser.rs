@@ -1506,8 +1506,10 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     AlterAction::DropForeignKey(self.ident()?)
-                } else if self.eat_kw("CONSTRAINT") || self.eat_kw("CHECK") {
+                } else if self.eat_kw("CONSTRAINT") {
                     AlterAction::DropConstraint(self.ident()?)
+                } else if self.eat_kw("CHECK") {
+                    AlterAction::DropCheck(self.ident()?)
                 } else {
                     self.eat_kw("COLUMN");
                     AlterAction::DropColumn(self.ident()?)
@@ -1527,6 +1529,16 @@ impl<'a> Parser<'a> {
                     }
                     AlterAction::RenameTable(self.table_name()?)
                 }
+            } else if self.is_kw("ALTER") && (self.is_kw_at(1, "CHECK") || self.is_kw_at(1, "CONSTRAINT")) {
+                self.bump();
+                let check = self.eat_kw("CHECK");
+                if !check {
+                    self.bump();
+                }
+                let name = self.ident()?;
+                let enforced = !self.eat_kw("NOT");
+                self.expect_kw("ENFORCED")?;
+                AlterAction::Enforce { check, name, enforced }
             } else if self.is_kw("ALTER") && !self.is_kw_at(1, "INDEX") && !self.is_kw_at(1, "CHECK") && !self.is_kw_at(1, "CONSTRAINT") {
                 self.bump();
                 self.eat_kw("COLUMN");
@@ -1746,22 +1758,33 @@ impl<'a> Parser<'a> {
             t.foreign_keys.push(fk);
             return Ok(());
         }
-        if self.eat_kw("CHECK") {
-            self.expect_sym("(")?;
-            let expr = self.expr()?;
-            self.expect_sym(")")?;
-            let mut enforced = true;
-            if self.eat_kw("NOT") {
-                self.expect_kw("ENFORCED")?;
-                enforced = false;
-            } else {
-                self.eat_kw("ENFORCED");
-            }
-            t.checks.push(Check { name: cname, expr, enforced });
+        if self.is_kw("CHECK") {
+            let c = self.check(cname, None)?;
+            t.checks.push(c);
             return Ok(());
         }
-        t.columns.push(self.column()?);
+        let c = self.column(&mut t.checks)?;
+        t.columns.push(c);
         Ok(())
+    }
+
+    /// `CHECK (expr) [[NOT] ENFORCED]`.
+    fn check(&mut self, name: Option<String>, column: Option<String>) -> R<Check> {
+        self.expect_kw("CHECK")?;
+        self.expect_sym("(")?;
+        let from = self.pos();
+        let expr = self.expr()?;
+        let src = self.src[from..self.toks[self.p - 1].end].to_string();
+        self.expect_sym(")")?;
+        let enforced = if self.is_kw("NOT") && self.is_kw_at(1, "ENFORCED") {
+            self.bump();
+            self.bump();
+            false
+        } else {
+            self.eat_kw("ENFORCED");
+            true
+        };
+        Ok(Check { name, expr, src, enforced, column })
     }
 
     fn fk_action(&mut self) -> R<FkAction> {
@@ -1865,7 +1888,8 @@ impl<'a> Parser<'a> {
         Ok(ty)
     }
 
-    fn column(&mut self) -> R<Column> {
+    /// A column; the CHECKs behind it go to `checks`.
+    fn column(&mut self, checks: &mut Vec<Check>) -> R<Column> {
         let name = self.ident()?;
         let ty = self.data_type()?;
         let mut c = Column {
@@ -1940,6 +1964,9 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("BINARY") {
                 // CHAR(36) BINARY: the _bin collation of its character set.
                 binary = true;
+            } else if self.is_kw("CHECK") || self.is_kw("CONSTRAINT") {
+                let name = if self.eat_kw("CONSTRAINT") && !self.is_kw("CHECK") { Some(self.ident()?) } else { None };
+                checks.push(self.check(name, Some(c.name.clone()))?);
             } else if self.eat_kw("SRID") {
                 self.number()?;
             } else {

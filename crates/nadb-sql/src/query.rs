@@ -399,7 +399,7 @@ fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
 
 const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "std", "stddev", "variance", "stddev_pop", "stddev_samp", "var_pop", "var_samp"];
 
-fn is_agg(e: &Expr) -> bool {
+pub(crate) fn is_agg(e: &Expr) -> bool {
     matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
 }
 
@@ -1111,6 +1111,13 @@ fn typed_ons(sources: &mut Sources) -> Result<(), String> {
 pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Expr {
     let t = one_source(t);
     as_json(&as_members(e, &t), &t)
+}
+
+/// A CHECK's condition ready to be asked of a row of `t`, and the
+/// collations it compares under.
+pub(crate) fn for_check(e: &Expr, t: &Arc<TableDef>) -> Result<(Expr, crate::eval::Modes), String> {
+    let sources = one_source(t);
+    Ok((typed(e, &sources, true)?, modes_for(&sources)))
 }
 
 /// A value of INSERT ... VALUES, ready to be evaluated.
@@ -3485,7 +3492,7 @@ impl Derived<'_> {
     fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
         let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let name = format!("{}.{}", DERIVED_DB, name);
-        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: 0, comment: None, auto_increment_start: None };
+        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
             for (c, col) in def.columns.iter().enumerate() {
@@ -5333,6 +5340,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
             return Err(format!("column {} cannot be NULL", c.name));
         }
     }
+    crate::checks::check_row(t, &vals, ctx)?;
     let new_pk = pk_bytes(t, &vals);
     let new_rk = row_key(t, &new_pk);
     let old_rk = row_key(t, old_pk);

@@ -226,6 +226,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
             crate::catalog::check_column_exprs(ct)?;
             let def = TableDef::new(ct, id, &name)?; // validate before writing
+            crate::checks::validate(&def, cat)?;
             if !s.no_fk_checks {
                 crate::fk::check_create(cat, &def)?;
             }
@@ -349,6 +350,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         let mut own_id = None;
+        let before = (counter, out.last_insert_id);
         if let Some(ai) = ai_col {
             let v = vals[ai].as_ref().unwrap();
             let given = v.as_i128().filter(|&i| i > 0);
@@ -378,6 +380,14 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             if !c.nullable && vals[ci].is_null() {
                 return Err(format!("column {} cannot be NULL", c.name));
             }
+        }
+        if let Err(e) = crate::checks::check_row(&t, &vals, ctx) {
+            if ins.ignore && crate::checks::is_violation(&e) {
+                // Left out before it takes an AUTO_INCREMENT value, as MySQL.
+                (counter, out.last_insert_id) = before;
+                continue;
+            }
+            return Err(e);
         }
         let pk = pk_bytes(&t, &vals);
         let rk = row_key(&t, &pk);
@@ -412,7 +422,14 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                     new[*ci] = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
                 }
                 let set: Vec<usize> = upsert.iter().map(|(c, _)| *c).collect();
-                match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx)? {
+                let written = match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx) {
+                    Err(e) if ins.ignore && crate::checks::is_violation(&e) => {
+                        out.matched += 1; // (as a row that stays as it was)
+                        continue;
+                    }
+                    r => r?,
+                };
+                match written {
                     Some(written) => {
                         if !s.no_fk_checks {
                             crate::fk::check_child(cat, &t, &written, Some(&old), rd, batch)?;
@@ -571,7 +588,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;
-                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx, s).map_err(|e| (rn, e))?;
+                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx, s, ins.ignore).map_err(|e| (rn, e))?;
                         match r {
                             Some(p) => out.push(p),
                             None => return Ok(None),
@@ -614,8 +631,9 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     Ok(Some(Prepared { table: name, rows }))
 }
 
+#[allow(clippy::too_many_arguments)]
 /// One row as `insert_rows` builds it, for rows whose values are all given.
-fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session) -> Result<Option<PreparedRow>, String> {
+fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool) -> Result<Option<PreparedRow>, String> {
     if row.len() != targets.len() {
         return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
     }
@@ -653,6 +671,10 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if !c.nullable && vals[ci].is_null() {
             return Err(format!("column {} cannot be NULL", c.name));
         }
+    }
+    if let Err(e) = crate::checks::check_row(t, &vals, ctx) {
+        // (INSERT IGNORE leaves the row out: serial path.)
+        return if ins_ignore && crate::checks::is_violation(&e) { Ok(None) } else { Err(e) };
     }
     let pk = pk_bytes(t, &vals);
     let rk = row_key(t, &pk);

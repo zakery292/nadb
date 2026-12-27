@@ -4,6 +4,7 @@
 pub mod ast;
 pub mod canon;
 pub mod catalog;
+pub mod checks;
 pub mod eval;
 pub mod exec;
 pub mod fk;
@@ -22,6 +23,8 @@ pub mod query;
 pub mod regexpfn;
 pub mod showstatus;
 pub mod split;
+#[cfg(test)]
+mod testkit;
 pub mod value;
 pub mod views;
 

@@ -193,7 +193,11 @@ pub struct ForeignKey {
 pub struct Check {
     pub name: Option<String>,
     pub expr: Expr,
+    /// The expression as written, without its parentheses.
+    pub src: String,
     pub enforced: bool,
+    /// The column it is written behind.
+    pub column: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,6 +269,10 @@ pub enum AlterAction {
     DropPrimary,
     /// DROP CONSTRAINT / DROP CHECK: a foreign key, check or unique key.
     DropConstraint(String),
+    /// DROP CHECK: a check only.
+    DropCheck(String),
+    /// ALTER {CHECK | CONSTRAINT} name [NOT] ENFORCED.
+    Enforce { check: bool, name: String, enforced: bool },
     RenameColumn { from: String, to: String },
     RenameIndex { from: String, to: String },
     /// ALTER [COLUMN] c SET DEFAULT v (the value's text) / DROP DEFAULT (None).
