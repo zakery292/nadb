@@ -972,7 +972,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             // STATUS, GET, ...) waits until it is zero, so it sees every
             // statement sent before it on the connection.
             let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            loop {
+            'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
@@ -1012,7 +1012,12 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     };
                     (Ev::Sql { db, text, stmt, prep, reply: tx }, Duration::from_secs(120))
                 } else {
+                    // If the writer has stopped (the client went away), the
+                    // answers it dropped will never be paid: close instead.
                     while owed.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                        if writer.as_ref().is_some_and(|w| w.1.is_finished()) {
+                            break 'conn;
+                        }
                         thread::sleep(Duration::from_millis(1));
                     }
                     // COUNT and CHECKSUM run on their own threads and always
@@ -1330,7 +1335,7 @@ fn tables_json(c: &Catalog) -> String {
             let choice = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { members: Some(_), .. })).count();
             let json = t.columns.iter().filter(|c| c.kind == Kind::Json).count();
             format!(
-                "{{\"name\":\"{}\",\"id\":{},\"columns\":{},\"pk_columns\":{},\"indexes\":{},\"unique\":{},\"foreign_keys\":{},\"generated\":{},\"auto_increment\":{},\"auto_timestamps\":{},\"folded_text\":{},\"choice\":{},\"json\":{}}}",
+                "{{\"name\":\"{}\",\"id\":{},\"columns\":{},\"pk_columns\":{},\"indexes\":{},\"unique\":{},\"foreign_keys\":{},\"generated\":{},\"auto_increment\":{},\"auto_timestamps\":{},\"folded_text\":{},\"choice\":{},\"json\":{},\"shape\":\"{}\"}}",
                 esc(&t.name), t.id, t.columns.len(), t.pk.len(),
                 t.indexes.iter().filter(|i| !i.unique).count(),
                 t.indexes.iter().filter(|i| i.unique).count(),
@@ -1338,7 +1343,7 @@ fn tables_json(c: &Catalog) -> String {
                 t.columns.iter().filter(|c| c.generated.is_some()).count(),
                 t.auto_inc_column().is_some(),
                 t.columns.iter().filter(|c| c.on_update_now || matches!(c.default, Some(nadb_sql::ast::Default::Keyword(..)))).count(),
-                folded, choice, json
+                folded, choice, json, t.shape()
             )
         })
         .collect();

@@ -34,6 +34,27 @@ use cluster::Member;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Every option is known: an unknown or misspelt one (--verify-only=true)
+    // must stop the command, never be ignored (a "verify" that restores).
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--http", "--id", "--level", "--limit", "--n", "--node", "--size", "--ui"];
+    {
+        let mut i = 1;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a.starts_with("--") {
+                if VALUED.contains(&a) {
+                    if args.get(i + 1).is_none_or(|v| v.starts_with("--")) {
+                        die(&format!("{} needs a value", a));
+                    }
+                    i += 1;
+                } else if !FLAGS.contains(&a) {
+                    die(&format!("unknown option {} (options take no '=': write --db NAME, and flags alone)", a));
+                }
+            }
+            i += 1;
+        }
+    }
     let get = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let positional: Vec<&String> = {
@@ -45,7 +66,7 @@ fn main() {
                 continue;
             }
             if a.starts_with("--") {
-                skip = !matches!(a.as_str(), "--fast" | "--instant" | "--default");
+                skip = VALUED.contains(&a.as_str());
                 continue;
             }
             out.push(a);

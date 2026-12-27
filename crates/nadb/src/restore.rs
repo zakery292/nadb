@@ -40,6 +40,9 @@ struct TableTally {
 struct Content {
     /// Column kinds by lower-case name, from the dump's CREATE TABLE.
     kinds: BTreeMap<String, nadb_sql::value::Kind>,
+    /// Fingerprint of the table definition the dump creates (keys, indexes,
+    /// types, ...), compared with the definition nadb holds.
+    shape: Option<String>,
     /// All column names in order (an INSERT without a column list names them all).
     all: Vec<String>,
     /// The column list the sum covers (every INSERT must use the same one).
@@ -55,6 +58,7 @@ impl Content {
     fn create(&mut self, ct: &nadb_sql::ast::CreateTable, name: &str) {
         match nadb_sql::catalog::TableDef::new(ct, 0, name) {
             Ok(t) => {
+                self.shape = Some(t.shape());
                 self.all = t.columns.iter().map(|c| c.name.clone()).collect();
                 self.kinds = t.columns.into_iter().map(|c| (c.name.to_ascii_lowercase(), c.kind)).collect();
             }
@@ -172,7 +176,15 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             }
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
-            Stmt::DropTable { .. } => (None, 0),
+            Stmt::DropTable { names, .. } => {
+                // mysqldump drops each table before creating it; a drop after
+                // the CREATE would leave a final state the report cannot check.
+                if let Some(n) = names.iter().find(|n| tally.contains_key(n.rsplit('.').next().unwrap_or(n))) {
+                    other_errors.push(format!("the dump drops table {} after creating it: not supported, not applied", n));
+                    continue;
+                }
+                (None, 0)
+            }
         };
         if let Some(t) = &table {
             let e = tally.entry(t.clone()).or_default();
@@ -218,7 +230,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             let done = stmts.bytes_read as f64;
             let rows: u64 = tally.values().map(|t| t.rows_loaded).sum();
             eprintln!(
-                "  {:5.1}%  {:.1} MB  {} statements  {} rows  {:.0} rows/s",
+                "  {:5.1}%  {:.1} MB  {} statements sent  {} rows confirmed  {:.0} rows/s",
                 if total > 0 { done * 100.0 / total as f64 } else { 0.0 },
                 done / 1e6,
                 sent,
@@ -516,9 +528,12 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         let want_sum = format!("{:016x}", c.sum.sum);
         let got_sum = check.as_ref().and_then(|r| field(r, "sum")).map(String::from);
         let content_ok = c.broken.is_none() && got_sum.as_deref() == Some(want_sum.as_str());
+        // The definition too: a key or index the dump has and nadb lacks (or
+        // the reverse) is a difference even when the rows agree.
+        let shape_ok = c.shape.is_some() && field(&i, "shape") == c.shape.as_deref();
         // Unsure statements are decided by the checks, but only after the
         // barrier: before it they could still commit.
-        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && t.errors == 0 && (t.unsure == 0 || settled.is_some());
+        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && shape_ok && t.errors == 0 && (t.unsure == 0 || settled.is_some());
         let nrows_s = nrows.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
         if matched {
             ok_tables += 1;
@@ -546,6 +561,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
                 format!("{} unsure statement(s) retried and settled", t.retried)
             }
             (None, _) if nrows != Some(t.rows_in_dump) => "row count differs".to_string(),
+            (None, _) if !shape_ok => "table definition differs (columns, types, keys or indexes)".to_string(),
             (None, _) if c.broken.is_some() => format!("content not comparable: {}", c.broken.clone().unwrap_or_default()),
             (None, _) if got_sum.is_none() => "could not checksum the content".to_string(),
             (None, _) if !matched => {

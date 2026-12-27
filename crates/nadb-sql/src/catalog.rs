@@ -97,6 +97,16 @@ fn default_collation(charset: &str) -> String {
 }
 
 impl TableDef {
+    /// Fingerprint of the definition: columns, types, keys, indexes,
+    /// defaults, generated columns, foreign keys; not the table id. Two
+    /// tables built from equivalent CREATE TABLEs have the same one.
+    pub fn shape(&self) -> String {
+        let mut d = self.clone();
+        d.id = 0;
+        d.name = d.name.to_ascii_lowercase();
+        format!("{:016x}", crate::canon::row_hash(format!("{:?}", d).as_bytes()))
+    }
+
     pub fn new(ct: &CreateTable, id: u32, full_name: &str) -> Result<TableDef, String> {
         let table_coll = ct
             .option("COLLATE")
