@@ -202,6 +202,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                 return Err(format!("table {} already exists", name));
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+            crate::catalog::check_column_exprs(ct)?;
             let def = TableDef::new(ct, id, &name)?; // validate before writing
             if !s.no_fk_checks {
                 crate::fk::check_create(cat, &def)?;

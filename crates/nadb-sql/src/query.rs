@@ -1052,6 +1052,13 @@ fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option<Expr>) -> 
     }
 }
 
+/// Does the expression hold a subquery?
+pub fn has_subquery(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| found |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
+    found
+}
+
 /// Does the statement hold a subquery (then it reads tables even without
 /// FROM)?
 pub fn uses_subquery(sel: &Select) -> bool {

@@ -502,6 +502,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let Some(Stmt::CreateTable(new_ct)) = crate::parse_script(&sql).map_err(|e| format!("ALTER TABLE built a statement nadb cannot read back ({}): {}", e, sql))?.into_iter().next().map(|p| p.stmt) else {
         return Err("ALTER TABLE built no CREATE TABLE".into());
     };
+    crate::catalog::check_column_exprs(&new_ct)?;
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
     let mut cat2 = cat.clone();
     cat2.tables.insert(name.clone(), new.clone());

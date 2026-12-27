@@ -96,6 +96,28 @@ fn default_collation(charset: &str) -> String {
     }
 }
 
+/// Generated columns, DEFAULT expressions and CHECK constraints cannot hold
+/// a subquery (MySQL refuses them at CREATE / ALTER: 3102, 3769, 3814).
+/// Review of 146589d: they were accepted and every INSERT then failed.
+pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
+    for c in &ct.columns {
+        if c.generated.as_ref().is_some_and(|(e, _)| crate::query::has_subquery(e)) {
+            return Err(format!("Expression of generated column '{}' contains a disallowed function.", c.name));
+        }
+        if let Some(ast::Default::Expr(e)) = &c.default {
+            if crate::query::has_subquery(e) {
+                return Err(format!("Default value expression of column '{}' contains a disallowed function.", c.name));
+            }
+        }
+    }
+    for ch in &ct.checks {
+        if crate::query::has_subquery(&ch.expr) {
+            return Err(format!("An expression of a check constraint '{}' contains disallowed function.", ch.name.as_deref().unwrap_or("")));
+        }
+    }
+    Ok(())
+}
+
 impl TableDef {
     /// Fingerprint of the definition: columns, types, keys, indexes,
     /// defaults, generated columns, foreign keys; not the table id. Two

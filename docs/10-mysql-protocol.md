@@ -44,9 +44,17 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 - Auto-increment ids handed out inside open transactions are reserved, so
   concurrent inserting transactions do not collide on ids (an id is never
   handed out twice, also when the same transaction inserts again later).
-- Savepoints keep a copy of the transaction's writes: `ROLLBACK TO` puts
-  them back and drops later savepoints, `RELEASE` drops it and later ones,
-  an unknown name is 1305. Reads stay recorded (COMMIT still checks them).
+- Savepoints are positions in an undo log: after one, the first write to
+  each key saves what it replaced, so a savepoint costs nothing and the
+  log is never larger than the writes after it. `ROLLBACK TO` replays it
+  backwards and drops later savepoints; `RELEASE` drops it and later ones
+  (as MySQL); an unknown name is 1305. Reads stay recorded (COMMIT still
+  checks them).
+- Open transactions of a node together hold at most the answer budget
+  (1/8 of memory, 16 to 256 MiB) of writes and undo: a statement past it is
+  refused with 1197 and undone; the transaction stays open.
+- Generated columns, DEFAULT expressions and CHECK constraints with a
+  subquery are refused at CREATE / ALTER (3102, 3769, 3814).
 - A schema change since BEGIN fails the COMMIT; CREATE/DROP inside a
   transaction is refused.
 - A leader change drops open transactions: the next statement answers 1213

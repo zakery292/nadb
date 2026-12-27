@@ -24,7 +24,7 @@ use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, 
 use crate::cluster::Member;
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use nadb_store::{Done, Job, Store};
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
@@ -691,7 +691,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(id) => match txs.get_mut(&id) {
                         Some(t) => {
                             t.used = Instant::now();
-                            Some(Batch { changes: t.batch.changes.clone() })
+                            Some(t.batch.clone())
                         }
                         None => {
                             let _ = reply.send(TX_LOST.into());
@@ -722,7 +722,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let session = Session { database: db, ..Default::default() };
                         let vr = ViewReader(view);
                         let none = HashMap::new();
-                        let tb = tx_batch.unwrap_or_default();
+                        let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
                         // In a transaction every read is checked again at COMMIT
                         // (serializable): a value read then written back stays right.
                         let log = std::cell::RefCell::new(TxLog::default());
@@ -753,7 +753,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let prep = prep.filter(|(g, _)| *g == current && tx.is_none()).map(|(_, p)| exec::Committing::new(p));
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
-                            txs.insert(id, Tx { batch: Batch::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now(), savepoints: Vec::new() });
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0 });
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
                         // Savepoints: a copy of the transaction's writes, by name
@@ -767,10 +767,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     let find = |t: &Tx, n: &str| t.savepoints.iter().rposition(|(m, _)| m.eq_ignore_ascii_case(n));
                                     match &stmt {
                                         Stmt::Savepoint(n) => {
+                                            // Only a position in the undo log: writes after it
+                                            // save what they replace (review of 146589d: a full
+                                            // copy per SAVEPOINT, 130 of them over 4 MiB OOM'd
+                                            // a 768 MiB leader).
                                             if let Some(i) = find(t, n) {
                                                 t.savepoints.remove(i);
                                             }
-                                            t.savepoints.push((n.clone(), t.batch.clone()));
+                                            t.savepoints.push((n.clone(), t.undo.len()));
+                                            t.undo_seen.clear();
                                             "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
                                         }
                                         Stmt::RollbackTo(n) | Stmt::ReleaseSavepoint(n) => match find(t, n) {
@@ -778,10 +783,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             Some(i) => {
                                                 if matches!(stmt, Stmt::RollbackTo(_)) {
                                                     // Writes after it are undone; it stays, later ones go.
-                                                    t.batch = t.savepoints[i].1.clone();
+                                                    t.rollback_to(t.savepoints[i].1);
                                                     t.savepoints.truncate(i + 1);
                                                 } else {
+                                                    // RELEASE drops it and every later one, as MySQL's SQL
+                                                    // layer does (checked on 8.0.46: SAVEPOINT a; SAVEPOINT b;
+                                                    // RELEASE SAVEPOINT a; ROLLBACK TO b -> 1305).
                                                     t.savepoints.truncate(i);
+                                                    t.after_release();
                                                 }
                                                 "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
                                             }
@@ -816,7 +825,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&why)));
                                     }
                                     None => {
-                                        let mut b = t.batch;
+                                        let mut b = std::sync::Arc::try_unwrap(t.batch).unwrap_or_else(|a| (*a).clone());
                                         for (k, v) in b.changes.iter_mut() {
                                             if is_counter(k) {
                                                 let mine = v.as_ref().map(|x| counter_value(x)).unwrap_or(0);
@@ -863,7 +872,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let tx_log = std::cell::RefCell::new(TxLog::default());
                 let empty_batch = Batch::default();
                 let step: Result<bool, String> = {
-                let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &t.batch).unwrap_or(&empty_batch);
+                let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: r.tx.map(|_| &tx_log) };
                 match &r.stmt {
                     // A transaction's checked writes, ready to propose.
@@ -929,6 +938,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         sql_running = Some(r); // more slices next turn
                     }
+                    Ok(true) if r.tx.is_some() && tx_over_budget(&txs, r.tx.unwrap(), &r.batch) => {
+                        // The statement is undone; the transaction stays open.
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"Multi-statement transaction required more than {} MiB of storage (open transactions of this node together); COMMIT sooner or write less in one transaction\"}}", crate::answer::budget() >> 20), &mut deferred);
+                    }
                     Ok(true) if r.tx.is_some() => match txs.get_mut(&r.tx.unwrap()) {
                         None => answer(&r.reply, TX_LOST.into(), &mut deferred),
                         Some(t) => {
@@ -939,7 +952,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     *e = (*e).max(counter_value(v));
                                 }
                             }
-                            t.batch.changes.extend(std::mem::take(&mut r.batch.changes));
+                            t.absorb(std::mem::take(&mut r.batch.changes));
                             t.log.absorb(tx_log.take());
                             t.used = Instant::now();
                             answer(&r.reply, outcome_json(&r.out, None), &mut deferred);
@@ -2029,13 +2042,83 @@ pub(crate) struct SqlOpts {
 
 /// An open transaction (doc 10).
 struct Tx {
-    batch: Batch,
+    /// Shared with the statements reading it (no copy per read).
+    batch: std::sync::Arc<Batch>,
     log: TxLog,
     /// Catalog generation at BEGIN: a schema change since fails the COMMIT.
     catalog_gen: u64,
     used: Instant,
-    /// SAVEPOINTs in order: name and the writes as they were then.
-    savepoints: Vec<(String, Batch)>,
+    /// SAVEPOINTs in order: name and the undo log's length then.
+    savepoints: Vec<(String, usize)>,
+    /// Since the first savepoint: each key's value in `batch` before a
+    /// write replaced it (None: not written yet), first write per key after
+    /// each savepoint only.
+    undo: Vec<(Vec<u8>, Option<Option<Vec<u8>>>)>,
+    undo_seen: HashSet<Vec<u8>>,
+    /// Bytes held by `batch` and `undo` (an upper bound).
+    bytes: usize,
+}
+
+fn change_bytes(k: &[u8], v: &Option<Vec<u8>>) -> usize {
+    k.len() + v.as_ref().map_or(0, |v| v.len()) + 48
+}
+
+/// Would these writes take the node's open transactions past the budget?
+fn tx_over_budget(txs: &HashMap<u64, Tx>, id: u64, add: &Batch) -> bool {
+    let add: usize = add.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() * if txs.get(&id).is_some_and(|t| !t.savepoints.is_empty()) { 2 } else { 1 };
+    let held: usize = txs.values().map(|t| t.bytes).sum();
+    held + add > crate::answer::budget()
+}
+
+impl Tx {
+    /// A statement's writes, saving what they replace while a savepoint is open.
+    fn absorb(&mut self, changes: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        let batch = std::sync::Arc::make_mut(&mut self.batch);
+        for (k, v) in changes {
+            if !self.savepoints.is_empty() && self.undo_seen.insert(k.clone()) {
+                let prior = batch.changes.get(&k).cloned();
+                self.bytes += k.len() + prior.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48;
+                self.undo.push((k.clone(), prior));
+            }
+            self.bytes += change_bytes(&k, &v);
+            batch.changes.insert(k, v);
+        }
+    }
+
+    /// Put back the writes as they were when the undo log was `pos` long.
+    fn rollback_to(&mut self, pos: usize) {
+        let batch = std::sync::Arc::make_mut(&mut self.batch);
+        while self.undo.len() > pos {
+            let (k, prior) = self.undo.pop().unwrap();
+            match prior {
+                None => {
+                    batch.changes.remove(&k);
+                }
+                Some(v) => {
+                    batch.changes.insert(k, v);
+                }
+            }
+        }
+        self.undo_seen.clear();
+        self.recount();
+    }
+
+    /// Savepoints were released: the undo log is needed only back to the
+    /// earliest one left.
+    fn after_release(&mut self) {
+        match self.savepoints.last() {
+            None => {
+                self.undo.clear();
+                self.undo_seen.clear();
+            }
+            Some(&(_, pos)) => self.undo_seen = self.undo[pos..].iter().map(|(k, _)| k.clone()).collect(),
+        }
+        self.recount();
+    }
+
+    fn recount(&mut self) {
+        self.bytes = self.batch.changes.iter().map(|(k, v)| change_bytes(k, v)).sum::<usize>() + self.undo.iter().map(|(k, p)| k.len() + p.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.len()) + 48).sum::<usize>();
+    }
 }
 
 /// The shared state a transaction's statements read (not its own writes):
