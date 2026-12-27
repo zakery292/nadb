@@ -1813,4 +1813,49 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         }
         run(&db, "UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM t) x)").unwrap();
     }
+
+    /// Leader's list after d9a81b0: binary strings compare byte by byte, an
+    /// outer TIME keeps its type, FIND_IN_SET of a SET, DATETIME(3) + 0.
+    #[test]
+    fn binary_time_set_fsp() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE bx (id INT PRIMARY KEY, vb VARBINARY(10), b BINARY(3), t TIME, s SET('w','x','y'), dt DATETIME(3), flag INT DEFAULT 0, KEY (vb))").unwrap();
+        run(&db, "INSERT INTO bx (id, vb, b, t, s, dt) VALUES (1, 'A', 'A', '10:11:12', 'x,y', '2020-01-02 03:04:05.678'), (2, 'a', 'a', '01:00:00', 'w', NULL)").unwrap();
+        assert_eq!(r("SELECT id FROM bx WHERE vb = 'a' OR id = 99"), vec!["2"], "no index");
+        assert_eq!(r("SELECT id FROM bx WHERE b = 'a' OR id = 99"), vec!["2"], "binary(3), no index");
+        assert_eq!(r("SELECT id FROM bx WHERE vb = 'a'"), vec!["2"]);
+        // The index serves an equality on the bytes; another collation asked
+        // for reads around it.
+let plan = |sql: &str| format!("{:?}", crate::explain::explain(&crate::parse_script(sql).unwrap().remove(0).stmt, None, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().rows);
+        assert!(plan("SELECT id FROM bx WHERE vb = 'a'").contains("\"ref\""), "{}", plan("SELECT id FROM bx WHERE vb = 'a'"));
+        run(&db, "CREATE TABLE kb (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_bin, w VARCHAR(10), KEY (v))").unwrap();
+        run(&db, "INSERT INTO kb VALUES (1, 'k5', 'K5'), (2, 'K5', 'k5'), (3, 'k5 ', 'x')").unwrap();
+        assert!(plan("SELECT id FROM kb WHERE v = 'k5'").contains("\"ref\""), "{}", plan("SELECT id FROM kb WHERE v = 'k5'"));
+        assert_eq!(r("SELECT id FROM kb WHERE v = 'k5' ORDER BY id"), vec!["1", "3"]);
+        assert_eq!(r("SELECT id FROM kb WHERE v = 'k5' COLLATE utf8mb4_0900_ai_ci ORDER BY id"), vec!["1", "2"]);
+        assert_eq!(r("SELECT id FROM kb WHERE v IN ('K5', 'zz') ORDER BY id"), vec!["2"]);
+        // An ENUM's key is its whole value: the next part narrows too.
+        run(&db, "CREATE TABLE ke (id INT PRIMARY KEY, e ENUM('p','q'), KEY (e, id))").unwrap();
+        run(&db, "INSERT INTO ke VALUES (1,'p'),(2,'q'),(3,'p'),(30,'p')").unwrap();
+        assert_eq!(r("SELECT MAX(id) FROM ke WHERE e = 'p' AND id < 20"), vec!["3"]);
+        assert_eq!(r("SELECT COUNT(*) FROM ke WHERE e = 'p ' AND id < 20"), vec!["0"]);
+        assert_eq!(r("SELECT a.id, (SELECT MAX(id) FROM ke b WHERE b.e = a.e AND b.id < 20) FROM ke a ORDER BY a.id"), vec!["1,3", "2,2", "3,3", "30,3"]);
+        assert_eq!(r("SELECT a.id, (SELECT COUNT(*) FROM kb b WHERE b.v = a.w) FROM kb a ORDER BY a.id"), vec!["1,1", "2,2", "3,0"]);
+        assert_eq!(r("SELECT id FROM bx WHERE vb IN ('a', 'b')"), vec!["2"]);
+        assert_eq!(r("SELECT vb = 'a', (SELECT b.vb = 'a'), (SELECT (SELECT b.vb = 'a') FROM (SELECT 1 j) y) FROM bx b ORDER BY id"), vec!["0,0,0", "1,1,1"]);
+        assert_eq!(r("SELECT COUNT(DISTINCT vb), COUNT(*) FROM bx"), vec!["2,2"]);
+        // P186: nor do values that differ in trailing spaces only.
+        run(&db, "INSERT INTO bx (id, vb) VALUES (3, 'a ')").unwrap();
+        assert_eq!(r("SELECT id FROM bx WHERE vb = 'a' ORDER BY id"), vec!["2"]);
+        assert_eq!(r("SELECT id FROM bx WHERE vb = 'a ' OR id = 99"), vec!["3"]);
+        assert_eq!(run(&db, "UPDATE bx SET flag = 5 WHERE vb = 'A'").unwrap().affected, 1);
+        run(&db, "UPDATE bx SET flag = 0").unwrap();
+        run(&db, "DELETE FROM bx WHERE id = 3").unwrap();
+        run(&db, "UPDATE bx SET flag = 1 WHERE vb = 'a'").unwrap();
+        assert_eq!(r("SELECT id FROM bx WHERE flag = 1"), vec!["2"]);
+        assert_eq!(r("SELECT t < '5:0:0', (SELECT b.t < '5:0:0'), (SELECT (SELECT b.t < '5:0:0') FROM (SELECT 1 j) y) FROM bx b ORDER BY id"), vec!["0,0,0", "1,1,1"]);
+        assert_eq!(r("SELECT FIND_IN_SET('w', s), FIND_IN_SET('y', s), FIND_IN_SET('x', s) FROM bx ORDER BY id"), vec!["0,3,2", "1,0,0"]);
+        assert_eq!(r("SELECT dt + 0 FROM bx WHERE id = 1"), vec!["20200102030405.678"]);
+    }
 }

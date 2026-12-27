@@ -731,6 +731,15 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         TIME_US => return Some(Ok(int(time_of(arg(0)).map(|t| t.0)))),
         TIME_BACK => return Some(Ok(txt(arg(0).as_i128().map(|t| time_text(t as i64, arg(1).as_i128().unwrap_or(0) as usize))))),
         TIME_NUM => {
+            // The fraction with the type's digits when given (else six).
+            let digits = arg(1).as_i128().map(|d| d.clamp(0, 6) as u32);
+            let frac = |whole: i128, us: i128| -> Value {
+                match digits {
+                    Some(0) => Value::Int(whole as i64),
+                    Some(d) => Value::Dec(whole * 10i128.pow(d) + us / 10i128.pow(6 - d), d as u8),
+                    None => Value::Dec(whole * 1_000_000 + us, 6),
+                }
+            };
             // (Of a date: yyyymmdd, or yyyymmddhhmmss.)
             if let Some(x) = arg(0).to_text().filter(|t| t.as_bytes().get(4) == Some(&b'-')).and_then(|t| Dt::parse_all(&t)).map(|x| x.0) {
                 let day = i128::from(x.y * 10_000 + x.m * 100 + x.d);
@@ -739,13 +748,13 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
                 return Some(Ok(match (x.timed, x.fsp) {
                     (false, _) => Value::Int(day as i64),
                     (_, 0) => Value::Int(n as i64),
-                    _ => Value::Dec(n * 1_000_000 + i128::from(x.t % 1_000_000), 6),
+                    _ => frac(n, i128::from(x.t % 1_000_000)),
                 }));
             }
             return Some(Ok(time_of(arg(0)).map_or(Value::Null, |(t, fsp)| {
                 let s = t.abs() / 1_000_000;
                 let n = (s / 3600 * 10_000 + s / 60 % 60 * 100 + s % 60) * t.signum();
-                if fsp == 0 { Value::Int(n) } else { Value::Dec(i128::from(n) * 1_000_000 + i128::from(t % 1_000_000), 6) }
+                if fsp == 0 { Value::Int(n) } else { frac(i128::from(n), i128::from(t % 1_000_000)) }
             })))
         }
         TIME_TODAY => {

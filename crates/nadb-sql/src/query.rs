@@ -329,6 +329,9 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
         Kind::Text { mode, .. } => Some(*mode),
         // (JSON's text is exact.)
         Kind::Json => Some(TextMode::Exact { pad: false }),
+        // BINARY and VARBINARY compare their bytes (leader, after d9a81b0:
+        // vb = 'a' matched 'A' at every level).
+        Kind::Bytes { .. } => Some(TextMode::Exact { pad: false }),
         _ => None,
     });
     let t2 = t.clone();
@@ -648,6 +651,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             _ => None,
         },
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
+        Expr::Func(n, a) if n == crate::eval::AS_COLUMN => a.first().and_then(of),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
@@ -1044,6 +1048,18 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         },
         Expr::Cast { e, ty } => Expr::Cast { e: if matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || ty.starts_with("signed") || ty.starts_with("unsigned") { Box::new(num(e)) } else { bx(e) }, ty: ty.clone() },
         Expr::Json { e, path, unquote } => Expr::Json { e: bx(e), path: path.clone(), unquote: *unquote },
+        // FIND_IN_SET of a SET's value: the member's place among the SET's
+        // members, as MySQL (it was the place in the value: 'y' in 'x,y'
+        // was 2, MySQL 3).
+        Expr::Func(n, a) if n == "find_in_set" && a.len() == 2 && members_of(&a[1], sources).is_some_and(|m| m.set) => {
+            let m = members_of(&a[1], sources).expect("a set");
+            let all = Expr::Lit(Lit::Str(m.names.join(",")));
+            Expr::Func("if".into(), vec![
+                Expr::Binary(">".into(), Box::new(Expr::Func(n.clone(), vec![on(&a[0]), on(&a[1])])), Box::new(Expr::Lit(Lit::Num("0".into())))),
+                Expr::Func(n.clone(), vec![on(&a[0]), all]),
+                Expr::Func(n.clone(), vec![on(&a[0]), on(&a[1])]),
+            ])
+        }
         Expr::Func(n, a) => Expr::Func(
             n.clone(),
             a.iter()
@@ -1242,7 +1258,13 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
     };
     // The date type of what is to be compared with a list, and each of it.
     let is_time = |e: &Expr| matches!(date_kind(e, sources), Some(Kind::Time { .. }));
-    let number = |e: Expr| if date_kind(&e, sources).is_some() { Expr::Func(crate::dates::TIME_NUM.into(), vec![e]) } else { e };
+    // (With the type's fractional digits: DATETIME(3) + 0 has three, as
+    // MySQL; it had six.)
+    let number = |e: Expr| match date_kind(&e, sources) {
+        Some(Kind::DateTime { fsp } | Kind::Time { fsp }) => Expr::Func(crate::dates::TIME_NUM.into(), vec![e, Expr::Lit(Lit::Num(fsp.to_string()))]),
+        Some(_) => Expr::Func(crate::dates::TIME_NUM.into(), vec![e]),
+        None => e,
+    };
     Ok(match e {
         Expr::Binary(o, a, b) => {
             // (A long list of ANDs is a balanced tree, so this is not deep.)
@@ -1437,7 +1459,7 @@ fn as_times<'a>(all: impl Iterator<Item = &'a Expr>, sources: &Sources) -> Optio
 /// the number hhmmss; with any other text, as text.
 #[allow(clippy::type_complexity)]
 fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &Sources, fit: &dyn Fn(Expr, &Kind) -> Result<Expr, String>) -> Result<(Expr, Expr), String> {
-    let col = matches!(a, Expr::Col(..));
+    let col = matches!(a, Expr::Col(..)) || matches!(&a, Expr::Func(n, _) if n == crate::eval::AS_COLUMN);
     match kb {
         Some(Kind::Time { fsp: f }) if eq && f == fsp && col && matches!(b, Expr::Col(..)) => return Ok((a, b)),
         Some(Kind::Time { .. }) => return Ok((time_us(a), time_us(b))),
@@ -1497,9 +1519,11 @@ enum Cond {
 enum TextKey {
     /// Not text: numbers etc. go through `exact`.
     No,
-    /// Keys are ordered differently from `compare` (binary collations,
-    /// bytes, JSON): never narrow.
+    /// Keys are ordered differently from `compare` (JSON): never narrow.
     Never,
+    /// The key is the value's bytes (binary collations, BINARY and
+    /// VARBINARY): an equality narrows, as for numbers; a range does not.
+    Exact,
     /// The key is the compare form itself (folded, padded collation).
     Same,
     /// The key is the compare form followed by whatever trailing spaces the
@@ -1507,11 +1531,22 @@ enum TextKey {
     Spaces,
 }
 
+fn has_members(kind: &Kind) -> bool {
+    matches!(kind, Kind::Text { members: Some(_), .. })
+}
+
+fn exact_key(kind: &Kind) -> bool {
+    text_key(kind) == TextKey::Exact
+}
+
 fn text_key(kind: &Kind) -> TextKey {
     match kind {
         Kind::Text { mode: TextMode::Folded { pad: true }, .. } => TextKey::Same,
         Kind::Text { mode: TextMode::Folded { pad: false }, .. } => TextKey::Spaces,
-        Kind::Text { mode: TextMode::Exact { .. }, .. } | Kind::Bytes { .. } | Kind::Json => TextKey::Never,
+        // (Leader, after d9a81b0: v = 'k5' on an indexed _bin column read
+        // the whole table.)
+        Kind::Text { mode: TextMode::Exact { .. }, .. } | Kind::Bytes { .. } => TextKey::Exact,
+        Kind::Json => TextKey::Never,
         Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => TextKey::Spaces,
         _ => TextKey::No,
     }
@@ -1574,6 +1609,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     (_, Some(c)) if known(a) => (c, a, true),
                     _ => continue,
                 };
+                // A key of the bytes serves only a comparison of the bytes
+                // (bin_col = 'a' COLLATE utf8mb4_0900_ai_ci matches 'A').
+                if exact_key(&sources[si].def.columns[col].kind) && matches!(crate::eval::expr_mode(other, ctx), Some(TextMode::Folded { .. })) {
+                    continue;
+                }
                 let Some(v) = val(other, ctx) else { continue };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
@@ -1605,6 +1645,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             Expr::In { e, list, not: false } => {
                 let Some(col) = colof(e) else { continue };
                 if !list.iter().all(&known) {
+                    continue;
+                }
+                if exact_key(&sources[si].def.columns[col].kind) && list.iter().any(|x| matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. }))) {
                     continue;
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
@@ -1655,7 +1698,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             }
             match text_key(kind) {
                 TextKey::Never => break,
-                TextKey::No => {
+                TextKey::No | TextKey::Exact => {
                     let Some(v) = exact(v, kind) else { break };
                     key_encode(&mut pre, &v, kind, None, p.desc);
                 }
@@ -1666,7 +1709,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
                     let (mut s, mut e) = (pre.clone(), pre.clone());
                     s.extend_from_slice(&[0, 2]);
                     e.push(0x21);
-                    if tk == TextKey::Spaces && !rd.scan(&s, &e, 1).is_empty() {
+                    if tk == TextKey::Spaces && !has_members(kind) && !rd.scan(&s, &e, 1).is_empty() {
                         continue 'keys;
                     }
                     pre.extend_from_slice(&[0, 1]);
@@ -1758,10 +1801,13 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 best = Some((usize::MAX, false, true, plan));
                 break 'keys;
             }
-            if tk == TextKey::Never || (tk != TextKey::No && p.desc) {
+            if tk == TextKey::Never || (!matches!(tk, TextKey::No | TextKey::Exact) && p.desc) {
                 break;
             }
-            if tk != TextKey::No {
+            if tk == TextKey::Exact && (eq.is_none() || p.prefix.is_some()) {
+                break;
+            }
+            if !matches!(tk, TextKey::No | TextKey::Exact) {
                 // Text: equal under `compare` = same folded form, trailing
                 // spaces aside. Unless the key is exactly that form, read
                 // every key that starts with it followed by a byte below
@@ -1772,7 +1818,11 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                     if prefixes.len() * forms.len() > 1000 {
                         break;
                     }
-                    let whole = tk == TextKey::Same && p.prefix.is_none();
+                    // (An ENUM or SET holds its members, never with trailing
+                    // spaces: its key is the whole value, and the next part
+                    // narrows too. Leader, after d9a81b0: e = outer.e AND
+                    // id < 20 over KEY (e, id) read every row of that e.)
+                    let whole = (tk == TextKey::Same || has_members(kind)) && p.prefix.is_none();
                     prefixes = prefixes.iter().flat_map(|pre| forms.iter().map(move |f| {
                         let mut k = pre.clone();
                         k.extend_from_slice(f);
@@ -2011,6 +2061,8 @@ impl Test {
         };
         let mode = match &sources[si].def.columns[col].kind {
             Kind::Text { mode, .. } => Some(*mode),
+            // (Bytes compare as bytes: modes_for.)
+            Kind::Bytes { .. } => Some(TextMode::Exact { pad: false }),
             _ => None,
         };
         Some(Test { col, op, mode })
@@ -2905,10 +2957,16 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             if v.is_null() {
                 return Some(lit);
             }
+            // A binary string compares as bytes (its literal, 0x..., would not).
+            if matches!(v, Value::Bytes(_)) {
+                return Some(Expr::Cast { e: Box::new(lit), ty: "binary".into() });
+            }
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) },
-                Some(Kind::Time { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) },
+                // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
+                // text as a text, not as a time as next to the column.)
+                Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
                 Some(Kind::Text { members: Some(m), .. }) => Expr::Func(
                     crate::eval::OF_MEMBERS.into(),
                     [lit, Expr::Lit(Lit::Str(if m.set { "set" } else { "enum" }.into()))].into_iter().chain(m.names.iter().map(|x| Expr::Lit(Lit::Str(x.clone())))).collect(),
