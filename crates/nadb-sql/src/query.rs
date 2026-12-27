@@ -3449,6 +3449,20 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 }
 
 fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let rollup = sel.group_by.last().is_some_and(is_rollup);
+    let unrolled;
+    let sel = if rollup {
+        unrolled = Select { group_by: sel.group_by[..sel.group_by.len() - 1].to_vec(), ..sel.clone() };
+        if sel.distinct {
+            return Err("SELECT DISTINCT with WITH ROLLUP is not supported yet".into());
+        }
+        &unrolled
+    } else {
+        sel
+    };
+    if rollup && window::used(sel)? {
+        return Err("WITH ROLLUP and window functions together are not supported yet".into());
+    }
     if window::used(sel)? {
         return window::select(sel, cat, rd, ctx, s);
     }
@@ -3772,20 +3786,29 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 }
             }
         }
-        let mut groups: Vec<(Row, Vec<AggState>)> = groups.list.into_iter().map(|g| (g.row, g.states)).collect();
+        let mut groups: Vec<(Row, Vec<AggState>, usize)> = groups.list.into_iter().map(|g| (g.row, g.states, 0)).collect();
         if groups.is_empty() && sel.group_by.is_empty() {
             // Aggregates over no rows: one row (COUNT 0, SUM NULL, ...).
-            groups.push((vec![None; sources.len()], how.states()?));
+            groups.push((vec![None; sources.len()], how.states()?, 0));
         }
-        for (row, states) in groups {
+        if rollup {
+            groups = rollup_rows(groups, &group_exprs, &group_modes, &sources, ctx, &charge)?;
+        }
+        for (row, states, rolled) in groups {
             let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect::<Result<_, _>>()?;
+            // In a ROLLUP row, the rolled-up GROUP BY columns are NULL.
+            let gone = &group_exprs[group_exprs.len() - rolled..];
+            let gone_cols: Vec<(usize, usize)> = gone.iter().filter_map(|g| if let Expr::Col(q, n) = g { locate(&sources, q.as_deref(), n) } else { None }).collect();
             let look = |q: Option<&str>, n: &str| -> Option<Value> {
                 if q == Some("\u{1}agg") {
                     return n.parse::<usize>().ok().and_then(|i| done.get(i).cloned());
                 }
+                if !gone_cols.is_empty() && locate(&sources, q, n).is_some_and(|c| gone_cols.contains(&c)) {
+                    return Some(Value::Null);
+                }
                 lookup(&sources, &row, q, n)
             };
-            let vals: Vec<Value> = lifted.iter().map(|e| eval(e, &look, ctx)).collect::<Result<_, _>>()?;
+            let vals: Vec<Value> = lifted.iter().map(|e| if gone.contains(e) { Ok(Value::Null) } else { eval(e, &look, ctx) }).collect::<Result<_, _>>()?;
             if let Some(h) = &having {
                 // HAVING may name select aliases.
                 let hv = eval(h, &|q, n| if q.is_none() { cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).map(|i| vals[i].clone()).or_else(|| look(q, n)) } else { look(q, n) }, ctx)?;
@@ -3836,6 +3859,58 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
     }
     Ok(ResultSet { columns: cols, rows, charge: Some(charge) })
+}
+
+/// GROUP BY ... WITH ROLLUP: the groups sorted by their keys, each prefix
+/// of keys followed by its super-aggregate row (its states merged; how
+/// many trailing keys it rolls up is the third part), the grand total last.
+fn rollup_rows(groups: Vec<(Row, Vec<AggState>, usize)>, by: &[Expr], modes: &[Option<TextMode>], sources: &Sources, ctx: &mut Ctx, charge: &Charge) -> Result<Vec<(Row, Vec<AggState>, usize)>, String> {
+    let n = by.len();
+    let mut keyed: Vec<(Vec<Value>, Row, Vec<AggState>)> = Vec::with_capacity(groups.len());
+    for (row, st, _) in groups {
+        let mut k = Vec::with_capacity(n);
+        for g in by {
+            k.push(eval(g, &|q, c| lookup(sources, &row, q, c), ctx)?);
+        }
+        keyed.push((k, row, st));
+    }
+    let cmp = |a: &Value, b: &Value, m: Option<TextMode>| match (a.is_null(), b.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => crate::eval::compare_in(a, b, m).unwrap_or(std::cmp::Ordering::Equal),
+    };
+    keyed.sort_by(|a, b| (0..n).map(|i| cmp(&a.0[i], &b.0[i], modes.get(i).copied().flatten())).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    let keys: Vec<Vec<Value>> = keyed.iter().map(|k| k.0.clone()).collect();
+    let mut acc: Vec<Option<(Row, Vec<AggState>)>> = vec![None; n];
+    let mut out = Vec::with_capacity(keyed.len() * 2);
+    let last = keyed.len().saturating_sub(1);
+    for (i, (_, row, st)) in keyed.into_iter().enumerate() {
+        for a in acc.iter_mut() {
+            match a {
+                None => *a = Some((row.clone(), st.clone())),
+                Some((_, sum)) => {
+                    for (x, y) in sum.iter_mut().zip(st.iter().cloned()) {
+                        x.merge(y, charge)?;
+                    }
+                }
+            }
+        }
+        charge.add(row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() * n + 64)?;
+        out.push((row, st, 0));
+        // The prefixes that end here: from the first key the next group differs in.
+        let from = if i == last {
+            0
+        } else {
+            (0..n).find(|&j| cmp(&keys[i][j], &keys[i + 1][j], modes.get(j).copied().flatten()).is_ne()).map_or(n, |d| d + 1)
+        };
+        for l in (from..n).rev() {
+            if let Some((r, a)) = acc[l].take() {
+                out.push((r, a, n - l));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `modes[i]` is the collation of `vals[i]` (missing: folded).

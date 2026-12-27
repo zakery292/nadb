@@ -727,7 +727,8 @@ impl<'a> Parser<'a> {
                 }
             }
             if self.eat_kw("WITH") {
-                return self.err("GROUP BY ... WITH ROLLUP is not supported yet");
+                self.expect_kw("ROLLUP")?;
+                sel.group_by.push(Expr::Func(ROLLUP.into(), Vec::new()));
             }
         }
         if self.eat_kw("HAVING") {

@@ -1452,4 +1452,25 @@ mod tests {
         assert_eq!(r("SELECT COUNT(*) FROM (SELECT v FROM x INTERSECT SELECT v FROM y) t"), vec!["2"]);
         assert!(r("SELECT v FROM x EXCEPT SELECT v FROM y").len() == 1);
     }
+
+    /// ROADMAP M3.3: GROUP BY ... WITH ROLLUP.
+    #[test]
+    fn group_by_with_rollup() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE sales (id INT PRIMARY KEY, year INT, country VARCHAR(10), profit INT)").unwrap();
+        run(&db, "INSERT INTO sales VALUES (1, 2001, 'US', 10), (2, 2000, 'UK', 5), (3, 2001, 'UK', 7), (4, 2000, 'UK', 3), (5, 2000, 'US', 20)").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        assert_eq!(r("SELECT year, SUM(profit) FROM sales GROUP BY year WITH ROLLUP"), vec!["2000,28", "2001,17", "NULL,45"]);
+        assert_eq!(
+            r("SELECT year, country, SUM(profit), COUNT(*) FROM sales GROUP BY year, country WITH ROLLUP"),
+            vec!["2000,UK,8,2", "2000,US,20,1", "2000,NULL,28,3", "2001,UK,7,1", "2001,US,10,1", "2001,NULL,17,2", "NULL,NULL,45,5"]
+        );
+        // HAVING sees the super-aggregate rows too; ORDER BY sorts all of them.
+        assert_eq!(r("SELECT year, SUM(profit) s FROM sales GROUP BY year WITH ROLLUP HAVING s > 20"), vec!["2000,28", "NULL,45"]);
+        assert_eq!(r("SELECT year, SUM(profit) FROM sales GROUP BY year WITH ROLLUP ORDER BY 2 DESC"), vec!["NULL,45", "2000,28", "2001,17"]);
+        // A rolled-up column is NULL wherever it is used; a GROUP BY expression too.
+        assert_eq!(r("SELECT CONCAT('y', year), AVG(profit) FROM sales GROUP BY year WITH ROLLUP"), vec!["y2000,9.3333", "y2001,8.5000", "NULL,9.0000"]);
+        assert_eq!(r("SELECT year + 1, SUM(profit) FROM sales GROUP BY year + 1 WITH ROLLUP"), vec!["2001,28", "2002,17", "NULL,45"]);
+        assert!(r("SELECT year, SUM(profit) FROM sales WHERE year > 3000 GROUP BY year WITH ROLLUP").is_empty());
+    }
 }

@@ -433,6 +433,14 @@ pub struct Select {
     pub lock: Option<RowLock>,
 }
 
+/// The last GROUP BY entry of `GROUP BY ... WITH ROLLUP`: a function of
+/// this name, no arguments (query.rs takes it off before grouping).
+pub const ROLLUP: &str = "\u{0}rollup";
+
+pub fn is_rollup(e: &Expr) -> bool {
+    matches!(e, Expr::Func(n, a) if n == ROLLUP && a.is_empty())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SetKind {
     Union,
