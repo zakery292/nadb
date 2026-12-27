@@ -119,8 +119,8 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
         Message::Vote { term, granted } => {
             e.u8(2).u64(*term).u8(*granted as u8);
         }
-        Message::Append { term, prev_index, prev_term, entries, commit, leader_last } => {
-            e.u8(3).u64(*term).u64(*prev_index).u64(*prev_term).u64(*commit).u64(*leader_last);
+        Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable } => {
+            e.u8(3).u64(*term).u64(*prev_index).u64(*prev_term).u64(*commit).u64(*leader_last).u64(*durable);
             e.u32(entries.len() as u32);
             for en in entries {
                 e.entry(en);
@@ -134,6 +134,9 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
         }
         Message::PreVoteResp { term, granted, current } => {
             e.u8(8).u64(*term).u8(*granted as u8).u64(*current);
+        }
+        Message::Snapshot { term, index, last_term } => {
+            e.u8(9).u64(*term).u64(*index).u64(*last_term);
         }
         Message::RecoveryProbe { term, nonce } => {
             e.u8(5).u64(*term).u64(*nonce);
@@ -156,6 +159,7 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
             let prev_term = d.u64()?;
             let commit = d.u64()?;
             let leader_last = d.u64()?;
+            let durable = d.u64()?;
             let n = d.u32()? as usize;
             if n > 100_000 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "too many entries"));
@@ -164,8 +168,9 @@ pub fn decode_message(buf: &[u8]) -> io::Result<Message> {
             for _ in 0..n {
                 entries.push(d.entry()?);
             }
-            Message::Append { term, prev_index, prev_term, entries, commit, leader_last }
+            Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable }
         }
+        9 => Message::Snapshot { term: d.u64()?, index: d.u64()?, last_term: d.u64()? },
         4 => Message::AppendResp {
             term: d.u64()?,
             success: d.u8()? != 0,
@@ -219,12 +224,13 @@ mod tests {
         let msgs = vec![
             Message::RequestVote { term: 1, last_index: 2, last_term: 3 },
             Message::Vote { term: 4, granted: true },
-            Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone(), e.metadata()], commit: 4, leader_last: 9 },
+            Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e.clone(), e.metadata()], commit: 4, leader_last: 9, durable: 3 },
             Message::AppendResp { term: 5, success: false, received: 3, flushed: 2, rejected: 6 },
             Message::RecoveryProbe { term: 8, nonce: 99 },
             Message::RecoveryResp { term: 8, nonce: 99, recovering: true, last_index: 10, last_term: 7 },
             Message::PreVote { term: 9, last_index: 4, last_term: 3 },
             Message::PreVoteResp { term: 9, granted: true, current: 8 },
+            Message::Snapshot { term: 9, index: 40, last_term: 8 },
         ];
         for m in msgs {
             assert_eq!(decode_message(&encode_message(&m)).unwrap(), m);
@@ -234,7 +240,7 @@ mod tests {
     #[test]
     fn corrupt_entry_is_refused() {
         let e = Entry::new(3, 7, b"hello".to_vec());
-        let mut buf = encode_message(&Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9 });
+        let mut buf = encode_message(&Message::Append { term: 5, prev_index: 6, prev_term: 2, entries: vec![e], commit: 4, leader_last: 9, durable: 3 });
         let last = buf.len() - 1;
         buf[last] ^= 0xff; // flip a payload byte
         assert!(decode_message(&buf).is_err());

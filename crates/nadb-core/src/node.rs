@@ -26,6 +26,8 @@ struct Peer {
     match_received: Index,
     match_flushed: Index,
     last_heard: Micros,
+    /// When we last offered this peer a snapshot (at most one per heartbeat).
+    snap_sent_at: Option<Micros>,
 }
 
 /// State of a node that restarted and may have lost entries it had only in
@@ -61,7 +63,15 @@ pub struct Node {
     role: Role,
     leader_hint: Option<NodeId>,
 
+    /// Entries after `snap_index`; everything up to it was compacted (it is
+    /// durably committed and lives in the driver's state machine).
     log: Vec<Entry>,
+    snap_index: Index,
+    snap_term: Term,
+    /// Follower's view of the Peacekeeper's durable index (safe to compact).
+    durable_known: Index,
+    /// A snapshot fetch in progress, for this index.
+    fetching: Option<Index>,
     flushed: Index,
     flush_in_flight: Option<(u64, Index)>,
     next_flush_seq: u64,
@@ -102,7 +112,7 @@ impl Node {
         now: Micros,
         seed: u64,
     ) -> Self {
-        let mut n = Self::build(id, members, cfg, now, seed, HardState::default(), Vec::new());
+        let mut n = Self::build(id, members, cfg, now, seed, HardState::default(), (0, 0), Vec::new());
         n.recovery = None;
         n
     }
@@ -115,9 +125,10 @@ impl Node {
         now: Micros,
         seed: u64,
         hard: HardState,
+        snap: (Index, Term),
         log: Vec<Entry>,
     ) -> Self {
-        Self::build(id, members, cfg, now, seed, hard, log)
+        Self::build(id, members, cfg, now, seed, hard, snap, log)
     }
 
     fn build(
@@ -127,6 +138,7 @@ impl Node {
         now: Micros,
         seed: u64,
         hard: HardState,
+        snap: (Index, Term),
         log: Vec<Entry>,
     ) -> Self {
         let kind = members
@@ -135,9 +147,9 @@ impl Node {
             .map(|(_, k)| *k)
             .expect("node must be a member of its group");
         for (i, e) in log.iter().enumerate() {
-            assert_eq!(e.index, i as Index + 1, "restored log must be contiguous from 1");
+            assert_eq!(e.index, snap.0 + i as Index + 1, "restored log must be contiguous after its base");
         }
-        let flushed = log.len() as Index;
+        let flushed = snap.0 + log.len() as Index;
         let mut n = Node {
             id,
             kind,
@@ -150,12 +162,17 @@ impl Node {
             role: Role::Follower,
             leader_hint: None,
             log,
+            snap_index: snap.0,
+            snap_term: snap.1,
+            durable_known: snap.0,
+            fetching: None,
             flushed,
             flush_in_flight: None,
             next_flush_seq: 1,
-            commit: 0,
-            instant_commit: 0,
-            applied: 0,
+            // The snapshot is durably committed and already in the state machine.
+            commit: snap.0,
+            instant_commit: snap.0,
+            applied: snap.0,
             verified: (0, 0),
             recovery: Some(Recovery {
                 nonce: 0,
@@ -199,6 +216,13 @@ impl Node {
     pub fn is_recovering(&self) -> bool {
         self.recovery.is_some()
     }
+    /// Our log is below what peers reported when we recovered: we cannot
+    /// stand for election until a Peacekeeper catches us up. (If the only
+    /// copy of those entries is lost by a second failure in that window, the
+    /// group waits rather than risk electing a log without committed writes.)
+    pub fn below_vote_bar(&self) -> bool {
+        (self.last_term(), self.last_index()) < self.vote_bar
+    }
     pub fn leader_hint(&self) -> Option<NodeId> {
         self.leader_hint
     }
@@ -209,7 +233,23 @@ impl Node {
         self.applied
     }
     pub fn last_index(&self) -> Index {
-        self.log.len() as Index
+        self.snap_index + self.log.len() as Index
+    }
+    /// Term of the entry at `index`, if it is in the log or is the log base.
+    pub fn term_of(&self, index: Index) -> Option<Term> {
+        self.term_at(index)
+    }
+    /// The log's base: entries up to here were compacted.
+    pub fn snapshot_index(&self) -> Index {
+        self.snap_index
+    }
+    /// Highest index this node knows to be durably committed (never rolled back).
+    pub fn durable_index(&self) -> Index {
+        if self.role == Role::Leader {
+            self.instant_commit
+        } else {
+            self.durable_known
+        }
     }
     pub fn flushed_index(&self) -> Index {
         self.flushed
@@ -222,10 +262,10 @@ impl Node {
         &self.members
     }
     pub fn entry(&self, index: Index) -> Option<&Entry> {
-        if index == 0 {
+        if index <= self.snap_index {
             None
         } else {
-            self.log.get(index as usize - 1)
+            self.log.get((index - self.snap_index) as usize - 1)
         }
     }
 
@@ -239,6 +279,17 @@ impl Node {
             Input::Receive { from, msg } => self.on_message(from, msg),
             Input::Write { req, payload, level } => self.on_write(req, payload, level),
             Input::FlushDone { seq } => self.on_flush_done(seq),
+            Input::Compact { upto } => self.compact(upto),
+            Input::SnapshotInstalled { index, term } => {
+                // The driver may install a newer state than was offered.
+                self.fetching = None;
+                self.install_snapshot(index, term);
+            }
+            Input::SnapshotFailed { index } => {
+                if self.fetching == Some(index) {
+                    self.fetching = None;
+                }
+            }
         }
         self.check_invariants();
         std::mem::take(&mut self.out)
@@ -273,12 +324,16 @@ impl Node {
     }
 
     fn last_term(&self) -> Term {
-        self.log.last().map(|e| e.term).unwrap_or(0)
+        self.log.last().map(|e| e.term).unwrap_or(self.snap_term)
     }
 
+    /// Term of the entry at `index`; `None` if beyond the log or compacted
+    /// (except the base itself, whose term is kept).
     fn term_at(&self, index: Index) -> Option<Term> {
         if index == 0 {
             Some(0)
+        } else if index == self.snap_index {
+            Some(self.snap_term)
         } else {
             self.entry(index).map(|e| e.term)
         }
@@ -313,7 +368,8 @@ impl Node {
             return;
         }
         assert_ne!(self.role, Role::Leader, "a Peacekeeper never truncates its own log");
-        self.log.truncate(from as usize - 1);
+        assert!(from > self.snap_index, "truncating compacted (durably committed) entries from {} (base {})", from, self.snap_index);
+        self.log.truncate((from - self.snap_index) as usize - 1);
         self.out.push(Output::TruncateLog { from });
         let keep = from - 1;
         self.flushed = self.flushed.min(keep);
@@ -360,7 +416,7 @@ impl Node {
         while self.applied < self.commit {
             self.applied += 1;
             if self.kind == NodeKind::Data {
-                let e = self.log[self.applied as usize - 1].clone();
+                let e = self.entry(self.applied).expect("committed entry is in the log").clone();
                 self.out.push(Output::Apply { entry: e });
             }
         }
@@ -499,7 +555,7 @@ impl Node {
         self.peers = self
             .others()
             .into_iter()
-            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now }))
+            .map(|p| (p, Peer { next, probing: true, paused: false, match_received: 0, match_flushed: 0, last_heard: self.now, snap_sent_at: None }))
             .collect();
         // A no-op in our term lets earlier entries commit (Raft §5.4.2).
         self.local_append(Vec::new());
@@ -557,6 +613,18 @@ impl Node {
             return;
         }
         let start = peer.next.max(1);
+        if start <= self.snap_index {
+            // What it needs was compacted: offer our state instead.
+            let due = peer.snap_sent_at.map_or(true, |t| self.now >= t + self.cfg.heartbeat);
+            if heartbeat || due {
+                let msg = Message::Snapshot { term: self.term, index: self.snap_index, last_term: self.snap_term };
+                self.send(to, msg);
+                if let Some(p) = self.peers.get_mut(&to) {
+                    p.snap_sent_at = Some(self.now);
+                }
+            }
+            return;
+        }
         let prev_index = start - 1;
         let Some(prev_term) = self.term_at(prev_index) else { return };
         let mut end = limit.min(prev_index + self.cfg.max_batch as Index);
@@ -564,7 +632,7 @@ impl Node {
         let unacked: usize = if witness || peer.probing {
             0
         } else {
-            (peer.match_received + 1..start).filter_map(|i| self.log.get(i as usize - 1)).map(Self::payload_len).sum()
+            (peer.match_received.max(self.snap_index) + 1..start).filter_map(|i| self.entry(i)).map(Self::payload_len).sum()
         };
         if unacked >= self.cfg.max_inflight_bytes {
             if !heartbeat {
@@ -576,7 +644,7 @@ impl Node {
         let mut bytes = 0usize;
         let mut i = start;
         while i <= end {
-            let e = &self.log[i as usize - 1];
+            let e = self.entry(i).expect("entry to send is in the log");
             if !entries.is_empty() && bytes + Self::payload_len(e) > self.cfg.max_batch_bytes {
                 break;
             }
@@ -592,6 +660,7 @@ impl Node {
             entries,
             commit: self.commit,
             leader_last: self.last_index(),
+            durable: self.instant_commit,
         };
         self.send(to, msg);
         if let Some(peer) = self.peers.get_mut(&to) {
@@ -642,7 +711,7 @@ impl Node {
 
         let mut i = self.last_index();
         while i > self.commit {
-            if self.log[i as usize - 1].term == self.term && default_ok(i) {
+            if self.term_at(i) == Some(self.term) && default_ok(i) {
                 self.commit = i;
                 break;
             }
@@ -650,7 +719,7 @@ impl Node {
         }
         let mut i = self.commit;
         while i > self.instant_commit {
-            if self.log[i as usize - 1].term == self.term && instant_ok(i) {
+            if self.term_at(i) == Some(self.term) && instant_ok(i) {
                 self.instant_commit = i;
                 break;
             }
@@ -722,7 +791,7 @@ impl Node {
         // A pre-vote changes no terms: that is its whole point.
         let prevote = matches!(msg, Message::PreVote { .. } | Message::PreVoteResp { .. });
         if mterm > self.term && !prevote {
-            let leader = matches!(msg, Message::Append { .. }).then_some(from);
+            let leader = matches!(msg, Message::Append { .. } | Message::Snapshot { .. }).then_some(from);
             self.become_follower(mterm, leader);
         }
         match msg {
@@ -767,9 +836,10 @@ impl Node {
                     }
                 }
             }
-            Message::Append { term, prev_index, prev_term, entries, commit, leader_last } => {
-                self.on_append(from, term, prev_index, prev_term, entries, commit, leader_last)
+            Message::Append { term, prev_index, prev_term, entries, commit, leader_last, durable } => {
+                self.on_append(from, term, prev_index, prev_term, entries, commit, leader_last, durable)
             }
+            Message::Snapshot { term, index, last_term } => self.on_snapshot(from, term, index, last_term),
             Message::AppendResp { term, success, received, flushed, rejected } => {
                 self.on_append_resp(from, term, success, received, flushed, rejected)
             }
@@ -797,7 +867,9 @@ impl Node {
         entries: Vec<Entry>,
         commit: Index,
         leader_last: Index,
+        durable: Index,
     ) {
+        let (mut prev_index, mut prev_term, mut entries) = (prev_index, prev_term, entries);
         if term < self.term {
             let t = self.term;
             let li = self.last_index();
@@ -813,10 +885,23 @@ impl Node {
         }
         self.leader_seen = Some(self.now);
 
+        let rejected = prev_index;
         let fail = |n: &mut Node, hint: Index| {
             let t = n.term;
-            n.send(from, Message::AppendResp { term: t, success: false, received: hint, flushed: 0, rejected: prev_index });
+            n.send(from, Message::AppendResp { term: t, success: false, received: hint, flushed: 0, rejected });
         };
+        if prev_index < self.snap_index {
+            // Everything up to our base is durably committed, so it matches
+            // any Peacekeeper's log: skip it and continue from the base.
+            entries.retain(|e| e.index > self.snap_index);
+            prev_index = self.snap_index;
+            prev_term = self.snap_term;
+            if entries.first().is_some_and(|e| e.index != prev_index + 1) {
+                let li = self.last_index();
+                fail(self, li);
+                return;
+            }
+        }
         if prev_index > self.last_index() {
             let li = self.last_index();
             fail(self, li);
@@ -850,6 +935,7 @@ impl Node {
         // Everything up to prev_index + sent now matches this Peacekeeper's log.
         let to = prev_index + sent;
         self.verified = if self.verified.0 == term { (term, self.verified.1.max(to)) } else { (term, to) };
+        self.durable_known = self.durable_known.max(durable.min(self.verified.1));
         self.commit = self.commit.max(commit.min(self.verified.1));
         self.apply_committed();
 
@@ -867,6 +953,85 @@ impl Node {
         let received = self.verified.1;
         let flushed = self.flushed.min(received);
         self.send(from, Message::AppendResp { term, success: true, received, flushed, rejected: 0 });
+    }
+
+    /// Drop log entries up to `upto` where that is safe: applied here (the
+    /// driver says its state up to `upto` is durable), on our own disk, and
+    /// durably committed so no Peacekeeper can ever ask us to roll it back.
+    fn compact(&mut self, upto: Index) {
+        let done = if self.kind == NodeKind::Data { self.applied } else { self.commit };
+        let c = upto.min(done).min(self.flushed).min(self.durable_index());
+        if c <= self.snap_index {
+            return;
+        }
+        let term = self.term_at(c).expect("compaction point is in the log");
+        self.log.drain(..(c - self.snap_index) as usize);
+        self.snap_index = c;
+        self.snap_term = term;
+        self.out.push(Output::LogBase { index: c, term });
+    }
+
+    fn on_snapshot(&mut self, from: NodeId, term: Term, index: Index, last_term: Term) {
+        if term < self.term {
+            return; // a stale offer; the current Peacekeeper will send its own
+        }
+        assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
+        if self.role != Role::Follower || self.leader_hint != Some(from) {
+            self.become_follower(term, Some(from));
+        } else {
+            self.reset_election_timer();
+        }
+        self.leader_seen = Some(self.now);
+        let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
+        if index <= have {
+            // We already hold it: say how far our log matches.
+            let received = if self.verified.0 == term { self.verified.1.max(index) } else { index }.min(self.last_index());
+            let flushed = self.flushed.min(received);
+            self.send(from, Message::AppendResp { term, success: true, received, flushed, rejected: 0 });
+            return;
+        }
+        if self.kind == NodeKind::Witness {
+            // No data to fetch: the witness only needs the base.
+            self.install_snapshot(index, last_term);
+        } else if self.fetching.map_or(true, |f| f < index) {
+            self.fetching = Some(index);
+            self.out.push(Output::FetchSnapshot { from, index, term: last_term });
+        }
+    }
+
+    /// The state machine now holds everything up to `index` (installed by the
+    /// driver, or a witness moving its base): make it our log base.
+    fn install_snapshot(&mut self, index: Index, term: Term) {
+        let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
+        if index <= self.snap_index || index <= have {
+            return;
+        }
+        // Drop the whole tail, even a matching one: the driver has already
+        // replaced its log by the snapshot, and refetching a few entries is
+        // cheaper than keeping two copies of that decision in step.
+        if self.last_index() > self.snap_index {
+            self.out.push(Output::TruncateLog { from: self.snap_index + 1 });
+        }
+        self.log.clear();
+        self.flushed = index;
+        self.flush_in_flight = None;
+        self.snap_index = index;
+        self.snap_term = term;
+        self.out.push(Output::LogBase { index, term });
+        self.flushed = self.flushed.max(index);
+        self.commit = self.commit.max(index);
+        self.applied = index;
+        self.durable_known = self.durable_known.max(index);
+        if self.verified.0 == self.term {
+            self.verified.1 = self.verified.1.max(index);
+        } else {
+            self.verified = (self.term, index);
+        }
+        if let Some(leader) = self.leader_hint {
+            let (t, received) = (self.term, self.verified.1);
+            let flushed = self.flushed.min(received);
+            self.send(leader, Message::AppendResp { term: t, success: true, received, flushed, rejected: 0 });
+        }
     }
 
     fn on_append_resp(

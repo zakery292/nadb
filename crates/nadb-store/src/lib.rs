@@ -188,6 +188,36 @@ impl<I: Iterator<Item = Rec>> Iterator for Gc<I> {
 
 const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
 
+/// See `Store::view`.
+pub struct View {
+    pub at: Version,
+    mems: Vec<Vec<Rec>>,
+    tables: Vec<Arc<Table>>,
+}
+
+impl View {
+    /// Every live key at the view's version with its value, in key order:
+    /// one streaming merge over all sources.
+    pub fn rows(self) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        let at = self.at;
+        let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
+        for m in self.mems {
+            srcs.push(Box::new(m.into_iter()));
+        }
+        for t in &self.tables {
+            srcs.push(Box::new(t.iter()));
+        }
+        let mut decided: Option<Vec<u8>> = None;
+        Merge::new(srcs).filter_map(move |r| {
+            if r.ver > at || decided.as_deref() == Some(&r.key[..]) {
+                return None;
+            }
+            decided = Some(r.key.clone());
+            r.val.map(|v| (r.key, v))
+        })
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     opts: Options,
@@ -207,6 +237,15 @@ pub struct Store {
     /// MANIFEST versions: each new one gets the next number; the newest written wins.
     manifest_seq: u64,
     manifest_written: Arc<Mutex<u64>>,
+    /// (MANIFEST seq, checkpoint it records), for versions not known durable yet.
+    manifest_ckpts: Vec<(u64, Version)>,
+    /// Checkpoint of the newest MANIFEST known to be durable.
+    durable_ckpt: Version,
+    /// Versions a reader needs kept (a snapshot being sent): the GC horizon
+    /// does not pass the lowest. Count per version.
+    pins: BTreeMap<Version, usize>,
+    /// Freeze the memtable on the next schedule whatever its size.
+    force_flush: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +282,10 @@ impl Store {
             pending: Vec::new(),
             manifest_seq: 0,
             manifest_written: Arc::new(Mutex::new(0)),
+            manifest_ckpts: Vec::new(),
+            durable_ckpt: 0,
+            pins: BTreeMap::new(),
+            force_flush: false,
         };
         let mut named = Vec::new();
         match fs::read(dir.join("MANIFEST")) {
@@ -272,6 +315,7 @@ impl Store {
             }
         }
         s.applied = s.checkpoint;
+        s.durable_ckpt = s.checkpoint;
         Ok(s)
     }
 
@@ -291,13 +335,17 @@ impl Store {
     /// Write the MANIFEST now (open and rollback: rare, and must be durable before returning).
     fn write_manifest(&mut self) -> io::Result<()> {
         self.manifest_seq += 1;
-        install_manifest(&self.dir, self.manifest_seq, &self.manifest_bytes(), &[], &self.manifest_written)
+        install_manifest(&self.dir, self.manifest_seq, &self.manifest_bytes(), &[], &self.manifest_written)?;
+        self.manifest_ckpts.clear();
+        self.durable_ckpt = self.checkpoint;
+        Ok(())
     }
 
     /// Queue a MANIFEST write as a background job; `delete` are table files
     /// to remove once it (or a newer one) is durable.
     fn queue_manifest(&mut self, delete: Vec<u64>) {
         self.manifest_seq += 1;
+        self.manifest_ckpts.push((self.manifest_seq, self.checkpoint));
         self.pending.push(Job::Manifest { seq: self.manifest_seq, bytes: self.manifest_bytes(), delete, written: self.manifest_written.clone() });
     }
 
@@ -313,6 +361,32 @@ impl Store {
         self.checkpoint
     }
     /// Reads below this version may miss collected history.
+    /// Highest log index whose state is durable in table files *and* named by
+    /// a durable MANIFEST: the log up to here may be dropped.
+    pub fn durable_checkpoint(&self) -> Version {
+        self.durable_ckpt
+    }
+    /// Keep every version at or above `at` readable until `unpin`.
+    pub fn pin(&mut self, at: Version) -> Result<(), TooOld> {
+        if at < self.horizon {
+            return Err(TooOld { horizon: self.horizon });
+        }
+        *self.pins.entry(at).or_default() += 1;
+        Ok(())
+    }
+    pub fn unpin(&mut self, at: Version) {
+        if let Some(n) = self.pins.get_mut(&at) {
+            *n -= 1;
+            if *n == 0 {
+                self.pins.remove(&at);
+            }
+        }
+    }
+    /// Background jobs handed out and not yet finished (a store must be idle
+    /// before its directory is replaced).
+    pub fn busy(&self) -> bool {
+        self.flushing || self.compacting || !self.manifest_ckpts.is_empty() || !self.pending.is_empty()
+    }
     pub fn horizon(&self) -> Version {
         self.horizon
     }
@@ -349,8 +423,32 @@ impl Store {
         self.schedule();
     }
 
+    /// Load one row of a snapshot taken at `at` into an empty store (a node
+    /// catching up from a Peacekeeper's state). Call `finish_load` at the end.
+    pub fn load(&mut self, key: Vec<u8>, at: Version, val: Vec<u8>) {
+        assert!(self.applied == 0 && at > 0, "nadb-store: load into a store that is in use");
+        self.write(key, at, Some(val));
+        self.schedule();
+    }
+
+    /// Every snapshot row is loaded: make the store durable at `at`
+    /// (tables plus MANIFEST, on this thread).
+    pub fn finish_load(&mut self, at: Version) -> io::Result<()> {
+        self.applied = at;
+        self.force_flush = true;
+        self.schedule();
+        self.run_jobs_now()?;
+        if self.checkpoint != at {
+            // Nothing was in memory (an empty state): record the checkpoint anyway.
+            self.checkpoint = at;
+            self.write_manifest()?;
+        }
+        Ok(())
+    }
+
     fn schedule(&mut self) {
-        if !self.flushing && self.imm.is_none() && self.mem_bytes >= self.opts.mem_limit {
+        if !self.flushing && self.imm.is_none() && (self.mem_bytes >= self.opts.mem_limit || (self.force_flush && !self.mem.is_empty())) {
+            self.force_flush = false;
             let data = Arc::new(std::mem::take(&mut self.mem));
             self.mem_bytes = 0;
             self.imm = Some(data.clone());
@@ -377,7 +475,11 @@ impl Store {
                 self.compacting = true;
                 let id = self.next_file;
                 self.next_file += 1;
-                let horizon = self.applied.saturating_sub(self.opts.history).max(self.horizon);
+                let mut horizon = self.applied.saturating_sub(self.opts.history);
+                if let Some((&low, _)) = self.pins.first_key_value() {
+                    horizon = horizon.min(low);
+                }
+                let horizon = horizon.max(self.horizon);
                 let bottom = k == self.tables.len();
                 self.pending.push(Job::Compact { gen: self.gen, id, inputs: self.tables[..k].to_vec(), horizon, bottom });
             }
@@ -423,7 +525,16 @@ impl Store {
                 self.horizon = self.horizon.max(horizon);
                 self.queue_manifest(input_ids);
             }
-            Done::Manifest { result } => result?,
+            Done::Manifest { result } => {
+                result?;
+                let w = *self.manifest_written.lock().unwrap_or_else(|p| p.into_inner());
+                for (seq, ck) in &self.manifest_ckpts {
+                    if *seq <= w {
+                        self.durable_ckpt = self.durable_ckpt.max(*ck);
+                    }
+                }
+                self.manifest_ckpts.retain(|(seq, _)| *seq > w);
+            }
         }
         self.schedule();
         Ok(())
@@ -484,6 +595,24 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// A frozen copy of the state at `at` that another thread can read while
+    /// this store moves on: the memtables are copied (they are small), the
+    /// tables shared. A table file deleted by a later compaction stays
+    /// readable through the handle the view holds.
+    pub fn view(&self, at: Version) -> Result<View, TooOld> {
+        if at < self.horizon || at > self.applied {
+            return Err(TooOld { horizon: self.horizon });
+        }
+        let copy = |m: &Mem| -> Vec<Rec> {
+            m.iter().filter(|((_, Reverse(v)), _)| *v <= at).map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() }).collect()
+        };
+        let mut mems = vec![copy(&self.mem)];
+        if let Some(imm) = &self.imm {
+            mems.push(copy(imm));
+        }
+        Ok(View { at, mems, tables: self.tables.clone() })
     }
 
     /// Forget every version above `to` (doc 02: failures beyond the durability

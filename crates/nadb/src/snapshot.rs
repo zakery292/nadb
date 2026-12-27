@@ -1,0 +1,282 @@
+//! Snapshot transfer: a node whose log is behind a Peacekeeper's log base
+//! copies the Peacekeeper's state instead of its log.
+//!
+//! On the client port, the line `SNAPSHOT` answers with a stream of frames
+//! (`codec::write_frame`), all at one durably committed version `at`:
+//! - header `[0][at u64][term u64]` (term of the entry at `at`)
+//! - pages `[1][n u32]` then n times `[klen u32][key][vlen u32][value]`
+//! - end `[2][rows u64][sum u64]`, sum = wrapping sum of fnv64 over each page body
+//! - or `[3][message]` if the sender cannot go on.
+//!
+//! The receiver loads it into `store.incoming` beside the live store, makes it
+//! durable, then writes a marker `SNAPSHOT` (at, term). Installing is then: log
+//! base := (at, term) durably (the commit point), swap the directories. On
+//! start-up `settle` finishes a swap whose base was written, or throws an
+//! unfinished copy away.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nadb_core::{Index, Term};
+use nadb_store::{Options, Store};
+
+use crate::codec::{fnv64, read_frame};
+
+pub const PAGE_ROWS: usize = 4_096;
+
+pub fn header(at: Index, term: Term) -> Vec<u8> {
+    let mut b = vec![0u8];
+    b.extend_from_slice(&at.to_le_bytes());
+    b.extend_from_slice(&term.to_le_bytes());
+    b
+}
+
+pub fn page(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut b = vec![1u8];
+    b.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (k, v) in rows {
+        b.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        b.extend_from_slice(k);
+        b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        b.extend_from_slice(v);
+    }
+    b
+}
+
+pub fn end(rows: u64, sum: u64) -> Vec<u8> {
+    let mut b = vec![2u8];
+    b.extend_from_slice(&rows.to_le_bytes());
+    b.extend_from_slice(&sum.to_le_bytes());
+    b
+}
+
+pub fn error(msg: &str) -> Vec<u8> {
+    let mut b = vec![3u8];
+    b.extend_from_slice(msg.as_bytes());
+    b
+}
+
+/// Send a whole snapshot from `view` (on its own thread; blocks on the
+/// connection). Returns the rows sent, or Err if the receiver went away.
+pub fn send(view: nadb_store::View, term: Term, tx: &std::sync::mpsc::SyncSender<Vec<u8>>) -> Result<u64, ()> {
+    tx.send(header(view.at, term)).map_err(|_| ())?;
+    let (mut rows, mut sum) = (0u64, 0u64);
+    let mut buf: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(PAGE_ROWS);
+    let flush = |buf: &mut Vec<(Vec<u8>, Vec<u8>)>, rows: &mut u64, sum: &mut u64| -> Result<(), ()> {
+        let p = page(buf);
+        *sum = sum.wrapping_add(page_sum(&p));
+        *rows += buf.len() as u64;
+        buf.clear();
+        tx.send(p).map_err(|_| ())
+    };
+    for row in view.rows() {
+        buf.push(row);
+        if buf.len() == PAGE_ROWS {
+            flush(&mut buf, &mut rows, &mut sum)?;
+        }
+    }
+    if !buf.is_empty() {
+        flush(&mut buf, &mut rows, &mut sum)?;
+    }
+    tx.send(end(rows, sum)).map_err(|_| ())?;
+    Ok(rows)
+}
+
+pub fn page_sum(page: &[u8]) -> u64 {
+    fnv64(&page[1..])
+}
+
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.to_string())
+}
+
+fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
+    if b.len() < n {
+        return Err(bad("snapshot page is short"));
+    }
+    let (h, t) = b.split_at(n);
+    *b = t;
+    Ok(h)
+}
+
+fn u32_of(b: &mut &[u8]) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
+}
+
+fn u64_of(b: &mut &[u8]) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(take(b, 8)?.try_into().unwrap()))
+}
+
+pub fn incoming_dir(dir: &Path) -> PathBuf {
+    dir.join("store.incoming")
+}
+
+fn marker_path(dir: &Path) -> PathBuf {
+    incoming_dir(dir).join("SNAPSHOT")
+}
+
+fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&at.to_le_bytes());
+    b.extend_from_slice(&term.to_le_bytes());
+    let sum = fnv64(&b);
+    b.extend_from_slice(&sum.to_le_bytes());
+    let mut f = File::create(marker_path(dir))?;
+    f.write_all(&b)?;
+    f.sync_all()?;
+    File::open(incoming_dir(dir))?.sync_all()
+}
+
+fn read_marker(dir: &Path) -> Option<(Index, Term)> {
+    let b = fs::read(marker_path(dir)).ok()?;
+    if b.len() != 24 || fnv64(&b[..16]) != u64::from_le_bytes(b[16..24].try_into().unwrap()) {
+        return None;
+    }
+    Some((u64::from_le_bytes(b[0..8].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap())))
+}
+
+/// Replace `store` by `store.incoming` (whose marker names `at`).
+pub fn swap(dir: &Path) -> io::Result<()> {
+    let live = dir.join("store");
+    let old = dir.join("store.old");
+    let _ = fs::remove_dir_all(&old);
+    if live.exists() {
+        fs::rename(&live, &old)?;
+    }
+    fs::rename(incoming_dir(dir), &live)?;
+    let _ = fs::remove_file(live.join("SNAPSHOT"));
+    File::open(dir)?.sync_all()?;
+    // Deleting a big store takes a while: not on the caller's thread.
+    std::thread::spawn(move || {
+        let _ = fs::remove_dir_all(&old);
+    });
+    Ok(())
+}
+
+/// Start-up: finish an install whose log base was written, or drop a copy
+/// that never got that far.
+pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
+    let _ = fs::remove_dir_all(dir.join("store.old"));
+    if !incoming_dir(dir).exists() {
+        return Ok(());
+    }
+    match read_marker(dir) {
+        Some((at, _)) if at == base.0 => {
+            eprintln!("nadb: finishing the install of a snapshot at index {}", at);
+            swap(dir)
+        }
+        _ => {
+            eprintln!("nadb: dropping an unfinished snapshot copy");
+            fs::remove_dir_all(incoming_dir(dir))
+        }
+    }
+}
+
+/// Copy the state of the node at `addr` (its client port) into
+/// `store.incoming`, durably, and mark it. Runs on its own thread.
+pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
+    let inc = incoming_dir(dir);
+    let _ = fs::remove_dir_all(&inc);
+    let sa = addr.to_socket_addrs()?.next().ok_or_else(|| bad("no address"))?;
+    let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut w = BufWriter::new(stream.try_clone()?);
+    w.write_all(b"SNAPSHOT\n")?;
+    w.flush()?;
+    let mut r = BufReader::with_capacity(1 << 20, stream);
+    let h = read_frame(&mut r)?;
+    let mut hb: &[u8] = &h;
+    match take(&mut hb, 1)?[0] {
+        0 => {}
+        3 => return Err(bad(&format!("sender refused: {}", String::from_utf8_lossy(&h[1..])))),
+        _ => return Err(bad("snapshot stream has no header")),
+    }
+    let at = u64_of(&mut hb)?;
+    let term = u64_of(&mut hb)?;
+    let mut store = Store::open(&inc, Options::default())?;
+    let (mut rows, mut sum) = (0u64, 0u64);
+    loop {
+        let f = read_frame(&mut r)?;
+        let mut b: &[u8] = &f;
+        match take(&mut b, 1)?[0] {
+            1 => {
+                sum = sum.wrapping_add(page_sum(&f));
+                let n = u32_of(&mut b)?;
+                for _ in 0..n {
+                    let kl = u32_of(&mut b)? as usize;
+                    let k = take(&mut b, kl)?.to_vec();
+                    let vl = u32_of(&mut b)? as usize;
+                    let v = take(&mut b, vl)?.to_vec();
+                    store.load(k, at, v);
+                }
+                rows += n as u64;
+                store.run_jobs_now()?;
+            }
+            2 => {
+                let (n, s) = (u64_of(&mut b)?, u64_of(&mut b)?);
+                if n != rows || s != sum {
+                    return Err(bad(&format!("snapshot check failed: {} rows (sender {}), sum {:x} (sender {:x})", rows, n, sum, s)));
+                }
+                break;
+            }
+            3 => return Err(bad(&format!("sender stopped: {}", String::from_utf8_lossy(&f[1..])))),
+            _ => return Err(bad("unknown snapshot frame")),
+        }
+    }
+    store.finish_load(at)?;
+    drop(store);
+    write_marker(dir, at, term)?;
+    eprintln!("nadb: copied a snapshot at index {} ({} rows) from {}", at, rows, addr);
+    Ok((at, term))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_and_settle() {
+        let d = std::env::temp_dir().join(format!("nadb-snapmod-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("store")).unwrap();
+        fs::write(d.join("store").join("old-file"), b"x").unwrap();
+        // An unmarked copy is dropped.
+        fs::create_dir_all(incoming_dir(&d)).unwrap();
+        settle(&d, (5, 1)).unwrap();
+        assert!(!incoming_dir(&d).exists());
+        assert!(d.join("store").join("old-file").exists());
+        // A marked copy whose base was not written is dropped too.
+        fs::create_dir_all(incoming_dir(&d)).unwrap();
+        write_marker(&d, 9, 2).unwrap();
+        settle(&d, (5, 1)).unwrap();
+        assert!(!incoming_dir(&d).exists());
+        // Marked and the base names it: the swap is finished.
+        fs::create_dir_all(incoming_dir(&d)).unwrap();
+        fs::write(incoming_dir(&d).join("new-file"), b"y").unwrap();
+        write_marker(&d, 9, 2).unwrap();
+        settle(&d, (9, 2)).unwrap();
+        assert!(d.join("store").join("new-file").exists());
+        assert!(!d.join("store").join("old-file").exists());
+        assert!(!incoming_dir(&d).exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn page_round_trip() {
+        let rows = vec![(b"a".to_vec(), b"one".to_vec()), (vec![0, 255], vec![])];
+        let p = page(&rows);
+        let mut b: &[u8] = &p[1..];
+        assert_eq!(u32_of(&mut b).unwrap(), 2);
+        let kl = u32_of(&mut b).unwrap() as usize;
+        assert_eq!(take(&mut b, kl).unwrap(), b"a");
+        let vl = u32_of(&mut b).unwrap() as usize;
+        assert_eq!(take(&mut b, vl).unwrap(), b"one");
+        let kl = u32_of(&mut b).unwrap() as usize;
+        assert_eq!(take(&mut b, kl).unwrap(), &[0, 255]);
+        assert_eq!(u32_of(&mut b).unwrap(), 0);
+        assert!(b.is_empty());
+    }
+}

@@ -84,6 +84,8 @@ fn main() {
                 t.overwritten_default += r.stats.overwritten_default;
                 t.overwritten_fast += r.stats.overwritten_fast;
                 t.events += r.stats.events;
+                t.compactions += r.stats.compactions;
+                t.snapshots += r.stats.snapshots;
                 t.max_term = t.max_term.max(r.stats.max_term);
                 drop(t);
                 if !r.ok() {
@@ -103,9 +105,9 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.events
     );
     for (s, v) in f.iter().take(10) {
         println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());

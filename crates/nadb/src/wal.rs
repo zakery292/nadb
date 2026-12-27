@@ -1,108 +1,376 @@
-//! Write-ahead log on a real disk, plus the hard state file.
+//! Write-ahead log on a real disk, plus the hard state and log base files.
 //!
-//! Log file: a sequence of records `[u32 len][entry bytes][u64 fnv64(entry bytes)]`.
-//! On open, records are read until the first short or bad one (a torn write
-//! from a crash); the file is cut back to that point. Truncating a conflicting
-//! tail cuts the file at that entry's offset.
+//! The log is a directory of segment files `wal/seg-<first index>`, each a
+//! sequence of records `[u32 len][entry bytes][u64 fnv64(entry bytes)]`. A new
+//! segment starts once the current one passes `SEGMENT_BYTES`. On open,
+//! records are read until the first short or bad one (a torn write from a
+//! crash); the log is cut back to that point. Truncating a conflicting tail
+//! cuts the segment holding that entry and removes later ones.
 //!
-//! Hard state (term, vote) is small and written synchronously: temp file,
-//! fsync, rename, fsync the directory.
+//! Log compaction: entries up to the *log base* (index, term) live in the
+//! storage engine instead. The base is kept in its own small file, written
+//! before any segment is removed, so a crash leaves either the old base with
+//! its entries still on disk or the new one. Segments wholly at or below the
+//! base are deleted; entries at or below it in the first kept segment are
+//! skipped on open. A log from before segments (one file `log`) is adopted as
+//! the first segment.
+//!
+//! Hard state (term, vote) and the log base are small and written
+//! synchronously, each to two alternating slots (see below).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use nadb_core::{Entry, HardState, Index};
+use nadb_core::{Entry, HardState, Index, Term};
 
 use crate::codec::{fnv64, Dec, Enc};
 
-pub struct Wal {
-    file: BufWriter<File>,
-    /// Byte offset where each entry's record starts (offsets[i] is index i+1).
+/// Start a new segment past this size.
+pub const SEGMENT_BYTES: u64 = 64 << 20;
+
+struct Segment {
+    first: Index,
+    path: PathBuf,
+    /// Byte offset of each entry's record: offsets[i] is index first + i.
     offsets: Vec<u64>,
     end: u64,
 }
 
+impl Segment {
+    fn last(&self) -> Index {
+        self.first + self.offsets.len() as Index - 1 // first - 1 when empty
+    }
+}
+
+pub struct Wal {
+    dir: PathBuf,
+    segs: Vec<Segment>,
+    /// The last segment, open for appends.
+    file: BufWriter<File>,
+    base: (Index, Term),
+    /// Older segments written since the last sync (a roll happened).
+    unsynced: Vec<File>,
+    dir_dirty: bool,
+    seg_limit: u64,
+}
+
+fn seg_path(wdir: &Path, first: Index) -> PathBuf {
+    wdir.join(format!("seg-{:020}", first))
+}
+
+/// Read one segment's records; returns the entries and their offsets, and
+/// the byte length that held good records.
+fn read_segment(buf: &[u8], first: Index) -> (Vec<Entry>, Vec<u64>, usize) {
+    let mut entries = Vec::new();
+    let mut offsets = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= buf.len() {
+        let n = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        let start = pos + 4;
+        if start + n + 8 > buf.len() {
+            break; // torn at the end
+        }
+        let body = &buf[start..start + n];
+        let sum = u64::from_le_bytes(buf[start + n..start + n + 8].try_into().unwrap());
+        if fnv64(body) != sum {
+            break;
+        }
+        let e = match Dec::new(body).entry() {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        if e.index != first + entries.len() as Index {
+            break;
+        }
+        offsets.push(pos as u64);
+        entries.push(e);
+        pos = start + n + 8;
+    }
+    (entries, offsets, pos)
+}
+
 impl Wal {
-    /// Open or create the log in `dir`; returns the log and the entries that survived.
-    pub fn open(dir: &Path) -> io::Result<(Wal, Vec<Entry>)> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join("log");
-        let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        let mut entries = Vec::new();
-        let mut offsets = Vec::new();
-        let mut pos = 0usize;
-        while pos + 4 <= buf.len() {
-            let n = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-            let start = pos + 4;
-            if start + n + 8 > buf.len() {
-                break; // torn at the end
-            }
-            let body = &buf[start..start + n];
-            let sum = u64::from_le_bytes(buf[start + n..start + n + 8].try_into().unwrap());
-            if fnv64(body) != sum {
-                break;
-            }
-            let e = match Dec::new(body).entry() {
-                Ok(e) => e,
-                Err(_) => break,
-            };
-            if e.index != entries.len() as Index + 1 {
-                break;
-            }
-            offsets.push(pos as u64);
-            entries.push(e);
-            pos = start + n + 8;
+    /// Open or create the log in `dir`; returns the log, its base, and the
+    /// entries after the base that survived.
+    pub fn open(dir: &Path) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+        Self::open_with(dir, SEGMENT_BYTES)
+    }
+
+    pub fn open_with(dir: &Path, seg_limit: u64) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
+        let wdir = dir.join("wal");
+        fs::create_dir_all(&wdir)?;
+        let legacy = dir.join("log");
+        if legacy.exists() {
+            fs::rename(&legacy, seg_path(&wdir, 1))?;
+            File::open(&wdir)?.sync_all()?;
+            File::open(dir)?.sync_all()?;
         }
-        if pos < buf.len() {
-            eprintln!("nadb: log had {} bytes of torn or corrupt tail; cut back to {} entries", buf.len() - pos, entries.len());
-            f.set_len(pos as u64)?;
-            f.sync_data()?;
+        let base = load_base(dir)?.unwrap_or((0, 0));
+        let mut firsts: Vec<Index> = Vec::new();
+        for ent in fs::read_dir(&wdir)? {
+            let name = ent?.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name.strip_prefix("seg-").and_then(|n| n.parse::<Index>().ok()) {
+                firsts.push(n);
+            }
         }
-        f.seek(SeekFrom::Start(pos as u64))?;
-        Ok((Wal { file: BufWriter::with_capacity(1 << 20, f), offsets, end: pos as u64 }, entries))
+        firsts.sort_unstable();
+        let mut segs: Vec<Segment> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut expect = base.0 + 1; // next index the log must continue with
+        let mut cut = false;
+        for (i, &first) in firsts.iter().enumerate() {
+            let path = seg_path(&wdir, first);
+            let below_base = firsts.get(i + 1).is_some_and(|&nf| nf <= base.0 + 1);
+            if cut || below_base {
+                // After a cut, or every entry in it is at or below the base.
+                fs::remove_file(&path)?;
+                continue;
+            }
+            if first > expect {
+                // A gap: nothing from here on can be used.
+                eprintln!("nadb: log segment {} starts after index {}; dropping it and later ones", first, expect - 1);
+                fs::remove_file(&path)?;
+                cut = true;
+                continue;
+            }
+            let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            let (es, offs, good) = read_segment(&buf, first);
+            if good < buf.len() {
+                eprintln!("nadb: log segment {} had {} bytes of torn or corrupt tail; cut back", first, buf.len() - good);
+                f.set_len(good as u64)?;
+                f.sync_data()?;
+                cut = true;
+            }
+            for e in es {
+                if e.index == expect {
+                    entries.push(e);
+                    expect += 1;
+                }
+            }
+            segs.push(Segment { first, path, offsets: offs, end: good as u64 });
+        }
+        // Drop leading segments that hold nothing above the base.
+        while segs.len() > 1 && segs[0].last() <= base.0 {
+            fs::remove_file(&segs[0].path)?;
+            segs.remove(0);
+        }
+        if segs.is_empty() || segs.last().unwrap().last() < base.0 {
+            // No segment continues the log after the base: start one there.
+            for s in segs.drain(..) {
+                fs::remove_file(&s.path)?;
+            }
+            let path = seg_path(&wdir, base.0 + 1);
+            File::create(&path)?;
+            File::open(&wdir)?.sync_all()?;
+            segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
+            entries.clear();
+        }
+        let active = segs.last().unwrap();
+        let mut f = OpenOptions::new().read(true).write(true).open(&active.path)?;
+        f.seek(SeekFrom::Start(active.end))?;
+        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit };
+        debug_assert_eq!(w.last_index(), base.0 + entries.len() as Index);
+        Ok((w, base, entries))
+    }
+
+    fn wdir(&self) -> PathBuf {
+        self.dir.join("wal")
+    }
+
+    pub fn last_index(&self) -> Index {
+        self.segs.last().unwrap().last()
+    }
+
+    fn roll(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        let first = self.last_index() + 1;
+        let path = seg_path(&self.wdir(), first);
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+        let old = std::mem::replace(&mut self.file, BufWriter::with_capacity(1 << 20, f));
+        self.unsynced.push(old.into_inner().map_err(|e| e.into_error())?);
+        self.segs.push(Segment { first, path, offsets: Vec::new(), end: 0 });
+        self.dir_dirty = true;
+        Ok(())
     }
 
     pub fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         for e in entries {
-            let expected = self.offsets.len() as Index + 1;
-            if e.index < expected {
+            if e.index <= self.base.0 {
+                continue; // already in the engine's state
+            }
+            if e.index <= self.last_index() {
                 self.truncate(e.index)?;
             }
-            assert_eq!(e.index, self.offsets.len() as Index + 1, "log append with a gap");
+            assert_eq!(e.index, self.last_index() + 1, "log append with a gap");
+            if self.segs.last().unwrap().end >= self.seg_limit {
+                self.roll()?;
+            }
             let mut enc = Enc::new();
             enc.entry(e);
             let body = enc.0;
-            self.offsets.push(self.end);
+            let seg = self.segs.last_mut().unwrap();
+            seg.offsets.push(seg.end);
             self.file.write_all(&(body.len() as u32).to_le_bytes())?;
             self.file.write_all(&body)?;
             self.file.write_all(&fnv64(&body).to_le_bytes())?;
-            self.end += 4 + body.len() as u64 + 8;
+            seg.end += 4 + body.len() as u64 + 8;
         }
         Ok(())
     }
 
     pub fn truncate(&mut self, from: Index) -> io::Result<()> {
-        if from == 0 || from as usize > self.offsets.len() {
+        let from = from.max(self.base.0 + 1);
+        if from > self.last_index() {
             return Ok(());
         }
         self.file.flush()?;
-        let cut = self.offsets[from as usize - 1];
-        self.offsets.truncate(from as usize - 1);
-        let f = self.file.get_mut();
+        // Remove whole segments after the one holding `from`.
+        while self.segs.len() > 1 && self.segs.last().unwrap().first > from {
+            let s = self.segs.pop().unwrap();
+            fs::remove_file(&s.path)?;
+            self.dir_dirty = true;
+        }
+        let seg = self.segs.last_mut().unwrap();
+        let cut = if from >= seg.first { seg.offsets[(from - seg.first) as usize] } else { 0 };
+        seg.offsets.truncate((from.max(seg.first) - seg.first) as usize);
+        seg.end = cut;
+        let f = OpenOptions::new().read(true).write(true).open(&seg.path)?;
         f.set_len(cut)?;
+        let mut f = f;
         f.seek(SeekFrom::Start(cut))?;
-        self.end = cut;
+        self.file = BufWriter::with_capacity(1 << 20, f);
+        self.unsynced.clear(); // removed or rewritten; the active file is synced below when asked
         Ok(())
+    }
+
+    /// Entries up to `base` are now in the engine's durable state: record the
+    /// new base durably, then delete segments that hold nothing above it.
+    /// A base past the log's end empties it (a snapshot was installed).
+    pub fn set_base(&mut self, base: (Index, Term)) -> io::Result<()> {
+        if base.0 <= self.base.0 {
+            return Ok(());
+        }
+        if base.0 > self.last_index() {
+            // Past the log's end (a snapshot): make it empty first, so that a
+            // crash after the base write cannot find stale entries past it.
+            self.truncate(self.base.0 + 1)?;
+            self.sync()?;
+        }
+        let past_end = base.0 > self.last_index();
+        save_base(&self.dir, base)?;
+        self.base = base;
+        if past_end {
+            // Start the active segment right after the base.
+            self.file.flush()?;
+            for s in self.segs.drain(..) {
+                fs::remove_file(&s.path)?;
+            }
+            let path = seg_path(&self.wdir(), base.0 + 1);
+            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+            self.file = BufWriter::with_capacity(1 << 20, f);
+            self.segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
+            self.unsynced.clear();
+            File::open(self.wdir())?.sync_all()?;
+            return Ok(());
+        }
+        while self.segs.len() > 1 && self.segs[0].last() <= base.0 {
+            let s = self.segs.remove(0);
+            fs::remove_file(&s.path)?;
+        }
+        Ok(())
+    }
+
+    /// A snapshot at `base` replaced the engine's state: drop the whole log
+    /// (it may conflict with the snapshot) and record the base. When this
+    /// returns, a restart finds the base and an empty log.
+    pub fn install_base(&mut self, base: (Index, Term)) -> io::Result<()> {
+        assert!(base.0 > self.base.0, "snapshot {} not past the log base {}", base.0, self.base.0);
+        self.truncate(self.base.0 + 1)?;
+        self.set_base(base)
     }
 
     /// Make everything written so far durable.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        self.file.get_ref().sync_data()
+        for f in self.unsynced.drain(..) {
+            f.sync_data()?;
+        }
+        self.file.get_ref().sync_data()?;
+        if self.dir_dirty {
+            File::open(self.wdir())?.sync_all()?;
+            self.dir_dirty = false;
+        }
+        Ok(())
     }
+}
+
+// ------------------------------------------------------------ log base file
+
+// Same two-slot scheme as the hard state: counter u64, index u64, term u64,
+// fnv64 of the 24 bytes before it.
+const BASE_LEN: usize = 32;
+
+fn base_path(dir: &Path) -> PathBuf {
+    dir.join("logbase")
+}
+
+fn decode_base(b: &[u8]) -> Option<(u64, (Index, Term))> {
+    if b.len() < BASE_LEN || fnv64(&b[..24]) != u64::from_le_bytes(b[24..32].try_into().unwrap()) {
+        return None;
+    }
+    let c = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    Some((c, (u64::from_le_bytes(b[8..16].try_into().unwrap()), u64::from_le_bytes(b[16..24].try_into().unwrap()))))
+}
+
+fn load_base_slots(dir: &Path) -> io::Result<Option<(u64, (Index, Term))>> {
+    let buf = match fs::read(base_path(dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let a = decode_base(&buf[..buf.len().min(SLOT as usize)]);
+    let b = buf.get(SLOT as usize..).and_then(decode_base);
+    match (a, b) {
+        (None, None) => Err(io::Error::new(io::ErrorKind::InvalidData, "log base file is corrupt (both slots)")),
+        (Some(x), None) | (None, Some(x)) => Ok(Some(x)),
+        (Some(x), Some(y)) => Ok(Some(if x.0 >= y.0 { x } else { y })),
+    }
+}
+
+pub fn load_base(dir: &Path) -> io::Result<Option<(Index, Term)>> {
+    Ok(load_base_slots(dir)?.map(|(_, b)| b))
+}
+
+pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let prev = load_base_slots(dir)?;
+    let counter = prev.as_ref().map_or(1, |(c, _)| c + 1);
+    let mut b = Vec::with_capacity(BASE_LEN);
+    b.extend_from_slice(&counter.to_le_bytes());
+    b.extend_from_slice(&base.0.to_le_bytes());
+    b.extend_from_slice(&base.1.to_le_bytes());
+    let sum = fnv64(&b);
+    b.extend_from_slice(&sum.to_le_bytes());
+    let p = base_path(dir);
+    if prev.is_none() || fs::metadata(&p).map(|m| m.len() != 2 * SLOT).unwrap_or(true) {
+        let mut whole = vec![0u8; 2 * SLOT as usize];
+        let at = ((counter % 2) * SLOT) as usize;
+        whole[at..at + BASE_LEN].copy_from_slice(&b);
+        let tmp = dir.join("logbase.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&whole)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &p)?;
+        return File::open(dir)?.sync_all();
+    }
+    let f = fs::OpenOptions::new().write(true).open(&p)?;
+    f.write_all_at(&b, (counter % 2) * SLOT)?;
+    f.sync_data()
 }
 
 fn hard_state_path(dir: &Path) -> PathBuf {
@@ -198,11 +466,22 @@ mod tests {
         d
     }
 
+    fn es(from: Index, to: Index, term: Term) -> Vec<Entry> {
+        (from..=to).map(|i| Entry::new(term, i, vec![i as u8; 100])).collect()
+    }
+
+    fn segs(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d.join("wal")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn append_reopen_truncate() {
         let d = tmpdir("wal");
         {
-            let (mut w, es) = Wal::open(&d).unwrap();
+            let (mut w, base, es) = Wal::open(&d).unwrap();
+            assert_eq!(base, (0, 0));
             assert!(es.is_empty());
             let es: Vec<Entry> = (1..=5).map(|i| Entry::new(1, i, format!("v{}", i).into_bytes())).collect();
             w.append(&es).unwrap();
@@ -210,7 +489,7 @@ mod tests {
             w.append(&[Entry::new(2, 4, b"new".to_vec())]).unwrap();
             w.sync().unwrap();
         }
-        let (_, es) = Wal::open(&d).unwrap();
+        let (_, _, es) = Wal::open(&d).unwrap();
         assert_eq!(es.len(), 4);
         assert_eq!(es[3].term, 2);
         assert_eq!(es[3].payload.as_deref(), Some(&b"new"[..]));
@@ -221,22 +500,182 @@ mod tests {
     fn torn_tail_is_cut() {
         let d = tmpdir("torn");
         {
-            let (mut w, _) = Wal::open(&d).unwrap();
-            let es: Vec<Entry> = (1..=3).map(|i| Entry::new(1, i, vec![i as u8; 100])).collect();
-            w.append(&es).unwrap();
+            let (mut w, _, _) = Wal::open(&d).unwrap();
+            w.append(&es(1, 3, 1)).unwrap();
             w.sync().unwrap();
         }
         // Chop the last record in half, as a crash mid-write would.
-        let p = d.join("log");
+        let p = d.join("wal").join(&segs(&d)[0]);
         let len = fs::metadata(&p).unwrap().len();
         OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 50).unwrap();
-        let (mut w, es) = Wal::open(&d).unwrap();
-        assert_eq!(es.len(), 2);
+        let (mut w, _, got) = Wal::open(&d).unwrap();
+        assert_eq!(got.len(), 2);
         w.append(&[Entry::new(1, 3, b"again".to_vec())]).unwrap();
         w.sync().unwrap();
         drop(w);
-        let (_, es) = Wal::open(&d).unwrap();
-        assert_eq!(es.len(), 3);
+        let (_, _, got) = Wal::open(&d).unwrap();
+        assert_eq!(got.len(), 3);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn segments_roll_truncate_across_and_reopen() {
+        let d = tmpdir("roll");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.append(&es(1, 50, 1)).unwrap();
+            w.sync().unwrap();
+            assert!(segs(&d).len() >= 5, "expected several segments, got {:?}", segs(&d));
+            // Cut back into an earlier segment: later ones go.
+            w.truncate(13).unwrap();
+            assert_eq!(w.last_index(), 12);
+            w.append(&es(13, 20, 2)).unwrap();
+            w.sync().unwrap();
+        }
+        let (w, _, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert_eq!(got.len(), 20);
+        assert!(got.iter().enumerate().all(|(i, e)| e.index == i as Index + 1));
+        assert_eq!(got[12].term, 2);
+        assert_eq!(w.last_index(), 20);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn compaction_drops_whole_segments_and_keeps_the_tail() {
+        let d = tmpdir("compact");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.append(&es(1, 60, 3)).unwrap();
+            w.sync().unwrap();
+            let before = segs(&d).len();
+            w.set_base((45, 3)).unwrap();
+            assert!(segs(&d).len() < before, "no segment removed");
+            w.append(&es(61, 70, 3)).unwrap();
+            w.sync().unwrap();
+            // Compacting to exactly the end keeps the segment (no data is dropped from disk).
+            w.set_base((70, 3)).unwrap();
+            assert_eq!(w.last_index(), 70);
+        }
+        let (mut w, base, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert_eq!(base, (70, 3));
+        assert!(got.is_empty());
+        w.append(&es(71, 72, 4)).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let (_, base, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert_eq!(base, (70, 3));
+        assert_eq!(got.iter().map(|e| e.index).collect::<Vec<_>>(), vec![71, 72]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn compacted_reopen_skips_entries_below_the_base() {
+        let d = tmpdir("skip");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1 << 20).unwrap();
+            w.append(&es(1, 30, 1)).unwrap();
+            w.sync().unwrap();
+            w.set_base((20, 1)).unwrap(); // one segment: nothing deleted, entries skipped on open
+        }
+        let (_, base, got) = Wal::open_with(&d, 1 << 20).unwrap();
+        assert_eq!(base, (20, 1));
+        assert_eq!(got.first().map(|e| e.index), Some(21));
+        assert_eq!(got.len(), 10);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_base_empties_the_log() {
+        let d = tmpdir("install");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.append(&es(1, 40, 1)).unwrap();
+            w.sync().unwrap();
+            w.install_base((25, 7)).unwrap(); // below our end: the tail still goes
+            assert_eq!(w.last_index(), 25);
+            w.append(&es(26, 27, 7)).unwrap();
+            w.sync().unwrap();
+        }
+        let (_, base, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert_eq!(base, (25, 7));
+        assert_eq!(got.iter().map(|e| (e.index, e.term)).collect::<Vec<_>>(), vec![(26, 7), (27, 7)]);
+        assert_eq!(segs(&d).len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn base_past_the_end_starts_a_fresh_segment() {
+        let d = tmpdir("past");
+        {
+            let (mut w, _, _) = Wal::open(&d).unwrap();
+            w.append(&es(1, 3, 1)).unwrap();
+            w.sync().unwrap();
+            w.set_base((900, 5)).unwrap(); // a witness moving its base
+            w.append(&es(901, 901, 5)).unwrap();
+            w.sync().unwrap();
+        }
+        let (_, base, got) = Wal::open(&d).unwrap();
+        assert_eq!(base, (900, 5));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].index, 901);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn torn_middle_segment_drops_later_ones() {
+        let d = tmpdir("tornmid");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.append(&es(1, 40, 1)).unwrap();
+            w.sync().unwrap();
+        }
+        let names = segs(&d);
+        assert!(names.len() >= 3);
+        let p = d.join("wal").join(&names[1]);
+        let len = fs::metadata(&p).unwrap().len();
+        OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 30).unwrap();
+        let (w, _, got) = Wal::open_with(&d, 1_000).unwrap();
+        assert!(got.iter().enumerate().all(|(i, e)| e.index == i as Index + 1));
+        assert_eq!(w.last_index(), got.len() as Index);
+        assert!(got.len() < 40);
+        assert_eq!(segs(&d).len(), 2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_single_log_file_is_adopted() {
+        let d = tmpdir("legacy");
+        fs::create_dir_all(&d).unwrap();
+        let mut raw = Vec::new();
+        for e in es(1, 4, 1) {
+            let mut enc = Enc::new();
+            enc.entry(&e);
+            raw.extend_from_slice(&(enc.0.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&enc.0);
+            raw.extend_from_slice(&fnv64(&enc.0).to_le_bytes());
+        }
+        fs::write(d.join("log"), &raw).unwrap();
+        let (_, base, got) = Wal::open(&d).unwrap();
+        assert_eq!(base, (0, 0));
+        assert_eq!(got.len(), 4);
+        assert!(!d.join("log").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn base_file_survives_a_torn_slot() {
+        let d = tmpdir("basefile");
+        fs::create_dir_all(&d).unwrap();
+        for i in 1..6 {
+            save_base(&d, (i * 10, i)).unwrap();
+            assert_eq!(load_base(&d).unwrap(), Some((i * 10, i)));
+        }
+        let p = base_path(&d);
+        let mut buf = fs::read(&p).unwrap();
+        let (newest, _) = load_base_slots(&d).unwrap().unwrap();
+        buf[((newest % 2) * SLOT) as usize + 9] ^= 0xff;
+        fs::write(&p, &buf).unwrap();
+        assert_eq!(load_base(&d).unwrap(), Some((40, 4)));
         let _ = fs::remove_dir_all(&d);
     }
 

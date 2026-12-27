@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use checker::{Checker, Mode, Stats};
 use disk::SimDisk;
 use nadb_core::{
-    Config, Durability, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
+    Config, Durability, Entry, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
     SmallRng, Term,
 };
 
@@ -90,6 +90,8 @@ enum Event {
     Tick { node: NodeId, inc: u64 },
     Deliver { from: NodeId, to: NodeId, msg: Message },
     FlushDone { node: NodeId, inc: u64, seq: u64, mark: usize },
+    /// A snapshot fetch from `from` finishes (or fails) on `node`.
+    SnapshotDone { node: NodeId, inc: u64, from: NodeId, index: Index, term: Term },
     Restart { node: NodeId },
     ClientGo { client: usize },
     ClientTimeout { client: usize, req: u64 },
@@ -121,6 +123,7 @@ impl Event {
             Event::Fig8Cut => 12,
             Event::Fig8End => 13,
             Event::Heal => 8,
+            Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
         }
     }
 }
@@ -135,6 +138,10 @@ struct SimNode {
     /// The node's process is frozen until then (GC pause, swap, a long fsync
     /// on its loop): its events wait and run when it wakes.
     stalled_until: Micros,
+    /// After a restart, the highest commit index in the group: until the
+    /// node's log reaches it again, entries it lost may exist on one data
+    /// node only, so the group still counts as impaired.
+    rejoin_at: Index,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -189,6 +196,8 @@ pub struct Sim {
     fig8: Option<Fig8>,
     /// Last node state written to the timeline, to record changes only.
     last_snap: Vec<String>,
+    /// Per tick, the chance (ppm) a node is asked to compact its log.
+    compact_ppm: u64,
 }
 
 impl Sim {
@@ -206,6 +215,8 @@ impl Sim {
             max_batch_bytes: [16, 64, 4 << 20][rng.below(3) as usize],
             max_inflight_bytes: [8, 128, 16 << 20][rng.below(3) as usize],
         };
+        // Log compaction: off on some seeds, rare or frequent on others.
+        let compact_ppm = [0, 2_000, 30_000][rng.below(3) as usize];
         let nodes = members
             .iter()
             .map(|(id, _)| SimNode {
@@ -215,6 +226,7 @@ impl Sim {
                 applied: Vec::new(),
                 slow_disk_until: 0,
                 stalled_until: 0,
+                rejoin_at: 0,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
@@ -238,6 +250,7 @@ impl Sim {
             faults_on: true,
             heal_at,
             last_progress: 0,
+            compact_ppm,
             checker: Checker::new(mode),
             trace: 0xcbf2_9ce4_8422_2325,
             timeline: None,
@@ -301,9 +314,9 @@ impl Sim {
         let state = match &self.nodes[id as usize].node {
             None => "\"alive\":0".to_string(),
             Some(n) => format!(
-                "\"alive\":1,\"role\":\"{}\",\"term\":{},\"last\":{},\"fl\":{},\"cm\":{},\"ap\":{},\"rec\":{}",
+                "\"alive\":1,\"role\":\"{}\",\"term\":{},\"last\":{},\"fl\":{},\"cm\":{},\"ap\":{},\"rec\":{},\"base\":{}",
                 match n.role() { nadb_core::Role::Leader => "L", nadb_core::Role::Candidate => "C", nadb_core::Role::Follower => "F" },
-                n.term(), n.last_index(), n.flushed_index(), n.commit_index(), n.applied_index(), n.is_recovering() as u8),
+                n.term(), n.last_index(), n.flushed_index(), n.commit_index(), n.applied_index(), n.is_recovering() as u8, n.snapshot_index()),
         };
         if self.last_snap[id as usize] != state {
             self.last_snap[id as usize] = state.clone();
@@ -318,7 +331,10 @@ impl Sim {
     fn impaired_count(&self) -> usize {
         self.nodes
             .iter()
-            .filter(|n| n.node.as_ref().map_or(true, |x| x.is_recovering()) || self.now < n.stalled_until)
+            .filter(|n| {
+                n.node.as_ref().map_or(true, |x| x.is_recovering() || x.below_vote_bar() || x.last_index() < n.rejoin_at)
+                    || self.now < n.stalled_until
+            })
             .count()
     }
 
@@ -391,7 +407,7 @@ impl Sim {
         // A stalled node handles nothing until it wakes; its events pile up
         // and then run in whatever order ties fall (a tick may come first).
         let target = match &ev {
-            Event::Tick { node, .. } | Event::FlushDone { node, .. } => Some(*node),
+            Event::Tick { node, .. } | Event::FlushDone { node, .. } | Event::SnapshotDone { node, .. } => Some(*node),
             Event::Deliver { to, .. } => Some(*to),
             _ => None,
         };
@@ -406,6 +422,11 @@ impl Sim {
             Event::Tick { node, inc } => {
                 if self.alive(node) && self.nodes[node as usize].inc == inc {
                     self.step(node, Input::Tick);
+                    if self.compact_ppm > 0 && self.rng.chance(self.compact_ppm) && self.alive(node) {
+                        let n = self.nodes[node as usize].node.as_ref().unwrap();
+                        let upto = n.applied_index().max(n.commit_index()).saturating_sub(self.rng.below(4));
+                        self.step(node, Input::Compact { upto });
+                    }
                     self.schedule(self.now + TICK, Event::Tick { node, inc });
                 }
             }
@@ -419,6 +440,11 @@ impl Sim {
                 if n.node.is_some() && n.inc == inc {
                     n.disk.complete_flush(mark);
                     self.step(node, Input::FlushDone { seq });
+                }
+            }
+            Event::SnapshotDone { node, inc, from, index, term } => {
+                if self.alive(node) && self.nodes[node as usize].inc == inc {
+                    self.finish_fetch(node, from, index, term);
                 }
             }
             Event::Restart { node } => self.restart(node),
@@ -545,6 +571,25 @@ impl Sim {
                     self.nodes[id as usize].applied.truncate(to as usize);
                     self.checker.on_rollback(self.now, id, to);
                 }
+                Output::LogBase { index, term } => {
+                    let n = &mut self.nodes[id as usize];
+                    let core = n.node.as_ref().unwrap();
+                    let tail: Vec<Entry> = (index + 1..=core.last_index()).map(|i| core.entry(i).unwrap().clone()).collect();
+                    let state = if self.members[id as usize].1 == NodeKind::Data {
+                        assert!(n.applied.len() as Index >= index, "log base {} past applied {}", index, n.applied.len());
+                        n.applied[..index as usize].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    n.disk.set_base((index, term), state, tail);
+                    self.checker.stats.compactions += 1;
+                    self.log(|| format!("node {} log base -> {} (term {})", id, index, term));
+                }
+                Output::FetchSnapshot { from, index, term } => {
+                    let inc = self.nodes[id as usize].inc;
+                    let lat = self.rng.between(1_000, 80_000);
+                    self.schedule(self.now + lat, Event::SnapshotDone { node: id, inc, from, index, term });
+                }
             }
         }
     }
@@ -582,6 +627,7 @@ impl Sim {
             Message::PreVoteResp { granted, .. } => ("PreVote", format!(",\"ok\":{}", *granted as u8)),
             Message::RecoveryProbe { .. } => ("Probe", String::new()),
             Message::RecoveryResp { .. } => ("ProbeResp", String::new()),
+            Message::Snapshot { index, .. } => ("Snapshot", format!(",\"si\":{}", index)),
         };
         let r = match recv {
             Some(t) => format!("\"r\":{}", t),
@@ -671,8 +717,7 @@ impl Sim {
         }
         n.inc += 1;
         n.stalled_until = 0;
-        n.applied.clear(); // the engine rebuilds from the log on restart (no snapshots yet)
-        let (_, _, lost) = n.disk.crash(&mut self.rng);
+        let lost = n.disk.crash(&mut self.rng).lost;
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
         self.log(|| format!("CRASH node {} (lost {} unflushed log ops)", id, lost));
@@ -687,13 +732,44 @@ impl Sim {
         }
         let seed = self.rng.next_u64();
         let n = &mut self.nodes[id as usize];
-        let (hard, log, _) = n.disk.crash(&mut self.rng); // no-op: disk is already in its crashed state
-        let node = Node::restore(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, hard, log);
+        let rec = n.disk.crash(&mut self.rng); // no-op: disk is already in its crashed state
+        let group_commit = self.nodes.iter().filter_map(|x| x.node.as_ref()).map(|x| x.commit_index()).max().unwrap_or(0);
+        let n = &mut self.nodes[id as usize];
+        n.rejoin_at = group_commit;
+        // The engine restarts from its checkpoint (the log base) and replays the log after it.
+        n.applied = rec.state;
+        let node = Node::restore(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));
         self.snapshot(id);
         self.schedule(self.now + 1, Event::Tick { node: id, inc });
+    }
+
+    /// Copy `from`'s engine state up to `index` into `node`, if `from` still has it.
+    fn finish_fetch(&mut self, node: NodeId, from: NodeId, index: Index, term: Term) {
+        let src = &self.nodes[from as usize];
+        let ok = src.node.is_some()
+            && src.applied.len() as Index >= index
+            && src.applied[index as usize - 1].0 == term
+            && !self.blocked.contains(&(from, node))
+            && !self.rng.chance(50_000);
+        if !ok {
+            self.log(|| format!("node {} snapshot fetch {} from {} failed", node, index, from));
+            self.step(node, Input::SnapshotFailed { index });
+            return;
+        }
+        if self.nodes[node as usize].applied.len() as Index >= index {
+            // The engine got there through the log while the fetch ran: keep it.
+            self.step(node, Input::SnapshotFailed { index });
+            return;
+        }
+        let state = src.applied[..index as usize].to_vec();
+        self.checker.on_install(self.now, node, &state);
+        self.checker.stats.snapshots += 1;
+        self.log(|| format!("node {} installs snapshot {} (term {}) from {}", node, index, term, from));
+        self.nodes[node as usize].applied = state;
+        self.step(node, Input::SnapshotInstalled { index, term });
     }
 
     fn fig8_on_leader(&mut self, id: NodeId, term: Term) {

@@ -37,6 +37,8 @@ pub struct Stats {
     pub overwritten_fast: u64,
     pub max_term: Term,
     pub events: u64,
+    pub compactions: u64,
+    pub snapshots: u64,
 }
 
 pub struct Checker {
@@ -166,6 +168,25 @@ impl Checker {
                         node, key, e.index, prev));
                 }
                 self.applied.insert(e.index, key);
+            }
+        }
+    }
+
+    /// A node installed a snapshot: every entry in it must be what the group applied.
+    pub fn on_install(&mut self, now: u64, node: NodeId, state: &[(Term, u64)]) {
+        for (i, key) in state.iter().enumerate() {
+            let index = i as Index + 1;
+            match self.applied.get(&index) {
+                // Under chaos an unsafe write may have been applied first and later replaced.
+                Some(prev) if prev != key && self.mode == Mode::SingleFault => {
+                    self.fail(now, format!("SNAPSHOT on node {} has entry {} {:?}, group applied {:?}", node, index, key, prev));
+                    return;
+                }
+                None => {
+                    self.fail(now, format!("SNAPSHOT on node {} has entry {} nobody applied", node, index));
+                    return;
+                }
+                _ => {}
             }
         }
     }

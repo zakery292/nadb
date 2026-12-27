@@ -26,6 +26,22 @@ try "recovering node may vote (4d1w)" "self.recovery.is_none()
             && self.up_to_date" "self.up_to_date" --topology 4d1w
 try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
                 if self.kind == NodeKind::Data && self.now >= self.election_due {"
-try "no current-term commit rule (3d)" "if self.log[i as usize - 1].term == self.term && default_ok(i)" "if default_ok(i)" --topology 3d
-try "no current-term commit rule (4d1w)" "if self.log[i as usize - 1].term == self.term && default_ok(i)" "if default_ok(i)" --topology 4d1w
+try "no current-term commit rule (3d)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 3d
+try "no current-term commit rule (4d1w)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 4d1w
+try "compaction ignores durable commit" ".min(self.flushed).min(self.durable_index())" ".min(self.flushed)" --mode chaos
+# Equivalent (0 expected): compaction is also capped at the applied index, which only ever covers committed, matching entries.
+try "follower trusts durable past its matched log" "self.durable_known.max(durable.min(self.verified.1))" "self.durable_known.max(durable)"
+# Equivalent for safety (0 expected): the follower then rejects the Append and the Peacekeeper resends from its base; only slower.
+try "old entries before the base not skipped" "            entries.retain(|e| e.index > self.snap_index);
+" ""
+try "snapshot install keeps no base" "        self.snap_index = index;
+        self.snap_term = term;
+        self.out.push(Output::LogBase { index, term });
+        self.flushed = self.flushed.max(index);" "        self.out.push(Output::LogBase { index, term });
+        self.flushed = self.flushed.max(index);"
+try "leader durable = commit (not instant)" "            self.instant_commit
+        } else {
+            self.durable_known" "            self.commit
+        } else {
+            self.durable_known" --mode chaos
 cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored

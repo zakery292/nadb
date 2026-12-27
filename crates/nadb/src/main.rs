@@ -22,6 +22,7 @@ mod server;
 mod top;
 mod restore;
 mod http;
+mod snapshot;
 mod wal;
 
 use std::io::{BufRead, BufReader, Write};

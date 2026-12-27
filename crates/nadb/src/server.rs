@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role};
+use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
 use crate::cluster::Member;
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
@@ -36,12 +36,49 @@ pub(crate) enum Ev {
     Store(Done),
     /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
     Sql { db: String, text: String, stmt: Result<Option<Stmt>, String>, reply: mpsc::Sender<String> },
+    /// A peer wants our state (`SNAPSHOT` on the client port); frames go to `tx`.
+    SnapshotReq { tx: SyncSender<Vec<u8>> },
+    /// Our fetch of a Peacekeeper's state (asked for `index`) finished.
+    SnapFetched { index: Index, result: Result<(Index, Term), String> },
+    /// The disk thread made the log base of an installed snapshot durable.
+    BaseInstalled { index: Index, term: Term },
 }
 
 enum DiskOp {
     Append(Vec<Entry>),
     Truncate(Index),
     Flush(u64),
+    /// Log compaction: entries up to here are in the engine's durable state.
+    Base(Index, Term),
+    /// A snapshot replaces the log: empty it and record the base (commit point).
+    Install(Index, Term),
+}
+
+/// Our side of installing a snapshot.
+enum Install {
+    /// A fetch thread is copying the Peacekeeper's state into store.incoming.
+    Fetching,
+    /// The copy is ready: wait for the live store's background jobs, then
+    /// commit. The core is paused from here until the swap.
+    Draining { index: Index, term: Term },
+    /// The base write is with the disk thread.
+    Committing,
+}
+
+/// Log compaction keeps the newest entries behind the engine's durable state,
+/// so a peer that is a little behind catches up from the log rather than a
+/// snapshot: about this many payload bytes, or this many entries.
+const COMPACT_KEEP_BYTES: usize = 64 << 20;
+const COMPACT_KEEP_ENTRIES: Index = 50_000;
+
+/// Where to compact to: walk back from `upto` until enough is kept.
+fn compact_point(node: &Node, upto: Index) -> Index {
+    let (mut i, mut bytes) = (upto, 0usize);
+    while i > node.snapshot_index() && upto - i < COMPACT_KEEP_ENTRIES && bytes < COMPACT_KEEP_BYTES {
+        bytes += node.entry(i).and_then(|e| e.payload.as_ref()).map_or(0, |p| p.len());
+        i -= 1;
+    }
+    i
 }
 
 pub struct ServeOpts {
@@ -64,20 +101,21 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     std::fs::create_dir_all(&opts.dir).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
-    let (wal, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
+    let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
+    crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
     let start = Instant::now();
     let now = || start.elapsed().as_micros() as u64;
     let seed = random_seed();
-    let fresh = hard.is_none() && log.is_empty();
+    let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), Config::default(), now(), seed)
     } else {
-        Node::restore(opts.id, members.clone(), Config::default(), now(), seed, hard.unwrap_or_default(), log)
+        Node::restore(opts.id, members.clone(), Config::default(), now(), seed, hard.unwrap_or_default(), base, log)
     };
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
         me.id, me.kind, me.peer_addr(), me.client_addr(), opts.dir.display(),
-        if fresh { "fresh start".to_string() } else { format!("restored {} log entries, recovering", node.last_index()) }
+        if fresh { "fresh start".to_string() } else { format!("restored log base {} + {} entries, recovering", base.0, node.last_index() - base.0) }
     );
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
@@ -120,6 +158,9 @@ pub fn serve(opts: ServeOpts) -> ! {
 
     // Storage engine, with one background thread for its flushes and compactions.
     let mut store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store: {}", e)));
+    if me.kind == NodeKind::Data && store.checkpoint() < base.0 {
+        die(&format!("the store's checkpoint {} is behind the log base {}: entries in between are gone; this node needs a rebuild", store.checkpoint(), base.0));
+    }
     if store.checkpoint() > 0 {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
     }
@@ -152,6 +193,13 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Row counts run a page per loop turn at a fixed version: exact, and the loop keeps beating.
     let mut counts: std::collections::VecDeque<CountJob> = std::collections::VecDeque::new();
     let mut catalog: Option<Catalog> = None;
+    let mut install: Option<Install> = None;
+    // Core inputs held back while a snapshot install has the core paused.
+    let mut held: std::collections::VecDeque<Ev> = std::collections::VecDeque::new();
+    let mut released: std::collections::VecDeque<Ev> = std::collections::VecDeque::new();
+    // Snapshots being sent, each from its own thread over a frozen view.
+    let serving = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut last_compact = Instant::now();
     let mut next_tick = now();
     let mut turn = Instant::now();
     let mut what = "idle";
@@ -163,10 +211,23 @@ pub fn serve(opts: ServeOpts) -> ! {
         turn = Instant::now();
         what = "idle";
         let wait = next_tick.saturating_sub(now());
-        let ev = match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
-            Ok(ev) => Some(ev),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
+        let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
+        let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
+            Some(ev)
+        } else {
+            match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
+            }
+        };
+        // While an install has the core paused, its inputs wait.
+        let ev = match ev {
+            Some(ev @ (Ev::Peer { .. } | Ev::Flushed { .. })) if paused => {
+                held.push_back(ev);
+                None
+            }
+            ev => ev,
         };
         let mut outs = Vec::new();
         if ev.is_some() {
@@ -178,12 +239,76 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
             Some(Ev::Client { .. }) => "client command",
+            Some(Ev::SnapshotReq { .. }) => "snapshot request",
+            Some(Ev::SnapFetched { .. }) => "snapshot fetched",
+            Some(Ev::BaseInstalled { .. }) => "snapshot install",
             None => what,
         };
         match ev {
             Some(Ev::Peer { from, msg }) => outs = node.step(now(), Input::Receive { from, msg }),
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
+            Some(Ev::SnapshotReq { tx }) => {
+                let at = node.durable_index().min(store.applied());
+                let term = node.term_of(at);
+                let refuse = if node.kind() != NodeKind::Data {
+                    Some("a witness holds no data".to_string())
+                } else if at == 0 || term.is_none() {
+                    Some("nothing durable to send yet".to_string())
+                } else if serving.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    Some("busy sending snapshots".to_string())
+                } else {
+                    None
+                };
+                match refuse.map(Err).unwrap_or_else(|| store.view(at).map_err(|t| format!("state at {} is no longer kept (horizon {})", at, t.horizon))) {
+                    Err(why) => {
+                        let _ = tx.try_send(crate::snapshot::error(&why));
+                    }
+                    Ok(view) => {
+                        eprintln!("nadb: sending a snapshot at index {}", at);
+                        let term = term.unwrap();
+                        let count = serving.clone();
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        thread::Builder::new()
+                            .name("snapshot-send".into())
+                            .spawn(move || {
+                                match crate::snapshot::send(view, term, &tx) {
+                                    Ok(rows) => eprintln!("nadb: snapshot at index {} sent ({} rows)", at, rows),
+                                    Err(()) => eprintln!("nadb: snapshot at index {}: the receiver went away", at),
+                                }
+                                count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+            Some(Ev::SnapFetched { index, result }) => match result {
+                Ok((at, term)) if at > store.applied() && at > node.snapshot_index() => {
+                    install = Some(Install::Draining { index: at, term });
+                }
+                Ok((at, _)) => {
+                    eprintln!("nadb: snapshot at {} is no longer needed (applied {})", at, store.applied());
+                    let _ = std::fs::remove_dir_all(crate::snapshot::incoming_dir(&opts.dir));
+                    install = None;
+                    outs = node.step(now(), Input::SnapshotFailed { index });
+                }
+                Err(e) => {
+                    eprintln!("nadb: snapshot fetch failed: {}", e);
+                    install = None;
+                    outs = node.step(now(), Input::SnapshotFailed { index });
+                }
+            },
+            Some(Ev::BaseInstalled { index, term }) => {
+                // The base is durable: the snapshot is ours. Swap the stores.
+                crate::snapshot::swap(&opts.dir).unwrap_or_else(|e| die(&format!("snapshot swap: {}", e)));
+                store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
+                assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
+                catalog = None;
+                install = None;
+                eprintln!("nadb: installed a snapshot at index {} (term {})", index, term);
+                outs = node.step(now(), Input::SnapshotInstalled { index, term });
+                released.extend(held.drain(..));
+            }
             Some(Ev::Sql { db, text, stmt, reply }) => {
                 match stmt {
                     Err(e) => {
@@ -282,7 +407,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                     Cmd::Status => {
-                        let _ = reply.send(status_json(&node, &store, &client_addr));
+                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref()));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
@@ -366,7 +491,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         if let Some(job) = counts.front_mut() {
             what = "row count page";
-            match store.scan(&job.from, Some(&job.end), job.at, 10_000) {
+            match store.scan(&job.from, Some(&job.end), job.at, 2_000) {
                 Err(e) => {
                     let _ = job.reply.send(format!("{{\"ok\":false,\"error\":\"too_old\",\"horizon\":{}}}", e.horizon));
                     counts.pop_front();
@@ -374,7 +499,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Ok(page) => {
                     job.rows += page.len() as u64;
                     match page.last() {
-                        Some((k, _, _)) if page.len() == 10_000 => {
+                        Some((k, _, _)) if page.len() == 2_000 => {
                             job.from = k.clone();
                             job.from.push(0);
                         }
@@ -386,7 +511,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
         }
-        if now() >= next_tick {
+        if let Some(Install::Draining { index, term }) = install {
+            if !store.busy() {
+                send_disk(&disk_tx, DiskOp::Install(index, term));
+                install = Some(Install::Committing);
+            }
+        }
+        if install.is_none() && last_compact.elapsed() >= Duration::from_secs(1) {
+            last_compact = Instant::now();
+            let done = if node.kind() == NodeKind::Data { store.durable_checkpoint() } else { node.commit_index() };
+            let upto = compact_point(&node, done.min(node.last_index()));
+            if upto > node.snapshot_index() {
+                outs.extend(node.step(now(), Input::Compact { upto }));
+            }
+        }
+        if now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
             next_tick = now() + 1_000;
         }
@@ -460,6 +599,23 @@ pub fn serve(opts: ServeOpts) -> ! {
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     catalog = None;
                 }
+                Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
+                Output::FetchSnapshot { from, index, .. } => {
+                    if install.is_none() {
+                        if let Some(addr) = client_addr.get(&from).cloned() {
+                            eprintln!("nadb: log is behind node {}'s log base {}: copying its state", from, index);
+                            install = Some(Install::Fetching);
+                            let (ev_tx, dir) = (ev_tx.clone(), opts.dir.clone());
+                            thread::Builder::new()
+                                .name("snapshot-fetch".into())
+                                .spawn(move || {
+                                    let result = crate::snapshot::fetch(&addr, &dir).map_err(|e| e.to_string());
+                                    let _ = ev_tx.send(Ev::SnapFetched { index, result });
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
             }
         }
         for job in store.take_jobs() {
@@ -502,6 +658,10 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
         let r = match op {
             DiskOp::Append(es) => wal.append(&es),
             DiskOp::Truncate(from) => wal.truncate(from),
+            DiskOp::Base(index, term) => wal.set_base((index, term)),
+            DiskOp::Install(index, term) => wal.install_base((index, term)).map(|_| {
+                let _ = ev.send(Ev::BaseInstalled { index, term });
+            }),
             DiskOp::Flush(seq) => wal.sync().map(|_| {
                 let _ = ev.send(Ev::Flushed { seq });
             }),
@@ -586,6 +746,16 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
     }
 }
 
+fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>) -> std::io::Result<()> {
+    while let Ok(f) = rx.recv() {
+        write_frame(w, &f)?;
+        if f.first() != Some(&1) {
+            w.flush()?; // header, end or error: don't sit in the buffer
+        }
+    }
+    w.flush()
+}
+
 fn client_listener(l: TcpListener, ev: SyncSender<Ev>) {
     for stream in l.incoming().flatten() {
         let ev = ev.clone();
@@ -604,6 +774,15 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>) {
                 let l = line.trim_end().to_string();
                 if l.trim().is_empty() {
                     continue;
+                }
+                if l == "SNAPSHOT" {
+                    // Stream our state as frames until the loop closes the channel.
+                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+                    if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                        return;
+                    }
+                    let _ = stream_frames(&mut w, rx);
+                    return;
                 }
                 let (tx, rx) = mpsc::channel();
                 // "SQL <bytes> <database>" then exactly <bytes> of statement text.
@@ -741,7 +920,7 @@ fn role_name(n: &Node) -> &'static str {
     }
 }
 
-fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>) -> String {
+fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, http: Option<&str>) -> String {
     let peers: Vec<String> = n
         .peer_progress()
         .iter()
@@ -749,7 +928,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>) 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"peers\":[{}]}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"peers\":[{}]}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -765,6 +944,8 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>) 
         st.mem_bytes,
         st.checkpoint,
         st.horizon,
+        n.snapshot_index(),
+        http.map(|h| format!("\"{}\"", esc(h))).unwrap_or("null".into()),
         peers.join(",")
     )
 }

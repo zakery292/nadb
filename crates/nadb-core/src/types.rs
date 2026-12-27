@@ -99,7 +99,14 @@ pub enum Message {
         /// The Peacekeeper's last index when it sent this. A recovering node
         /// may vote again once it has caught up to this point.
         leader_last: Index,
+        /// Entries up to here are on disk on a majority (incl. a data node):
+        /// they can never be rolled back, so a follower may compact them.
+        durable: Index,
     },
+    /// The entries a follower needs were compacted away on the Peacekeeper:
+    /// take its state at `index` instead (a data node fetches it; a witness,
+    /// holding no data, just moves its log base).
+    Snapshot { term: Term, index: Index, last_term: Term },
     AppendResp {
         term: Term,
         success: bool,
@@ -130,6 +137,7 @@ impl Message {
             | Message::Vote { term, .. }
             | Message::Append { term, .. }
             | Message::AppendResp { term, .. }
+            | Message::Snapshot { term, .. }
             | Message::PreVote { term, .. }
             | Message::PreVoteResp { term, .. }
             | Message::RecoveryProbe { term, .. }
@@ -146,6 +154,15 @@ pub enum Input {
     Write { req: RequestId, payload: Vec<u8>, level: Durability },
     /// The driver finished the flush requested by `Output::Flush { seq }`.
     FlushDone { seq: u64 },
+    /// The driver's state up to `upto` is durable outside the log (the storage
+    /// engine's checkpoint): drop log entries up to there if they are safe.
+    Compact { upto: Index },
+    /// The driver installed the Peacekeeper's state at `index` (after
+    /// `Output::FetchSnapshot`), durably, and dropped its whole log: the log
+    /// is now empty with its base at (`index`, `term`).
+    SnapshotInstalled { index: Index, term: Term },
+    /// The fetch requested by `Output::FetchSnapshot` failed; nothing changed.
+    SnapshotFailed { index: Index },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +192,12 @@ pub enum Output {
     /// The engine must undo every applied entry after `to`. Only possible after
     /// failures beyond the guarantee of the levels involved.
     Rollback { to: Index },
+    /// Log entries up to `index` are gone; the log now starts after
+    /// (`index`, `term`). Must be durable before later outputs are executed.
+    LogBase { index: Index, term: Term },
+    /// Fetch the state machine at `index` from node `from` (the Peacekeeper),
+    /// install it durably, then report `Input::SnapshotInstalled`.
+    FetchSnapshot { from: NodeId, index: Index, term: Term },
 }
 
 #[derive(Clone, Debug)]

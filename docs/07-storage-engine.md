@@ -86,11 +86,73 @@ buffer once leases exist).
   replaced atomically. A crash mid-flush leaves a stray file, deleted on open.
 - On open: read the manifest, check every named table's footer checksum,
   rebuild the memtable by replaying log entries **above the checkpoint**.
-- The log can therefore be cut below the checkpoint later (log compaction).
-  That needs snapshot transfer to followers that are further behind than the
-  cut: stage 2.
+- The log can therefore be cut below the checkpoint (log compaction, §6).
 
-## 6. Tests (charter doc 00)
+## 6. Log compaction and snapshots (stage 2, built)
+
+**What may be dropped.** A node drops log entries up to a point `c` only if
+all of these hold:
+- `c` is in its engine's durable state, the checkpoint named by a *durable*
+  MANIFEST (`durable_checkpoint`, which can trail `checkpoint` while a
+  MANIFEST write is in flight);
+- `c` is on its own disk;
+- `c` is durably committed: flushed on a majority including a data node, so
+  no future Peacekeeper can ask for it to be rolled back. The Peacekeeper
+  sends this point (its instant-commit index) in every Append.
+
+The core keeps the base `(index, term)` so that elections and the Append
+consistency check still work at the cut. A Peacekeeper keeps the newest
+~64 MB (at most 50k entries) behind its checkpoint, so a peer that is a
+little behind catches up from the log.
+
+**On disk.** The log is a directory of 64 MB segments plus a small `logbase`
+file (two checksummed slots, one fdatasync). The base is written before any
+segment is removed; segments wholly at or below it are deleted, entries at or
+below it in the first kept segment are skipped on open. A log from before
+segments is adopted as the first segment.
+
+**Snapshot transfer.** When a peer needs entries below the Peacekeeper's
+base, the Peacekeeper offers its state instead (`Snapshot` message, at most
+once per heartbeat). A data node fetches it over the client port
+(`SNAPSHOT`): the sender streams every live key at one durably committed
+version, read on its own thread from a frozen *view* of the store (copied
+memtables plus shared table files; a table deleted by a later compaction
+stays readable through the open handle), so its event loop never scans. The
+receiver loads the rows into `store.incoming`, makes it durable and marks it.
+Installing then pauses the core briefly and does, in order:
+1. wait until the live store has no background job in flight;
+2. empty the log and write the new base durably, which is the commit point;
+3. swap the store directories and reopen.
+
+A crash after step 2 is finished on start-up (the marker names the base); a
+crash before it drops the copy. The core always drops its log tail on an
+install, even a matching one, so the driver and the core never need to agree
+on whether to keep it. A witness, which holds no data, just moves its base.
+
+**Simulator.** Per seed, compaction is off, rare or frequent; snapshot
+fetches take 1–80 ms and sometimes fail. The checker verifies that every
+installed snapshot matches what the group applied. The simulator found two
+issues on the way:
+- the driver installing a snapshot older than what its engine had reached
+  in the meantime (the fetch must be skipped);
+- a fault model gap: a node that rejoins after a crash counts as impaired
+  until its log again reaches the group's commit point and its voting bar
+  (doc 02), since compaction made catching up slower.
+
+A tempting fix for a rare stall, refreshing the voting bar while counting
+the node's own log as healthy, lost committed writes in the sweep and was
+dropped. A second failure while a restarted node still waits for its bar
+therefore stalls the group rather than risk it (needs an operator; noted).
+
+**Cluster check (three machines, dev restore data).** The upgrade adopted the
+old single-file logs. A follower wiped to an empty disk copied 25.6M store
+records (2.1 GB) in 3 minutes and caught up. The transfer caused no
+elections, and the sender had one slow loop turn. The first version served
+pages from the event loop and caused 62 elections; that is why the sender
+now runs on its own thread over a view.
+
+## 6b. Tests (charter doc 00)
+
 
 - **Model test**: thousands of random puts, deletes, flushes, compactions,
   reopens and rollbacks, checked after every step against a plain
@@ -105,7 +167,9 @@ buffer once leases exist).
 
 ## 7. Later stages
 
-2. Snapshot transfer (ship tables to a lagging or new node), log compaction.
+2. ~~Snapshot transfer, log compaction~~ (built, §6). Still to do: send
+   table files instead of rows, resume an interrupted transfer, and throttle
+   the sender.
 3. Levelled compaction, block cache, compression (with the encodings embedded time-series stores use
    for time-series tables).
 4. Rows and columns on top: table id + primary key encoded so that byte
