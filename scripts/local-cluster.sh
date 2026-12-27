@@ -4,7 +4,7 @@
 # Data in $NADB_DATA (default /tmp/nadb), logs in $NADB_DATA/N.log.
 # Extra serve options for node N in $NADB_ARGS_N (e.g. NADB_ARGS_0="--mysql 127.0.0.1:3307").
 set -u
-BIN="$(dirname "$0")/../target/release/nadb"
+BIN=${NADB_BIN:-"$(dirname "$0")/../target/release/nadb"}
 DATA=${NADB_DATA:-/tmp/nadb}
 export NADB_CLUSTER=${NADB_CLUSTER:-"0=D@127.0.0.1:7100:7200,1=D@127.0.0.1:7101:7201,2=W@127.0.0.1:7102:7202"}
 

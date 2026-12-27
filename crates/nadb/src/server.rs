@@ -215,11 +215,21 @@ pub fn serve(opts: ServeOpts) -> ! {
     // counter key, so two transactions never take the same id.
     let mut ai_reserved: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut last_tx_sweep = Instant::now();
+    // Elections are logged with what this node had last heard, so a term
+    // change can be explained afterwards (nothing recorded them before).
+    let mut seen_term = 0u64;
+    let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
     let mut sql_inflight: std::collections::VecDeque<(u64, String, mpsc::Sender<String>)> = std::collections::VecDeque::new();
     let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
+    // Committed entries a follower has yet to apply: applied in 5 ms slices
+    // between other work, not all in the turn they commit in (a full
+    // pipeline of eight prepared batches held a follower's loop for 168 ms
+    // in an 8 M-row load). The Peacekeeper applies at once: its acks go out
+    // in the same turn, and a read after an ack must see the write.
+    let mut apply_q: std::collections::VecDeque<Entry> = std::collections::VecDeque::new();
     let querying = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Answers decided against the overlay with nothing of their own to write
     // (an error, an INSERT IGNORE that skipped every row): held until the
@@ -237,6 +247,35 @@ pub fn serve(opts: ServeOpts) -> ! {
     let serving = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut last_compact = Instant::now();
     let mut next_tick = now();
+    // One committed entry into the store (after a restart the core replays
+    // from the start; the store already holds everything up to its
+    // checkpoint, and after a snapshot install up to the snapshot).
+    macro_rules! apply_one {
+        ($entry:expr) => {{
+            let entry: Entry = $entry;
+            if entry.index > store.applied() {
+                match entry.payload.as_deref() {
+                    Some(p) if p.first() == Some(&Batch::TAG) => {
+                        let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
+                        if b.touches_catalog() {
+                            catalog = None;
+                            forget_catalog(&shared_catalog);
+                        }
+                        for (k, v) in b.changes {
+                            store.write(k, entry.index, v);
+                        }
+                    }
+                    Some(p) => {
+                        if let Some((k, v)) = kv::decode(p) {
+                            store.write(k, entry.index, v);
+                        }
+                    }
+                    None => {}
+                }
+                store.set_applied(entry.index);
+            }
+        }};
+    }
     let mut turn = Instant::now();
     let mut what = "idle";
     // Time spent per loop step since start (busy turns only): where a load's
@@ -255,7 +294,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         turn = Instant::now();
         what = "idle";
-        let wait = next_tick.saturating_sub(now());
+        // Entries left to apply: look for events, but do not sleep.
+        let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
         let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
             Some(ev)
@@ -291,7 +331,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             None => what,
         };
         match ev {
-            Some(Ev::Peer { from, msg }) => outs = node.step(now(), Input::Receive { from, msg }),
+            Some(Ev::Peer { from, msg }) => {
+                heard.insert(from, Instant::now());
+                outs = node.step(now(), Input::Receive { from, msg })
+            }
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
             Some(Ev::Store(done)) => store.finish(done).unwrap_or_else(|e| die(&format!("store: {}", e))),
             Some(Ev::SnapshotReq { tx }) => {
@@ -860,34 +903,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 Output::Apply { entry } => {
                     what = "applying log entries";
-                    // After a restart the core replays from the start; the
-                    // store already holds everything up to its checkpoint.
-                    if entry.index > store.applied() {
-                        match entry.payload.as_deref() {
-                            Some(p) if p.first() == Some(&Batch::TAG) => {
-                                let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
-                                if b.touches_catalog() {
-                                    catalog = None;
-                    forget_catalog(&shared_catalog);
-                                }
-                                for (k, v) in b.changes {
-                                    store.write(k, entry.index, v);
-                                }
-                            }
-                            Some(p) => {
-                                if let Some((k, v)) = kv::decode(p) {
-                                    store.write(k, entry.index, v);
-                                }
-                            }
-                            None => {}
-                        }
-                        store.set_applied(entry.index);
+                    if node.role() == Role::Leader && apply_q.is_empty() {
+                        apply_one!(entry);
+                    } else {
+                        apply_q.push_back(entry);
                     }
                     while overlay.front().is_some_and(|(i, _)| *i <= store.applied()) {
                         overlay.pop_front();
                     }
                 }
                 Output::Rollback { to } => {
+                    // Queued entries up to the rollback point are kept; the
+                    // rest are what is being rolled back.
+                    #[allow(unused_assignments)] // the catalog is reset just below anyway
+                    while apply_q.front().is_some_and(|e| e.index <= to) {
+                        let e = apply_q.pop_front().unwrap();
+                        apply_one!(e);
+                    }
+                    apply_q.clear();
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     overlay.clear();
@@ -913,6 +946,29 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
             }
+        }
+        if !apply_q.is_empty() {
+            // A follower that has just become Peacekeeper applies the lot
+            // before it serves.
+            let all = node.role() == Role::Leader;
+            let t0 = Instant::now();
+            what = "applying log entries";
+            while let Some(e) = apply_q.pop_front() {
+                apply_one!(e);
+                if !all && t0.elapsed() >= Duration::from_millis(5) {
+                    break;
+                }
+            }
+            while overlay.front().is_some_and(|(i, _)| *i <= store.applied()) {
+                overlay.pop_front();
+            }
+        }
+        if node.term() != seen_term {
+            let quiet: Vec<String> = heard.iter().map(|(id, t)| format!("{}:{}ms", id, t.elapsed().as_millis())).collect();
+            if seen_term != 0 {
+                eprintln!("nadb: term {} -> {}: now {}, leader {}; last heard from peers {}", seen_term, node.term(), role_name(&node), node.leader_hint().map(|l| l.to_string()).unwrap_or("none".into()), quiet.join(" "));
+            }
+            seen_term = node.term();
         }
         for job in store.take_jobs() {
             let tx = &job_txs[match job {
