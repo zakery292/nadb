@@ -1548,6 +1548,7 @@ mod tests {
         assert!(e.contains("Data too long for column 'n'"), "{}", e);
         let e = fails("WITH RECURSIVE c (n) AS (SELECT CAST(1 AS SIGNED) UNION ALL SELECT n + 10000000000000000000 FROM c WHERE n = 1) SELECT n FROM c");
         assert!(e.contains("Out of range value for column 'n'"), "{}", e);
+        assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT 'a' UNION ALL SELECT 'long' UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE n = 'a') SELECT n FROM c"), vec!["a", "long", "ab"]);
         assert_eq!(r("WITH RECURSIVE c (n) AS (SELECT CAST('a' AS CHAR(3)) UNION ALL SELECT CONCAT(n, 'b') FROM c WHERE LENGTH(n) < 3) SELECT n FROM c"), vec!["a", "ab", "abb"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");

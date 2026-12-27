@@ -3469,10 +3469,11 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     let defs = held_columns(&first.columns, &first.rows);
     // A text column's width, as MySQL takes it from the first member:
     // CAST(... AS CHAR(n)) is n, a string literal its length.
-    let width: Vec<Option<usize>> = if head.items.iter().any(|i| !matches!(i, SelItem::Expr(..))) || head.items.len() != n {
-        vec![None; n]
-    } else {
-        head.items
+    let width_of = |m: &Select| -> Vec<Option<usize>> {
+        if m.items.iter().any(|i| !matches!(i, SelItem::Expr(..))) || m.items.len() != n {
+            return vec![None; n];
+        }
+        m.items
             .iter()
             .map(|i| match i {
                 SelItem::Expr(Expr::Cast { ty, .. }, _) => {
@@ -3484,6 +3485,9 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             })
             .collect()
     };
+    // The widest of the first members (review of 06912ca: 'a' UNION ALL
+    // 'long' is 4 wide); one of unknown width leaves it unknown.
+    let width: Vec<Option<usize>> = std::iter::once(&head).chain(head.union.iter().map(|(_, m)| m)).map(width_of).reduce(|a, b| a.into_iter().zip(b).map(|(x, y)| x.zip(y).map(|(x, y)| x.max(y))).collect()).unwrap_or_else(|| vec![None; n]);
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
     let charge = first.charge.take().unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
