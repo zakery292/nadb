@@ -339,6 +339,15 @@ impl Value {
         })
     }
 
+    /// `coerce` for a value being written: a text into a BIT is its bytes, as
+    /// in MySQL ('1' is 49; mysqldump writes them so without --hex-blob).
+    pub fn into_column(self, kind: &Kind) -> Result<Value, String> {
+        match (self, kind) {
+            (Value::Text(t), Kind::Bit { .. }) if t.len() <= 8 => Value::Bytes(t.into_bytes()).coerce(kind),
+            (v, _) => v.coerce(kind),
+        }
+    }
+
     /// Convert into a column of `kind` (strict: out-of-range and too-long are errors).
     pub fn coerce(self, kind: &Kind) -> Result<Value, String> {
         if self.is_null() {

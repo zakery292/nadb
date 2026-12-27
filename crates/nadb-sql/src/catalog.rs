@@ -371,6 +371,9 @@ pub struct Catalog {
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: BTreeMap<String, String>,
     pub views: BTreeMap<String, Arc<crate::views::View>>,
+    /// The backup whose restore is not finished (load.rs): then nothing
+    /// else of the catalog is read, and every statement is refused.
+    pub unfinished: Option<String>,
 }
 
 impl Catalog {
@@ -382,6 +385,10 @@ impl Catalog {
         };
         let end = prefix_end(&start);
         let mut cat = Catalog::default();
+        if let Some(id) = rd.get(&crate::load::mark_key()) {
+            cat.unfinished = Some(String::from_utf8_lossy(&id).into_owned());
+            return Ok(cat);
+        }
         let mut from = start.clone();
         loop {
             let page = rd.scan(&from, &end, 1000);

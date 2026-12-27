@@ -11,6 +11,9 @@
 //!   nadb sql "STATEMENT" [--db NAME]
 //!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
 //!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
+//!   nadb backup --to DIR|FILE [--node N]     all data of one moment, from a running cluster
+//!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
+//!   nadb backup restore FILE                 into an empty cluster
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
@@ -34,8 +37,10 @@ mod locks;
 mod overlay;
 mod rowlocks;
 mod prio;
+mod rawtext;
 mod processes;
 mod answer;
+mod backup;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
 #[cfg(feature = "alloc-trace")]
@@ -71,12 +76,13 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
+            Some("backup") => &["--cluster", "--to", "--node"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
             Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
@@ -188,6 +194,12 @@ fn real_main() {
             let db = get("--db").unwrap_or_else(|| die("restore needs --db NAME (the database the dump's tables go into)"));
             restore::run(cluster(), &file, &db, flag("--verify-only"));
         }
+        Some("backup") => match (positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..].as_ref(), get("--to")) {
+            ([], Some(to)) => backup::take(&cluster(), &to, get("--node").as_deref()),
+            (["verify", file], None) => backup::verify(file),
+            (["restore", file], None) if get("--node").is_none() => backup::restore(&cluster(), file),
+            _ => die("usage: nadb backup --to DIR|FILE [--node N]  |  nadb backup verify FILE  |  nadb backup restore FILE"),
+        },
         Some("bench") => bench(
             &cluster(),
             get("--n").and_then(|s| s.parse().ok()).unwrap_or(10_000),

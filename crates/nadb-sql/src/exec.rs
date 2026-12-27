@@ -197,7 +197,7 @@ fn omitted_required(c: &ColDef) -> Result<(), String> {
 
 pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
-        Some(Dflt::Value(l)) => match lit_value(l).coerce(&c.kind)? {
+        Some(Dflt::Value(l)) => match lit_value(l).into_column(&c.kind)? {
             Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shifted(&t, crate::zone::offset()))),
             v => Ok(v),
         },
@@ -242,6 +242,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         }
         Stmt::Truncate(n) => return crate::ddl::truncate(n, cat, rd, s),
         Stmt::Sweep => return Ok(crate::ddl::sweep(rd)),
+        Stmt::Load(l) => return crate::load::run(l, rd),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
         Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
@@ -380,7 +381,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
             let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-            let v = v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+            let v = v.into_column(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
             crate::session::check_date(c, &v, s, ins.ignore)?;
             vals[ci] = Some(v);
         }
@@ -462,7 +463,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                     let snapshot = new.clone();
                     let look = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
                     let v = eval(&e, &look, ctx)?;
-                    let v = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+                    let v = v.into_column(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
                     crate::session::check_date(&t.columns[*ci], &v, s, ins.ignore)?;
                     new[*ci] = v;
                 }
@@ -716,7 +717,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-        let v = v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+        let v = v.into_column(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
         crate::session::check_date(c, &v, s, ins_ignore)?;
         vals[ci] = Some(v);
     }
@@ -1120,6 +1121,18 @@ mod tests {
 
     /// The parallel path (prepare on threads, commit in order) gives the same
     /// batch, outcome and error as the serial path, statement by statement.
+    #[test]
+    fn a_bit_takes_bits_numbers_and_bytes() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE b (id INT PRIMARY KEY, b BIT(16))");
+        // As MySQL 8.0: a text is its bytes, also the digits of one.
+        db.ok("INSERT INTO b VALUES (1,'1'),(2,_binary '21'),(3,21),(4,x'15'),(5,b'101'),(6,''),(8,b'1111111100000001')");
+        db.ok("UPDATE b SET b = '7' WHERE id = 6");
+        assert_eq!(db.q("SELECT id, b + 0 FROM b ORDER BY id"), "1|49, 2|12849, 3|21, 4|21, 5|5, 6|55, 8|65281");
+        assert!(db.err("INSERT INTO b VALUES (9, 'abc')").contains("out of range"));
+        assert!(crate::parse_script("SELECT b'12'").is_err());
+    }
+
     #[test]
     fn counters_are_not_catalog_changes() {
         let mut b = Batch::default();

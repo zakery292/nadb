@@ -10,8 +10,8 @@ Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2
 
 nadb runs a real application's schema and data, answers through the normal
 MySQL drivers, and keeps running when a node dies. It is not ready for live
-data: MySQL is not complete (M), there is no encryption (A), and power loss,
-backup and node replacement are unproven (R).
+data: MySQL is not complete (M), there is no encryption (A), and power loss
+and node replacement are unproven (R).
 
 **Next goal:** two services of the reference application run on nadb in a
 development environment for a week without trouble (S1).
@@ -117,7 +117,7 @@ is refused with a clear error, never answered wrongly.
 | Id | What | Doc |
 |---|---|---|
 | ⬜ R1 | Power loss: cut the power of a virtual machine, and a file layer that injects faults (`kill -9` keeps the page cache, so it proves nothing here) | 00 |
-| ⬜ R2 | Backup of nadb itself, and a restore drill | 08 |
+| ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). Open: a table larger than the answer budget (256 MiB at most) must be dumped by mysqldump in pieces | 11 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |

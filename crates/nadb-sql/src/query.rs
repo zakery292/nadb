@@ -5218,7 +5218,7 @@ fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str)
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
         _ => eval(e, &look, ctx)?,
     };
-    let v = v.coerce(&t.columns[ci].kind).map_err(|e| format!("column {}: {}", t.columns[ci].name, e))?;
+    let v = v.into_column(&t.columns[ci].kind).map_err(|e| format!("column {}: {}", t.columns[ci].name, e))?;
     crate::session::check_date(&t.columns[ci], &v, s, false)?;
     Ok(v)
 }
@@ -5692,6 +5692,15 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| format!("table {} does not exist", full))
     };
     Ok(match sh {
+        // (A database is there by its tables, so one without is not known.)
+        Show::CreateDatabase { name, if_not_exists } => {
+            let own = format!("{}.", name);
+            if !cat.tables.keys().chain(cat.views.keys()).any(|k| k.starts_with(&own)) && *name != s.database && !crate::infoschema::is_info_schema(name) {
+                return Err(format!("Unknown database '{}'", name));
+            }
+            let not = if *if_not_exists { "/*!32312 IF NOT EXISTS*/ " } else { "" };
+            simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */", not, name))]])
+        }
         Show::Databases => {
             let mut dbs: Vec<String> = cat.tables.keys().filter_map(|k| k.split('.').next().map(String::from)).collect();
             dbs.push("information_schema".into());
@@ -5822,6 +5831,8 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             "ENGINES" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),
             "COLLATION" => simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen"], vec![vec![text("utf8mb4_0900_ai_ci"), text("utf8mb4"), Value::Int(255), text("Yes"), text("Yes"), Value::Int(0)]]),
             "CHARACTER" | "CHARSET" => simple(&["Charset", "Description", "Default collation", "Maxlen"], vec![vec![text("utf8mb4"), text("UTF-8 Unicode"), text("utf8mb4_0900_ai_ci"), Value::Int(4)]]),
+            // There are none, but WHERE asks for these columns (mysqldump --routines).
+            "FUNCTION" | "PROCEDURE" => simple(&["Db", "Name", "Type", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"], Vec::new()),
             _ => simple(&["Variable_name", "Value"], Vec::new()),
         },
     })

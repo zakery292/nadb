@@ -269,6 +269,7 @@ dependencies = [
 name = "nadb"
 version = "0.0.1"
 dependencies = [
+ "lz4_flex",
  "nadb-core",
  "nadb-sql",
  "nadb-store",

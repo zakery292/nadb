@@ -7,7 +7,7 @@ A small, true-quorum, high-availability SQL database, started for a production I
 - the MySQL wire protocol: `mysql2`, Sequelize and `mysqldump` files work; not all of MySQL does yet
 
 **What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
-Design: `docs/00` to `10`; start with `00-testing-charter.md` and `02-write-path.md`.
+Design: `docs/00` to `11`; start with `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
 untrusted network: there is no encryption, and the console and the internal

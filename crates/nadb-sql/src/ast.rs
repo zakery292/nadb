@@ -339,6 +339,8 @@ pub enum Stmt {
     /// Clear some rows of dropped tables (ddl.rs): from the Peacekeeper to
     /// itself, never read from a text.
     Sweep,
+    /// A piece of a backup being restored (load.rs): never read from a text.
+    Load(crate::load::Load),
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
     Other(String),
@@ -350,7 +352,7 @@ pub enum Stmt {
 impl Stmt {
     /// Does it change what tables or views there are?
     pub fn is_ddl(&self) -> bool {
-        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. })
+        matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
 
@@ -511,6 +513,7 @@ pub enum Show {
     Tables { db: Option<String>, like: Option<String>, full: bool },
     Columns { table: TableRef, full: bool },
     CreateTable(TableRef),
+    CreateDatabase { name: String, if_not_exists: bool },
     /// SHOW CREATE VIEW.
     CreateView(TableRef),
     Index(TableRef),

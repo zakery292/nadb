@@ -311,6 +311,11 @@ it is the default: nadb would forget it.
   refused (1235) unless set to their default. Others are passed over.
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
+A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
+bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
+elsewhere it is 1300. A BIT is answered as its bytes, `b'101'` is a value of
+bits, and a text written into a BIT is its bytes, all as in MySQL.
+
 `CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
 which every connection saw and which stayed.
 
@@ -407,8 +412,9 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
     gives a `SUM` or `AVG` too; computed `UNSIGNED` columns are typed signed; a
     `UNION` of a `TIME` and a date gives the time as it is (MySQL puts today's
     date before it).
-  - Numbers: the last digits of `SUM` and `AVG` of a division; a `DOUBLE` of
-    1e15 or more is written with all its digits (MySQL: 1e15), one below 1e-4 too.
+  - Numbers: the last digits of `SUM` and `AVG` of a division; in a text
+    (`CONCAT`), a `DOUBLE` of 1e15 or more is written with all its digits (MySQL:
+    1e15), one below 1e-4 too. (As a result column it is as in MySQL.)
   - Dates: `tm IN (SELECT text ...)` compares as times; fractions of a second of
     dates made from texts.
   - `JSON_VALUE` has `NULL ON EMPTY`, `NULL ON ERROR` and `ERROR ON ERROR`;

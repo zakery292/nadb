@@ -10,6 +10,7 @@ nadb-core = { path = "../nadb-core" }
 nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
 ratatui = "0.29"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 
 [[bin]]
 name = "nadb"

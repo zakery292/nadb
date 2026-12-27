@@ -395,8 +395,13 @@ fn column_def(out: &mut Vec<u8>, db: &str, table: &str, name: &str, t: &ColType)
     out.extend_from_slice(&[0, 0]);
 }
 
-/// A DOUBLE with as many digits after the point as its type says.
+/// A DOUBLE with as many digits after the point as its type says; a BIT as
+/// its bytes, not its number (mysqldump read "21" as two of them).
 fn fixed(b: Vec<u8>, t: &ColType) -> Vec<u8> {
+    if t.code == 16 {
+        let n: u64 = std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        return n.to_be_bytes()[8 - (t.len as usize).div_ceil(8).clamp(1, 8)..].to_vec();
+    }
     match std::str::from_utf8(&b).ok().filter(|_| t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
         Some(f) => format!("{:.*}", t.decimals as usize, f).into_bytes(),
         None => b,
@@ -489,7 +494,7 @@ fn binary_value(out: &mut Vec<u8>, v: &J, t: &ColType) {
                 out.extend_from_slice(&us.to_le_bytes());
             }
         }
-        _ => lenstr(out, &s),
+        _ => lenstr(out, &fixed(s, t)),
     }
 }
 
@@ -2146,8 +2151,10 @@ impl Conn {
                     self.ok(0, 0, false, "");
                 }
                 0x03 => {
-                    let text = String::from_utf8_lossy(body);
-                    self.query(&text, None);
+                    match crate::rawtext::text(body) {
+                        Ok(text) => self.query(&text, None),
+                        Err(e) => self.err(1300, "HY000", &e),
+                    };
                 }
                 0x16 => {
                     // Limits per connection (review of 2e9d8d7: prepared text
@@ -2160,8 +2167,10 @@ impl Conn {
                         self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
                     } else if self.prepared_bytes().0 + body.len() > MAX_STMT_TEXT {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
+                    } else if let Err(e) = crate::rawtext::text(body) {
+                        self.err(1300, "HY000", &e);
                     } else {
-                    let sql = String::from_utf8_lossy(body).into_owned();
+                    let sql = crate::rawtext::text(body).unwrap_or_default().into_owned();
                     let at = placeholders(&sql);
                     let id = self.next_stmt;
                     self.next_stmt += 1;

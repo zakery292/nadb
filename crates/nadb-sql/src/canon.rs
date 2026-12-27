@@ -64,6 +64,11 @@ pub fn canon(kind: &Kind, v: &Value, out: &mut Vec<u8>) {
         return;
     }
     match kind {
+        // A text for a BIT is its bytes (value.rs into_column).
+        Kind::Bit { .. } if matches!(v, Value::Text(t) if t.len() <= 8) => {
+            let bytes = v.to_text().unwrap_or_default().into_bytes();
+            canon(kind, &Value::Bytes(bytes), out)
+        }
         Kind::Int { .. } | Kind::Year | Kind::Bit { .. } => match as_int(v) {
             Some(i) => put(out, T_INT, &i.to_le_bytes()),
             None => odd(v, out),

@@ -1,0 +1,68 @@
+#!/bin/bash
+# The way out of nadb (docs/11-backup.md): mysqldump of a running scratch
+# cluster, taken while a client writes, loads into nadb and into MySQL with the
+# same rows. Seconds. Needs mysql and mysqldump.
+#   scripts/dump-drill.sh
+# NADB_BIN, DRILL_PORT (default 17100): as backup-drill.sh.
+# MYSQL_AT="-h127.0.0.1 -P3306 -uroot" and MYSQL_DB: also load into that empty
+# database of a real MySQL (its password in MYSQL_AT_PWD). A few MB.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+export NADB_BIN=${NADB_BIN:-$here/../target/release/nadb}
+P=${DRILL_PORT:-17100}; DIR=$(mktemp -d /tmp/nadb-dump.XXXXXX)
+export NADB_DATA=$DIR/data NADB_CLUSTER="0=D@127.0.0.1:$P:$((P+100)),1=D@127.0.0.1:$((P+1)):$((P+101)),2=W@127.0.0.1:$((P+2)):$((P+102))"
+export NADB_ARGS_0="--mysql 127.0.0.1:$((P+206))" NADB_ARGS_1=
+trap '"$here/local-cluster.sh" stop >/dev/null; rm -rf "$DIR"' EXIT
+at="--no-defaults --ssl-mode=DISABLED --default-character-set=utf8mb4 -h127.0.0.1 -P$((P+206)) -uroot"
+nadb() { MYSQL_PWD= mysql $at -N -B "$@"; }
+# shellcheck disable=SC2086
+real() { MYSQL_PWD=${MYSQL_AT_PWD:-} mysql --no-defaults --default-character-set=utf8mb4 $MYSQL_AT -N -B "$@"; }
+fails=0
+is() { if [ -n "$2" ] && [ "$2" = "$3" ]; then echo "   ok: $1"; else echo "   FAILED: $1:"; diff <(echo "$2") <(echo "$3") | head -8; fails=$((fails + 1)); fi; }
+
+"$here/local-cluster.sh" start >/dev/null
+for _ in $(seq 100); do nadb -e "SELECT 1" >/dev/null 2>&1 && break; sleep 0.1; done
+nadb <<'SQL' || exit 1
+CREATE DATABASE IF NOT EXISTS out1; USE out1;
+CREATE TABLE accounts (id INT PRIMARY KEY, balance DECIMAL(12,2) NOT NULL, CHECK (balance > -1000000));
+CREATE TABLE moves (id BIGINT AUTO_INCREMENT PRIMARY KEY, src INT NOT NULL, dst INT NOT NULL, amount DECIMAL(12,2) NOT NULL, at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), KEY (src), KEY (dst), CONSTRAINT f1 FOREIGN KEY (src) REFERENCES accounts (id), CONSTRAINT f2 FOREIGN KEY (dst) REFERENCES accounts (id));
+CREATE TABLE kinds (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, t TINYINT, b BIGINT UNSIGNED, de DECIMAL(30,10), f FLOAT, d DOUBLE, s VARCHAR(100), c CHAR(5) COLLATE utf8mb4_bin, bi VARBINARY(20), x BLOB, j JSON, e ENUM('a','b c'), st SET('x','y'), da DATE, ti TIME(2), dt DATETIME(6), ts TIMESTAMP NULL, y YEAR, b1 BIT(1), b5 BIT(5) DEFAULT b'101', b64 BIT(64), vd VARBINARY(4) DEFAULT x'00FF', g INT GENERATED ALWAYS AS (t * 2) STORED, KEY (s(10)), UNIQUE KEY (bi)) COMMENT='all ''kinds''';
+INSERT INTO kinds (t, b, de, f, d, s, c, bi, x, j, e, st, da, ti, dt, ts, y, b1, b5, b64) VALUES
+ (-5, 18446744073709551615, '-12345678901234567890.0123456789', 1.5, 1e-300, 'it''s; -- "q" \\ \n žluťoučký 🐎', 'Ab', x'00FF0A275C1A22', x'0001', '{"a": [1, null, "ž"], "b": 1.0}', 'b c', 'x,y', '2024-02-29', '-100:00:00.25', '9999-12-31 23:59:59.999999', '2026-12-27 01:02:03', 1999, b'1', b'10101', b'1000000000000000000000000000000000000000000000000000000000000001'),
+ (0, 0, 0, 0.1, 0.1, '', '', '', '', '[]', 'a', '', '1000-01-01', '00:00:00', '2000-01-01 00:00:00', NULL, 2155, b'0', 0, x'3231'),
+ (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE VIEW totals AS SELECT src AS id, SUM(amount) AS sent, COUNT(*) AS n FROM moves GROUP BY src;
+SQL
+{ echo -n "INSERT INTO accounts VALUES (1,1000)"; for i in $(seq 2 50); do echo -n ",($i,1000)"; done; echo ";"; } | nadb out1
+echo "INSERT INTO kinds (x) VALUES (x'$(head -c 60000 /dev/urandom | od -An -v -tx1 | tr -d ' \n')')" | nadb out1
+touch "$DIR/go"
+while [ -e "$DIR/go" ]; do a=$((RANDOM % 50 + 1)); b=$((RANDOM % 50 + 1)); [ $a = $b ] && continue
+  echo "START TRANSACTION; UPDATE accounts SET balance = balance - 3 WHERE id = $a; UPDATE accounts SET balance = balance + 3 WHERE id = $b; INSERT INTO moves (src, dst, amount) VALUES ($a, $b, 3); COMMIT;"
+done | nadb out1 --force 2>/dev/null & w=$! # (--force: a conflict is only that transaction)
+sleep 2
+
+# (Accounts are dumped before moves: only one moment for both agrees.)
+sums="SELECT SUM(balance) FROM accounts; SELECT COUNT(*) FROM accounts a WHERE balance <> 1000 - COALESCE((SELECT SUM(amount) FROM moves WHERE src = a.id), 0) + COALESCE((SELECT SUM(amount) FROM moves WHERE dst = a.id), 0)"
+prints() { # command, database
+  local t; for t in accounts moves kinds totals; do echo "$t $($1 "$2" -e "SELECT COUNT(*) FROM $t") $($1 "$2" -e "SET time_zone = '+00:00'; SELECT * FROM $t ORDER BY 1" | md5sum)"; done
+}
+for how in "--single-transaction" "--single-transaction --hex-blob --routines --triggers --events"; do
+  echo "== mysqldump $how, while a client writes"
+  m0=$(nadb -e "SELECT COUNT(*) FROM out1.moves")
+  MYSQL_PWD= mysqldump $at $how out1 >"$DIR/dump.sql" || { echo "   FAILED: mysqldump"; fails=$((fails + 1)); }
+  m1=$(nadb -e "SELECT COUNT(*) FROM out1.moves")
+  echo "   $((m1 - m0)) transactions were written meanwhile"
+  nadb -e "DROP DATABASE IF EXISTS back; CREATE DATABASE back"; nadb back <"$DIR/dump.sql" || fails=$((fails + 1))
+  is "loaded into nadb: accounts and moves are of one moment" "$(nadb back -e "$sums")" $'50000.00\n0'
+  is "the rows of kinds are the same" "$(nadb back -e "SELECT * FROM kinds" | md5sum)" "$(nadb out1 -e "SELECT * FROM kinds" | md5sum)"
+  if [ -n "${MYSQL_AT:-}" ]; then
+    real -e "DROP DATABASE IF EXISTS $MYSQL_DB; CREATE DATABASE $MYSQL_DB"
+    real "$MYSQL_DB" <"$DIR/dump.sql" || fails=$((fails + 1))
+    is "MySQL holds the same: count and content of every table and view" "$(prints real "$MYSQL_DB")" "$(prints nadb back)"
+  fi
+done
+rm "$DIR/go"; wait $w
+echo "== mysqldump --databases out1 back"
+MYSQL_PWD= mysqldump $at --databases out1 back --single-transaction >"$DIR/all.sql" || fails=$((fails + 1))
+is "both are in it, with every table" "$(grep -c '^CREATE DATABASE\|^CREATE TABLE' "$DIR/all.sql")" 8
+if [ $fails = 0 ]; then echo "dump drill passed"; else echo "dump drill: $fails FAILED"; exit 1; fi

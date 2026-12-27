@@ -1076,6 +1076,16 @@ impl<'a> Parser<'a> {
             }
             return Ok(Show::Columns { table, full });
         }
+        if self.is_kw("CREATE") && (self.is_kw_at(1, "DATABASE") || self.is_kw_at(1, "SCHEMA")) {
+            self.bump();
+            self.bump();
+            let if_not_exists = self.eat_kw("IF");
+            if if_not_exists {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+            }
+            return Ok(Show::CreateDatabase { name: self.ident()?, if_not_exists });
+        }
         if self.is_kw("CREATE") && self.is_kw_at(1, "VIEW") {
             self.bump();
             self.bump();
@@ -2072,6 +2082,13 @@ impl<'a> Parser<'a> {
                         return self.err("X'...' holds only hexadecimal digits");
                     }
                     Lit::Num(format!("0x{}", h))
+                } else if w.eq_ignore_ascii_case("b") {
+                    // (It was the text '0101'.)
+                    if !s.bytes().all(|c| matches!(c, b'0' | b'1')) {
+                        return self.err("b'...' holds only 0 and 1");
+                    }
+                    let bits = format!("{}{}", "0".repeat((8 - s.len() % 8) % 8), s);
+                    Lit::Num(format!("0x{}", bits.as_bytes().chunks(4).map(|c| char::from_digit(c.iter().fold(0, |n, b| n * 2 + u32::from(b - b'0')), 16).unwrap()).collect::<String>()))
                 } else {
                     Lit::Str(s)
                 }

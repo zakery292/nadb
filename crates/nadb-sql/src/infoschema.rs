@@ -66,6 +66,10 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     ("views", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("VIEW_DEFINITION", false), ("CHECK_OPTION", false), ("IS_UPDATABLE", false), ("DEFINER", false), ("SECURITY_TYPE", false), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false)]),
     ("triggers", &[("TRIGGER_SCHEMA", false), ("TRIGGER_NAME", false), ("EVENT_OBJECT_TABLE", false)]),
     ("routines", &[("ROUTINE_SCHEMA", false), ("ROUTINE_NAME", false), ("ROUTINE_TYPE", false)]),
+    // (Asked for by mysqldump: nadb keeps no histograms and no tablespaces.)
+    ("column_statistics", &[("SCHEMA_NAME", false), ("TABLE_NAME", false), ("COLUMN_NAME", false), ("HISTOGRAM", false)]),
+    ("files", &[("FILE_NAME", false), ("FILE_TYPE", false), ("TABLESPACE_NAME", false), ("LOGFILE_GROUP_NAME", false), ("ENGINE", false), ("TOTAL_EXTENTS", true), ("INITIAL_SIZE", true), ("EXTENT_SIZE", true), ("EXTRA", false)]),
+    ("partitions", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PARTITION_NAME", false), ("TABLESPACE_NAME", false)]),
     ("engines", &[("ENGINE", false), ("SUPPORT", false), ("COMMENT", false), ("TRANSACTIONS", false), ("XA", false), ("SAVEPOINTS", false)]),
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
@@ -163,6 +167,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         }
         let (shown, table_collation) = crate::describe::columns(cat, t);
         if view.is_none() {
+        data.entry("partitions").or_default().push(vec![s("def"), s(db), s(name), null.clone(), null.clone()]);
         data.entry("tables").or_default().push(vec![
             s("def"), s(db), s(name), s("BASE TABLE"), s("nadb"), n(10), s("Dynamic"), n(0), n(0), n(0), n(0), n(0), n(0),
             t.auto_increment_start.map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s(&table_collation), null.clone(), s(""),

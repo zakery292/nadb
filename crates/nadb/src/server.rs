@@ -2063,11 +2063,26 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     let _ = stream_frames(&mut w, rx);
                     return;
                 }
+                if l == "BACKUP" && writer.is_none() {
+                    // The same, for `nadb backup`: few pages waiting, and a
+                    // reader that is too slow is cut off (backup.rs).
+                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+                    if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                        return;
+                    }
+                    let _ = stream_frames(&mut crate::backup::Paced::new(&mut w), rx);
+                    return;
+                }
                 let (tx_reply, rx) = crate::answer::channel();
                 // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
                 let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
                     let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
                     (None, Duration::from_secs(10))
+                } else if let Some(rest) = l.strip_prefix("LOAD ") {
+                    // A piece of a backup being restored (backup.rs).
+                    let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
+                    let tx = SqlOpts { conn, ..SqlOpts::default() };
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
                 } else if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
                     let n: usize = match it.next().and_then(|n| n.parse().ok()) {
@@ -2716,8 +2731,11 @@ pub(crate) struct SqlOpts {
 }
 
 /// What must be checked first of the views `stmt` reads: the answer to send
-/// in its place, or None.
+/// in its place, or None. (Also while a restore is unfinished: nothing runs.)
 fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<String> {
+    if let Some(id) = cat.unfinished.as_ref().filter(|_| !matches!(stmt, Stmt::Load(_))) {
+        return Some(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&nadb_sql::load::unfinished(id))));
+    }
     let right = opts.views.as_ref()?;
     if cat.views.is_empty() {
         return None;
@@ -3352,6 +3370,12 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
         // A FLOAT column holds a 32-bit value: show the fewest digits that
         // read back as the same 32-bit value, as MySQL does (407.7, not
         // 407.70001220703125, the same stored number printed as a double).
+        // Very large and small ones with an exponent, as MySQL: written out,
+        // 1e-300 is more digits than a number read back may have (it was 0).
+        Value::Float(f) if f.is_finite() && *f != 0.0 && !(1e-15..1e15).contains(&f.abs()) => match kind {
+            Kind::Float { single: true, .. } => format!("{:e}", *f as f32),
+            _ => format!("{:e}", f),
+        },
         Value::Float(f) if f.is_finite() && matches!(kind, Kind::Float { single: true, .. }) => format!("{}", *f as f32),
         Value::Float(f) if f.is_finite() => format!("{}", f),
         Value::Float(_) => "null".into(),

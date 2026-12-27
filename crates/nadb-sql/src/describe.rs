@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::catalog::*;
 use crate::eval::lit_value;
-use crate::value::{type_name, Kind};
+use crate::value::{type_name, Kind, Value};
 
 /// One column as declared.
 pub struct Shown {
@@ -82,13 +82,21 @@ fn default_text(d: &Default, kind: &Kind) -> Option<String> {
         Default::Value(l) => {
             let v = lit_value(l);
             // As the column holds it: 0 in a DECIMAL(8,2) is 0.00.
-            v.clone().coerce(kind).unwrap_or(v).to_text().unwrap_or_default()
+            match (v.clone().into_column(kind).unwrap_or(v), kind) {
+                (Value::UInt(n), Kind::Bit { .. }) => format!("b'{:b}'", n),
+                (Value::Bytes(b), Kind::Bytes { .. }) if !b.is_empty() => hex(&b),
+                (v, _) => v.to_text().unwrap_or_default(),
+            }
         }
         Default::Keyword(k, p) => now_text(k, *p),
         // (uuid(), as MySQL has it.)
         Default::Expr(e @ Expr::Func(_, a)) if a.is_empty() => crate::query::expr_text(e).to_lowercase(),
         Default::Expr(e) => crate::query::expr_text(e),
     })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().fold("0x".to_string(), |s, x| s + &format!("{:02X}", x))
 }
 
 fn now_text(k: &str, p: Option<u32>) -> String {
@@ -278,7 +286,11 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
             }
             Some(Default::Keyword(k, p)) => l.push_str(&format!(" DEFAULT {}", now_text(k, *p))),
             Some(Default::Expr(_)) => l.push_str(&format!(" DEFAULT ({})", sh.default?)),
-            Some(Default::Value(_)) if matches!(def.kind, Kind::Bytes { .. } | Kind::Bit { .. }) => return None,
+            Some(Default::Value(_)) if matches!(def.kind, Kind::Bit { .. }) => l.push_str(&format!(" DEFAULT {}", sh.default?)),
+            Some(Default::Value(v)) if matches!(def.kind, Kind::Bytes { .. }) => match lit_value(v).into_column(&def.kind).ok()? {
+                Value::Bytes(b) => l.push_str(&format!(" DEFAULT {}", std::str::from_utf8(&b).map(quoted).unwrap_or_else(|_| hex(&b)))),
+                _ => return None,
+            },
             Some(Default::Value(_)) => l.push_str(&format!(" DEFAULT {}", quoted(&sh.default?))),
         }
         if let Some((k, p)) = &c.on_update {
@@ -391,6 +403,19 @@ mod tests {
     }
 
     /// What cannot be written that way is shown as it was made.
+    #[test]
+    fn defaults_of_bits_and_bytes_are_written_as_mysql_does() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE bd (id INT PRIMARY KEY, a BIT(8) DEFAULT b'101', b BIT(1) NOT NULL DEFAULT 1, c BIT(8) DEFAULT '1', \
+               e VARBINARY(5) DEFAULT 'ab''c', g VARBINARY(5) DEFAULT x'00ff', h VARBINARY(5) DEFAULT '')");
+        let made = create_table(&db.cat(), db.cat().tables.values().next().unwrap());
+        for l in ["`a` bit(8) DEFAULT b'101'", "`b` bit(1) NOT NULL DEFAULT b'1'", "`c` bit(8) DEFAULT b'110001'", "`e` varbinary(5) DEFAULT 'ab''c'", "`g` varbinary(5) DEFAULT 0x00FF", "`h` varbinary(5) DEFAULT ''"] {
+            assert!(made.contains(&format!("  {},", l)), "{} in {}", l, made);
+        }
+        db.ok("INSERT INTO bd (id) VALUES (1)");
+        assert_eq!(db.q("SELECT a+0, b+0, c+0, HEX(e), HEX(g), HEX(h) FROM bd"), "5|1|49|61622763|00FF|");
+    }
+
     #[test]
     fn a_text_in_a_default_is_not_lost() {
         let sql = "CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9) DEFAULT (CONCAT('a', 'b')))";

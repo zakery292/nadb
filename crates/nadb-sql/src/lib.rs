@@ -19,6 +19,7 @@ pub mod infoschema;
 pub mod json;
 pub mod jsonfn;
 pub mod lexer;
+pub mod load;
 pub mod parser;
 pub mod query;
 pub mod regexpfn;
