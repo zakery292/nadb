@@ -31,7 +31,9 @@ use nadb_sql::exec::{self, Batch, Session};
 use crate::wal::{self, Wal};
 
 pub(crate) enum Ev {
-    Peer { from: NodeId, msg: Message },
+    /// `at`: when the listener read it off the wire (to measure how long
+    /// it waits for the loop).
+    Peer { from: NodeId, msg: Message, at: Instant },
     Client { line: String, reply: mpsc::Sender<String> },
     Flushed { seq: u64 },
     Store(Done),
@@ -130,6 +132,11 @@ pub fn serve(opts: ServeOpts) -> ! {
     );
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
+    // Peer messages have their own channel, read before anything else: in
+    // the one shared channel heartbeats waited 117-191 ms behind SQL, client
+    // and store events on a busy node, past the 150 ms election timeout,
+    // and a loaded cluster changed leader every few seconds.
+    let (peer_tx, peer_rx) = mpsc::sync_channel::<Ev>(65_536);
 
     // Disk thread.
     let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskOp>(65_536);
@@ -139,9 +146,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Outbound peer threads.
-    let mut peers: BTreeMap<NodeId, SyncSender<Vec<u8>>> = BTreeMap::new();
+    let mut peers: BTreeMap<NodeId, SyncSender<(Instant, Vec<u8>)>> = BTreeMap::new();
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8_192);
+        let (tx, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(8_192);
         let (addr, my_id, to) = (m.peer_addr(), me.id, m.id);
         thread::Builder::new().name(format!("out-{}", to)).spawn(move || outbound(addr, my_id, rx)).unwrap();
         peers.insert(m.id, tx);
@@ -150,7 +157,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Listeners.
     let shared_catalog: SharedCatalog = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
     {
-        let ev_tx = ev_tx.clone();
+        let ev_tx = peer_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
         thread::Builder::new().name("peer-listen".into()).spawn(move || peer_listener(l, ev_tx, ids)).unwrap();
@@ -218,6 +225,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Elections are logged with what this node had last heard, so a term
     // change can be explained afterwards (nothing recorded them before).
     let mut seen_term = 0u64;
+    let mut last_wait_note = Instant::now() - Duration::from_secs(10);
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
@@ -299,6 +307,8 @@ pub fn serve(opts: ServeOpts) -> ! {
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
         let ev = if let Some(ev) = (!paused).then(|| released.pop_front()).flatten() {
             Some(ev)
+        } else if let Ok(ev) = peer_rx.try_recv() {
+            Some(ev)
         } else {
             match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
                 Ok(ev) => Some(ev),
@@ -331,8 +341,13 @@ pub fn serve(opts: ServeOpts) -> ! {
             None => what,
         };
         match ev {
-            Some(Ev::Peer { from, msg }) => {
+            Some(Ev::Peer { from, msg, at }) => {
                 heard.insert(from, Instant::now());
+                let waited = at.elapsed();
+                if waited >= Duration::from_millis(100) && last_wait_note.elapsed() >= Duration::from_secs(1) {
+                    last_wait_note = Instant::now();
+                    eprintln!("nadb: a message from node {} waited {} ms for the loop", from, waited.as_millis());
+                }
                 outs = node.step(now(), Input::Receive { from, msg })
             }
             Some(Ev::Flushed { seq }) => outs = node.step(now(), Input::FlushDone { seq }),
@@ -868,7 +883,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             match out {
                 Output::Send { to, msg } => {
                     if let Some(tx) = peers.get(&to) {
-                        let _ = tx.try_send(encode_message(&msg)); // full or down: drop, the protocol retries
+                        let _ = tx.try_send((Instant::now(), encode_message(&msg))); // full or down: drop, the protocol retries
                     }
                 }
                 Output::SaveHardState(h) => {
@@ -1114,7 +1129,17 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
     }
 }
 
-fn outbound(addr: String, my_id: NodeId, rx: Receiver<Vec<u8>>) {
+fn outbound(addr: String, my_id: NodeId, rx: Receiver<(Instant, Vec<u8>)>) {
+    // How long a message sat in this queue before it went out (logged at
+    // most once a second, over 100 ms): heartbeats behind log entries.
+    let mut noted = Instant::now() - Duration::from_secs(10);
+    let mut note = |queued: Instant, len: usize, bytes: usize| {
+        let w = queued.elapsed();
+        if w >= Duration::from_millis(100) && noted.elapsed() >= Duration::from_secs(1) {
+            noted = Instant::now();
+            eprintln!("nadb: a message to {} waited {} ms in the send queue ({} queued behind it, {} bytes)", addr_label(&addr), w.as_millis(), len, bytes);
+        }
+    };
     loop {
         let stream = addr
             .to_socket_addrs()
@@ -1133,13 +1158,15 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Vec<u8>>) {
             continue;
         }
         'conn: loop {
-            let Ok(first) = rx.recv() else { return };
+            let Ok((q, first)) = rx.recv() else { return };
+            note(q, 0, first.len());
             if write_frame(&mut w, &first).is_err() {
                 break 'conn;
             }
             loop {
                 match rx.try_recv() {
-                    Ok(m) => {
+                    Ok((q, m)) => {
+                        note(q, 0, m.len());
                         if write_frame(&mut w, &m).is_err() {
                             break 'conn;
                         }
@@ -1153,6 +1180,10 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Vec<u8>>) {
             }
         }
     }
+}
+
+fn addr_label(a: &str) -> &str {
+    a
 }
 
 fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
@@ -1173,7 +1204,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, ids: Vec<NodeId>) {
             while let Ok(frame) = read_frame(&mut r) {
                 match decode_message(&frame) {
                     Ok(msg) => {
-                        if ev.send(Ev::Peer { from, msg }).is_err() {
+                        if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
                             return;
                         }
                     }

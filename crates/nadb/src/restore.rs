@@ -471,9 +471,24 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
     }
 }
 
+/// TABLES from the Peacekeeper, retried through elections and dropped
+/// connections within `wait`.
+fn tables_answer(members: &[Member], wait: std::time::Duration) -> Option<String> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(r) = simple_request(members, "TABLES").filter(|r| field(r, "ok") == Some("true")) {
+            return Some(r);
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
 /// The definition fingerprint nadb holds for a table (TABLES `shape`).
 fn existing_shape(conn: &mut SqlConn, full: &str) -> Option<String> {
-    let tables = simple_request(conn.members(), "TABLES")?;
+    let tables = tables_answer(conn.members(), std::time::Duration::from_secs(30))?;
     tables.split("{\"name\":").skip(1).map(|o| format!("{{\"name\":{}", o)).find(|o| field(o, "name") == Some(full)).and_then(|o| field(&o, "shape").map(String::from))
 }
 
@@ -604,7 +619,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         eprintln!("restore: could not confirm a commit barrier; the checks may not see the last statements");
     }
     let min_at = settled.unwrap_or(0);
-    let tables = simple_request(members, "TABLES").unwrap_or_default();
+    // The definitions, asked until a Peacekeeper answers: the checks can
+    // land in an election, and an empty answer counted every table as
+    // "definition differs" although rows and content matched.
+    let tables = tables_answer(members, std::time::Duration::from_secs(120)).unwrap_or_default();
     // Split the TABLES reply into one JSON object per table.
     let mut info: BTreeMap<String, String> = BTreeMap::new();
     for obj in tables.split("{\"name\":").skip(1) {
