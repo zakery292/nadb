@@ -1076,10 +1076,12 @@ impl Conn {
     }
 
     /// The value of an expression that reads no table.
-    fn value_of(&self, text: &str) -> Result<nadb_sql::value::Value, String> {
+    /// `ctx`: one per statement, so every NOW() of it is the same time (as
+    /// MySQL; review of 4a7b71c: SET @a = NOW(6), @b = NOW(6) differed).
+    fn value_of(&self, text: &str, ctx: &mut nadb_sql::eval::Ctx) -> Result<nadb_sql::value::Value, String> {
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
             Ok(nadb_sql::ast::Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
-                nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut local_ctx(), &self.session()).map(|r| r.rows[0][0].clone())
+                nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, ctx, &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
         }
@@ -1148,8 +1150,9 @@ impl Conn {
                 return Err((1582, "42000", format!("Incorrect parameter count in the call to native function '{}'", name)));
             }
             let mut vals = Vec::new();
+            let mut ctx = local_ctx();
             for a in args {
-                vals.push(self.value_of(a).map_err(|e| (1235, "42000", format!("{}: {}", name, e)))?);
+                vals.push(self.value_of(a, &mut ctx).map_err(|e| (1235, "42000", format!("{}: {}", name, e)))?);
             }
             let v = self.lock(op, vals.first().and_then(|v| v.to_text()), vals.get(1).and_then(|v| v.as_f64()))?;
             // (A selected call keeps its text as the column's title.)
@@ -2083,15 +2086,18 @@ impl Conn {
                 // The user variables first: each is worked out from the values
                 // before the statement, and if one fails nothing is set.
                 let mut set = Vec::new();
+                let mut ctx = local_ctx();
                 for (name, text) in var_sets(sql) {
                     let text = put_vars(&text, &self.vars).unwrap_or(text);
-                    let local = self.value_of(&text);
+                    let local = self.value_of(&text, &mut ctx);
                     match local {
                         Ok(v) => set.push((name, nadb_sql::query::literal_text(&v))),
                         // (A dump saves settings nadb may not have.)
                         Err(e) if e.starts_with("unknown column @@") => set.push((name, "NULL".into())),
                         Err(e) => {
-                            let (code, state) = if e.starts_with("unknown column") { (1054, "42S22") } else { (1235, "42000") };
+                            // By kind, as every other path (review of 3c371ac: POW(-2,0.5)
+                            // said 1235, MySQL 1690); what nadb cannot set yet stays 1235.
+                            let (code, state) = if e.starts_with("only an expression") { (1235, "42000") } else { error_code("statement", &e) };
                             self.err(code, state, &e);
                             return false;
                         }

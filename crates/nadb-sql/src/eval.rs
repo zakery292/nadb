@@ -1487,9 +1487,10 @@ fn conv(n: &str, from: i128, to: i128) -> Option<String> {
             m
         }
     } else if over {
-        // Unsigned: too large is the maximum, too small (a negative past
-        // 2^64) is 0, as MySQL (review of c2ef7c6).
-        if neg { 0 } else { u64::MAX }
+        // Unsigned: too large is the maximum. A negative past 2^64 is 0 in
+        // base 10 but the maximum in other bases: what MySQL 8.0 does
+        // (reviews of c2ef7c6 and 4a7b71c, a 200-case matrix).
+        if neg && fb == 10 { 0 } else { u64::MAX }
     } else if neg {
         v.wrapping_neg()
     } else {
