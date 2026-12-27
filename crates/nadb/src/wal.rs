@@ -268,8 +268,10 @@ impl Wal {
         let mut f = f;
         f.seek(SeekFrom::Start(cut))?;
         self.file = BufWriter::with_capacity(1 << 20, f);
-        self.unsynced.clear(); // removed or rewritten; the active file is synced below when asked
-        Ok(())
+        // On the disk before anything is written in its place: sectors arrive
+        // in any order, and an old record behind a new one of the same length
+        // would be read as part of the log.
+        self.sync()
     }
 
     /// Entries up to `base` are now in the engine's durable state: record the

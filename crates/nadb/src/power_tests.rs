@@ -263,7 +263,7 @@ fn run(name: &str, found: &[u64], n: u64, test: impl Fn(u64, &Path) -> Result<()
 #[test]
 #[ignore = "fails until the fixes that follow"]
 fn power_cut_log() {
-    run("log", &[0, 3, 65], 300, |seed, dir| log_seed(seed, dir, false));
+    run("log", &[0, 3, 65, 1, 6], 300, |seed, dir| log_seed(seed, dir, false));
 }
 
 #[test]
