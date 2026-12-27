@@ -1,6 +1,7 @@
 // Cluster screen: node table with a log ruler per node, the Peacekeeper's
 // peer progress, a write-rate graph and the event log.
 import { el, svg, bytes, num, clock, duration } from './util.js';
+import { mountHealth } from './health.js';
 
 const ROLE_TEXT = {
   peacekeeper: 'Peacekeeper', follower: 'Follower', witness: 'Witness',
@@ -34,10 +35,14 @@ export function mountOverview(root, cluster) {
   const eventsList = el('ol', { class: 'events', attrs: { reversed: true } });
   const live = el('p', { class: 'sr-only', attrs: { 'aria-live': 'polite' } });
 
+  const healthSection = el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-health' } });
+  mountHealth(healthSection, cluster);
+
   root.append(
     el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-nodes' } },
       el('h2', { id: 'h-nodes', text: 'Nodes' }),
       el('div', { class: 'scroll-x' }, nodesTable)),
+    healthSection,
     el('div', { class: 'split' },
       el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-activity' } },
         el('h2', { id: 'h-activity', text: 'Writes' }),

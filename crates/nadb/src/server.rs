@@ -92,6 +92,9 @@ pub struct ServeOpts {
     pub http: Option<String>,
     /// Directory of static files served at / by the HTTP listener.
     pub ui: Option<PathBuf>,
+    /// MySQL wire protocol on this address (doc 10); it sends statements to
+    /// whichever node is the Peacekeeper.
+    pub mysql: Option<String>,
 }
 
 pub fn serve(opts: ServeOpts) -> ! {
@@ -159,6 +162,12 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: HTTP API on http://{}/api/status{}", addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let ui = opts.ui.clone();
         thread::Builder::new().name("http-listen".into()).spawn(move || crate::http::listen(l, ev_tx, ui)).unwrap();
+    }
+    if let Some(addr) = &opts.mysql {
+        let l = TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("binding the MySQL port {}: {}", addr, e)));
+        eprintln!("nadb: MySQL protocol on {}", addr);
+        let members = opts.cluster.clone();
+        thread::Builder::new().name("mysql-listen".into()).spawn(move || crate::mysql::listen(l, members)).unwrap();
     }
 
     // Storage engine, with one background thread for its flushes and compactions.
@@ -594,7 +603,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 Ok(o) => {
                                     r.out.affected += o.affected;
                                     if o.last_insert_id > 0 {
-                                        r.out.last_insert_id = o.last_insert_id;
+                                        if r.out.last_insert_id == 0 {
+                                            r.out.last_insert_id = o.last_insert_id;
+                                        }
                                     }
                                     r.next_row = end;
                                 }
@@ -1421,8 +1432,9 @@ fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> Strin
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"last_insert_id\":{},\"index\":{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"index\":{}{}}}",
         o.affected,
+        o.matched.max(o.affected),
         o.last_insert_id,
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default()

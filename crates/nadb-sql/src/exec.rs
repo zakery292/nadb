@@ -300,7 +300,10 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 None => {
                     counter += 1;
                     vals[ai] = Some(Value::UInt(counter).coerce(&t.columns[ai].kind)?);
-                    out.last_insert_id = counter;
+                    // As MySQL: the first id this statement generated.
+                    if out.last_insert_id == 0 {
+                        out.last_insert_id = counter;
+                    }
                 }
             }
         }
@@ -827,7 +830,7 @@ mod tests {
   KEY `idx_sn` (`sn_hash`)
 ) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci").unwrap();
         let o = run(&db, "INSERT INTO users (email, sn) VALUES ('Bob@x.com','ABC'),('amy@x.com',NULL)").unwrap();
-        assert_eq!(o, Outcome { affected: 2, last_insert_id: 101, ..Default::default() });
+        assert_eq!(o, Outcome { affected: 2, last_insert_id: 100, ..Default::default() });
         let e = run(&db, "INSERT INTO users (email) VALUES ('bob@X.COM')").unwrap_err();
         assert!(e.contains("duplicate entry") && e.contains("uq_email"), "{}", e);
         run(&db, "INSERT IGNORE INTO users (email) VALUES ('BOB@x.com'),('cat@x.com')").unwrap();

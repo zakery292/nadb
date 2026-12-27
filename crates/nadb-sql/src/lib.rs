@@ -6,6 +6,7 @@ pub mod canon;
 pub mod catalog;
 pub mod eval;
 pub mod exec;
+pub mod infoschema;
 pub mod lexer;
 pub mod parser;
 pub mod query;

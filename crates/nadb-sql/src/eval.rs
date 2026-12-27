@@ -434,7 +434,21 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         }
         "lower" | "lcase" => arg(0).to_text().map(|t| Value::Text(t.to_lowercase())).unwrap_or(Value::Null),
         "upper" | "ucase" => arg(0).to_text().map(|t| Value::Text(t.to_uppercase())).unwrap_or(Value::Null),
-        "length" | "octet_length" => arg(0).to_text().map(|t| Value::Int(t.len() as i64)).unwrap_or(Value::Null),
+        "length" | "octet_length" => match arg(0) {
+            Value::Bytes(b) => Value::Int(b.len() as i64),
+            v => v.to_text().map(|t| Value::Int(t.len() as i64)).unwrap_or(Value::Null),
+        },
+        "hex" => match arg(0) {
+            Value::Null => Value::Null,
+            Value::Bytes(b) => Value::Text(b.iter().map(|x| format!("{:02X}", x)).collect()),
+            Value::Int(i) => Value::Text(format!("{:X}", i)),
+            Value::UInt(u) => Value::Text(format!("{:X}", u)),
+            v => Value::Text(v.to_text().unwrap_or_default().bytes().map(|x| format!("{:02X}", x)).collect()),
+        },
+        "unhex" => match arg(0).to_text() {
+            Some(h) if h.len() % 2 == 0 && h.bytes().all(|c| c.is_ascii_hexdigit()) => Value::Bytes((0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()),
+            _ => Value::Null,
+        },
         "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),
         "abs" => match arg(0) {
             Value::Int(i) => Value::Int(i.abs()),

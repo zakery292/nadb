@@ -1,0 +1,1223 @@
+//! MySQL wire protocol front end (doc 10): lets mysql2, Sequelize and the
+//! `mysql` client talk to nadb.
+//!
+//! Each MySQL connection gets its own connection to the Peacekeeper over
+//! the internal client protocol (`SQL <bytes> <db>`), found and followed
+//! across leader changes like the CLI does, so this works on any node.
+//! Statements are translated one at a time; answers come back as JSON and
+//! are turned into OK / ERR packets and result sets (text protocol for
+//! COM_QUERY, binary for prepared statements).
+//!
+//! Handled here, without the cluster: the handshake, SET, USE, transaction
+//! markers, and SELECTs with no FROM (they need only the session:
+//! LAST_INSERT_ID(), @@variables, DATABASE()...).
+//!
+//! Not yet: passwords are not checked (users and grants are doc 06), no
+//! TLS, no multi-statement transactions (ROLLBACK after a write in a
+//! transaction is an error, because the write was already committed).
+
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+
+use crate::cluster::Member;
+use crate::SqlConn;
+
+// ---------- a small JSON reader (answers come from our own server) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    /// Kept as text: big integers and decimals keep every digit.
+    Num(String),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+impl J {
+    pub fn get(&self, k: &str) -> Option<&J> {
+        match self {
+            J::Obj(m) => m.iter().find(|(x, _)| x == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn str(&self) -> Option<&str> {
+        match self {
+            J::Str(s) | J::Num(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn u64(&self) -> u64 {
+        self.str().and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+}
+
+pub fn parse_json(s: &str) -> Option<J> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let v = value(b, &mut i)?;
+    Some(v)
+}
+
+fn ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn value(b: &[u8], i: &mut usize) -> Option<J> {
+    ws(b, i);
+    match *b.get(*i)? {
+        b'n' => {
+            *i += 4;
+            Some(J::Null)
+        }
+        b't' => {
+            *i += 4;
+            Some(J::Bool(true))
+        }
+        b'f' => {
+            *i += 5;
+            Some(J::Bool(false))
+        }
+        b'"' => string(b, i).map(J::Str),
+        b'[' => {
+            *i += 1;
+            let mut out = Vec::new();
+            loop {
+                ws(b, i);
+                if b.get(*i) == Some(&b']') {
+                    *i += 1;
+                    return Some(J::Arr(out));
+                }
+                out.push(value(b, i)?);
+                ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(J::Arr(out));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'{' => {
+            *i += 1;
+            let mut out = Vec::new();
+            loop {
+                ws(b, i);
+                if b.get(*i) == Some(&b'}') {
+                    *i += 1;
+                    return Some(J::Obj(out));
+                }
+                let k = string(b, i)?;
+                ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                let v = value(b, i)?;
+                out.push((k, v));
+                ws(b, i);
+                match b.get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(J::Obj(out));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let st = *i;
+            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                *i += 1;
+            }
+            (st < *i).then(|| J::Num(String::from_utf8_lossy(&b[st..*i]).into_owned()))
+        }
+    }
+}
+
+fn string(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out: Vec<u8> = Vec::new();
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        match c {
+            b'"' => return String::from_utf8(out).ok(),
+            b'\\' => {
+                let e = *b.get(*i)?;
+                *i += 1;
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let h = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+                        *i += 4;
+                        let mut cp = u32::from_str_radix(h, 16).ok()?;
+                        if (0xD800..0xDC00).contains(&cp) && b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
+                            let lo = u32::from_str_radix(std::str::from_utf8(b.get(*i + 2..*i + 6)?).ok()?, 16).ok()?;
+                            *i += 6;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                        let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    other => out.push(other),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+// ---------- packets ----------
+
+struct Io {
+    r: BufReader<TcpStream>,
+    w: TcpStream,
+    seq: u8,
+    out: Vec<u8>,
+}
+
+impl Io {
+    fn read(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let mut h = [0u8; 4];
+            self.r.read_exact(&mut h)?;
+            let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
+            self.seq = h[3].wrapping_add(1);
+            let st = body.len();
+            body.resize(st + n, 0);
+            self.r.read_exact(&mut body[st..])?;
+            if n < 0xff_ffff {
+                return Ok(body);
+            }
+            if body.len() > 256 << 20 {
+                return Err(std::io::Error::other("packet too large"));
+            }
+        }
+    }
+
+    /// Queue a packet (sent by `flush`).
+    fn put(&mut self, p: &[u8]) {
+        let mut rest = p;
+        loop {
+            let n = rest.len().min(0xff_ffff);
+            self.out.extend_from_slice(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, self.seq]);
+            self.seq = self.seq.wrapping_add(1);
+            self.out.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            if n < 0xff_ffff {
+                break;
+            }
+        }
+        if self.out.len() > 1 << 20 {
+            let _ = self.flush();
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.write_all(&self.out)?;
+        self.out.clear();
+        Ok(())
+    }
+}
+
+fn lenenc(out: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        out.push(n as u8);
+    } else if n < 1 << 16 {
+        out.push(0xfc);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 1 << 24 {
+        out.push(0xfd);
+        out.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+    } else {
+        out.push(0xfe);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn lenstr(out: &mut Vec<u8>, s: &[u8]) {
+    lenenc(out, s.len() as u64);
+    out.extend_from_slice(s);
+}
+
+fn read_lenenc(b: &[u8], i: &mut usize) -> Option<u64> {
+    let c = *b.get(*i)?;
+    *i += 1;
+    let take = |i: &mut usize, n: usize| -> Option<u64> {
+        let s = b.get(*i..*i + n)?;
+        *i += n;
+        let mut v = 0u64;
+        for (k, x) in s.iter().enumerate() {
+            v |= (*x as u64) << (8 * k);
+        }
+        Some(v)
+    };
+    match c {
+        0xfb => None,
+        0xfc => take(i, 2),
+        0xfd => take(i, 3),
+        0xfe => take(i, 8),
+        n => Some(n as u64),
+    }
+}
+
+const ST_IN_TRANS: u16 = 0x0001;
+const ST_AUTOCOMMIT: u16 = 0x0002;
+const ST_MORE_RESULTS: u16 = 0x0008;
+
+const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
+    | 0x0000_0002 // FOUND_ROWS
+    | 0x0000_0004 // LONG_FLAG
+    | 0x0000_0008 // CONNECT_WITH_DB
+    | 0x0000_0200 // PROTOCOL_41
+    | 0x0000_2000 // TRANSACTIONS
+    | 0x0000_8000 // SECURE_CONNECTION
+    | 0x0001_0000 // MULTI_STATEMENTS
+    | 0x0002_0000 // MULTI_RESULTS
+    | 0x0004_0000 // PS_MULTI_RESULTS
+    | 0x0008_0000 // PLUGIN_AUTH
+    | 0x0010_0000 // CONNECT_ATTRS
+    | 0x0020_0000; // PLUGIN_AUTH_LENENC_CLIENT_DATA
+
+// ---------- column types ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColType {
+    pub code: u8,
+    pub flags: u16,
+    pub decimals: u8,
+    pub charset: u16,
+    pub len: u32,
+}
+
+const BINARY_FLAG: u16 = 128;
+const UNSIGNED_FLAG: u16 = 32;
+const NUM_FLAG: u16 = 32768;
+
+/// MySQL type of a column from nadb's type name (`int unsigned`,
+/// `decimal(6,2)`, `varchar(20)`, ...); None = a computed value.
+pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
+    let bin = |code, len| ColType { code, flags: BINARY_FLAG, decimals: 0, charset: 63, len };
+    let num = |code, len, unsigned: bool| ColType { code, flags: BINARY_FLAG | NUM_FLAG | if unsigned { UNSIGNED_FLAG } else { 0 }, decimals: 0, charset: 63, len };
+    let text = |code, len| ColType { code, flags: 0, decimals: 0, charset: 255, len };
+    let Some(n) = name else {
+        // Computed: integers as BIGINT, other numbers as DOUBLE, else text.
+        let all_int = !sample.is_empty() && sample.iter().all(|v| matches!(v, J::Num(s) if !s.contains(['.', 'e', 'E'])));
+        let all_num = !sample.is_empty() && sample.iter().all(|v| matches!(v, J::Num(_)));
+        return if all_int {
+            num(8, 21, false)
+        } else if all_num {
+            ColType { decimals: 31, ..num(5, 22, false) }
+        } else {
+            text(253, 1024)
+        };
+    };
+    let unsigned = n.ends_with(" unsigned");
+    let base = n.trim_end_matches(" unsigned");
+    let arg = |i: usize| -> Option<u32> { base.split_once('(').and_then(|(_, a)| a.trim_end_matches(')').split(',').nth(i)).and_then(|x| x.trim().parse().ok()) };
+    let head = base.split('(').next().unwrap_or(base);
+    match head {
+        "tinyint" => num(1, 4, unsigned),
+        "smallint" => num(2, 6, unsigned),
+        "mediumint" => num(9, 9, unsigned),
+        "int" => num(3, 11, unsigned),
+        "bigint" => num(8, 20, unsigned),
+        "decimal" => {
+            let p = arg(0).unwrap_or(10);
+            let s = arg(1).unwrap_or(0);
+            ColType { decimals: s as u8, ..num(246, p + 2, unsigned) }
+        }
+        "float" => ColType { decimals: 31, ..num(4, 12, false) },
+        "double" => ColType { decimals: 31, ..num(5, 22, false) },
+        "varchar" => text(253, arg(0).unwrap_or(255) * 4),
+        "enum" => ColType { flags: 256, ..text(254, 1024) },
+        "tinytext" => text(252, 255),
+        "text" => text(252, 65_535),
+        "mediumtext" => text(252, 16_777_215),
+        "longtext" => text(252, u32::MAX),
+        "varbinary" => bin(253, arg(0).unwrap_or(255)),
+        "blob" => bin(252, 65_535),
+        "mediumblob" => bin(252, 16_777_215),
+        "longblob" => bin(252, u32::MAX),
+        "json" => bin(245, u32::MAX),
+        "date" => bin(10, 10),
+        "time" => bin(11, 10),
+        "datetime" => {
+            let f = arg(0).unwrap_or(0);
+            ColType { decimals: f as u8, ..bin(12, 19 + if f > 0 { f + 1 } else { 0 }) }
+        }
+        "year" => num(13, 4, true),
+        "bit" => ColType { flags: UNSIGNED_FLAG, ..bin(16, arg(0).unwrap_or(1)) },
+        _ => text(253, 1024),
+    }
+}
+
+fn column_def(out: &mut Vec<u8>, db: &str, table: &str, name: &str, t: &ColType) {
+    lenstr(out, b"def");
+    lenstr(out, db.as_bytes());
+    lenstr(out, table.as_bytes());
+    lenstr(out, table.as_bytes());
+    lenstr(out, name.as_bytes());
+    lenstr(out, name.as_bytes());
+    out.push(0x0c);
+    out.extend_from_slice(&t.charset.to_le_bytes());
+    out.extend_from_slice(&t.len.to_le_bytes());
+    out.push(t.code);
+    out.extend_from_slice(&t.flags.to_le_bytes());
+    out.push(t.decimals);
+    out.extend_from_slice(&[0, 0]);
+}
+
+/// A value's bytes in the text protocol (None = NULL).
+fn text_bytes(v: &J) -> Option<Vec<u8>> {
+    match v {
+        J::Null => None,
+        J::Bool(b) => Some(if *b { b"1".to_vec() } else { b"0".to_vec() }),
+        J::Num(s) | J::Str(s) => Some(s.as_bytes().to_vec()),
+        J::Obj(_) => v.get("hex").and_then(|h| h.str()).map(unhex),
+        J::Arr(_) => Some(b"?".to_vec()),
+    }
+}
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+/// `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` → parts.
+fn date_parts(s: &str) -> Option<(u16, u8, u8, u8, u8, u8, u32)> {
+    let (d, t) = s.split_once([' ', 'T']).unwrap_or((s, ""));
+    let mut dp = d.split('-');
+    let y = dp.next()?.parse().ok()?;
+    let mo = dp.next()?.parse().ok()?;
+    let da = dp.next()?.parse().ok()?;
+    let (mut h, mut mi, mut se, mut us) = (0, 0, 0, 0);
+    if !t.is_empty() {
+        let (hms, frac) = t.split_once('.').unwrap_or((t, ""));
+        let mut tp = hms.split(':');
+        h = tp.next()?.parse().ok()?;
+        mi = tp.next().unwrap_or("0").parse().ok()?;
+        se = tp.next().unwrap_or("0").parse().ok()?;
+        if !frac.is_empty() {
+            let f: String = frac.chars().chain(std::iter::repeat('0')).take(6).collect();
+            us = f.parse().ok()?;
+        }
+    }
+    Some((y, mo, da, h, mi, se, us))
+}
+
+/// A value in the binary protocol for a column of type `t`.
+fn binary_value(out: &mut Vec<u8>, v: &J, t: &ColType) {
+    let s = text_bytes(v).unwrap_or_default();
+    let st = String::from_utf8_lossy(&s);
+    let int = || -> i128 { st.parse::<i128>().or_else(|_| st.parse::<f64>().map(|f| f as i128)).unwrap_or(0) };
+    match t.code {
+        1 => out.push(int() as u8),
+        2 | 13 => out.extend_from_slice(&(int() as u16).to_le_bytes()),
+        3 | 9 => out.extend_from_slice(&(int() as u32).to_le_bytes()),
+        8 => out.extend_from_slice(&(int() as u64).to_le_bytes()),
+        4 => out.extend_from_slice(&st.parse::<f32>().unwrap_or(0.0).to_le_bytes()),
+        5 => out.extend_from_slice(&st.parse::<f64>().unwrap_or(0.0).to_le_bytes()),
+        10 | 12 => match date_parts(&st) {
+            Some((y, mo, d, h, mi, se, us)) => {
+                if us > 0 {
+                    out.push(11);
+                } else if h | mi | se > 0 {
+                    out.push(7);
+                } else {
+                    out.push(4);
+                }
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&[mo, d]);
+                if us > 0 || h | mi | se > 0 {
+                    out.extend_from_slice(&[h, mi, se]);
+                }
+                if us > 0 {
+                    out.extend_from_slice(&us.to_le_bytes());
+                }
+            }
+            None => out.push(0),
+        },
+        11 => {
+            let neg = st.starts_with('-');
+            let body = st.trim_start_matches('-');
+            let (hms, frac) = body.split_once('.').unwrap_or((body, ""));
+            let mut p = hms.split(':');
+            let h: u32 = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let mi: u8 = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let se: u8 = p.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let us: u32 = if frac.is_empty() { 0 } else { frac.chars().chain(std::iter::repeat('0')).take(6).collect::<String>().parse().unwrap_or(0) };
+            out.push(if us > 0 { 12 } else { 8 });
+            out.push(neg as u8);
+            out.extend_from_slice(&(h / 24).to_le_bytes());
+            out.extend_from_slice(&[(h % 24) as u8, mi, se]);
+            if us > 0 {
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+        }
+        _ => lenstr(out, &s),
+    }
+}
+
+// ---------- SQL text helpers ----------
+
+/// Byte offsets of `?` placeholders outside quotes, backticks and comments.
+pub fn placeholders(sql: &str) -> Vec<usize> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' && q != b'`' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'?' => out.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A string as a quoted SQL literal (X'..' when it is not UTF-8).
+pub fn quote(v: &[u8]) -> String {
+    match std::str::from_utf8(v) {
+        Ok(s) => {
+            let mut o = String::with_capacity(s.len() + 2);
+            o.push('\'');
+            for c in s.chars() {
+                match c {
+                    '\'' => o.push_str("\\'"),
+                    '\\' => o.push_str("\\\\"),
+                    '\0' => o.push_str("\\0"),
+                    '\n' => o.push_str("\\n"),
+                    '\r' => o.push_str("\\r"),
+                    '\u{1a}' => o.push_str("\\Z"),
+                    c => o.push(c),
+                }
+            }
+            o.push('\'');
+            o
+        }
+        Err(_) => format!("X'{}'", v.iter().map(|b| format!("{:02x}", b)).collect::<String>()),
+    }
+}
+
+/// Decode COM_STMT_EXECUTE parameters into SQL literals.
+fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap<usize, Vec<u8>>) -> Result<Vec<String>, String> {
+    let bad = || "malformed COM_STMT_EXECUTE".to_string();
+    let mut i = 0;
+    let bitmap = b.get(i..i + n.div_ceil(8)).ok_or_else(bad)?.to_vec();
+    i += n.div_ceil(8);
+    let bound = *b.get(i).ok_or_else(bad)?;
+    i += 1;
+    if bound == 1 {
+        types.clear();
+        for _ in 0..n {
+            let t = b.get(i..i + 2).ok_or_else(bad)?;
+            types.push((t[0], t[1] & 0x80 != 0));
+            i += 2;
+        }
+    }
+    if types.len() != n {
+        return Err("parameter types were never sent".into());
+    }
+    let mut out = Vec::with_capacity(n);
+    for (p, &(t, unsigned)) in types.iter().enumerate() {
+        if bitmap[p / 8] & (1 << (p % 8)) != 0 {
+            out.push("NULL".into());
+            continue;
+        }
+        if let Some(data) = long.get(&p) {
+            out.push(quote(data));
+            continue;
+        }
+        let take = |i: &mut usize, k: usize| -> Result<&[u8], String> {
+            let s = b.get(*i..*i + k).ok_or_else(bad)?;
+            *i += k;
+            Ok(s)
+        };
+        let lit = match t {
+            1 => {
+                let x = take(&mut i, 1)?[0];
+                if unsigned { x.to_string() } else { (x as i8).to_string() }
+            }
+            2 | 13 => {
+                let x = u16::from_le_bytes(take(&mut i, 2)?.try_into().unwrap());
+                if unsigned { x.to_string() } else { (x as i16).to_string() }
+            }
+            3 | 9 => {
+                let x = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
+                if unsigned { x.to_string() } else { (x as i32).to_string() }
+            }
+            8 => {
+                let x = u64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap());
+                if unsigned { x.to_string() } else { (x as i64).to_string() }
+            }
+            4 => fmt_float(f32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as f64),
+            5 => fmt_float(f64::from_le_bytes(take(&mut i, 8)?.try_into().unwrap())),
+            6 => "NULL".into(),
+            7 | 10 | 12 => {
+                let len = take(&mut i, 1)?[0] as usize;
+                let d = take(&mut i, len)?;
+                let g = |k: usize| d.get(k).copied().unwrap_or(0) as u32;
+                let y = if len >= 2 { u16::from_le_bytes([d[0], d[1]]) } else { 0 };
+                let mut s = format!("{:04}-{:02}-{:02}", y, g(2), g(3));
+                if t != 10 || len > 4 {
+                    s.push_str(&format!(" {:02}:{:02}:{:02}", g(4), g(5), g(6)));
+                }
+                if len >= 11 {
+                    let us = u32::from_le_bytes([d[7], d[8], d[9], d[10]]);
+                    s.push_str(&format!(".{:06}", us));
+                }
+                format!("'{}'", s)
+            }
+            11 => {
+                let len = take(&mut i, 1)?[0] as usize;
+                let d = take(&mut i, len)?;
+                if len == 0 {
+                    "'00:00:00'".into()
+                } else {
+                    let days = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+                    let mut s = format!("{}{:02}:{:02}:{:02}", if d[0] == 1 { "-" } else { "" }, days * 24 + d[5] as u32, d[6], d[7]);
+                    if len >= 12 {
+                        s.push_str(&format!(".{:06}", u32::from_le_bytes([d[8], d[9], d[10], d[11]])));
+                    }
+                    format!("'{}'", s)
+                }
+            }
+            _ => {
+                let len = read_lenenc(b, &mut i).ok_or_else(bad)? as usize;
+                let d = take(&mut i, len)?;
+                // DECIMAL/NEWDECIMAL arrive as text: keep them numbers.
+                if matches!(t, 0 | 246) && std::str::from_utf8(d).is_ok_and(|s| s.parse::<f64>().is_ok()) {
+                    String::from_utf8_lossy(d).into_owned()
+                } else {
+                    quote(d)
+                }
+            }
+        };
+        out.push(lit);
+    }
+    Ok(out)
+}
+
+fn fmt_float(f: f64) -> String {
+    if !f.is_finite() {
+        "NULL".into()
+    } else if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{}", f as i64)
+    } else {
+        format!("{:?}", f)
+    }
+}
+
+/// The SQL with each `?` replaced by its literal.
+pub fn bind(sql: &str, at: &[usize], lits: &[String]) -> String {
+    let mut out = String::with_capacity(sql.len() + lits.iter().map(|l| l.len()).sum::<usize>());
+    let mut last = 0;
+    for (p, l) in at.iter().zip(lits) {
+        out.push_str(&sql[last..*p]);
+        out.push_str(l);
+        last = p + 1;
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+/// MySQL error code and SQLSTATE for one of nadb's error answers.
+pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
+    let d = detail.to_ascii_lowercase();
+    match kind {
+        "syntax" => (1064, "42000"),
+        "busy" => (1040, "08004"),
+        "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
+        _ if d.contains("duplicate entry") => (1062, "23000"),
+        _ if d.contains("table") && d.contains("does not exist") => (1146, "42S02"),
+        _ if d.contains("already exists") => (1050, "42S01"),
+        _ if d.contains("unknown column") => (1054, "42S22"),
+        _ if d.contains("cannot be null") => (1048, "23000"),
+        _ if d.contains("out of range") => (1264, "22003"),
+        _ if d.contains("too long") => (1406, "22001"),
+        _ if d.contains("not supported") || d.contains("not a write statement") => (1235, "42000"),
+        _ => (1105, "HY000"),
+    }
+}
+
+/// Error text as MySQL writes it where drivers parse it (Sequelize reads
+/// the value and key out of "Duplicate entry 'v' for key 'k'").
+fn mysql_message(detail: &str) -> String {
+    match detail.strip_prefix("duplicate entry") {
+        Some(rest) => format!("Duplicate entry{}", rest),
+        None => detail.to_string(),
+    }
+}
+
+// ---------- connections ----------
+
+struct Prepared {
+    sql: String,
+    at: Vec<usize>,
+    types: Vec<(u8, bool)>,
+    long: HashMap<usize, Vec<u8>>,
+}
+
+struct Conn {
+    io: Io,
+    sql: SqlConn,
+    db: String,
+    user: String,
+    id: u32,
+    last_insert_id: u64,
+    in_tx: bool,
+    tx_writes: u64,
+    autocommit: bool,
+    /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
+    found_rows: bool,
+    stmts: HashMap<u32, Prepared>,
+    next_stmt: u32,
+}
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+pub fn listen(l: TcpListener, members: Vec<Member>) {
+    for s in l.incoming().flatten() {
+        let members = members.clone();
+        thread::Builder::new()
+            .name("mysql-conn".into())
+            .spawn(move || {
+                let _ = s.set_nodelay(true);
+                let Ok(w) = s.try_clone() else { return };
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let mut c = Conn {
+                    io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
+                    sql: SqlConn::new(members),
+                    db: String::new(),
+                    user: String::new(),
+                    id,
+                    last_insert_id: 0,
+                    in_tx: false,
+                    tx_writes: 0,
+                    autocommit: true,
+                    found_rows: false,
+                    stmts: HashMap::new(),
+                    next_stmt: 1,
+                };
+                if c.handshake().is_ok() {
+                    let _ = c.serve();
+                }
+            })
+            .ok();
+    }
+}
+
+impl Conn {
+    fn status(&self) -> u16 {
+        (if self.autocommit { ST_AUTOCOMMIT } else { 0 }) | if self.in_tx { ST_IN_TRANS } else { 0 }
+    }
+
+    fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
+        let mut p = vec![0u8];
+        lenenc(&mut p, affected);
+        lenenc(&mut p, insert_id);
+        p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(info.as_bytes());
+        self.io.put(&p);
+    }
+
+    fn err(&mut self, code: u16, state: &str, msg: &str) {
+        let mut p = vec![0xff];
+        p.extend_from_slice(&code.to_le_bytes());
+        p.push(b'#');
+        p.extend_from_slice(state.as_bytes());
+        p.extend_from_slice(msg.as_bytes());
+        self.io.put(&p);
+    }
+
+    fn eof(&mut self, more: bool) {
+        let mut p = vec![0xfe, 0, 0];
+        p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
+        self.io.put(&p);
+    }
+
+    fn handshake(&mut self) -> std::io::Result<()> {
+        let mut salt = [0u8; 20];
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1) ^ (self.id as u128) << 64;
+        let mut x = seed as u64 | 1;
+        for b in salt.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x % 94 + 33) as u8; // printable, never NUL
+        }
+        let mut p = vec![10u8];
+        p.extend_from_slice(nadb_sql::query::SERVER_VERSION.as_bytes());
+        p.push(0);
+        p.extend_from_slice(&self.id.to_le_bytes());
+        p.extend_from_slice(&salt[..8]);
+        p.push(0);
+        p.extend_from_slice(&(CAPS as u16).to_le_bytes());
+        p.push(255); // utf8mb4_0900_ai_ci
+        p.extend_from_slice(&ST_AUTOCOMMIT.to_le_bytes());
+        p.extend_from_slice(&((CAPS >> 16) as u16).to_le_bytes());
+        p.push(21);
+        p.extend_from_slice(&[0; 10]);
+        p.extend_from_slice(&salt[8..]);
+        p.push(0);
+        p.extend_from_slice(b"mysql_native_password\0");
+        self.io.seq = 0;
+        self.io.put(&p);
+        self.io.flush()?;
+        let r = self.io.read()?;
+        if r.len() < 32 {
+            return Err(std::io::Error::other("short handshake response"));
+        }
+        let caps = u32::from_le_bytes(r[0..4].try_into().unwrap());
+        self.found_rows = caps & 0x2 != 0;
+        if caps & 0x800 != 0 {
+            self.err(1045, "28000", "nadb does not offer TLS yet: connect without SSL");
+            self.io.flush()?;
+            return Err(std::io::Error::other("client wanted TLS"));
+        }
+        let mut i = 32;
+        let nul = |i: &mut usize| -> String {
+            let st = *i;
+            while *i < r.len() && r[*i] != 0 {
+                *i += 1;
+            }
+            let s = String::from_utf8_lossy(&r[st..*i]).into_owned();
+            *i += 1;
+            s
+        };
+        self.user = nul(&mut i);
+        let auth_len = if caps & 0x0020_0000 != 0 { read_lenenc(&r, &mut i).unwrap_or(0) as usize } else if caps & 0x8000 != 0 { let n = r.get(i).copied().unwrap_or(0) as usize; i += 1; n } else { 0 };
+        i += auth_len;
+        if caps & 0x8 != 0 && i < r.len() {
+            self.db = nul(&mut i);
+        }
+        // Passwords are not checked yet (doc 06 brings users and grants).
+        self.ok(0, 0, false, "");
+        self.io.flush()
+    }
+
+    fn serve(&mut self) -> std::io::Result<()> {
+        loop {
+            let p = self.io.read()?;
+            let Some((&cmd, body)) = p.split_first() else { continue };
+            match cmd {
+                0x01 => return Ok(()),
+                0x0e => self.ok(0, 0, false, ""),
+                0x1f => {
+                    self.stmts.clear();
+                    self.in_tx = false;
+                    self.ok(0, 0, false, "");
+                }
+                0x02 => {
+                    self.db = String::from_utf8_lossy(body).into_owned();
+                    self.ok(0, 0, false, "");
+                }
+                0x03 => {
+                    let text = String::from_utf8_lossy(body).into_owned();
+                    self.query(&text, None);
+                }
+                0x16 => {
+                    let sql = String::from_utf8_lossy(body).into_owned();
+                    let at = placeholders(&sql);
+                    let id = self.next_stmt;
+                    self.next_stmt += 1;
+                    let n = at.len();
+                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new() });
+                    let mut r = vec![0u8];
+                    r.extend_from_slice(&id.to_le_bytes());
+                    r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
+                    r.extend_from_slice(&(n as u16).to_le_bytes());
+                    r.push(0);
+                    r.extend_from_slice(&0u16.to_le_bytes());
+                    self.io.put(&r);
+                    if n > 0 {
+                        let t = col_type(None, &[]);
+                        for _ in 0..n {
+                            let mut d = Vec::new();
+                            column_def(&mut d, "", "", "?", &t);
+                            self.io.put(&d);
+                        }
+                        self.eof(false);
+                    }
+                }
+                0x17 => {
+                    if body.len() < 9 {
+                        self.err(1210, "HY000", "malformed COM_STMT_EXECUTE");
+                    } else {
+                        let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                        match self.stmts.get_mut(&id) {
+                            None => self.err(1243, "HY000", "unknown prepared statement"),
+                            Some(st) => {
+                                let n = st.at.len();
+                                let lits = if n == 0 { Ok(Vec::new()) } else { decode_params(&body[9..], n, &mut st.types, &st.long) };
+                                st.long.clear();
+                                match lits {
+                                    Ok(l) => {
+                                        let sql = bind(&st.sql, &st.at, &l);
+                                        self.query(&sql, Some(()));
+                                    }
+                                    Err(e) => self.err(1210, "HY000", &e),
+                                }
+                            }
+                        }
+                    }
+                }
+                0x18 => {
+                    // COM_STMT_SEND_LONG_DATA: no answer.
+                    if body.len() >= 6 {
+                        let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                        let p = u16::from_le_bytes([body[4], body[5]]) as usize;
+                        if let Some(st) = self.stmts.get_mut(&id) {
+                            st.long.entry(p).or_default().extend_from_slice(&body[6..]);
+                        }
+                    }
+                    continue;
+                }
+                0x19 => {
+                    if body.len() >= 4 {
+                        self.stmts.remove(&u32::from_le_bytes(body[0..4].try_into().unwrap()));
+                    }
+                    continue; // COM_STMT_CLOSE: no answer
+                }
+                0x1a => {
+                    if body.len() >= 4 {
+                        if let Some(st) = self.stmts.get_mut(&u32::from_le_bytes(body[0..4].try_into().unwrap())) {
+                            st.long.clear();
+                        }
+                    }
+                    self.ok(0, 0, false, "");
+                }
+                0x11 => self.err(1047, "08S01", "COM_CHANGE_USER is not supported yet"),
+                other => self.err(1047, "08S01", &format!("command 0x{:02x} is not supported", other)),
+            }
+            self.io.flush()?;
+        }
+    }
+
+    /// Run a COM_QUERY text (possibly several statements). `binary` = answer
+    /// result sets in the prepared-statement row format.
+    fn query(&mut self, text: &str, binary: Option<()>) {
+        let stmts: Vec<String> = nadb_sql::split::Statements::new(std::io::Cursor::new(text.as_bytes())).filter_map(|s| s.ok()).filter(|s| !s.trim().trim_end_matches(';').trim().is_empty()).collect();
+        if stmts.is_empty() {
+            self.err(1065, "42000", "Query was empty");
+            return;
+        }
+        let n = stmts.len();
+        for (k, s) in stmts.iter().enumerate() {
+            let more = k + 1 < n;
+            if !self.one(s.trim().trim_end_matches(';'), binary.is_some(), more) {
+                return; // an error ends a multi-statement batch
+            }
+        }
+    }
+
+    /// One statement; false if it answered with an error.
+    fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
+        use nadb_sql::ast::Stmt;
+        match &parsed {
+            Ok(Some(Stmt::Use(db))) => {
+                self.db = db.clone();
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            Ok(Some(Stmt::Begin)) => {
+                self.in_tx = true;
+                self.tx_writes = 0;
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            Ok(Some(Stmt::Commit)) => {
+                self.in_tx = false;
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            Ok(Some(Stmt::Rollback)) => {
+                let wrote = self.tx_writes;
+                self.in_tx = false;
+                self.tx_writes = 0;
+                if wrote > 0 {
+                    self.err(1196, "HY000", &format!("nadb has no transactions yet: the {} change(s) made since BEGIN were already committed and cannot be rolled back", wrote));
+                    return false;
+                }
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            Ok(Some(Stmt::Other(w))) if w == "SET" => {
+                let l = sql.to_ascii_lowercase().replace(' ', "");
+                if l.contains("autocommit=0") || l.contains("autocommit=off") {
+                    self.autocommit = false;
+                    self.in_tx = true;
+                } else if l.contains("autocommit=1") || l.contains("autocommit=on") {
+                    self.autocommit = true;
+                    self.in_tx = false;
+                }
+                self.ok(0, 0, more, "");
+                return true;
+            }
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() => {
+                // Session-only: answer here, with this connection's session.
+                let s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, connection_id: self.id as u64, user: self.user.clone() };
+                let cat = nadb_sql::catalog::Catalog::default();
+                let rd = Empty;
+                match nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s) {
+                    Ok(rs) => {
+                        let json = local_result_json(&rs);
+                        return self.answer(&json, binary, more, false);
+                    }
+                    Err(e) => {
+                        self.err(1105, "HY000", &e);
+                        return false;
+                    }
+                }
+            }
+            Ok(Some(Stmt::Other(w))) => {
+                let second = sql.split_whitespace().nth(1).unwrap_or("").to_ascii_uppercase();
+                let w = w.as_str();
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
+                    // Databases exist as soon as a table names them; locks
+                    // and savepoints have nothing to hold without transactions.
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
+                const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "KILL", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
+                if KNOWN.contains(&w) {
+                    self.err(1235, "42000", &format!("nadb does not run {} {} statements yet", w, if w == "CREATE" || w == "DROP" || w == "ALTER" { second.as_str() } else { "" }).replace("  ", " "));
+                } else {
+                    self.err(1064, "42000", &format!("You have an error in your SQL syntax near '{}'", sql.chars().take(60).collect::<String>()));
+                }
+                return false;
+            }
+            _ => {}
+        }
+        let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
+        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        let ans = self.sql.run(&db, sql);
+        let ok = self.answer(&ans, binary, more, is_write);
+        if ok && is_write && self.in_tx {
+            self.tx_writes += 1;
+        }
+        ok
+    }
+
+    /// Turn a JSON answer into packets.
+    fn answer(&mut self, ans: &str, binary: bool, more: bool, _write: bool) -> bool {
+        let Some(j) = parse_json(ans) else {
+            self.err(1105, "HY000", &format!("unreadable answer from the cluster: {}", ans.chars().take(200).collect::<String>()));
+            return false;
+        };
+        if j.get("ok") != Some(&J::Bool(true)) {
+            let kind = j.get("error").and_then(|e| e.str()).unwrap_or("error").to_string();
+            let detail = j.get("detail").and_then(|e| e.str()).unwrap_or(&kind).to_string();
+            let (code, state) = error_code(&kind, &detail);
+            self.err(code, state, &mysql_message(&detail));
+            return false;
+        }
+        let Some(J::Arr(cols)) = j.get("columns") else {
+            let mut affected = j.get("affected").map(|v| v.u64()).unwrap_or(0);
+            if self.found_rows {
+                affected = j.get("matched").map(|v| v.u64()).unwrap_or(affected).max(affected);
+            }
+            let id = j.get("last_insert_id").map(|v| v.u64()).unwrap_or(0);
+            if id > 0 {
+                self.last_insert_id = id;
+            }
+            let info = j.get("note").and_then(|n| n.str()).unwrap_or("").to_string();
+            self.ok(affected, id, more, &info);
+            return true;
+        };
+        let rows: Vec<&Vec<J>> = match j.get("rows") {
+            Some(J::Arr(r)) => r.iter().filter_map(|x| if let J::Arr(v) = x { Some(v) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        let types: Vec<ColType> = cols
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| {
+                let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
+                col_type(c.get("type").and_then(|t| t.str()), &sample)
+            })
+            .collect();
+        let mut p = Vec::new();
+        lenenc(&mut p, cols.len() as u64);
+        self.io.put(&p);
+        for (c, t) in cols.iter().zip(&types) {
+            let mut d = Vec::new();
+            let name = c.get("name").and_then(|v| v.str()).unwrap_or("");
+            let table = c.get("table").and_then(|v| v.str()).unwrap_or("");
+            let db = if table.is_empty() { "" } else { &self.db };
+            column_def(&mut d, db, table, name, t);
+            self.io.put(&d);
+        }
+        self.eof(false);
+        for r in rows {
+            let mut p = Vec::new();
+            if binary {
+                p.push(0);
+                let mut bitmap = vec![0u8; (cols.len() + 7 + 2) / 8];
+                for (ci, v) in r.iter().enumerate() {
+                    if *v == J::Null {
+                        bitmap[(ci + 2) / 8] |= 1 << ((ci + 2) % 8);
+                    }
+                }
+                p.extend_from_slice(&bitmap);
+                for (ci, v) in r.iter().enumerate() {
+                    if *v != J::Null {
+                        binary_value(&mut p, v, &types[ci]);
+                    }
+                }
+            } else {
+                for v in r {
+                    match text_bytes(v) {
+                        None => p.push(0xfb),
+                        Some(b) => lenstr(&mut p, &b),
+                    }
+                }
+            }
+            self.io.put(&p);
+        }
+        self.eof(more);
+        true
+    }
+}
+
+struct Empty;
+impl nadb_sql::catalog::Reader for Empty {
+    fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
+fn local_result_json(rs: &nadb_sql::query::ResultSet) -> String {
+    use nadb_sql::value::Value;
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let cols: Vec<String> = rs.columns.iter().map(|c| format!("{{\"name\":\"{}\",\"table\":\"\",\"type\":null}}", esc(&c.name))).collect();
+    let rows: Vec<String> = rs
+        .rows
+        .iter()
+        .map(|r| {
+            let v: Vec<String> = r
+                .iter()
+                .map(|v| match v {
+                    Value::Null => "null".into(),
+                    Value::Int(i) => i.to_string(),
+                    Value::UInt(u) => u.to_string(),
+                    Value::Float(f) => format!("{}", f),
+                    other => format!("\"{}\"", esc(&other.to_text().unwrap_or_default())),
+                })
+                .collect();
+            format!("[{}]", v.join(","))
+        })
+        .collect();
+    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}]}}", cols.join(","), rows.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_reads_our_answers() {
+        let j = parse_json(r#"{"ok":true,"columns":[{"name":"a\"b","table":"t","type":"int"}],"rows":[[1,"x\u00e9",null,{"hex":"00ff"}]],"n":-1.5e3}"#).unwrap();
+        assert_eq!(j.get("ok"), Some(&J::Bool(true)));
+        let J::Arr(rows) = j.get("rows").unwrap() else { panic!() };
+        let J::Arr(r) = &rows[0] else { panic!() };
+        assert_eq!(r[1], J::Str("xé".into()));
+        assert_eq!(text_bytes(&r[3]), Some(vec![0, 255]));
+        assert_eq!(j.get("n"), Some(&J::Num("-1.5e3".into())));
+    }
+
+    #[test]
+    fn placeholders_skip_quotes_and_comments() {
+        let sql = "SELECT '?', `a?`, \"?\" -- ?\n, ? /* ? */ FROM t WHERE x = ? AND y = 'it\\'s ?'";
+        let at = placeholders(sql);
+        assert_eq!(at.len(), 2);
+        assert_eq!(bind(sql, &at, &["1".into(), quote(b"o'k")]), "SELECT '?', `a?`, \"?\" -- ?\n, 1 /* ? */ FROM t WHERE x = 'o\\'k' AND y = 'it\\'s ?'");
+        assert_eq!(quote(&[0xff, 0]), "X'ff00'");
+    }
+
+    #[test]
+    fn execute_params_decode() {
+        // 3 params: LONGLONG 7, VAR_STRING "hi", NULL; then a DATETIME.
+        let mut b = vec![0b0000_0100, 1];
+        b.extend_from_slice(&[8, 0, 253, 0, 6, 0, 12, 0]);
+        b.extend_from_slice(&7i64.to_le_bytes());
+        b.extend_from_slice(&[2, b'h', b'i']);
+        b.extend_from_slice(&[7, 0xea, 0x07, 1, 2, 3, 4, 5]);
+        let mut types = Vec::new();
+        let lits = decode_params(&b, 4, &mut types, &HashMap::new()).unwrap();
+        assert_eq!(lits, vec!["7", "'hi'", "NULL", "'2026-01-02 03:04:05'"]);
+        // Types are kept for the next execute (new_params_bound = 0).
+        let mut b2 = vec![0, 0];
+        b2.extend_from_slice(&(-3i64).to_le_bytes());
+        b2.extend_from_slice(&[1, b'x']);
+        b2.extend_from_slice(&[4, 0xea, 0x07, 1, 2]);
+        assert_eq!(decode_params(&b2, 4, &mut types, &HashMap::new()).unwrap(), vec!["-3", "'x'", "NULL", "'2026-01-02 00:00:00'"]);
+    }
+
+    #[test]
+    fn types_and_errors_map() {
+        assert_eq!(col_type(Some("int unsigned"), &[]).code, 3);
+        assert_eq!(col_type(Some("int unsigned"), &[]).flags & UNSIGNED_FLAG, UNSIGNED_FLAG);
+        assert_eq!(col_type(Some("decimal(6,2)"), &[]).decimals, 2);
+        assert_eq!(col_type(Some("datetime(3)"), &[]).decimals, 3);
+        assert_eq!(col_type(None, &[&J::Num("3".into())]).code, 8);
+        assert_eq!(col_type(None, &[&J::Str("3".into())]).code, 253);
+        assert_eq!(error_code("statement", "duplicate entry 'a' for key 'ue'").0, 1062);
+        assert_eq!(mysql_message("duplicate entry 'a' for key 'ue'"), "Duplicate entry 'a' for key 'ue'");
+        assert_eq!(error_code("syntax", "x").0, 1064);
+        let mut out = Vec::new();
+        binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));
+        assert_eq!(out, vec![11, 0xea, 0x07, 1, 2, 3, 4, 5, 0x20, 0xa1, 0x07, 0]);
+    }
+}

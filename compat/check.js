@@ -1,0 +1,302 @@
+// Driver compatibility checks for nadb's MySQL protocol.
+//
+//   node check.js [host:port] [--db NAME] [--json report.json] [--against host:port --user U]
+//
+// Runs a fixed list of things applications do through mysql2 and Sequelize
+// and records each as pass or fail with the reason. With --against (a real
+// MySQL; password from MYSQL_PWD), every check also runs there and a check
+// passes only if nadb gives the same result MySQL gives.
+// The percentages are what this list measured, nothing more: a check not on
+// the list is not covered.
+
+const mysql = require('mysql2/promise');
+const { Sequelize, DataTypes, Op } = require('sequelize');
+
+const args = process.argv.slice(2);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const target = args.find((a, i) => !a.startsWith('--') && (i === 0 || !args[i - 1].startsWith('--'))) || '127.0.0.1:3306';
+const dbName = opt('--db') || 'compat';
+const jsonOut = opt('--json');
+const against = opt('--against');
+
+function endpoint(hp, user, password) {
+  const [host, port] = hp.split(':');
+  return { host, port: Number(port || 3306), user: user || 'root', password: password || '', database: dbName };
+}
+
+// Each check returns a plain value (compared with MySQL when --against is
+// given) or throws. `expect` checks the value on its own.
+const checks = [];
+const check = (group, name, fn, expect) => checks.push({ group, name, fn, expect });
+const eq = (want) => (got) => JSON.stringify(got) === JSON.stringify(want) || `expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`;
+
+// ---------- mysql2 ----------
+check('mysql2', 'connect and SELECT 1', async ({ c }) => (await c.query('SELECT 1 AS one'))[0], eq([{ one: 1 }]));
+check('mysql2', 'CREATE TABLE', async ({ c }) => {
+  await c.query('DROP TABLE IF EXISTS m_items');
+  const [r] = await c.query(`CREATE TABLE m_items (
+    id INT NOT NULL AUTO_INCREMENT, sku VARCHAR(40) NOT NULL, qty INT NOT NULL DEFAULT 0,
+    price DECIMAL(10,2), note TEXT, made DATETIME(3), data JSON, raw VARBINARY(16), big BIGINT UNSIGNED,
+    PRIMARY KEY (id), UNIQUE KEY u_sku (sku), KEY k_qty (qty))`);
+  return r.affectedRows;
+}, eq(0));
+check('mysql2', 'INSERT reports insertId and affectedRows', async ({ c }) => {
+  const [r] = await c.query("INSERT INTO m_items (sku, qty, price, note) VALUES ('a', 1, 9.99, 'first'), ('b', 2, 0.50, NULL)");
+  return [r.affectedRows, r.insertId];
+}, eq([2, 1]));
+check('mysql2', 'execute() with parameters (prepared statement)', async ({ c }) => {
+  const [r] = await c.execute('INSERT INTO m_items (sku, qty, price, made) VALUES (?, ?, ?, ?)', ['c', 3, '12.34', new Date(Date.UTC(2026, 0, 2, 3, 4, 5, 678))]);
+  return [r.affectedRows, r.insertId];
+}, eq([1, 3]));
+check('mysql2', 'execute() SELECT: number, decimal string, Date, null', async ({ c }) => {
+  const [rows] = await c.execute('SELECT id, qty, price, made, note FROM m_items WHERE sku = ?', ['c']);
+  const r = rows[0];
+  return [typeof r.id, r.qty, r.price, r.made instanceof Date ? r.made.toISOString() : r.made, r.note];
+}, eq(['number', 3, '12.34', '2026-01-02T03:04:05.678Z', null]));
+check('mysql2', 'query() with ? escaping (quotes, backslashes)', async ({ c }) => {
+  await c.query('UPDATE m_items SET note = ? WHERE sku = ?', ["it's \\ \"quoted\"", 'b']);
+  return (await c.query('SELECT note FROM m_items WHERE sku = ?', ['b']))[0][0].note;
+}, eq("it's \\ \"quoted\""));
+check('mysql2', 'UPDATE affectedRows and changedRows', async ({ c }) => {
+  const [r] = await c.query('UPDATE m_items SET qty = 5 WHERE qty >= 2');
+  const [r2] = await c.query('UPDATE m_items SET qty = 5 WHERE qty >= 2');
+  return [r.affectedRows, r.changedRows, r2.affectedRows, r2.changedRows];
+}, eq([2, 2, 2, 0]));
+check('mysql2', 'duplicate key: ER_DUP_ENTRY 1062', async ({ c }) => {
+  try { await c.query("INSERT INTO m_items (sku) VALUES ('a')"); return 'no error'; } catch (e) { return [e.code, e.errno, /Duplicate entry 'a' for key/.test(e.message)]; }
+}, eq(['ER_DUP_ENTRY', 1062, true]));
+check('mysql2', 'unknown table: ER_NO_SUCH_TABLE 1146', async ({ c }) => {
+  try { await c.query('SELECT * FROM no_such_table'); return 'no error'; } catch (e) { return [e.code, e.errno]; }
+}, eq(['ER_NO_SUCH_TABLE', 1146]));
+check('mysql2', 'syntax error: ER_PARSE_ERROR 1064', async ({ c }) => {
+  try { await c.query('SELEC 1'); return 'no error'; } catch (e) { return [e.code, e.errno]; }
+}, eq(['ER_PARSE_ERROR', 1064]));
+check('mysql2', 'unknown column: ER_BAD_FIELD_ERROR 1054', async ({ c }) => {
+  try { await c.query('SELECT nope FROM m_items'); return 'no error'; } catch (e) { return [e.code, e.errno]; }
+}, eq(['ER_BAD_FIELD_ERROR', 1054]));
+check('mysql2', 'NOT NULL violation: ER_BAD_NULL_ERROR 1048', async ({ c }) => {
+  try { await c.execute('INSERT INTO m_items (sku, qty) VALUES (?, ?)', ['n', null]); return 'no error'; } catch (e) { return [e.code, e.errno]; }
+}, eq(['ER_BAD_NULL_ERROR', 1048]));
+check('mysql2', 'multiple statements in one query', async ({ m }) => {
+  const [res] = await m.query('SELECT 1 AS a; SELECT 2 AS b');
+  return res;
+}, eq([[{ a: 1 }], [{ b: 2 }]]));
+check('mysql2', 'binary data round trip (Buffer)', async ({ c }) => {
+  const buf = Buffer.from([0, 1, 2, 250, 255, 39, 92]);
+  await c.execute('UPDATE m_items SET raw = ? WHERE sku = ?', [buf, 'a']);
+  const [rows] = await c.query("SELECT raw FROM m_items WHERE sku = 'a'");
+  return Buffer.isBuffer(rows[0].raw) && rows[0].raw.equals(buf);
+}, eq(true));
+check('mysql2', 'JSON column comes back parsed', async ({ c }) => {
+  await c.query(`UPDATE m_items SET data = '{"k":[1,2],"s":"x"}' WHERE sku = 'a'`);
+  return (await c.query("SELECT data FROM m_items WHERE sku = 'a'"))[0][0].data;
+}, eq({ k: [1, 2], s: 'x' }));
+check('mysql2', 'BIGINT UNSIGNED above 2^53 (supportBigNumbers)', async ({ big }) => {
+  await big.query("UPDATE m_items SET big = 18446744073709551615 WHERE sku = 'a'");
+  return (await big.query("SELECT big FROM m_items WHERE sku = 'a'"))[0][0].big;
+}, eq('18446744073709551615'));
+check('mysql2', 'utf8mb4 text (emoji, accents)', async ({ c }) => {
+  await c.execute('UPDATE m_items SET note = ? WHERE sku = ?', ['héllo ☀️ 🌍', 'a']);
+  return (await c.execute('SELECT note FROM m_items WHERE sku = ?', ['a']))[0][0].note;
+}, eq('héllo ☀️ 🌍'));
+check('mysql2', 'pool: 20 queries in parallel', async ({ pool }) => {
+  const r = await Promise.all(Array.from({ length: 20 }, (_, i) => pool.query('SELECT ? AS n', [i])));
+  return r.map(([rows]) => rows[0].n).reduce((a, b) => a + b, 0);
+}, eq(190));
+check('mysql2', 'LAST_INSERT_ID() after an insert', async ({ c }) => {
+  await c.query("INSERT INTO m_items (sku) VALUES ('lid')");
+  return (await c.query('SELECT LAST_INSERT_ID() AS id'))[0][0].id;
+}, eq(4));
+check('mysql2', 'SHOW TABLES and DESCRIBE', async ({ c }) => {
+  const [t] = await c.query('SHOW TABLES');
+  const [d] = await c.query('DESCRIBE m_items');
+  return [t.some((r) => Object.values(r)[0] === 'm_items'), d.length, d[0].Field, d[0].Key, d[0].Extra];
+}, eq([true, 9, 'id', 'PRI', 'auto_increment']));
+check('mysql2', 'BEGIN / COMMIT', async ({ c }) => {
+  await c.beginTransaction();
+  await c.query("INSERT INTO m_items (sku) VALUES ('tx1')");
+  await c.commit();
+  return (await c.query("SELECT COUNT(*) AS n FROM m_items WHERE sku = 'tx1'"))[0][0].n;
+}, eq(1));
+check('mysql2', 'ROLLBACK undoes the transaction', async ({ c }) => {
+  await c.beginTransaction();
+  await c.query("INSERT INTO m_items (sku) VALUES ('tx2')");
+  try { await c.rollback(); } catch (e) { /* counted below */ }
+  return (await c.query("SELECT COUNT(*) AS n FROM m_items WHERE sku = 'tx2'"))[0][0].n;
+}, eq(0));
+check('mysql2', 'execute() reuses a statement 200 times', async ({ c }) => {
+  let sum = 0;
+  for (let i = 0; i < 200; i++) sum += (await c.execute('SELECT ? + 1 AS n', [i]))[0][0].n;
+  return sum;
+}, eq(20100));
+check('mysql2', 'GROUP BY with COUNT and ORDER BY', async ({ c }) => {
+  return (await c.query("SELECT qty, COUNT(*) AS n FROM m_items WHERE sku <> 'tx2' GROUP BY qty ORDER BY qty"))[0];
+}, eq([{ qty: 0, n: 2 }, { qty: 1, n: 1 }, { qty: 5, n: 2 }]));
+check('mysql2', 'JOIN between two tables', async ({ c }) => {
+  await c.query('DROP TABLE IF EXISTS m_tags');
+  await c.query('CREATE TABLE m_tags (id INT NOT NULL AUTO_INCREMENT, item_id INT NOT NULL, tag VARCHAR(20), PRIMARY KEY (id), KEY k_item (item_id))');
+  await c.query("INSERT INTO m_tags (item_id, tag) VALUES (1, 'x'), (1, 'y'), (3, 'z')");
+  return (await c.query('SELECT i.sku, t.tag FROM m_items i JOIN m_tags t ON t.item_id = i.id ORDER BY t.id'))[0];
+}, eq([{ sku: 'a', tag: 'x' }, { sku: 'a', tag: 'y' }, { sku: 'c', tag: 'z' }]));
+check('mysql2', 'DELETE affectedRows', async ({ c }) => (await c.query("DELETE FROM m_items WHERE sku IN ('tx1', 'lid')"))[0].affectedRows, eq(2));
+check('mysql2', 'information_schema.TABLES lookup', async ({ c }) => {
+  const [rows] = await c.query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'm_items'");
+  return rows.length;
+}, eq(1));
+
+// ---------- Sequelize ----------
+let User, Post;
+check('sequelize', 'authenticate()', async ({ s }) => { await s.authenticate(); return true; }, eq(true));
+check('sequelize', 'define models and sync()', async ({ s }) => {
+  User = s.define('User', {
+    email: { type: DataTypes.STRING, allowNull: false, unique: true },
+    name: DataTypes.STRING,
+    age: DataTypes.INTEGER,
+    score: { type: DataTypes.DECIMAL(8, 2), defaultValue: 0 },
+    active: { type: DataTypes.BOOLEAN, defaultValue: true },
+  }, { tableName: 's_users' });
+  Post = s.define('Post', { title: DataTypes.STRING, views: { type: DataTypes.INTEGER, defaultValue: 0 } }, { tableName: 's_posts' });
+  User.hasMany(Post, { foreignKey: 'userId' });
+  Post.belongsTo(User, { foreignKey: 'userId' });
+  await s.getQueryInterface().dropTable('s_posts');
+  await s.getQueryInterface().dropTable('s_users');
+  await s.sync();
+  return true;
+}, eq(true));
+check('sequelize', 'create()', async () => {
+  const u = await User.create({ email: 'ann@example.test', name: 'Ann', age: 30 });
+  return [u.id, u.name, u.createdAt instanceof Date, u.active];
+}, eq([1, 'Ann', true, true]));
+check('sequelize', 'bulkCreate()', async () => {
+  const r = await User.bulkCreate([{ email: 'bob@example.test', name: 'Bob', age: 25 }, { email: 'cy@example.test', name: 'Cy', age: 41 }, { email: 'di@example.test', name: 'Di', age: 30 }]);
+  return r.length;
+}, eq(3));
+check('sequelize', 'findAll() with where, order, limit', async () => {
+  const r = await User.findAll({ where: { age: 30 }, order: [['name', 'DESC']], limit: 5 });
+  return r.map((u) => u.name);
+}, eq(['Di', 'Ann']));
+check('sequelize', 'findByPk() and findOne()', async () => {
+  const a = await User.findByPk(2);
+  const b = await User.findOne({ where: { email: 'cy@example.test' } });
+  return [a.name, b.name, typeof b.score];
+}, eq(['Bob', 'Cy', 'string']));
+check('sequelize', 'count()', async () => User.count({ where: { age: { [Op.gte]: 30 } } }), eq(3));
+check('sequelize', 'operators: in, like, gt, between, or', async () => {
+  const r = await User.findAll({ where: { [Op.or]: [{ name: { [Op.in]: ['Ann', 'Bob'] } }, { email: { [Op.like]: 'cy%' } }], age: { [Op.between]: [20, 50] } }, order: [['id', 'ASC']] });
+  return r.map((u) => u.id);
+}, eq([1, 2, 3]));
+check('sequelize', 'update()', async () => (await User.update({ age: 31 }, { where: { name: 'Ann' } }))[0], eq(1));
+check('sequelize', 'instance save()', async () => {
+  const u = await User.findByPk(4);
+  u.name = 'Dee';
+  await u.save();
+  return (await User.findByPk(4)).name;
+}, eq('Dee'));
+check('sequelize', 'increment()', async () => {
+  await User.increment('age', { by: 2, where: { id: 2 } });
+  return (await User.findByPk(2)).age;
+}, eq(27));
+check('sequelize', 'unique violation → UniqueConstraintError', async () => {
+  try { await User.create({ email: 'ann@example.test' }); return 'no error'; } catch (e) { return [e.name, e.fields && Object.keys(e.fields).length > 0]; }
+}, eq(['SequelizeUniqueConstraintError', true]));
+check('sequelize', 'associations: include (LEFT OUTER JOIN)', async () => {
+  await Post.bulkCreate([{ title: 'p1', userId: 1 }, { title: 'p2', userId: 1 }, { title: 'p3', userId: 2 }]);
+  const r = await User.findAll({ include: Post, order: [['id', 'ASC'], [Post, 'id', 'ASC']] });
+  return r.map((u) => [u.name, u.Posts.map((p) => p.title)]);
+}, eq([['Ann', ['p1', 'p2']], ['Bob', ['p3']], ['Cy', []], ['Dee', []]]));
+check('sequelize', 'findAndCountAll() with offset', async () => {
+  const r = await User.findAndCountAll({ order: [['id', 'ASC']], offset: 1, limit: 2 });
+  return [r.count, r.rows.map((u) => u.id)];
+}, eq([4, [2, 3]]));
+check('sequelize', 'aggregates: max(), sum()', async () => [await User.max('age'), Number(await User.sum('age'))], eq([41, 129]));
+check('sequelize', 'GROUP BY via attributes + fn', async ({ s }) => {
+  const r = await Post.findAll({ attributes: ['userId', [s.fn('COUNT', s.col('id')), 'n']], group: ['userId'], order: [['userId', 'ASC']], raw: true });
+  return r.map((x) => [x.userId, Number(x.n)]);
+}, eq([[1, 2], [2, 1]]));
+check('sequelize', 'raw query with replacements', async ({ s }) => {
+  const [rows] = await s.query('SELECT name FROM s_users WHERE age > :a ORDER BY id', { replacements: { a: 30 } });
+  return rows.map((r) => r.name);
+}, eq(['Ann', 'Cy']));
+check('sequelize', 'raw query with bind parameters', async ({ s }) => {
+  const [rows] = await s.query('SELECT name FROM s_users WHERE id = $1', { bind: [3] });
+  return rows.map((r) => r.name);
+}, eq(['Cy']));
+check('sequelize', 'destroy()', async () => Post.destroy({ where: { userId: 2 } }), eq(1));
+check('sequelize', 'managed transaction (commit)', async ({ s }) => {
+  await s.transaction(async (t) => { await User.create({ email: 'eve@example.test', name: 'Eve' }, { transaction: t }); });
+  return User.count();
+}, eq(5));
+check('sequelize', 'managed transaction (rollback on error)', async ({ s }) => {
+  try {
+    await s.transaction(async (t) => { await User.create({ email: 'fay@example.test', name: 'Fay' }, { transaction: t }); throw new Error('stop'); });
+  } catch (e) { /* expected */ }
+  return User.count({ where: { name: 'Fay' } });
+}, eq(0));
+check('sequelize', 'upsert()', async () => {
+  await User.upsert({ id: 2, email: 'bob@example.test', name: 'Robert' });
+  return (await User.findByPk(2)).name;
+}, eq('Robert'));
+check('sequelize', 'sync({ alter: true })', async ({ s }) => {
+  s.define('User', { email: DataTypes.STRING, nickname: DataTypes.STRING }, { tableName: 's_alter' });
+  await s.sync({ alter: true });
+  return true;
+}, eq(true));
+
+async function setup(ep) {
+  const admin = await mysql.createConnection({ ...ep, database: undefined, multipleStatements: true });
+  await admin.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\``);
+  await admin.end();
+  const c = await mysql.createConnection({ ...ep, timezone: 'Z' });
+  const m = await mysql.createConnection({ ...ep, multipleStatements: true });
+  const big = await mysql.createConnection({ ...ep, supportBigNumbers: true, bigNumberStrings: true });
+  const pool = mysql.createPool({ ...ep, connectionLimit: 10 });
+  const s = new Sequelize(ep.database, ep.user, ep.password, { host: ep.host, port: ep.port, dialect: 'mysql', logging: false, timezone: '+00:00' });
+  return { c, m, big, pool, s, close: async () => { await c.end(); await m.end(); await big.end(); await pool.end(); await s.close(); } };
+}
+
+async function runAll(ep) {
+  const ctx = await setup(ep);
+  const out = [];
+  for (const ch of checks) {
+    const t0 = Date.now();
+    let value, error;
+    try {
+      value = await Promise.race([ch.fn(ctx), new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after 20 s')), 20000))]);
+    } catch (e) { error = (e.original && e.original.message) || e.message; }
+    out.push({ group: ch.group, name: ch.name, value, error, ms: Date.now() - t0 });
+  }
+  await ctx.close().catch(() => {});
+  return out;
+}
+
+(async () => {
+  const mine = await runAll(endpoint(target));
+  const ref = against ? await runAll(endpoint(against, opt('--user'), process.env.MYSQL_PWD)) : null;
+  const results = checks.map((ch, i) => {
+    const r = mine[i];
+    let pass, why;
+    if (r.error) { pass = false; why = r.error; } else {
+      const e = ch.expect(r.value);
+      pass = e === true; why = pass ? '' : e;
+    }
+    let mysqlAgrees = null;
+    if (ref) {
+      const m = ref[i];
+      mysqlAgrees = !m.error && !r.error && JSON.stringify(m.value) === JSON.stringify(r.value);
+      if (pass && !mysqlAgrees) { pass = false; why = `MySQL gave ${m.error ? 'error: ' + m.error : JSON.stringify(m.value)}`; }
+    }
+    return { group: ch.group, name: ch.name, pass, why, ms: r.ms, mysql_agrees: mysqlAgrees };
+  });
+  const groups = {};
+  for (const r of results) {
+    const g = (groups[r.group] ||= { passed: 0, total: 0 });
+    g.total++; if (r.pass) g.passed++;
+  }
+  for (const [g, v] of Object.entries(groups)) {
+    console.log(`${g.padEnd(10)} ${v.passed}/${v.total}  ${(100 * v.passed / v.total).toFixed(1)}%`);
+  }
+  for (const r of results) console.log(`  ${r.pass ? 'pass' : 'FAIL'}  ${r.group.padEnd(9)} ${r.name}${r.pass ? '' : '  — ' + r.why}`);
+  const report = { at: new Date().toISOString(), target, compared_with_mysql: !!ref, groups, results };
+  if (jsonOut) require('fs').writeFileSync(jsonOut, JSON.stringify(report, null, 2));
+  process.exit(0);
+})().catch((e) => { console.error('harness failed:', e.message); process.exit(2); });

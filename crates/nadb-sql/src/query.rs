@@ -67,7 +67,12 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
     let mut out = Vec::new();
     let mut add = |t: &TableRef, left: bool, on: Option<Expr>| -> Result<(), String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
-        let full = format!("{}.{}", db, t.name);
+        let (db, full) = if crate::infoschema::is_info_schema(&db) {
+            ("information_schema".to_string(), crate::infoschema::table_name(&t.name))
+        } else {
+            let full = format!("{}.{}", db, t.name);
+            (db, full)
+        };
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
         out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on });
         Ok(())
@@ -333,6 +338,53 @@ enum Cond {
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
 }
 
+/// How a text-like column's key compares with `compare` (which folds case
+/// and accents and ignores trailing spaces, whatever the collation).
+#[derive(PartialEq)]
+enum TextKey {
+    /// Not text: numbers etc. go through `exact`.
+    No,
+    /// Keys are ordered differently from `compare` (binary collations,
+    /// bytes, JSON): never narrow.
+    Never,
+    /// The key is the compare form itself (folded, padded collation).
+    Same,
+    /// The key is the compare form followed by whatever trailing spaces the
+    /// value had (no-pad collations, dates and times kept as text).
+    Spaces,
+}
+
+fn text_key(kind: &Kind) -> TextKey {
+    match kind {
+        Kind::Text { mode: TextMode::Folded { pad: true }, .. } => TextKey::Same,
+        Kind::Text { mode: TextMode::Folded { pad: false }, .. } => TextKey::Spaces,
+        Kind::Text { mode: TextMode::Exact { .. }, .. } | Kind::Bytes { .. } | Kind::Json => TextKey::Never,
+        Kind::Date | Kind::DateTime { .. } | Kind::Time => TextKey::Spaces,
+        _ => TextKey::No,
+    }
+}
+
+/// Key bytes (non-null marker, escaped compare form, no terminator) of a
+/// text probe; None when it cannot narrow (not text, control characters).
+fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
+    let Value::Text(t) = v else { return None };
+    let mut f = fold(t.trim_end_matches(' '));
+    if let Some(p) = prefix {
+        f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
+    }
+    if f.chars().any(|c| (c as u32) < 0x20) {
+        return None;
+    }
+    let mut out = vec![1u8];
+    for &b in f.as_bytes() {
+        out.push(b);
+        if b == 0 {
+            out.push(0xff);
+        }
+    }
+    Some(out)
+}
+
 /// The value converted to the column's type, if that loses nothing (else
 /// the column cannot be narrowed by it: compare semantics would differ).
 fn exact(v: &Value, kind: &Kind) -> Option<Value> {
@@ -429,13 +481,76 @@ fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &[Source], bound: 
             let kind = &t.columns[p.col].kind;
             let conds = by_col.get(&p.col);
             let eq = conds.and_then(|cs| cs.iter().find_map(|c| if let Cond::Eq(v) = c { Some(v) } else { None }));
-            if let Some(vals) = eq {
-                if vals.is_empty() {
-                    // Never true: an empty read.
-                    let plan = Plan { index: which, ranges: Vec::new() };
-                    best = Some((usize::MAX, false, true, plan));
-                    break 'keys;
+            let tk = text_key(kind);
+            if let Some(vals) = eq.filter(|v| v.is_empty()) {
+                let _ = vals;
+                // Never true: an empty read.
+                let plan = Plan { index: which, ranges: Vec::new() };
+                best = Some((usize::MAX, false, true, plan));
+                break 'keys;
+            }
+            if tk == TextKey::Never || (tk != TextKey::No && p.desc) {
+                break;
+            }
+            if tk != TextKey::No {
+                // Text: equal under `compare` = same folded form, trailing
+                // spaces aside. Unless the key is exactly that form, read
+                // every key that starts with it followed by a byte below
+                // '!' (spaces, the terminator); rows are re-checked anyway.
+                if let Some(vals) = eq {
+                    let forms: Option<Vec<Vec<u8>>> = vals.iter().map(|v| text_form(v, p.prefix)).collect();
+                    let Some(forms) = forms else { break };
+                    if prefixes.len() * forms.len() > 1000 {
+                        break;
+                    }
+                    let whole = tk == TextKey::Same && p.prefix.is_none();
+                    prefixes = prefixes.iter().flat_map(|pre| forms.iter().map(move |f| {
+                        let mut k = pre.clone();
+                        k.extend_from_slice(f);
+                        if whole {
+                            k.extend_from_slice(&[0, 1]);
+                        }
+                        k
+                    })).collect();
+                    eqs += 1;
+                    if whole {
+                        continue;
+                    }
+                    range = Some((Some(Vec::new()), Some(vec![0x21])));
+                    break;
                 }
+                // A range: from the low form (inclusive whatever was asked)
+                // to past every key starting with the high form.
+                let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+                let mut ok = true;
+                for c in conds.into_iter().flatten() {
+                    if let Cond::Range { lo: l, hi: h } = c {
+                        if let Some((v, _)) = l {
+                            match text_form(v, None) {
+                                Some(f) if lo.as_ref().is_none_or(|x| f > *x) => lo = Some(f),
+                                Some(_) => {}
+                                None => ok = false,
+                            }
+                        }
+                        if let Some((v, _)) = h {
+                            match text_form(v, None) {
+                                Some(f) => {
+                                    let e = prefix_end(&f);
+                                    if hi.as_ref().is_none_or(|x| e < *x) {
+                                        hi = Some(e);
+                                    }
+                                }
+                                None => ok = false,
+                            }
+                        }
+                    }
+                }
+                if ok && p.prefix.is_none() && (lo.is_some() || hi.is_some()) {
+                    range = Some((Some(lo.unwrap_or(vec![1])), hi));
+                }
+                break;
+            }
+            if let Some(vals) = eq {
                 let exacts: Option<Vec<Value>> = vals.iter().map(|v| exact(v, kind)).collect();
                 let Some(exacts) = exacts else { break };
                 if prefixes.len() * exacts.len() > 1000 {
@@ -702,6 +817,16 @@ fn lookup(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Val
 
 /// Run a SELECT. Reads only; `rd` should be one consistent state.
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
+    if names_info {
+        let is = crate::infoschema::build(cat, rd);
+        return select_from(sel, &is.cat, &is, ctx, s);
+    }
+    select_from(sel, cat, rd, ctx, s)
+}
+
+fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let orig = sel;
     let sel = &Select {
         items: sel
             .items
@@ -722,7 +847,7 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
-    for item in &sel.items {
+    for (item, written) in sel.items.iter().zip(&orig.items) {
         match item {
             SelItem::Wild(q) => {
                 if sources.is_empty() {
@@ -753,7 +878,11 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                         let c = &src.def.columns[ci];
                         Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.left }
                     }
-                    other => Column::computed(expr_text(other)),
+                    // Titled as written, before session values were put in.
+                    _ => Column::computed(match written {
+                        SelItem::Expr(w, _) => expr_text(w),
+                        _ => expr_text(e),
+                    }),
                 };
                 if let Some(a) = alias {
                     col.name = a.clone();
@@ -1481,6 +1610,40 @@ mod tests {
         // Join uses the inner table's index.
         let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
         assert!(j < 10, "join through ku ({})", j);
+    }
+
+    /// Review finding (36f73b5): index reads must return what a full scan
+    /// returns, for every text collation, trailing spaces, DESC and prefixes.
+    #[test]
+    fn text_indexes_agree_with_full_scans() {
+        let db = Mem::default();
+        for (name, col, key) in [
+            ("ci", "VARCHAR(30)", "KEY iv (v)"),
+            ("cid", "VARCHAR(30)", "KEY iv (v DESC)"),
+            ("cip", "VARCHAR(30)", "KEY iv (v(2))"),
+            ("pad", "VARCHAR(30) COLLATE utf8mb4_general_ci", "KEY iv (v)"),
+            ("bin", "VARCHAR(30) COLLATE utf8mb4_bin", "KEY iv (v)"),
+            ("uq", "VARCHAR(30)", "UNIQUE KEY iv (v, id)"),
+            ("full", "VARCHAR(30)", "KEY other (id)"),
+        ] {
+            run(&db, &format!("CREATE TABLE app.{} (id INT NOT NULL, v {}, PRIMARY KEY (id), {})", name, col, key)).unwrap();
+            run(&db, &format!("INSERT INTO {} VALUES (1,'A'),(2,'a'),(3,'á'),(4,'A '),(5,'a  '),(6,'ab'),(7,'a b'),(8,'b'),(9,NULL),(10,'a\\tb'),(11,'')", name)).unwrap();
+        }
+        let wheres = [
+            "v = 'A'", "v = 'a '", "v = 'á  '", "v IN ('a', 'b')", "v IN ('A ', 'zz')", "v = ''", "v = 'ab'", "v = 'a b'",
+            "v > 'a'", "v >= 'a'", "v < 'b'", "v <= 'a'", "v BETWEEN 'a' AND 'ab'", "v > 'a ' AND v < 'b'", "v = 'a' AND id > 2", "v IS NULL",
+        ];
+        for w in wheres {
+            let want = q(&db, &format!("SELECT id FROM full WHERE {} ORDER BY id", w));
+            for t in ["ci", "cid", "cip", "pad", "bin", "uq"] {
+                assert_eq!(q(&db, &format!("SELECT id FROM {} WHERE {} ORDER BY id", t, w)), want, "{} on {}", w, t);
+            }
+        }
+        // Still narrowed where the key allows it.
+        for i in 0..300 {
+            run(&db, &format!("INSERT INTO ci VALUES ({}, 'k{}')", 100 + i, i)).unwrap();
+        }
+        assert!(reads(&db, "SELECT id FROM ci WHERE v = 'k7'") < 10);
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "name": "nadb-compat",
+  "private": true,
+  "description": "Driver compatibility checks: runs the same operations against nadb and (optionally) MySQL and reports what matches",
+  "scripts": { "check": "node check.js" },
+  "dependencies": { "mysql2": "^3.11.0", "sequelize": "^6.37.0" }
+}

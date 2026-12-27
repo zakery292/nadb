@@ -23,6 +23,7 @@ mod server;
 mod top;
 mod restore;
 mod http;
+mod mysql;
 mod snapshot;
 mod sysinfo;
 mod wal;
@@ -38,14 +39,14 @@ fn main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--http", "--id", "--level", "--limit", "--n", "--node", "--size", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--id", "--dir", "--http", "--ui"],
+            Some("serve") => &["--cluster", "--id", "--dir", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -101,7 +102,7 @@ fn main() {
         Some("serve") => {
             let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
             let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), http: get("--http"), ui: get("--ui").map(Into::into) });
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("status") => status(&cluster()),
         Some("top") => top::run(cluster(), flag("--once")),

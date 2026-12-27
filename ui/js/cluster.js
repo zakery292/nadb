@@ -6,6 +6,7 @@ const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
 const HISTORY = 300;   // samples kept for the write-rate graph (about five minutes)
 const MAX_EVENTS = 300;
+const NODE_HISTORY = 120; // per-node samples for the health sparklines (about two minutes)
 
 export class Cluster {
   constructor(bases) {
@@ -32,6 +33,7 @@ export class Cluster {
       error: null,
       changedAt: null,  // when up/down last flipped
       lastSeen: null,
+      samples: [],      // per-node health readings, oldest first (see sample())
     }));
     this.round = 0;
   }
@@ -70,7 +72,9 @@ export class Cluster {
     const prevRole = n.status && n.status.role;
     if (r.ok) {
       n.up = true; n.error = null; n.lastSeen = now;
+      if (n.status && n.status.node !== r.node) n.samples = []; // a different node at this address
       n.status = r;
+      this.sample(n, r, now);
       if (wasUp === false) this.log(now, 'good', `${this.name(n)} is answering again (${r.role}).`);
       else if (prevRole && prevRole !== r.role) this.log(now, r.role === 'recovering' || r.role === 'candidate' ? 'warn' : 'info', `${this.name(n)}: ${prevRole} → ${r.role}.`);
     } else {
@@ -78,6 +82,37 @@ export class Cluster {
       if (wasUp !== false) this.log(now, 'bad', `${this.name(n)} is down: ${n.error}.`);
     }
     if (wasUp !== n.up) n.changedAt = now;
+  }
+
+  /**
+   * One health reading for a node, with rates worked out against the
+   * previous reading. Rates are null until there are two readings, and after
+   * a gap (the node was down) or a restart (an index or counter went back).
+   */
+  sample(n, r, now) {
+    const sys = r.sys || {};
+    const loopMs = r.loop ? Object.values(r.loop).reduce((a, v) => a + (v.ms || 0), 0) : null;
+    const blocks = r.reads ? r.reads.blocks_read : null;
+    const s = {
+      t: now, last: r.last, applied: r.applied,
+      cpu: sys.cpu_pct ?? null, rss: sys.rss_bytes ?? null,
+      read: sys.disk_read_bytes_per_s ?? null, write: sys.disk_write_bytes_per_s ?? null,
+      backlog: Math.max(0, r.last - r.applied),
+      loopMs, blocks,
+      recvRate: null, applyRate: null, loopBusy: null, blockRate: null,
+    };
+    const p = n.samples[n.samples.length - 1];
+    if (p && now - p.t < 5000 && now > p.t) {
+      const dt = (now - p.t) / 1000;
+      const rate = (a, b) => (a != null && b != null && a >= b ? (a - b) / dt : null);
+      s.recvRate = rate(s.last, p.last);
+      s.applyRate = rate(s.applied, p.applied);
+      s.blockRate = rate(s.blocks, p.blocks);
+      const busy = rate(s.loopMs, p.loopMs);
+      s.loopBusy = busy == null ? null : Math.min(100, busy / 10); // ms per s → %
+    }
+    n.samples.push(s);
+    if (n.samples.length > NODE_HISTORY) n.samples.splice(0, n.samples.length - NODE_HISTORY);
   }
 
   name(n) {

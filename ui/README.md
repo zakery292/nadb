@@ -25,7 +25,7 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
   watch. If it is missing, the console uses the list saved in this browser
   (localStorage key `nadb.console.nodes`). If nothing is saved, it uses the page's own host.
   The Nodes field in the header edits the list. Choosing Watch saves it and updates the address bar.
-- `#/cluster` (the default) and `#/tables/<database.table>` link straight to a screen.
+- `#/cluster` (the default), `#/tables/<database.table>` and `#/imports` link straight to a screen.
 
 ## What it does
 
@@ -37,6 +37,25 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
   down and coming back, role and term changes, the Peacekeeper changing and how long
   the election took. The page works all of this out from the polls, so it only knows
   what happened while it was open.
+- **Node health** (on the Cluster screen): one card per node from the `sys` block of
+  STATUS (Linux `/proc` on the node: CPU and memory of the nadb process, machine memory,
+  disk reads and writes of the process, free disk, data directory size) and from what
+  STATUS already carries: log entries received and applied per second, entries waiting
+  to be applied, how far the node is behind the Peacekeeper (from the Peacekeeper's peer
+  progress), event-loop busy time (from `loop`), table files per level and blocks read
+  (from `reads`). Rates are worked out between polls; sparklines cover about two minutes.
+  STATUS has no row counter, so rows per second appear only on the Imports screen.
+- **Imports**: restores recorded by `nadb restore` in `nadb_system.imports` and
+  `nadb_system.import_progress` (read with `/api/rows` every 5 s). A restore writes a
+  `running` row at the start, a progress row about every 5 s, and an outcome row (`done`
+  or `failed`) whose `report` JSON names the start row (`import_id`) and holds the parity
+  report. Running imports show a progress bar and the rate; an import whose progress rows
+  stopped more than two minutes ago is shown as no longer reporting. A finished one opens
+  a compatibility report: rows confirmed of rows in the dump, statements applied of those
+  that change schema or data, tables created and with the same definition, tables with
+  identical content, skipped and unsupported statements with reasons, the feature mapping
+  and every table. Only measured figures appear; driver compatibility is labelled as not
+  measured yet. `--verify-only` writes nothing, so verifications are not listed.
 - **Tables**: the catalogue from `/api/tables`, grouped by database. It is read from a
   data node, because witnesses hold no tables. You can count a table's rows when you
   want to: counts are queued and run one at a time. The row browser pages through
@@ -53,5 +72,7 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 - `js/app.js`: start-up, node list, header and routing
 - `js/cluster.js`: polling, Peacekeeper and term tracking, write rate, events
 - `js/overview.js`: the Cluster screen
+- `js/health.js`: the node health cards on the Cluster screen
+- `js/imports.js`: the Imports screen
 - `js/tables.js`: the Tables screen, the count queue and the row browser
 - `js/util.js`: DOM helpers, formatting, fetch with timeout, the JSON re-indenter

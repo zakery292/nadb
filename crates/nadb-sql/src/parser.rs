@@ -933,7 +933,13 @@ impl<'a> Parser<'a> {
             Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && (w.starts_with('_') || w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("b")) => {
                 let s = self.string()?;
                 if w.eq_ignore_ascii_case("x") {
-                    Lit::Str(hex_to_string(&s))
+                    // Bytes, like 0x...: as a string, bytes that are not
+                    // UTF-8 were lost (review: binary data round trip).
+                    let h = if s.len() % 2 == 1 { format!("0{}", s) } else { s };
+                    if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return self.err("X'...' holds only hexadecimal digits");
+                    }
+                    Lit::Num(format!("0x{}", h))
                 } else {
                     Lit::Str(s)
                 }
@@ -1280,11 +1286,6 @@ fn is_type_word(w: &str) -> bool {
     )
 }
 
-fn hex_to_string(h: &str) -> String {
-    let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 /// Parse a whole script (e.g. a mysqldump file).
 pub fn parse_script(src: &str) -> Result<Vec<Parsed>, ParseError> {
     let mut p = Parser::new(src)?;
@@ -1347,7 +1348,10 @@ UNLOCK TABLES;";
         let Stmt::Insert(i) = &s[3].stmt else { panic!() };
         assert_eq!(i.rows[0][1], Expr::Lit(Lit::Str("a'b".into())));
         assert_eq!(i.rows[0][3], Expr::Lit(Lit::Num("-2.5".into())));
-        assert_eq!(i.rows[1][2], Expr::Lit(Lit::Str("A".into())));
+        // X'..' is bytes (as 0x..), so binary data survives; a text column
+        // still stores it as text.
+        assert_eq!(i.rows[1][2], Expr::Lit(Lit::Num("0x41".into())));
+        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None }).unwrap(), crate::value::Value::Text("A".into()));
     }
 
     #[test]

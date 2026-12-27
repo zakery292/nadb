@@ -4,6 +4,7 @@ import { baseUrl, num } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
+import { mountImports } from './imports.js';
 
 const STORE_KEY = 'nadb.console.nodes';
 
@@ -25,7 +26,7 @@ const nodesInput = document.getElementById('nodes');
 const nodesForm = document.getElementById('nodes-form');
 const health = document.getElementById('health');
 const healthText = document.getElementById('health-text');
-const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables') };
+const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports') };
 const tabs = [...document.querySelectorAll('[data-screen-link]')];
 
 let text = initialNodes();
@@ -50,6 +51,7 @@ nodesForm.addEventListener('submit', (e) => {
 
 mountOverview(screens.cluster, cluster);
 const tables = mountTables(screens.tables, cluster);
+const imports = mountImports(screens.imports, cluster);
 
 const STATE_WORD = { good: 'Healthy', warn: 'Degraded', bad: 'Not serving', wait: 'Connecting' };
 cluster.on(() => {
@@ -68,15 +70,17 @@ cluster.on(() => {
   healthText.textContent = line;
   document.title = s.asked && s.total ? `nadb: ${STATE_WORD[s.state].toLowerCase()}, ${line}` : 'nadb console';
   tables.onCluster();
+  imports.onCluster();
 });
 
 function route() {
   const h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
   const [screen, ...rest] = h.split('/');
-  const name = screen === 'tables' ? 'tables' : 'cluster';
+  const name = screen === 'tables' || screen === 'imports' ? screen : 'cluster';
   for (const [k, node] of Object.entries(screens)) node.hidden = k !== name;
   for (const t of tabs) t.setAttribute('aria-current', t.dataset.screenLink === name ? 'page' : 'false');
   if (name === 'tables') tables.show(rest.join('/') || null);
+  if (name === 'imports') imports.show(); else imports.hide();
 }
 addEventListener('hashchange', route);
 route();
