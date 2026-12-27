@@ -22,6 +22,7 @@ pub mod parser;
 pub mod query;
 pub mod regexpfn;
 pub mod showstatus;
+pub mod session;
 pub mod split;
 #[cfg(test)]
 mod testkit;

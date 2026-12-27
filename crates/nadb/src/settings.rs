@@ -1,0 +1,321 @@
+//! What `SET` changes on a connection of the MySQL port, and is done:
+//! autocommit, foreign_key_checks, sql_mode, time_zone and whether its
+//! transactions may write. Other settings are passed over, as before.
+
+use nadb_sql::lexer::{tokenize, Tok};
+use nadb_sql::session as rules;
+use nadb_sql::value::Value;
+
+/// The settings kept beside autocommit and foreign_key_checks.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub sql_mode: Option<String>,
+    /// Name ("" is SYSTEM, which is UTC) and minutes east.
+    pub time_zone: (String, i32),
+    pub read_only: bool,
+    /// SET TRANSACTION READ ONLY | WRITE: of the next transaction only.
+    pub next: Option<bool>,
+}
+
+impl Settings {
+    /// Words for the frame of every statement: what decides its answer.
+    pub fn frame(&self) -> String {
+        let modes = self.modes();
+        let mut o = String::new();
+        if self.time_zone.1 != 0 {
+            o += &format!(" tz:{}", self.time_zone.1);
+        }
+        if modes != 0 {
+            o += &format!(" mode:{}", modes);
+        }
+        o
+    }
+    pub fn modes(&self) -> u8 {
+        self.sql_mode.as_deref().map_or(0, rules::mode_bits)
+    }
+    /// May the transaction about to begin not write?
+    pub fn next_read_only(&self) -> bool {
+        self.next.unwrap_or(self.read_only)
+    }
+    pub fn fill(&self, s: &mut nadb_sql::exec::Session) {
+        s.modes = self.modes();
+        s.sql_mode = self.sql_mode.clone();
+        (s.time_zone, s.offset) = self.time_zone.clone();
+        s.read_only = self.read_only;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    Autocommit(bool),
+    ForeignKeys(bool),
+    SqlMode(String),
+    TimeZone(String, i32),
+    /// Of the session, or of the next transaction only.
+    ReadOnly { next: bool, on: bool },
+}
+
+/// An error as the port answers it.
+pub type Refused = (u16, &'static str, String);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    None,
+    Session,
+    Global,
+}
+
+/// The settings a SET statement changes, in order. `value` works out the
+/// text of an expression. Nothing is changed when one of them is refused.
+pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) -> Result<Vec<Change>, Refused> {
+    let syntax = |e: String| (1064, "42000", e);
+    let toks = tokenize(sql).map_err(|e| syntax(e.msg))?;
+    let mut parts: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut depth = 0;
+    for (i, t) in toks.iter().enumerate().skip(1) {
+        match &t.tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            Tok::Sym(",") if depth == 0 => {
+                parts.push(Vec::new());
+                continue;
+            }
+            Tok::Sym(";") | Tok::End if depth == 0 => break,
+            _ => {}
+        }
+        parts.last_mut().unwrap().push(i);
+    }
+    let word = |i: Option<&usize>| match i.map(|&i| &toks[i].tok) {
+        Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    let mut out = Vec::new();
+    let mut transaction = None; // SET TRANSACTION a, b: the scope of both
+    for p in &parts {
+        let mut p = &p[..];
+        let mut scope = match word(p.first()).as_str() {
+            "SESSION" | "LOCAL" => Scope::Session,
+            "GLOBAL" | "PERSIST" | "PERSIST_ONLY" => Scope::Global,
+            _ => Scope::None,
+        };
+        if scope != Scope::None {
+            p = &p[1..];
+        }
+        if word(p.first()) == "TRANSACTION" {
+            transaction = Some(scope);
+            p = &p[1..];
+        }
+        if let Some(scope) = transaction {
+            if word(p.first()) == "READ" {
+                let on = word(p.get(1)) == "ONLY";
+                if !on && word(p.get(1)) != "WRITE" || p.len() > 2 {
+                    return Err(syntax("SET TRANSACTION takes READ ONLY or READ WRITE".into()));
+                }
+                if scope == Scope::Global {
+                    global("transaction_read_only", on)?;
+                } else {
+                    out.push(Change::ReadOnly { next: scope == Scope::None, on });
+                }
+            }
+            // (ISOLATION LEVEL ...: nadb's transactions are serializable,
+            // which is every level at least.)
+            continue;
+        }
+        let mut name = word(p.first()).to_ascii_lowercase();
+        if let Some(n) = name.strip_prefix("@@") {
+            let (s, n) = n.split_once('.').unwrap_or(("next", n));
+            scope = match s {
+                "global" | "persist" | "persist_only" => Scope::Global,
+                "next" => Scope::None,
+                _ => Scope::Session,
+            };
+            // (@@transaction_read_only = ...: the next transaction only.)
+            if s == "next" && matches!(n, "transaction_read_only" | "tx_read_only") {
+                name = "next".into();
+            } else {
+                name = n.to_string();
+            }
+        }
+        if !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "transaction_read_only" | "tx_read_only" | "next") {
+            continue;
+        }
+        if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
+            return Err(syntax(format!("SET {} needs a value", name)));
+        }
+        let shown = if name == "next" { "transaction_read_only".to_string() } else { name.clone() };
+        let bad = |v: &str| (1231, "42000", format!("Variable '{}' can't be set to the value of '{}'", shown, v));
+        // The value: a word, or an expression.
+        let mut text = &sql[toks[p[2]].start..toks[p[p.len() - 1]].end];
+        let default = p.len() == 3 && word(p.get(2)) == "DEFAULT";
+        let v = match &toks[p[2]].tok {
+            _ if default => Value::Null,
+            Tok::Word(w) if p.len() == 3 && !w.starts_with('@') && !w.eq_ignore_ascii_case("NULL") => Value::Text(w.clone()),
+            _ => {
+                // (SELECT expression): without the SELECT.
+                if p.len() > 5 && matches!(toks[p[2]].tok, Tok::Sym("(")) && word(p.get(3)) == "SELECT" && !p.iter().any(|&i| matches!(&toks[i].tok, Tok::Word(w) if w.eq_ignore_ascii_case("FROM"))) {
+                    text = &sql[toks[p[4]].start..toks[p[p.len() - 2]].end];
+                }
+                value(text).map_err(|e| (1231, "42000", format!("Variable '{}' can't be set: {}", shown, e)))?
+            }
+        };
+        let shown_value = v.to_text().unwrap_or_else(|| "NULL".into());
+        if v.is_null() && !default {
+            return Err(bad("NULL"));
+        }
+        let on = || match (&v, shown_value.to_ascii_uppercase().as_str()) {
+            (Value::Int(1) | Value::UInt(1), _) | (Value::Text(_), "ON" | "TRUE") => Ok(true),
+            (Value::Int(0) | Value::UInt(0), _) | (Value::Text(_), "OFF" | "FALSE") => Ok(false),
+            _ => Err(bad(&shown_value)),
+        };
+        let change = match name.as_str() {
+            "autocommit" => Change::Autocommit(if default { true } else { on()? }),
+            "foreign_key_checks" => Change::ForeignKeys(if default { true } else { on()? }),
+            "transaction_read_only" | "tx_read_only" | "next" => Change::ReadOnly { next: name == "next", on: if default { false } else { on()? } },
+            "sql_mode" => {
+                if !matches!(v, Value::Text(_)) && !default {
+                    return Err((1235, "42000", "sql_mode as a number is not supported: write the names".into()));
+                }
+                Change::SqlMode(rules::sql_mode(if default { rules::DEFAULT_SQL_MODE } else { &shown_value }).map_err(|e| if e.contains("not supported") { (1235, "42000", e) } else { (1231, "42000", e) })?)
+            }
+            _ => {
+                if !matches!(v, Value::Text(_)) && !default {
+                    return Err((1232, "42000", "Incorrect argument type to variable 'time_zone'".into()));
+                }
+                let (n, off) = rules::time_zone(if default { "SYSTEM" } else { &shown_value }).map_err(|e| (1298, "HY000", e))?;
+                Change::TimeZone(n, off)
+            }
+        };
+        if scope == Scope::Global {
+            // Every node starts with the defaults: to set one to that is
+            // done already, anything else would be forgotten.
+            let is_default = match &change {
+                Change::Autocommit(on) | Change::ForeignKeys(on) => *on,
+                Change::ReadOnly { on, .. } => !on,
+                Change::SqlMode(m) => m == rules::DEFAULT_SQL_MODE,
+                Change::TimeZone(_, off) => *off == 0,
+            };
+            global(&shown, !is_default)?;
+            continue;
+        }
+        out.push(change);
+    }
+    Ok(out)
+}
+
+fn global(name: &str, changes: bool) -> Result<(), Refused> {
+    if changes {
+        return Err((1235, "42000", format!("SET GLOBAL {} is not supported yet: set it on each connection", name)));
+    }
+    Ok(())
+}
+
+/// What START TRANSACTION says of writing: READ ONLY, READ WRITE, neither.
+pub fn begins(sql: &str) -> Result<Option<bool>, String> {
+    let toks = tokenize(sql).map_err(|e| e.msg)?;
+    let words: Vec<String> = toks
+        .iter()
+        .take_while(|t| !matches!(t.tok, Tok::Sym(";") | Tok::End))
+        .map(|t| match &t.tok {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            Tok::Sym(s) => s.to_string(),
+            _ => "?".into(),
+        })
+        .collect();
+    let line = words.join(" ");
+    let near = |s: &str| Err(format!("You have an error in your SQL syntax near '{}'", s));
+    if let Some(rest) = line.strip_prefix("BEGIN") {
+        return if matches!(rest, "" | " WORK") { Ok(None) } else { near(rest.trim()) };
+    }
+    let rest = line.strip_prefix("START TRANSACTION").unwrap_or("").trim();
+    let mut access = None;
+    for (i, part) in rest.split(',').map(|p| p.trim()).enumerate() {
+        match part {
+            "" if i == 0 && rest.is_empty() => {}
+            "WITH CONSISTENT SNAPSHOT" => {}
+            "READ ONLY" if access.is_none() => access = Some(true),
+            "READ WRITE" if access.is_none() => access = Some(false),
+            p => return near(p),
+        }
+    }
+    Ok(access)
+}
+
+pub const READ_ONLY: (u16, &str, &str) = (1792, "25006", "Cannot execute statement in a READ ONLY transaction.");
+
+/// Would this statement write (or lock for writing)?
+pub fn writes(st: &nadb_sql::ast::Stmt) -> bool {
+    use nadb_sql::ast::Stmt;
+    match st {
+        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => true,
+        Stmt::Select(s) => s.lock.is_some_and(|l| !l.share),
+        s => s.is_ddl(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nadb_sql::ast::Stmt;
+
+    /// Values here are constants only; `@v` is the variable v.
+    fn set(sql: &str) -> Result<Vec<Change>, u16> {
+        changes(sql, &mut |t| {
+            let t = t.replace("@v", "'+00:00'").replace("@one", "1").replace("@none", "NULL").replace("@@sql_mode", &format!("'{}'", rules::DEFAULT_SQL_MODE));
+            let Stmt::Select(sel) = nadb_sql::parse_script(&format!("SELECT ({})", t)).map_err(|e| e.msg)?.remove(0).stmt else { return Err("?".into()) };
+            struct No;
+            impl nadb_sql::catalog::Reader for No {
+                fn get(&self, _: &[u8]) -> Option<Vec<u8>> {
+                    None
+                }
+                fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                    Vec::new()
+                }
+            }
+            nadb_sql::query::select(&sel, &Default::default(), &No, &mut Default::default(), &Default::default()).map(|r| r.rows[0][0].clone())
+        })
+        .map_err(|e| e.0)
+    }
+
+    #[test]
+    fn set_reads_assignments_not_substrings() {
+        use Change::*;
+        assert_eq!(set("SET autocommit=FALSE"), Ok(vec![Autocommit(false)]));
+        assert_eq!(set("SET autocommit = 0, foreign_key_checks = OFF"), Ok(vec![Autocommit(false), ForeignKeys(false)]));
+        assert_eq!(set("SET @@session.autocommit=1;"), Ok(vec![Autocommit(true)]));
+        assert_eq!(set("SET SESSION foreign_key_checks='ON'"), Ok(vec![ForeignKeys(true)]));
+        assert_eq!(set("/*!40014 SET FOREIGN_KEY_CHECKS=@one */"), Ok(vec![ForeignKeys(true)]));
+        assert_eq!(set("SET @note='autocommit=1'"), Ok(vec![]));
+        assert_eq!(set("SET @note='foreign_key_checks=0', NAMES utf8mb4"), Ok(vec![]));
+        assert_eq!(set("SET GLOBAL autocommit=1"), Ok(vec![]));
+        assert_eq!(set("SET GLOBAL autocommit=0"), Err(1235));
+        for bad in ["SET autocommit=2", "SET autocommit='maybe'", "SET foreign_key_checks=@none", "SET foreign_key_checks='x'"] {
+            assert_eq!(set(bad), Err(1231), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn modes_zones_and_access() {
+        use Change::*;
+        let mode = |m: &str| Ok(vec![SqlMode(m.into())]);
+        assert_eq!(set("SET sql_mode=(SELECT REPLACE(@@sql_mode,'ONLY_FULL_GROUP_BY,',''))"), mode("STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"));
+        assert_eq!(set("SET SQL_MODE=@OLD, @@session.sql_mode=NO_ENGINE_SUBSTITUTION").is_err(), true);
+        assert_eq!(set("SET @O=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO'"), mode("NO_AUTO_VALUE_ON_ZERO"));
+        assert_eq!(set("SET sql_mode='ANSI_QUOTES'"), Err(1235));
+        assert_eq!(set("SET sql_mode='bogus'"), Err(1231));
+        assert_eq!(set("SET GLOBAL sql_mode=''"), Err(1235));
+        assert_eq!(set("SET time_zone='+2:00'"), Ok(vec![TimeZone("+02:00".into(), 120)]));
+        assert_eq!(set("/*!40103 SET TIME_ZONE=@v */"), Ok(vec![TimeZone("+00:00".into(), 0)]));
+        assert_eq!(set("SET time_zone='Europe/Paris'"), Err(1298));
+        assert_eq!(set("SET time_zone=5"), Err(1232));
+        assert_eq!(set("SET TRANSACTION READ ONLY"), Ok(vec![ReadOnly { next: true, on: true }]));
+        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"), Ok(vec![ReadOnly { next: false, on: false }]));
+        assert_eq!(set("SET @@transaction_read_only=1"), Ok(vec![ReadOnly { next: true, on: true }]));
+        assert_eq!(set("SET transaction_read_only=ON"), Ok(vec![ReadOnly { next: false, on: true }]));
+        assert_eq!(begins("start transaction with consistent snapshot, read only;"), Ok(Some(true)));
+        assert_eq!(begins("START TRANSACTION READ WRITE"), Ok(Some(false)));
+        assert_eq!((begins("BEGIN WORK"), begins("START TRANSACTION")), (Ok(None), Ok(None)));
+        for bad in ["BEGIN READ ONLY", "START TRANSACTION READ ONLY, READ WRITE", "START TRANSACTION READ"] {
+            assert!(begins(bad).is_err(), "{}", bad);
+        }
+    }
+}

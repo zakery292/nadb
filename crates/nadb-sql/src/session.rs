@@ -1,0 +1,180 @@
+//! Session settings a statement is run with: `sql_mode`, `time_zone` and
+//! what `@@name` reads of the connection.
+
+use crate::eval::Ctx;
+use crate::exec::Session;
+use crate::value::Value;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+/// What a connection's sql_mode allows that the default does not
+/// (`Session::modes`; 0 is MySQL's default mode).
+pub const KEEP_ZERO_ID: u8 = 1; // 0 in an AUTO_INCREMENT column stays 0
+pub const ZERO_DATE: u8 = 2; // '0000-00-00'
+pub const ZERO_IN_DATE: u8 = 4; // '2026-00-01' (a DATE; a DATETIME never takes it)
+pub const DIVIDE_BY_ZERO: u8 = 8; // 1/0 written gives NULL, not 1365
+
+pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+
+/// MySQL's modes in its own order, and whether nadb can be in them. One it
+/// cannot changes how a text is read or a value kept.
+const MODES: &[(&str, bool)] = &[
+    ("REAL_AS_FLOAT", false), ("PIPES_AS_CONCAT", false), ("ANSI_QUOTES", false), ("IGNORE_SPACE", true), ("ONLY_FULL_GROUP_BY", true), ("NO_UNSIGNED_SUBTRACTION", false), ("NO_DIR_IN_CREATE", true), ("ANSI", false),
+    ("NO_AUTO_VALUE_ON_ZERO", true), ("NO_BACKSLASH_ESCAPES", false), ("STRICT_TRANS_TABLES", true), ("STRICT_ALL_TABLES", true), ("NO_ZERO_IN_DATE", true), ("NO_ZERO_DATE", true), ("ALLOW_INVALID_DATES", false),
+    ("ERROR_FOR_DIVISION_BY_ZERO", true), ("TRADITIONAL", true), ("HIGH_NOT_PRECEDENCE", false), ("NO_ENGINE_SUBSTITUTION", true), ("PAD_CHAR_TO_FULL_LENGTH", false), ("TIME_TRUNCATE_FRACTIONAL", false),
+];
+
+/// A sql_mode as set, as it reads back; or MySQL's error for a name that is
+/// none, or why nadb does not take it.
+pub fn sql_mode(text: &str) -> Result<String, String> {
+    let mut on = vec![false; MODES.len()];
+    for w in text.split(',').map(|w| w.trim_end()).filter(|w| !w.is_empty()) {
+        let i = MODES.iter().position(|(n, _)| n.eq_ignore_ascii_case(w)).ok_or_else(|| format!("Variable 'sql_mode' can't be set to the value of '{}'", w))?;
+        if !MODES[i].1 {
+            return Err(format!("sql_mode {} is not supported yet", MODES[i].0));
+        }
+        on[i] = true;
+        if MODES[i].0 == "TRADITIONAL" {
+            for n in ["STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ERROR_FOR_DIVISION_BY_ZERO", "NO_ENGINE_SUBSTITUTION"] {
+                on[MODES.iter().position(|m| m.0 == n).unwrap()] = true;
+            }
+        }
+    }
+    Ok(MODES.iter().zip(on).filter(|(_, on)| *on).map(|((n, _), _)| *n).collect::<Vec<_>>().join(","))
+}
+
+/// `Session::modes` of a sql_mode. (A value that does not fit is refused in
+/// every mode: nadb never cuts one short, as MySQL does without STRICT.)
+pub fn mode_bits(mode: &str) -> u8 {
+    let has = |n: &str| mode.split(',').any(|w| w == n);
+    let strict = has("STRICT_TRANS_TABLES") || has("STRICT_ALL_TABLES");
+    let unless = |n: &str, bit: u8| if strict && has(n) { 0 } else { bit };
+    (if has("NO_AUTO_VALUE_ON_ZERO") { KEEP_ZERO_ID } else { 0 }) | unless("NO_ZERO_DATE", ZERO_DATE) | unless("NO_ZERO_IN_DATE", ZERO_IN_DATE) | unless("ERROR_FOR_DIVISION_BY_ZERO", DIVIDE_BY_ZERO)
+}
+
+/// A time zone as set: its name as it reads back, and minutes east of UTC.
+/// Offsets from -13:59 to +14:00, SYSTEM and UTC; nadb has no zone tables.
+pub fn time_zone(text: &str) -> Result<(String, i32), String> {
+    let unknown = || format!("Unknown or incorrect time zone: '{}'", text);
+    for n in ["SYSTEM", "UTC"] {
+        if text.eq_ignore_ascii_case(n) {
+            return Ok((n.into(), 0));
+        }
+    }
+    let (east, rest) = match text.as_bytes().first() {
+        Some(b'+') => (1, &text[1..]),
+        Some(b'-') => (-1, &text[1..]),
+        _ => return Err(unknown()),
+    };
+    let digits = |s: &str, n: std::ops::RangeInclusive<usize>| if n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<i32>().ok() } else { None };
+    let (h, m) = rest.split_once(':').and_then(|(h, m)| Some((digits(h, 1..=2)?, digits(m, 2..=2)?))).filter(|(_, m)| *m < 60).ok_or_else(unknown)?;
+    let min = east * (h * 60 + m);
+    if !(-839..=840).contains(&min) {
+        return Err(unknown());
+    }
+    Ok((format!("{}{:02}:{:02}", if min < 0 { '-' } else { '+' }, min.abs() / 60, min.abs() % 60), min))
+}
+
+/// `@@name` (without scope, or of the session) as the connection has it;
+/// None: not one of these.
+pub fn variable(name: &str, s: &Session) -> Option<Value> {
+    let n = name.strip_prefix("@@")?.to_ascii_lowercase();
+    let n = n.strip_prefix("session.").or_else(|| n.strip_prefix("local.")).unwrap_or(&n);
+    Some(match n {
+        "autocommit" => Value::Int(!s.manual_commit as i64),
+        "foreign_key_checks" => Value::Int(!s.no_fk_checks as i64),
+        "transaction_read_only" | "tx_read_only" => Value::Int(s.read_only as i64),
+        "sql_mode" => Value::Text(s.sql_mode.clone().unwrap_or_else(|| DEFAULT_SQL_MODE.into())),
+        "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
+        _ => return None,
+    })
+}
+
+/// A write in which a division by zero is an error, unless the mode or
+/// IGNORE says otherwise.
+pub(crate) fn no_zero_divisor<T>(ctx: &mut Ctx, ignore: bool, s: &Session, f: impl FnOnce(&mut Ctx) -> Result<T, String>) -> Result<T, String> {
+    if ignore || s.modes & DIVIDE_BY_ZERO != 0 || ctx.div0.is_some() {
+        return f(ctx);
+    }
+    let seen = Arc::new(AtomicU8::new(0));
+    ctx.div0 = Some(seen.clone());
+    let r = f(ctx);
+    ctx.div0 = None;
+    match (r, seen.load(Ordering::Relaxed)) {
+        (Ok(_), 1) => Err("Division by 0".into()),
+        (Ok(_), 2) => Err("Invalid argument for logarithm".into()),
+        (r, _) => r,
+    }
+}
+
+/// NO_ZERO_DATE and NO_ZERO_IN_DATE: may `v` be written into column `c`?
+/// (INSERT IGNORE takes the zero date.)
+pub(crate) fn check_date(c: &crate::catalog::ColDef, v: &Value, s: &Session, ignore: bool) -> Result<(), String> {
+    use crate::value::Kind;
+    let (Value::Text(t), Kind::Date | Kind::DateTime { .. }) = (v, &c.kind) else { return Ok(()) };
+    let allowed = match t.as_bytes() {
+        b if b.starts_with(b"0000-00-00") => ignore || s.modes & ZERO_DATE != 0,
+        [_, _, _, _, _, b'0', b'0', ..] | [_, _, _, _, _, _, _, _, b'0', b'0', ..] => s.modes & ZERO_IN_DATE != 0,
+        _ => true,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(format!("column {}: Incorrect {} value: '{}'", c.name, if c.kind == Kind::Date { "date" } else { "datetime" }, t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Db;
+
+    #[test]
+    fn sql_modes_read_back_as_mysql_writes_them() {
+        assert_eq!(sql_mode("strict_trans_tables,,NO_ZERO_DATE,").unwrap(), "STRICT_TRANS_TABLES,NO_ZERO_DATE");
+        assert_eq!(sql_mode(DEFAULT_SQL_MODE).unwrap(), DEFAULT_SQL_MODE);
+        assert_eq!(sql_mode("traditional").unwrap(), "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION");
+        assert_eq!(sql_mode("").unwrap(), "");
+        assert!(sql_mode("bogus").unwrap_err().contains("can't be set"));
+        assert!(sql_mode("ANSI_QUOTES").unwrap_err().contains("not supported"));
+        assert_eq!(mode_bits(DEFAULT_SQL_MODE), 0);
+        assert_eq!(mode_bits("NO_AUTO_VALUE_ON_ZERO"), KEEP_ZERO_ID | ZERO_DATE | ZERO_IN_DATE | DIVIDE_BY_ZERO);
+    }
+
+    #[test]
+    fn time_zones() {
+        for (t, want) in [("+02:00", ("+02:00", 120)), ("-5:30", ("-05:30", -330)), ("-00:00", ("+00:00", 0)), ("system", ("SYSTEM", 0)), ("utc", ("UTC", 0)), ("+14:00", ("+14:00", 840)), ("-13:59", ("-13:59", -839))] {
+            assert_eq!(time_zone(t), Ok((want.0.to_string(), want.1)));
+        }
+        for t in ["", "2:00", "+02:60", "+14:01", "-14:00", "Europe/Paris", "+2", "+002:00"] {
+            assert_eq!(time_zone(t), Err(format!("Unknown or incorrect time zone: '{}'", t)));
+        }
+    }
+
+    /// Measured on MySQL 8.0.45.
+    #[test]
+    fn what_the_mode_decides_when_writing() {
+        let mut d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT, d DATE, dt DATETIME)");
+        d.ok("INSERT INTO t (id, a) VALUES (0, 1)");
+        for (sql, want) in [
+            ("INSERT INTO t (a) VALUES (1/0)", "Division by 0"),
+            ("INSERT INTO t (a) VALUES (5 % 0)", "Division by 0"),
+            ("INSERT INTO t (a) SELECT 5 DIV 0", "Division by 0"),
+            ("UPDATE t SET a = MOD(1, 0)", "Division by 0"),
+            ("DELETE FROM t WHERE 1/0", "Division by 0"),
+            ("UPDATE t SET a = LN(0)", "Invalid argument for logarithm"),
+            ("INSERT INTO t (id, a) VALUES (1, 1) ON DUPLICATE KEY UPDATE a = a/0", "Division by 0"),
+            ("INSERT INTO t (d) VALUES ('0000-00-00')", "column d: Incorrect date value: '0000-00-00'"),
+            ("INSERT INTO t (d) VALUES ('2026-00-01')", "column d: Incorrect date value: '2026-00-01'"),
+            ("UPDATE t SET dt = '0000-00-00'", "column dt: Incorrect datetime value: '0000-00-00 00:00:00'"),
+        ] {
+            assert_eq!(d.err(sql), want, "{}", sql);
+        }
+        assert_eq!(d.q("SELECT 1/0"), "NULL");
+        d.ok("INSERT IGNORE INTO t (id, a) VALUES (7, 1/0)");
+        d.s.modes = mode_bits("NO_AUTO_VALUE_ON_ZERO");
+        d.ok("INSERT INTO t VALUES (0, 1/0, '2026-00-01', '0000-00-00')");
+        assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "0|NULL|2026-00-01|0000-00-00 00:00:00, 1|1|NULL|NULL, 7|NULL|NULL|NULL");
+        assert!(d.err("INSERT INTO t (id) VALUES (0)").contains("duplicate entry '0'"));
+    }
+}

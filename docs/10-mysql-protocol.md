@@ -20,8 +20,8 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
-| Session | `USE`, `SET` (assignments read token by token: `autocommit` and `foreign_key_checks` take 0/1/ON/OFF/TRUE/FALSE/DEFAULT and are kept per connection, other values are 1231; a user variable set from one of those two (`SET @old = @@foreign_key_checks`) can put it back, which mysqldump files do; other user variables, `GLOBAL` and other settings are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (`@@autocommit`, `@@foreign_key_checks` with its own values) |
-| Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1` |
+| Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone` and `transaction_read_only` are kept per connection, see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those five with its own values) |
+| Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1`; `READ ONLY` (1792 for a write) |
 | Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
 | Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside (as MySQL without LATERAL); duplicate names 1060, no alias 1064 |
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
@@ -261,6 +261,34 @@ manage accounts (CREATE USER on `*.*`) sees all, as does everyone while there
 are no accounts. The table cannot be joined with others yet (1235), and does
 not exist for `nadb sql` and the HTTP API. `KILL` is not supported.
 
+## Settings of a connection
+
+`crates/nadb/src/settings.rs` reads a `SET`, `crates/nadb-sql/src/session.rs`
+has the rules. Every value is worked out before one is set (an expression, a
+user variable, `(SELECT expression)` without FROM), so what mysqldump writes
+around a dump works. `SET GLOBAL` of one of the five is refused (1235) unless
+it is the default: nadb would forget it.
+
+- **READ ONLY** as in MySQL: `START TRANSACTION READ ONLY`, `SET [SESSION]
+  TRANSACTION READ ONLY` and `transaction_read_only`. INSERT, UPDATE, DELETE,
+  REPLACE and `SELECT ... FOR UPDATE` are 1792. A CREATE or ALTER commits the
+  transaction and runs, unless the session is read only. The isolation level is
+  accepted and changes nothing: transactions are serializable.
+- **sql_mode.** Honoured: `NO_AUTO_VALUE_ON_ZERO`, and with a STRICT mode
+  `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` (1292) and `ERROR_FOR_DIVISION_BY_ZERO`
+  (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,
+  `NO_ENGINE_SUBSTITUTION`, `NO_DIR_IN_CREATE` and `IGNORE_SPACE` are taken
+  without effect. Without STRICT nadb stays strict: a value that does not fit is
+  refused where MySQL cuts it and warns. Modes that change what a statement
+  means are refused (1235): `ANSI_QUOTES`, `ANSI`, `PIPES_AS_CONCAT`,
+  `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`,
+  `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
+  `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
+- `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
+
+`CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
+which every connection saw and which stayed.
+
 ## CHECK constraints
 
 `crates/nadb-sql/src/checks.rs`. A `CHECK` as a line of the table or behind a
@@ -342,12 +370,9 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 ## Known gaps (open)
 
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
-  list): `START TRANSACTION READ
-  ONLY` lets writes through; `SET time_zone` and `SET sql_mode` change
-  nothing; named time zones in `CONVERT_TZ` give NULL; a DECIMAL of 39 to 65
+  list): `SET time_zone` changes nothing; named time zones in `CONVERT_TZ` give NULL; a DECIMAL of 39 to 65
   digits becomes a rounded number; `FOUND_ROWS()` does not know
-  `SQL_CALC_FOUND_ROWS`; `SHOW TABLE STATUS` and `SHOW PROCESSLIST` answer with
-  the columns of another statement.
+  `SQL_CALC_FOUND_ROWS`.
 - Found by the random comparison, each an open entry in `compat/known.js`:
   - Types: a computed column without values is typed as text; a subquery that
     gives a `SUM` or `AVG` too; computed `UNSIGNED` columns are typed signed; a

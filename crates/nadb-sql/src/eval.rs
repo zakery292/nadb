@@ -16,6 +16,9 @@ pub struct Ctx {
     /// How a named column's text compares (its collation), set by the query
     /// layer for the tables a statement reads. Not part of what is shipped.
     pub modes: Modes,
+    /// Set where a division by zero is an error (session.rs): was there one
+    /// (1), or a logarithm of no positive number (2)?
+    pub div0: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 
 /// Column (qualifier, name) to its text mode.
@@ -180,7 +183,7 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
 
 impl Ctx {
     pub fn new(unix_micros: u64, seed: u64) -> Ctx {
-        Ctx { now: format_utc(unix_micros), rng: seed | 1, modes: Modes::default() }
+        Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() }
     }
     fn next(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
@@ -194,6 +197,14 @@ impl Ctx {
         let a = (a & 0xffff_ffff_ffff_0fff) | 0x4000; // version 4
         let b = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
         format!("{:08x}-{:04x}-{:04x}-{:04x}-{:012x}", a >> 32, (a >> 16) & 0xffff, a & 0xffff, b >> 48, b & 0xffff_ffff_ffff)
+    }
+    fn divided(&self, by_zero: bool) {
+        self.invalid(by_zero, 1);
+    }
+    fn invalid(&self, is: bool, what: u8) {
+        if let Some(f) = self.div0.as_ref().filter(|_| is) {
+            f.store(what, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     /// CURRENT_TIMESTAMP at the column's precision.
     pub fn now_at(&self, fsp: u8) -> String {
@@ -304,6 +315,10 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
     let (x, y) = (a.to_text()?, b.to_text()?);
     Some(fold(x.trim_end_matches(' ')).cmp(&fold(y.trim_end_matches(' '))))
+}
+
+fn divides(op: &str, a: &Value, b: &Value) -> bool {
+    matches!(op, "/" | "%" | "div" | "mod") && !a.is_null() && !b.is_null()
 }
 
 pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
@@ -642,7 +657,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                     }
                     _ => Value::Null,
                 },
-                _ => arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?,
+                _ => {
+                    let divides = divides(op, &x, &y);
+                    let r = arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?;
+                    ctx.divided(divides && r.is_null());
+                    r
+                }
             }
         }
         Expr::In { e, list, not } => {
@@ -1077,8 +1097,17 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Text(ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8))
         }
         "curdate" | "current_date" | "utc_date" => Value::Text(ctx.now[..10].to_string()),
-        "mod" => arith("mod", arg(0), arg(1))?,
-        "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "sign" | "truncate" | "rand" => math_func(name, &a, ctx)?,
+        "mod" => {
+            let divides = divides("mod", &arg(0), &arg(1));
+            let r = arith("mod", arg(0), arg(1))?;
+            ctx.divided(divides && r.is_null());
+            r
+        }
+        "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "sign" | "truncate" | "rand" => {
+            let r = math_func(name, &a, ctx)?;
+            ctx.invalid((name.starts_with("log") || name == "ln") && r.is_null() && !a.iter().any(|v| v.is_null()), 2);
+            r
+        }
         "field" | "find_in_set" => field_like(name, &a, None),
         "elt" => match arg(0).as_i128() {
             Some(n) if n >= 1 && (n as usize) < a.len() => a[n as usize].clone(),

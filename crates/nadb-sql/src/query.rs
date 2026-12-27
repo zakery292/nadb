@@ -511,7 +511,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "version" => t(SERVER_VERSION),
         "version_comment" => t("nadb"),
         "version_compile_os" => t("Linux"),
-        "sql_mode" => t("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"),
+        "sql_mode" => t(crate::session::DEFAULT_SQL_MODE),
         "character_set_client" | "character_set_connection" | "character_set_results" | "character_set_server" | "character_set_database" => t("utf8mb4"),
         "character_set_system" => t("utf8mb3"),
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
@@ -519,7 +519,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "max_allowed_packet" => i(64 << 20),
         "transaction_isolation" | "tx_isolation" => t("REPEATABLE-READ"),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
-        "time_zone" => t("+00:00"),
+        "time_zone" => t("SYSTEM"),
         "system_time_zone" => t("UTC"),
         "lower_case_table_names" => i(0),
         "auto_increment_increment" | "auto_increment_offset" => i(1),
@@ -2440,11 +2440,11 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
         Some(_) => return None,
     };
     let parts = std::sync::Mutex::new(Some(Vec::new()));
-    let (list, now, modes) = (&sources.list, &ctx.now, &ctx.modes);
+    let (list, base) = (&sources.list, &*ctx);
     let work = |rows: &mut crate::catalog::ParRows| {
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let src = &sources[0];
-        let mut ctx = Ctx { now: now.clone(), rng: 0, modes: modes.clone() };
+        let mut ctx = Ctx { rng: 0, ..base.clone() };
         let (pick, tested) = Pick::new(0, filter.iter(), &sources, &mut ctx);
         let mut groups = Groups::default();
         let mut row: Row = vec![Some(Vec::new())];
@@ -3875,12 +3875,10 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let sel = if format!("{:?}", sel.items).to_ascii_lowercase().contains("@@") {
         let mut b = sel.clone();
         for it in b.items.iter_mut() {
-            if let SelItem::Expr(e, _) = it {
-                *e = map_cols(e, &mut |_, n| match n.to_ascii_lowercase().trim_start_matches("@@").trim_start_matches("session.") {
-                    "autocommit" if n.starts_with("@@") => Some(value_lit(&Value::Int(!s.manual_commit as i64))),
-                    "foreign_key_checks" if n.starts_with("@@") => Some(value_lit(&Value::Int(!s.no_fk_checks as i64))),
-                    _ => None,
-                });
+            if let SelItem::Expr(e, name) = it {
+                // (Headed by what is written, not by its value.)
+                name.get_or_insert_with(|| expr_text(e));
+                *e = map_cols(e, &mut |_, n| crate::session::variable(n, s).map(|v| value_lit(&v)));
             }
         }
         owned = b;
@@ -4188,7 +4186,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 emit(&row, ctx)?;
             }
         } else {
-            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
+            let mut c2 = ctx.clone();
             if let Some((plan, back, w)) = &ordered {
                 let mut row: Row = vec![None];
                 let (pick, tested) = Pick::new(0, filter.iter(), &sources, ctx);
@@ -4233,7 +4231,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 Some(g) => groups = g,
                 None => {
                     part_charge.sub(part_charge.0.load(Ordering::Acquire));
-                    let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
+                    let mut c2 = ctx.clone();
                     join_rows(&sources, &filter, rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
                 }
             }
@@ -4934,7 +4932,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx)?;
+            let v = assigned(&t, *ci, e, &look, ctx, s)?;
             vals[*ci] = v;
         }
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
@@ -4950,12 +4948,14 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 }
 
 /// The value `SET column = e` gives.
-fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
         _ => eval(e, &look, ctx)?,
     };
-    v.coerce(&t.columns[ci].kind).map_err(|e| format!("column {}: {}", t.columns[ci].name, e))
+    let v = v.coerce(&t.columns[ci].kind).map_err(|e| format!("column {}: {}", t.columns[ci].name, e))?;
+    crate::session::check_date(&t.columns[ci], &v, s, false)?;
+    Ok(v)
 }
 
 /// The writes of an UPDATE, row by row.
@@ -5195,7 +5195,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut work = work.unwrap_or_else(|| row.clone());
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2)?;
+                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s)?;
                     work[*si].as_mut().unwrap()[*ci] = v;
                 }
             }
@@ -5521,9 +5521,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
                 "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
-                "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "version", "version_comment", "wait_timeout",
+                "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
-            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| system_variable(n).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
@@ -5838,11 +5838,10 @@ mod tests {
             ("'26-01-05'", "2026-01-05|2026-01-05 00:00:00|2026-01-05 00:00:00.000"),
             ("'2026-01-05 23:59:59.9999999+02:00'", "2026-01-05|2026-01-05 22:00:00|2026-01-05 22:00:00.000"),
             ("'2026-01-05 10:00:00+02:00'", "2026-01-05|2026-01-05 08:00:00|2026-01-05 08:00:00.000"),
-            ("'0000-00-00'", "0000-00-00|0000-00-00 00:00:00|0000-00-00 00:00:00.000"),
         ] {
             assert_eq!(put(v).unwrap(), want, "{}", v);
         }
-        for bad in ["'2026-02-30'", "'2026-01-05 garbage'", "'2026-01-05 25:00:00'", "'2026-01-05T10:00:00Z'", "''", "5"] {
+        for bad in ["'2026-02-30'", "'2026-01-05 garbage'", "'2026-01-05 25:00:00'", "'2026-01-05T10:00:00Z'", "''", "5", "'0000-00-00'"] {
             assert!(put(bad).unwrap_err().contains("Incorrect date value"), "{}", bad);
         }
     }

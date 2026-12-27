@@ -145,6 +145,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     // As the dump itself says (SET FOREIGN_KEY_CHECKS=0): tables load in
     // name order, children before their parents.
     conn.nofk = true;
+    // (And SQL_MODE='NO_AUTO_VALUE_ON_ZERO': an id 0 stays 0, zero dates go in.)
+    conn.opts = format!(" mode:{}", nadb_sql::session::mode_bits("NO_AUTO_VALUE_ON_ZERO"));
     let mut tally: BTreeMap<String, TableTally> = BTreeMap::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
     let mut other_errors: Vec<String> = Vec::new();

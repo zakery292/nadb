@@ -1081,9 +1081,8 @@ impl<'a> Parser<'a> {
         let start = self.pos();
         let stmt = if let Some(a) = self.index_stmt()? {
             Stmt::AlterTable(a)
-        } else if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(2, "TABLE")) {
+        } else if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
             self.bump();
-            self.eat_kw("TEMPORARY");
             self.expect_kw("TABLE")?;
             Stmt::CreateTable(self.create_table()?)
         } else if self.is_kw("DROP") && self.is_kw_at(1, "TABLE") {

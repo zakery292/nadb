@@ -54,8 +54,8 @@ test('a new, an open and a known difference are counted apart', async () => {
   const t = new Tally({ name: 'joinwrites' }, {});
   await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { done: 'ok 2 changed 2' }, '0.0');
   await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { error: 1093, message: '' }, '0.1');
-  await t.judge('DROP TABLE wa', { done: 'ok 1 changed 0' }, { done: 'ok 0 changed 0' }, '0.2');
-  assert.deepEqual([t.fresh.length, Object.keys(t.known), Object.keys(t.open)], [1, ['write-reads-its-own-table'], ['drop-table-count']]);
+  await t.judge('SELECT 1 x FROM wa WHERE 0', rows([], ['text']), rows([], ['bigint']), '0.2');
+  assert.deepEqual([t.fresh.length, Object.keys(t.known), Object.keys(t.open)], [1, ['write-reads-its-own-table'], ['type-without-values']]);
   assert.equal(t.fresh[0].where, '0.0');
 });
 

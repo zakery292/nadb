@@ -1166,6 +1166,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             match exec::insert_rows(ins, &ins.rows[r.next_row..end], cat, &rd, &mut r.ctx, &session, &mut r.batch) {
                                 Ok(o) => {
                                     r.out.affected += o.affected;
+                                    r.out.matched += o.matched.max(o.affected);
                                     if o.insert_id > 0 {
                                         r.out.insert_id = o.insert_id;
                                     }
@@ -2086,11 +2087,16 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
                                 Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
                                 Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
+                                Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
+                                Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
+                                Some(("zone", v)) => who.time_zone = v.to_string(),
+                                Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
                                 Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
                                 Some((w @ ("user" | "host"), v)) => {
-                                    let b: Vec<u8> = v.as_bytes().chunks(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).collect();
+                                    let b = unhex(v).unwrap_or_default();
                                     *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
                                 }
+                                _ if t == "ro" => who.read_only = true,
                                 _ => who.manual_commit |= t == "manual",
                             }
                         }

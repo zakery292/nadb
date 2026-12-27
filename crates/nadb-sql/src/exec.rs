@@ -134,6 +134,14 @@ pub struct Session {
     pub no_fk_checks: bool,
     /// SET autocommit = 0 on this connection (@@autocommit reads it).
     pub manual_commit: bool,
+    /// sql_mode: what it allows (session.rs), and as it was set.
+    pub modes: u8,
+    pub sql_mode: Option<String>,
+    /// SET time_zone: its name ("" is SYSTEM) and minutes east of UTC.
+    pub time_zone: String,
+    pub offset: i32,
+    /// SET SESSION TRANSACTION READ ONLY (@@transaction_read_only).
+    pub read_only: bool,
 }
 
 pub(crate) fn qualify(s: &Session, name: &str) -> String {
@@ -200,6 +208,11 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
+    crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s))
+}
+
+fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let out = match stmt {
         Stmt::AlterTable(a) => {
@@ -240,7 +253,6 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             Outcome::default()
         }
         Stmt::DropTable { names, if_exists } => {
-            let mut dropped = 0;
             for n in names {
                 let name = qualify(s, n);
                 let Some(t) = cat.get(&name) else {
@@ -256,9 +268,8 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                 batch.del(catalog_table_key(&name));
                 batch.del(catalog_autoinc_key(t.id));
                 crate::ddl::leave_rows(t.id, &mut batch);
-                dropped += 1;
             }
-            Outcome { affected: dropped, ..Default::default() }
+            Outcome::default()
         }
         Stmt::Insert(ins) => match &ins.select {
             // INSERT ... SELECT: the query reads what was there before the
@@ -284,6 +295,10 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
 /// already hold earlier slices of the same statement: a big INSERT can run in
 /// pieces between heartbeats and still become one atomic batch.
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+    crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch))
+}
+
+fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     let name = qualify(s, &ins.table);
     if cat.views.contains_key(&name) {
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
@@ -326,6 +341,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
         l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0)
     };
     let mut out = Outcome::default();
+    let in_place = ins.replace && replaces_in_place(cat, &t);
     for (rn, row) in rows.iter().enumerate() {
         if row.len() != targets.len() {
             return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
@@ -340,7 +356,9 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
             let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-            vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
+            let v = v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+            crate::session::check_date(c, &v, s, ins.ignore)?;
+            vals[ci] = Some(v);
         }
         // Defaults, auto-increment.
         for (ci, c) in t.columns.iter().enumerate() {
@@ -353,8 +371,8 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
         let before = (counter, out.last_insert_id);
         if let Some(ai) = ai_col {
             let v = vals[ai].as_ref().unwrap();
-            let given = v.as_i128().filter(|&i| i > 0);
-            own_id = given.map(|i| i as u64);
+            let given = given_id(v, s).map(|i| i.max(0));
+            own_id = given.filter(|&i| i > 0).map(|i| i as u64);
             match given {
                 Some(i) => counter = counter.max(i as u64),
                 None => {
@@ -419,7 +437,9 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                     let snapshot = new.clone();
                     let look = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
                     let v = eval(&e, &look, ctx)?;
-                    new[*ci] = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+                    let v = v.coerce(&t.columns[*ci].kind).map_err(|e| format!("column {}: {}", t.columns[*ci].name, e))?;
+                    crate::session::check_date(&t.columns[*ci], &v, s, ins.ignore)?;
+                    new[*ci] = v;
                 }
                 let set: Vec<usize> = upsert.iter().map(|(c, _)| *c).collect();
                 let written = match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx) {
@@ -479,6 +499,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 let l = Layered { base: rd, batch };
                 gone.extend(entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).map(|other| row_key(&t, &other)));
             }
+            let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
             for g in gone {
                 if !s.no_fk_checks {
                     // A REPLACE deletes: the deleted row's children see a delete.
@@ -487,9 +508,8 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                         crate::fk::parent_changes(cat, &t, &old, None, rd, batch, ctx, 0)?;
                     }
                 }
-                remove_row(&t, &g, rd, batch)?;
+                out.affected += (remove_row(&t, &g, rd, batch)? && !same) as u64;
             }
-            out.affected += 1;
         }
         if !s.no_fk_checks {
             crate::fk::check_child(cat, &t, &vals, None, rd, batch)?;
@@ -508,6 +528,19 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
         batch.put(ai_key, counter.to_le_bytes().to_vec());
     }
     Ok(out)
+}
+
+/// The id a row brings along; None: it gets the next one (NULL, and 0
+/// without NO_AUTO_VALUE_ON_ZERO).
+fn given_id(v: &Value, s: &Session) -> Option<i128> {
+    v.as_i128().filter(|&i| i != 0 || s.modes & crate::session::KEEP_ZERO_ID != 0)
+}
+
+/// Does MySQL take a REPLACE by a row like the old one as no change (1 row,
+/// not 2)? Where it updates in place: the primary key is the only unique
+/// key and no foreign key points here.
+fn replaces_in_place(cat: &Catalog, t: &TableDef) -> bool {
+    !t.indexes.iter().any(|ix| ix.unique) && crate::fk::referrers(cat, t).is_empty()
 }
 
 /// One INSERT row made ready off the Peacekeeper's loop: values converted,
@@ -584,7 +617,8 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .map(|(ci, rows)| {
                 let targets = &targets;
                 let prepare = move || -> ChunkOut {
-                    let mut ctx = Ctx { now: now.to_string(), rng: 1, ..Ctx::default() };
+                    let div0 = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+                    let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;
@@ -595,7 +629,8 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                         }
                     }
                     // A random number was drawn: its order depends on the rows before.
-                    if ctx.rng != 1 {
+                    // (A division by zero: an error or not, the serial path decides.)
+                    if ctx.rng != 1 || div0.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                         return Ok(None);
                     }
                     Ok(Some(out))
@@ -644,7 +679,9 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-        vals[ci] = Some(v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?);
+        let v = v.coerce(&c.kind).map_err(|e| format!("column {}: {}", c.name, e))?;
+        crate::session::check_date(c, &v, s, ins_ignore)?;
+        vals[ci] = Some(v);
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if vals[ci].is_some() || c.generated.is_some() {
@@ -654,7 +691,8 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
     }
     let mut ai = None;
     if let Some(a) = ai_col {
-        match vals[a].as_ref().unwrap().as_i128().filter(|&i| i > 0) {
+        // (An id of 0 or less is kept, but does not move the counter.)
+        match given_id(vals[a].as_ref().unwrap(), s).filter(|&i| i > 0) {
             Some(i) => ai = Some(i as u64),
             None => return Ok(None), // the counter decides: serial path
         }
@@ -750,15 +788,15 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
             if !ins.replace {
                 return Err(d);
             }
-            remove_row(&t, &r.rk, rd, batch)?;
+            let same = replaces_in_place(cat, &t) && (Layered { base: rd, batch }).get(&r.rk).is_some_and(|b| b == r.row);
+            c.out.affected += (remove_row(&t, &r.rk, rd, batch)? && !same) as u64;
             let others: Vec<Vec<u8>> = {
                 let l = Layered { base: rd, batch };
                 r.entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).collect()
             };
             for other_pk in others {
-                remove_row(&t, &row_key(&t, &other_pk), rd, batch)?;
+                c.out.affected += remove_row(&t, &row_key(&t, &other_pk), rd, batch)? as u64;
             }
-            c.out.affected += 1;
         }
         batch.put(std::mem::take(&mut r.rk), std::mem::take(&mut r.row));
         for (k, v, _, _) in r.entries.drain(..) {
@@ -782,15 +820,16 @@ pub fn commit_prepared(ins: &ast::Insert, p: Prepared, cat: &Catalog, rd: &dyn R
     Ok(c.out)
 }
 
-pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<(), String> {
-    let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(()) };
+/// False: there was no such row.
+pub(crate) fn remove_row(t: &TableDef, rk: &[u8], rd: &dyn Reader, batch: &mut Batch) -> Result<bool, String> {
+    let Some(bytes) = (Layered { base: rd, batch }).get(rk) else { return Ok(false) };
     let vals = row_decode(&bytes, t.columns.len())?;
     let pk = rk[6..].to_vec();
     batch.del(rk.to_vec());
     for ix in &t.indexes {
         batch.del(index_entry(t, ix, &vals, &pk).0);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Number of rows in a table (a scan of its row range).
@@ -1606,5 +1645,35 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         assert_eq!(r(&format!("SELECT e.id, (SELECT (SELECT id) FROM (SELECT 7 AS id) f) FROM {} ORDER BY 1", e3)), vec!["1,7", "2,7", "3,7"]);
         // Out of scope after its query.
         fails("SELECT * FROM (WITH q AS (SELECT 1 AS v) SELECT v FROM q) d JOIN q ON 1");
+    }
+
+    /// Measured on MySQL 8.0.45 (with CLIENT_FOUND_ROWS off).
+    #[test]
+    fn rows_counted_as_mysql_counts_them() {
+        let mut d = crate::testkit::Db::new();
+        for no_fk in [false, true] {
+            d.s.no_fk_checks = no_fk; // (true: the prepared path)
+            d.ok("CREATE TABLE p (id INT PRIMARY KEY, a VARCHAR(9))");
+            d.ok("CREATE TABLE u (id INT PRIMARY KEY, a VARCHAR(9), n INT, UNIQUE (a), UNIQUE (n))");
+            for (sql, want) in [
+                ("REPLACE INTO p VALUES (1, 'x')", 1),
+                ("REPLACE INTO p VALUES (1, 'x')", 1),
+                ("REPLACE INTO p VALUES (1, 'y'), (2, 'z')", 3),
+                ("REPLACE INTO u VALUES (1, 'x', 1), (2, 'z', 2)", 2),
+                ("REPLACE INTO u VALUES (1, 'x', 1)", 2),
+                ("REPLACE INTO u VALUES (1, 'z', 2)", 3),
+            ] {
+                assert_eq!(d.ok(sql).affected, want, "{}", sql);
+            }
+            assert_eq!(d.ok("DROP TABLE p, u").affected, 0);
+        }
+    }
+
+    #[test]
+    fn negative_ids_stay_and_do_not_move_the_counter() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, a INT)");
+        d.ok("INSERT INTO t VALUES (-5, 1), (NULL, 2), (0, 3), (-3, 4)");
+        assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "-5|1, -3|4, 1|2, 2|3");
     }
 }

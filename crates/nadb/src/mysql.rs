@@ -847,6 +847,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         "conflict" | "transaction_lost" => (1213, "40001"),
         "locks_lost" => (1053, "08S01"),
         "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
+        _ if d == "division by 0" => (1365, "22012"),
+        _ if d == "invalid argument for logarithm" => (3020, "2201E"),
+        _ if d.starts_with("unknown or incorrect time zone") => (1298, "HY000"),
         _ if d.contains("duplicate entry") => (1062, "23000"),
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
@@ -963,8 +966,10 @@ struct Conn {
     rows_found: u64,
     in_tx: bool,
     autocommit: bool,
-    /// User variables holding a saved setting (see `session_sets`).
-    saved: HashMap<String, bool>,
+    /// sql_mode, time_zone, and whether it may write.
+    set: crate::settings::Settings,
+    /// The open transaction is READ ONLY.
+    tx_read_only: bool,
     /// User variables, as SQL literals.
     vars: HashMap<String, String>,
     /// Their share of the result memory.
@@ -1100,7 +1105,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     rows_found: 0,
                     in_tx: false,
                     autocommit: true,
-                    saved: HashMap::new(),
+                    set: Default::default(),
+                    tx_read_only: false,
                     vars: HashMap::new(),
                     vars_held: Default::default(),
                     found_rows: false,
@@ -1399,7 +1405,9 @@ impl Conn {
     }
 
     fn session(&self) -> nadb_sql::exec::Session {
-        nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit }
+        let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
+        self.set.fill(&mut s);
+        s
     }
 
     /// What the Peacekeeper needs to know of this connection to run `sql`:
@@ -1415,7 +1423,7 @@ impl Conn {
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" })
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default())
     }
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
@@ -2111,7 +2119,8 @@ impl Conn {
                     self.sql.nofk = false;
                     self.in_tx = false;
                     self.autocommit = true;
-                    self.saved.clear();
+                    self.set = Default::default();
+                    self.sql.opts.clear();
                     self.vars.clear();
                     self.vars_held = Default::default();
                     self.last_insert_id = 0;
@@ -2450,6 +2459,11 @@ impl Conn {
         }
         if let Some(st) = acct {
             self.open_checked = None; // it may create the first account
+            if self.set.read_only && !sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("SHOW")) {
+                let (code, state, text) = crate::settings::READ_ONLY;
+                self.err(code, state, text);
+                return false;
+            }
             return self.account_stmt(st, more);
         }
         let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
@@ -2495,11 +2509,24 @@ impl Conn {
                 return true;
             }
             Ok(Some(Stmt::Begin)) => {
+                let access = match crate::settings::begins(sql) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.err(1064, "42000", &e);
+                        return false;
+                    }
+                };
                 // MySQL commits an open transaction when a new one begins.
                 if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
                     return false;
                 }
+                self.set.next = access.or(self.set.next);
                 return self.begin_tx(more, true);
+            }
+            Ok(Some(Stmt::Commit | Stmt::Rollback)) if self.sql.tx.is_none() => {
+                self.set.next = None;
+                self.ok(0, 0, more, "");
+                return true;
             }
             Ok(Some(Stmt::Commit)) => {
                 if !self.autocommit {
@@ -2551,17 +2578,19 @@ impl Conn {
                     }
                 }
                 // Assignments read token by token (review of dee7926: a
-                // substring test let SET @note='autocommit=1' commit and
-                // '...foreign_key_checks=0' switch the checks off, while
-                // autocommit=FALSE was ignored).
-                let now = [("autocommit", self.autocommit), ("foreign_key_checks", !self.sql.nofk)];
-                let sets = match session_sets(sql, now, &mut self.saved) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.err(1231, "42000", &e);
+                // substring test let SET @note='autocommit=1' commit).
+                let changes = match crate::settings::changes(sql, &mut |t| self.value_of(&put_vars(t, &self.vars).unwrap_or_else(|| t.to_string()), &mut ctx)) {
+                    Ok(c) => c,
+                    Err((code, state, e)) => {
+                        self.err(code, state, &e);
                         return false;
                     }
                 };
+                use crate::settings::Change;
+                if self.sql.tx.is_some() && changes.iter().any(|c| matches!(c, Change::ReadOnly { next: true, .. })) {
+                    self.err(1568, "25001", "Transaction characteristics can't be changed while a transaction is in progress");
+                    return false;
+                }
                 if !set.is_empty() {
                     let before = self.vars.clone();
                     self.vars.extend(set);
@@ -2572,20 +2601,25 @@ impl Conn {
                         return false;
                     }
                 }
-                for (name, on) in sets {
-                    match name.as_str() {
-                        "foreign_key_checks" => self.sql.nofk = !on,
-                        "autocommit" if !on => self.autocommit = false,
-                        "autocommit" if !self.autocommit => {
+                for c in changes {
+                    match c {
+                        Change::ForeignKeys(on) => self.sql.nofk = !on,
+                        Change::SqlMode(m) => self.set.sql_mode = Some(m),
+                        Change::TimeZone(n, off) => self.set.time_zone = (n, off),
+                        Change::ReadOnly { next: true, on } => self.set.next = Some(on),
+                        Change::ReadOnly { on, .. } => (self.set.read_only, self.set.next) = (on, None),
+                        Change::Autocommit(false) => self.autocommit = false,
+                        Change::Autocommit(true) if !self.autocommit => {
                             // Turning autocommit back on commits the open transaction.
                             self.autocommit = true;
                             if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
                                 return false;
                             }
                         }
-                        _ => {}
+                        Change::Autocommit(true) => {}
                     }
                 }
+                self.sql.opts = self.set.frame();
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -2662,6 +2696,14 @@ impl Conn {
             return false;
         }
         let ddl = matches!(&parsed, Ok(Some(st)) if st.is_ddl());
+        // READ ONLY: the open transaction's, or the one this statement would
+        // be. (SET TRANSACTION does not stop a CREATE: it commits first.)
+        let read_only = if self.sql.tx.is_some() { self.tx_read_only } else if ddl { self.set.read_only } else { self.set.next_read_only() };
+        if read_only && matches!(&parsed, Ok(Some(st)) if crate::settings::writes(st)) {
+            let (code, state, text) = crate::settings::READ_ONLY;
+            self.err(code, state, text);
+            return false;
+        }
         let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
         // autocommit=0: every statement is in a transaction until COMMIT.
         if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false) {
@@ -2676,12 +2718,18 @@ impl Conn {
             self.sql.tx = None;
             self.in_tx = false;
         }
-        self.answer(&ans, binary, more, is_write)
+        let done = self.answer(&ans, binary, more, is_write);
+        if done && self.sql.tx.is_none() {
+            self.set.next = None; // it was a transaction of its own
+        }
+        done
     }
 
     /// Open a transaction on the Peacekeeper. `reply`: answer OK here.
     fn begin_tx(&mut self, more: bool, reply: bool) -> bool {
         let id = new_tx_id(self.id);
+        self.tx_read_only = self.set.next_read_only();
+        self.set.next = None;
         self.sql.tx = Some(id);
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         let ans = self.sql.run(&db, "BEGIN");
@@ -3119,141 +3167,4 @@ fn var_sets(sql: &str) -> Vec<(String, String)> {
         i = j + 1;
     }
     out
-}
-
-/// The session settings a SET statement assigns that this layer keeps
-/// (autocommit, foreign_key_checks), as (name, on). User variables,
-/// GLOBAL scope names and other settings are passed over; a value that is
-/// not a boolean for one of the kept ones is an error (1231, as MySQL).
-/// `SET @old = @@foreign_key_checks` is remembered in `saved` so that
-/// `SET foreign_key_checks = @old` can put it back: every mysqldump file
-/// starts with the one and ends with the other. `now`: the values before.
-fn session_sets(sql: &str, mut now: [(&str, bool); 2], saved: &mut HashMap<String, bool>) -> Result<Vec<(String, bool)>, String> {
-    use nadb_sql::lexer::Tok;
-    let toks = nadb_sql::lexer::tokenize(sql).map_err(|e| e.msg)?;
-    let toks: Vec<&Tok> = toks.iter().map(|t| &t.tok).filter(|t| !matches!(t, Tok::End)).collect();
-    // Split the assignments after SET at top-level commas.
-    let mut parts: Vec<Vec<&Tok>> = vec![Vec::new()];
-    let mut depth = 0i32;
-    for t in toks.iter().skip(1) {
-        match t {
-            Tok::Sym("(") => depth += 1,
-            Tok::Sym(")") => depth -= 1,
-            Tok::Sym(",") if depth == 0 => {
-                parts.push(Vec::new());
-                continue;
-            }
-            Tok::Sym(";") => break,
-            _ => {}
-        }
-        parts.last_mut().unwrap().push(t);
-    }
-    let mut out = Vec::new();
-    for p in parts {
-        let mut it = p.into_iter().peekable();
-        let mut global = false;
-        while let Some(Tok::Word(w)) = it.peek() {
-            match w.to_ascii_uppercase().as_str() {
-                "SESSION" | "LOCAL" => {}
-                "GLOBAL" | "PERSIST" | "PERSIST_ONLY" => global = true,
-                _ => break,
-            }
-            it.next();
-        }
-        let Some(Tok::Word(name)) = it.next() else { continue };
-        let lower = name.to_ascii_lowercase();
-        let name = if let Some(r) = lower.strip_prefix("@@") {
-            match r.split_once('.') {
-                Some(("global" | "persist" | "persist_only", n)) => {
-                    global = true;
-                    n.to_string()
-                }
-                Some((_, n)) => n.to_string(),
-                None => r.to_string(),
-            }
-        } else if lower.starts_with('@') {
-            // A user variable: kept only when it holds one of the settings.
-            let from: Vec<&Tok> = it.collect();
-            let value = match from[..] {
-                [Tok::Sym("=" | ":="), Tok::Word(w)] => {
-                    let w = w.to_ascii_lowercase();
-                    let w = w.strip_prefix("@@").map(|w| w.strip_prefix("session.").unwrap_or(w));
-                    now.iter().find(|(n, _)| w == Some(*n)).map(|(_, on)| *on)
-                }
-                _ => None,
-            };
-            saved.remove(&lower);
-            if let Some(on) = value.filter(|_| saved.len() < 64) {
-                saved.insert(lower, on);
-            }
-            continue;
-        } else {
-            lower
-        };
-        if global || !matches!(name.as_str(), "autocommit" | "foreign_key_checks") {
-            continue;
-        }
-        if !matches!(it.next(), Some(Tok::Sym("=") | Tok::Sym(":="))) {
-            continue;
-        }
-        let v = match it.next() {
-            Some(Tok::Num(n)) => n.clone(),
-            Some(Tok::Word(w)) | Some(Tok::Str(w)) => w.to_ascii_uppercase(),
-            other => format!("{:?}", other),
-        };
-        let on = match v.as_str() {
-            "1" | "ON" | "TRUE" | "DEFAULT" => true,
-            "0" | "OFF" | "FALSE" => false,
-            _ if saved.contains_key(&v.to_ascii_lowercase()) => saved[&v.to_ascii_lowercase()],
-            _ => return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v)),
-        };
-        if it.next().is_some() {
-            return Err(format!("Variable '{}' can't be set to the value of '{}'", name, v));
-        }
-        for n in now.iter_mut().filter(|n| n.0 == name) {
-            n.1 = on; // a later part of the statement reads the new value
-        }
-        out.push((name, on));
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod session_set_tests {
-    use std::collections::HashMap;
-
-    const ON: [(&str, bool); 2] = [("autocommit", true), ("foreign_key_checks", true)];
-
-    fn session_sets(sql: &str) -> Result<Vec<(String, bool)>, String> {
-        super::session_sets(sql, ON, &mut HashMap::new())
-    }
-
-    #[test]
-    fn a_dump_puts_the_foreign_key_setting_back() {
-        for before in [true, false] {
-            let now = [("autocommit", true), ("foreign_key_checks", before)];
-            let mut saved = HashMap::new();
-            let sets = super::session_sets("/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */", now, &mut saved).unwrap();
-            assert_eq!(sets, vec![("foreign_key_checks".into(), false)]);
-            let sets = super::session_sets("/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */", [ON[0], ("foreign_key_checks", false)], &mut saved).unwrap();
-            assert_eq!(sets, vec![("foreign_key_checks".into(), before)]);
-            // Overwritten with something else, or never set: refused.
-            assert!(super::session_sets("SET @old_foreign_key_checks = 'x'", ON, &mut saved).unwrap().is_empty());
-            assert!(super::session_sets("SET foreign_key_checks = @old_foreign_key_checks", ON, &mut saved).is_err());
-        }
-    }
-
-    #[test]
-    fn set_reads_assignments_not_substrings() {
-        assert_eq!(session_sets("SET autocommit=FALSE").unwrap(), vec![("autocommit".into(), false)]);
-        assert_eq!(session_sets("SET autocommit = 0, foreign_key_checks = OFF").unwrap(), vec![("autocommit".into(), false), ("foreign_key_checks".into(), false)]);
-        assert_eq!(session_sets("SET @@session.autocommit=1").unwrap(), vec![("autocommit".into(), true)]);
-        assert_eq!(session_sets("SET SESSION foreign_key_checks='ON'").unwrap(), vec![("foreign_key_checks".into(), true)]);
-        assert!(session_sets("SET @note='autocommit=1'").unwrap().is_empty());
-        assert!(session_sets("SET @note='foreign_key_checks=0', NAMES utf8mb4").unwrap().is_empty());
-        assert!(session_sets("SET GLOBAL autocommit=0").unwrap().is_empty());
-        assert!(session_sets("SET sql_mode=(SELECT REPLACE(@@sql_mode,'autocommit=0',''))").unwrap().is_empty());
-        assert!(session_sets("SET autocommit=2").is_err());
-        assert!(session_sets("SET autocommit='maybe'").is_err());
-    }
 }
