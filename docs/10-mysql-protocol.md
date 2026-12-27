@@ -88,9 +88,13 @@ REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT when
 there is a WHERE), CREATE / DROP / ALTER for DDL; CREATE USER for account
 statements other than changing your own password; GRANT OPTION and the
 privileges themselves to grant or revoke them. Refusals are MySQL's 1142,
-1044 and 1227. `nadb_system` (accounts, grants) is reachable only through
-`*.*` grants. A connection reads its grants at most once a second, so a
-REVOKE takes effect within a second.
+1044 and 1227. A foreign key (CREATE TABLE or ALTER ... ADD) needs REFERENCES on
+every parent table: a refused child row says whether a parent row exists,
+and the key blocks deletes there. `ALL` below `*.*` leaves out CREATE USER,
+as MySQL. `nadb_system` (accounts, grants) is reachable only through `*.*`
+grants. A connection reads its grants at most once a second, so a REVOKE
+takes effect within a second for ordinary statements; account and grant
+statements always read grants afresh.
 
 Bootstrap: the first account, created on the open port, gets ALL
 PRIVILEGES ON *.* WITH GRANT OPTION. Accounts created before grants

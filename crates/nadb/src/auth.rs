@@ -336,8 +336,11 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
 }
 
 /// `SELECT, INSERT, ALL PRIVILEGES, GRANT OPTION ...` up to ON / FROM.
-fn priv_list(p: &mut Scan) -> Result<Vec<String>, String> {
+/// Also says whether CREATE USER was named itself (rather than through
+/// ALL, which below the global level leaves it out, as MySQL).
+fn priv_list(p: &mut Scan) -> Result<(Vec<String>, bool), String> {
     let mut out = Vec::new();
+    let mut named_cu = false;
     loop {
         let mut found = None;
         if p.kw("ALL") {
@@ -347,6 +350,7 @@ fn priv_list(p: &mut Scan) -> Result<Vec<String>, String> {
             for name in PRIVS {
                 let at = p.i;
                 if name.split(' ').all(|w| p.kw(w)) {
+                    named_cu |= *name == "CREATE USER";
                     found = Some(vec![name.to_string()]);
                     break;
                 }
@@ -367,7 +371,7 @@ fn priv_list(p: &mut Scan) -> Result<Vec<String>, String> {
             }
         }
         if !p.sym(b',') {
-            return Ok(out);
+            return Ok((out, named_cu));
         }
     }
 }
@@ -424,7 +428,7 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     } else {
         return None;
     };
-    let mut privs = match priv_list(&mut p) {
+    let (mut privs, named_cu) = match priv_list(&mut p) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -457,6 +461,9 @@ pub fn parse_grant(sql: &str) -> Option<Result<UserStmt, String>> {
     }
     if !p.end() {
         return Some(Err("unexpected text after the accounts (IDENTIFIED BY in GRANT is not supported: use CREATE USER)".into()));
+    }
+    if !(db.as_deref() == Some("*") && tbl == "*") && !named_cu {
+        privs.retain(|x| x != "CREATE USER");
     }
     if privs.iter().any(|x| x == "CREATE USER") && !(db.as_deref() == Some("*") && tbl == "*") {
         return Some(Err("Illegal GRANT/REVOKE command: CREATE USER is a global privilege (ON *.*)".into()));
@@ -544,6 +551,10 @@ mod tests {
         );
         assert!(matches!(parse_grant("GRANT ALL PRIVILEGES ON *.* TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 1));
         assert!(matches!(parse_grant("GRANT CREATE USER ON app.* TO a"), Some(Err(_))));
+        for sql in ["GRANT ALL PRIVILEGES ON d.* TO x", "GRANT ALL ON d.t TO x", "REVOKE ALL ON d.* FROM x"] {
+            let Some(Ok(UserStmt::Grant { privs, .. } | UserStmt::Revoke { privs, .. })) = parse_grant(sql) else { panic!("{}", sql) };
+            assert!(!privs.iter().any(|x| x == "CREATE USER") && privs.len() == PRIVS.len() - 2, "{}", sql);
+        }
         assert!(matches!(parse_grant("GRANT SELECT (c) ON t TO a"), Some(Err(_))));
         assert!(matches!(parse_grant("GRANT EXECUTE ON *.* TO a"), Some(Err(_))));
         assert!(matches!(parse_grant("REVOKE ALL PRIVILEGES, GRANT OPTION FROM a"), Some(Ok(UserStmt::Revoke { .. }))));

@@ -1118,6 +1118,13 @@ impl Conn {
             Stmt::CreateTable(ct) => {
                 let (d, n) = split(&ct.name);
                 needs.push(("CREATE", d, Some(n)));
+                // A foreign key reads its parent (a refused child row says
+                // whether a parent row exists) and blocks deletes there:
+                // REFERENCES on every parent (review of 322f967).
+                for fk in &ct.foreign_keys {
+                    let (pd, pn) = split(&fk.ref_table);
+                    needs.push(("REFERENCES", pd, Some(pn)));
+                }
             }
             Stmt::DropTable { names, .. } => {
                 for x in names {
@@ -1128,6 +1135,17 @@ impl Conn {
             Stmt::AlterTable(a) => {
                 let (d, n) = split(&a.name);
                 needs.push(("ALTER", d, Some(n)));
+                use nadb_sql::ast::AlterAction;
+                for act in &a.actions {
+                    let def = match act {
+                        AlterAction::Add(def) | AlterAction::Column { def, .. } => def,
+                        _ => continue,
+                    };
+                    for fk in &def.foreign_keys {
+                        let (pd, pn) = split(&fk.ref_table);
+                        needs.push(("REFERENCES", pd, Some(pn)));
+                    }
+                }
             }
             _ => {}
         }
@@ -1158,6 +1176,10 @@ impl Conn {
         if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
             return false;
         }
+        // Statements that change accounts or grants are checked against
+        // grants read now, not the one-second cache: a revoked GRANT OPTION
+        // must not hand out lasting grants (review of 322f967).
+        self.grants = None;
         let run = |c: &mut Conn, sql: &str| -> Result<J, String> {
             let ans = c.sql.run(SYSTEM_DB, sql);
             let j = parse_json(&ans).ok_or_else(|| "unreadable answer".to_string())?;
