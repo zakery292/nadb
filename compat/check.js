@@ -103,6 +103,20 @@ check('mysql2', 'foreign keys: ER_NO_REFERENCED_ROW_2 1452 and ER_ROW_IS_REFEREN
   try { await c.query('DELETE FROM m_parent WHERE id = 1'); codes.push('no error'); } catch (e) { codes.push(e.errno); }
   return codes;
 }, eq([1452, 1451]));
+check('mysql2', 'reset() rolls back an open transaction', async ({ c, open }) => {
+  const b = await open();
+  try {
+    await c.query('DROP TABLE IF EXISTS m_reset');
+    await c.query('CREATE TABLE m_reset (id INT PRIMARY KEY, v INT)');
+    await c.beginTransaction();
+    await c.query('INSERT INTO m_reset VALUES (1, 11)');
+    await c.reset();
+    const [own] = await c.query('SELECT * FROM m_reset');
+    await c.query('COMMIT').catch(() => {});
+    const [other] = await b.query('SELECT * FROM m_reset');
+    return [own.length, other.length];
+  } finally { await b.end(); }
+}, eq([0, 0]));
 check('mysql2', 'JSON column comes back parsed', async ({ c }) => {
   await c.query(`UPDATE m_items SET data = '{"k":[1,2],"s":"x"}' WHERE sku = 'a'`);
   return (await c.query("SELECT data FROM m_items WHERE sku = 'a'"))[0][0].data;
@@ -300,7 +314,8 @@ async function setup(ep) {
   const big = await mysql.createConnection({ ...ep, supportBigNumbers: true, bigNumberStrings: true });
   const pool = mysql.createPool({ ...ep, connectionLimit: 10 });
   const s = new Sequelize(ep.database, ep.user, ep.password, { host: ep.host, port: ep.port, dialect: 'mysql', logging: false, timezone: '+00:00' });
-  return { c, m, big, pool, s, close: async () => { await c.end(); await m.end(); await big.end(); await pool.end(); await s.close(); } };
+  const open = () => mysql.createConnection({ ...ep, timezone: 'Z' });
+  return { c, m, big, pool, s, open, close: async () => { await c.end(); await m.end(); await big.end(); await pool.end(); await s.close(); } };
 }
 
 async function runAll(ep) {

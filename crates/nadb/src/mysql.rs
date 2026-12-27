@@ -878,8 +878,19 @@ impl Conn {
                 0x01 => return Ok(()),
                 0x0e => self.ok(0, 0, false, ""),
                 0x1f => {
-                    self.stmts.clear();
+                    // COM_RESET_CONNECTION: as a new session (pools reset a
+                    // connection before handing it on). An open transaction
+                    // is rolled back, never carried to the next user.
+                    if self.sql.tx.is_some() {
+                        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+                        let _ = self.sql.run(&db, "ROLLBACK");
+                    }
+                    self.sql.tx = None;
+                    self.sql.nofk = false;
                     self.in_tx = false;
+                    self.autocommit = true;
+                    self.last_insert_id = 0;
+                    self.stmts.clear();
                     self.ok(0, 0, false, "");
                 }
                 0x02 => {
