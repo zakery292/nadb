@@ -54,8 +54,11 @@ then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:730
   a compatibility report: rows confirmed of rows in the dump, statements applied of those
   that change schema or data, tables created and with the same definition, tables with
   identical content, skipped and unsupported statements with reasons, the feature mapping
-  and every table. Only measured figures appear; driver compatibility is labelled as not
-  measured yet. `--verify-only` writes nothing, so verifications are not listed.
+  and every table. Only measured figures appear. `--verify-only` writes nothing, so
+  verifications are not listed. Above the imports, **Driver compatibility** shows the last
+  `compat/check.js` run saved to the console folder (`node check.js HOST:PORT --json
+  ../ui/compat.json`): passed of total per driver, the failing checks with their reasons and
+  every check. Without that file it says not measured. `ui/compat.json` is not committed.
 - **Tables**: the catalogue from `/api/tables`, grouped by database. It is read from a
   data node, because witnesses hold no tables. You can count a table's rows when you
   want to: counts are queued and run one at a time. The row browser pages through

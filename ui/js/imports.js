@@ -26,7 +26,7 @@ const SKIP_REASON = {
 const FEATURES = [
   ['secondary_indexes', 'Secondary indexes', 'ordered index ranges in the engine'],
   ['unique_keys', 'Unique keys', 'enforced on every write (case-insensitive where MySQL was)'],
-  ['foreign_keys', 'Foreign keys', 'stored with their rules; enforcement on writes not built yet'],
+  ['foreign_keys', 'Foreign keys', 'enforced on every write: RESTRICT, NO ACTION, CASCADE and SET NULL'],
   ['generated_columns', 'Generated columns', 'computed on the Peacekeeper, identical on every node'],
   ['auto_increment', 'Auto-increment', 'counters in the catalog, decided by the Peacekeeper'],
   ['auto_timestamps', 'Automatic timestamps', 'time decided once per statement, shipped in the log'],
@@ -38,6 +38,11 @@ const FEATURES = [
 export function mountImports(root, cluster) {
   const meta = el('p', { class: 'muted small' });
   const list = el('ol', { class: 'imports-list', attrs: { reversed: true } });
+  const drivers = el('div', {});
+  root.append(el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-drivers' } },
+    el('h2', { id: 'h-drivers', text: 'Driver compatibility' }),
+    el('p', { class: 'muted small', text: 'Application database drivers run against nadb by compat/check.js: each check is a query or a write a real application makes, with the answer it must give. The figures are from the last run saved to the console (check.js --json ui/compat.json), not live.' }),
+    drivers));
   root.append(el('section', { class: 'panel', attrs: { 'aria-labelledby': 'h-imports' } },
     el('h2', { id: 'h-imports', text: 'Imports' }),
     el('p', { class: 'muted small', text: 'Dumps loaded with nadb restore, newest first. Each restore records itself in the cluster while it runs. A check with --verify-only writes nothing, so it is not listed here.' }),
@@ -68,8 +73,9 @@ export function mountImports(root, cluster) {
       return;
     }
     st.busy = true;
-    const [imp, prog] = await Promise.all([readAll(node.base, 'nadb_system.imports'), readAll(node.base, 'nadb_system.import_progress')]);
+    const [imp, prog, drv] = await Promise.all([readAll(node.base, 'nadb_system.imports'), readAll(node.base, 'nadb_system.import_progress'), getJson(`${node.base}/compat.json`, TIMEOUT_MS)]);
     st.busy = false;
+    st.drivers = Array.isArray(drv.results) ? drv : null;
     if (!imp.ok && imp.error === 'no_table') { st.data = { imports: [], progress: [] }; st.error = null; }
     else if (!imp.ok) { st.error = `Could not read the imports from ${node.label}: ${imp.error}.`; }
     else {
@@ -87,6 +93,7 @@ export function mountImports(root, cluster) {
   }
 
   function render() {
+    drivers.replaceChildren(driverReport(st.drivers));
     if (st.error) meta.textContent = st.error;
     else if (!st.data) meta.textContent = 'Reading the import records\u2026';
     else meta.textContent = `Read from ${st.source}; refreshed every ${POLL_MS / 1000} s.`;
@@ -198,6 +205,34 @@ function doneText(r) {
   return parts.join(' \u00b7 ') + '.';
 }
 
+/** The saved compat/check.js report: per driver passed of total, the
+ *  failures with their reasons, and every check. */
+function driverReport(d) {
+  if (!d) {
+    return el('div', { class: 'score placeholder' },
+      el('span', { class: 'big-num', text: 'not measured on this console' }),
+      el('span', { class: 'what', text: 'Run: cd compat && node check.js HOST:MYSQL_PORT --json ../ui/compat.json (against a cluster with no accounts yet, or as an account allowed everything). No figure is shown until then.' }));
+  }
+  const when = new Date(d.at);
+  const groups = Object.entries(d.groups || {});
+  const failed = d.results.filter((r) => !r.pass);
+  const scores = el('div', { class: 'scores' }, ...groups.map(([g, v]) =>
+    score(g, ratio(v.passed, v.total), `${num(v.passed)} of ${num(v.total)} checks passed${d.compared_with_mysql ? ', each answer also compared with MySQL\u2019s' : ''}`)));
+  const byGroup = new Map();
+  for (const r of d.results) { if (!byGroup.has(r.group)) byGroup.set(r.group, []); byGroup.get(r.group).push(r); }
+  const all = el('details', {}, el('summary', { text: `All ${num(d.results.length)} checks` }),
+    ...[...byGroup].map(([g, rs]) => el('div', {}, el('h3', { text: g }),
+      el('ul', { class: 'reasons' }, ...rs.map((r) => el('li', { class: r.pass ? '' : 'bad' },
+        `${r.pass ? '\u2713' : '\u2717'} ${r.name}`, r.pass ? '' : ` \u2014 ${r.why}`, el('span', { class: 'muted', text: ` (${num(r.ms)} ms)` })))))));
+  return el('div', {},
+    el('p', { class: 'muted small', text: `Measured ${isNaN(when) ? 'at an unknown time' : when.toLocaleString()}${d.compared_with_mysql ? ', side by side with MySQL' : ''}.` }),
+    scores,
+    failed.length
+      ? el('div', {}, el('h3', { text: `Failing (${num(failed.length)})` }), el('ul', { class: 'reasons' }, ...failed.map((r) => el('li', { class: 'bad' }, `${r.group}: ${r.name} \u2014 ${r.why}`))))
+      : el('p', { class: 'muted', text: 'Every check passed.' }),
+    all);
+}
+
 function report(r) {
   if (r.unreadable) return el('p', { class: 'error', text: 'This report is not valid JSON.' });
   const t = r.tables || {}, s = r.statements || {}, rows = r.rows || {};
@@ -207,11 +242,7 @@ function report(r) {
     score('Statements applied', ratio(s.applied, needed), `${num(s.applied)} of the ${num(needed)} dump statements that change schema or data${s.skipped ? `; ${num(s.skipped)} more were not needed (see below)` : ''}`),
     score('Schema compatibility', ratio(t.definition_matched, t.total), `${num(t.created)} of ${num(t.total)} tables created; ${num(t.definition_matched)} with the same definition (columns, types, keys, indexes)`),
     score('Content parity', ratio(t.matched, t.total), `${num(t.matched)} of ${num(t.total)} tables with identical row count and content checksum`),
-    score('Speed', typeof r.rows_per_s === 'number' ? `${fmtRate(r.rows_per_s)} rows/s` : '\u2013', `loading took ${dur(r.load_s)}; with the parity checks ${dur(r.duration_s)}`),
-    el('div', { class: 'score placeholder' },
-      el('span', { class: 'what', text: 'Driver compatibility' }),
-      el('span', { class: 'big-num', text: 'not measured yet' }),
-      el('span', { class: 'what', text: 'Needs a compatibility harness that runs the application\u2019s database drivers against nadb; until then there is no figure.' })));
+    score('Speed', typeof r.rows_per_s === 'number' ? `${fmtRate(r.rows_per_s)} rows/s` : '\u2013', `loading took ${dur(r.load_s)}; with the parity checks ${dur(r.duration_s)}`));
 
   const issues = el('div', {});
   const skipped = Object.entries(s.skipped_by_kind || {});
