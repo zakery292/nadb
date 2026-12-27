@@ -1,10 +1,10 @@
 // Databases and tables: the catalogue from /api/tables, row counts on
 // demand (one at a time), and a paged row browser over /api/rows.
-import { el, getJson, num, indentJson } from './util.js';
+import { el, getJson, num, indentJson, took } from './util.js';
 
 const TABLES_TIMEOUT = 10000;
 const ROWS_TIMEOUT = 20000;
-const COUNT_TIMEOUT = 65000;   // the node allows a count 60 s
+const COUNT_TIMEOUT = 610000;  // the node allows a count 600 s
 const COUNT_CONCURRENCY = 1;
 const TRUNC = 64;              // characters shown before "more"
 
@@ -121,7 +121,7 @@ export function mountTables(root, cluster) {
       st.running++;
       getJson(node.base + '/api/count?table=' + encodeURIComponent(name), COUNT_TIMEOUT).then((r) => {
         st.running--;
-        st.counts.set(name, r.ok ? { state: 'done', rows: r.rows, at: r.at, node: node.label } : { state: 'error', error: countError(r.error) });
+        st.counts.set(name, r.ok ? { state: 'done', rows: r.rows, at: r.at, node: node.label, ms: r.ms, wall_ms: r.wall_ms } : { state: 'error', error: countError(r.error) });
         renderList(); renderDetail(); pump();
       });
     }
@@ -168,14 +168,15 @@ export function mountTables(root, cluster) {
     const c = st.counts.get(name);
     const btn = el('button', { type: 'button', text: c && c.state === 'done' ? 'Count again' : 'Count rows', on: { click: () => requestCount(name) } });
     let msg;
-    if (!c) msg = el('p', { class: 'muted small', text: 'Exact count, read page by page on the node. Large tables take a few seconds.' });
+    if (!c) msg = el('p', { class: 'muted small', text: 'Exact count, by the narrowest index, on its own thread on the node.' });
     else if (c.state === 'queued') { btn.disabled = true; msg = el('p', { class: 'small', text: 'Waiting for another count to finish…' }); }
     else if (c.state === 'running') {
       btn.disabled = true;
       const secs = Math.floor((Date.now() - c.started) / 1000);
       msg = el('p', { class: 'small' }, el('span', { class: 'spinner', attrs: { 'aria-hidden': 'true' } }), `Counting on ${c.node}… ${secs} s`);
     } else if (c.state === 'done') {
-      msg = el('p', {}, el('strong', { class: 'big-num', text: num(c.rows) }), ` ${c.rows === 1 ? 'row' : 'rows'}`, el('span', { class: 'muted small', text: ` at log index ${num(c.at)}, from ${c.node}` }));
+      msg = el('p', {}, el('strong', { class: 'big-num', text: num(c.rows) }), ` ${c.rows === 1 ? 'row' : 'rows'}`, el('span', { class: 'muted small', text: ` at log index ${num(c.at)}, from ${c.node}` }),
+        el('br'), el('span', { class: 'small', text: took(c) }));
     } else msg = el('p', { class: 'error small', text: `Count failed: ${c.error}.` });
     countBox.replaceChildren(msg, btn);
   }
@@ -196,7 +197,7 @@ export function mountTables(root, cluster) {
 function countError(e) {
   if (e === 'busy') return 'the node is running too many counts; try again shortly';
   if (e === 'no_table') return 'the table no longer exists';
-  if (e === 'timeout' || e === 'no reply in time') return 'the node did not finish in 60 s';
+  if (e === 'timeout' || e === 'no reply in time') return 'the node did not finish in 10 minutes';
   return e || 'unknown error';
 }
 
@@ -272,8 +273,8 @@ function makeBrowser(cluster, getPref, setPref) {
     if (!d) return;
     const startRow = st.page * st.limit + 1;
     status.textContent = d.rows.length
-      ? `Page ${st.page + 1}: rows ${num(startRow)} to ${num(startRow + d.rows.length - 1)} in key order${d.next ? '' : ' (last page)'}, at log index ${num(d.at)}, from ${st.node}.`
-      : (st.page === 0 ? 'This table is empty.' : 'No more rows.');
+      ? `Page ${st.page + 1}: rows ${num(startRow)} to ${num(startRow + d.rows.length - 1)} in key order${d.next ? '' : ' (last page)'}, at log index ${num(d.at)}, from ${st.node}. ${took(d)}.`
+      : (st.page === 0 ? 'This table is empty.' : 'No more rows.') + (took(d) ? ` ${took(d)}.` : '');
     grid.replaceChildren(rowsTable(d));
   }
 

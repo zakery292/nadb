@@ -90,7 +90,7 @@ fn run_seed(seed: u64, steps: usize) {
     let dir: PathBuf = std::env::temp_dir().join(format!("nadb-store-model-{}-{}", std::process::id(), seed));
     let _ = std::fs::remove_dir_all(&dir);
     let mut r = Rng(seed);
-    let opts = Options { mem_limit: 200 + r.below(3000) as usize, max_tables: 1 + r.below(4) as usize, history: 5 + r.below(200) };
+    let opts = Options { mem_limit: 200 + r.below(3000) as usize, max_tables: 1 + r.below(4) as usize, history: 5 + r.below(200), table_size: 300 + r.below(4000), level_base: 1000 + r.below(20_000) };
     let nkeys = 5 + r.below(120);
     let mut s = Store::open(&dir, opts.clone()).unwrap();
     let mut m = Model { hist: BTreeMap::new(), ops: Vec::new() };
@@ -175,7 +175,7 @@ fn model_many_seeds() {
 fn corrupt_table_is_refused() {
     let dir = std::env::temp_dir().join(format!("nadb-store-corrupt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut s = Store::open(&dir, Options { mem_limit: 1, max_tables: 100, history: 1000 }).unwrap();
+    let mut s = Store::open(&dir, Options { mem_limit: 1, max_tables: 100, history: 1000, ..Options::default() }).unwrap();
     for i in 1..=50u64 {
         s.write(format!("key{:02}", i).into_bytes(), i, Some(vec![7; 100]));
     }

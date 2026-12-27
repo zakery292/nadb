@@ -6,9 +6,16 @@
 //! handed out as `Job`s for a background thread to run, and their results
 //! come back through `finish`, so the caller's loop never waits on a big write.
 //!
-//! Invariant: every version in the memtable is newer than every version in
-//! the frozen memtable, which is newer than every table; newer tables hold
-//! newer versions than older ones. Reads rely on it to stop at the first hit.
+//! Tables are leveled (doc 07 §3b): level 0 holds flushed memtables, newest
+//! first, with overlapping key ranges; each deeper level holds tables with
+//! disjoint key ranges, sorted by key, about ten times the bytes of the one
+//! above. A compaction merges one table (all of level 0) with the tables it
+//! overlaps one level down, so it rewrites a few tables, never the store.
+//!
+//! Invariant: for any one key, every version in the memtable is newer than
+//! those in the frozen memtable, which are newer than those in level 0
+//! (newer level-0 tables newer than older ones), which are newer than those in
+//! level 1, and so on down. Reads rely on it to stop at the first hit.
 
 mod table;
 
@@ -18,10 +25,11 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
 pub use table::{order, Rec, Table, Version};
-use table::{fnv64, open_table, table_path, write_table};
+use table::{fnv64, open_table, table_path, write_table, write_tables, LevelIter};
 
 pub type Mem = BTreeMap<(Vec<u8>, Reverse<Version>), Option<Vec<u8>>>;
 
@@ -29,18 +37,25 @@ pub type Mem = BTreeMap<(Vec<u8>, Reverse<Version>), Option<Vec<u8>>>;
 pub struct Options {
     /// Freeze and flush the memtable past this many bytes.
     pub mem_limit: usize,
-    /// Compact when more tables than this exist.
+    /// Merge level 0 into level 1 when it holds more tables than this.
     pub max_tables: usize,
     /// Versions kept for reads in the past: the GC horizon trails the
     /// applied index by this many log entries.
     pub history: u64,
+    /// Compaction output files close at about this many bytes.
+    pub table_size: u64,
+    /// Level 1 holds about this many bytes; each deeper level ten times more.
+    pub level_base: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mem_limit: 4 << 20, max_tables: 6, history: 100_000 }
+        Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20 }
     }
 }
+
+/// Deepest level (level 0 included): its tables are never pushed further.
+const MAX_LEVELS: usize = 7;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct TooOld {
@@ -49,9 +64,10 @@ pub struct TooOld {
 
 pub enum Job {
     Flush { gen: u64, id: u64, data: Arc<Mem>, applied: Version },
-    /// Merge a contiguous run of tables (newest first). `bottom`: the run
-    /// includes the oldest table, so delete markers may be dropped.
-    Compact { gen: u64, id: u64, inputs: Vec<Arc<Table>>, horizon: Version, bottom: bool },
+    /// Merge `inputs` (newest data first) into new tables for level
+    /// `target`. `bottom`: no deeper level holds any of these keys, so delete
+    /// markers may be dropped.
+    Compact { gen: u64, inputs: Vec<Arc<Table>>, target: usize, horizon: Version, bottom: bool, ids: Arc<AtomicU64>, table_size: u64 },
     /// Make a new MANIFEST durable, then delete the table files it no longer
     /// lists. Off the caller's thread: two fsyncs can take seconds on a busy disk.
     Manifest { seq: u64, bytes: Vec<u8>, delete: Vec<u64>, written: Arc<Mutex<u64>> },
@@ -59,7 +75,7 @@ pub enum Job {
 
 pub enum Done {
     Flushed { gen: u64, id: u64, applied: Version, table: io::Result<Option<Table>> },
-    Compacted { gen: u64, id: u64, input_ids: Vec<u64>, horizon: Version, table: io::Result<Option<Table>> },
+    Compacted { gen: u64, input_ids: Vec<u64>, target: usize, horizon: Version, tables: io::Result<Vec<Table>> },
     Manifest { result: io::Result<()> },
 }
 
@@ -71,11 +87,11 @@ impl Job {
                 let recs = data.iter().map(|((k, Reverse(v)), val)| Rec { key: k.clone(), ver: *v, val: val.clone() });
                 Done::Flushed { gen, id, applied, table: write_table(dir, id, recs) }
             }
-            Job::Compact { gen, id, inputs, horizon, bottom } => {
+            Job::Compact { gen, inputs, target, horizon, bottom, ids, table_size } => {
                 let input_ids = inputs.iter().map(|t| t.id).collect();
                 let srcs: Vec<Box<dyn Iterator<Item = Rec>>> = inputs.iter().map(|t| Box::new(t.iter()) as Box<dyn Iterator<Item = Rec>>).collect();
-                let table = write_table(dir, id, Gc::new(Merge::new(srcs), horizon, bottom));
-                Done::Compacted { gen, id, input_ids, horizon, table }
+                let tables = write_tables(dir, &ids, Gc::new(Merge::new(srcs), horizon, bottom), table_size);
+                Done::Compacted { gen, input_ids, target, horizon, tables }
             }
             Job::Manifest { seq, bytes, delete, written } => Done::Manifest { result: install_manifest(dir, seq, &bytes, &delete, &written) },
         }
@@ -186,13 +202,15 @@ impl<I: Iterator<Item = Rec>> Iterator for Gc<I> {
     }
 }
 
-const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
+const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN2");
+const OLD_MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
 
 /// See `Store::view`.
 pub struct View {
     pub at: Version,
     mems: Vec<Vec<Rec>>,
-    tables: Vec<Arc<Table>>,
+    l0: Vec<Arc<Table>>,
+    levels: Vec<Vec<Arc<Table>>>,
 }
 
 impl View {
@@ -211,8 +229,11 @@ impl View {
             let st = start.to_vec();
             srcs.push(Box::new(m.into_iter().filter(move |r| r.key.as_slice() >= st.as_slice())));
         }
-        for t in &self.tables {
+        for t in &self.l0 {
             srcs.push(Box::new(t.seek(start, u64::MAX)));
+        }
+        for lv in self.levels {
+            srcs.push(Box::new(LevelIter::new(lv, start)));
         }
         let mut decided: Option<Vec<u8>> = None;
         Merge::new(srcs).take_while(move |r| end.as_ref().map_or(true, |e| r.key < *e)).filter_map(move |r| {
@@ -231,12 +252,18 @@ pub struct Store {
     mem: Mem,
     mem_bytes: usize,
     imm: Option<Arc<Mem>>,
-    /// Newest first.
-    tables: Vec<Arc<Table>>,
+    /// Level 0, newest first.
+    l0: Vec<Arc<Table>>,
+    /// Levels 1.. (index 0 = level 1), each sorted by key, ranges disjoint.
+    levels: Vec<Vec<Arc<Table>>>,
+    /// Per level (index = level): where the last compaction out of it ended,
+    /// so each level is compacted round the whole key space in turn.
+    cursor: Vec<Vec<u8>>,
     checkpoint: Version,
     applied: Version,
     horizon: Version,
-    next_file: u64,
+    /// Next table file number; shared with compaction jobs, which may write several.
+    next_file: Arc<AtomicU64>,
     gen: u64,
     flushing: bool,
     compacting: bool,
@@ -263,6 +290,8 @@ pub struct Stats {
     pub tables: usize,
     pub table_bytes: u64,
     pub mem_bytes: usize,
+    /// Tables per level, level 0 first.
+    pub level_tables: Vec<usize>,
 }
 
 fn rec_bytes(key: &[u8], val: &Option<Vec<u8>>) -> usize {
@@ -278,11 +307,13 @@ impl Store {
             mem: Mem::new(),
             mem_bytes: 0,
             imm: None,
-            tables: Vec::new(),
+            l0: Vec::new(),
+            levels: Vec::new(),
+            cursor: vec![Vec::new(); MAX_LEVELS],
             checkpoint: 0,
             applied: 0,
             horizon: 0,
-            next_file: 1,
+            next_file: Arc::new(AtomicU64::new(1)),
             gen: 0,
             flushing: false,
             compacting: false,
@@ -295,22 +326,49 @@ impl Store {
             force_flush: false,
         };
         let mut named = Vec::new();
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
         match fs::read(dir.join("MANIFEST")) {
             Ok(b) => {
                 let w: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
-                if b.len() % 8 != 0 || w.len() < 6 || w[0] != MANIFEST_MAGIC || w.len() != 6 + w[4] as usize || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt"));
+                if w.first() == Some(&OLD_MANIFEST_MAGIC) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
+                }
+                // magic, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
+                if b.len() % 8 != 0 || w.len() < 6 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
+                    return Err(bad());
                 }
                 s.checkpoint = w[1];
                 s.horizon = w[2];
-                s.next_file = w[3];
-                named = w[5..5 + w[4] as usize].to_vec();
+                s.next_file.store(w[3], AtOrd::SeqCst);
+                let nlevels = w[4] as usize;
+                if nlevels == 0 || nlevels > MAX_LEVELS {
+                    return Err(bad());
+                }
+                let mut p = 5;
+                for lv in 0..nlevels {
+                    let n = *w.get(p).ok_or_else(bad)? as usize;
+                    let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
+                    p += 1 + n;
+                    let mut tables = Vec::with_capacity(n);
+                    for &id in ids {
+                        named.push(id);
+                        tables.push(Arc::new(open_table(dir, id)?));
+                    }
+                    if lv == 0 {
+                        s.l0 = tables;
+                    } else {
+                        if tables.windows(2).any(|t| t[0].last_key >= t[1].first_key) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("MANIFEST: level {} tables overlap", lv)));
+                        }
+                        s.levels.push(tables);
+                    }
+                }
+                if p != w.len() - 1 {
+                    return Err(bad());
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        }
-        for &id in &named {
-            s.tables.push(Arc::new(open_table(dir, id)?));
         }
         // Anything not named by the manifest is a leftover from a crash.
         for ent in fs::read_dir(dir)? {
@@ -328,11 +386,15 @@ impl Store {
 
     fn manifest_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [MANIFEST_MAGIC, self.checkpoint, self.horizon, self.next_file, self.tables.len() as u64] {
+        let next = self.next_file.load(AtOrd::SeqCst);
+        for v in [MANIFEST_MAGIC, self.checkpoint, self.horizon, next, 1 + self.levels.len() as u64] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        for t in &self.tables {
-            b.extend_from_slice(&t.id.to_le_bytes());
+        for lv in std::iter::once(&self.l0).chain(self.levels.iter()) {
+            b.extend_from_slice(&(lv.len() as u64).to_le_bytes());
+            for t in lv {
+                b.extend_from_slice(&t.id.to_le_bytes());
+            }
         }
         let sum = fnv64(&b);
         b.extend_from_slice(&sum.to_le_bytes());
@@ -410,10 +472,15 @@ impl Store {
             applied: self.applied,
             checkpoint: self.checkpoint,
             horizon: self.horizon,
-            tables: self.tables.len(),
-            table_bytes: self.tables.iter().map(|t| t.size).sum(),
+            tables: self.all_tables().count(),
+            table_bytes: self.all_tables().map(|t| t.size).sum(),
             mem_bytes: self.mem_bytes + self.imm.as_ref().map_or(0, |m| m.iter().map(|(k, v)| rec_bytes(&k.0, v)).sum()),
+            level_tables: std::iter::once(self.l0.len()).chain(self.levels.iter().map(|l| l.len())).collect(),
         }
+    }
+
+    fn all_tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        self.l0.iter().chain(self.levels.iter().flatten())
     }
 
     /// Record a change at `ver` (None = delete). `ver` must be above `applied`.
@@ -463,36 +530,84 @@ impl Store {
             self.mem_bytes = 0;
             self.imm = Some(data.clone());
             self.flushing = true;
-            let id = self.next_file;
-            self.next_file += 1;
+            let id = self.next_file.fetch_add(1, AtOrd::SeqCst);
             self.pending.push(Job::Flush { gen: self.gen, id, data, applied: self.applied });
         }
-        // Size-tiered: merge the newest run of tables where each next (older)
-        // table is no bigger than twice what the run holds so far. Each byte
-        // is rewritten about log(size) times; merging everything each time
-        // (the first version) rewrote the whole store per 4 MB flush and
-        // saturated the disk during a big load (dev restore).
-        if !self.compacting && self.tables.len() > self.opts.max_tables {
-            let mut k = 1;
-            let mut sum = self.tables[0].size;
-            while k < self.tables.len() && self.tables[k].size <= 2 * sum {
-                sum += self.tables[k].size;
-                k += 1;
+        if !self.compacting {
+            self.pick_compaction();
+        }
+    }
+
+    fn level_target(&self, lv: usize) -> u64 {
+        self.opts.level_base.saturating_mul(10u64.saturating_pow(lv as u32 - 1))
+    }
+
+    /// The level most over its budget, if any: level 0 by table count, the
+    /// others by bytes. Move a table down without rewriting it when nothing
+    /// below overlaps; otherwise hand out one merge job.
+    fn pick_compaction(&mut self) {
+        loop {
+            let mut best: Option<(f64, usize)> = None;
+            if self.l0.len() > self.opts.max_tables {
+                best = Some((self.l0.len() as f64 / self.opts.max_tables.max(1) as f64, 0));
             }
-            // A short run only when tables pile up regardless (keeps reads bounded).
-            let run = if k >= 4 { Some(k) } else if self.tables.len() > 4 * self.opts.max_tables { Some(k.max(2)) } else { None };
-            if let Some(k) = run {
-                self.compacting = true;
-                let id = self.next_file;
-                self.next_file += 1;
-                let mut horizon = self.applied.saturating_sub(self.opts.history);
-                if let Some((&low, _)) = self.pins.first_key_value() {
-                    horizon = horizon.min(low);
+            for lv in 1..=self.levels.len() {
+                if lv + 1 >= MAX_LEVELS {
+                    break;
                 }
-                let horizon = horizon.max(self.horizon);
-                let bottom = k == self.tables.len();
-                self.pending.push(Job::Compact { gen: self.gen, id, inputs: self.tables[..k].to_vec(), horizon, bottom });
+                let bytes: u64 = self.levels[lv - 1].iter().map(|t| t.size).sum();
+                let score = bytes as f64 / self.level_target(lv) as f64;
+                if score > 1.0 && best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, lv));
+                }
             }
+            let Some((_, from)) = best else { return };
+            let target = from + 1;
+            if self.levels.len() < target {
+                self.levels.push(Vec::new());
+            }
+            // Upper inputs: all of level 0 (its tables overlap each other, and
+            // taking all keeps "level 0 is newer than level 1" true), or one
+            // table of a deeper level, the next after the level's cursor.
+            let upper: Vec<Arc<Table>> = if from == 0 {
+                self.l0.clone()
+            } else {
+                let lv = &self.levels[from - 1];
+                let c = &self.cursor[from];
+                let i = lv.iter().position(|t| t.first_key.as_slice() > c.as_slice()).unwrap_or(0);
+                vec![lv[i].clone()]
+            };
+            let lo = upper.iter().map(|t| t.first_key.clone()).min().unwrap();
+            let hi = upper.iter().map(|t| t.last_key.clone()).max().unwrap();
+            self.cursor[from] = hi.clone();
+            let lower: Vec<Arc<Table>> = self.levels[target - 1].iter().filter(|t| t.overlaps(&lo, &hi)).cloned().collect();
+            if lower.is_empty() && upper.len() == 1 {
+                // Trivial move: the file goes down a level as it is.
+                let t = upper[0].clone();
+                if from == 0 {
+                    self.l0.clear();
+                } else {
+                    self.levels[from - 1].retain(|x| x.id != t.id);
+                }
+                let dst = &mut self.levels[target - 1];
+                let at = dst.partition_point(|x| x.first_key < t.first_key);
+                dst.insert(at, t);
+                self.queue_manifest(Vec::new());
+                continue;
+            }
+            let lo = lower.first().map_or(lo.clone(), |t| t.first_key.clone().min(lo.clone()));
+            let hi = lower.last().map_or(hi.clone(), |t| t.last_key.clone().max(hi.clone()));
+            let bottom = self.levels[target..].iter().flatten().all(|t| !t.overlaps(&lo, &hi));
+            let mut horizon = self.applied.saturating_sub(self.opts.history);
+            if let Some((&low, _)) = self.pins.first_key_value() {
+                horizon = horizon.min(low);
+            }
+            let horizon = horizon.max(self.horizon);
+            let mut inputs = upper;
+            inputs.extend(lower);
+            self.compacting = true;
+            self.pending.push(Job::Compact { gen: self.gen, inputs, target, horizon, bottom, ids: self.next_file.clone(), table_size: self.opts.table_size });
+            return;
         }
     }
 
@@ -509,7 +624,7 @@ impl Store {
                     return Ok(());
                 }
                 if let Some(t) = table? {
-                    self.tables.insert(0, Arc::new(t));
+                    self.l0.insert(0, Arc::new(t));
                 }
                 // Freeing a big memtable takes a while: not on the caller's thread.
                 if let Some(old) = self.imm.take() {
@@ -519,19 +634,35 @@ impl Store {
                 self.checkpoint = applied;
                 self.queue_manifest(Vec::new());
             }
-            Done::Compacted { gen, id, input_ids, horizon, table } => {
+            Done::Compacted { gen, input_ids, target, horizon, tables } => {
                 self.compacting = false;
-                let n = input_ids.len();
-                // Flushes only add in front, so the run is still contiguous,
-                // possibly further back; anything else means it is stale.
-                let at = (0..(self.tables.len() + 1).saturating_sub(n)).find(|&i| self.tables[i..i + n].iter().map(|t| t.id).eq(input_ids.iter().copied()));
-                let Some(at) = at.filter(|_| gen == self.gen && n > 0) else {
-                    let _ = fs::remove_file(table_path(&self.dir, id));
-                    return Ok(());
+                // Only flushes (adding to level 0's front) run beside a
+                // compaction, so the inputs are all still in place unless a
+                // rollback came in between (gen moved).
+                let present = |id: &u64| self.all_tables().any(|t| t.id == *id);
+                let tables = match tables {
+                    Ok(t) => t,
+                    Err(e) if gen != self.gen => {
+                        let _ = e;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
                 };
-                let table = table?;
-                let out: Vec<Arc<Table>> = table.into_iter().map(Arc::new).collect();
-                self.tables.splice(at..at + n, out);
+                if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present) || target == 0 || target > self.levels.len() {
+                    for t in &tables {
+                        let _ = fs::remove_file(table_path(&self.dir, t.id));
+                    }
+                    self.schedule();
+                    return Ok(());
+                }
+                self.l0.retain(|t| !input_ids.contains(&t.id));
+                for lv in self.levels.iter_mut() {
+                    lv.retain(|t| !input_ids.contains(&t.id));
+                }
+                let dst = &mut self.levels[target - 1];
+                dst.extend(tables.into_iter().map(Arc::new));
+                dst.sort_by(|a, b| a.first_key.cmp(&b.first_key));
+                assert!(dst.windows(2).all(|t| t[0].last_key < t[1].first_key), "nadb-store: compaction left overlapping tables in level {}", target);
                 self.horizon = self.horizon.max(horizon);
                 self.queue_manifest(input_ids);
             }
@@ -572,7 +703,14 @@ impl Store {
         let probe = |m: &Mem| m.range((key.to_vec(), Reverse(at))..).next().filter(|(k, _)| k.0 == key).map(|(k, v)| (k.1 .0, v.clone()));
         let hit = probe(&self.mem)
             .or_else(|| self.imm.as_deref().and_then(probe))
-            .or_else(|| self.tables.iter().find_map(|t| t.get(key, at)).map(|r| (r.ver, r.val)));
+            .or_else(|| self.l0.iter().find_map(|t| t.get(key, at)).map(|r| (r.ver, r.val)))
+            .or_else(|| {
+                self.levels.iter().find_map(|lv| {
+                    let i = lv.partition_point(|t| t.last_key.as_slice() < key);
+                    lv.get(i).and_then(|t| t.get(key, at))
+                })
+                .map(|r| (r.ver, r.val))
+            });
         Ok(hit.and_then(|(ver, val)| val.map(|v| (ver, v))))
     }
 
@@ -587,8 +725,11 @@ impl Store {
         if let Some(imm) = &self.imm {
             srcs.push(Box::new(mem_range(imm, start, end)));
         }
-        for t in &self.tables {
+        for t in &self.l0 {
             srcs.push(Box::new(t.seek(start, u64::MAX)));
+        }
+        for lv in &self.levels {
+            srcs.push(Box::new(LevelIter::new(lv.clone(), start)));
         }
         let mut out = Vec::new();
         let mut decided: Option<Vec<u8>> = None;
@@ -622,7 +763,7 @@ impl Store {
         if let Some(imm) = &self.imm {
             mems.push(copy(imm));
         }
-        Ok(View { at, mems, tables: self.tables.clone() })
+        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone() })
     }
 
     /// Forget every version above `to` (doc 02: failures beyond the durability
@@ -647,23 +788,33 @@ impl Store {
             }
         }
         self.mem_bytes = self.mem.iter().map(|(k, v)| rec_bytes(&k.0, v)).sum();
-        let mut keep = Vec::new();
+        // Rewrite each table holding versions above `to` without them, in
+        // place: a filtered table covers no more keys, so levels stay disjoint.
         let mut removed = Vec::new();
-        for t in std::mem::take(&mut self.tables) {
-            if t.max_ver <= to {
-                keep.push(t);
-                continue;
-            }
-            removed.push(t.id);
-            if t.min_ver <= to {
-                let id = self.next_file;
-                self.next_file += 1;
-                if let Some(nt) = write_table(&self.dir, id, t.iter().filter(|r| r.ver <= to))? {
-                    keep.push(Arc::new(nt));
+        let mut cut = |dir: &Path, next: &AtomicU64, lv: Vec<Arc<Table>>| -> io::Result<Vec<Arc<Table>>> {
+            let mut keep = Vec::new();
+            for t in lv {
+                if t.max_ver <= to {
+                    keep.push(t);
+                    continue;
+                }
+                removed.push(t.id);
+                if t.min_ver <= to {
+                    let id = next.fetch_add(1, AtOrd::SeqCst);
+                    if let Some(nt) = write_table(dir, id, t.iter().filter(|r| r.ver <= to))? {
+                        keep.push(Arc::new(nt));
+                    }
                 }
             }
+            Ok(keep)
+        };
+        let l0 = std::mem::take(&mut self.l0);
+        self.l0 = cut(&self.dir, &self.next_file, l0)?;
+        let levels = std::mem::take(&mut self.levels);
+        for lv in levels {
+            let kept = cut(&self.dir, &self.next_file, lv)?;
+            self.levels.push(kept);
         }
-        self.tables = keep;
         self.checkpoint = self.checkpoint.min(to);
         self.applied = to;
         self.write_manifest()?;

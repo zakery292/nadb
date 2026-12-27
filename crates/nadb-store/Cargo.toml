@@ -6,3 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Block compression (pure Rust, safe code only).
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }

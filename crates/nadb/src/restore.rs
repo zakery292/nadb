@@ -22,6 +22,92 @@ struct TableTally {
     /// Has a primary key or unique key: an unsure INSERT can be retried safely.
     keyed: bool,
     retried: u64,
+    /// Content checksum of the dump's rows (doc 08 §8).
+    content: Content,
+}
+
+/// The dump side of a table's content checksum.
+#[derive(Default)]
+struct Content {
+    /// Column kinds by lower-case name, from the dump's CREATE TABLE.
+    kinds: BTreeMap<String, nadb_sql::value::Kind>,
+    /// All column names in order (an INSERT without a column list names them all).
+    all: Vec<String>,
+    /// The column list the sum covers (every INSERT must use the same one).
+    cols: Option<Vec<String>>,
+    sum: nadb_sql::canon::Sum,
+    /// One sum per column of `cols`: on a difference, names the columns.
+    per_col: Vec<nadb_sql::canon::Sum>,
+    /// Why the sum cannot be compared, if it cannot.
+    broken: Option<String>,
+}
+
+impl Content {
+    fn create(&mut self, ct: &nadb_sql::ast::CreateTable, name: &str) {
+        match nadb_sql::catalog::TableDef::new(ct, 0, name) {
+            Ok(t) => {
+                self.all = t.columns.iter().map(|c| c.name.clone()).collect();
+                self.kinds = t.columns.into_iter().map(|c| (c.name.to_ascii_lowercase(), c.kind)).collect();
+            }
+            Err(e) => self.broken = Some(format!("table definition not usable: {}", e)),
+        }
+    }
+
+    fn insert(&mut self, ins: &nadb_sql::ast::Insert, buf: &mut Vec<u8>) {
+        if self.broken.is_some() {
+            return;
+        }
+        if ins.replace || ins.ignore || !ins.on_duplicate.is_empty() {
+            self.broken = Some("REPLACE / INSERT IGNORE / ON DUPLICATE KEY: rows may overwrite each other".into());
+            return;
+        }
+        let cols = ins.columns.clone().unwrap_or_else(|| self.all.clone());
+        if cols.iter().any(|c| c.contains([',', ' '])) {
+            self.broken = Some("a column name holds a comma or space".into());
+            return;
+        }
+        match &self.cols {
+            None => self.cols = Some(cols.clone()),
+            Some(c) if c.iter().map(|x| x.to_ascii_lowercase()).eq(cols.iter().map(|x| x.to_ascii_lowercase())) => {}
+            Some(_) => {
+                self.broken = Some("INSERTs name different column lists".into());
+                return;
+            }
+        }
+        let kinds: Option<Vec<&nadb_sql::value::Kind>> = cols.iter().map(|c| self.kinds.get(&c.to_ascii_lowercase())).collect();
+        let Some(kinds) = kinds else {
+            self.broken = Some("an INSERT names a column the table does not have".into());
+            return;
+        };
+        for row in &ins.rows {
+            if row.len() != kinds.len() {
+                self.broken = Some("an INSERT row has the wrong number of values".into());
+                return;
+            }
+            // The literal as written, before any column coercion: a coercion
+            // that changes a value then shows up as a difference.
+            let mut vals = Vec::with_capacity(row.len());
+            for (e, k) in row.iter().zip(&kinds) {
+                let v = match e {
+                    nadb_sql::ast::Expr::Lit(l) => nadb_sql::eval::lit_value(l),
+                    _ => {
+                        self.broken = Some("an INSERT value is an expression, not a literal".into());
+                        return;
+                    }
+                };
+                if matches!(k, nadb_sql::value::Kind::Bytes { .. }) && matches!(&v, nadb_sql::value::Value::Text(t) if t.contains('\u{FFFD}')) {
+                    self.broken = Some("binary data written as text that is not UTF-8 (dump with --hex-blob)".into());
+                    return;
+                }
+                vals.push(v);
+            }
+            self.sum.add(kinds.iter().copied().zip(vals.iter()), buf);
+            self.per_col.resize(kinds.len(), Default::default());
+            for ((s, k), v) in self.per_col.iter_mut().zip(&kinds).zip(&vals) {
+                s.add([(*k, v)], buf);
+            }
+        }
+    }
 }
 
 pub fn run(members: Vec<Member>, file: &str, db: &str) {
@@ -43,6 +129,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
     let t0 = Instant::now();
     let mut last = Instant::now();
     let mut sent = 0u64;
+    let mut buf = Vec::new();
     eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
     while let Some(stmt) = stmts.next() {
         let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
@@ -72,7 +159,13 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
             Stmt::DropTable { .. } => (None, 0),
         };
         if let Some(t) = &table {
-            tally.entry(t.clone()).or_default().rows_in_dump += rows;
+            let e = tally.entry(t.clone()).or_default();
+            e.rows_in_dump += rows;
+            match &parsed {
+                Stmt::CreateTable(ct) => e.content.create(ct, &format!("{}.{}", db, t)),
+                Stmt::Insert(i) => e.content.insert(i, &mut buf),
+                _ => {}
+            }
         }
         let mut r = conn.run(db, &text);
         sent += 1;
@@ -182,18 +275,35 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
     }
     println!();
     println!("PARITY REPORT — database '{}'", db);
-    println!("{:<44} {:>10} {:>10}  {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  notes", "table", "dump rows", "nadb rows", "match", "idx", "uniq", "fk", "gen", "ai");
+    println!("{:<44} {:>10} {:>10}  {:<7} {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  notes", "table", "dump rows", "nadb rows", "content", "match", "idx", "uniq", "fk", "gen", "ai");
     let (mut ok_tables, mut bad_tables) = (0, 0);
     let mut totals = [0u64; 9];
     for (name, t) in tally {
         let full = format!("{}.{}", db, name);
         let i = info.get(&full).cloned().unwrap_or_default();
-        let count = crate::slow_request(members, &format!("COUNT {}", full), std::time::Duration::from_secs(1800)).filter(|r| field(r, "ok") == Some("true"));
+        let wait = std::time::Duration::from_secs(1800);
+        // Content checksum over the columns the dump wrote; its row count
+        // doubles as the count. A table with no rows in the dump has no column
+        // list: an empty table has the empty sum.
+        let c = &t.content;
+        let cols = c.cols.clone().unwrap_or_else(|| c.all.clone());
+        let check = if c.broken.is_none() && !cols.is_empty() {
+            crate::slow_request(members, &format!("CHECKSUM {} {}", full, cols.join(",")), wait).filter(|r| field(r, "ok") == Some("true"))
+        } else {
+            None
+        };
+        let count = match &check {
+            Some(r) => Some(r.clone()),
+            None => crate::slow_request(members, &format!("COUNT {}", full), wait).filter(|r| field(r, "ok") == Some("true")),
+        };
         let nrows = count.as_ref().map(|r| num(r, "rows"));
+        let want_sum = format!("{:016x}", c.sum.sum);
+        let got_sum = check.as_ref().and_then(|r| field(r, "sum")).map(String::from);
+        let content_ok = c.broken.is_none() && got_sum.as_deref() == Some(want_sum.as_str());
         // A statement reported "indeterminate" may still have committed: the
         // row count settles it.
         let only_indeterminate = t.first_error.as_deref().is_some_and(|e| e.contains("may or may not"));
-        let matched = t.created && nrows == Some(t.rows_in_dump) && (t.errors == 0 || only_indeterminate);
+        let matched = t.created && nrows == Some(t.rows_in_dump) && content_ok && (t.errors == 0 || only_indeterminate);
         let nrows_s = nrows.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
         if matched {
             ok_tables += 1;
@@ -210,14 +320,30 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             (Some(e), _) => format!("{} failed statement(s): {}", t.errors, e),
             (None, _) if nrows.is_none() => "could not count rows".to_string(),
             (None, _) if matched && t.retried > 0 => format!("{} unsure statement(s) retried and settled", t.retried),
-            (None, _) if !matched => "row count differs".to_string(),
+            (None, _) if nrows != Some(t.rows_in_dump) => "row count differs".to_string(),
+            (None, _) if c.broken.is_some() => format!("content not comparable: {}", c.broken.clone().unwrap_or_default()),
+            (None, _) if got_sum.is_none() => "could not checksum the content".to_string(),
+            (None, _) if !matched => {
+                // Narrow it down: which columns differ.
+                let bad: Vec<String> = cols
+                    .iter()
+                    .zip(&c.per_col)
+                    .filter(|(col, want)| {
+                        let r = crate::slow_request(members, &format!("CHECKSUM {} {}", full, col), wait);
+                        r.as_deref().and_then(|r| field(r, "sum")) != Some(format!("{:016x}", want.sum).as_str())
+                    })
+                    .map(|(col, _)| col.clone())
+                    .collect();
+                format!("CONTENT DIFFERS in column(s) {}: dump sum {} nadb sum {}", bad.join(", "), want_sum, got_sum.clone().unwrap_or_default())
+            }
             _ => String::new(),
         };
         println!(
-            "{:<44} {:>10} {:>10}  {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  {}",
+            "{:<44} {:>10} {:>10}  {:<7} {:<6} {:>4} {:>4} {:>3} {:>3} {:>3}  {}",
             name.chars().take(44).collect::<String>(),
             t.rows_in_dump,
             nrows_s,
+            if content_ok { "same" } else if c.broken.is_some() { "n/a" } else { "DIFF" },
             if matched { "yes" } else { "NO" },
             num(&i, "indexes"),
             num(&i, "unique"),
@@ -228,7 +354,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         );
     }
     println!();
-    println!("{} of {} tables restored with identical row counts{}", ok_tables, ok_tables + bad_tables, if bad_tables > 0 { format!(", {} with differences (see notes)", bad_tables) } else { String::new() });
+    println!("{} of {} tables restored with identical row counts and content{}", ok_tables, ok_tables + bad_tables, if bad_tables > 0 { format!(", {} with differences (see notes)", bad_tables) } else { String::new() });
     println!("Feature parity (MySQL → nadb):");
     println!("  {:>5} secondary indexes  → ordered index ranges in the engine", totals[0]);
     println!("  {:>5} unique keys        → enforced on every write (case-insensitive where MySQL was)", totals[1]);

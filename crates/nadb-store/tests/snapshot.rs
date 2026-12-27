@@ -12,7 +12,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn small() -> Options {
-    Options { mem_limit: 4 << 10, max_tables: 3, history: 10 }
+    Options { mem_limit: 4 << 10, max_tables: 3, history: 10, table_size: 8 << 10, level_base: 32 << 10 }
 }
 
 #[test]
@@ -140,4 +140,68 @@ fn a_view_survives_compaction_and_later_writes() {
     assert_eq!(part.len(), part_want.len());
     assert!(part.iter().zip(&part_want).all(|(a, b)| a.0 == b.0 && a.1 == b.2));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn levels_form_and_stay_disjoint_through_reopen() {
+    let dir = tmp("levels");
+    let opts = Options { mem_limit: 2 << 10, max_tables: 2, history: 5, table_size: 4 << 10, level_base: 16 << 10 };
+    // Three passes over a key space in shuffled order: overwrites and
+    // deletes reach every level. `from`: replay only above a checkpoint, as
+    // a node replays its log after a restart.
+    let feed = |s: &mut Store, from: u64| {
+        let mut ver = 0u64;
+        for pass in 0..3u64 {
+            for i in 0..3000u64 {
+                let k = (i * 7919 + pass * 13) % 3000;
+                ver += 1;
+                if ver <= from {
+                    continue;
+                }
+                let val = if pass == 2 && k % 5 == 0 { None } else { Some(format!("v{}-{}", pass, k).into_bytes()) };
+                s.write(format!("k{:05}", k).into_bytes(), ver, val);
+                s.set_applied(ver);
+                s.run_jobs_now().unwrap();
+            }
+        }
+    };
+    let mut s = Store::open(&dir, opts.clone()).unwrap();
+    feed(&mut s, 0);
+    let st = s.stats();
+    assert!(st.level_tables.len() >= 3, "expected several levels, got {:?}", st.level_tables);
+    let check = |s: &Store| {
+        for k in 0..3000u64 {
+            let got = s.get(format!("k{:05}", k).as_bytes(), s.applied()).unwrap().map(|x| x.1);
+            let want = if k % 5 == 0 { None } else { Some(format!("v2-{}", k).into_bytes()) };
+            assert_eq!(got, want, "key {}", k);
+        }
+        let all = s.scan(b"", None, s.applied(), usize::MAX).unwrap();
+        assert_eq!(all.len(), 2400);
+        assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
+    };
+    check(&s);
+    drop(s);
+    let mut s = Store::open(&dir, opts).unwrap();
+    let ck = s.checkpoint();
+    assert!(ck > 0);
+    feed(&mut s, ck);
+    check(&s);
+    // The view reads the same rows level by level.
+    let v: Vec<_> = s.view(s.applied()).unwrap().rows().collect();
+    assert_eq!(v.len(), 2400);
+}
+
+#[test]
+fn compression_shrinks_repetitive_rows() {
+    let dir = tmp("compress");
+    let mut s = Store::open(&dir, small()).unwrap();
+    for i in 0..20_000u64 {
+        let mut row = vec![0u8; 100];
+        row[..8].copy_from_slice(&i.to_le_bytes());
+        s.load(format!("t1/{:08}", i).into_bytes(), 9, row);
+    }
+    s.finish_load(9).unwrap();
+    let st = s.stats();
+    let raw = 20_000u64 * (12 + 8 + 1 + 4 + 100 + 4);
+    assert!(st.table_bytes * 3 < raw, "{} bytes stored for {} raw", st.table_bytes, raw);
 }

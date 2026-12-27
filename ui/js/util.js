@@ -79,11 +79,12 @@ export async function getJson(url, timeoutMs, signal) {
   const onOuter = () => ctl.abort('cancelled');
   if (signal) signal.addEventListener('abort', onOuter, { once: true });
   try {
+    const t0 = performance.now();
     const res = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
     const text = await res.text();
     try {
       const body = JSON.parse(text);
-      if (body && typeof body === 'object') return body;
+      if (body && typeof body === 'object') { body.wall_ms = Math.round(performance.now() - t0); return body; }
     } catch { /* fall through */ }
     return { ok: false, error: `HTTP ${res.status}: not JSON` };
   } catch (e) {
@@ -128,4 +129,13 @@ export function indentJson(text, step = '  ') {
     }
   }
   return depth === 0 && !inStr ? out : null;
+}
+
+// "Retrieved in N s": the node's own time ("ms", every answer carries it),
+// with the time including the network beside it.
+export function took(r) {
+  if (!r || typeof r.ms !== 'number') return '';
+  const f = (ms) => (ms < 10000 ? (ms / 1000).toFixed(3) : (ms / 1000).toFixed(1));
+  const net = typeof r.wall_ms === 'number' ? ` (${f(r.wall_ms)} s including the network)` : '';
+  return `Retrieved in ${f(r.ms)} s${net}`;
 }

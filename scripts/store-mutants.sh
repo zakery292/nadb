@@ -1,5 +1,5 @@
 #!/bin/bash
-# Plant one bug at a time in nadb-store, expect the model test to fail.
+# Plant one bug at a time in nadb-store, expect the store tests (model + levels) to fail.
 # The "merge tie" mutant is expected to survive: no two sources ever hold the same
 # (key, version), so the tie-break is a safety net that the model cannot reach.
 cd "$(dirname "$0")/.." && source ~/.cargo/env
@@ -10,7 +10,7 @@ try() { # name, python replace old, new
 import sys; p='crates/nadb-store/src/lib.rs'; s=open(p).read(); o,n=sys.argv[1],sys.argv[2]
 assert o in s, "pattern missing: "+o; open(p,'w').write(s.replace(o,n,1))
 PY
-  if NADB_STORE_SEEDS=60 timeout 300 cargo test --release -q -p nadb-store --test model model_many 2>&1 | grep -q "test result: ok"; then echo "MISSED: $1"; else echo "caught: $1"; fi
+  if NADB_STORE_SEEDS=60 timeout 400 cargo test --release -q -p nadb-store > /tmp/store-mutant.out 2>&1 && ! grep -q "FAILED" /tmp/store-mutant.out; then echo "MISSED: $1"; else echo "caught: $1"; fi
   cp $ORIG $F
 }
 try "gc drops newest version at/below horizon" "            self.kept_below = true;
@@ -18,8 +18,15 @@ try "gc drops newest version at/below horizon" "            self.kept_below = tr
                 return Some(r);
             }" "            self.kept_below = true;"
 try "partial merge drops delete markers" "if r.val.is_some() || !self.bottom {" "if r.val.is_some() {"
-try "compaction installs a stale run" "let Some(at) = at.filter(|_| gen == self.gen && n > 0) else {" "let Some(at) = at.or(Some(0)).filter(|_| n > 0) else {"
-try "reads search tables oldest first" ".or_else(|| self.tables.iter().find_map(" ".or_else(|| self.tables.iter().rev().find_map("
+try "compaction installs a stale result" "if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present)" "if input_ids.is_empty()"
+try "reads search level 0 oldest first" ".or_else(|| self.l0.iter().find_map(" ".or_else(|| self.l0.iter().rev().find_map("
+try "reads search deeper levels first" "                self.levels.iter().find_map(|lv| {" "                self.levels.iter().rev().find_map(|lv| {"
+try "every merge counts as the bottom" "let bottom = self.levels[target..].iter().flatten().all(|t| !t.overlaps(&lo, &hi));" "let bottom = true;"
+try "trivial move ignores overlap below" "if lower.is_empty() && upper.len() == 1 {" "if upper.len() == 1 {"
+try "level 0 merges only its newest table" "                self.l0.clone()
+            } else {" "                vec![self.l0[0].clone()]
+            } else {"
+try "lower overlap misses the edge tables" "self.levels[target - 1].iter().filter(|t| t.overlaps(&lo, &hi))" "self.levels[target - 1].iter().filter(|t| t.first_key > lo && t.last_key < hi)"
 try "merge tie keeps older source" ".then(o.src.cmp(&self.src))" ".then(self.src.cmp(&o.src))"
 try "rollback forgets frozen memtable filter" "                if k.1 .0 <= to {
                     self.mem.insert(k.clone(), v.clone());" "                if true {

@@ -2,6 +2,7 @@
 //! tables as rows and indexes on the storage engine — doc 08.
 
 pub mod ast;
+pub mod canon;
 pub mod catalog;
 pub mod eval;
 pub mod exec;

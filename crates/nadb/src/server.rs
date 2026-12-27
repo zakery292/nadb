@@ -398,14 +398,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 // Counted on its own thread over a frozen view: a big
                                 // table never holds up the loop (doc 07 §6).
                                 Ok(view) => {
-                                    let (from, end) = (nadb_sql::catalog::prefix(t.id, 0), nadb_sql::catalog::prefix(t.id, 1));
+                                    let (from, end) = count_range(t);
                                     let busy = counting.clone();
                                     busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     thread::Builder::new()
                                         .name("count".into())
                                         .spawn(move || {
+                                            let t0 = Instant::now();
                                             let rows = view.range(&from, Some(&end)).count();
-                                            let _ = reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{}}}", esc(&name), rows, at));
+                                            let ms = t0.elapsed().as_millis();
+                                            let _ = reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&name), rows, at, ms));
                                             busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                                         })
                                         .unwrap();
@@ -417,6 +419,45 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => {
                                 let _ = reply.send(format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&name)));
                             }
+                        }
+                    }
+                    Cmd::Checksum { table: name, cols } => {
+                        // Content checksum (doc 08 §8): like COUNT, on its own
+                        // thread over a frozen view, so the loop keeps beating.
+                        let rd = StoreReader { store: &store, at: store.applied() };
+                        if catalog.is_none() {
+                            catalog = Catalog::load(&rd).ok();
+                        }
+                        let at = rd.at;
+                        let def = catalog.as_ref().and_then(|c| c.get(&name)).cloned();
+                        let picked: Option<Result<Vec<usize>, String>> =
+                            def.as_ref().map(|t| cols.iter().map(|c| t.column(c).ok_or_else(|| c.clone())).collect());
+                        match (def, picked) {
+                            (None, _) | (_, None) => {
+                                let _ = reply.send(format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&name)));
+                            }
+                            (_, Some(Err(c))) => {
+                                let _ = reply.send(format!("{{\"ok\":false,\"error\":\"no_column\",\"column\":\"{}\"}}", esc(&c)));
+                            }
+                            _ if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
+                                let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                            }
+                            (Some(t), Some(Ok(idx))) => match store.view(at) {
+                                Ok(view) => {
+                                    let busy = counting.clone();
+                                    busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    thread::Builder::new()
+                                        .name("checksum".into())
+                                        .spawn(move || {
+                                            let _ = reply.send(checksum_json(&t, &idx, view, &name, at));
+                                            busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                        })
+                                        .unwrap();
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(too_old(e.horizon));
+                                }
+                            },
                         }
                     }
                     Cmd::Status => {
@@ -624,6 +665,53 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 }
 
+/// Row count and order-free content sum of a table's rows over the named
+/// columns (positions in `idx`), as nadb_sql::canon defines them.
+fn checksum_json(t: &nadb_sql::catalog::TableDef, idx: &[usize], view: nadb_store::View, name: &str, at: u64) -> String {
+    let (from, end) = (nadb_sql::catalog::prefix(t.id, 0), nadb_sql::catalog::prefix(t.id, 1));
+    let mut sum = nadb_sql::canon::Sum::default();
+    let mut buf = Vec::new();
+    for (k, v) in view.range(&from, Some(&end)) {
+        match nadb_sql::value::row_decode(&v, t.columns.len()) {
+            Ok(vals) => sum.add(idx.iter().map(|&i| (&t.columns[i].kind, &vals[i])), &mut buf),
+            Err(e) => {
+                return format!("{{\"ok\":false,\"error\":\"corrupt\",\"detail\":\"{} at key {}\"}}", esc(&e), k.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+            }
+        }
+    }
+    format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"sum\":\"{:016x}\",\"at\":{}}}", esc(name), sum.rows, sum.sum, at)
+}
+
+/// Key range COUNT walks: every row has exactly one entry in every index
+/// (doc 08 §3), so the narrowest index gives the exact count with the fewest
+/// bytes read, as MySQL counts by its smallest index. Rows when there is none.
+fn count_range(t: &nadb_sql::catalog::TableDef) -> (Vec<u8>, Vec<u8>) {
+    use nadb_sql::value::Kind;
+    let width = |k: &Kind| -> u64 {
+        match k {
+            Kind::Int { bits, .. } => *bits as u64 / 8 + 1,
+            Kind::Bit { .. } | Kind::Year => 9,
+            Kind::Dec { .. } | Kind::Float { .. } => 17,
+            Kind::Date | Kind::Time | Kind::DateTime { .. } => 27,
+            Kind::Text { max_chars: Some(n), .. } => (*n as u64).min(255) + 2,
+            _ => 300,
+        }
+    };
+    let pk: u64 = t.pk.iter().map(|p| width(&t.columns[p.col].kind)).sum();
+    // A row carries every column; an index entry its parts plus the primary key.
+    let row: u64 = pk + t.columns.iter().map(|c| width(&c.kind)).sum::<u64>();
+    let best = t
+        .indexes
+        .iter()
+        .map(|ix| (ix.parts.iter().map(|p| width(&t.columns[p.col].kind)).sum::<u64>() + pk, ix.id))
+        .filter(|(w, _)| *w < row)
+        .min();
+    let ix = best.map_or(0, |(_, id)| id);
+    let from = nadb_sql::catalog::prefix(t.id, ix);
+    let end = nadb_sql::catalog::prefix_end(&from);
+    (from, end)
+}
+
 fn too_old(horizon: u64) -> String {
     format!("{{\"ok\":false,\"error\":\"too_old\",\"detail\":\"history before index {} has been collected\",\"horizon\":{}}}", horizon, horizon)
 }
@@ -817,6 +905,7 @@ enum Cmd {
     Status,
     Tables,
     Count(String),
+    Checksum { table: String, cols: Vec<String> },
     Rows { table: String, limit: usize, after: Option<Vec<u8>> },
     Bad(String),
 }
@@ -891,6 +980,13 @@ fn parse_command(line: &str) -> Cmd {
             Some(t) => Cmd::Count(t.to_string()),
             None => Cmd::Bad("usage: COUNT <database.table>".into()),
         },
+        "CHECKSUM" => {
+            let mut w = line.split_whitespace().skip(1);
+            match (w.next(), w.next(), w.next()) {
+                (Some(t), Some(c), None) => Cmd::Checksum { table: t.to_string(), cols: c.split(',').filter(|x| !x.is_empty()).map(String::from).collect() },
+                _ => Cmd::Bad("usage: CHECKSUM <database.table> <col1,col2,...>".into()),
+            }
+        }
         _ => Cmd::Bad(format!("unknown command {:?}", cmd)),
     }
 }

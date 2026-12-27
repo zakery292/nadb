@@ -177,7 +177,16 @@ impl Value {
         match self {
             Value::Int(v) => Some(*v as f64),
             Value::UInt(v) => Some(*v as f64),
-            Value::Dec(v, s) => Some(*v as f64 / 10f64.powi(*s as i32)),
+            // Through the decimal text: correctly rounded. Dividing the
+            // integer (itself rounded past 2^53) rounded twice, and a DOUBLE
+            // dumped with 17 digits could be stored 1 ulp off.
+            Value::Dec(v, s) => {
+                if *s == 0 && v.unsigned_abs() < (1u128 << 53) {
+                    Some(*v as f64)
+                } else {
+                    self.to_text().and_then(|t| t.parse::<f64>().ok())
+                }
+            }
             Value::Float(v) => Some(*v),
             Value::Text(t) => Some(parse_number(t).and_then(|v| v.as_f64()).unwrap_or(0.0)),
             _ => None,

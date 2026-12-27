@@ -1,15 +1,21 @@
-//! Immutable sorted table files (doc 07 §3).
+//! Immutable sorted table files (doc 07 §3), format 2.
 //!
-//! File: data blocks (records, then a u64 checksum of the block), then the
-//! block index, then the bloom filter, then a 72-byte footer.
-//! Record order: key ascending, version descending.
-//! Record: u32 klen, key, u64 version, u8 flag (1 = value, 0 = tombstone), [u32 vlen, value].
+//! File: data blocks, then the block index, then the bloom filter, then the
+//! table's last key, then an 80-byte footer.
+//! Block on disk: u8 codec (0 = raw, 1 = LZ4), u32 raw length, payload, then
+//! a u64 checksum of everything before it in the block.
+//! Records inside a raw block: u32 klen, key, u64 version, u8 flag
+//! (1 = value, 0 = tombstone), [u32 vlen, value].
+//! Record order: key ascending, version descending. All versions of one key
+//! stay in one file (`write_tables` splits only between keys), so a level of
+//! files with disjoint key ranges holds each key in exactly one file.
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::Arc;
 
 pub type Version = u64;
@@ -35,15 +41,20 @@ pub fn fnv64(data: &[u8]) -> u64 {
     h
 }
 
-const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
-const FOOTER: u64 = 72;
-const BLOCK: usize = 4096;
+const MAGIC: u64 = u64::from_le_bytes(*b"NADBSST2");
+const OLD_MAGIC: u64 = u64::from_le_bytes(*b"NADBSST1");
+const FOOTER: u64 = 80;
+/// Raw bytes per block before compression.
+const BLOCK: usize = 16 << 10;
 const BLOOM_K: u64 = 7;
+const RAW: u8 = 0;
+const LZ4: u8 = 1;
 
 struct IdxEntry {
     key: Vec<u8>,
     ver: Version,
     off: u64,
+    /// On-disk length without the trailing checksum.
     len: u32,
 }
 
@@ -56,6 +67,8 @@ pub struct Table {
     pub min_ver: Version,
     pub max_ver: Version,
     pub size: u64,
+    pub first_key: Vec<u8>,
+    pub last_key: Vec<u8>,
 }
 
 pub fn table_path(dir: &Path, id: u64) -> PathBuf {
@@ -71,126 +84,221 @@ fn corrupt(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-/// Write records (already in engine order) as table `id`. Returns None if
-/// there were no records (no file is left behind).
-pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::Result<Option<Table>> {
-    let tmp = dir.join(format!("{:06}.sst.tmp", id));
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    let mut off = 0u64;
-    let mut synced = 0u64;
-    let mut block: Vec<u8> = Vec::with_capacity(BLOCK + 512);
-    let mut first: Option<(Vec<u8>, Version)> = None;
-    let mut index = Vec::new();
-    let mut hashes = Vec::new();
-    let mut last_key: Option<Vec<u8>> = None;
-    let (mut count, mut min_ver, mut max_ver) = (0u64, u64::MAX, 0u64);
-    let mut prev: Option<(Vec<u8>, Version)> = None;
+/// Builds one table file from records given in engine order.
+pub struct TableWriter {
+    dir: PathBuf,
+    id: u64,
+    tmp: PathBuf,
+    w: BufWriter<File>,
+    off: u64,
+    synced: u64,
+    block: Vec<u8>,
+    first: Option<(Vec<u8>, Version)>,
+    index: Vec<IdxEntry>,
+    hashes: Vec<u64>,
+    last_key: Option<Vec<u8>>,
+    prev_ver: Version,
+    count: u64,
+    min_ver: Version,
+    max_ver: Version,
+}
 
-    fn finish_block(w: &mut impl Write, block: &mut Vec<u8>, first: &mut Option<(Vec<u8>, Version)>, index: &mut Vec<IdxEntry>, off: &mut u64) -> io::Result<()> {
-        w.write_all(block)?;
-        w.write_all(&fnv64(block).to_le_bytes())?;
-        let (key, ver) = first.take().expect("block without a first record");
-        index.push(IdxEntry { key, ver, off: *off, len: block.len() as u32 });
-        *off += block.len() as u64 + 8;
-        block.clear();
+impl TableWriter {
+    pub fn new(dir: &Path, id: u64) -> io::Result<TableWriter> {
+        let tmp = dir.join(format!("{:06}.sst.tmp", id));
+        Ok(TableWriter {
+            dir: dir.to_path_buf(),
+            id,
+            w: BufWriter::with_capacity(1 << 20, File::create(&tmp)?),
+            tmp,
+            off: 0,
+            synced: 0,
+            block: Vec::with_capacity(BLOCK + 512),
+            first: None,
+            index: Vec::new(),
+            hashes: Vec::new(),
+            last_key: None,
+            prev_ver: 0,
+            count: 0,
+            min_ver: u64::MAX,
+            max_ver: 0,
+        })
+    }
+
+    /// Bytes written so far (compressed), plus the open block.
+    pub fn bytes(&self) -> u64 {
+        self.off + self.block.len() as u64
+    }
+
+    /// The key of the last record added.
+    pub fn last_key(&self) -> Option<&[u8]> {
+        self.last_key.as_deref()
+    }
+
+    pub fn add(&mut self, r: &Rec) -> io::Result<()> {
+        if let Some(pk) = &self.last_key {
+            assert_eq!(order(pk, self.prev_ver, &r.key, r.ver), Ordering::Less, "table records out of order");
+        }
+        if self.first.is_none() {
+            self.first = Some((r.key.clone(), r.ver));
+        }
+        if self.last_key.as_deref() != Some(&r.key[..]) {
+            self.hashes.push(fnv64(&r.key));
+            self.last_key = Some(r.key.clone());
+        }
+        self.prev_ver = r.ver;
+        let b = &mut self.block;
+        b.extend_from_slice(&(r.key.len() as u32).to_le_bytes());
+        b.extend_from_slice(&r.key);
+        b.extend_from_slice(&r.ver.to_le_bytes());
+        match &r.val {
+            Some(v) => {
+                b.push(1);
+                b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                b.extend_from_slice(v);
+            }
+            None => b.push(0),
+        }
+        self.count += 1;
+        self.min_ver = self.min_ver.min(r.ver);
+        self.max_ver = self.max_ver.max(r.ver);
+        if self.block.len() >= BLOCK {
+            self.finish_block()?;
+            // Push data to disk as we go: a multi-GB merge left as dirty pages makes
+            // every fsync on the machine (the Raft hard state included) wait behind it.
+            if self.off - self.synced >= 8 << 20 {
+                self.w.flush()?;
+                self.w.get_ref().sync_data()?;
+                self.synced = self.off;
+            }
+        }
         Ok(())
     }
 
-    for r in recs {
-        if let Some((pk, pv)) = &prev {
-            assert_eq!(order(pk, *pv, &r.key, r.ver), Ordering::Less, "table records out of order");
-        }
-        prev = Some((r.key.clone(), r.ver));
-        if first.is_none() {
-            first = Some((r.key.clone(), r.ver));
-        }
-        if last_key.as_deref() != Some(&r.key[..]) {
-            hashes.push(fnv64(&r.key));
-            last_key = Some(r.key.clone());
-        }
-        block.extend_from_slice(&(r.key.len() as u32).to_le_bytes());
-        block.extend_from_slice(&r.key);
-        block.extend_from_slice(&r.ver.to_le_bytes());
-        match &r.val {
-            Some(v) => {
-                block.push(1);
-                block.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                block.extend_from_slice(v);
-            }
-            None => block.push(0),
-        }
-        count += 1;
-        min_ver = min_ver.min(r.ver);
-        max_ver = max_ver.max(r.ver);
-        if block.len() >= BLOCK {
-            finish_block(&mut w, &mut block, &mut first, &mut index, &mut off)?;
-            // Push data to disk as we go: a multi-GB merge left as dirty pages makes
-            // every fsync on the machine (the Raft hard state included) wait behind it.
-            if off - synced >= 8 << 20 {
-                w.flush()?;
-                w.get_ref().sync_data()?;
-                synced = off;
-            }
-        }
-    }
-    if !block.is_empty() {
-        finish_block(&mut w, &mut block, &mut first, &mut index, &mut off)?;
-    }
-    if count == 0 {
-        drop(w);
-        fs::remove_file(&tmp)?;
-        return Ok(None);
+    fn finish_block(&mut self) -> io::Result<()> {
+        let packed = lz4_flex::block::compress(&self.block);
+        let (codec, payload): (u8, &[u8]) = if packed.len() + 64 < self.block.len() { (LZ4, &packed) } else { (RAW, &self.block) };
+        let mut disk = Vec::with_capacity(payload.len() + 5);
+        disk.push(codec);
+        disk.extend_from_slice(&(self.block.len() as u32).to_le_bytes());
+        disk.extend_from_slice(payload);
+        self.w.write_all(&disk)?;
+        self.w.write_all(&fnv64(&disk).to_le_bytes())?;
+        let (key, ver) = self.first.take().expect("block without a first record");
+        self.index.push(IdxEntry { key, ver, off: self.off, len: disk.len() as u32 });
+        self.off += disk.len() as u64 + 8;
+        self.block.clear();
+        Ok(())
     }
 
-    let words = ((hashes.len() as u64 * 10).max(64)).div_ceil(64);
-    let nbits = words * 64;
-    let mut bloom = vec![0u64; words as usize];
-    for &h in &hashes {
-        for i in 0..BLOOM_K {
-            let b = bloom_bits(h, i, nbits);
-            bloom[(b / 64) as usize] |= 1 << (b % 64);
+    /// Seal the file (durable, renamed into place). None if it holds no
+    /// records (no file is left behind).
+    pub fn finish(mut self) -> io::Result<Option<Table>> {
+        if !self.block.is_empty() {
+            self.finish_block()?;
+        }
+        if self.count == 0 {
+            drop(self.w);
+            fs::remove_file(&self.tmp)?;
+            return Ok(None);
+        }
+        let words = ((self.hashes.len() as u64 * 10).max(64)).div_ceil(64);
+        let nbits = words * 64;
+        let mut bloom = vec![0u64; words as usize];
+        for &h in &self.hashes {
+            for i in 0..BLOOM_K {
+                let b = bloom_bits(h, i, nbits);
+                bloom[(b / 64) as usize] |= 1 << (b % 64);
+            }
+        }
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&(self.index.len() as u32).to_le_bytes());
+        for e in &self.index {
+            meta.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
+            meta.extend_from_slice(&e.key);
+            meta.extend_from_slice(&e.ver.to_le_bytes());
+            meta.extend_from_slice(&e.off.to_le_bytes());
+            meta.extend_from_slice(&e.len.to_le_bytes());
+        }
+        let index_len = meta.len() as u64;
+        for word in &bloom {
+            meta.extend_from_slice(&word.to_le_bytes());
+        }
+        let bloom_len = meta.len() as u64 - index_len;
+        let last = self.last_key.take().unwrap_or_default();
+        meta.extend_from_slice(&last);
+        let off = self.off;
+        self.w.write_all(&meta)?;
+        for v in [off, index_len, off + index_len, bloom_len, last.len() as u64, self.count, self.min_ver, self.max_ver, fnv64(&meta), MAGIC] {
+            self.w.write_all(&v.to_le_bytes())?;
+        }
+        self.w.flush()?;
+        self.w.get_ref().sync_all()?;
+        drop(self.w);
+        fs::rename(&self.tmp, table_path(&self.dir, self.id))?;
+        File::open(&self.dir)?.sync_all()?;
+        open_table(&self.dir, self.id).map(Some)
+    }
+}
+
+/// Write records (already in engine order) as table `id`. Returns None if
+/// there were no records (no file is left behind).
+pub fn write_table(dir: &Path, id: u64, recs: impl Iterator<Item = Rec>) -> io::Result<Option<Table>> {
+    let mut w = TableWriter::new(dir, id)?;
+    for r in recs {
+        w.add(&r)?;
+    }
+    w.finish()
+}
+
+/// Write records (engine order) as a run of tables of about `target` bytes
+/// each, numbered from `ids`. A file closes only between two keys, so the
+/// files have disjoint key ranges.
+pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>, target: u64) -> io::Result<Vec<Table>> {
+    let mut out = Vec::new();
+    let mut w: Option<TableWriter> = None;
+    for r in recs {
+        if let Some(cur) = &w {
+            if cur.bytes() >= target && cur.last_key() != Some(&r.key[..]) {
+                if let Some(t) = w.take().unwrap().finish()? {
+                    out.push(t);
+                }
+            }
+        }
+        if w.is_none() {
+            w = Some(TableWriter::new(dir, ids.fetch_add(1, AtOrd::SeqCst))?);
+        }
+        w.as_mut().unwrap().add(&r)?;
+    }
+    if let Some(cur) = w {
+        if let Some(t) = cur.finish()? {
+            out.push(t);
         }
     }
-    let mut meta = Vec::new();
-    meta.extend_from_slice(&(index.len() as u32).to_le_bytes());
-    for e in &index {
-        meta.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
-        meta.extend_from_slice(&e.key);
-        meta.extend_from_slice(&e.ver.to_le_bytes());
-        meta.extend_from_slice(&e.off.to_le_bytes());
-        meta.extend_from_slice(&e.len.to_le_bytes());
-    }
-    let index_len = meta.len() as u64;
-    for word in &bloom {
-        meta.extend_from_slice(&word.to_le_bytes());
-    }
-    let bloom_len = meta.len() as u64 - index_len;
-    w.write_all(&meta)?;
-    for v in [off, index_len, off + index_len, bloom_len, count, min_ver, max_ver, fnv64(&meta), MAGIC] {
-        w.write_all(&v.to_le_bytes())?;
-    }
-    w.flush()?;
-    w.get_ref().sync_all()?;
-    drop(w);
-    fs::rename(&tmp, table_path(dir, id))?;
-    File::open(dir)?.sync_all()?;
-    open_table(dir, id).map(Some)
+    Ok(out)
 }
 
 pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
     let file = File::open(table_path(dir, id))?;
     let size = file.metadata()?.len();
+    if size >= 8 {
+        let mut m = [0u8; 8];
+        file.read_exact_at(&mut m, size - 8)?;
+        if u64::from_le_bytes(m) == OLD_MAGIC {
+            return Err(corrupt("table is in store format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
+        }
+    }
     if size < FOOTER {
         return Err(corrupt("table shorter than its footer"));
     }
     let mut foot = [0u8; FOOTER as usize];
     file.read_exact_at(&mut foot, size - FOOTER)?;
     let f: Vec<u64> = foot.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    let (index_off, index_len, bloom_off, bloom_len, count, min_ver, max_ver, sum, magic) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]);
-    if magic != MAGIC || bloom_off != index_off + index_len || bloom_off + bloom_len + FOOTER != size || bloom_len % 8 != 0 || bloom_len == 0 {
+    let (index_off, index_len, bloom_off, bloom_len, last_len, count, min_ver, max_ver, sum, magic) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+    if magic != MAGIC || bloom_off != index_off + index_len || bloom_off + bloom_len + last_len + FOOTER != size || bloom_len % 8 != 0 || bloom_len == 0 {
         return Err(corrupt("table footer is invalid"));
     }
-    let mut meta = vec![0u8; (index_len + bloom_len) as usize];
+    let mut meta = vec![0u8; (index_len + bloom_len + last_len) as usize];
     file.read_exact_at(&mut meta, index_off)?;
     if fnv64(&meta) != sum {
         return Err(corrupt("table index checksum mismatch"));
@@ -217,8 +325,17 @@ pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
         }
         index.push(IdxEntry { key, ver, off, len });
     }
-    let bloom = meta[index_len as usize..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    Ok(Table { id, file, index, bloom, count, min_ver, max_ver, size })
+    if index.is_empty() {
+        return Err(corrupt("table has no blocks"));
+    }
+    let b0 = index_len as usize;
+    let bloom = meta[b0..b0 + bloom_len as usize].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let last_key = meta[b0 + bloom_len as usize..].to_vec();
+    let first_key = index[0].key.clone();
+    if last_key < first_key {
+        return Err(corrupt("table key range is inverted"));
+    }
+    Ok(Table { id, file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
 impl Table {
@@ -231,13 +348,34 @@ impl Table {
         })
     }
 
+    /// Key ranges of the two tables share at least one key.
+    pub fn overlaps(&self, lo: &[u8], hi: &[u8]) -> bool {
+        self.first_key.as_slice() <= hi && self.last_key.as_slice() >= lo
+    }
+
     fn read_block(&self, i: usize) -> io::Result<Vec<Rec>> {
         let e = &self.index[i];
         let mut buf = vec![0u8; e.len as usize + 8];
         self.file.read_exact_at(&mut buf, e.off)?;
-        let (data, sum) = buf.split_at(e.len as usize);
-        if fnv64(data) != u64::from_le_bytes(sum.try_into().unwrap()) {
+        let (disk, sum) = buf.split_at(e.len as usize);
+        if fnv64(disk) != u64::from_le_bytes(sum.try_into().unwrap()) {
             return Err(corrupt("block checksum mismatch"));
+        }
+        if disk.len() < 5 {
+            return Err(corrupt("block header truncated"));
+        }
+        let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
+        let unpacked;
+        let data: &[u8] = match disk[0] {
+            RAW => &disk[5..],
+            LZ4 => {
+                unpacked = lz4_flex::block::decompress(&disk[5..], raw_len).map_err(|_| corrupt("block does not decompress"))?;
+                &unpacked
+            }
+            _ => return Err(corrupt("unknown block codec")),
+        };
+        if data.len() != raw_len {
+            return Err(corrupt("block length mismatch"));
         }
         let mut out = Vec::new();
         let mut p = 0usize;
@@ -281,7 +419,7 @@ impl Table {
 
     /// Newest version of `key` at or below `at`, if this table holds one.
     pub fn get(self: &Arc<Self>, key: &[u8], at: Version) -> Option<Rec> {
-        if self.min_ver > at || !self.may_contain(key) {
+        if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() || !self.may_contain(key) {
             return None;
         }
         self.seek(key, at).next().filter(|r| r.key == key)
@@ -314,6 +452,35 @@ impl Iterator for TableIter {
             }
             self.recs = self.t.load(self.next_block).into_iter();
             self.next_block += 1;
+        }
+    }
+}
+
+/// One level of disjoint tables (sorted by key) read as a single stream,
+/// opening one table at a time.
+pub struct LevelIter {
+    tables: Vec<Arc<Table>>,
+    i: usize,
+    cur: Option<TableIter>,
+}
+
+impl LevelIter {
+    pub fn new(tables: Vec<Arc<Table>>, start: &[u8]) -> LevelIter {
+        let i = tables.partition_point(|t| t.last_key.as_slice() < start);
+        let cur = tables.get(i).map(|t| t.seek(start, u64::MAX));
+        LevelIter { tables, i, cur }
+    }
+}
+
+impl Iterator for LevelIter {
+    type Item = Rec;
+    fn next(&mut self) -> Option<Rec> {
+        loop {
+            if let Some(r) = self.cur.as_mut()?.next() {
+                return Some(r);
+            }
+            self.i += 1;
+            self.cur = Some(self.tables.get(self.i)?.iter());
         }
     }
 }

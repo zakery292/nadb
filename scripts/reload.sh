@@ -1,7 +1,9 @@
 #!/bin/bash
 # Wipe a cluster and load SQL dumps into it again, in order, stopping at the
 # first restore that is not at parity.
-#   scripts/reload.sh DUMP_DIR db1 db2 ...    loads DUMP_DIR/<db>.sql as database <db>
+#   scripts/reload.sh --wipe DUMP_DIR db1 db2 ...    loads DUMP_DIR/<db>.sql as database <db>
+# --wipe is required: this DELETES every node's data first. Test clusters only;
+# never point it at a cluster holding data you cannot load again.
 # Runs scripts/hosts-cluster.sh wipe + deploy + start (NADB_CLUSTER, NADB_BIN,
 # NADB_SERVE_ARGS as there), waits for a Peacekeeper, then `nadb restore` for
 # each dump. Reports go to DUMP_DIR/restore-<db>.txt.
@@ -9,7 +11,9 @@
 # there) and each restore runs there, with the binary deployed to
 # ~/nadb-run/nadb (it must be a cluster host, or have a copy there).
 set -u
-dir=${1:?usage: $0 DUMP_DIR db1 [db2 ...]}; shift
+[ "${1:-}" = "--wipe" ] || { echo "usage: $0 --wipe DUMP_DIR db1 [db2 ...]   (deletes all cluster data first)"; exit 2; }
+shift
+dir=${1:?usage: $0 --wipe DUMP_DIR db1 [db2 ...]}; shift
 [ $# -gt 0 ] || { echo "name at least one database"; exit 2; }
 here="$(dirname "$0")"
 BIN=${NADB_BIN:-"$here/../target/release/nadb"}

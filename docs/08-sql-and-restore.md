@@ -17,7 +17,7 @@ SQL layer, in four steps:
 | Step | Test | Needs |
 |---|---|---|
 | A ✅ | nadb reads the **whole the reference application schema** (all `CREATE TABLE`s of a dump) | Dump parser |
-| B ✅ (7 of 9 dev DBs) | **Restore**: nadb loads a dump (schema + rows) through the replicated log; a **parity report** lists every table, row count and feature, with nadb's equivalent or a gap | Catalog, row encoding, indexes, constraints, bulk load |
+| B ✅ (7 of 9 dev DBs) | **Restore**: nadb loads a dump (schema + rows) through the replicated log; a **parity report** lists every table, row count, **content checksum** (§8a) and feature, with nadb's equivalent or a gap. A table is at parity only if its row count and its content checksum both match | Catalog, row encoding, indexes, constraints, bulk load |
 | C | **Query**: the data can be queried (`nadb sql`), and answers agree with MySQL on the same data | Query subset, planner |
 | D | The same with the **production nightly backup** (15 GB of SQL), then an the reference application service reading from nadb | Wire protocol the services' drivers speak |
 
@@ -174,6 +174,38 @@ FK checks are on even during load (doc 04): mysqldump's
 `SET FOREIGN_KEY_CHECKS=0` is noted and refused unless the loader is told
 the input is a trusted dump, and then every FK is verified at the end.
 
+## 8a. Content checksum (restore verification)
+
+Equal row counts do not show the data is right. `nadb restore` therefore
+also checksums every table's content on both sides:
+
+- **Dump side**: each INSERT row is hashed from the literals as the dump
+  wrote them, before any column coercion, so a coercion that changes a value
+  shows up. Only the columns the INSERT names are covered (mysqldump leaves
+  generated columns out of its column list; nadb computes them).
+- **nadb side**: `CHECKSUM db.table col1,col2,...` on the client port reads
+  the stored rows on its own thread over a frozen store view (like `COUNT`)
+  and hashes the same columns.
+- Both use `nadb_sql::canon`: per row, FNV-1a over canonical value bytes;
+  per table, the row count and the wrapping 64-bit sum of the splitmix64-mixed
+  row hashes (independent of row order). Canonical bytes by column kind:
+  integers, BIT and YEAR by integer value; DECIMAL by its exact text (dumps
+  print the column scale); FLOAT/DOUBLE by the bits of the number (FLOAT at
+  single precision; their text forms are not comparable); text, JSON, dates
+  and times by exact text; binary by bytes; NULL as its own tag.
+- On a difference the report names the columns that differ (a sum per
+  column is kept on the dump side and asked of nadb one column at a time).
+- A table's content counts as **not comparable, and fails parity**, when
+  the dump uses REPLACE / INSERT IGNORE / ON DUPLICATE KEY (rows may
+  overwrite each other), different column lists, non-literal values, or
+  binary data written as text that is not UTF-8 (dump with `--hex-blob`;
+  without it such bytes are lost when the dump is read).
+
+The checksum found its first bug while being built: DOUBLE values dumped
+with 17 significant digits were converted through a rounded integer and
+could be stored 1 ulp off (`123456789.12345679`); conversion now goes
+through the decimal text.
+
 ## 8. Tests
 
 - Step A as a test: every `CREATE TABLE` in the measured schema parses, and
@@ -184,7 +216,12 @@ the input is a trusted dump, and then every FK is verified at the end.
   random queries on both, results compared; every difference is a bug or a
   documented incompatibility.
 - Cluster: load the dev dump, kill the Peacekeeper mid-load, finish; row
-  counts and table checksums equal MySQL's.
+  counts and content checksums (§8a) equal the dump's.
+- `canon` unit tests: an honest restore (literal → coercion → row encoding
+  → decode) gives the dump's sum for every column kind, including negatives,
+  trailing-zero decimals, 17-digit doubles, FLOAT, zero dates, fractional
+  seconds, UTF-8, hex blobs and NULL; one changed, missing or extra row
+  changes the sum; row order does not.
 
 ## 9. Decisions for the owner
 

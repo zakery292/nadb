@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::server::Ev;
 
@@ -75,13 +75,23 @@ fn handle(stream: TcpStream, ev: &SyncSender<Ev>, ui: Option<&Path>) -> std::io:
         p => return static_file(&mut w, ui, p),
     };
     let (tx, rx) = mpsc::channel();
+    let t0 = Instant::now();
     if ev.send(Ev::Client { line, reply: tx }).is_err() {
         return respond(&mut w, 503, "application/json", br#"{"ok":false,"error":"node is shutting down"}"#);
     }
-    // COUNT of a large table runs a page per loop turn: allow it time.
-    match rx.recv_timeout(Duration::from_secs(60)) {
-        Ok(body) => respond(&mut w, 200, "application/json", body.as_bytes()),
+    // Counts run on their own thread over a frozen view: a big table may take minutes.
+    match rx.recv_timeout(Duration::from_secs(600)) {
+        Ok(body) => respond(&mut w, 200, "application/json", with_ms(&body, t0.elapsed().as_millis()).as_bytes()),
         Err(_) => respond(&mut w, 504, "application/json", br#"{"ok":false,"error":"timeout"}"#),
+    }
+}
+
+/// Every answer says how long the node took ("ms"), as a SQL client shows
+/// the time per query. An answer that timed itself keeps its own figure.
+fn with_ms(body: &str, ms: u128) -> String {
+    match body.strip_prefix('{') {
+        Some(rest) if !body.contains("\"ms\":") => format!("{{\"ms\":{},{}", ms, rest),
+        _ => body.to_string(),
     }
 }
 
@@ -174,6 +184,13 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_answer_carries_its_time() {
+        assert_eq!(with_ms(r#"{"ok":true}"#, 12), r#"{"ms":12,"ok":true}"#);
+        assert_eq!(with_ms(r#"{"ok":true,"ms":5}"#, 12), r#"{"ok":true,"ms":5}"#);
+        assert_eq!(with_ms("not json", 12), "not json");
+    }
 
     #[test]
     fn unescape_query_values() {

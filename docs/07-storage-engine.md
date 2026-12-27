@@ -44,7 +44,7 @@ Deletes are tombstones: a version with no value.
 
 ```
 data/store/
-  MANIFEST            current table list + checkpoint index; replaced atomically
+  MANIFEST            tables per level + checkpoint index; replaced atomically
   000004.sst          immutable sorted tables
   000007.sst
 ```
@@ -55,20 +55,50 @@ data/store/
   table (temp file, fsync, rename, fsync directory). Then the manifest is
   rewritten with the new table and **checkpoint = the highest applied index
   in it**. Everything ≤ checkpoint is now durable in the engine.
-- **Table file**: data blocks of sorted records (key, version descending,
-  value), each block checksummed; then a block index (first key of each
-  block, offset); a bloom filter over keys; a footer with offsets, counts,
-  min/max version and a checksum. A table is never modified after it is written.
-- **Compaction**: when there are too many tables, merge them into one. While
-  merging, versions older than the **horizon** are dropped, except the
-  newest one at or below it (so reads at the horizon still work). A
-  tombstone at or below the horizon, with nothing older beneath it, is
-  dropped too. Stage 1 merges all tables into one (simple and correct);
-  levels come when tables get big.
+- **Table file** (format 2): 16 KB blocks of sorted records (key, version
+  descending, value), each LZ4-compressed when that saves space and
+  checksummed; then a block index (first key of each block, offset); a bloom
+  filter over keys; the table's last key; a footer with offsets, counts,
+  min/max version and a checksum. A table is never modified after it is
+  written. Format 1 (uncompressed, no key range) is refused with a message:
+  that node is wiped and catches up again.
+- **Compaction**: see §3b. While merging, versions older than the
+  **horizon** are dropped, except the newest one at or below it (so reads at
+  the horizon still work). A tombstone at or below the horizon is dropped
+  only when no deeper level holds any key of the merge (nothing older can be
+  under it).
+
+## 3b. Levels (built 2026-12-27)
+
+The first two compaction schemes failed on a 5 GB dev restore: merging
+everything rewrote the store on every flush; size-tiered merging (each run of
+similar sizes into one file) grew a 10 GB file that every later merge had to
+rewrite, needed twice the space while it ran, and left 300 overlapping files
+that every read had to consult. A row count took a minute on a disk doing
+20 MB/s. The store is now leveled, as LevelDB and RocksDB are:
+
+- **Level 0** holds flushed memtables, newest first; their key ranges overlap.
+- **Levels 1 to 6** each hold tables of about 32 MB with **disjoint key
+  ranges**, sorted by key. Level 1 holds about 128 MB, each deeper level ten
+  times the one above.
+- **Compaction**: when level 0 has more than 4 tables, all of them merge
+  with the level-1 tables they overlap. When a deeper level is over its
+  size, one of its tables (round the key space in turn) merges with the
+  tables it overlaps one level down. A table with nothing to overlap below
+  moves down without being rewritten. Outputs are split into ~32 MB files,
+  only between two keys, so every version of a key stays in one file.
+- **Invariant**: for one key, upper levels hold newer versions than lower
+  ones (level 0 newest table first). A read stops at the first hit; a range
+  read merges the memtables, each level-0 table and one stream per level
+  (one open table per level, not one per file).
+- Cost: each byte is rewritten about ten times per level it passes, but a
+  merge touches tens of MB, never the store; space overhead is about 10%
+  rather than 2×.
 
 ## 4. Reads
 
-`get(key, at)`: memtable first, then tables newest to oldest; the first
+`get(key, at)`: memtables first, then level-0 tables newest to oldest, then
+in each deeper level the one table whose range holds the key; the first
 version ≤ at wins (a tombstone means "not found"). Bloom filters skip
 tables that cannot hold the key.
 
@@ -162,6 +192,15 @@ now runs on its own thread over a view.
   half-written, manifest not yet renamed); reopen; the reference must still match.
 - **Corruption**: flip bytes in tables; open must refuse or report, never
   return wrong data.
+- **Levels**: three shuffled passes of overwrites and deletes over 3,000
+  keys with tiny limits (several levels form), every key checked, then
+  reopened with the log replayed above the checkpoint and checked again;
+  compression shrinks repetitive rows at least 3×.
+- **Mutants** (`scripts/store-mutants.sh`, every store test): GC, stale
+  compaction results, level search order, the bottom-level rule for
+  tombstones, trivial moves over overlapping tables, partial level-0 merges,
+  missed edge overlaps, rollback and checkpoint bugs are each planted and
+  must be caught.
 - Cluster: after a failover test, every data node returns identical `scan`
   results at the same index.
 
@@ -170,8 +209,10 @@ now runs on its own thread over a view.
 2. ~~Snapshot transfer, log compaction~~ (built, §6). Still to do: send
    table files instead of rows, resume an interrupted transfer, and throttle
    the sender.
-3. Levelled compaction, block cache, compression (with the encodings embedded time-series stores use
-   for time-series tables).
+3. ~~Levelled compaction, compression~~ (built, §3b). Still to do: a block
+   cache, compact row encoding (varints), bulk ingest of sorted files for
+   restores, more than one compaction at a time, and the encodings embedded
+   time-series stores use for time-series tables.
 4. Rows and columns on top: table id + primary key encoded so that byte
    order equals key order; secondary indexes as extra keys; then SQL (doc 08).
 5. A simulated filesystem behind a trait, so the simulator covers the engine
