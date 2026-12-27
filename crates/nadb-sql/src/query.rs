@@ -124,11 +124,29 @@ struct Source {
     short: String,
     left: bool,
     on: Option<Expr>,
+    /// The columns the statement reads, when known: the rest of a row is
+    /// not decoded (and reads as NULL).
+    need: Option<Vec<bool>>,
+}
+
+/// The tables of a FROM, remembering where each name was found: a scan asks
+/// for the same few names on every row, a table may have 40 columns.
+#[derive(Default)]
+struct Sources {
+    list: Vec<Source>,
+    found: std::cell::RefCell<Vec<(Option<String>, String, (usize, usize))>>,
+}
+
+impl std::ops::Deref for Sources {
+    type Target = Vec<Source>;
+    fn deref(&self) -> &Vec<Source> {
+        &self.list
+    }
 }
 
 type Row = Vec<Option<Vec<Value>>>;
 
-fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<Vec<Source>, String> {
+fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Session) -> Result<Sources, String> {
     let mut out = Vec::new();
     let mut add = |t: &TableRef, left: bool, on: Option<Expr>| -> Result<(), String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
@@ -139,18 +157,30 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             (db, full)
         };
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
-        out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on });
+        out.push(Source { def, binding: t.alias.clone().unwrap_or(t.name.clone()).to_ascii_lowercase(), db, short: t.name.clone(), left, on, need: None });
         Ok(())
     };
     add(sel_from, false, None)?;
     for j in joins {
         add(&j.table, j.kind == JoinKind::Left, j.on.clone())?;
     }
-    Ok(out)
+    Ok(Sources { list: out, found: Vec::new().into() })
 }
 
 /// Which source and column a reference names.
-fn locate(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usize)> {
+fn locate(sources: &Sources, q: Option<&str>, n: &str) -> Option<(usize, usize)> {
+    if let Some(hit) = sources.found.borrow().iter().find(|(fq, f, _)| f == n && fq.as_deref() == q) {
+        return Some(hit.2);
+    }
+    let at = locate_in(sources, q, n)?;
+    let mut found = sources.found.borrow_mut();
+    if found.len() < 64 {
+        found.push((q.map(str::to_string), n.to_string(), at));
+    }
+    Some(at)
+}
+
+fn locate_in(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usize)> {
     match q {
         Some(q) => {
             let q = q.to_ascii_lowercase();
@@ -178,7 +208,7 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
     })))
 }
 
-fn value_in(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
+fn value_in(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
     let (si, c) = locate(sources, q, n)?;
     Some(row.get(si).and_then(|r| r.as_ref()).map(|r| r[c].clone()).unwrap_or(Value::Null))
 }
@@ -226,7 +256,7 @@ fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
 
 /// Source indexes an expression reads; None if it names something unknown
 /// (then it is only checked at the end, where the error surfaces).
-fn refs(e: &Expr, sources: &[Source]) -> Option<Vec<usize>> {
+fn refs(e: &Expr, sources: &Sources) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     let mut ok = true;
     let mut sub = false;
@@ -504,7 +534,7 @@ fn exact(v: &Value, kind: &Kind) -> Option<Value> {
 
 /// Conditions per column of table `si`, from `col op value` with the value
 /// known now.
-fn conditions(si: usize, conds: &[Expr], sources: &[Source], bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
+fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     let known = |e: &Expr| refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
     let colof = |e: &Expr| match e {
@@ -669,7 +699,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
     best
 }
 
-fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &[Source], bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
+fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
     plan_from(&src.def, &conditions(si, conds, sources, bound, ctx))
 }
 
@@ -900,17 +930,177 @@ fn merge_ranges(ranges: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
+/// A condition `column op constant`, tested on the stored row: a row that
+/// fails is never decoded. Decides exactly as `eval` does.
+struct Test {
+    col: usize,
+    op: TestOp,
+    mode: Option<TextMode>,
+}
+
+enum TestOp {
+    /// Which of less, equal, greater pass.
+    Cmp([bool; 3], Value),
+    Between(Value, Value, bool),
+    In(Vec<Value>, bool),
+    Null(bool),
+}
+
+impl Test {
+    /// `c` as a test on table `si`; None if it is anything less simple.
+    fn new(c: &Expr, si: usize, sources: &Sources, ctx: &mut Ctx) -> Option<Test> {
+        let col = |e: &Expr| match e {
+            Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).filter(|(s, _)| *s == si).map(|(_, c)| c),
+            _ => None,
+        };
+        let mut val = |e: &Expr| match e {
+            Expr::Lit(l) => Some(lit_value(l)),
+            Expr::Unary("-", x) if matches!(**x, Expr::Lit(_)) => eval(e, &|_, _| None, ctx).ok(),
+            _ => None,
+        };
+        let (col, op) = match c {
+            Expr::Binary(op, a, b) => {
+                let mut pass = match op.as_str() {
+                    "=" => [false, true, false],
+                    "<>" => [true, false, true],
+                    "<" => [true, false, false],
+                    "<=" => [true, true, false],
+                    ">" => [false, false, true],
+                    ">=" => [false, true, true],
+                    _ => return None,
+                };
+                match (col(a), col(b)) {
+                    (Some(c), _) => (c, TestOp::Cmp(pass, val(b)?)),
+                    (_, Some(c)) => {
+                        pass.reverse();
+                        (c, TestOp::Cmp(pass, val(a)?))
+                    }
+                    _ => return None,
+                }
+            }
+            Expr::Between { e, lo, hi, not } => (col(e)?, TestOp::Between(val(lo)?, val(hi)?, *not)),
+            Expr::In { e, list, not } => (col(e)?, TestOp::In(list.iter().map(val).collect::<Option<_>>()?, *not)),
+            Expr::Is { e, what: Lit::Null, not } => (col(e)?, TestOp::Null(!not)),
+            _ => return None,
+        };
+        let mode = match &sources[si].def.columns[col].kind {
+            Kind::Text { mode, .. } => Some(*mode),
+            _ => None,
+        };
+        Some(Test { col, op, mode })
+    }
+
+    /// Is the condition true for this value (None: NULL)?
+    fn passes(&self, cell: Option<Raw>) -> Result<bool, String> {
+        use std::cmp::Ordering as O;
+        let Some(cell) = cell else { return Ok(matches!(self.op, TestOp::Null(true))) };
+        let mut whole = None; // the value, once a comparison needs it
+        let mut cmp = |to: &Value| -> Result<Option<O>, String> {
+            if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
+                if a.is_ascii() && b.is_ascii() {
+                    return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
+                }
+            }
+            if whole.is_none() {
+                whole = Some(cell.value()?);
+            }
+            Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
+        };
+        Ok(match &self.op {
+            TestOp::Null(want) => !want,
+            TestOp::Cmp(pass, v) => match cmp(v)? {
+                Some(o) => pass[(o as i8 + 1) as usize],
+                None => false,
+            },
+            TestOp::Between(lo, hi, not) => match (cmp(lo)?, cmp(hi)?) {
+                (Some(l), Some(h)) => (l != O::Less && h != O::Greater) != *not,
+                _ => false,
+            },
+            TestOp::In(vals, not) => {
+                let mut unknown = false;
+                for v in vals {
+                    match cmp(v)? {
+                        Some(O::Equal) => return Ok(!not),
+                        None => unknown = true,
+                        _ => {}
+                    }
+                }
+                *not && !unknown
+            }
+        })
+    }
+}
+
+/// `compare_in` for ASCII text, without building the folded copies.
+fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Ordering {
+    let (exact, pad) = match mode {
+        Some(TextMode::Exact { pad }) => (true, pad),
+        Some(TextMode::Folded { pad }) => (false, pad),
+        None => (false, true),
+    };
+    let cut = |s: &[u8]| if pad { s.iter().rposition(|c| *c != b' ').map_or(0, |i| i + 1) } else { s.len() };
+    let (a, b) = (&a[..cut(a)], &b[..cut(b)]);
+    if exact {
+        a.cmp(b)
+    } else {
+        a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
+    }
+}
+
+/// What a scan does with each stored row before giving it out.
+#[derive(Default)]
+struct Pick<'a> {
+    need: Option<&'a [bool]>,
+    /// By column, ascending.
+    tests: Vec<Test>,
+}
+
+impl<'a> Pick<'a> {
+    /// The leading simple ones of `conds` as tests, and how many that is
+    /// (they are ANDed in order, so none after an unsimple one: that one may
+    /// be an error the row must still raise).
+    fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &'a Sources, ctx: &mut Ctx) -> (Pick<'a>, usize) {
+        let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
+        let n = tests.len();
+        tests.sort_by_key(|t| t.col);
+        (Pick { need: sources[si].need.as_deref(), tests }, n)
+    }
+
+    fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
+        if !self.tests.is_empty() {
+            let mut i = 0; // the next test
+            let mut ok = true;
+            row_cells(b, &mut |c, v| {
+                while ok && i < self.tests.len() && self.tests[i].col <= c {
+                    ok = self.tests[i].passes((self.tests[i].col == c).then_some(v))?;
+                    i += 1;
+                }
+                Ok(ok && i < self.tests.len())
+            })?;
+            // Columns after the last stored one are NULL.
+            while ok && i < self.tests.len() {
+                ok = self.tests[i].passes(None)?;
+                i += 1;
+            }
+            if !ok {
+                return Ok(None);
+            }
+        }
+        row_decode_some(b, ncols, self.need).map(Some)
+    }
+}
+
 /// Entries per page of a scan.
 const PAGE: usize = 1000;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
-fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, rd: &dyn Reader, f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
     while lo < hi {
         let page = if back { rd.scan_rev(&lo, &hi, size) } else { rd.scan(&lo, &hi, size) };
-        if !visit_page(t, plan.index, &page, rd, f)? || page.len() < size {
+        if !visit_page(t, plan.index, &page, pick, rd, f)? || page.len() < size {
             return Ok(());
         }
         let last = page[page.len() - 1].0.clone();
@@ -926,17 +1116,17 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, rd: &dyn Reade
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
-fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], rd: &dyn Reader, f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
     for (k, v) in page {
-        let (pk, vals) = match index {
-            None => (k[6..].to_vec(), row_decode(v, t.columns.len())?),
+        let go = match index {
+            None => pick.row(v, t.columns.len())?.map_or(Ok(true), |vals| f(&k[6..], vals))?,
             Some(i) => {
                 let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
                 let Some(bytes) = rd.get(&row_key(t, &pk)) else { continue };
-                (pk, row_decode(&bytes, t.columns.len())?)
+                pick.row(&bytes, t.columns.len())?.map_or(Ok(true), |vals| f(&pk, vals))?
             }
         };
-        if !f(pk, vals)? {
+        if !go {
             return Ok(false);
         }
     }
@@ -944,7 +1134,7 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], r
 }
 
 /// Visit the rows of a table (optionally narrowed); `f` returns false to stop.
-fn scan_rows(t: &TableDef, plan: Option<&Plan>, rd: &dyn Reader, f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
+fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (index, ranges) = match plan {
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
@@ -953,7 +1143,7 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, rd: &dyn Reader, f: &mut dyn FnM
         let mut from = start.clone();
         loop {
             let page = rd.scan(&from, end, PAGE);
-            if !visit_page(t, index, &page, rd, f)? {
+            if !visit_page(t, index, &page, pick, rd, f)? {
                 return Ok(());
             }
             match page.last() {
@@ -962,6 +1152,23 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, rd: &dyn Reader, f: &mut dyn FnM
                     from.push(0);
                 }
                 _ => break,
+            }
+            if index.is_none() {
+                // A long read of rows: the rest where they lie, not in pages
+                // of copies.
+                let mut go = Ok(true);
+                rd.visit(&from, end, &mut |k, v| {
+                    go = match pick.row(v, t.columns.len()) {
+                        Ok(None) => Ok(true),
+                        Ok(Some(vals)) => f(&k[6..], vals),
+                        Err(e) => Err(e),
+                    };
+                    matches!(go, Ok(true))
+                });
+                if !go? {
+                    return Ok(());
+                }
+                break;
             }
         }
     }
@@ -981,7 +1188,7 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// Every joined row passing the WHERE; `emit` returns false to stop.
-fn join_rows(sources: &[Source], filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
+fn join_rows(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
     // A WHERE condition can be checked as soon as every table it reads is
     // there, unless one of them is LEFT JOINed (it may be NULL-extended later).
     let at_level: Vec<Option<usize>> = filter
@@ -996,12 +1203,11 @@ fn join_rows(sources: &[Source], filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx
 }
 
 #[allow(clippy::too_many_arguments)]
-fn level(j: usize, sources: &[Source], filter: &[Expr], at_level: &[Option<usize>], rd: &dyn Reader, ctx: &mut Ctx, row: &mut Row, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<bool, String> {
+fn level(j: usize, sources: &Sources, filter: &[Expr], at_level: &[Option<usize>], rd: &dyn Reader, ctx: &mut Ctx, row: &mut Row, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<bool, String> {
     if j == sources.len() {
-        // Last, the whole WHERE (conditions on LEFT JOINed tables included).
-        for c in filter {
-            let v = eval(c, &|q, n| lookup(sources, row, q, n), ctx)?;
-            if !truthy(&v) {
+        // Last, the conditions not checked on the way (on LEFT JOINed tables).
+        for (c, l) in filter.iter().zip(at_level) {
+            if l.is_none() && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
                 return Ok(true);
             }
         }
@@ -1020,16 +1226,13 @@ fn level(j: usize, sources: &[Source], filter: &[Expr], at_level: &[Option<usize
     let mut matched = false;
     let mut keep_going = true;
     let mut err = None;
-    scan_rows(&src.def, plan.as_ref(), rd, &mut |_, vals| {
+    let here: Vec<&Expr> = on_conds.iter().chain(filter.iter().zip(at_level).filter(|(_, l)| **l == Some(j)).map(|(c, _)| c)).collect();
+    let (pick, tested) = Pick::new(j, here.iter().copied(), sources, ctx);
+    scan_rows(&src.def, plan.as_ref(), &pick, rd, &mut |_, vals| {
         row[j] = Some(vals);
         let ok = (|| -> Result<bool, String> {
-            for c in &on_conds {
+            for c in &here[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
-                    return Ok(false);
-                }
-            }
-            for (c, l) in filter.iter().zip(at_level) {
-                if *l == Some(j) && !truthy(&eval(c, &|q, n| lookup(sources, row, q, n), ctx)?) {
                     return Ok(false);
                 }
             }
@@ -1067,7 +1270,7 @@ fn level(j: usize, sources: &[Source], filter: &[Expr], at_level: &[Option<usize
     Ok(keep_going)
 }
 
-fn lookup(sources: &[Source], row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
+fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Value> {
     if n.starts_with("@@") {
         return system_variable(n);
     }
@@ -1123,7 +1326,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
 fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Result<(Select, bool), String> {
     let inner = match &sel.from {
         Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
-        None => Vec::new(),
+        None => Sources::default(),
     };
     let aliases: Vec<String> = sel.items.iter().filter_map(|i| if let SelItem::Expr(_, Some(a)) = i { Some(a.to_ascii_lowercase()) } else { None }).collect();
     let mut correlated = false;
@@ -1381,6 +1584,13 @@ impl Reader for Derived<'_> {
             self.base.scan_rev(s, e, limit)
         }
     }
+    fn visit(&self, s: &[u8], e: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if derived_key(s) {
+            let _ = self.rows.range(s.to_vec()..e.to_vec()).all(|(k, v)| f(k, v));
+        } else {
+            self.base.visit(s, e, f)
+        }
+    }
 }
 
 /// Run each derived table of `sel` once and give back `sel` reading them
@@ -1536,13 +1746,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         having: sel.having.as_ref().map(|e| with_session(e, s)),
         ..sel.clone()
     };
-    let sources = match &sel.from {
+    let mut sources = match &sel.from {
         Some(f) => {
             let v = resolve_sources(f, &sel.joins, cat, s)?;
             ctx.modes = modes_for(&v);
             v
         }
-        None => Vec::new(),
+        None => Sources::default(),
     };
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
@@ -1554,7 +1764,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     return Err("SELECT * needs a FROM".into());
                 }
                 let mut any = false;
-                for src in &sources {
+                for src in sources.iter() {
                     if let Some(q) = q {
                         if !(src.binding.eq_ignore_ascii_case(q) || src.short.eq_ignore_ascii_case(q)) {
                             continue;
@@ -1592,6 +1802,37 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             }
         }
     }
+    // Every name is checked before anything is read (an empty table or
+    // LIMIT 0 hides none), and what the statement reads is noted.
+    let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
+    let mut plain = true; // columns, values, operators and aggregates only
+    let mut subquery = false;
+    let clauses = sources.iter().filter_map(|x| x.on.as_ref()).chain(&sel.filter).map(|e| (e, false));
+    let clauses = clauses.chain(exprs.iter().map(|e| (e, false))).chain(sel.group_by.iter().chain(&sel.having).chain(sel.order_by.iter().map(|(e, _)| e)).map(|e| (e, true)));
+    for (e, aliases) in clauses {
+        let mut unknown = None;
+        walk(e, &mut |x| match x {
+            Expr::Col(_, n) if n.starts_with('@') => {}
+            Expr::Col(q, n) => match locate(&sources, q.as_deref(), n) {
+                Some((si, c)) => need[si][c] = true,
+                None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {}
+                None => unknown = unknown.or(Some(n)),
+            },
+            Expr::Subquery(_) | Expr::Exists(_) => (plain, subquery) = (false, true),
+            Expr::Func(..) if !is_agg(x) => plain = false,
+            _ => {}
+        });
+        if let Some(n) = unknown {
+            return Err(format!("unknown column {}", n));
+        }
+    }
+    if !subquery {
+        // (A subquery may read any column of the outer row.)
+        for (src, n) in sources.list.iter_mut().zip(need) {
+            src.need = Some(n);
+        }
+    }
+    let sources = sources;
     let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
     // ORDER BY n / alias / expression, and GROUP BY the same.
     let alias_of = |e: &Expr| -> Option<usize> {
@@ -1611,8 +1852,10 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
     let charge = std::sync::Arc::new(Charge::default());
-    if sel.limit == Some(0) {
+    if sel.limit == Some(0) && plain {
         // Nothing to read, and nothing for a transaction to depend on.
+        // (A function or subquery is evaluated all the same: it may be an
+        // error. Review of 0f28e78.)
         return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
     }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
@@ -1704,9 +1947,10 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
             if let Some((plan, back, w)) = &ordered {
                 let mut row: Row = vec![None];
-                scan_ordered(&sources[0].def, plan, *back, *w, rd, &mut |_, vals| {
+                let (pick, tested) = Pick::new(0, filter.iter(), &sources, ctx);
+                scan_ordered(&sources[0].def, plan, *back, *w, &pick, rd, &mut |_, vals| {
                     row[0] = Some(vals);
-                    for c in &filter {
+                    for c in &filter[tested..] {
                         if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
                             return Ok(true);
                         }
@@ -1944,6 +2188,17 @@ impl AggState {
     /// join of 8 MiB values grew one aggregate past any limit, uncharged).
     fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
         let Expr::Func(fname, args) = e else { return Ok(()) };
+        // One argument, every value counted: nothing to collect.
+        if let ([arg], AggState::Count { distinct: None, .. } | AggState::Sum { distinct: None, .. } | AggState::MinMax { .. }) = (&args[..], &*self) {
+            if matches!(arg, Expr::Star) {
+                if let AggState::Count { n, .. } = self {
+                    *n += 1;
+                }
+                return Ok(());
+            }
+            let v = eval(arg, row, ctx)?;
+            return if v.is_null() { Ok(()) } else { self.take(v) };
+        }
         let (args, order) = if fname == "group_concat" {
             let (v, o, _) = concat_args(args);
             (v, o)
@@ -1975,30 +2230,13 @@ impl AggState {
             AggState::Sum { acc, n, distinct, .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
                     if first_seen(distinct)? {
-                        let v = match v {
-                            Value::Text(t) => parse_number(t.trim()).unwrap_or(Value::Float(0.0)),
-                            other => other.clone(),
-                        };
-                        *acc = Some(match acc.take() {
-                            None => v,
-                            Some(a) => arith("+", a, v)?,
-                        });
-                        *n += 1;
+                        add_to(acc, n, v.clone())?;
                     }
                 }
             }
-            AggState::MinMax { best, max } => {
+            AggState::MinMax { .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
-                    let replace = match best {
-                        None => true,
-                        Some(b) => {
-                            let o = compare(v, b);
-                            if *max { o == Some(std::cmp::Ordering::Greater) } else { o == Some(std::cmp::Ordering::Less) }
-                        }
-                    };
-                    if replace {
-                        *best = Some(v.clone());
-                    }
+                    self.take(v.clone())?;
                 }
             }
             AggState::Concat { parts, distinct, .. } => {
@@ -2011,6 +2249,23 @@ impl AggState {
                     parts.push((keys, part));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// One more value, not NULL (count, sum and avg not DISTINCT, min, max).
+    fn take(&mut self, v: Value) -> Result<(), String> {
+        match self {
+            AggState::Count { n, .. } => *n += 1,
+            AggState::Sum { acc, n, .. } => add_to(acc, n, v)?,
+            AggState::MinMax { best, max } => {
+                let o = best.as_ref().map(|b| compare(&v, b));
+                let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+                if o.map_or(true, |o| o == Some(better)) {
+                    *best = Some(v);
+                }
+            }
+            AggState::Concat { .. } => {}
         }
         Ok(())
     }
@@ -2060,6 +2315,20 @@ impl AggState {
     }
 }
 
+/// SUM's running total and count.
+fn add_to(acc: &mut Option<Value>, n: &mut u64, v: Value) -> Result<(), String> {
+    let v = match v {
+        Value::Text(t) => parse_number(t.trim()).unwrap_or(Value::Float(0.0)),
+        other => other,
+    };
+    *acc = Some(match acc.take() {
+        None => v,
+        Some(a) => arith("+", a, v)?,
+    });
+    *n += 1;
+    Ok(())
+}
+
 // ---------- UPDATE / DELETE ----------
 
 /// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
@@ -2074,10 +2343,11 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
     let mut err = None;
     let early = order_by.is_empty();
-    scan_rows(&sources[0].def, plan.as_ref(), rd, &mut |pk, vals| {
+    let (pick, tested) = Pick::new(0, conds.iter(), &sources, ctx);
+    scan_rows(&sources[0].def, plan.as_ref(), &pick, rd, &mut |pk, vals| {
         let row: Row = vec![Some(vals)];
         let r = (|| -> Result<Option<Vec<Value>>, String> {
-            for c in &conds {
+            for c in &conds[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), ctx)?) {
                     return Ok(None);
                 }
@@ -2086,7 +2356,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         })();
         match r {
             Ok(Some(keys)) => {
-                out.push((pk, row.into_iter().next().unwrap().unwrap(), keys));
+                out.push((pk.to_vec(), row.into_iter().next().unwrap().unwrap(), keys));
                 Ok(!(early && limit.is_some_and(|l| out.len() as u64 >= l)))
             }
             Ok(None) => Ok(true),
@@ -2708,6 +2978,71 @@ mod tests {
         // Join uses the inner table's index.
         let j = reads(&db, "SELECT p.title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1");
         assert!(j < 10, "join through ku ({})", j);
+    }
+
+    /// Conditions tested on the stored row against `eval` of the same
+    /// condition (`(c) IS TRUE` is not simple, so it is evaluated), for
+    /// every kind of column and value, NULLs and collations included.
+    #[test]
+    fn tests_on_stored_rows_decide_as_eval_does() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE k (id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, d DECIMAL(8,3), f DOUBLE, t VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_bin, a DATETIME, x VARBINARY(8), z INT)").unwrap();
+        let cols: [(&str, &[&str]); 8] = [
+            ("i", &["-3", "0", "7", "2147483647", "NULL"]),
+            ("u", &["0", "7", "18446744073709551615", "NULL"]),
+            ("d", &["-1.500", "0", "7", "7.001", "NULL"]),
+            ("f", &["-0.5", "0", "7", "7.5", "1e20", "NULL"]),
+            ("t", &["''", "'abc'", "'ABC  '", "'Äbc'", "'7'", "' 7x'", "'zz'", "NULL"]),
+            ("b", &["''", "'abc'", "'ABC'", "'abc '", "'Äbc'", "NULL"]),
+            ("a", &["'2026-10-01 00:00:00'", "'2026-10-01 12:30:00'", "'2025-01-01 00:00:00'", "NULL"]),
+            ("x", &["'abc'", "'ABC'", "'7'", "NULL"]),
+        ];
+        for id in 0..120usize {
+            let vals: Vec<&str> = cols.iter().enumerate().map(|(c, (_, v))| v[(id * (c + 3) + id / 7) % v.len()]).collect();
+            run(&db, &format!("INSERT INTO k (id, i, u, d, f, t, b, a, x) VALUES ({}, {})", id, vals.join(", "))).unwrap();
+        }
+        let values = ["-3", "0", "7", "7.0", "7.5", "7.001", "1e20", "18446744073709551615", "''", "'abc'", "'ABC '", "'äBC'", "'7'", "'2026-10-01'", "'2026-10-01 12:30:00'", "NULL", "TRUE", "- 1.5"];
+        let mut n = 0;
+        let mut check = |c: String| {
+            let got = |w: &str| q(&db, &format!("SELECT id FROM k WHERE {} ORDER BY id", w));
+            assert_eq!(got(&c), got(&format!("({}) IS TRUE", c)), "{}", c);
+            n += 1;
+        };
+        for col in ["i", "u", "d", "f", "t", "b", "a", "x", "z"] {
+            for v in values {
+                for op in ["=", "<>", "<", "<=", ">", ">="] {
+                    check(format!("{} {} {}", col, op, v));
+                    check(format!("{} {} {}", v, op, col));
+                }
+                for not in ["", "NOT "] {
+                    check(format!("{} {}IN (7, {})", col, not, v));
+                    check(format!("{} {}BETWEEN {} AND 'b'", col, not, v));
+                    check(format!("{} {}BETWEEN -1 AND {}", col, not, v));
+                }
+            }
+            check(format!("{} IS NULL", col));
+            check(format!("{} IS NOT NULL", col));
+            check(format!("z IS NULL AND {} IS NOT NULL AND id > 20 AND {} <> 7", col, col));
+        }
+        assert!(n > 2000);
+        // Only what is read is decoded, and everything that is read is.
+        assert_eq!(q(&db, "SELECT COUNT(*), SUM(k.i), MAX(t) FROM k WHERE u = 7 AND id < 50"), q(&db, "SELECT COUNT(*), SUM(k.i), MAX(t) FROM k WHERE (u = 7 AND id < 50) IS TRUE"));
+        assert_eq!(q(&db, "SELECT o.id FROM k o WHERE o.i = 7 AND EXISTS (SELECT 1 FROM k WHERE id = o.id AND t = o.t) ORDER BY o.id"), q(&db, "SELECT id FROM k WHERE i = 7 AND t IS NOT NULL ORDER BY id"));
+        assert_eq!(q(&db, "SELECT i AS m, COUNT(*) FROM k GROUP BY m HAVING m > 0 AND MAX(f) > 1 ORDER BY m").len(), 2);
+        let try_q = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).map(|r| r.rows.len())
+        };
+        // Names are checked before rows: LIMIT 0 and empty tables hide none.
+        run(&db, "CREATE TABLE none (id INT PRIMARY KEY)").unwrap();
+        for sql in ["SELECT id FROM none WHERE bad = 1", "SELECT id FROM k WHERE bad = 1 LIMIT 0", "SELECT id FROM k ORDER BY bad LIMIT 0", "SELECT id FROM k GROUP BY bad LIMIT 0", "SELECT id FROM none HAVING bad = 1",
+            "SELECT id FROM k WHERE EXISTS (SELECT bad FROM k) LIMIT 0", "SELECT id FROM k WHERE id = 1 AND k.bad = 1", "SELECT k.id FROM k JOIN none n ON n.bad = k.id"] {
+            let r = try_q(sql);
+            assert!(r.as_ref().is_err_and(|e| e.contains("unknown column")), "{}: {:?}", sql, r);
+        }
+        for sql in ["SELECT id FROM k ORDER BY nonsense(id) LIMIT 0", "SELECT id FROM k WHERE EXISTS (SELECT 1 FROM missing) LIMIT 0"] {
+            assert!(try_q(sql).is_err(), "{}", sql);
+        }
     }
 
     /// ORDER BY ... LIMIT read from a key must give what reading and sorting

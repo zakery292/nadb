@@ -593,48 +593,90 @@ pub fn row_encode(vals: &[Value]) -> Vec<u8> {
     o
 }
 
-pub fn row_decode(b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-    let mut vals = vec![Value::Null; ncols];
+/// A stored value where it lies in its row.
+#[derive(Clone, Copy, Debug)]
+pub enum Raw<'a> {
+    Int(i64),
+    UInt(u64),
+    Dec(i128, u8),
+    Float(f64),
+    Text(&'a [u8]),
+    Bytes(&'a [u8]),
+}
+
+impl Raw<'_> {
+    pub fn value(self) -> Result<Value, String> {
+        Ok(match self {
+            Raw::Int(x) => Value::Int(x),
+            Raw::UInt(x) => Value::UInt(x),
+            Raw::Dec(x, s) => Value::Dec(x, s),
+            Raw::Float(x) => Value::Float(x),
+            Raw::Text(s) => Value::Text(std::str::from_utf8(s).map_err(|_| "corrupt row".to_string())?.to_string()),
+            Raw::Bytes(b) => Value::Bytes(b.to_vec()),
+        })
+    }
+}
+
+/// Show `f` each non-NULL column of an encoded row (columns ascending, as
+/// `row_encode` writes them) until it returns false.
+pub fn row_cells<'a>(b: &'a [u8], f: &mut dyn FnMut(usize, Raw<'a>) -> Result<bool, String>) -> Result<(), String> {
     let bad = || "corrupt row".to_string();
     if b.first() != Some(&1) || b.len() < 3 {
         return Err(bad());
     }
-    let n = u16::from_le_bytes([b[1], b[2]]) as usize;
-    let mut p = 3;
-    let take = |p: &mut usize, k: usize| -> Result<&[u8], String> {
-        if *p + k > b.len() {
-            return Err(bad());
-        }
-        let s = &b[*p..*p + k];
-        *p += k;
-        Ok(s)
-    };
+    fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Result<[u8; N], String> {
+        let (x, rest) = b.split_first_chunk::<N>().ok_or("corrupt row")?;
+        *b = rest;
+        Ok(*x)
+    }
+    let n = u16::from_le_bytes([b[1], b[2]]);
+    let mut b = &b[3..];
     for _ in 0..n {
-        let i = u16::from_le_bytes(take(&mut p, 2)?.try_into().unwrap()) as usize;
-        let tag = take(&mut p, 1)?[0];
-        let v = match tag {
-            1 => Value::Int(i64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
-            2 => Value::UInt(u64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
+        let i = u16::from_le_bytes(take(&mut b)?) as usize;
+        let v = match take::<1>(&mut b)?[0] {
+            1 => Raw::Int(i64::from_le_bytes(take(&mut b)?)),
+            2 => Raw::UInt(u64::from_le_bytes(take(&mut b)?)),
             3 => {
-                let x = i128::from_le_bytes(take(&mut p, 16)?.try_into().unwrap());
-                Value::Dec(x, take(&mut p, 1)?[0])
+                let x = i128::from_le_bytes(take(&mut b)?);
+                Raw::Dec(x, take::<1>(&mut b)?[0])
             }
-            4 => Value::Float(f64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap())),
-            5 | 6 => {
-                let l = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
-                let s = take(&mut p, l)?.to_vec();
-                if tag == 5 {
-                    Value::Text(String::from_utf8(s).map_err(|_| bad())?)
-                } else {
-                    Value::Bytes(s)
+            4 => Raw::Float(f64::from_le_bytes(take(&mut b)?)),
+            t @ (5 | 6) => {
+                let l = u32::from_le_bytes(take(&mut b)?) as usize;
+                if l > b.len() {
+                    return Err(bad());
                 }
+                let (s, rest) = b.split_at(l);
+                b = rest;
+                if t == 5 { Raw::Text(s) } else { Raw::Bytes(s) }
             }
             _ => return Err(bad()),
         };
-        if i < ncols {
-            vals[i] = v; // columns beyond ncols were dropped from the table
+        if !f(i, v)? {
+            break;
         }
     }
+    Ok(())
+}
+
+pub fn row_decode(b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
+    row_decode_some(b, ncols, None)
+}
+
+/// Only the columns `need` marks (all without it); the others read as NULL.
+pub fn row_decode_some(b: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<Vec<Value>, String> {
+    let mut vals = vec![Value::Null; ncols];
+    let end = need.map_or(usize::MAX, |n| n.iter().rposition(|x| *x).map_or(0, |i| i + 1));
+    if end == 0 {
+        return Ok(vals);
+    }
+    row_cells(b, &mut |i, v| {
+        // Columns beyond ncols were dropped from the table.
+        if i < ncols && need.map_or(true, |n| n.get(i) == Some(&true)) {
+            vals[i] = v.value()?;
+        }
+        Ok(i + 1 < end)
+    })?;
     Ok(vals)
 }
 

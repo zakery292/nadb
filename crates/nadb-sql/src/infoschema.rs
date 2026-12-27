@@ -95,6 +95,13 @@ impl Reader for InfoSchema<'_> {
             self.base.scan(s, e, limit)
         }
     }
+    fn visit(&self, s: &[u8], e: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if virtual_key(s) {
+            let _ = self.rows.range(s.to_vec()..e.to_vec()).all(|(k, v)| f(k, v));
+        } else {
+            self.base.visit(s, e, f)
+        }
+    }
 }
 
 fn virtual_key(k: &[u8]) -> bool {

@@ -284,32 +284,51 @@ impl View {
         out
     }
 
-    /// Exact live-key count for [start, end). Same ordering as range, but
-    /// keep one reusable key per source and never materialize the values.
+    /// Exact live-key count for [start, end).
     pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
+        let mut n = 0;
+        self.visit(start, end, |_, _| {
+            n += 1;
+            true
+        });
+        n
+    }
+
+    /// Show `f` every live key in [start, end) with its value, in key order,
+    /// until it returns false. Same rows as `range`, but one reusable key per
+    /// source and values lent from the block they are in, so a row `f` does
+    /// not want costs no copy. For long reads: leaves the block cache alone.
+    pub fn visit(&self, start: &[u8], end: &[u8], mut f: impl FnMut(&[u8], &[u8]) -> bool) {
         if start >= end {
-            return 0;
+            return;
         }
         enum Source<'a> {
-            Mem(mem::MemIter),
+            Mem(mem::MemIter, Option<Arc<Rec>>),
             Disk(table::Keys<'a>),
         }
         impl Source<'_> {
             fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
                 match self {
-                    Self::Mem(rows) => {
-                        let r = rows.next()?;
+                    Self::Mem(rows, cur) => {
+                        let r = cur.insert(rows.next()?);
                         key.clone_from(&r.key);
                         Some((r.ver, r.val.is_some()))
                     }
                     Self::Disk(keys) => keys.next(key),
                 }
             }
+            /// The value of the record `next` last gave.
+            fn val(&self) -> &[u8] {
+                match self {
+                    Self::Mem(_, cur) => cur.as_ref().and_then(|r| r.val.as_deref()).unwrap_or(&[]),
+                    Self::Disk(keys) => keys.val(),
+                }
+            }
         }
 
         let mut sources = Vec::new();
         for m in &self.mems {
-            sources.push(Source::Mem(m.seek(start, Version::MAX)));
+            sources.push(Source::Mem(m.seek(start, Version::MAX), None));
         }
         for t in &self.l0 {
             sources.push(Source::Disk(table::Keys::new(std::slice::from_ref(t), start)));
@@ -328,7 +347,6 @@ impl View {
                 }
             }
         }
-        let mut count = 0;
         let mut decided = None::<Vec<u8>>;
         while let Some(mut head) = heap.peek_mut() {
             let Reverse((key, Reverse(ver), i, live)) = &mut *head;
@@ -337,7 +355,9 @@ impl View {
             }
             // A visible tombstone also decides the key, hiding older puts.
             if *ver <= self.at && decided.as_ref() != Some(key) {
-                count += usize::from(*live);
+                if *live && !f(key, sources[*i].val()) {
+                    return;
+                }
                 decided.get_or_insert_with(Vec::new).clone_from(key);
             }
             if let Some(next) = sources[*i].next(key) {
@@ -346,7 +366,6 @@ impl View {
                 std::collections::binary_heap::PeekMut::pop(head);
             }
         }
-        count
     }
 
     /// Live keys in [start, end) at the view's version, in key order.

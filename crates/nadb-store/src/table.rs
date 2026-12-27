@@ -373,13 +373,20 @@ pub(super) struct Keys<'a> {
     block: usize,
     data: Vec<u8>,
     pos: usize,
+    /// Of the current record, in `data`.
+    val: std::ops::Range<usize>,
 }
 
 impl<'a> Keys<'a> {
+    /// The current record's value (empty for a delete).
+    pub fn val(&self) -> &[u8] {
+        &self.data[self.val.clone()]
+    }
+
     pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
         let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
         let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
-        Self { tables, block, data: Vec::new(), pos: 0 }
+        Self { tables, block, data: Vec::new(), pos: 0, val: 0..0 }
     }
 
     pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
@@ -399,7 +406,10 @@ impl<'a> Keys<'a> {
         });
         key.clear();
         key.extend_from_slice(k);
-        Some((ver, val.is_some()))
+        let live = val.is_some();
+        // A record ends with its value.
+        self.val = self.pos - val.map_or(0, <[u8]>::len)..self.pos;
+        Some((ver, live))
     }
 }
 

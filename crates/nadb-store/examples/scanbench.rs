@@ -33,4 +33,16 @@ fn main() {
         }
     }
     println!("{} rows in {} pages, {:?}", n, pages, t.elapsed());
+    let v = s.view(at).unwrap();
+    for _ in 0..2 {
+        let t = Instant::now();
+        println!("count {} {:?}", v.count_range(&start, &end), t.elapsed());
+        let (t, mut bytes, mut sum) = (Instant::now(), 0usize, 0u64);
+        v.visit(&start, &end, |_, val| {
+            bytes += val.len();
+            sum += val.iter().step_by(64).map(|b| *b as u64).sum::<u64>();
+            true
+        });
+        println!("visit, touching values: {} MB {:?} ({})", bytes >> 20, t.elapsed(), sum);
+    }
 }

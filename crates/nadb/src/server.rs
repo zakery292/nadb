@@ -1871,6 +1871,9 @@ impl Reader for ViewReader {
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.0.scan_rev(start, end, limit)
     }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        self.0.visit(start, end, f)
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -2345,6 +2348,13 @@ impl Reader for TxReader<'_> {
         nadb_sql::catalog::count_by_scan(self, start, end)
     }
 
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.visit(start, end, f);
+        }
+        nadb_sql::catalog::visit_by_scan(self, start, end, f)
+    }
+
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         // As `scan`, from the end. Only the stretch looked at is recorded:
         // a change beyond it must not fail the COMMIT, whether or not this
@@ -2356,18 +2366,22 @@ impl Reader for TxReader<'_> {
             let full = page.len() == limit;
             let lo = if full { page.last().unwrap().0.clone() } else { start.to_vec() };
             page.reverse();
-            if let Some(l) = self.log {
-                // As the forward read COMMIT can repeat, with room for one more.
-                l.borrow_mut().note_scan(lo.clone(), hi.clone(), page.len() + 1, page_hash(&page));
-            }
-            let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
-            for (k, v) in self.batch.changes.range(lo.clone()..hi) {
+            let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.iter().cloned().collect();
+            for (k, v) in self.batch.changes.range(lo.clone()..hi.clone()) {
                 match v {
                     Some(v) => merged.insert(k.clone(), v.clone()),
                     None => merged.remove(k),
                 };
             }
             out.extend(merged.into_iter().rev());
+            if let Some(l) = self.log {
+                // As the forward read COMMIT can repeat, with room for one
+                // more, and no further than the last row given: its own rows
+                // may have pushed shared ones out (review of 0f28e78).
+                let from = if out.len() >= limit { lo.clone().max(out[limit - 1].0.clone()) } else { lo.clone() };
+                page.retain(|(k, _)| *k >= from);
+                l.borrow_mut().note_scan(from, hi.clone(), page.len() + 1, page_hash(&page));
+            }
             if !full || out.len() >= limit {
                 break;
             }
@@ -2548,7 +2562,8 @@ mod count_tests {
             // Every change to what other transactions share: seen if it is in
             // the recorded window, ignored below it.
             let window = log.borrow().scans.keys().map(|(s, _, _)| s.clone()).min().unwrap();
-            assert!(want.len() < limit || want.last().unwrap().0 >= window);
+            // No wider than what was returned.
+            assert_eq!(window, if want.len() < limit { lo.clone() } else { want.last().unwrap().0.clone() });
             for i in 0..45u8 {
                 let k = vec![b'k', i];
                 let before = base.0.insert(k.clone(), vec![200]);
@@ -2572,12 +2587,16 @@ mod count_tests {
                 self.0.set(self.0.get() + 1);
                 0
             }
+            fn visit(&self, _: &[u8], _: &[u8], _: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+                self.0.set(self.0.get() + 100);
+            }
         }
         let base = Empty(std::cell::Cell::new(0));
         let reserved = HashMap::new();
         let mut batch = Batch::default();
         let log = std::cell::RefCell::new(TxLog::default());
-        let plain = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
+        let empty = Batch::default();
+        let plain = TxReader { base: &base, batch: &empty, reserved: &reserved, log: None };
         assert_eq!(plain.count(b"a", b"z"), 0);
         assert_eq!(base.0.get(), 1);
         let logged = TxReader { log: Some(&log), ..plain };
@@ -2587,5 +2606,12 @@ mod count_tests {
         let staged = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
         assert_eq!(staged.count(b"a", b"z"), 1);
         assert_eq!(base.0.get(), 1);
+        // Likewise lent rows: straight from the store only outside a transaction.
+        let mut seen = 0;
+        staged.visit(b"a", b"z", &mut |_, _| { seen += 1; true });
+        TxReader { log: Some(&log), ..plain }.visit(b"a", b"y", &mut |_, _| true);
+        assert_eq!((seen, base.0.get(), log.borrow().scans.len()), (1, 1, 2));
+        TxReader { log: None, ..plain }.visit(b"a", b"z", &mut |_, _| true);
+        assert_eq!(base.0.get(), 101);
     }
 }

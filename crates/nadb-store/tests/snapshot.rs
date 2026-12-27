@@ -279,6 +279,16 @@ fn key_counts_match_visible_rows_across_flushes_and_compactions() {
                     let (lo, hi) = (lo.as_bytes(), hi.as_bytes());
                     let expected = view.clone().range(lo, Some(hi)).count();
                     assert_eq!(view.count_range(lo, hi), expected, "v={v} at={at} {lo:?}..{hi:?}");
+                    // Lent rows: the same keys and values, and it stops.
+                    let all = view.scan(lo, hi, usize::MAX);
+                    for stop in [usize::MAX, 1, 3] {
+                        let mut seen = Vec::new();
+                        view.visit(lo, hi, |k, v| {
+                            seen.push((k.to_vec(), v.to_vec()));
+                            seen.len() < stop
+                        });
+                        assert_eq!(seen, all[..all.len().min(stop)], "v={v} at={at} {lo:?}..{hi:?}");
+                    }
                     let mut rows: Vec<_> = view.clone().range(lo, Some(hi)).collect();
                     rows.reverse();
                     assert_eq!(view.scan_rev(lo, hi, usize::MAX), rows, "v={v} at={at} {lo:?}..{hi:?}");

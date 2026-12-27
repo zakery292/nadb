@@ -165,6 +165,14 @@ character) are not a goal; the parity report notes the mapping.
   and date columns order this way; ordering by text sorts. Not used with
   GROUP BY, DISTINCT or joins. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
+- A WHERE no key can narrow reads every row, but copies few: conditions of
+  the form `column op constant` (also `IN`, `BETWEEN`, `IS [NOT] NULL`) are
+  tested on the stored bytes, up to the first condition that is anything
+  else, and only the columns the statement uses are decoded. In a
+  transaction the rows are read in pages, which COMMIT checks again.
+- Column names are checked before anything is read. `LIMIT 0` then reads
+  nothing, unless a clause has a function or a subquery (they run, as they
+  may be errors) or the FROM has a derived table (it is still built).
 - **Planner** (simple, honest): primary-key or index point/range when the
   `WHERE` allows it, otherwise a full scan; `EXPLAIN` says which.
 - **Access**: `nadb sql` (native protocol) for loading and tests first;

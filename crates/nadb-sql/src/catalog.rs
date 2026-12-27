@@ -247,11 +247,29 @@ pub trait Reader {
             }
         }
     }
+    /// Show `f` every key and value in [start, end), in order, until it
+    /// returns false. Readers over a store lend the rows where they lie.
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        visit_by_scan(self, start, end, f)
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         count_by_scan(self, start, end)
+    }
+}
+
+/// `Reader::visit` by pages of `scan`.
+pub fn visit_by_scan<R: Reader + ?Sized>(r: &R, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+    let mut from = start.to_vec();
+    loop {
+        let page = r.scan(&from, end, 1000);
+        if !page.iter().all(|(k, v)| f(k, v)) || page.len() < 1000 {
+            return;
+        }
+        from.clone_from(&page[999].0);
+        from.push(0);
     }
 }
 
