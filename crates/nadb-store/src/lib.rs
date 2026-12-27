@@ -251,6 +251,72 @@ impl View {
         self.clone().range(start, Some(end)).take(limit).collect()
     }
 
+    /// Exact live-key count for [start, end). Same ordering as range, but
+    /// keep one reusable key per source and never materialize the values.
+    pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
+        if start >= end {
+            return 0;
+        }
+        enum Source<'a> {
+            Mem(std::slice::Iter<'a, Rec>),
+            Disk(table::Keys<'a>),
+        }
+        impl Source<'_> {
+            fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
+                match self {
+                    Self::Mem(rows) => {
+                        let r = rows.next()?;
+                        key.clone_from(&r.key);
+                        Some((r.ver, r.val.is_some()))
+                    }
+                    Self::Disk(keys) => keys.next(key),
+                }
+            }
+        }
+
+        let mut sources = Vec::new();
+        for m in &self.mems {
+            let from = m.partition_point(|r| r.key.as_slice() < start);
+            sources.push(Source::Mem(m[from..].iter()));
+        }
+        for t in &self.l0 {
+            sources.push(Source::Disk(table::Keys::new(std::slice::from_ref(t), start)));
+        }
+        for lv in &self.levels {
+            sources.push(Source::Disk(table::Keys::new(lv, start)));
+        }
+        // Key ascending, version descending, newest source first on ties.
+        let mut heap = BinaryHeap::new();
+        for (i, src) in sources.iter_mut().enumerate() {
+            let mut key = Vec::new();
+            while let Some((ver, live)) = src.next(&mut key) {
+                if key.as_slice() >= start {
+                    heap.push(Reverse((key, Reverse(ver), i, live)));
+                    break;
+                }
+            }
+        }
+        let mut count = 0;
+        let mut decided = None::<Vec<u8>>;
+        while let Some(mut head) = heap.peek_mut() {
+            let Reverse((key, Reverse(ver), i, live)) = &mut *head;
+            if key.as_slice() >= end {
+                break;
+            }
+            // A visible tombstone also decides the key, hiding older puts.
+            if *ver <= self.at && decided.as_ref() != Some(key) {
+                count += usize::from(*live);
+                decided.get_or_insert_with(Vec::new).clone_from(key);
+            }
+            if let Some(next) = sources[*i].next(key) {
+                (*ver, *live) = next;
+            } else {
+                std::collections::binary_heap::PeekMut::pop(head);
+            }
+        }
+        count
+    }
+
     /// Live keys in [start, end) at the view's version, in key order.
     pub fn range(self, start: &[u8], end: Option<&[u8]>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         let at = self.at;

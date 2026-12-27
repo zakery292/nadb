@@ -345,6 +345,64 @@ pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
     Ok(Table { id, uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
+/// Borrow the fields so a key scan can step over values without copying them.
+fn record<'a>(data: &'a [u8], p: &mut usize) -> io::Result<(&'a [u8], Version, Option<&'a [u8]>)> {
+    let mut take = |n: usize| -> io::Result<&'a [u8]> {
+        let s = data.get(*p..*p + n).ok_or_else(|| corrupt("block record truncated"))?;
+        *p += n;
+        Ok(s)
+    };
+    let kl = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+    let key = take(kl)?;
+    let ver = u64::from_le_bytes(take(8)?.try_into().unwrap());
+    let val = match take(1)?[0] {
+        0 => None,
+        1 => {
+            let vl = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+            Some(take(vl)?)
+        }
+        _ => return Err(corrupt("bad record flag")),
+    };
+    Ok((key, ver, val))
+}
+
+/// One disjoint run of tables. Keep only the current unpacked block and
+/// reuse the caller's key buffer. Long counts leave the block cache alone.
+pub(super) struct Keys<'a> {
+    tables: &'a [Arc<Table>],
+    block: usize,
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> Keys<'a> {
+    pub fn new(tables: &'a [Arc<Table>], start: &[u8]) -> Self {
+        let tables = &tables[tables.partition_point(|t| t.last_key.as_slice() < start)..];
+        let block = tables.first().map_or(0, |t| t.block_at(start, Version::MAX));
+        Self { tables, block, data: Vec::new(), pos: 0 }
+    }
+
+    pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
+        while self.pos == self.data.len() {
+            let t = self.tables.first()?;
+            if self.block == t.index.len() {
+                self.tables = &self.tables[1..];
+                self.block = 0;
+                continue;
+            }
+            self.data = t.block_data(self.block).unwrap_or_else(|e| panic!("nadb-store: table {} block {}: {e}", t.id, self.block));
+            self.block += 1;
+            self.pos = 0;
+        }
+        let (k, ver, val) = record(&self.data, &mut self.pos).unwrap_or_else(|e| {
+            panic!("nadb-store: table {} block {}: {e}", self.tables[0].id, self.block - 1)
+        });
+        key.clear();
+        key.extend_from_slice(k);
+        Some((ver, val.is_some()))
+    }
+}
+
 impl Table {
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
@@ -360,7 +418,7 @@ impl Table {
         self.first_key.as_slice() <= hi && self.last_key.as_slice() >= lo
     }
 
-    fn read_block(&self, i: usize) -> io::Result<Vec<Rec>> {
+    fn block_data(&self, i: usize) -> io::Result<Vec<u8>> {
         let e = &self.index[i];
         let mut buf = vec![0u8; e.len as usize + 8];
         self.file.read_exact_at(&mut buf, e.off)?;
@@ -374,41 +432,28 @@ impl Table {
             return Err(corrupt("block header truncated"));
         }
         let raw_len = u32::from_le_bytes(disk[1..5].try_into().unwrap()) as usize;
-        let unpacked;
-        let data: &[u8] = match disk[0] {
-            RAW => &disk[5..],
-            LZ4 => {
-                unpacked = lz4_flex::block::decompress(&disk[5..], raw_len).map_err(|_| corrupt("block does not decompress"))?;
-                &unpacked
+        let data = match disk[0] {
+            RAW => {
+                buf.copy_within(5..e.len as usize, 0);
+                buf.truncate(e.len as usize - 5);
+                buf
             }
+            LZ4 => lz4_flex::block::decompress(&disk[5..], raw_len).map_err(|_| corrupt("block does not decompress"))?,
             _ => return Err(corrupt("unknown block codec")),
         };
         if data.len() != raw_len {
             return Err(corrupt("block length mismatch"));
         }
+        Ok(data)
+    }
+
+    fn read_block(&self, i: usize) -> io::Result<Vec<Rec>> {
+        let data = self.block_data(i)?;
         let mut out = Vec::new();
-        let mut p = 0usize;
-        let take = |p: &mut usize, n: usize| -> io::Result<&[u8]> {
-            if *p + n > data.len() {
-                return Err(corrupt("block record truncated"));
-            }
-            let s = &data[*p..*p + n];
-            *p += n;
-            Ok(s)
-        };
+        let mut p = 0;
         while p < data.len() {
-            let kl = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
-            let key = take(&mut p, kl)?.to_vec();
-            let ver = u64::from_le_bytes(take(&mut p, 8)?.try_into().unwrap());
-            let val = match take(&mut p, 1)?[0] {
-                0 => None,
-                1 => {
-                    let vl = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
-                    Some(take(&mut p, vl)?.to_vec())
-                }
-                _ => return Err(corrupt("bad record flag")),
-            };
-            out.push(Rec { key, ver, val });
+            let (key, ver, val) = record(&data, &mut p)?;
+            out.push(Rec { key: key.to_vec(), ver, val: val.map(<[u8]>::to_vec) });
         }
         Ok(out)
     }

@@ -602,7 +602,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                         .spawn(move || {
                                             crate::prio::background();
                                             let t0 = Instant::now();
-                                            let rows = view.range(&from, Some(&end)).count();
+                                            let rows = view.count_range(&from, &end);
                                             let ms = t0.elapsed().as_millis();
                                             let _ = reply.send(format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&name), rows, at, ms));
                                             busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -1872,7 +1872,7 @@ impl Reader for ViewReader {
         self.0.scan(start, end, limit)
     }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
-        self.0.clone().range(start, Some(end)).count()
+        self.0.count_range(start, end)
     }
 }
 
@@ -2314,6 +2314,14 @@ impl Reader for TxReader<'_> {
         v
     }
 
+    fn count(&self, start: &[u8], end: &[u8]) -> usize {
+        if self.batch.is_empty() && self.log.is_none() {
+            return self.base.count(start, end);
+        }
+        // Include staged changes and record the shared pages for COMMIT.
+        nadb_sql::catalog::count_by_scan(self, start, end)
+    }
+
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.scan(start, end, limit);
@@ -2436,5 +2444,37 @@ mod display_tests {
         assert_eq!(value_json(&Value::Float(54.2f32 as f64), &single), "54.2");
         assert_eq!(value_json(&Value::Float(0.1), &double), "0.1");
         assert_eq!(value_json(&Value::Float(406.0f32 as f64), &single), "406");
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_counts_bypass_scan() {
+        struct Empty(std::cell::Cell<usize>);
+        impl Reader for Empty {
+            fn get(&self, _: &[u8]) -> Option<Vec<u8>> { unreachable!() }
+            fn scan(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> { vec![] }
+            fn count(&self, _: &[u8], _: &[u8]) -> usize {
+                self.0.set(self.0.get() + 1);
+                0
+            }
+        }
+        let base = Empty(std::cell::Cell::new(0));
+        let reserved = HashMap::new();
+        let mut batch = Batch::default();
+        let log = std::cell::RefCell::new(TxLog::default());
+        let plain = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
+        assert_eq!(plain.count(b"a", b"z"), 0);
+        assert_eq!(base.0.get(), 1);
+        let logged = TxReader { log: Some(&log), ..plain };
+        assert_eq!(logged.count(b"a", b"z"), 0);
+        assert_eq!(log.borrow().scans.len(), 1);
+        batch.put(b"k".to_vec(), vec![]);
+        let staged = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
+        assert_eq!(staged.count(b"a", b"z"), 1);
+        assert_eq!(base.0.get(), 1);
     }
 }

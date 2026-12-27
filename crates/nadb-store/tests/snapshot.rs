@@ -259,3 +259,29 @@ fn one_manifest_job_at_a_time_and_busy_until_it_is_back() {
     let got = s.scan(b"", None, ck, usize::MAX).unwrap().len();
     assert!(got > 0 && got <= want, "reopened store reads its tables ({} of {})", got, want);
 }
+
+#[test]
+fn key_counts_match_visible_rows_across_flushes_and_compactions() {
+    let dir = tmp("count");
+    let mut s = Store::open(&dir, Options { history: 5_000, ..small() }).unwrap();
+    for v in 1..=3_000u64 {
+        let key = format!("k{:03}", (v * 37) % 257).into_bytes();
+        let val = (v % 5 != 0).then(|| vec![v as u8; 100]);
+        s.write(key, v, val);
+        // Many versions of one key span block boundaries.
+        s.write(b"k".to_vec(), v, (v % 2 == 0).then(|| vec![1; 128]));
+        s.set_applied(v);
+        s.run_jobs_now().unwrap();
+        if matches!(v, 1 | 50 | 501 | 3000) {
+            for at in [0, v / 2, v - 1, v] {
+                let view = s.view(at).unwrap();
+                for (lo, hi) in [("", "z"), ("k", "k0"), ("k030", "k150"), ("k200", "k200"), ("k256", "z"), ("z", "zz")] {
+                    let (lo, hi) = (lo.as_bytes(), hi.as_bytes());
+                    let expected = view.clone().range(lo, Some(hi)).count();
+                    assert_eq!(view.count_range(lo, hi), expected, "v={v} at={at} {lo:?}..{hi:?}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
