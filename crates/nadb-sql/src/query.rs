@@ -116,6 +116,7 @@ fn row_bytes(vals: &[Value]) -> usize {
 /// building an unbounded result in memory).
 pub const MAX_RESULT_ROWS: usize = 5_000_000;
 
+#[derive(Clone)]
 struct Source {
     def: Arc<TableDef>,
     /// Alias or table name, lower case.
@@ -196,9 +197,8 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
 fn using_left(on: &Expr, before: &[Source]) -> Result<Expr, String> {
     let mut err = None;
     let e = map_cols(on, &mut |q, n| {
-        if q != Some(crate::parser::USING_LEFT) {
-            return None;
-        }
+        let n_left: usize = q?.strip_prefix(crate::parser::USING_LEFT)?.parse().ok()?;
+        let before = &before[before.len() - n_left..];
         // (One joined USING this column already equals an earlier one.)
         let mut has = before.iter().filter(|s| {
             let joined = |on: &Expr| matches!(on, Expr::Binary(_, l, r) if matches!((&**l, &**r), (Expr::Col(Some(_), a), Expr::Col(Some(b), c)) if a.eq_ignore_ascii_case(n) && c.eq_ignore_ascii_case(n) && b.eq_ignore_ascii_case(&s.binding)));
@@ -1250,6 +1250,206 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// How rows are grouped and what is computed of each group.
+struct Grouping<'a> {
+    by: &'a [Expr],
+    modes: &'a [Option<TextMode>],
+    aggs: &'a [Expr],
+    /// With one table: the column a key or an aggregate's only argument is,
+    /// read without looking its name up on every row.
+    by_col: Vec<Option<usize>>,
+    agg_col: Vec<Option<usize>>,
+}
+
+impl<'a> Grouping<'a> {
+    fn new(by: &'a [Expr], modes: &'a [Option<TextMode>], aggs: &'a [Expr], sources: &Sources) -> Grouping<'a> {
+        let col = |e: &Expr| match e {
+            Expr::Col(q, n) if sources.len() == 1 && !n.starts_with('@') => locate(sources, q.as_deref(), n).map(|(_, c)| c),
+            _ => None,
+        };
+        let arg = |e: &Expr| match e {
+            Expr::Func(f, args) if f != "group_concat" && args.len() == 1 => col(&args[0]),
+            _ => None,
+        };
+        Grouping { by, modes, aggs, by_col: by.iter().map(col).collect(), agg_col: aggs.iter().map(arg).collect() }
+    }
+
+    fn states(&self) -> Result<Vec<AggState>, String> {
+        self.aggs.iter().map(AggState::new).collect()
+    }
+
+    /// Its parts can be computed apart and put together: no value depends on
+    /// the order of the rows other than through their places.
+    fn splits(&self) -> bool {
+        let distinct = |args: &[Expr]| matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT");
+        let pure = |e: &Expr| {
+            let mut ok = true;
+            walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(f, _) if f == "uuid" || f == "rand"));
+            ok
+        };
+        self.by.iter().chain(self.aggs).all(pure)
+            && self.aggs.iter().all(|a| match a {
+                Expr::Func(f, args) => matches!(f.as_str(), "count" | "min" | "max") || matches!(f.as_str(), "sum" | "avg") && !distinct(args),
+                _ => false,
+            })
+    }
+}
+
+/// The groups met so far, in the order first met. Each keeps its first row
+/// (for columns that are neither grouped nor aggregated, as MySQL without
+/// ONLY_FULL_GROUP_BY) and its aggregate states.
+#[derive(Default)]
+struct Groups {
+    list: Vec<Group>,
+    index: HashMap<String, usize>,
+    /// Reused for each row's key.
+    key: String,
+}
+
+struct Group {
+    /// The place of its first row.
+    at: u64,
+    row: Row,
+    states: Vec<AggState>,
+}
+
+impl Groups {
+    fn feed(&mut self, how: &Grouping, sources: &Sources, row: &Row, at: u64, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
+        let one = row.first().and_then(|r| r.as_deref());
+        let gi = if how.by.is_empty() && !self.list.is_empty() {
+            0
+        } else {
+            self.key.clear();
+            for ((g, c), mode) in how.by.iter().zip(&how.by_col).zip(how.modes) {
+                match (c, one) {
+                    (Some(c), Some(vals)) => key_part(&mut self.key, &vals[*c], *mode),
+                    _ => key_part(&mut self.key, &eval(g, &|q, n| lookup(sources, row, q, n), ctx)?, *mode),
+                }
+            }
+            match self.index.get(&self.key) {
+                Some(&i) => i,
+                None => {
+                    charge.add(row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() + self.key.len() + 64)?;
+                    self.list.push(Group { at, row: row.clone(), states: how.states()? });
+                    self.index.insert(self.key.clone(), self.list.len() - 1);
+                    if self.list.len() > MAX_RESULT_ROWS {
+                        return Err(format!("more than {} groups", MAX_RESULT_ROWS));
+                    }
+                    self.list.len() - 1
+                }
+            }
+        };
+        for ((st, a), c) in self.list[gi].states.iter_mut().zip(how.aggs).zip(&how.agg_col) {
+            match (c, one) {
+                (Some(c), Some(vals)) => {
+                    if !vals[*c].is_null() {
+                        st.take(&vals[*c], at, charge)?;
+                    }
+                }
+                _ => st.add(a, &|q, n| lookup(sources, row, q, n), at, ctx, charge)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Put another thread's groups in.
+    fn merge(&mut self, other: Groups, charge: &Charge) -> Result<(), String> {
+        let mut theirs: Vec<Option<Group>> = other.list.into_iter().map(Some).collect();
+        for (k, i) in other.index {
+            let g = theirs[i].take().ok_or("a group met twice")?;
+            match self.index.get(&k) {
+                None => {
+                    self.index.insert(k, self.list.len());
+                    self.list.push(g);
+                }
+                Some(&mine) => {
+                    let mine = &mut self.list[mine];
+                    for (a, b) in mine.states.iter_mut().zip(g.states) {
+                        a.merge(b, charge)?;
+                    }
+                    if g.at < mine.at {
+                        (mine.at, mine.row) = (g.at, g.row);
+                    }
+                }
+            }
+        }
+        if self.list.len() > MAX_RESULT_ROWS {
+            return Err("too many groups".into());
+        }
+        Ok(())
+    }
+}
+
+/// Group the rows of one long table on several threads, each with groups of
+/// its own, put together at the end: the same groups, in the same order, as
+/// one thread gives. None if the statement or the range is not for that, or
+/// if anything went wrong: read by one thread, the first error in row order
+/// is the one reported, and there is one set of groups to hold.
+fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: bool, rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
+    let [src] = &sources[..] else { return None };
+    let pure = |e: &Expr| {
+        let mut ok = true;
+        walk(e, &mut |x| ok &= !matches!(x, Expr::Func(f, _) if f == "uuid" || f == "rand"));
+        ok
+    };
+    if subquery || !how.splits() || !filter.iter().all(pure) {
+        return None;
+    }
+    let (start, end) = match plan_for(src, 0, filter, sources, &vec![None], ctx) {
+        None => (prefix(src.def.id, 0), prefix(src.def.id, 1)),
+        Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
+            [(a, b)] => (a.clone(), b.clone()),
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    let parts = std::sync::Mutex::new(Some(Vec::new()));
+    let (list, now, modes) = (&sources.list, &ctx.now, &ctx.modes);
+    let work = |rows: &mut crate::catalog::ParRows| {
+        let sources = Sources { list: list.clone(), found: Vec::new().into() };
+        let src = &sources[0];
+        let mut ctx = Ctx { now: now.clone(), rng: 0, modes: modes.clone() };
+        let (pick, tested) = Pick::new(0, filter.iter(), &sources, &mut ctx);
+        let mut groups = Groups::default();
+        let mut row: Row = vec![Some(Vec::new())];
+        let mut one = |at: u64, v: &[u8]| -> Result<(), String> {
+            if !pick.passes(v)? {
+                return Ok(());
+            }
+            crate::value::row_decode_into(v, src.def.columns.len(), pick.need, row[0].as_mut().unwrap())?;
+            for c in &filter[tested..] {
+                if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), &mut ctx)?) {
+                    return Ok(());
+                }
+            }
+            groups.feed(how, &sources, &row, at, &mut ctx, charge)
+        };
+        let mut ok = true;
+        rows(&mut |at, _, v| {
+            ok = one(at, v).is_ok();
+            ok
+        });
+        let mut parts = parts.lock().unwrap();
+        match &mut *parts {
+            Some(p) if ok => p.push(groups),
+            _ => *parts = None,
+        }
+    };
+    if !rd.parallel(&start, &end, &work) {
+        return None;
+    }
+    // The largest first: the others go into it.
+    let mut parts = parts.into_inner().unwrap()?;
+    parts.sort_by_key(|g| std::cmp::Reverse(g.list.len()));
+    let mut parts = parts.into_iter();
+    let mut all = parts.next()?;
+    for p in parts {
+        all.merge(p, charge).ok()?;
+    }
+    all.list.sort_by_key(|g| g.at);
+    Some(all)
+}
+
 /// Every joined row passing the WHERE; `emit` returns false to stop.
 fn join_rows(sources: &Sources, filter: &[Expr], rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&Row) -> Result<bool, String>) -> Result<(), String> {
     // A WHERE condition can be checked as soon as every table it reads is
@@ -1432,7 +1632,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
     let mut correlated = false;
     let mut fix = |e: &Expr| -> Expr {
         map_cols(e, &mut |q, n| {
-            if n.starts_with('@') || q == Some(crate::parser::USING_LEFT) || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
+            if n.starts_with('@') || q.is_some_and(|q| q.starts_with(crate::parser::USING_LEFT)) || locate(&inner, q, n).is_some() || (q.is_none() && aliases.contains(&n.to_ascii_lowercase())) {
                 return None;
             }
             let v = outer(q, n)?;
@@ -1690,6 +1890,9 @@ impl Reader for Derived<'_> {
         } else {
             self.base.visit(s, e, f)
         }
+    }
+    fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
+        !derived_key(s) && self.base.parallel(s, e, work)
     }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if derived_key(s) {
@@ -2076,39 +2279,27 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let lifted: Vec<Expr> = exprs.iter().map(|e| lift_aggs(e, &mut aggs)).collect();
         let having = sel.having.as_ref().map(|h| lift_aggs(h, &mut aggs));
         let order: Vec<(Result<usize, Expr>, bool)> = sel.order_by.iter().map(|(e, d)| (alias_of(e).ok_or_else(|| lift_aggs(e, &mut aggs)), *d)).collect();
-        let mut groups: Vec<(Row, Vec<AggState>)> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
         let group_modes: Vec<_> = group_exprs.iter().map(|g| crate::eval::expr_mode(g, ctx)).collect();
-        let new_states = || aggs.iter().map(AggState::new).collect::<Result<Vec<_>, String>>();
-        let mut feed = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
-            let key: Vec<Value> = group_exprs.iter().map(|g| eval(g, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
-            let k = distinct_key_in(&key, &group_modes);
-            let gi = match index.get(&k) {
-                Some(&i) => i,
-                None => {
-                    charge.add(row.iter().map(|r| r.as_deref().map_or(8, row_bytes)).sum::<usize>() + k.len() + 64)?;
-                    groups.push((row.clone(), new_states()?));
-                    index.insert(k, groups.len() - 1);
-                    groups.len() - 1
-                }
-            };
-            for (st, a) in groups[gi].1.iter_mut().zip(&aggs) {
-                st.add(a, &|q, n| lookup(&sources, row, q, n), ctx, &charge)?;
-            }
-            if groups.len() > MAX_RESULT_ROWS {
-                return Err(format!("more than {} groups", MAX_RESULT_ROWS));
-            }
-            Ok(true)
-        };
+        let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources);
+        let mut groups = Groups::default();
+        // (What parallel groups are charged to; held until they are used up.)
+        let part_charge = Charge::default();
         if sources.is_empty() {
-            feed(&Vec::new(), ctx)?;
+            groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
-            let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
-            join_rows(&sources, &filter, rd, ctx, &mut |row| feed(row, &mut c2))?;
+            match group_parallel(&how, &sources, &filter, subquery, rd, ctx, &part_charge) {
+                Some(g) => groups = g,
+                None => {
+                    part_charge.sub(part_charge.0.load(Ordering::Acquire));
+                    let mut c2 = Ctx { now: ctx.now.clone(), rng: ctx.rng, modes: ctx.modes.clone() };
+                    join_rows(&sources, &filter, rd, ctx, &mut |row| groups.feed(&how, &sources, row, 0, &mut c2, &charge).map(|()| true))?;
+                }
+            }
         }
+        let mut groups: Vec<(Row, Vec<AggState>)> = groups.list.into_iter().map(|g| (g.row, g.states)).collect();
         if groups.is_empty() && sel.group_by.is_empty() {
             // Aggregates over no rows: one row (COUNT 0, SUM NULL, ...).
-            groups.push((vec![None; sources.len()], new_states()?));
+            groups.push((vec![None; sources.len()], how.states()?));
         }
         for (row, states) in groups {
             let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect();
@@ -2158,21 +2349,23 @@ fn distinct_key_in(vals: &[Value], modes: &[Option<crate::value::TextMode>]) -> 
     // run into the next (review of dfbd0c0: 'a','b\0Tc' and 'a\0Tb','c'
     // were one key).
     let mut k = String::new();
-    let mut part = |tag: char, body: &str| {
-        k.push(tag);
-        k.push_str(&body.len().to_string());
-        k.push(':');
-        k.push_str(body);
-    };
     for (i, v) in vals.iter().enumerate() {
-        match v {
-            Value::Null => part('N', ""),
-            Value::Text(t) => part('T', &crate::eval::text_key(t, modes.get(i).copied().flatten())),
-            Value::Bytes(b) => part('B', &b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
-            n => part('V', &number_key(n)),
-        }
+        key_part(&mut k, v, modes.get(i).copied().flatten());
     }
     k
+}
+
+fn key_part(k: &mut String, v: &Value, mode: Option<TextMode>) {
+    use std::fmt::Write;
+    let mut part = |tag: char, body: &str| {
+        let _ = write!(k, "{}{}:{}", tag, body.len(), body);
+    };
+    match v {
+        Value::Null => part('N', ""),
+        Value::Text(t) => part('T', &crate::eval::text_key(t, mode)),
+        Value::Bytes(b) => part('B', &b.iter().map(|x| format!("{:02x}", x)).collect::<String>()),
+        n => part('V', &number_key(n)),
+    }
 }
 
 /// A number as the same text for every equal value: 1, 1.0, 1.00 and 1e0
@@ -2211,8 +2404,11 @@ fn number_key(v: &Value) -> String {
 /// One aggregate being computed over a group.
 enum AggState {
     Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
-    Sum { acc: Option<Value>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
-    MinMax { best: Option<Value>, max: bool },
+    /// Whole and decimal numbers in `acc`, floating-point ones in `float`
+    /// (exactly: the sum does not depend on the order of the rows).
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
+    /// `at`: the place of the row it is from (of equals, the first is kept).
+    MinMax { best: Option<Value>, at: u64, max: bool },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
     Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, desc: Vec<bool>, sep: String },
 }
@@ -2276,10 +2472,10 @@ impl AggState {
         let set = || distinct.then(std::collections::HashSet::new);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
-            "sum" => AggState::Sum { acc: None, n: 0, avg: false, distinct: set() },
-            "avg" => AggState::Sum { acc: None, n: 0, avg: true, distinct: set() },
-            "min" => AggState::MinMax { best: None, max: false },
-            "max" => AggState::MinMax { best: None, max: true },
+            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set() },
+            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set() },
+            "min" => AggState::MinMax { best: None, at: 0, max: false },
+            "max" => AggState::MinMax { best: None, at: 0, max: true },
             "group_concat" => {
                 if let Some(e) = concat_order_error(args) {
                     return Err(e);
@@ -2293,7 +2489,7 @@ impl AggState {
 
     /// `charge`: the result pool (review of 2ec0891: GROUP_CONCAT over a
     /// join of 8 MiB values grew one aggregate past any limit, uncharged).
-    fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
+    fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, at: u64, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
         let Expr::Func(fname, args) = e else { return Ok(()) };
         // One argument, every value counted: nothing to collect.
         if let ([arg], AggState::Count { distinct: None, .. } | AggState::Sum { distinct: None, .. } | AggState::MinMax { .. }) = (&args[..], &*self) {
@@ -2304,7 +2500,7 @@ impl AggState {
                 return Ok(());
             }
             let v = eval(arg, row, ctx)?;
-            return if v.is_null() { Ok(()) } else { self.take(v) };
+            return if v.is_null() { Ok(()) } else { self.take(&v, at, charge) };
         }
         let (args, order) = if fname == "group_concat" {
             let (v, o, _) = concat_args(args);
@@ -2334,16 +2530,16 @@ impl AggState {
                     *n += 1;
                 }
             }
-            AggState::Sum { acc, n, distinct, .. } => {
+            AggState::Sum { acc, float, n, distinct, .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
                     if first_seen(distinct)? {
-                        add_to(acc, n, v.clone())?;
+                        add_to(acc, float, n, v, charge)?;
                     }
                 }
             }
             AggState::MinMax { .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
-                    self.take(v.clone())?;
+                    self.take(v, at, charge)?;
                 }
             }
             AggState::Concat { parts, distinct, .. } => {
@@ -2361,15 +2557,15 @@ impl AggState {
     }
 
     /// One more value, not NULL (count, sum and avg not DISTINCT, min, max).
-    fn take(&mut self, v: Value) -> Result<(), String> {
+    /// One more value (not NULL).
+    fn take(&mut self, v: &Value, at: u64, charge: &Charge) -> Result<(), String> {
         match self {
             AggState::Count { n, .. } => *n += 1,
-            AggState::Sum { acc, n, .. } => add_to(acc, n, v)?,
-            AggState::MinMax { best, max } => {
-                let o = best.as_ref().map(|b| compare(&v, b));
+            AggState::Sum { acc, float, n, .. } => add_to(acc, float, n, v, charge)?,
+            AggState::MinMax { best, at: from, max } => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                if o.map_or(true, |o| o == Some(better)) {
-                    *best = Some(v);
+                if best.as_ref().map_or(true, |b| compare(v, b) == Some(better)) {
+                    (*best, *from) = (Some(v.clone()), at);
                 }
             }
             AggState::Concat { .. } => {}
@@ -2377,8 +2573,47 @@ impl AggState {
         Ok(())
     }
 
+    /// Add what another thread computed from other rows of the group.
+    fn merge(&mut self, other: AggState, charge: &Charge) -> Result<(), String> {
+        match (self, other) {
+            (AggState::Count { n, distinct: Some(mine) }, AggState::Count { distinct: Some(theirs), .. }) => {
+                mine.extend(theirs);
+                *n = mine.len() as u64;
+            }
+            (AggState::Count { n, .. }, AggState::Count { n: m, .. }) => *n += m,
+            (AggState::Sum { acc, float, n, distinct: None, .. }, AggState::Sum { acc: a, float: f, n: m, distinct: None, .. }) => {
+                if let Some(a) = a {
+                    add_to(acc, float, n, &a, charge)?;
+                    *n -= 1;
+                }
+                match (&mut *float, f) {
+                    (Some(x), Some(y)) => x.merge(&y),
+                    (None, y) => *float = y,
+                    _ => {}
+                }
+                *n += m;
+            }
+            (AggState::MinMax { best, at, max }, AggState::MinMax { best: Some(b), at: from, .. }) => {
+                let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+                let o = best.as_ref().map(|a| compare(&b, a));
+                if o.map_or(true, |o| o == Some(better) || (o == Some(std::cmp::Ordering::Equal) && from < *at)) {
+                    (*best, *at) = (Some(b), from);
+                }
+            }
+            (AggState::MinMax { .. }, AggState::MinMax { .. }) => {}
+            _ => return Err("these parts cannot be put together".into()),
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Value {
         match self {
+            AggState::Sum { acc, float: Some(mut f), n, avg, .. } => {
+                if let Some(a) = acc {
+                    f.add(a.as_f64().unwrap_or(0.0));
+                }
+                Value::Float(if avg { f.value() / n as f64 } else { f.value() })
+            }
             AggState::Count { n, .. } => Value::Int(n as i64),
             AggState::Sum { acc: None, .. } => Value::Null,
             AggState::Sum { acc: Some(a), avg: false, .. } => match a {
@@ -2423,16 +2658,31 @@ impl AggState {
 }
 
 /// SUM's running total and count.
-fn add_to(acc: &mut Option<Value>, n: &mut u64, v: Value) -> Result<(), String> {
+fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mut u64, v: &Value, charge: &Charge) -> Result<(), String> {
+    *n += 1;
+    let text;
     let v = match v {
-        Value::Text(t) => parse_number(t.trim()).unwrap_or(Value::Float(0.0)),
+        Value::Text(t) => {
+            text = parse_number(t.trim()).unwrap_or(Value::Float(0.0));
+            &text
+        }
         other => other,
     };
-    *acc = Some(match acc.take() {
-        None => v,
-        Some(a) => arith("+", a, v)?,
-    });
-    *n += 1;
+    match (v, &mut *acc) {
+        (Value::Float(x), _) => match float {
+            Some(f) => {
+                let had = f.extra();
+                f.add(*x);
+                if f.extra() > had {
+                    charge.add(f.extra())?;
+                }
+            }
+            None => *float = Some(crate::fsum::FSum::new(*x)),
+        },
+        (v, None) => *acc = Some(v.clone()),
+        (Value::Int(b), Some(Value::Int(a))) if a.checked_add(*b).is_some() => *a += b,
+        (v, Some(_)) => *acc = Some(arith("+", acc.take().unwrap_or(Value::Null), v.clone())?),
+    }
     Ok(())
 }
 
@@ -2860,6 +3110,106 @@ mod tests {
         rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
     }
 
+    /// Reads long ranges on three threads, a few rows at a time.
+    struct Split<'a>(&'a Mem, std::cell::Cell<bool>);
+    impl Reader for Split<'_> {
+        fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            self.0.get(k)
+        }
+        fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.0.scan(s, e, limit)
+        }
+        fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
+            self.1.set(true);
+            let rows = self.0.scan(s, e, usize::MAX);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                for _ in 0..3 {
+                    sc.spawn(|| {
+                        work(&mut |f| loop {
+                            let i = next.fetch_add(7, Ordering::SeqCst);
+                            if i >= rows.len() {
+                                return;
+                            }
+                            std::thread::yield_now();
+                            for (j, (k, v)) in rows[i..].iter().take(7).enumerate() {
+                                if !f((i + j) as u64, k, v) {
+                                    return;
+                                }
+                            }
+                        })
+                    });
+                }
+            });
+            true
+        }
+    }
+
+    #[test]
+    fn groups_on_several_threads_are_those_of_one() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE g (id INT PRIMARY KEY, a INT, t VARCHAR(20) COLLATE utf8mb4_unicode_ci, f FLOAT, d DOUBLE, m DECIMAL(12,3), dt DATETIME)").unwrap();
+        let mut x = 3u64;
+        let mut r = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for i in 0..1500 {
+            let or_null = |s: String, n: u64| if n == 0 { "NULL".to_string() } else { s };
+            let t = ["'Ann'", "'ann'", "'ANN'", "'bob'", "'Bob'", "'12abc'", "''", "'é'"][r(8) as usize].to_string();
+            let sql = format!(
+                "INSERT INTO g VALUES ({}, {}, {}, {}.{}, {}, {}, '2026-01-{:02} {:02}:00:00')",
+                i, or_null((r(7) as i64 - 3).to_string(), r(6)), or_null(t, r(9)), r(90), r(1000), or_null(format!("{}e{}", r(100000) as f64 / 7.0 - 5000.0, r(30) as i64 - 15), r(8)), or_null(format!("-{}.{:03}", r(5000), r(1000)), r(5)), r(28) + 1, r(24)
+            );
+            run(&db, &sql).unwrap();
+        }
+        let cat = Catalog::load(&db).unwrap();
+        let mut split = 0;
+        for sql in [
+            "SELECT COUNT(*), COUNT(a), SUM(a), AVG(a), MIN(a), MAX(a) FROM g",
+            "SELECT SUM(f), AVG(f), SUM(d), AVG(d), MIN(d), MAX(d), SUM(m), AVG(m), MIN(m), MAX(m) FROM g",
+            "SELECT t, COUNT(*), SUM(d), AVG(f), MIN(t), MAX(t) FROM g GROUP BY t",
+            "SELECT a, t, id, d, COUNT(*) FROM g GROUP BY a, t",
+            "SELECT a, AVG(d) x FROM g WHERE f < 60 AND t LIKE 'a%' GROUP BY a HAVING COUNT(*) > 3 ORDER BY x DESC LIMIT 4",
+            "SELECT LEFT(dt, 10) day, SUM(m), MAX(f) FROM g WHERE id BETWEEN 100 AND 1300 GROUP BY LEFT(dt, 10)",
+            "SELECT COUNT(DISTINCT t), COUNT(DISTINCT a), COUNT(DISTINCT a, t), MIN(id) FROM g WHERE a IS NOT NULL",
+            "SELECT id, COUNT(*) FROM g GROUP BY id",
+            "SELECT SUM(a + d), SUM(t), SUM(CASE WHEN a > 0 THEN 1 ELSE f END), COUNT(*) + 1 FROM g",
+            "SELECT DISTINCT COUNT(*) FROM g GROUP BY t",
+            "SELECT COUNT(*), SUM(d), MIN(t) FROM g WHERE id > 5000",
+            "SELECT a, SUM(d) FROM g WHERE id > 5000 GROUP BY a",
+            "SELECT MAX(dt), MIN(dt), MAX(CONCAT(t, a)) FROM g GROUP BY CHAR_LENGTH(t) % 3",
+            // Read by one thread: parts of these cannot be put together.
+            "SELECT GROUP_CONCAT(id) FROM g GROUP BY a",
+            "SELECT SUM(DISTINCT a) FROM g",
+            "SELECT COUNT(*) FROM g WHERE a = (SELECT MAX(a) FROM g)",
+            "SELECT COUNT(*) FROM g x JOIN g y ON x.id = y.id",
+        ] {
+            let stmt = |rd: &dyn Reader| match crate::parse_script(sql).unwrap().remove(0).stmt {
+                Stmt::Select(sel) => select(&sel, &cat, rd, &mut Ctx::default(), &sess()).map(|r| format!("{:?}", r.rows)),
+                _ => unreachable!(),
+            };
+            let one = stmt(&db);
+            for _ in 0..4 {
+                let s = Split(&db, false.into());
+                assert_eq!(stmt(&s), one, "{}", sql);
+                split += usize::from(s.1.get());
+            }
+            assert!(one.is_ok(), "{} {:?}", sql, one);
+        }
+        assert_eq!(split, 14 * 4, "statements that were split"); // 13, and the subquery of one
+        // The first error in row order, however the rows are shared out.
+        run(&db, "CREATE TABLE big (id INT PRIMARY KEY, n BIGINT)").unwrap();
+        for i in 0..100 {
+            run(&db, &format!("INSERT INTO big VALUES ({}, 9223372036854775807)", i)).unwrap();
+        }
+        let sql = "SELECT SUM(n * id) FROM big";
+        let cat = Catalog::load(&db).unwrap();
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { unreachable!() };
+        let go = |rd: &dyn Reader| select(&sel, &cat, rd, &mut Ctx::default(), &sess()).map(|r| format!("{:?}", r.rows));
+        assert_eq!(go(&db), go(&Split(&db, false.into())));
+    }
+
     #[test]
     fn derived_tables() {
         let db = Mem::default();
@@ -3088,6 +3438,16 @@ mod tests {
             assert_eq!(q(&db, &format!("SELECT ua.id, ub.bid, uc.id FROM {} ORDER BY 3", from)), vec![vec!["1", "10", "1"], vec!["1", "10", "100"]]);
         }
         assert_eq!(q(&db, "SELECT ua.id, uc.id FROM ua JOIN uc USING (id, x)"), vec![vec!["1", "1"]]);
+        // A comma or a bracket ends the left side (review of 1f48d7e).
+        for from in ["ua, (ub JOIN uc c ON c.id = ub.bid) JOIN uc USING (x)", "ua, ub JOIN uc USING (x)", "ua JOIN (ub JOIN uc USING (x)) ON 1 = 1"] {
+            let Stmt::Select(sel) = crate::parse_script(&format!("SELECT 1 FROM {}", from)).unwrap().remove(0).stmt else { panic!() };
+            let r = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess());
+            if from.contains("c ON") {
+                r.unwrap(); // (its left side has x: c's)
+            } else {
+                assert!(r.unwrap_err().contains("Unknown column 'x' in 'from clause'"), "{}", from);
+            }
+        }
         assert_eq!(q(&db, "SELECT z.id FROM ua JOIN uc USING (id) JOIN ua z USING (id)"), vec![vec!["1"]]);
     }
 

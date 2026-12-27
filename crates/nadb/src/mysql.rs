@@ -692,6 +692,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
+    if d.contains("cannot create a json value from") {
+        return (3144, "22032");
+    }
     if d.contains("the json document exceeds the maximum depth") {
         return (3157, "22032");
     }

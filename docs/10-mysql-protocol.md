@@ -231,8 +231,7 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   does nothing.
 - JSON columns are checked (3140; 3157 past 100 levels) and kept in MySQL's
   form: names sorted by length and then bytes, the last of a repeated name,
-  `", "` and `": "`. JSON functions and paths are not evaluated yet. A number
-  or binary value is taken as text, where MySQL wants a CAST.
+  `", "` and `": "`. JSON functions and paths are not evaluated yet.
 - `SELECT *` over `USING` gives the shared column twice (MySQL once, first).
 - `USING` where joins in brackets are the right side (write it as `ON`).
 - Views, `RIGHT JOIN`, `INTERSECT` / `EXCEPT`, window functions, LATERAL.

@@ -326,6 +326,9 @@ mod tests {
         for bad in ["", " ", "nul", "TRUE", "01", "1.", ".5", "+1", "-", "1e", "1e400", "[1,]", "{\"a\":1,}", "{1:2}", "{\"a\"}", "[1] x", "[", "\"abc", "\"a\nb\"", r#""\x""#, r#""\ud83d""#, r#""\ude00""#, r#""\u00g0""#, r#""\u12"#] {
             assert!(normalize(bad).unwrap_err().starts_with("Invalid JSON text"), "{:?}", bad);
         }
+        use crate::value::{Kind, Value};
+        assert!(Value::Bytes(b"\x22\xff\x22".to_vec()).coerce(&Kind::Json).unwrap_err().contains("'binary'"));
+        assert!(Value::Int(5).coerce(&Kind::Json).unwrap_err().starts_with("Invalid JSON text"));
         let deep = |n: usize| normalize(&("[".repeat(n) + &"]".repeat(n)));
         assert!(deep(100).is_ok());
         assert!(deep(101).unwrap_err().contains("maximum depth"));

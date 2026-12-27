@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
-/// Rows a read goes through before it counts as long and asks for a slot
-/// (an ordinary lookup never does), and between looks at the queue: a few
+/// Rows a thread goes through, all its reads together (a join is many short
+/// ones), before it counts as long and asks for a slot (an ordinary lookup
+/// never does), and between looks at the queue: a few
 /// milliseconds, as each hand-over costs a thread switch.
-pub(crate) const LONG: usize = 512;
-pub(crate) const TURN: usize = 4096;
+const LONG: usize = 512;
+const TURN: usize = 4096;
 
 struct Gate {
     /// Free slots and who waits. A freed slot goes straight to the first
@@ -77,6 +78,8 @@ enum State {
 
 thread_local! {
     static STATE: Cell<State> = const { Cell::new(State::Exempt) };
+    /// Rows read since it joined.
+    static ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// While this lives the thread keeps to the shared CPU.
@@ -85,6 +88,7 @@ pub struct Share(());
 impl Share {
     pub fn join() -> Share {
         STATE.set(State::Idle);
+        ROWS.set(0);
         Share(())
     }
 }
@@ -116,8 +120,20 @@ pub(crate) fn pause() {
     }
 }
 
-/// Now and then in a long read: have a slot, and let the next in line go first.
-pub(crate) fn turn() {
+/// This thread read `n` more rows. Once it has read many, and now and then
+/// from there on: have a slot, and let the next in line go first.
+pub(crate) fn rows(n: usize) {
+    if STATE.get() == State::Exempt {
+        return;
+    }
+    let (had, has) = (ROWS.get(), ROWS.get() + n);
+    ROWS.set(has);
+    if (had < LONG && has >= LONG) || had / TURN != has / TURN {
+        turn();
+    }
+}
+
+fn turn() {
     if STATE.get() == State::Running && gate().waiting.load(Relaxed) > 0 {
         pause();
     }

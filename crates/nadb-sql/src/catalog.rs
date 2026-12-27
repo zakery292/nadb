@@ -220,6 +220,12 @@ impl TableDef {
 }
 
 /// Everything a reader of the engine needs: point gets and ordered range scans.
+/// Shows a function one thread's share of the rows, each with its place in
+/// the whole; the function gives false to stop all threads.
+pub type ParRows<'a> = dyn FnMut(&mut dyn FnMut(u64, &[u8], &[u8]) -> bool) + 'a;
+/// What each thread of a parallel read does.
+pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
+
 pub trait Reader {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
@@ -256,6 +262,11 @@ pub trait Reader {
     /// range on several threads.
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.visit(start, end, &mut |k, v| !keep(v) || f(k, v))
+    }
+    /// Read a long range on several threads (nadb-store `View::parallel`);
+    /// false, having done nothing, if this reader or range is not for that.
+    fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
+        false
     }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes

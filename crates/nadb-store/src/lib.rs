@@ -226,6 +226,7 @@ impl View {
 
     /// The value of `key` at the view's version (newest source first).
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        cpu::rows(1);
         for m in &self.mems {
             if let Some(r) = m.get(key, self.at) {
                 return r.val.clone();
@@ -248,9 +249,7 @@ impl View {
     /// Up to `limit` live keys in [start, end).
     pub fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let page: Vec<_> = self.clone().range(start, Some(end)).take(limit).collect();
-        if page.len() >= cpu::LONG {
-            cpu::turn(); // a long read in pages (in a transaction)
-        }
+        cpu::rows(page.len() + 1);
         page
     }
 
@@ -286,17 +285,99 @@ impl View {
             }
             out.extend(newest.map(|v| (key, v)));
         }
+        cpu::rows(out.len() + 1);
         out
     }
 
     /// Exact live-key count for [start, end).
     pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
-        let mut n = 0;
-        self.visit(start, end, |_, _| {
-            n += 1;
-            true
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        let count = |rows: &mut Rowsof| {
+            let mut n = 0;
+            rows(&mut |_, _, _| {
+                n += 1;
+                true
+            });
+            total.fetch_add(n, AtOrd::Relaxed);
+        };
+        if !self.parallel(start, end, &count) {
+            count(&mut |f| self.visit(start, end, |k, v| f(0, k, v)));
+        }
+        total.into_inner()
+    }
+
+    /// Where to cut [start, end) into stretches of about `blocks` blocks
+    /// each: at block starts of the run with the most blocks in the range.
+    fn cuts<'a>(&'a self, start: &'a [u8], end: &'a [u8], blocks: usize) -> Vec<&'a [u8]> {
+        let runs = self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..]));
+        runs.map(|r| r.iter().flat_map(|t| t.block_keys(start, end)).step_by(blocks).skip(1).map(|(k, _)| k).collect::<Vec<_>>()).max_by_key(|c| c.len()).unwrap_or_default()
+    }
+
+    /// Read a long range on several threads, for work whose parts can be put
+    /// together in any order. `work` runs once on each (this one included)
+    /// and gets a way to read: it shows a function rows in key order, a
+    /// share of all rows, each with its place (rising with the key, over all
+    /// threads). That function gives false to stop every thread. Gives false,
+    /// having done nothing, if the range is short.
+    pub fn parallel(&self, start: &[u8], end: &[u8], work: &Work) -> bool {
+        self.parallel_with(start, end, work, cpu::slots(), 128)
+    }
+
+    fn parallel_with(&self, start: &[u8], end: &[u8], work: &Work, threads: usize, blocks: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let cuts = self.cuts(start, end, blocks);
+        if cuts.len() < 2 {
+            return false;
+        }
+        let mut edges = vec![start];
+        edges.extend(cuts);
+        edges.push(end);
+        edges.dedup(); // versions of one key can start several blocks
+        let helpers = Helpers::take(threads.saturating_sub(1).min(edges.len() - 2));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let panic = std::sync::Mutex::new(None);
+        // Threads take the next stretch when they are done with one.
+        let run = || {
+            let mut rows = |f: &mut dyn FnMut(u64, &[u8], &[u8]) -> bool| {
+                while !stop.load(AtOrd::Relaxed) {
+                    let i = next.fetch_add(1, AtOrd::Relaxed);
+                    let Some([from, to]) = edges.get(i..i + 2) else { return };
+                    cpu::run();
+                    let mut at = (i as u64) << 40;
+                    self.visit(from, to, |k, v| {
+                        at += 1;
+                        let go = f(at, k, v);
+                        if !go {
+                            stop.store(true, AtOrd::Relaxed);
+                        }
+                        go
+                    });
+                }
+            };
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut rows))) {
+                stop.store(true, AtOrd::Relaxed);
+                panic.lock().unwrap().get_or_insert(p);
+            }
+        };
+        let shares = cpu::shares();
+        std::thread::scope(|s| {
+            // Leaving here waits for the helpers, who may need the slot.
+            let _pause = cpu::PauseOnDrop;
+            for _ in 0..helpers.0 {
+                s.spawn(|| {
+                    let _cpu = shares.then(cpu::Share::join);
+                    run()
+                });
+            }
+            run();
         });
-        n
+        if let Some(p) = panic.into_inner().unwrap() {
+            std::panic::resume_unwind(p);
+        }
+        true
     }
 
     /// Show `f` every live key in [start, end) with its value, in key order,
@@ -356,8 +437,9 @@ impl View {
         let mut seen = 0usize;
         while let Some(mut head) = heap.peek_mut() {
             seen += 1;
-            if seen == cpu::LONG || seen % cpu::TURN == 0 {
-                cpu::turn();
+            if seen == 256 {
+                cpu::rows(seen);
+                seen = 0;
             }
             let Reverse((key, Reverse(ver), i, live)) = &mut *head;
             if key.as_slice() >= end {
@@ -366,7 +448,7 @@ impl View {
             // A visible tombstone also decides the key, hiding older puts.
             if *ver <= self.at && decided.as_ref() != Some(key) {
                 if *live && !f(key, sources[*i].val()) {
-                    return;
+                    break;
                 }
                 decided.get_or_insert_with(Vec::new).clone_from(key);
             }
@@ -376,6 +458,7 @@ impl View {
                 std::collections::binary_heap::PeekMut::pop(head);
             }
         }
+        cpu::rows(seen + 1);
     }
 
     /// `visit` of the rows whose value passes `keep`. A long range is read by
@@ -387,9 +470,7 @@ impl View {
 
     /// `threads`: all such reads of the process together. `blocks`: per stretch.
     fn visit_with(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), mut f: impl FnMut(&[u8], &[u8]) -> bool, threads: usize, blocks: usize) {
-        let runs = self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..]));
-        // Cut at block starts of the run with the most blocks in the range.
-        let cuts = runs.map(|r| r.iter().flat_map(|t| t.block_keys(start, end)).step_by(blocks).skip(1).map(|(k, _)| k).collect::<Vec<_>>()).max_by_key(|c| c.len()).unwrap_or_default();
+        let cuts = self.cuts(start, end, blocks);
         let helpers = Helpers::take(threads.min(cuts.len() + 1));
         if cuts.len() < 2 || helpers.0 < 2 {
             return self.visit(start, end, |k, v| !keep(v) || f(k, v));
@@ -481,6 +562,11 @@ impl View {
         })
     }
 }
+
+/// Shows a function a thread's rows (`View::parallel`).
+pub type Rowsof<'a> = dyn FnMut(&mut dyn FnMut(u64, &[u8], &[u8]) -> bool) + 'a;
+/// What each thread does with them.
+pub type Work<'a> = dyn Fn(&mut Rowsof) + Sync + 'a;
 
 /// Hand a part over, without a CPU slot if that has to wait.
 fn send(tx: &std::sync::mpsc::SyncSender<Part>, p: Part) -> bool {
@@ -595,12 +681,32 @@ mod scan_tests {
                         v.visit_with(lo, hi, &keep, |k, v| { got.push((k.to_vec(), v.to_vec())); got.len() < stop }, threads, 2);
                         assert!(got == want[..want.len().min(stop)], "at {at} threads {threads} stop {stop}");
                     }
+                    // Every row once, each with a place that gives the order.
+                    let got = std::sync::Mutex::new(Vec::new());
+                    let done = v.parallel_with(lo, hi, &|rows| {
+                        let (mut mine, mut last) = (Vec::new(), 0);
+                        rows(&mut |at, k, x| {
+                            assert!(at > last);
+                            last = at;
+                            mine.push((at, k.to_vec(), x.to_vec()));
+                            true
+                        });
+                        got.lock().unwrap().extend(mine);
+                    }, threads, 2);
+                    let mut got = got.into_inner().unwrap();
+                    got.sort();
+                    let all = v.scan(lo, hi, usize::MAX);
+                    assert!(done || all.len() < 900, "{} rows", all.len());
+                    assert!(got.into_iter().map(|(_, k, x)| (k, x)).eq(if done { all } else { Vec::new() }));
+                    assert_eq!(v.count_range(lo, hi), v.scan(lo, hi, usize::MAX).len());
                 }
             }
         }
         // A worker's panic arrives with its message, and its share is returned.
         let v = s.view(60).unwrap();
         let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", &|_| panic!("block checksum mismatch"), |_, _| true, 3, 2))).unwrap_err();
+        assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, k, _| k < b"k03" || panic!("block checksum mismatch")), 3, 2))).unwrap_err();
         assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
         assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
         // Reads that share the CPU: right rows, never more threads at work
@@ -633,6 +739,9 @@ mod scan_tests {
                         assert!(got == want[..want.len().min(stop)]);
                         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", counted, |_, _| std::panic::resume_unwind(Box::new(1)), 64, 2)));
                         assert!(hit.is_err());
+                        let n = std::sync::atomic::AtomicUsize::new(0);
+                        v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, x| { n.fetch_add(counted(x) as usize, AtOrd::Relaxed); true }), 64, 2);
+                        assert_eq!(n.into_inner(), want.len());
                     }
                 });
             }

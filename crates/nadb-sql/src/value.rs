@@ -330,7 +330,13 @@ impl Value {
                 }
                 Ok(Value::Bytes(b))
             }
-            Kind::Json => crate::json::normalize(&self.to_text().unwrap_or_default()).map(Value::Text),
+            Kind::Json => match self {
+                Value::Text(t) => crate::json::normalize(&t).map(Value::Text),
+                // Never guessed at: turning bytes into text would lose what is
+                // not UTF-8 (review of 1f48d7e).
+                Value::Bytes(_) => Err("Cannot create a JSON value from a string with CHARACTER SET 'binary'.".into()),
+                _ => Err("Invalid JSON text: \"not a JSON text, may need CAST\" at position 0".into()),
+            },
             Kind::Date => norm_datetime(&self.to_text().unwrap_or_default(), None).map(Value::Text),
             Kind::DateTime { fsp } => norm_datetime(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
             Kind::Time => Ok(Value::Text(self.to_text().unwrap_or_default())),
@@ -666,10 +672,26 @@ pub fn row_decode(b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
 
 /// Only the columns `need` marks (all without it); the others read as NULL.
 pub fn row_decode_some(b: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<Vec<Value>, String> {
-    let mut vals = vec![Value::Null; ncols];
+    let mut vals = Vec::new();
+    row_decode_into(b, ncols, need, &mut vals)?;
+    Ok(vals)
+}
+
+/// `row_decode_some` over the row decoded into `vals` before (with the same
+/// `ncols` and `need`), so a scan makes one row, not one per row.
+pub fn row_decode_into(b: &[u8], ncols: usize, need: Option<&[bool]>, vals: &mut Vec<Value>) -> Result<(), String> {
+    if vals.len() != ncols {
+        *vals = vec![Value::Null; ncols];
+    } else {
+        for (i, v) in vals.iter_mut().enumerate() {
+            if need.map_or(true, |n| n.get(i) == Some(&true)) {
+                *v = Value::Null;
+            }
+        }
+    }
     let end = need.map_or(usize::MAX, |n| n.iter().rposition(|x| *x).map_or(0, |i| i + 1));
     if end == 0 {
-        return Ok(vals);
+        return Ok(());
     }
     row_cells(b, &mut |i, v| {
         // Columns beyond ncols were dropped from the table.
@@ -677,8 +699,7 @@ pub fn row_decode_some(b: &[u8], ncols: usize, need: Option<&[bool]>) -> Result<
             vals[i] = v.value()?;
         }
         Ok(i + 1 < end)
-    })?;
-    Ok(vals)
+    })
 }
 
 #[cfg(test)]

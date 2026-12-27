@@ -42,8 +42,9 @@ pub struct Parser<'a> {
 /// 80 KB list of ORs used to end the process. Threads are given stacks that
 /// hold this much (main.rs).
 const MAX_DEPTH: usize = 200;
-/// Stands for "the table before this join that has the column" in the
-/// condition USING becomes; no identifier can be this.
+/// With a number n after it, stands for "the one of the n tables before this
+/// one that has the column" in the condition USING becomes: the join's left
+/// side, which a comma or a bracket ends. No identifier can be this.
 pub const USING_LEFT: &str = "\0using";
 const MAX_HEIGHT: usize = 2000;
 
@@ -260,8 +261,10 @@ impl<'a> Parser<'a> {
     /// one's kind means nothing).
     fn table_list(&mut self) -> R<Vec<Join>> {
         let mut out = self.table_factor()?;
+        let mut left = 0; // where the left side of the next join starts
         loop {
             let kind = if self.eat_sym(",") {
+                left = out.len();
                 out.extend(self.table_factor()?);
                 continue;
             } else if self.eat_kw("LEFT") {
@@ -293,7 +296,7 @@ impl<'a> Parser<'a> {
                 let mut cond: Option<Expr> = None;
                 loop {
                     let c = self.ident()?;
-                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(USING_LEFT.into()), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
+                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(format!("{}{}", USING_LEFT, out.len() - left)), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
                     cond = Some(match cond {
                         None => eq,
                         Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),

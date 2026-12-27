@@ -171,16 +171,28 @@ character) are not a goal; the parity report notes the mapping.
   else, and only the columns the statement uses are decoded. A long
   read is split over several threads, each unpacking and testing stretches
   of the table; the rows that pass come back in key order to the one thread
-  that does the rest (grouping, sums, sorting). Helper threads are
+  that does the rest (sorting, joining). Helper threads are
   at most the CPUs less one, all reads together; with none free a read runs
   on its own thread alone. Finished parts waiting for that thread are at most three
   per helper, each about 1 MiB or one row if a row is larger, so rows of
   megabytes can hold that much more memory than the budget counts. In a
   transaction the rows are read in pages by one thread,
   and COMMIT checks them again.
+- **Grouping on several threads.** `GROUP BY` and aggregates over a long
+  range of one table's rows are computed by several threads, each taking
+  the next stretch of the table when done with one, and put together at the
+  end. A group keeps the place of its first row, so groups, their first
+  rows and equal MIN/MAX values come out as one thread gives them. Sums of
+  floating-point numbers are kept exactly and rounded once, so they do not
+  depend on how the rows were shared out, nor on the node. (MySQL adds in
+  row order; its last digits can differ from these.) Not for joins, reads
+  inside a transaction, `GROUP_CONCAT`, `SUM/AVG(DISTINCT)`, subqueries or
+  reads through an index. If anything fails, it is done again by one thread.
+  Over 2.55 M rows of 39 columns, 3 of 4 CPUs: `GROUP BY` with an average
+  2.6 s → 0.56 s, a filtered count 0.6 → 0.3 s, a plain count 0.3 → 0.08 s.
 - **CPU budget.** Long queries, their helpers included, run on at most the
-  CPUs less one at any moment. A read asks for a slot after 512 rows, so
-  lookups never queue; slots go round in order every few thousand rows and
+  CPUs less one at any moment. A query asks for a slot after reading
+  512 rows, all its reads together, so lookups never queue; slots go round in order every few thousand rows and
   are never held while waiting. (4 CPUs, 12 full scans at once: 3.98 cores
   before, 2.74 after; one-row reads beside them p95 6.2 → 3.7 ms, writes
   7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: UPDATE and

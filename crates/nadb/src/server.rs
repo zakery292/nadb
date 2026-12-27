@@ -1879,6 +1879,9 @@ impl Reader for ViewReader {
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.0.visit_where(start, end, keep, f)
     }
+    fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
+        self.0.parallel(start, end, work)
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -2351,6 +2354,11 @@ impl Reader for TxReader<'_> {
         }
         // Include staged changes and record the shared pages for COMMIT.
         nadb_sql::catalog::count_by_scan(self, start, end)
+    }
+
+    fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
+        // (Staged writes and the record of reads are one thread's.)
+        self.batch.is_empty() && self.log.is_none() && self.base.parallel(start, end, work)
     }
 
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
