@@ -287,6 +287,10 @@ pub struct Insert {
     pub on_duplicate: Vec<(String, Expr)>,
     /// INSERT ... SELECT: the rows come from this query (`rows` is empty).
     pub select: Option<Box<Select>>,
+    /// VALUES (...) AS name [(cols)]: MySQL 8.0.19's name for the row being
+    /// inserted, in ON DUPLICATE KEY UPDATE (resolved by exec, which knows
+    /// the table's columns).
+    pub row_alias: Option<(String, Option<Vec<String>>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -282,15 +282,20 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     let name = qualify(s, &ins.table);
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
-    let upsert: Vec<(usize, &Expr)> = ins
-        .on_duplicate
-        .iter()
-        .map(|(c, e)| t.column(c).map(|i| (i, e)).ok_or_else(|| format!("unknown column {} in ON DUPLICATE KEY UPDATE", c)))
-        .collect::<Result<_, _>>()?;
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
         None => (0..t.columns.len()).collect(),
     };
+    let aliased: Vec<Expr> = match &ins.row_alias {
+        Some(a) => ins.on_duplicate.iter().map(|(_, e)| row_alias_expr(e, a, &t, &targets)).collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let upsert: Vec<(usize, &Expr)> = ins
+        .on_duplicate
+        .iter()
+        .enumerate()
+        .map(|(k, (c, e))| t.column(c).map(|i| (i, aliased.get(k).unwrap_or(e))).ok_or_else(|| format!("unknown column {} in ON DUPLICATE KEY UPDATE", c)))
+        .collect::<Result<_, _>>()?;
     let ai_col = t.auto_inc_column();
     let ai_key = catalog_autoinc_key(t.id);
     let mut counter = {
@@ -374,11 +379,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
                 for (ci, e) in &upsert {
                     let proposed = &vals;
                     let e = crate::query::map_funcs(&crate::query::for_table(&crate::query::with_session(e, s), &t), &|n, args| match (n, args) {
-                        // (#n: the n-th value of the row, named by an AS new (a, b) list.)
-                        ("values", [Expr::Col(_, c)]) => match c.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()) {
-                            Some(i) => targets.get(i).map(|&ci| crate::query::value_lit(&proposed[ci])),
-                            None => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
-                        },
+                        ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
                         _ => None,
                     });
                     let snapshot = new.clone();
@@ -758,6 +759,46 @@ pub fn count_rows(t: &TableDef, rd: &dyn Reader) -> u64 {
     }
 }
 
+/// An ON DUPLICATE KEY UPDATE value with the row alias resolved, as MySQL:
+/// `new.c` (or a name of the alias's column list) is the proposed value
+/// VALUES(c); a bare name that both the table and the alias have is
+/// ambiguous (review of b00aae3: v = v + new.v was read as the old v).
+fn row_alias_expr(e: &Expr, (alias, cols): &(String, Option<Vec<String>>), t: &TableDef, targets: &[usize]) -> Result<Expr, String> {
+    // The alias's columns: its list, by position over the inserted columns, or the table's.
+    let of_alias = |n: &str| -> Option<usize> {
+        match cols {
+            Some(cs) => cs.iter().position(|a| a.eq_ignore_ascii_case(n)).and_then(|i| targets.get(i).copied()),
+            None => t.column(n),
+        }
+    };
+    let mut err = None;
+    let out = crate::query::map_cols(e, &mut |q, n| {
+        let proposed = |ci: usize| Expr::Func("values".into(), vec![Expr::Col(None, t.columns[ci].name.clone())]);
+        match q {
+            Some(q) if q.eq_ignore_ascii_case(alias) => match of_alias(n) {
+                Some(ci) => Some(proposed(ci)),
+                None => {
+                    err.get_or_insert_with(|| format!("Unknown column '{}.{}' in 'field list'", q, n));
+                    None
+                }
+            },
+            Some(_) => None,
+            None => match (of_alias(n), t.column(n)) {
+                (Some(_), Some(_)) => {
+                    err.get_or_insert_with(|| format!("Column '{}' in field list is ambiguous", n));
+                    None
+                }
+                (Some(ci), None) => Some(proposed(ci)),
+                _ => None,
+            },
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
 /// CREATE TABLE ... [AS] SELECT (M3.1). The catalog keeps a table as its
 /// CREATE TABLE text, so the table is written out as a plain one: the
 /// columns defined, then one for each column of the query not among them,
@@ -826,7 +867,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
     let mut cat2 = cat.clone();
     cat2.tables.insert(name.clone(), std::sync::Arc::new(TableDef::new(&plain, id, &name)?));
-    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None };
+    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None };
     let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
     let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
     Ok((batch, Outcome { affected: out.affected, ..Default::default() }))
@@ -1146,6 +1187,15 @@ mod tests {
         run(&db, "INSERT INTO a (id, v) VALUES (3, 5) AS n (i, vv) ON DUPLICATE KEY UPDATE v = vv + v").unwrap();
         assert_eq!(rows(&db, "SELECT id, v, t FROM a WHERE id < 4 ORDER BY id"), [["1", "99", "n"], ["2", "154", "y"], ["3", "35", "NULL"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
         assert!(run(&db, "INSERT INTO a VALUES (1, 1, 'q') AS n (i, vv) ON DUPLICATE KEY UPDATE v = n.nope").is_err());
+        // Review of b00aae3: a bare name of both the table and the alias is
+        // ambiguous (MySQL 1052), and nothing is written.
+        let e = run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS new ON DUPLICATE KEY UPDATE v = v + new.v").unwrap_err();
+        assert!(e.contains("Column 'v' in field list is ambiguous"), "{}", e);
+        let e = run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS n (id, x, y) ON DUPLICATE KEY UPDATE v = id").unwrap_err();
+        assert!(e.contains("ambiguous"), "{}", e);
+        // A qualified old value is no alias name.
+        run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS new ON DUPLICATE KEY UPDATE v = a.v + new.v").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM a WHERE id = 1"), vec![vec!["106".to_string()]]);
     }
 
     /// ROADMAP M3.1: CREATE TABLE ... [AS] SELECT.

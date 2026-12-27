@@ -1403,35 +1403,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if let Some((name, cols)) = &alias {
-            let target = |c: &str| -> Option<String> {
-                match cols {
-                    // The n-th alias is the n-th column named (or of the table).
-                    Some(cs) => cs.iter().position(|a| a.eq_ignore_ascii_case(c)).map(|i| match &columns {
-                        Some(named) => named.get(i).cloned().unwrap_or_else(|| format!("#{}", i)),
-                        None => format!("#{}", i),
-                    }),
-                    None => Some(c.to_string()),
-                }
-            };
-            for (_, e) in on_duplicate.iter_mut() {
-                *e = crate::query::map_cols(e, &mut |q, n| {
-                    let mine = match q {
-                        Some(q) => q.eq_ignore_ascii_case(name),
-                        // An unqualified column alias names the new value too.
-                        None => cols.as_ref().is_some_and(|cs| cs.iter().any(|a| a.eq_ignore_ascii_case(n))),
-                    };
-                    if !mine {
-                        return None;
-                    }
-                    Some(match target(n) {
-                        Some(c) => Expr::Func("values".into(), vec![Expr::Col(None, c)]),
-                        None => Expr::Col(Some(name.clone()), n.to_string()),
-                    })
-                });
-            }
-        }
-        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select })
+        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select, row_alias: alias })
     }
 
     // ---- expressions (precedence climbing, MySQL order) ----
