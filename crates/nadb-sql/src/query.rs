@@ -1114,8 +1114,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     continue;
                 }
             }
-            if sel.distinct && !seen.insert(distinct_key_in(&vals, &out_modes)) {
-                continue;
+            if sel.distinct {
+                let k = distinct_key_in(&vals, &out_modes);
+                let n = k.len();
+                if !seen.insert(k) {
+                    continue;
+                }
+                charge.add(n + 32)?;
             }
             let keys: Vec<Value> = order
                 .iter()
@@ -1124,6 +1129,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     Err(e) => eval(e, &look, ctx),
                 })
                 .collect::<Result<_, _>>()?;
+            charge.add(row_bytes(&vals) + row_bytes(&keys))?;
             out_rows.push((vals, keys));
         }
     }
@@ -1238,16 +1244,27 @@ impl AggState {
         let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
         let any_null = vals.iter().any(|v| v.is_null());
         let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
-        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| set.as_mut().is_none_or(|s| s.insert(distinct_key_in(&vals, &modes)));
+        // A DISTINCT key that is kept is charged (review of 2ec0891:
+        // COUNT(DISTINCT CONCAT(a.v, b.v)) kept 16 MiB keys uncharged).
+        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| -> Result<bool, String> {
+            let Some(s) = set.as_mut() else { return Ok(true) };
+            let k = distinct_key_in(&vals, &modes);
+            let n = k.len();
+            if !s.insert(k) {
+                return Ok(false);
+            }
+            charge.add(n + 32)?;
+            Ok(true)
+        };
         match self {
             AggState::Count { n, distinct } => {
-                if !any_null && first_seen(distinct) {
+                if !any_null && first_seen(distinct)? {
                     *n += 1;
                 }
             }
             AggState::Sum { acc, n, distinct, .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
-                    if first_seen(distinct) {
+                    if first_seen(distinct)? {
                         let v = match v {
                             Value::Text(t) => parse_number(t.trim()).unwrap_or(Value::Float(0.0)),
                             other => other.clone(),
@@ -1275,10 +1292,11 @@ impl AggState {
                 }
             }
             AggState::Concat { parts, distinct } => {
-                if !any_null && first_seen(distinct) {
+                if !any_null && first_seen(distinct)? {
                     let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
-                    // The part, its copy in the joined result, and its DISTINCT key.
-                    charge.add(part.len() * if distinct.is_some() { 3 } else { 2 } + 32)?;
+                    // The part and its copy in the joined result (a DISTINCT key
+                    // is charged by first_seen).
+                    charge.add(part.len() * 2 + 32)?;
                     parts.push(part);
                 }
             }
