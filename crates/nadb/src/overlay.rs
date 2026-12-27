@@ -148,6 +148,14 @@ impl Reader for OverlayReader<'_> {
         out.truncate(limit);
         out
     }
+
+    /// Row by row from the store where no write waits in the range.
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if start >= end || self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))).next().is_none() {
+            return self.base.visit(start, end, f);
+        }
+        nadb_sql::catalog::visit_by_scan(self, start, end, f)
+    }
 }
 
 /// What was written while a statement looked for its rows on a thread, to

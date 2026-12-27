@@ -40,10 +40,11 @@ const SWEEP_KEYS: usize = 2_000;
 const SWEEP_BYTES: usize = 4 << 20;
 const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Clear the next keys of a dropped table; `affected`: how many. Rows are
-/// read with their values, so few at first, and as many as their size
-/// allows: 2,000 rows of 4 MiB at once took all memory, and held the loop
-/// for 13 s after the restart (review of dd9ecf8).
+/// Clear the next keys of a dropped table; `affected`: how many. Row by row,
+/// each looked at before the next is read: 2,000 rows of 4 MiB at once took
+/// all memory, and held the loop for 13 s after the restart (review of
+/// dd9ecf8); a page as long as the rows so far allow went wrong where small
+/// rows are followed by large ones (review of 5acb9e9).
 pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
     let began = std::time::Instant::now();
     let mut batch = Batch::default();
@@ -53,25 +54,17 @@ pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
     let start = k[key.len()..].to_vec();
     let end = prefix_end(&start);
     let mut from = if next.is_empty() { start } else { next };
-    let (mut keys, mut bytes, mut take) = (0, 0, 1);
-    let done = loop {
-        let page = rd.scan(&from, &end, take);
-        let more = page.len() == take;
-        keys += page.len();
-        bytes += page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
-        if let Some((last, _)) = page.last() {
-            from = [last.as_slice(), &[0]].concat();
-        }
-        page.into_iter().for_each(|(k, _)| batch.del(k));
-        if !more {
-            break true;
-        }
+    let (mut keys, mut bytes, mut done) = (0, 0, true);
+    rd.visit(&from.clone(), &end, &mut |k, v| {
+        keys += 1;
+        bytes += k.len() + v.len();
+        batch.del(k.to_vec());
         if keys >= SWEEP_KEYS || bytes >= SWEEP_BYTES || began.elapsed() >= SWEEP_TIME {
-            break false;
+            from = [k, &[0]].concat();
+            done = false;
         }
-        // As many as would stay within the bytes, by the size so far.
-        take = (take * 4).min(SWEEP_KEYS - keys).min((SWEEP_BYTES - bytes) * keys / bytes.max(1)).max(1);
-    };
+        done
+    });
     if done {
         batch.del(k);
     } else {

@@ -7413,5 +7413,45 @@ mod tests {
             }
         }
         assert_eq!((all, ids(&db)), (12, BTreeMap::from([(3, 2)])));
+        // Small rows, then large ones: a reader that lends row by row is
+        // not asked for more than the limit and one row.
+        struct Lends<'a>(&'a Mem, std::cell::Cell<usize>);
+        impl Reader for Lends<'_> {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+                self.0.get(k)
+            }
+            fn scan(&self, a: &[u8], b: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                let page = self.0.scan(a, b, n);
+                self.1.set(self.1.get() + page.iter().map(|(_, v)| v.len()).sum::<usize>());
+                page
+            }
+            fn visit(&self, a: &[u8], b: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+                for (k, v) in self.0 .0.borrow().range(a.to_vec()..b.to_vec()) {
+                    self.1.set(self.1.get() + v.len());
+                    if !f(k, v) {
+                        return;
+                    }
+                }
+            }
+        }
+        for i in 0..421u32 {
+            db.0.borrow_mut().insert([&9u32.to_be_bytes()[..], &[0, 0], &i.to_be_bytes()].concat(), vec![7; if i < 341 { 1 } else { 256 << 10 }]);
+        }
+        db.0.borrow_mut().insert(catalog_dropped_key(9), vec![]);
+        loop {
+            let rd = Lends(&db, std::cell::Cell::new(0));
+            let (b, o) = crate::ddl::sweep(&rd);
+            assert!(rd.1.get() <= (4 << 20) + (256 << 10), "{} bytes in one step", rd.1.get());
+            for (k, v) in b.changes {
+                match v {
+                    Some(v) => db.0.borrow_mut().insert(k, v),
+                    None => db.0.borrow_mut().remove(&k),
+                };
+            }
+            if o.affected == 0 {
+                break;
+            }
+        }
+        assert_eq!(ids(&db), BTreeMap::from([(3, 2)]));
     }
 }

@@ -2536,6 +2536,11 @@ impl Reader for StoreReader<'_> {
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.store.scan(start, Some(end), self.at, limit).unwrap_or_default().into_iter().map(|(k, _, v)| (k, v)).collect()
     }
+    fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        if let Ok(view) = self.store.view(self.at) {
+            view.visit(start, end, f)
+        }
+    }
 }
 
 fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> String {
