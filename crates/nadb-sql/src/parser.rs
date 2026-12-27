@@ -36,6 +36,9 @@ pub struct Parser<'a> {
     /// Height of the tallest expression finished since the enclosing one
     /// began measuring (see `measured`).
     height: usize,
+    /// A RIGHT JOIN was turned round in the FROM being read: its tables'
+    /// bindings in written order, which `SELECT *` keeps.
+    swapped: Option<Vec<String>>,
 }
 
 /// Nesting a statement may have, and how tall an expression's tree may get
@@ -66,7 +69,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0 })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -262,28 +265,56 @@ impl<'a> Parser<'a> {
     /// The tables of a FROM with their joins, in written order (the first
     /// one's kind means nothing).
     fn table_list(&mut self) -> R<Vec<Join>> {
+        let bind = |j: &Join| j.table.alias.clone().unwrap_or_else(|| j.table.name.clone());
         let mut out = self.table_factor()?;
+        let mut order: Vec<String> = out.iter().map(bind).collect();
         let mut left = 0; // where the left side of the next join starts
         loop {
             let kind = if self.eat_sym(",") {
                 left = out.len();
                 out.extend(self.table_factor()?);
+                order.extend(out[left..].iter().map(bind));
                 continue;
             } else if self.eat_kw("LEFT") {
                 self.eat_kw("OUTER");
                 self.expect_kw("JOIN")?;
                 JoinKind::Left
-            } else if self.is_kw("RIGHT") {
-                return self.err("RIGHT JOIN is not supported yet (write it as a LEFT JOIN)");
+            } else if self.eat_kw("RIGHT") {
+                // a RIGHT JOIN b ON c = b LEFT JOIN a ON c, where a is all
+                // that stands left of it (joins bind to the left).
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                let mut r = self.table_factor()?;
+                order.extend(r.iter().map(bind));
+                if !self.eat_kw("ON") {
+                    return self.err("RIGHT JOIN needs ON here (USING with RIGHT JOIN is not supported yet)");
+                }
+                let on = self.expr()?;
+                let mut g: Vec<Join> = out.drain(left..).collect();
+                r[0].kind = g[0].kind;
+                if g.len() == 1 {
+                    (g[0].kind, g[0].on) = (JoinKind::Left, Some(on));
+                } else {
+                    let len = g.len();
+                    g[0].groups.insert(0, JoinGroup { len, left: true, on: Some(on) });
+                }
+                out.extend(r);
+                out.extend(g);
+                self.swapped = Some(Vec::new());
+                continue;
             } else if self.eat_kw("INNER") || self.eat_kw("CROSS") {
                 self.expect_kw("JOIN")?;
                 JoinKind::Inner
             } else if self.eat_kw("JOIN") || self.eat_kw("STRAIGHT_JOIN") {
                 JoinKind::Inner
             } else {
+                if self.swapped.is_some() {
+                    self.swapped = Some(order);
+                }
                 return Ok(out);
             };
             let mut right = self.table_factor()?;
+            order.extend(right.iter().map(bind));
             let on = if self.eat_kw("ON") {
                 Some(self.expr()?)
             } else if self.eat_kw("USING") {
@@ -636,9 +667,21 @@ impl<'a> Parser<'a> {
             if self.is_kw("DUAL") {
                 self.bump();
             } else {
+                let outer = self.swapped.take();
                 let mut tables = self.table_list()?;
                 if tables.len() > 61 {
                     return self.err("Too many tables; a join can have at most 61 (as MySQL)");
+                }
+                // A RIGHT JOIN is run as a LEFT JOIN with its sides turned
+                // round; `*` still lists the tables as written.
+                if let Some(order) = std::mem::replace(&mut self.swapped, outer) {
+                    sel.items = std::mem::take(&mut sel.items)
+                        .into_iter()
+                        .flat_map(|it| match it {
+                            SelItem::Wild(None) => order.iter().map(|b| SelItem::Wild(Some(b.clone()))).collect(),
+                            it => vec![it],
+                        })
+                        .collect();
                 }
                 sel.from = Some(tables.remove(0).table);
                 sel.joins = tables;
@@ -1847,11 +1890,11 @@ impl<'a> Parser<'a> {
     /// (a = b IN (1, 2) is a = (b IN (1, 2))).
     fn predicate(&mut self) -> R<Expr> {
         let l = self.expr_bitor()?;
-        let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE"));
+        let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE") || self.is_kw_at(1, "REGEXP") || self.is_kw_at(1, "RLIKE"));
         if not {
             self.bump();
         }
-        if not || ["IN", "BETWEEN", "LIKE", "MEMBER"].iter().any(|k| self.is_kw(k)) {
+        if not || ["IN", "BETWEEN", "LIKE", "MEMBER", "REGEXP", "RLIKE"].iter().any(|k| self.is_kw(k)) {
             self.tall(self.height + 1)?;
         }
         if self.eat_kw("IN") {
@@ -1882,8 +1925,12 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("LIKE") {
             let pat = self.expr_bitor()?;
             Ok(Expr::Like { e: Box::new(l), pat: Box::new(pat), not })
+        } else if self.eat_kw("REGEXP") || self.eat_kw("RLIKE") {
+            let pat = self.expr_bitor()?;
+            let m = Expr::Func("regexp_like".into(), vec![l, pat]);
+            Ok(if not { Expr::Unary("not", Box::new(m)) } else { m })
         } else if not {
-            self.err("expected IN, BETWEEN or LIKE after NOT")
+            self.err("expected IN, BETWEEN, LIKE or REGEXP after NOT")
         } else {
             Ok(l)
         }

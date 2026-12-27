@@ -1387,4 +1387,44 @@ mod tests {
         assert!(run(&db, "ALTER TABLE d ALTER v SET DEFAULT 'abc'").is_err());
         assert!(run(&db, "ALTER TABLE d ALTER nope SET DEFAULT 1").unwrap_err().contains("Unknown column"));
     }
+
+    /// ROADMAP M3.3: RIGHT [OUTER] JOIN, run as a LEFT JOIN turned round.
+    #[test]
+    fn right_join() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE a (id INT PRIMARY KEY, x VARCHAR(5))").unwrap();
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY, aid INT)").unwrap();
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO a VALUES (1, 'a1'), (2, 'a2')").unwrap();
+        run(&db, "INSERT INTO b VALUES (10, 1), (11, 3)").unwrap();
+        run(&db, "INSERT INTO c VALUES (10), (12)").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        // `*` keeps the written order: a's columns, then b's.
+        assert_eq!(r("SELECT * FROM a RIGHT JOIN b ON a.id = b.aid ORDER BY b.id"), vec!["1,a1,10,1", "NULL,NULL,11,3"]);
+        assert_eq!(r("SELECT b.id, c.id FROM b RIGHT OUTER JOIN c ON b.id = c.id ORDER BY c.id"), vec!["10,10", "NULL,12"]);
+        // All that stands left of it is its left side.
+        assert_eq!(r("SELECT a.id, b.id, c.id FROM a JOIN b ON a.id = b.aid RIGHT JOIN c ON c.id = b.id ORDER BY c.id"), vec!["1,10,10", "NULL,NULL,12"]);
+        assert_eq!(r("SELECT * FROM a JOIN b ON a.id = b.aid RIGHT JOIN c ON c.id = b.id ORDER BY c.id"), vec!["1,a1,10,1,10", "NULL,NULL,NULL,NULL,12"]);
+        // And joins after it see its result.
+        assert_eq!(r("SELECT a.x, b.id, c.id FROM a RIGHT JOIN b ON a.id = b.aid LEFT JOIN c ON c.id = b.id ORDER BY b.id"), vec!["a1,10,10", "NULL,11,NULL"]);
+        // After a comma, only the last table is its left side.
+        assert_eq!(r("SELECT COUNT(*) FROM c, a RIGHT JOIN b ON a.id = b.aid"), vec!["4"]);
+        assert!(crate::parse_script("SELECT * FROM a RIGHT JOIN b USING (id)").is_err());
+    }
+
+    /// ROADMAP M3.3: REGEXP / RLIKE / NOT REGEXP and the REGEXP_ functions in SQL.
+    #[test]
+    fn regexp_in_sql() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE r (id INT PRIMARY KEY, t VARCHAR(20), b VARCHAR(20) COLLATE utf8mb4_bin)").unwrap();
+        run(&db, "INSERT INTO r VALUES (1, 'Apple', 'Apple'), (2, 'banana', 'banana'), (3, NULL, NULL)").unwrap();
+        let r = |sql: &str| rows(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>();
+        assert_eq!(r("SELECT id FROM r WHERE t REGEXP '^a' ORDER BY id"), vec!["1"]);
+        assert_eq!(r("SELECT id FROM r WHERE b REGEXP '^a' ORDER BY id"), Vec::<String>::new());
+        assert_eq!(r("SELECT id FROM r WHERE t NOT REGEXP '^a' ORDER BY id"), vec!["2"]);
+        assert_eq!(r("SELECT id FROM r WHERE t RLIKE 'an{1}a$' ORDER BY id"), vec!["2"]);
+        assert_eq!(r("SELECT 'abc' REGEXP 'B', 'abc' REGEXP 'B' COLLATE utf8mb4_bin, 1 + 1 REGEXP '2'"), vec!["1,0,1"]);
+        assert_eq!(r("SELECT REGEXP_REPLACE(t, '[aeiou]', '*') FROM r ORDER BY id"), vec!["*ppl*", "b*n*n*", "NULL"]);
+        assert_eq!(r("SELECT REGEXP_SUBSTR('x12y345', '[0-9]+', 1, 2), REGEXP_INSTR('x12y345', '[0-9]+', 1, 2)"), vec!["345,5"]);
+    }
 }

@@ -821,7 +821,7 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("mod", [x, y]) => of(&Expr::Binary("mod".into(), Box::new(x.clone()), Box::new(y.clone()))),
             ("pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "rand", _) => Some(FLOAT),
             ("std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp", _) => Some(FLOAT),
-            ("sign" | "field" | "find_in_set", _) => Some(INT),
+            ("sign" | "field" | "find_in_set" | "regexp_like" | "regexp_instr", _) => Some(INT),
             ("truncate", [x]) => part(x),
             ("truncate", [x, d]) => match (part(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),

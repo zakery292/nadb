@@ -18,6 +18,7 @@ pub mod jsonfn;
 pub mod lexer;
 pub mod parser;
 pub mod query;
+pub mod regexpfn;
 pub mod split;
 pub mod value;
 pub mod views;

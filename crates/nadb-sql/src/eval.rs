@@ -731,6 +731,15 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         Expr::Star => return Err("* is not a value".into()),
         // Text compared under the operands' collation, as `=` and IN
         // (review of 23ef1b7: a utf8mb4_bin column matched folded).
+        // REGEXP: case as the subject's and pattern's collation (mode_of).
+        Expr::Func(name, args) if crate::regexpfn::NAMES.contains(&name.as_str()) => {
+            let mode = mode_all(&args.iter().take(2).collect::<Vec<_>>(), name, ctx)?;
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(ev(a, ctx)?);
+            }
+            crate::regexpfn::call(name, &vals, mode)?
+        }
         Expr::Func(name, args) if name == "field" || name == "find_in_set" => {
             let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
             let mut vals = Vec::with_capacity(args.len());
