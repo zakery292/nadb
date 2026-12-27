@@ -1990,4 +1990,30 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert!(sel("WITH RECURSIVE c(n) AS (SELECT LPAD('a', 6, '.') UNION ALL SELECT CONCAT('b', n) FROM c WHERE n LIKE '.%') SELECT n FROM c").unwrap_err().contains("at row 1"));
         assert_eq!(sel("WITH RECURSIVE c(n) AS (SELECT UPPER(CONCAT('a', NULL, 'bcd')) UNION ALL SELECT SUBSTRING(n, 2) FROM c WHERE LENGTH(n) > 1) SELECT COUNT(*) FROM c").unwrap(), vec!["1"]);
     }
+
+    /// P192: a derived table's or WITH query's column of `x COLLATE c`
+    /// keeps the explicit collation, which decides over a column's.
+    #[test]
+    fn derived_explicit_collation() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE rw (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_bin, g VARCHAR(10) COLLATE utf8mb4_general_ci, flag INT)").unwrap();
+        run(&db, "INSERT INTO rw VALUES (1, 'A', 'a', 0)").unwrap();
+        assert_eq!(r("SELECT b.v = x.v FROM rw b JOIN (SELECT 'a' COLLATE utf8mb4_general_ci AS v) x"), vec!["1"]);
+        assert_eq!(r("SELECT b.v = 'a' COLLATE utf8mb4_general_ci, b.v = b.g FROM rw b"), vec!["1,0"]);
+        assert_eq!(r("SELECT b.v = x.v FROM rw b JOIN (SELECT 'a' AS v) x"), vec!["0"]);
+        assert_eq!(r("WITH x AS (SELECT 'a' COLLATE utf8mb4_general_ci AS v) SELECT b.v = x.v FROM rw b, x"), vec!["1"]);
+        assert_eq!(r("SELECT (SELECT b.v = x.v FROM (SELECT 'a' COLLATE utf8mb4_general_ci v) x) FROM rw b"), vec!["1"]);
+        assert_eq!(run(&db, "UPDATE rw b SET flag = 3 WHERE (SELECT (SELECT b.v = x.v FROM (SELECT 'a' COLLATE utf8mb4_general_ci v) x) FROM (SELECT 1 j) y)").unwrap().affected, 1);
+        assert_eq!(r("SELECT flag FROM rw"), vec!["3"]);
+        // An outer _bin column is still a column's collation, not a COLLATE.
+        assert_eq!(r("SELECT (SELECT (SELECT b.v = 'a') FROM (SELECT 1 j) y) FROM rw b"), vec!["0"]);
+        // Two explicit ones that differ: MySQL's 1267.
+        assert!(rows_err(&db, "SELECT x.v = y.v FROM (SELECT 'a' COLLATE utf8mb4_general_ci AS v) x, (SELECT 'A' COLLATE utf8mb4_bin AS v) y").contains("Illegal mix"));
+    }
+
+    fn rows_err(db: &Mem, sql: &str) -> String {
+        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+        crate::query::select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).map(|_| String::new()).unwrap_or_else(|e| e)
+    }
 }

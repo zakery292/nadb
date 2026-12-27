@@ -28,8 +28,17 @@ pub type ModeFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> Option<TextMode> 
 /// values a subquery takes as literals (query::bind_outer).
 pub type KindFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> Option<crate::value::Kind> + Send + Sync>;
 
+/// Column (qualifier, name): is its collation an explicit one (a derived
+/// table's or WITH query's column made of `x COLLATE c`)? It decides as
+/// a COLLATE does (P192).
+pub type ExplicitFn = std::sync::Arc<dyn Fn(Option<&str>, &str) -> bool + Send + Sync>;
+
+/// The mark, in a held table's comment, of the columns whose collation is
+/// explicit: "<mark>a,b".
+pub const EXPLICIT_COLUMNS: &str = "\u{0}explicit:";
+
 #[derive(Clone, Default)]
-pub struct Modes(pub Option<ModeFn>, pub Option<KindFn>);
+pub struct Modes(pub Option<ModeFn>, pub Option<KindFn>, pub Option<ExplicitFn>);
 
 impl std::fmt::Debug for Modes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,7 +77,12 @@ pub(crate) fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<
 /// outcome (review of cb7b738).
 fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
     // An explicit COLLATE decides; two different ones are an error.
-    let mut named = es.iter().filter_map(|e| if let Expr::Func(n, _) = e { (n == "collate").then(|| expr_mode(e, ctx)).flatten() } else { None });
+    let explicit = |e: &Expr| match e {
+        Expr::Func(n, _) => n == "collate",
+        Expr::Col(q, n) => ctx.modes.2.as_ref().is_some_and(|f| f(q.as_deref(), n)),
+        _ => false,
+    };
+    let mut named = es.iter().filter_map(|e| if explicit(e) { expr_mode(e, ctx) } else { None });
     if let Some(m) = named.next() {
         return match named.find(|x| *x != m) {
             Some(x) => Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", m.describe(), x.describe(), op)),

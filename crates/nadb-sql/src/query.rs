@@ -344,9 +344,16 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
             None => t.iter().find(|(_, d)| d.column(n).is_some()).map(|(_, d)| d.clone()),
         }
     };
+    let t3 = t2.clone();
+    let any_explicit = t2.iter().any(|(_, d)| d.comment.as_deref().is_some_and(|c| c.starts_with(crate::eval::EXPLICIT_COLUMNS)));
     crate::eval::Modes(
         Some(Arc::new(move |q: Option<&str>, n: &str| find(&t, q, n).and_then(|d| mode(&d, n)))),
         Some(Arc::new(move |q: Option<&str>, n: &str| find(&t2, q, n).and_then(|d| d.column(n).map(|c| d.columns[c].kind.clone())))),
+        any_explicit.then(|| -> crate::eval::ExplicitFn {
+            Arc::new(move |q: Option<&str>, n: &str| {
+                find(&t3, q, n).is_some_and(|d| d.comment.as_deref().and_then(|c| c.strip_prefix(crate::eval::EXPLICIT_COLUMNS)).is_some_and(|l| l.split(',').any(|x| x.eq_ignore_ascii_case(n))))
+            })
+        }),
     )
 }
 
@@ -2691,6 +2698,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
                 crate::eval::Modes(
                     Some(std::sync::Arc::new(move |q: Option<&str>, n: &str| base.as_ref().and_then(|f| f(q, n)).or_else(|| fm.get(&key(q, n)).and_then(|x| x.0)))),
                     Some(std::sync::Arc::new(move |q: Option<&str>, n: &str| base_k.as_ref().and_then(|f| f(q, n)).or_else(|| fk.get(&key(q, n)).and_then(|x| x.1.clone())))),
+                    near_modes.2.clone(),
                 )
             }
         };
@@ -2949,7 +2957,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
                 _ => None,
             };
             let lit = match named {
-                Some(c) => Expr::Func("collate".into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into()))]),
+                // (A column's collation, not an explicit COLLATE: P192.)
+                Some(c) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into()))]),
                 None => value_lit(&v),
             };
             // Its type too: a date stays a date (+ 0, comparisons), an ENUM
@@ -3457,6 +3466,23 @@ impl Derived<'_> {
     }
 }
 
+impl Derived<'_> {
+    /// The held table's columns whose collation the query gives explicitly
+    /// (`x COLLATE c` as the item), as MySQL's derived columns keep it
+    /// (P192: b.v = x.v with x.v 'a' COLLATE utf8mb4_general_ci compared
+    /// under b.v's _bin).
+    fn mark_explicit(&mut self, name: &str, sub: &Select, names: &[String]) {
+        let explicit: Vec<&str> = sub.items.iter().zip(names).filter(|(i, _)| matches!(i, SelItem::Expr(Expr::Func(f, _), _) if f == "collate")).map(|(_, n)| n.as_str()).collect();
+        if explicit.is_empty() {
+            return;
+        }
+        let key = format!("{}.{}", DERIVED_DB, name);
+        if let Some(d) = self.cat.tables.get_mut(&key) {
+            Arc::make_mut(d).comment = Some(format!("{}{}", crate::eval::EXPLICIT_COLUMNS, explicit.join(",")));
+        }
+    }
+}
+
 fn derived_key(k: &[u8]) -> bool {
     k.len() >= 4 && (DERIVED_BASE..DERIVED_END).contains(&u32::from_be_bytes([k[0], k[1], k[2], k[3]]))
 }
@@ -3553,6 +3579,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             let block = explain::derived(t);
             t.cols = None;
             ov.hold(&t.name, held.0.clone(), held.1.iter());
+            ov.mark_explicit(&t.name, &sub, &held.0.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
             explain::holds(&ov.cat, &t.name, block);
             t.db = Some(DERIVED_DB.to_string());
             continue;
@@ -3590,7 +3617,9 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         }
         // (Each row is let go as it is held: never both in full.)
         ov._charges.extend(rs.charge);
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         ov.hold(&t.name, columns, rs.rows.into_iter());
+        ov.mark_explicit(&t.name, &sub, &names);
         explain::holds(&ov.cat, &t.name, block);
         t.db = Some(DERIVED_DB.to_string());
     }
