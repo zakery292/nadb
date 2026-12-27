@@ -157,8 +157,9 @@ pub fn swap(dir: &Path) -> io::Result<()> {
         disk::rename(&live, &old)?;
     }
     disk::rename(&incoming_dir(dir), &live)?;
-    let _ = disk::remove_file(&live.join("SNAPSHOT"));
     disk::sync_dir(dir)?;
+    // (Not before: without it the copy would be thrown away on a start.)
+    let _ = disk::remove_file(&live.join("SNAPSHOT"));
     // Deleting a big store takes a while: not on the caller's thread.
     // (Start-up removes what is left.)
     if old.exists() {
@@ -169,11 +170,17 @@ pub fn swap(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Throw a copy away.
+/// Throw a copy away. The marker first: a power cut may leave any part of
+/// it, and with the marker, once the log base reaches its index, a start
+/// would put what is left in the store's place.
 pub fn drop_copy(dir: &Path) -> io::Result<()> {
     let inc = incoming_dir(dir);
     if !inc.exists() {
         return Ok(());
+    }
+    if marker_path(dir).exists() {
+        disk::remove_file(&marker_path(dir))?;
+        disk::sync_dir(&inc)?;
     }
     disk::remove_dir_all(&inc)
 }

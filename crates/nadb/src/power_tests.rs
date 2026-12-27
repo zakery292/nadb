@@ -261,13 +261,11 @@ fn run(name: &str, found: &[u64], n: u64, test: impl Fn(u64, &Path) -> Result<()
 }
 
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn power_cut_log() {
     run("log", &[0, 3, 65, 1, 6], 300, |seed, dir| log_seed(seed, dir, false));
 }
 
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn disk_errors_log() {
     run("log-errors", &[], 200, |seed, dir| log_seed(seed, dir, true));
 }
@@ -974,9 +972,8 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
 }
 
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn power_cut_install() {
-    run("install", &[1], 30, install_seed);
+    run("install", &[1, 0, 25], 30, install_seed);
 }
 
 fn group_seed(seed: u64, dir: &Path, all_at_once: bool) -> Res {
@@ -996,14 +993,12 @@ fn group_seed(seed: u64, dir: &Path, all_at_once: bool) -> Res {
 
 /// One node at a time loses its power: nothing confirmed is lost, whatever the level.
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn power_cut_one_node() {
     run("one", &[], 60, |seed, dir| group_seed(seed, dir, false));
 }
 
 /// All at once: `instant` writes stay, others may be lost from the end only.
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn power_cut_all_nodes() {
     run("all", &[5, 112], 60, |seed, dir| group_seed(seed, dir, true));
 }

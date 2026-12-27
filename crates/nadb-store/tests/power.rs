@@ -233,13 +233,11 @@ fn run(name: &str, found: &[u64], n: u64, errors: bool) {
 }
 
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn power_cut_store() {
     run("store", &[0, 71, 2], 200, false);
 }
 
 #[test]
-#[ignore = "fails until the fixes that follow"]
 fn disk_errors_store() {
     run("store-errors", &[], 150, true);
 }
