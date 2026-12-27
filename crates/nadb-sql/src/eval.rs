@@ -58,13 +58,10 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
             None => Ok(Some(m)),
         };
     }
-    let f = |q: Option<&str>, n: &str| ctx.modes.0.as_ref().and_then(|f| f(q, n));
+    let f = mode_by(ctx);
     let mut got: Option<TextMode> = None;
     for e in es {
-        if let Some(m) = match e {
-            Expr::Col(q, n) => f(q.as_deref(), n),
-            _ => None,
-        } {
+        if let Some(m) = column_mode(e, &f) {
             {
                 match got {
                     // A binary collation decides over another.
@@ -80,19 +77,49 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
     Ok(got.or_else(|| es.iter().find(|e| json_text(e)).and_then(|e| expr_mode(e, ctx))))
 }
 
-/// The collation an expression compares under: a column's own; None for
-/// anything else (literals, functions), which compare folded as before.
-pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
-    match (e, &ctx.modes.0) {
-        (Expr::Func(n, a), _) if n == "collate" => match a.get(1) {
+fn mode_by(ctx: &Ctx) -> impl Fn(Option<&str>, &str) -> Option<TextMode> + '_ {
+    |q, n| ctx.modes.0.as_ref().and_then(|f| f(q, n))
+}
+
+/// Functions whose text is made of their arguments', and keeps the
+/// collation of the columns among them.
+pub(crate) const OF_ARGS: &[&str] = &[
+    "concat", "concat_ws", "upper", "lower", "ucase", "lcase", "trim", "ltrim", "rtrim", "substring", "substr", "mid", "substring_index", "left", "right", "replace", "insert", "lpad", "rpad", "repeat", "reverse", "coalesce",
+    "ifnull", "greatest", "least", "min", "max", "any_value", "group_concat",
+];
+
+/// The collation of the columns a text is made of, a binary one before
+/// another (UPPER(name), COALESCE(name, '-')).
+fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> Option<TextMode> {
+    let of = |es: &mut dyn Iterator<Item = &Expr>| {
+        let mut got = None;
+        for m in es.filter_map(|e| column_mode(e, f)) {
+            if matches!(m, TextMode::Exact { .. }) {
+                return Some(m);
+            }
+            got = got.or(Some(m));
+        }
+        got
+    };
+    match e {
+        Expr::Col(q, n) => f(q.as_deref(), n),
+        Expr::Func(n, a) if n == "collate" => match a.get(1) {
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
             _ => None,
         },
-        // (utf8mb4_0900_bin; the other JSON functions give utf8mb4_bin.)
-        _ if json_text(e) => Some(TextMode::Exact { pad: !matches!(e, Expr::Func(n, _) if n == "json_value") }),
-        (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
+        Expr::Func(n, a) if n == "nullif" => of(&mut a.iter().take(1)),
+        Expr::Func(n, a) if n == "if" => of(&mut a.iter().skip(1)),
+        Expr::Func(n, a) if OF_ARGS.contains(&n.as_str()) => of(&mut a.iter()),
+        Expr::Case { arms, otherwise, .. } => of(&mut arms.iter().map(|(_, v)| v).chain(otherwise.as_deref())),
         _ => None,
     }
+}
+
+/// The collation an expression compares under: that of the columns it is
+/// made of; None for anything else (literals), which compares folded.
+pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
+    // (utf8mb4_0900_bin; the other JSON functions give utf8mb4_bin.)
+    column_mode(e, &mode_by(ctx)).or_else(|| json_text(e).then(|| TextMode::Exact { pad: !matches!(e, Expr::Func(n, _) if n == "json_value") }))
 }
 
 /// Does it compare exactly whatever column it meets (a _bin collation)?
@@ -138,6 +165,10 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
     let Some(mode) = mode else { return compare(a, b) };
     if a.is_null() || b.is_null() || is_numeric(a) || is_numeric(b) {
         return compare(a, b);
+    }
+    if let (TextMode::Exact { pad }, Value::Text(x), Value::Text(y)) = (mode, a, b) {
+        let t = |s: &'_ str| if pad { s.trim_end_matches(' ').len() } else { s.len() };
+        return Some(x[..t(x)].cmp(&y[..t(y)]));
     }
     let (x, y) = (a.to_text()?, b.to_text()?);
     let pad = |s: &str, p: bool| if p { s.trim_end_matches(' ').to_string() } else { s.to_string() };

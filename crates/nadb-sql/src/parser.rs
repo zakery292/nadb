@@ -29,6 +29,8 @@ pub struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
     p: usize,
+    /// A window function was read (its windows are named at the end).
+    windows: bool,
     /// Brackets, subqueries and prefix operators open around this point.
     depth: usize,
     /// Height of the tallest expression finished since the enclosing one
@@ -64,7 +66,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, depth: 0, height: 0 })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0 })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -403,8 +405,177 @@ impl<'a> Parser<'a> {
         Ok((self.select_one()?, false))
     }
 
+    /// A function read up to its closing bracket, and the OVER after it.
+    fn windowed(&mut self, name: String, args: Vec<Expr>) -> R<Expr> {
+        use crate::query::window::{ALSO, ONLY, OVER, SPEC};
+        let only = ONLY.contains(&name.as_str());
+        if !self.is_kw("OVER") || !(only || ALSO.contains(&name.as_str()) || name == "group_concat") {
+            return if only { self.err(format!("{} needs an OVER clause", name)) } else { Ok(Expr::Func(name, args)) };
+        }
+        if name == "group_concat" {
+            return self.err("group_concat as window function is not supported yet");
+        }
+        if matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT") {
+            return self.err("<window function>(DISTINCT ..) is not supported yet");
+        }
+        let whole = |e: Option<&Expr>| e.is_none_or(|e| matches!(e, Expr::Lit(Lit::Num(n)) if n.bytes().all(|b| b.is_ascii_digit())));
+        let right = match name.as_str() {
+            "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => args.is_empty(),
+            "lag" | "lead" => (1..=3).contains(&args.len()) && whole(args.get(1)),
+            "nth_value" | "json_objectagg" => args.len() == 2,
+            _ => args.len() == 1,
+        };
+        if !right {
+            return self.err(format!("wrong arguments of {}", name));
+        }
+        self.bump();
+        if matches!(name.as_str(), "lag" | "lead" | "first_value" | "last_value" | "nth_value") {
+            if name == "nth_value" && self.eat_kw("FROM") {
+                self.expect_kw("FIRST")?;
+            }
+            if self.eat_kw("RESPECT") {
+                self.expect_kw("NULLS")?;
+            }
+        }
+        let spec = if self.eat_sym("(") {
+            self.window_spec()?
+        } else {
+            let n = self.ident()?;
+            Expr::Func(SPEC.into(), vec![Expr::Lit(Lit::Str(n))])
+        };
+        self.windows = true;
+        Ok(Expr::Func(OVER.into(), vec![Expr::Func(name, args), spec]))
+    }
+
+    /// `[name] [PARTITION BY ...] [ORDER BY ...] [frame] )`.
+    fn window_spec(&mut self) -> R<Expr> {
+        use crate::query::window::{FRAME, ORDER, PART, SPEC};
+        const NOT_NAMES: [&str; 5] = ["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"];
+        let null = || Expr::Lit(Lit::Null);
+        let base = match self.peek() {
+            Tok::Word(w) if !NOT_NAMES.iter().any(|n| w.eq_ignore_ascii_case(n)) => Expr::Lit(Lit::Str(self.ident()?)),
+            Tok::Quoted(_) => Expr::Lit(Lit::Str(self.ident()?)),
+            _ => null(),
+        };
+        let mut part = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                part.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let order = self.order_by()?.into_iter().flat_map(|(e, d)| [e, Expr::Lit(Lit::Bool(d))]).collect();
+        if self.is_kw("GROUPS") {
+            return self.err("GROUPS is not supported yet");
+        }
+        let mut frame = null();
+        if let Some(unit) = ["ROWS", "RANGE"].into_iter().find(|k| self.eat_kw(k)) {
+            let between = self.eat_kw("BETWEEN");
+            let (a, an) = self.frame_bound()?;
+            if a == "last" {
+                return self.err("frame start cannot be UNBOUNDED FOLLOWING.");
+            }
+            let (b, bn) = if between {
+                self.expect_kw("AND")?;
+                self.frame_bound()?
+            } else if a == "after" {
+                return self.err("a frame that starts with FOLLOWING needs an end");
+            } else {
+                ("current", null())
+            };
+            if b == "first" {
+                return self.err("Window '<unnamed window>': frame end cannot be UNBOUNDED PRECEDING.");
+            }
+            if (a == "current" && b == "before") || (a == "after" && matches!(b, "current" | "before")) {
+                return self.err("Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type");
+            }
+            if self.is_kw("EXCLUDE") {
+                return self.err("EXCLUDE in a window frame is not supported yet");
+            }
+            let word = |w: &str| Expr::Lit(Lit::Str(w.into()));
+            frame = Expr::Func(FRAME.into(), vec![word(&unit.to_ascii_lowercase()), word(a), an, word(b), bn]);
+        }
+        self.expect_sym(")")?;
+        Ok(Expr::Func(SPEC.into(), vec![base, Expr::Func(PART.into(), part), Expr::Func(ORDER.into(), order), frame]))
+    }
+
+    fn frame_bound(&mut self) -> R<(&'static str, Expr)> {
+        let null = Expr::Lit(Lit::Null);
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(("first", null));
+            }
+            self.expect_kw("FOLLOWING")?;
+            return Ok(("last", null));
+        }
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(("current", null));
+        }
+        if matches!(self.peek(), Tok::Sym("-")) {
+            return self.err("a window frame takes no negative number");
+        }
+        let n = self.expr()?;
+        if self.eat_kw("PRECEDING") {
+            return Ok(("before", n));
+        }
+        self.expect_kw("FOLLOWING")?;
+        Ok(("after", n))
+    }
+
+    /// `WINDOW name AS (spec), ...`.
+    fn window_clause(&mut self) -> R<Vec<(String, Expr)>> {
+        let mut named: Vec<(String, Expr)> = Vec::new();
+        if self.eat_kw("WINDOW") {
+            loop {
+                let n = self.ident()?;
+                self.expect_kw("AS")?;
+                self.expect_sym("(")?;
+                if named.iter().any(|x| x.0.eq_ignore_ascii_case(&n)) {
+                    return self.err(format!("Window '{}' is defined twice.", n));
+                }
+                let spec = self.window_spec()?;
+                named.push((n, spec));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        Ok(named)
+    }
+
+    /// Put the definitions of the named windows where their names stand.
+    fn name_windows(&self, sel: &mut Select, named: &[(String, Expr)]) -> R<()> {
+        let bad = std::cell::RefCell::new(None);
+        let put = |e: &Expr| {
+            crate::query::map_funcs(e, &|n, a| {
+                if n != crate::query::window::OVER {
+                    return None;
+                }
+                let spec = full_window(&a[1], named, 0).unwrap_or_else(|m| {
+                    bad.borrow_mut().get_or_insert(m);
+                    a[1].clone()
+                });
+                Some(Expr::Func(n.into(), vec![a[0].clone(), spec]))
+            })
+        };
+        for i in sel.items.iter_mut() {
+            if let SelItem::Expr(e, _) = i {
+                *e = put(e);
+            }
+        }
+        for (e, _) in sel.order_by.iter_mut() {
+            *e = put(e);
+        }
+        bad.into_inner().map_or(Ok(()), |m| self.err(m))
+    }
+
     fn select_one(&mut self) -> R<Select> {
         self.expect_kw("SELECT")?;
+        let outer = std::mem::take(&mut self.windows);
         let mut distinct = false;
         loop {
             if self.eat_kw("DISTINCT") || self.eat_kw("DISTINCTROW") {
@@ -431,7 +602,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 items.push(SelItem::Wild(Some(t)));
             } else {
+                let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
+                // (Titled as written.)
+                let raw = self.windows.then(|| self.src[from..self.toks[self.p - 1].end].to_string());
+                self.windows |= before;
                 let alias = if self.eat_kw("AS") {
                     Some(match self.bump() {
                         Tok::Word(a) | Tok::Quoted(a) | Tok::Str(a) => a,
@@ -450,7 +625,7 @@ impl<'a> Parser<'a> {
                         _ => None,
                     }
                 };
-                items.push(SelItem::Expr(e, alias));
+                items.push(SelItem::Expr(e, alias.or(raw)));
             }
             if !self.eat_sym(",") {
                 break;
@@ -489,7 +664,11 @@ impl<'a> Parser<'a> {
         if self.eat_kw("HAVING") {
             sel.having = Some(self.expr()?);
         }
+        let named = self.window_clause()?;
         sel.order_by = self.order_by()?;
+        if std::mem::replace(&mut self.windows, outer) {
+            self.name_windows(&mut sel, &named)?;
+        }
         (sel.limit, sel.offset) = self.limit()?;
         // Locking reads: the statement is answered from a consistent state.
         if self.eat_kw("FOR") {
@@ -1800,7 +1979,7 @@ impl<'a> Parser<'a> {
                             args.extend(iv);
                         }
                     }
-                    return Ok(Expr::Func(name, args));
+                    return self.windowed(name, args);
                 }
                 self.column_ref()
             }
@@ -1950,6 +2129,33 @@ UNLOCK TABLES;";
         assert_eq!(op, "or");
         assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
     }
+}
+
+/// A window's definition with that of the window it names put in.
+fn full_window(spec: &Expr, named: &[(String, Expr)], depth: usize) -> Result<Expr, String> {
+    let Expr::Func(f, own) = spec else { return Err("not a window".into()) };
+    let Some(Expr::Lit(Lit::Str(name))) = own.first() else { return Ok(spec.clone()) };
+    let Some((_, base)) = named.iter().find(|n| n.0.eq_ignore_ascii_case(name)) else { return Err(format!("Window name '{}' is not defined.", name)) };
+    if depth > named.len() {
+        return Err("There is a circularity in the window dependency graph.".into());
+    }
+    let base = full_window(base, named, depth + 1)?;
+    let Expr::Func(_, b) = &base else { return Err("not a window".into()) };
+    if own.len() == 1 {
+        return Ok(base);
+    }
+    let empty = |e: &Expr| matches!(e, Expr::Func(_, a) if a.is_empty());
+    if !empty(&own[1]) {
+        return Err("A window which depends on another cannot define partitioning.".into());
+    }
+    if !empty(&own[2]) && !empty(&b[2]) {
+        return Err(format!("Window '<unnamed window>' cannot inherit '{}' since both contain an ORDER BY clause.", name));
+    }
+    if b[3] != Expr::Lit(Lit::Null) {
+        return Err(format!("Window '{}' has a frame definition, so cannot be referenced by another window.", name));
+    }
+    let order = if empty(&own[2]) { b[2].clone() } else { own[2].clone() };
+    Ok(Expr::Func(f.clone(), vec![Expr::Lit(Lit::Null), b[1].clone(), order, own[3].clone()]))
 }
 
 /// Words that end a select item or table name: never taken as a bare alias.

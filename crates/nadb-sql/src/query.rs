@@ -23,6 +23,9 @@ use crate::eval::{arith, compare, eval, lit_value, Ctx};
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, show, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
+#[path = "window.rs"]
+pub(crate) mod window;
+
 /// One column of a result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
@@ -35,11 +38,13 @@ pub struct Column {
     /// Its type when it is a table column.
     pub kind: Option<Kind>,
     pub nullable: bool,
+    /// The collation of a computed text.
+    pub mode: Option<TextMode>,
 }
 
 impl Column {
     fn computed(name: String) -> Column {
-        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true }
+        Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None }
     }
 }
 
@@ -393,27 +398,22 @@ fn has_agg(e: &Expr) -> bool {
 
 /// Replace aggregate calls by references to computed slots.
 fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
-    if is_agg(e) {
-        aggs.push(e.clone());
-        return Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string());
-    }
-    let r = |x: &Expr, aggs: &mut Vec<Expr>| Box::new(lift_aggs(x, aggs));
-    match e {
-        Expr::Unary(o, a) => Expr::Unary(o, r(a, aggs)),
-        Expr::Binary(o, a, b) => Expr::Binary(o.clone(), r(a, aggs), r(b, aggs)),
-        Expr::Func(n, args) => Expr::Func(n.clone(), args.iter().map(|a| lift_aggs(a, aggs)).collect()),
-        Expr::In { e, list, not } => Expr::In { e: r(e, aggs), list: list.iter().map(|a| lift_aggs(a, aggs)).collect(), not: *not },
-        Expr::Between { e, lo, hi, not } => Expr::Between { e: r(e, aggs), lo: r(lo, aggs), hi: r(hi, aggs), not: *not },
-        Expr::Like { e, pat, not } => Expr::Like { e: r(e, aggs), pat: r(pat, aggs), not: *not },
-        Expr::Is { e, what, not } => Expr::Is { e: r(e, aggs), what: what.clone(), not: *not },
-        Expr::Case { operand, arms, otherwise } => Expr::Case {
-            operand: operand.as_ref().map(|o| r(o, aggs)),
-            arms: arms.iter().map(|(a, b)| (lift_aggs(a, aggs), lift_aggs(b, aggs))).collect(),
-            otherwise: otherwise.as_ref().map(|o| r(o, aggs)),
-        },
-        Expr::Cast { e, ty } => Expr::Cast { e: r(e, aggs), ty: ty.clone() },
-        Expr::Json { e, path, unquote } => Expr::Json { e: r(e, aggs), path: path.clone(), unquote: *unquote },
-        other => other.clone(),
+    window::replace(e, &mut |x| {
+        is_agg(x).then(|| {
+            aggs.push(x.clone());
+            Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string())
+        })
+    })
+}
+
+/// What a sort compares for `x`: times as times, not as their texts, and
+/// ENUM and SET by number.
+fn sort_form(x: &Expr, sources: &Sources) -> Expr {
+    match date_kind(x, sources) {
+        Some(Kind::Time { .. }) => time_us(x.clone()),
+        _ if members_of(x, sources).is_some() => by_number(x, sources),
+        _ if matches!(x, Expr::Col(..)) && is_json(x, sources) => Expr::Func(jsonfn::AS_JSON.into(), vec![x.clone()]),
+        _ => x.clone(),
     }
 }
 
@@ -699,6 +699,27 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
 }
 
+/// The size of an integer that is unsigned.
+fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
+    let all = |es: &[&Expr]| es.iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| unsigned_bits(e, sources)).collect::<Option<Vec<_>>>()?.into_iter().max();
+    match e {
+        Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
+            Some(Kind::Int { bits, unsigned: true }) => Some(*bits),
+            _ => None,
+        },
+        Expr::Cast { ty, .. } => matches!(crate::eval::cast_kind(ty), Some(Kind::Int { unsigned: true, .. })).then_some(64),
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "+" | "-" | "*") => unsigned_bits(a, sources).or(unsigned_bits(b, sources)).map(|_| 64),
+        Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
+        Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
+            ("if", [_, x, y]) => all(&[x, y]),
+            ("min" | "max" | "any_value" | "nullif" | "abs", [x, ..]) => unsigned_bits(x, sources),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The type of a number as MySQL works it out from its parts: how many
 /// digits a decimal has does not depend on the values. None for what is not
 /// known to be a number.
@@ -715,7 +736,12 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             return Some(FLOAT);
         }
         let s = ks.iter().map(scale).max()?;
-        Some(if ks.iter().any(|k| matches!(k, Kind::Dec { .. })) { dec(s) } else { INT })
+        if ks.iter().any(|k| matches!(k, Kind::Dec { .. })) {
+            return Some(dec(s));
+        }
+        // (No integer holds a BIGINT UNSIGNED and a signed one.)
+        let signs: Vec<_> = es.iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| unsigned_bits(e, sources)).collect();
+        Some(if signs.contains(&Some(64)) && signs.contains(&None) { dec(0) } else { INT })
     };
     // In arithmetic a text is a float.
     let part = |e: &Expr| match e {
@@ -806,6 +832,35 @@ fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
 }
 
+/// One of several values, a text among them: then all are texts
+/// (COALESCE(name, 0)).
+fn or_text(e: &Expr, sources: &Sources) -> bool {
+    let any = |mut es: &mut dyn Iterator<Item = &Expr>| Iterator::any(&mut es, |x| is_text(x, sources));
+    match e {
+        Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull") => any(&mut a.iter()),
+        Expr::Func(n, a) if n == "if" => any(&mut a.iter().skip(1)),
+        Expr::Case { arms, otherwise, .. } => any(&mut arms.iter().map(|(_, v)| v).chain(otherwise.as_deref())),
+        _ => false,
+    }
+}
+
+/// Is it certainly a text (or a date, which is shown as one)?
+fn is_text(e: &Expr, sources: &Sources) -> bool {
+    match e {
+        Expr::Lit(Lit::Str(_)) => true,
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { .. } | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. })),
+        Expr::Func(n, a) if matches!(n.as_str(), "min" | "max" | "any_value" | "nullif") => a.first().is_some_and(|x| is_text(x, sources)),
+        Expr::Func(n, a) if !matches!(n.as_str(), "greatest" | "least") && crate::eval::OF_ARGS.contains(&n.as_str()) && !matches!(n.as_str(), "coalesce" | "ifnull") => !a.is_empty(),
+        e => or_text(e, sources) || date_kind(e, sources).is_some(),
+    }
+}
+
+fn as_text(v: &mut Value) {
+    if matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_)) {
+        *v = v.to_text().map_or(Value::Null, Value::Text);
+    }
+}
+
 /// A computed decimal with the digits of its type: a quotient is worked out
 /// with more, COALESCE(price, 0) with fewer. (What IF, CASE and ROUND give
 /// keeps its own, as in MySQL.)
@@ -818,7 +873,9 @@ fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
             Value::UInt(u) => (i128::from(*u), 0),
             _ => return,
         };
-        if s > *scale {
+        if s == *scale {
+            *v = Value::Dec(x, s);
+        } else if s > *scale {
             *v = Value::Dec(crate::value::rescale(x, s, *scale), *scale);
         } else if let (true, Some(x)) = (pad && s < *scale, 10i128.checked_pow(u32::from(*scale - s)).and_then(|m| x.checked_mul(m))) {
             // (Where 38 digits do not hold them, fewer are shown.)
@@ -2083,6 +2140,8 @@ struct Grouping<'a> {
     by: &'a [Expr],
     modes: &'a [Option<TextMode>],
     aggs: &'a [Expr],
+    /// The collation MIN and MAX compare under.
+    agg_modes: Vec<Option<TextMode>>,
     /// With one table: the column a key or an aggregate's only argument is,
     /// read without looking its name up on every row.
     by_col: Vec<Option<usize>>,
@@ -2090,7 +2149,7 @@ struct Grouping<'a> {
 }
 
 impl<'a> Grouping<'a> {
-    fn new(by: &'a [Expr], modes: &'a [Option<TextMode>], aggs: &'a [Expr], sources: &Sources) -> Grouping<'a> {
+    fn new(by: &'a [Expr], modes: &'a [Option<TextMode>], aggs: &'a [Expr], sources: &Sources, ctx: &Ctx) -> Grouping<'a> {
         let col = |e: &Expr| match e {
             Expr::Col(q, n) if sources.len() == 1 && !n.starts_with('@') => locate(sources, q.as_deref(), n).map(|(_, c)| c),
             _ => None,
@@ -2099,11 +2158,12 @@ impl<'a> Grouping<'a> {
             Expr::Func(f, args) if f != "group_concat" && !f.starts_with("json_") && args.len() == 1 => col(&args[0]),
             _ => None,
         };
-        Grouping { by, modes, aggs, by_col: by.iter().map(col).collect(), agg_col: aggs.iter().map(arg).collect() }
+        let mode = |e: &Expr| if matches!(e, Expr::Func(f, _) if f == "min" || f == "max") { crate::eval::expr_mode(e, ctx) } else { None };
+        Grouping { by, modes, aggs, agg_modes: aggs.iter().map(mode).collect(), by_col: by.iter().map(col).collect(), agg_col: aggs.iter().map(arg).collect() }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
-        self.aggs.iter().map(AggState::new).collect()
+        self.aggs.iter().zip(&self.agg_modes).map(|(e, m)| AggState::new(e, *m)).collect()
     }
 
     /// Its parts can be computed apart and put together: no value depends on
@@ -2649,7 +2709,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         } else {
             (sel, cat, rd)
         };
-        let (mut bound, correlated) = bind_outer(sel, cat, s, outer)?;
+        let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &ctx.modes)?;
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
         }
@@ -2680,7 +2740,7 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
 
 /// `sel` with every column its own tables do not have replaced by the outer
 /// row's value; true if any was (a correlated subquery).
-fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Result<(Select, bool), String> {
+fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes) -> Result<(Select, bool), String> {
     let inner = match &sel.from {
         Some(f) => resolve_sources(f, &sel.joins, cat, s)?,
         None => Sources::default(),
@@ -2694,7 +2754,15 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             }
             let v = outer(q, n)?;
             correlated = true;
-            Some(value_lit(&v))
+            // (A binary collation decides inside too.)
+            let named = match (&v, modes.0.as_ref().and_then(|f| f(q, n))) {
+                (Value::Text(_), Some(TextMode::Exact { pad })) => Some(if pad { "utf8mb4_bin" } else { "utf8mb4_0900_bin" }),
+                _ => None,
+            };
+            Some(match named {
+                Some(c) => Expr::Func("collate".into(), vec![value_lit(&v), Expr::Lit(Lit::Str(c.into()))]),
+                None => value_lit(&v),
+            })
         })
     };
     let mut b = sel.clone();
@@ -2712,7 +2780,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
     b.order_by = b.order_by.iter().map(|(e, d)| (fix(e), *d)).collect();
     // Union members bind against their own tables.
     for (_, m) in b.union.iter_mut() {
-        let (mb, c) = bind_outer(m, cat, s, outer)?;
+        let (mb, c) = bind_outer(m, cat, s, outer, modes)?;
         *m = mb;
         correlated |= c;
     }
@@ -2868,9 +2936,15 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         if r.columns.len() != n {
             return Err("The used SELECT statements have a different number of columns".into());
         }
-        for (c, o) in columns.iter_mut().zip(&r.columns) {
+        for (i, (c, o)) in columns.iter_mut().zip(&r.columns).enumerate() {
+            c.mode = match (text_mode(c), text_mode(o)) {
+                (_, b @ Some(TextMode::Exact { .. })) => b,
+                (a, b) => a.or(b),
+            };
             if c.kind != o.kind {
-                c.kind = None;
+                // (A computed integer has no kind.)
+                let int = |rows: &[Vec<Value>]| rows.iter().any(|r| !r[i].is_null()).then(|| rows.iter().all(|r| matches!(r[i], Value::Int(_) | Value::Null))).unwrap_or(false).then_some(Kind::Int { bits: 64, unsigned: false });
+                c.kind = with_signs(&c.kind.take().or_else(|| int(&rows)), &o.kind.clone().or_else(|| int(&r.rows)));
             }
             c.nullable |= o.nullable;
         }
@@ -2878,18 +2952,34 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         rows.extend(r.rows);
         if !all {
             let mut seen = std::collections::HashSet::new();
-            rows.retain(|r| seen.insert(row_encode(&r.iter().map(union_norm).collect::<Vec<_>>())));
+            let modes: Vec<_> = columns.iter().map(text_mode).collect();
+            rows.retain(|r| seen.insert(distinct_key_in(r, &modes)));
+        }
+    }
+    for (i, c) in columns.iter().enumerate() {
+        if let Some(k @ Kind::Dec { scale: 0, .. }) = &c.kind {
+            rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &Expr::Star));
+        }
+        // (A number next to a text is one.)
+        if c.kind.is_none() && rows.iter().any(|r| matches!(r[i], Value::Text(_))) {
+            rows.iter_mut().for_each(|r| as_text(&mut r[i]));
         }
     }
     Ok(ResultSet { columns, rows, charge: Some(charge) })
 }
 
-/// Equal numbers compare equal whatever their sign type (for DISTINCT).
-fn union_norm(v: &Value) -> Value {
-    match v {
-        Value::UInt(u) if *u <= i64::MAX as u64 => Value::Int(*u as i64),
-        o => o.clone(),
+fn text_mode(c: &Column) -> Option<TextMode> {
+    match &c.kind {
+        Some(Kind::Text { mode, .. }) => Some(*mode),
+        _ => c.mode,
     }
+}
+
+/// BIGINT UNSIGNED next to a signed integer: a decimal holds both.
+fn with_signs(a: &Option<Kind>, b: &Option<Kind>) -> Option<Kind> {
+    let big = |k: &Option<Kind>| matches!(k, Some(Kind::Int { bits: 64, unsigned: true }));
+    let signed = |k: &Option<Kind>| matches!(k, Some(Kind::Int { unsigned: false, .. }));
+    (big(a) && signed(b) || signed(a) && big(b)).then_some(Kind::Dec { precision: 20, scale: 0, unsigned: false })
 }
 
 // ---------- derived tables ----------
@@ -2913,6 +3003,27 @@ struct Derived<'a> {
     base: &'a dyn Reader,
     /// The results' bytes stay charged to the node's pool while held.
     _charges: Vec<Arc<Charge>>,
+}
+
+impl Derived<'_> {
+    /// Hold a result as the table `name`.
+    fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
+        let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
+        let name = format!("{}.{}", DERIVED_DB, name);
+        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: 0, comment: None, auto_increment_start: None };
+        for (ri, r) in rows.enumerate() {
+            let mut r = std::borrow::Cow::Borrowed(r.borrow());
+            for (c, col) in def.columns.iter().enumerate() {
+                if matches!(col.kind, Kind::Text { .. }) && !matches!(r[c], Value::Text(_) | Value::Null) {
+                    as_text(&mut r.to_mut()[c]);
+                }
+            }
+            let mut k = prefix(id, 0);
+            k.extend_from_slice(&(ri as u64).to_be_bytes());
+            self.rows.insert(k, row_encode(&r));
+        }
+        self.cat.tables.insert(name, Arc::new(def));
+    }
 }
 
 fn derived_key(k: &[u8]) -> bool {
@@ -2981,14 +3092,13 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             }
             seen.push(l);
         }
-        let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let columns = rs
             .columns
             .iter()
             .enumerate()
             .map(|(ci, c)| ColDef {
                 name: c.name.clone(),
-                kind: c.kind.clone().unwrap_or_else(|| guess_kind(rs.rows.iter().map(|r| &r[ci]))),
+                kind: c.kind.clone().unwrap_or_else(|| guess_kind(rs.rows.iter().map(|r| &r[ci]), c.mode)),
                 nullable: true,
                 default: None,
                 generated: None,
@@ -2996,14 +3106,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
                 auto_increment: false,
             })
             .collect();
-        let name = format!("{}.{}", DERIVED_DB, t.name);
-        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: 0, comment: None, auto_increment_start: None };
-        for (ri, r) in rs.rows.iter().enumerate() {
-            let mut k = prefix(id, 0);
-            k.extend_from_slice(&(ri as u64).to_be_bytes());
-            ov.rows.insert(k, row_encode(r));
-        }
-        ov.cat.tables.insert(name, Arc::new(def));
+        ov.hold(&t.name, columns, rs.rows.iter());
         if let Some(c) = rs.charge.clone() {
             ov._charges.push(c);
         }
@@ -3013,9 +3116,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
 }
 
 /// A column type for a computed derived-table column, from its values.
-fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>) -> Kind {
-    let text = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None };
-    match vals.into_iter().find(|v| !v.is_null()) {
+fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>) -> Kind {
+    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None };
+    let mut vals = vals.into_iter().filter(|v| !v.is_null());
+    let first = vals.next();
+    // (Numbers and texts together are held as texts.)
+    match first.filter(|f| !matches!(f, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_)) || !vals.any(|v| matches!(v, Value::Text(_)))) {
         Some(Value::Int(_)) => Kind::Int { bits: 64, unsigned: false },
         Some(Value::UInt(_)) => Kind::Int { bits: 64, unsigned: true },
         Some(Value::Dec(_, sc)) => Kind::Dec { precision: 38, scale: *sc, unsigned: false },
@@ -3099,6 +3205,9 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 }
 
 fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    if window::used(sel)? {
+        return window::select(sel, cat, rd, ctx, s);
+    }
     let orig = sel;
     let sel = &Select {
         items: sel
@@ -3139,7 +3248,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     any = true;
                     for c in &src.def.columns {
-                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer });
+                        cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
                 }
@@ -3153,11 +3262,12 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
-                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer }
+                        Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None }
                     }
                     // Titled as written, before session values were put in.
                     _ => Column {
                         kind: made_kind(e, &sources),
+                        mode: crate::eval::expr_mode(e, ctx),
                         ..Column::computed(match written {
                             SelItem::Expr(w, _) => expr_text(w),
                             _ => expr_text(e),
@@ -3260,13 +3370,8 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         .iter()
         .map(|(e, d)| {
             let x = alias_of(e).map_or(e, |i| &exprs[i]);
-            let y = match date_kind(x, &sources) {
-                Some(Kind::Time { .. }) => time_us(x.clone()),
-                _ if members_of(x, &sources).is_some() => by_number(x, &sources),
-                _ if matches!(x, Expr::Col(..)) && is_json(x, &sources) => Expr::Func(jsonfn::AS_JSON.into(), vec![x.clone()]),
-                _ => e.clone(),
-            };
-            (y, *d)
+            let y = sort_form(x, &sources);
+            (if y == *x { e.clone() } else { y }, *d)
         })
         .collect();
     let sel = &Select { order_by: timed, ..sel.clone() };
@@ -3398,7 +3503,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let having = sel.having.as_ref().map(|h| lift_aggs(h, &mut aggs));
         let order: Vec<(Result<usize, Expr>, bool)> = sel.order_by.iter().map(|(e, d)| (alias_of(e).ok_or_else(|| lift_aggs(e, &mut aggs)), *d)).collect();
         let group_modes: Vec<_> = group_exprs.iter().map(|g| crate::eval::expr_mode(g, ctx)).collect();
-        let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources);
+        let how = Grouping::new(&group_exprs, &group_modes, &aggs, &sources, ctx);
         let mut groups = Groups::default();
         // (What parallel groups are charged to; held until they are used up.)
         let part_charge = Charge::default();
@@ -3473,6 +3578,9 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         if let (true, Some(k @ Kind::Dec { .. })) = (c.table.is_empty(), &c.kind) {
             rows.iter_mut().for_each(|r| fit_scale(&mut r[i], k, &exprs[i]));
         }
+        if c.kind.is_none() && or_text(&exprs[i], &sources) {
+            rows.iter_mut().for_each(|r| as_text(&mut r[i]));
+        }
     }
     Ok(ResultSet { columns: cols, rows, charge: Some(charge) })
 }
@@ -3537,13 +3645,14 @@ pub(crate) fn number_key(v: &Value) -> String {
 }
 
 /// One aggregate being computed over a group.
+#[derive(Clone)]
 enum AggState {
     Count { n: u64, distinct: Option<std::collections::HashSet<String>> },
     /// Whole and decimal numbers in `acc`, floating-point ones in `float`
     /// (exactly: the sum does not depend on the order of the rows).
     Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
-    MinMax { best: Option<Value>, at: u64, max: bool },
+    MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
@@ -3606,7 +3715,8 @@ fn concat_args_raw(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<Str
 }
 
 impl AggState {
-    fn new(e: &Expr) -> Result<AggState, String> {
+    /// `mode`: the collation MIN and MAX compare under.
+    fn new(e: &Expr, mode: Option<TextMode>) -> Result<AggState, String> {
         let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
         let distinct = matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT");
         let set = || distinct.then(std::collections::HashSet::new);
@@ -3614,8 +3724,8 @@ impl AggState {
             "count" => AggState::Count { n: 0, distinct: set() },
             "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set() },
             "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set() },
-            "min" => AggState::MinMax { best: None, at: 0, max: false },
-            "max" => AggState::MinMax { best: None, at: 0, max: true },
+            "min" => AggState::MinMax { best: None, at: 0, max: false, mode },
+            "max" => AggState::MinMax { best: None, at: 0, max: true, mode },
             "json_arrayagg" | "json_objectagg" => {
                 if args.len() != if name == "json_arrayagg" { 1 } else { 2 } {
                     return Err(format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase()));
@@ -3727,9 +3837,9 @@ impl AggState {
         match self {
             AggState::Count { n, .. } => *n += 1,
             AggState::Sum { acc, float, n, .. } => add_to(acc, float, n, v, charge)?,
-            AggState::MinMax { best, at: from, max } => {
+            AggState::MinMax { best, at: from, max, mode } => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                if best.as_ref().map_or(true, |b| compare(v, b) == Some(better)) {
+                if best.as_ref().map_or(true, |b| crate::eval::compare_in(v, b, *mode) == Some(better)) {
                     (*best, *from) = (Some(v.clone()), at);
                 }
             }
@@ -3765,9 +3875,9 @@ impl AggState {
                 }
                 *n += m;
             }
-            (AggState::MinMax { best, at, max }, AggState::MinMax { best: Some(b), at: from, .. }) => {
+            (AggState::MinMax { best, at, max, mode }, AggState::MinMax { best: Some(b), at: from, .. }) => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                let o = best.as_ref().map(|a| compare(&b, a));
+                let o = best.as_ref().map(|a| crate::eval::compare_in(&b, a, *mode));
                 if o.map_or(true, |o| o == Some(better) || (o == Some(std::cmp::Ordering::Equal) && from < *at)) {
                     (*best, *at) = (Some(b), from);
                 }
@@ -3781,6 +3891,10 @@ impl AggState {
                     *mean += d * m as f64 / total as f64;
                     *n = total;
                 }
+            }
+            (AggState::Json { parts }, AggState::Json { parts: more }) => {
+                charge.add(more.iter().map(|(k, v)| k.as_ref().map_or(0, |k| k.len()) + v.len() + 48).sum())?;
+                parts.extend(more);
             }
             _ => return Err("these parts cannot be put together".into()),
         }
@@ -6066,6 +6180,74 @@ mod tests {
 
     /// Variance worked out on three threads (parts merged) is the one
     /// worked out row by row.
+    #[test]
+    fn collations_through_functions() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE b (id INT PRIMARY KEY, b VARCHAR(10) COLLATE utf8mb4_bin, c VARCHAR(10), n BIGINT UNSIGNED)").unwrap();
+        run(&mut db, "INSERT INTO b VALUES (1,'A','A',5),(2,'a','a',6),(3,'a ','a ',7),(4,'B','x',8)").unwrap();
+        let ids = |sql: &str| q(&db, sql).into_iter().map(|r| r[0].clone()).collect::<Vec<_>>().join(" ");
+        // (As MySQL 8.0.45 answers them.)
+        assert_eq!(ids("SELECT id FROM b WHERE CONCAT(b, '') = 'a' ORDER BY id"), "2 3");
+        assert_eq!(ids("SELECT id FROM b WHERE UPPER(b) = 'a'"), "");
+        assert_eq!(ids("SELECT id FROM b WHERE COALESCE(c, '-') = 'a' ORDER BY id"), "1 2");
+        assert_eq!(ids("SELECT MIN(id) FROM b GROUP BY CONCAT(b, '') ORDER BY 1"), "1 2 4");
+        assert_eq!(ids("SELECT id FROM b ORDER BY CONCAT(b, ''), id"), "1 4 2 3");
+        assert_eq!(ids("SELECT x.id FROM b x JOIN b y ON CONCAT(x.b, '') = CONCAT(y.b, '') ORDER BY 1"), "1 2 2 3 3 4");
+        assert_eq!(ids("SELECT COUNT(*) FROM (SELECT DISTINCT LEFT(b, 1) k FROM b) q WHERE k = 'a'"), "1");
+        assert_eq!(ids("SELECT MAX(b) FROM b"), "a");
+        assert_eq!(ids("SELECT (SELECT COUNT(*) FROM b y WHERE y.c = x.b) FROM b x ORDER BY id"), "1 2 2 0");
+        assert_eq!(ids("SELECT MAX(CONCAT(b, '')) FROM b GROUP BY id > 0"), "a");
+        assert_eq!(ids("SELECT COUNT(*) FROM (SELECT b FROM b UNION SELECT 'A') q"), "3");
+        // (Numbers and texts in one column: texts, in a derived table too.)
+        assert_eq!(ids("SELECT IF(id > 2, c, 0) FROM b ORDER BY id"), "0 0 a  x");
+        assert_eq!(ids("SELECT k FROM (SELECT id, IF(id > 2, c, 0) k FROM b) q ORDER BY id"), "0 0 a  x");
+        assert_eq!(ids("SELECT k FROM (SELECT 7 k UNION ALL SELECT c FROM b WHERE id = 4) q"), "7 x");
+        assert_eq!(ids("SELECT COUNT(*) FROM (SELECT c FROM b WHERE id < 3 UNION SELECT 'A') q"), "1");
+        let kind = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
+            select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap().columns[0].kind.clone()
+        };
+        assert!(matches!(kind("SELECT COALESCE(n, 0) FROM b"), Some(Kind::Dec { scale: 0, .. })));
+        assert!(!matches!(kind("SELECT COALESCE(n, n) FROM b"), Some(Kind::Dec { .. })));
+        assert!(matches!(kind("SELECT n FROM b UNION ALL SELECT CAST(0 AS SIGNED)"), Some(Kind::Dec { scale: 0, .. })));
+    }
+
+    #[test]
+    fn window_functions() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE w (id INT PRIMARY KEY, g INT, x INT, d DECIMAL(6,2), dt DATETIME, KEY (g))").unwrap();
+        run(&mut db, "INSERT INTO w VALUES (1,1,5,1.5,'2026-01-01'),(2,1,5,2.25,'2026-01-02'),(3,2,NULL,3,'2026-01-03'),(4,2,7,NULL,'2026-01-03 12:00:00'),(5,2,-3,0.01,'2026-02-01'),(6,NULL,7,9,NULL)").unwrap();
+        // One column of a query, NULL as it is shown.
+        let c = |sql: &str| q(&db, sql).into_iter().map(|r| r.last().unwrap().clone()).collect::<Vec<_>>().join(" ");
+        let null = c("SELECT NULL");
+        let same = |sql: &str, want: &str| assert_eq!(c(sql), want.replace('~', &null), "{}", sql);
+        // (As MySQL 8.0.45 answers them.)
+        same("SELECT id, RANK() OVER (ORDER BY x) r FROM w ORDER BY id", "3 3 1 5 2 5");
+        same("SELECT id, NTILE(4) OVER (ORDER BY x, id) r FROM w ORDER BY id", "2 2 1 3 1 4");
+        same("SELECT id, LAG(d, 1, 0) OVER (PARTITION BY g ORDER BY id) r FROM w ORDER BY id", "0.00 1.50 0.00 3.00 ~ 0.00");
+        same("SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) r FROM w ORDER BY id", "~ 5 10 5 7 4");
+        same("SELECT id, MIN(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) r FROM w ORDER BY id", "5 5 5 -3 -3 -3");
+        same("SELECT id, SUM(id) OVER (ORDER BY x DESC RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) r FROM w ORDER BY id", "13 13 3 10 5 10");
+        same("SELECT id, COUNT(*) OVER (ORDER BY dt DESC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 2 DAY FOLLOWING) r FROM w ORDER BY id", "2 3 4 3 1 1");
+        same("SELECT g, SUM(SUM(x)) OVER (ORDER BY g) r FROM w GROUP BY g ORDER BY g", "7 17 21");
+        same("SELECT id, SUM(x) OVER (w ORDER BY id) r FROM w WINDOW w AS (PARTITION BY g) ORDER BY id", "5 10 ~ 7 4 7");
+        same("SELECT q.id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC, id) n FROM w) q WHERE q.n = 1 ORDER BY id", "1 4 6");
+        same("SELECT id FROM w ORDER BY ROW_NUMBER() OVER (ORDER BY id DESC) LIMIT 2", "6 5");
+        for (sql, why) in [
+            ("SELECT id FROM w WHERE ROW_NUMBER() OVER () = 1", "in this context"),
+            ("SELECT SUM(ROW_NUMBER() OVER ()) FROM w", "in this context"),
+            ("SELECT ROW_NUMBER() OVER () r FROM w HAVING r = 1", "in this context"),
+            ("SELECT SUM(x) OVER (RANGE 1 PRECEDING) FROM w", "exactly one ORDER BY"),
+            ("SELECT NTILE(0) OVER () FROM w", "Incorrect arguments to ntile"),
+            ("SELECT ROW_NUMBER() OVER (ORDER BY nosuch) FROM w", "unknown column"),
+        ] {
+            assert!(q_err(&db, sql).contains(why), "{}: {}", sql, q_err(&db, sql));
+        }
+        for sql in ["SELECT ROW_NUMBER() FROM w", "SELECT RANK() OVER w FROM w", "SELECT LAG(x, -1) OVER () FROM w", "SELECT SUM(DISTINCT x) OVER () FROM w", "SELECT SUM(x) OVER (ROWS -1 PRECEDING) FROM w"] {
+            assert!(crate::parse_script(sql).is_err(), "{}", sql);
+        }
+    }
+
     #[test]
     fn variance_merges_across_threads() {
         let db = Mem::default();

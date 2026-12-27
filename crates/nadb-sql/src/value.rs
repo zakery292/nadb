@@ -605,7 +605,7 @@ pub fn type_name(kind: &Kind) -> String {
         }
         Kind::Dec { precision, scale, unsigned } => format!("decimal({},{}){}", precision, scale, if *unsigned { " unsigned" } else { "" }),
         Kind::Float { single, unsigned } => format!("{}{}", if *single { "float" } else { "double" }, if *unsigned { " unsigned" } else { "" }),
-        Kind::Text { members: Some(m), .. } => format!("enum({})", m.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")),
+        Kind::Text { members: Some(m), .. } => format!("{}({})", if m.set { "set" } else { "enum" }, m.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")),
         Kind::Text { max_chars: Some(n), .. } => format!("varchar({})", n),
         Kind::Text { max_bytes, .. } => match max_bytes {
             Some(n) if *n <= 255 => "tinytext".into(),
