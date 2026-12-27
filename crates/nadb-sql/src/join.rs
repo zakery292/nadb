@@ -177,7 +177,7 @@ enum Key {
 impl Fast {
     /// The best key of table `j` given by equalities with tables before it:
     /// one row's if there is one, else that with most parts.
-    fn new(j: usize, conds: &[Expr], sources: &Sources) -> Option<Fast> {
+    fn new(j: usize, conds: &[Expr], sources: &Sources, ctx: &Ctx) -> Option<Fast> {
         let t = &sources[j].def;
         let before = |e: &Expr| pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < j));
         let eqs: Vec<(usize, &Expr)> = conds.iter().filter_map(|c| {
@@ -199,11 +199,16 @@ impl Fast {
             let mut got = Vec::new();
             let mut spaces = false;
             for p in parts {
-                let tk = text_key(&t.columns[p.col].kind);
-                if spaces || p.prefix.is_some() || tk == TextKey::Never || (tk != TextKey::No && p.desc) {
+                let tk = join_text_key(&t.columns[p.col].kind);
+                if spaces || p.prefix.is_some() || tk == TextKey::Never || (!matches!(tk, TextKey::No | TextKey::Exact) && p.desc) {
                     break;
                 }
                 let Some((_, e)) = eqs.iter().find(|(c, _)| *c == p.col) else { break };
+                // (As in `conditions`: a key of the bytes serves only a
+                // comparison of the bytes.)
+                if tk == TextKey::Exact && matches!(crate::eval::expr_mode(e, ctx), Some(TextMode::Folded { .. })) {
+                    break;
+                }
                 got.push((p.col, (*e).clone(), cell_of(e, sources)));
                 spaces = tk == TextKey::Spaces;
             }
@@ -245,8 +250,8 @@ impl Fast {
             if fraction && matches!(kind, Kind::Int { .. }) {
                 return Key::Never;
             }
-            let tk = text_key(kind);
-            if tk != TextKey::No {
+            let tk = join_text_key(kind);
+            if !matches!(tk, TextKey::No | TextKey::Exact) {
                 let Some(f) = text_form(v, None) else { return Key::Unfit };
                 k.extend_from_slice(&f);
                 if tk == TextKey::Same {
@@ -388,7 +393,7 @@ pub(super) fn steps<'a>(sources: &'a Sources, filter: &[Expr], ctx: &mut Ctx) ->
             }
             let (pick, tested) = Pick::new(j, here.iter(), sources, ctx);
             let checks = here.iter().map(|c| Check::new(c, sources, ctx)).collect();
-            let fast = if j > 0 { Fast::new(j, &conds, sources) } else { None };
+            let fast = if j > 0 { Fast::new(j, &conds, sources, ctx) } else { None };
             Step { conds, here, checks, pick, tested, fast, agreed: Cell::new(None), seen: RefCell::default(), probed: Cell::new(0), held: OnceCell::new(), unkeyed: Cell::new(0), found: Cell::new(0), ask: Cell::new(MANY_FOUND), turned: Cell::new(false), spare: OnceCell::new() }
         })
         .collect()
@@ -533,6 +538,11 @@ impl KeyKind {
     fn and(self, o: KeyKind) -> KeyKind {
         KeyKind { whole: self.whole || o.whole, dec: self.dec || o.dec, float: self.float || o.float, text: self.text || o.text }
     }
+}
+
+/// `text_key`, and an ENUM's or SET's key is its whole value.
+fn join_text_key(kind: &Kind) -> TextKey {
+    if has_members(kind) { TextKey::Same } else { text_key(kind) }
 }
 
 /// The key of a value; None if it has none (a document, bytes).
@@ -1015,7 +1025,7 @@ fn led_by(sources: &Sources, filter: &[Expr], first: usize) -> Option<(Vec<usize
         for (at, &i) in left.iter().enumerate() {
             let o: Vec<usize> = order.iter().copied().chain([i]).chain((0..sources.len()).filter(|x| *x != i && !order.contains(x))).collect();
             let (s, conds) = moved(sources, filter, &o)?;
-            if let Some(f) = Fast::new(order.len(), &conds, &s) {
+            if let Some(f) = Fast::new(order.len(), &conds, &s, ctx) {
                 if best.is_none_or(|(full, _)| f.full && !full) {
                     best = Some((f.full, at));
                 }

@@ -7026,6 +7026,15 @@ mod tests {
             assert!(q_err(&db, &format!("SELECT id FROM ci WHERE {}", on)).contains("Illegal mix of collations"), "{}", on);
         }
         assert_eq!(q(&db, "SELECT COUNT(*) FROM bt b1 JOIN bt b2 ON b1.v = b2.v"), vec![vec!["1"]]);
+        // Joins through a key of the bytes: a unique one, one of two parts, and
+        // VARBINARY (joins and binary keys came together from two branches).
+        run(&db, "CREATE TABLE app.k1 (id INT PRIMARY KEY, v VARCHAR(9) COLLATE utf8mb4_bin, w VARBINARY(9), e ENUM('p','q'), UNIQUE KEY (v), KEY (w, id), KEY (e, id))").unwrap();
+        run(&db, "INSERT INTO k1 VALUES (1,'a','a','p'), (2,'A','A','q'), (3,'b ','b ','p')").unwrap();
+        for (on, n) in [("x.v = y.v", 3), ("x.w = y.w", 3), ("x.v = y.w", 3), ("x.e = y.e AND x.id = y.id", 3), ("x.v = UPPER(y.v)", 2), ("x.v = CONCAT(y.v, ' ')", 3), ("x.w = CONCAT(y.v, ' ')", 0)] {
+            for left in ["JOIN", "LEFT JOIN"] {
+                assert_eq!(q(&db, &format!("SELECT COUNT(x.id) FROM k1 y {} k1 x ON {}", left, on)), vec![vec![n.to_string()]], "{} {}", left, on);
+            }
+        }
 
         // ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT) and LIKE follow the
         // column's collation too: binary is case-sensitive and orders by
