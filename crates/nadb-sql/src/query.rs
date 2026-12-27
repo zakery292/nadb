@@ -1765,6 +1765,22 @@ mod tests {
         run(&db, "ALTER TABLE post DROP FOREIGN KEY fk_u").unwrap();
         run(&db, "INSERT INTO post VALUES (3, 99)").unwrap();
         assert!(run(&db, "ALTER TABLE post ADD FOREIGN KEY (uid) REFERENCES u (id)").unwrap_err().contains("child row"));
+        // Review (95e2e62): an inline PRIMARY KEY / UNIQUE survives MODIFY
+        // and CHANGE; a parent's collation change cannot orphan children.
+        run(&db, "CREATE TABLE app.p (code VARCHAR(16) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, tag INT UNIQUE)").unwrap();
+        run(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_pc FOREIGN KEY (code) REFERENCES p (code))").unwrap();
+        run(&db, "INSERT INTO p VALUES ('abc', 1)").unwrap();
+        run(&db, "INSERT INTO c VALUES (1, 'ABC')").unwrap();
+        assert!(run(&db, "ALTER TABLE p MODIFY code VARCHAR(16) COLLATE utf8mb4_bin").unwrap_err().contains("would lose their parent"));
+        run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap();
+        let keys: Vec<(String, String)> = q(&db, "SHOW INDEX FROM p").into_iter().map(|r| (r[2].clone(), r[4].clone())).collect();
+        assert_eq!(keys, vec![("PRIMARY".to_string(), "code".to_string()), ("tag".to_string(), "tag".to_string())]);
+        assert!(run(&db, "INSERT INTO p VALUES ('x', 1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        run(&db, "CREATE TABLE app.solo (code INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO solo VALUES (1)").unwrap();
+        run(&db, "ALTER TABLE solo CHANGE code newcode BIGINT").unwrap();
+        assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        assert!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").is_ok(), "restating the same inline key is fine");
         // The rebuilt CREATE reads back, and DISABLE KEYS stays a no-op.
         let create = q(&db, "SHOW CREATE TABLE u")[0][1].clone();
         assert!(create.contains("`points` INT NOT NULL") || create.contains("`points` int NOT NULL"), "{}", create);

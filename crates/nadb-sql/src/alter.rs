@@ -83,6 +83,47 @@ fn mentions(e: &Expr, n: &str) -> bool {
     }
 }
 
+/// A column's text without its inline PRIMARY KEY / UNIQUE [KEY] / KEY
+/// (ALTER keeps keys at table level, so MODIFY of the column keeps them,
+/// as MySQL does): (text, was primary, was unique).
+fn strip_inline(src: &str) -> Result<(String, bool, bool), String> {
+    let toks = crate::lexer::tokenize(src).map_err(|e| format!("{:?}", e))?;
+    let word = |i: usize, w: &str| matches!(toks.get(i).map(|t| &t.tok), Some(crate::lexer::Tok::Word(x)) if x.eq_ignore_ascii_case(w));
+    let (mut primary, mut unique) = (false, false);
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if word(i, "PRIMARY") && word(i + 1, "KEY") {
+            primary = true;
+            cut.push((toks[i].start, toks[i + 1].end));
+            i += 2;
+        } else if word(i, "UNIQUE") {
+            unique = true;
+            let end = if word(i + 1, "KEY") { i + 1 } else { i };
+            cut.push((toks[i].start, toks[end].end));
+            i = end + 1;
+        } else if word(i, "KEY") {
+            primary = true;
+            cut.push((toks[i].start, toks[i].end));
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for (a, b) in cut {
+        out.push_str(&src[at..a]);
+        at = b;
+    }
+    out.push_str(&src[at..]);
+    Ok((out.split_whitespace().collect::<Vec<_>>().join(" "), primary, unique))
+}
+
+fn single(kind: IndexKind, col: &str) -> Index {
+    Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, prefix: None, desc: false }], using: None, comment: None, invisible: false }
+}
+
 fn index_sql(name: Option<&str>, ix: &Index) -> String {
     let parts: Vec<String> = ix
         .parts
@@ -147,11 +188,19 @@ impl Work {
         let short = old.name.rsplit('.').next().unwrap_or(&old.name).to_string();
         let mut w = Work { short: short.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone() };
         let mut k = 0;
+        let mut inline_unique = Vec::new();
         for (e, src) in &ct.elements {
             match e {
                 Elem::Column(n) => {
                     let auto_increment = ct.columns.iter().any(|c| c.name == *n && c.auto_increment);
-                    w.cols.push(WCol { name: n.clone(), src: src.clone(), origin: Some(n.clone()), auto_increment })
+                    let (src, primary, unique) = strip_inline(src)?;
+                    if primary && w.primary.is_none() {
+                        w.primary = Some(single(IndexKind::Primary, n));
+                    }
+                    if unique {
+                        inline_unique.push(n.clone());
+                    }
+                    w.cols.push(WCol { name: n.clone(), src, origin: Some(n.clone()), auto_increment })
                 }
                 Elem::Primary => w.primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary).cloned(),
                 Elem::Index(i) => {
@@ -173,6 +222,11 @@ impl Work {
                     w.checks.push((name, src.trim_start_matches(|c: char| c.is_whitespace()).to_string()));
                 }
             }
+        }
+        // Inline UNIQUE keys come after the others in the table, named after
+        // their column (catalog.rs).
+        for n in inline_unique {
+            w.indexes.push((n.clone(), single(IndexKind::Unique, &n)));
         }
         Ok(w)
     }
@@ -240,7 +294,23 @@ impl Work {
         match a {
             AlterAction::Column { old, def, place } => {
                 let c = &def.columns[0];
-                let src = def.elements.first().map(|(_, s)| s.clone()).unwrap_or_default();
+                let (src, primary, unique) = strip_inline(&def.elements.first().map(|(_, s)| s.clone()).unwrap_or_default())?;
+                if primary {
+                    let same = self.primary.as_ref().is_some_and(|p| p.parts.len() == 1 && p.parts[0].column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(old.as_deref().unwrap_or(&c.name))));
+                    if self.primary.is_some() && !same {
+                        return Err("Multiple primary key defined".into());
+                    }
+                    self.primary = Some(single(IndexKind::Primary, old.as_deref().unwrap_or(&c.name)));
+                }
+                if unique {
+                    let col = old.as_deref().unwrap_or(&c.name);
+                    let has = self.indexes.iter().any(|(_, ix)| ix.kind == IndexKind::Unique && ix.parts.len() == 1 && ix.parts[0].column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(col)));
+                    if !has {
+                        let ix = single(IndexKind::Unique, col);
+                        let name = key_name(&single(IndexKind::Unique, &c.name), &self.indexes);
+                        self.indexes.push((name, ix));
+                    }
+                }
                 match old {
                     None => {
                         if self.col(&c.name).is_some() {
@@ -506,6 +576,17 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     if !s.no_fk_checks && !new.foreign_keys.is_empty() {
         for vals in &written {
             crate::fk::check_child(&cat2, &new, vals, None, rd, &batch)?;
+        }
+    }
+    // Children in other tables must still find their parent under the new
+    // definition (review of 95e2e62: a parent column changed to a binary
+    // collation left a child 'ABC' under parent 'abc').
+    if !s.no_fk_checks {
+        for c in crate::fk::referrers(&cat2, &new) {
+            for (_, bytes) in table_keys(rd, c.id).iter().filter(|(k, _)| k.starts_with(&prefix(c.id, 0))) {
+                let vals = row_decode(bytes, c.columns.len())?;
+                crate::fk::check_child(&cat2, &c, &vals, None, rd, &batch).map_err(|e| format!("Cannot change table '{}': rows of {} would lose their parent: {}", name, c.name, e))?;
+            }
         }
     }
     let mut v = old.id.to_be_bytes().to_vec();

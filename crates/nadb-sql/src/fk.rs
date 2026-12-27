@@ -96,6 +96,21 @@ pub(crate) fn check_referrers(cat: &Catalog, t: &TableDef) -> Result<(), String>
     Ok(())
 }
 
+/// Other tables with a foreign key pointing at `t`.
+pub(crate) fn referrers(cat: &Catalog, t: &TableDef) -> Vec<Arc<TableDef>> {
+    cat.tables
+        .values()
+        .filter(|c| c.id != t.id)
+        .filter(|c| {
+            c.foreign_keys.iter().any(|fk| {
+                let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(c), fk.ref_table) };
+                full.eq_ignore_ascii_case(&t.name)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// DROP TABLE with checks on: refused while another table references it.
 pub(crate) fn check_drop(cat: &Catalog, t: &TableDef, dropping: &[String]) -> Result<(), String> {
     for l in incoming(cat, t) {
