@@ -2307,18 +2307,6 @@ struct TxReader<'a> {
     log: Option<&'a std::cell::RefCell<TxLog>>,
 }
 
-/// Only the forward reads of a reader (so `scan_rev` is the default one).
-struct Forward<'a>(&'a dyn Reader);
-
-impl Reader for Forward<'_> {
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.0.get(key)
-    }
-    fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.0.scan(start, end, limit)
-    }
-}
-
 impl Reader for TxReader<'_> {
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         // An AUTO_INCREMENT counter is past every id handed out: this
@@ -2358,20 +2346,35 @@ impl Reader for TxReader<'_> {
     }
 
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if !self.batch.is_empty() {
-            // Its own writes lie over the range: read it forwards.
-            return Reader::scan_rev(&Forward(self), start, end, limit);
-        }
-        let mut page = self.base.scan_rev(start, end, limit);
-        if let Some(l) = self.log {
-            // Recorded as the forward read COMMIT can repeat: everything from
-            // the last key seen (or from the start) up to the end.
-            let from = if page.len() < limit { start.to_vec() } else { page.last().map_or(start.to_vec(), |(k, _)| k.clone()) };
+        // As `scan`, from the end. Only the stretch looked at is recorded:
+        // a change beyond it must not fail the COMMIT, whether or not this
+        // transaction has written (review of 899db0f).
+        let mut out = Vec::new();
+        let mut hi = end.to_vec();
+        while limit > 0 {
+            let mut page = self.base.scan_rev(start, &hi, limit);
+            let full = page.len() == limit;
+            let lo = if full { page.last().unwrap().0.clone() } else { start.to_vec() };
             page.reverse();
-            l.borrow_mut().note_scan(from, end.to_vec(), page.len() + 1, page_hash(&page));
-            page.reverse();
+            if let Some(l) = self.log {
+                // As the forward read COMMIT can repeat, with room for one more.
+                l.borrow_mut().note_scan(lo.clone(), hi.clone(), page.len() + 1, page_hash(&page));
+            }
+            let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = page.into_iter().collect();
+            for (k, v) in self.batch.changes.range(lo.clone()..hi) {
+                match v {
+                    Some(v) => merged.insert(k.clone(), v.clone()),
+                    None => merged.remove(k),
+                };
+            }
+            out.extend(merged.into_iter().rev());
+            if !full || out.len() >= limit {
+                break;
+            }
+            hi = lo;
         }
-        page
+        out.truncate(limit);
+        out
     }
 
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -2511,6 +2514,52 @@ mod count_tests {
         let ans = slot.answer(|| panic!("block checksum mismatch"));
         assert!(ans.contains("\"ok\":false") && ans.contains("block checksum mismatch"), "{}", ans);
         assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A backward read under staged writes gives the end of what a forward
+    /// read gives, and records no more than it looked at.
+    #[test]
+    fn backward_reads_see_staged_writes_and_record_only_their_window() {
+        struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
+        impl Reader for Map {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k).cloned() }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                if s >= e { return vec![]; }
+                self.0.range(s.to_vec()..e.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        let reserved = HashMap::new();
+        let mut x = 5u64;
+        let mut r = |n: u64| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) % n };
+        for round in 0..400 {
+            let mut base = Map((0..r(30)).map(|_| (vec![b'k', r(40) as u8], vec![r(9) as u8])).collect());
+            let mut batch = Batch::default();
+            for _ in 0..r(12) {
+                batch.changes.insert(vec![b'k', r(40) as u8], (r(2) == 0).then(|| vec![99]));
+            }
+            let (lo, hi, limit) = (vec![b'k', r(20) as u8], vec![b'k', 20 + r(25) as u8], 1 + r(6) as usize);
+            let log = std::cell::RefCell::new(TxLog::default());
+            let plain = TxReader { base: &base, batch: &batch, reserved: &reserved, log: None };
+            let mut want = plain.scan(&lo, &hi, usize::MAX);
+            want.reverse();
+            want.truncate(limit);
+            let got = TxReader { log: Some(&log), ..plain }.scan_rev(&lo, &hi, limit);
+            assert_eq!(got, want, "round {}", round);
+            // Every change to what other transactions share: seen if it is in
+            // the recorded window, ignored below it.
+            let window = log.borrow().scans.keys().map(|(s, _, _)| s.clone()).min().unwrap();
+            assert!(want.len() < limit || want.last().unwrap().0 >= window);
+            for i in 0..45u8 {
+                let k = vec![b'k', i];
+                let before = base.0.insert(k.clone(), vec![200]);
+                let changed = log.borrow().scans.iter().any(|((s, e, n), h)| page_hash(&base.scan(s, e, *n)) != *h);
+                assert_eq!(changed, k >= window && k < hi, "round {} key {}", round, i);
+                match before {
+                    Some(v) => base.0.insert(k, v),
+                    None => base.0.remove(&k),
+                };
+            }
+        }
     }
 
     #[test]

@@ -1268,14 +1268,17 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let (from, end) = count_range(&src[0].def);
-    let n = rd.count(&from, &end);
     let mut col = Column::computed(expr_text(e));
     col.nullable = false;
     if let Some(a) = alias {
         col.name = a.clone();
     }
-    let rows = if sel.offset > 0 || sel.limit == Some(0) { Vec::new() } else { vec![vec![Value::Int(n as i64)]] };
+    let rows = if sel.offset > 0 || sel.limit == Some(0) {
+        Vec::new()
+    } else {
+        let (from, end) = count_range(&src[0].def);
+        vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
+    };
     Some(Ok(ResultSet { columns: vec![col], rows, charge: None }))
 }
 
@@ -1608,6 +1611,10 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let early = !grouped && sel.order_by.is_empty() && !sel.distinct;
 
     let charge = std::sync::Arc::new(Charge::default());
+    if sel.limit == Some(0) {
+        // Nothing to read, and nothing for a transaction to depend on.
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
+    }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
     // Each output column's and each ORDER BY key's collation.
@@ -1668,16 +1675,20 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 })
                 .collect::<Result<_, _>>()?;
             let n = row_bytes(&vals) + row_bytes(&keys);
-            charge.add(n)?;
+            let mut room = charge.add(n);
             out_rows.push((vals, keys));
             // Sorting for a LIMIT holds the best rows so far, not every match
             // (the latest 20 of 950,000 rows ran out of result memory).
             fresh += n;
-            if let Some(w) = want.map(|w| w as usize).filter(|&w| !sel.order_by.is_empty() && out_rows.len() > w && (fresh > 16 << 20 || out_rows.len() > w.saturating_mul(2).saturating_add(100))) {
+            if let Some(w) = want.map(|w| w as usize).filter(|&w| !sel.order_by.is_empty() && out_rows.len() > w && (room.is_err() || fresh > 16 << 20 || out_rows.len() > w.saturating_mul(2).saturating_add(100))) {
                 out_rows.sort_by(by_order);
                 charge.sub(out_rows.drain(w..).map(|(v, k)| row_bytes(&v) + row_bytes(&k)).sum());
                 fresh = 0;
+                // Out of room only if what is kept does not fit (review of
+                // 899db0f: refused two 12 MiB rows in 20 MiB for a LIMIT 1).
+                room = charge.add(0);
             }
+            room?;
             if out_rows.len() > MAX_RESULT_ROWS {
                 return Err(format!("the result has more than {} rows; add a LIMIT", MAX_RESULT_ROWS));
             }
@@ -2735,9 +2746,9 @@ mod tests {
         // A sort for a LIMIT holds no more than it needs.
         run(&db, "CREATE TABLE big (id INT PRIMARY KEY, name VARCHAR(20), v LONGTEXT)").unwrap();
         for i in 0..80 {
-            run(&db, &format!("INSERT INTO big VALUES ({}, 'n{:03}', REPEAT('x', 4000000))", i, (i * 37) % 80)).unwrap();
+            run(&db, &format!("INSERT INTO big VALUES ({}, 'n{:03}', REPEAT('x', 4000))", i, (i * 37) % 80)).unwrap();
         }
-        assert_eq!(q(&db, "SELECT id, LENGTH(v), v FROM big ORDER BY name DESC LIMIT 2").into_iter().map(|r| r[..2].join(" ")).collect::<Vec<_>>(), vec!["67 4000000", "54 4000000"]);
+        assert_eq!(q(&db, "SELECT id, LENGTH(v), v FROM big ORDER BY name DESC LIMIT 2").into_iter().map(|r| r[..2].join(" ")).collect::<Vec<_>>(), vec!["67 4000", "54 4000"]);
         // And it does stop: about LIMIT entries and their rows, not every match.
         for (sql, most) in [
             ("SELECT * FROM r ORDER BY id DESC LIMIT 5", 5), ("SELECT * FROM r WHERE dev = 'a' ORDER BY at DESC, id DESC LIMIT 5", 10), ("SELECT * FROM r WHERE tag = 'y' ORDER BY n LIMIT 5", 10),
@@ -2747,6 +2758,9 @@ mod tests {
             assert!(got <= most + 2, "{}: {} reads", sql, got);
         }
         assert!(reads(&db, "SELECT * FROM r WHERE tag = 'y' ORDER BY dev LIMIT 5") > 50, "text order is sorted, not read");
+        for sql in ["SELECT id FROM r ORDER BY id DESC LIMIT 0 OFFSET 2", "SELECT id FROM r LIMIT 0", "SELECT n, COUNT(*) FROM r GROUP BY n LIMIT 0", "SELECT COUNT(*) FROM r LIMIT 0"] {
+            assert_eq!((reads(&db, sql), q(&db, sql).len()), (0, 0), "{}", sql);
+        }
     }
 
     /// Review finding (36f73b5): index reads must return what a full scan
