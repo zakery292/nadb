@@ -164,7 +164,7 @@ character) are not a goal; the parity report notes the mapping.
   whose leading columns are fixed by `=` and whose next columns are the
   ORDER BY columns (an index entry ends with the primary key). Only number
   and date columns order this way; ordering by text sorts. Not used with
-  GROUP BY, DISTINCT or joins. Otherwise every match is read, and only the
+  GROUP BY or DISTINCT. Otherwise every match is read, and only the
   best LIMIT + OFFSET rows (at most about twice that) are held.
 - A WHERE no key can narrow reads every row, but copies few: conditions of
   the form `column op constant` (also `IN`, `BETWEEN`, `IS [NOT] NULL`) are
@@ -217,6 +217,50 @@ character) are not a goal; the parity report notes the mapping.
   before, 2.74 after; one-row reads beside them p95 6.2 → 3.7 ms, writes
   7.3 → 5.4 ms; the scans take 1.5 times as long.) Not covered: UPDATE and
   DELETE, which read on the event loop, and work before the 512th row.
+- **How a join is done** (`join.rs`). Nested loops in the written order are
+  the base: every other way must give the same rows, and gives up in favour
+  of nested loops when it does not fit, runs out of memory or fails.
+  - The key a table is looked up by is worked out once per statement, not once
+    per row; a whole unique key is one point read. Rows found by a key are
+    kept (up to 1/16 of the result pool, given up if keys seldom repeat), so
+    many readings of few devices read each device once.
+  - A table no key serves is read once into memory and looked up there by the
+    joined columns (a hash join). Its rows are lent to the joined row, not
+    copied.
+  - A long table that a key has given over 2,000 rows of is held as above from
+    then on, if it has no more than six times as many rows to hold: each row
+    found by an index is a read of its own. (Not in a transaction; with a
+    LIMIT only where the order of the rows stays the same.)
+  - *Little to read first.* If the first table has no key to narrow it and
+    another inner-joined one has (`FROM child JOIN parent ... WHERE
+    parent.id = 7`), that one goes first, if indexes lead back from it. If
+    `ORDER BY ... LIMIT` is by columns of one table and a key has that order,
+    the table is read in it until the LIMIT is met. Both are given up after
+    10,000 rows (3,333 for a range, up to 100,000 for a large LIMIT).
+  - *Several threads.* The rows of one long table are shared out over the
+    scan threads (same CPU budget); all other tables are held in memory, each
+    at most a quarter of the result pool, and small next to the long one. The
+    long table is the one with many rows per match, wherever it is written;
+    of two tables also the LEFT JOINed one. With an index on it, a sample
+    tells how many rows would be looked up: fewer than 3,000, or fewer than
+    one in 32 of the table, are looked up. Not in a transaction (it would
+    note, and lock, rows the statement does not need), not with subqueries,
+    `RAND()`, `UUID()`, DISTINCT or a locking read; grouped only with the
+    aggregates that grouping on several threads takes.
+  - *Same answer each time.* Without `LIMIT` the row order is open. With it,
+    threads are used only where each row's place in the nested loops is
+    known, and rows are put in that order, so ties at the LIMIT do not depend
+    on the threads or on what is still in the memtable.
+  - A LEFT JOIN whose NULLs the WHERE, or a later inner join, refuses
+    (`WHERE joined.x = 1`) is done as an inner join. Inner joins in brackets
+    lose the brackets. `a JOIN b RIGHT JOIN c` is `c LEFT JOIN (a JOIN b)`: in
+    the brackets the table goes first that the ON ties to c.
+  - RAND() and UUID() have a value for each row: such a condition is no key,
+    and a join with one keeps to nested loops.
+  - A WITH query named twice is one held result; threads only read it.
+  - In a write, where a division by zero is an error, a join that divides (or
+    takes a logarithm) keeps to nested loops too, so the error comes only for
+    rows they meet.
 - **Joins in brackets** (`a LEFT JOIN (b JOIN c ON ...) ON ...`) join as one:
   when no combination of the group matches, all its tables are NULL. Checked
   against MySQL 8.0 with 30,000 random join trees, no difference.

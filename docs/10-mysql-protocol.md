@@ -222,7 +222,9 @@ transaction does not depend on it at COMMIT.
 
 What to know when reading it:
 
-- Tables come in the order they are joined, which is the order written.
+- Tables come in the order they are joined: the order written, a RIGHT JOIN
+  turned round, or a better one (doc 08 §6). `Tried first, up to N rows`: this
+  order is given up after so many rows for the next one, which is not told.
 - `rows` is NULL unless it is known from whole unique keys (`const`, `eq_ref`,
   a list of them): nadb keeps no statistics. `filtered` is 100 when `rows` is
   known and no condition is left to test, otherwise NULL.
@@ -240,8 +242,10 @@ What to know when reading it:
   full read when the groups turn out to be tiny.
 - `Range checked for each record`: whether a key serves depends on the values
   of the row before it (a text compared with a date, a value in a document).
-- Not told: that a long read runs on several threads, foreign keys that are
-  checked or cascade.
+- Not told, as it is found out when it runs: that a long read or a join runs
+  on several threads, which may read another table first and hold the rest;
+  that a table looked up by a key very often is held in memory from then on.
+  Also not told: foreign keys that are checked or cascade.
 
 A unit test runs 4,000 random queries and compares the keys walked with those
 told. `FORMAT=JSON`, `FORMAT=TREE` and `EXPLAIN ANALYZE` are refused (1235),
@@ -429,7 +433,7 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   by text.
   A `SET` has at most 64 members (1097).
 - Joins without an index build a table of the joined rows in memory and look
-  the keys up there. Compared with MySQL over every pair of column types, 163
+  the keys up there (so do joins over most of a long table, doc 08). Compared with MySQL over every pair of column types, 163
   of 30,629 joins differ: 106 are an illegal mix of collations (1267) nadb
   allows, the rest compare whole numbers above 2^53 with a `DOUBLE`, or a
   `_bin` with a `_0900_` column where only trailing spaces differ.

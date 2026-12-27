@@ -14,6 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use super::join::{at_levels, steps, Buffer, From0, Step};
 use super::*;
 
 /// One line of the answer.
@@ -63,6 +64,12 @@ thread_local! {
     /// A subquery is being told (not evaluated).
     static TOLD: Cell<bool> = const { Cell::new(false) };
     static TRACE: RefCell<Trace> = RefCell::new(Trace::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tell what follows when so many orders tried first are given up.
+    pub(super) static GIVEN_UP: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Is this thread explaining?
@@ -273,7 +280,12 @@ pub(super) fn block(sel: &Select, sources: &Sources, exprs: &[Expr], filter: &[E
         subqueries(&all, sources, ctx)?;
         return Ok(true);
     }
-    let names = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).map(|t| binding(t).to_string()).collect();
+    // (`tighten` may have moved the tables.)
+    let mut written: Vec<&TableRef> = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).collect();
+    let names = sources.iter().map(|s| match written.iter().position(|t| binding(t).eq_ignore_ascii_case(&s.binding)) {
+        Some(i) => binding(written.remove(i)).to_string(),
+        None => s.binding.clone(),
+    }).collect();
     trace(|t| (t.after, t.names) = (after, names));
     if sources.is_empty() {
         nothing("No tables used");
@@ -282,29 +294,46 @@ pub(super) fn block(sel: &Select, sources: &Sources, exprs: &[Expr], filter: &[E
     }
     subqueries(&all, sources, ctx)?;
     let Some((plan, back)) = ordered else { return Ok(false) };
-    let row: Row = vec![None];
-    let mut l = access(sources, 0, filter, plan, &row, ctx);
-    if plan.score.0 == 0 && !plan.score.1 {
-        // The whole of it, until the LIMIT is met.
-        let t = &sources[0].def;
-        l.how = Some("index");
-        l.key_len = Some(plan.index.map_or(&t.pk, |i| &t.indexes[i].parts).iter().map(|p| part_len(t, p)).sum());
-    }
-    where_and_more(&mut l, sources, 0, &filter.iter().collect::<Vec<_>>(), Some(plan));
-    if back {
-        l.extra.push("Backward index scan".into());
-    }
+    let l = in_order(sources, filter, &filter.iter().collect::<Vec<_>>(), plan, back, ctx);
     trace(|t| push(t, l));
     Ok(true)
 }
 
-/// `join_rows` would read these tables.
-pub(super) fn joins(jn: &Joins, ctx: &mut Ctx) -> Result<(), String> {
-    let sources = jn.sources;
+/// The first table, read in the order of a key until the LIMIT is met.
+fn in_order(sources: &Sources, conds: &[Expr], here: &[&Expr], plan: &super::Plan, back: bool, ctx: &mut Ctx) -> Line {
+    let row: Row = vec![None; sources.len()];
+    let mut l = access(sources, 0, conds, plan, &row, ctx);
+    if plan.score.0 == 0 && !plan.score.1 {
+        let t = &sources[0].def;
+        l.how = Some("index");
+        l.key_len = Some(plan.index.map_or(&t.pk, |i| &t.indexes[i].parts).iter().map(|p| part_len(t, p)).sum());
+    }
+    where_and_more(&mut l, sources, 0, here, Some(plan));
+    if back {
+        l.extra.push("Backward index scan".into());
+    }
+    l
+}
+
+/// `join_rows` would read these tables. `tried`: an order it tries before
+/// the written one (where each table is written, and how far it goes).
+pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: Option<(&[usize], &From0)>, rd: &dyn Reader, ctx: &mut Ctx) -> Result<(), String> {
+    let at_level = at_levels(sources, filter);
+    let in_key_order = tried.and_then(|(_, f)| f.ordered.as_ref());
+    if let Some((order, _)) = tried {
+        trace(|t| {
+            if t.names.len() == order.len() {
+                t.names = order.iter().map(|&o| t.names[o].clone()).collect();
+            }
+            if in_key_order.is_some() {
+                t.after.retain(|a| *a != "Using filesort");
+            }
+        });
+    }
     let write = trace(|t| t.write.take());
     let targets = write.map(|(targets, sets)| {
         let ons = sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref())));
-        let all: Vec<&Expr> = sets.iter().chain(ons).chain(jn.filter).collect();
+        let all: Vec<&Expr> = sets.iter().chain(ons).chain(filter).collect();
         subqueries(&all, sources, ctx).map(|()| targets)
     });
     let targets = targets.transpose()?;
@@ -313,8 +342,8 @@ pub(super) fn joins(jn: &Joins, ctx: &mut Ctx) -> Result<(), String> {
     let mut one = true;
     let mut lines: Vec<Line> = Vec::new();
     for (j, src) in sources.iter().enumerate() {
-        let (conds, on_conds) = jn.conds(j);
-        let here = jn.here(j, &on_conds);
+        let conds = &steps[j].conds;
+        let here: Vec<&Expr> = steps[j].here.iter().collect();
         // Never true, whatever the rows before are?
         let own: Vec<Expr> = conds.iter().filter(|c| refs(c, sources).is_some_and(|r| r.iter().all(|&x| x == j))).cloned().collect();
         if super::plan_for(src, j, &own, sources, &alone, ctx).is_some_and(|p| p.score.0 == usize::MAX) {
@@ -329,13 +358,15 @@ pub(super) fn joins(jn: &Joins, ctx: &mut Ctx) -> Result<(), String> {
         let rounds = if j == 0 { 1 } else { SAMPLES.len() };
         let rows: Vec<Row> = (0..rounds).map(|r| sample_row(sources, j, r)).collect();
         // (A sample that gives NULL says nothing of the others.)
-        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, &conds, sources, r, ctx))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
+        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, conds, sources, r, ctx))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
         let same = |a: &Option<super::Plan>, b: &Option<super::Plan>| a.as_ref().map(|p| (p.index, p.score, p.ranges.len())) == b.as_ref().map(|p| (p.index, p.score, p.ranges.len()));
         let mut unique = false;
         let mut l;
-        if plans.is_empty() || !plans.iter().all(|(_, p)| same(p, &plans[0].1)) {
+        if let (0, Some((p, back, _))) = (j, in_key_order) {
+            l = in_order(sources, conds, &here, p, *back, ctx);
+        } else if plans.is_empty() || !plans.iter().all(|(_, p)| same(p, &plans[0].1)) {
             l = Line { table: Some(table_name(sources, j)), how: Some("ALL"), possible: rows.iter().fold(Vec::new(), |mut all, r| {
-                possible(sources, j, &conds, r, ctx).into_iter().for_each(|k| if !all.contains(&k) { all.push(k) });
+                possible(sources, j, conds, r, ctx).into_iter().for_each(|k| if !all.contains(&k) { all.push(k) });
                 all
             }), ..Line::default() };
             let map = keys(&src.def).iter().enumerate().filter(|(_, k)| l.possible.contains(&k.1)).fold(0u64, |m, (i, _)| m | 1u64.checked_shl(i as u32).unwrap_or(0));
@@ -343,28 +374,31 @@ pub(super) fn joins(jn: &Joins, ctx: &mut Ctx) -> Result<(), String> {
         } else {
             let (row, plan) = plans.into_iter().next().unwrap();
             // Read again for each row before it, unless its rows are held.
-            let held = (!one).then(|| Buffer::build(jn, j, &conds, &here, plan.as_ref(), ctx)).flatten();
+            let held = (!one).then(|| Buffer::build(sources, &steps[j], j, rd, plan.as_ref(), None, None, ctx)).flatten();
             let join = held.map(|b| if b.probe.is_empty() { "Using join buffer (Block Nested Loop)" } else { "Using join buffer (hash join)" });
             let (plan, row) = if join.is_some() { (trace(|t| t.held.take()).flatten(), &alone) } else { (plan, row) };
             l = match &plan {
                 Some(p) => {
                     unique = p.score.2 && points(p) <= 1;
-                    access(sources, j, &conds, p, row, ctx)
+                    access(sources, j, conds, p, row, ctx)
                 }
                 None => Line { table: Some(table_name(sources, j)), how: Some("ALL"), ..Line::default() },
             };
-            l.possible = possible(sources, j, &conds, row, ctx);
+            l.possible = possible(sources, j, conds, row, ctx);
             where_and_more(&mut l, sources, j, &here, plan.as_ref());
             l.extra.extend(join.map(String::from));
         }
         // Conditions tested once a group of tables, or every table, is there.
-        let late = sources[..=j].iter().enumerate().any(|(at, x)| x.groups.iter().any(|g| g.on.is_some() && at + g.len == j + 1)) || (j + 1 == sources.len() && jn.at_level.iter().any(|l| l.is_none()));
+        let late = sources[..=j].iter().enumerate().any(|(at, x)| x.groups.iter().any(|g| g.on.is_some() && at + g.len == j + 1)) || (j + 1 == sources.len() && at_level.iter().any(|l| l.is_none()));
         if late && !l.extra.iter().any(|x| x == "Using where") {
             l.filtered = false;
             l.extra.insert(0, "Using where".into());
         }
         if targets.as_ref().is_some_and(|t| !t.contains(&j)) {
             l.kind = "SIMPLE".into();
+        }
+        if let (0, Some((_, from))) = (j, tried) {
+            l.extra.push(format!("Tried first, up to {} rows", from.most));
         }
         one &= unique;
         lines.push(l);
@@ -392,8 +426,7 @@ pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool
     });
     let all: Vec<&Expr> = order_by.iter().map(|(e, _)| e).collect();
     subqueries(&all, sources, ctx)?;
-    let held = RefCell::new(vec![Held::Probed(0)]);
-    joins(&Joins { sources, filter: conds, at_level: &[Some(0)].repeat(conds.len()), rd, held: &held }, ctx)
+    joins(sources, conds, &steps(sources, conds, ctx), None, rd, ctx)
 }
 
 /// `group_extrema` would seek the ends of each group in the index `id`
@@ -580,8 +613,8 @@ fn sample(kind: &Kind, round: usize) -> Value {
 }
 
 /// A row for each table before `upto`.
-fn sample_row(sources: &Sources, upto: usize, round: usize) -> Row {
-    sources.iter().enumerate().map(|(i, s)| (i < upto).then(|| s.def.columns.iter().map(|c| sample(&c.kind, round)).collect())).collect()
+fn sample_row(sources: &Sources, upto: usize, round: usize) -> Row<'static> {
+    sources.iter().enumerate().map(|(i, s)| (i < upto).then(|| s.def.columns.iter().map(|c| sample(&c.kind, round)).collect::<Vec<_>>().into())).collect()
 }
 
 /// Tell the subqueries of these expressions, each once (as they are run
@@ -767,6 +800,10 @@ mod tests {
     }
     impl Reader for Seen {
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
+            // (Reading a row found by an index is no walk of the primary key.)
+            if k[4..6] != [0, 0] {
+                self.note(k);
+            }
             self.0.borrow().get(k).cloned()
         }
         fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -838,6 +875,12 @@ mod tests {
             ("SELECT * FROM a JOIN b ON b.d = a.d", vec!["SIMPLE|a|ALL|-|-|-|-", "SIMPLE|b|ALL|-|-|-|Using where; Using join buffer (hash join)"]),
             // One row before it: read once, nothing to hold.
             ("SELECT * FROM a JOIN b ON b.d = a.d WHERE a.id = 1", vec!["SIMPLE|a|const|PRIMARY|4|const|-", "SIMPLE|b|ALL|-|-|-|Using where"]),
+            // An order tried before the written one.
+            ("SELECT P.id, Q.g FROM b Q JOIN a P ON P.x = Q.x WHERE P.id = 1", vec!["SIMPLE|P|const|PRIMARY|4|const|Tried first, up to 60 rows", "SIMPLE|Q|ref|kx|5|app.P.x|-"]),
+            ("SELECT * FROM a JOIN b ON b.g = a.x ORDER BY a.id DESC LIMIT 3", vec!["SIMPLE|a|index|PRIMARY|4|-|Backward index scan; Tried first, up to 150 rows", "SIMPLE|b|ref|PRIMARY|4|app.a.x|-"]),
+            ("SELECT * FROM a RIGHT JOIN b ON a.id = b.x WHERE a.y = 1", vec!["SIMPLE|b|ALL|-|-|-|-", "SIMPLE|a|eq_ref|PRIMARY|4|app.b.x|Using where"]),
+            // The bracketed table that the ON is about goes first, by its own name.
+            ("SELECT * FROM a P JOIN a Q ON Q.y = P.x RIGHT JOIN b ON Q.id = b.x", vec!["SIMPLE|b|ALL|-|-|-|-", "SIMPLE|Q|eq_ref|PRIMARY|4|app.b.x|-", "SIMPLE|P|ref|kx|5|app.Q.y|Using where"]),
             // A key or not, by what the document holds.
             ("SELECT * FROM b JOIN a ON a.id = b.j->'$.k'", vec!["SIMPLE|b|ALL|-|-|-|-", "SIMPLE|a|ALL|-|-|-|Range checked for each record (index map: 0x1)"]),
             ("SELECT * FROM a WHERE id IN (SELECT x FROM b WHERE b.g = a.y)", vec!["PRIMARY|a|ALL|-|-|-|Using where", "DEPENDENT SUBQUERY|b|ref|PRIMARY|4|const|-"]),
@@ -872,7 +915,7 @@ mod tests {
             seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
             (seed >> 33) as usize % to
         };
-        let (mut checked, mut nonempty) = (0, 0);
+        let (mut checked, mut nonempty, mut orders) = (0, 0, 0);
         for _ in 0..4000 {
             let tables: Vec<&str> = (0..1 + n(3)).map(|_| ["a", "b"][n(2)]).collect();
             let ints = |t: &str| if t == "a" { vec!["id", "x", "y", "u"] } else { vec!["g", "x"] };
@@ -922,7 +965,23 @@ mod tests {
             assert!(walked.is_empty(), "EXPLAIN {} walked {:?}", sql, walked);
             let mut told = BTreeSet::new();
             let mut sure = BTreeSet::new();
-            for l in lines.iter().filter(|l| l[2] != "-") {
+            // An order may be tried first, and given up for the written one.
+            let mut all = lines.clone();
+            let tried = lines.iter().any(|l| l[11].contains("Tried first"));
+            if tried {
+                orders += 1;
+                for i in 1.. {
+                    GIVEN_UP.set(i);
+                    let next = tell(&db, &sql).unwrap();
+                    GIVEN_UP.set(0);
+                    let last = !next.iter().any(|l| l[11].contains("Tried first"));
+                    all.extend(next);
+                    if last {
+                        break;
+                    }
+                }
+            }
+            for l in all.iter().filter(|l| l[2] != "-") {
                 let def = &cat.tables[&format!("app.{}", tables[l[2][1..].parse::<usize>().unwrap()])];
                 if l[11].starts_with("Range checked") {
                     (0..8).for_each(|i| { told.insert((def.id, i)); });
@@ -938,7 +997,7 @@ mod tests {
                         told.insert((def.id, 0));
                     }
                 }
-                if !l[11].contains("join buffer") && !l[11].contains("Impossible") {
+                if !tried && !l[11].contains("join buffer") && !l[11].contains("Impossible") && !(id == 0 && l[4] == "eq_ref") {
                     sure.insert((def.id, id));
                 }
             }
@@ -953,7 +1012,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert!(checked == 4000 && nonempty > 800, "{} of {}", nonempty, checked);
+        assert!(checked == 4000 && nonempty > 800 && orders > 200, "{} of {}, {}", nonempty, checked, orders);
     }
 
     #[test]

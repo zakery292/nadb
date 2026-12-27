@@ -168,7 +168,8 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | ✅ P1 | Filters and grouping over 2.55 M rows: about 0.3 s and 0.55 s on three CPUs |
 | ⬜ P2 | CPU per scanned row: about three times that of a B-tree database on narrow rows |
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
-| ⬜ P4 | Joins and transaction reads on several threads |
+| ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
+| ⬜ P6 | Transaction reads on several threads |
 | ✅ P5 | `GROUP BY` with only `MIN`/`MAX` of the next index column: a seek per group (08) |
 
 ## Later, not planned

@@ -305,8 +305,18 @@ impl Reader for Watched<'_> {
         self.base.visit_where(start, end, keep, f)
     }
     fn parallel(&self, start: &[u8], end: &[u8], work: &ParWork) -> bool {
-        self.note(start, end);
-        self.base.parallel(start, end, work)
+        // (Asked only whether it can be: nothing is read.)
+        let read = std::sync::atomic::AtomicBool::new(false);
+        let done = self.base.parallel(start, end, &|rows| {
+            work(&mut |f| {
+                read.store(true, std::sync::atomic::Ordering::Relaxed);
+                rows(f)
+            })
+        });
+        if read.into_inner() {
+            self.note(start, end);
+        }
+        done
     }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.note(start, end);
