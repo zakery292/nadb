@@ -1117,12 +1117,17 @@ impl Conn {
             }
             Stmt::CreateTable(ct) => {
                 let (d, n) = split(&ct.name);
-                needs.push(("CREATE", d, Some(n)));
+                needs.push(("CREATE", d.clone(), Some(n)));
                 // A foreign key reads its parent (a refused child row says
                 // whether a parent row exists) and blocks deletes there:
                 // REFERENCES on every parent (review of 322f967).
                 for fk in &ct.foreign_keys {
-                    let (pd, pn) = split(&fk.ref_table);
+                    // A bare parent is in the CHILD's database (fk.rs), not
+                    // the session's (review of aaf3a17).
+                    let (pd, pn) = match fk.ref_table.split_once('.') {
+                        Some((x, y)) => (x.to_string(), y.to_string()),
+                        None => (d.clone(), fk.ref_table.clone()),
+                    };
                     needs.push(("REFERENCES", pd, Some(pn)));
                 }
             }
@@ -1134,7 +1139,7 @@ impl Conn {
             }
             Stmt::AlterTable(a) => {
                 let (d, n) = split(&a.name);
-                needs.push(("ALTER", d, Some(n)));
+                needs.push(("ALTER", d.clone(), Some(n)));
                 use nadb_sql::ast::AlterAction;
                 for act in &a.actions {
                     let def = match act {
@@ -1142,7 +1147,12 @@ impl Conn {
                         _ => continue,
                     };
                     for fk in &def.foreign_keys {
-                        let (pd, pn) = split(&fk.ref_table);
+                        // A bare parent is in the CHILD's database (fk.rs), not
+                    // the session's (review of aaf3a17).
+                    let (pd, pn) = match fk.ref_table.split_once('.') {
+                        Some((x, y)) => (x.to_string(), y.to_string()),
+                        None => (d.clone(), fk.ref_table.clone()),
+                    };
                         needs.push(("REFERENCES", pd, Some(pn)));
                     }
                 }
