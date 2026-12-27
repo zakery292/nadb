@@ -98,19 +98,24 @@ pub fn rows(only: Option<(&str, &str)>) -> Vec<Vec<Value>> {
     out
 }
 
-/// A statement's text without the passwords in it (as MySQL's logs write it).
+/// A statement's text without the passwords in it. After IDENTIFIED, and
+/// after SET PASSWORD, nothing is shown at all: a password there may be
+/// written in more ways than one, also as a bare word (review of 9695700).
+/// After PASSWORD elsewhere (a column, say) texts are left out.
 fn without_secrets(sql: &str) -> String {
-    let word = |t: &Tok| matches!(t, Tok::Word(w) if ["IDENTIFIED", "PASSWORD"].iter().any(|k| w.eq_ignore_ascii_case(k)));
     let low = sql.to_ascii_uppercase();
     let Some(first) = ["IDENTIFIED", "PASSWORD"].iter().filter_map(|k| low.find(k)).min() else { return sql.into() };
-    let toks = match tokenize(sql) {
-        Ok(t) => t,
-        // (Cut off in the middle, or no SQL at all.)
-        Err(_) => return format!("{}<secret>", &sql[..first]),
-    };
+    let cut = |at: usize| format!("{}<secret>", &sql[..at]);
+    // (Cut off in the middle, or no SQL at all.)
+    let Ok(toks) = tokenize(sql) else { return cut(first) };
+    let is = |t: &Tok, k: &str| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(k));
     let (mut out, mut at, mut after) = (String::new(), 0, false);
-    for t in &toks {
-        after |= word(&t.tok);
+    for (i, t) in toks.iter().enumerate() {
+        let password = is(&t.tok, "PASSWORD");
+        if is(&t.tok, "IDENTIFIED") || password && i > 0 && is(&toks[i - 1].tok, "SET") {
+            return format!("{}{}<secret>", out, &sql[at..t.end]);
+        }
+        after |= password;
         if after && matches!(t.tok, Tok::Str(_)) {
             out.push_str(&sql[at..t.start]);
             out.push_str("<secret>");
@@ -127,9 +132,14 @@ mod tests {
     #[test]
     fn passwords_are_not_shown() {
         for (sql, shown) in [
-            ("CREATE USER 'a'@'%' IDENTIFIED BY 'pw'", "CREATE USER 'a'@'%' IDENTIFIED BY <secret>"),
-            ("alter user a identified with mysql_native_password by 'it''s'", "alter user a identified with mysql_native_password by <secret>"),
-            ("SET PASSWORD FOR 'a' = 'pw'", "SET PASSWORD FOR <secret> = <secret>"),
+            ("CREATE USER 'a'@'%' IDENTIFIED BY 'pw'", "CREATE USER 'a'@'%' IDENTIFIED<secret>"),
+            ("CREATE USER a IDENTIFIED BY pw", "CREATE USER a IDENTIFIED<secret>"),
+            ("CREATE USER a IDENTIFIED BY `pw`, b identified/**/by \"pw\"", "CREATE USER a IDENTIFIED<secret>"),
+            ("SELECT 1; alter user a identified with mysql_native_password by 'it''s' REPLACE old", "SELECT 1; alter user a identified<secret>"),
+            ("SET PASSWORD FOR 'a' = pw", "SET PASSWORD<secret>"),
+            ("set /* x */ password = 'pw'", "set /* x */ password<secret>"),
+            ("UPDATE u SET a = 1, password = 'pw' WHERE id = 2", "UPDATE u SET a = 1, password = <secret> WHERE id = 2"),
+            ("UPDATE u SET password = 'pw'", "UPDATE u SET password<secret>"),
             ("CREATE USER a IDENTIFIED BY 'cut of", "CREATE USER a <secret>"),
             ("SELECT 'x'", "SELECT 'x'"),
         ] {
