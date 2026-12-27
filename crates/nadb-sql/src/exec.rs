@@ -270,7 +270,17 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
             crate::catalog::check_column_exprs(ct)?;
-            let def = TableDef::new(ct, id, &name)?; // validate before writing
+            let mut def = TableDef::new(ct, id, &name)?; // validate before writing
+            // The index MySQL adds for a foreign key none serves: written
+            // into the stored statement, so it is made with the table and
+            // never at a later load (M3.7).
+            let fk_sql = crate::alter::with_fk_indexes(ct, &def)?;
+            if let Some(t) = &fk_sql {
+                let Some(Stmt::CreateTable(ct2)) = crate::parse_script(t).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
+                    return Err("CREATE TABLE with its foreign-key indexes did not read back".into());
+                };
+                def = TableDef::new(&ct2, id, &name)?;
+            }
             crate::checks::validate(&def, cat)?;
             if s.offset != 0 {
                 crate::zone::refuse_default(&def, None)?;
@@ -282,7 +292,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(sql.trim().as_bytes());
+            v.extend_from_slice(fk_sql.as_deref().unwrap_or(sql.trim()).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if let Some(start) = def.auto_increment_start {
@@ -1907,5 +1917,58 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             assert_eq!(e, format!("Invalid default value for '{}'", col), "{}", sql);
         }
         run(&db, "CREATE TABLE ok (id INT PRIMARY KEY, a INT DEFAULT '5', b DECIMAL(5,2) DEFAULT '0.00', c VARCHAR(3) DEFAULT 'abc', e ENUM('a','b') DEFAULT 'b', f BOOLEAN DEFAULT FALSE, g DATETIME DEFAULT CURRENT_TIMESTAMP, h INT NULL DEFAULT NULL)").unwrap();
+    }
+
+    /// ROADMAP M3.7: the index MySQL makes for a foreign key none serves.
+    #[test]
+    fn foreign_key_index() {
+        let db = Mem::default();
+        let keys = |t: &str| -> Vec<String> {
+            let cat = Catalog::load(&db).unwrap();
+            let def = cat.get(&format!("app.{}", t)).unwrap().clone();
+            def.indexes.iter().map(|i| format!("{}({})", i.name, i.parts.iter().map(|p| def.columns[p.col].name.clone()).collect::<Vec<_>>().join(","))).collect()
+        };
+        let show = |t: &str| crate::describe::create_table(&Catalog::load(&db).unwrap(), &Catalog::load(&db).unwrap().get(&format!("app.{}", t)).unwrap().clone());
+        run(&db, "CREATE TABLE p (id INT PRIMARY KEY, a INT, b INT, KEY (a, b))").unwrap();
+        // Named after the constraint, else the column; none when an index
+        // (or the primary key) starts with the key's columns.
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY, pid INT, qid INT, rid INT, CONSTRAINT fk_q FOREIGN KEY (qid) REFERENCES p (id), FOREIGN KEY (pid) REFERENCES p (id), KEY k_r (rid, pid), FOREIGN KEY (rid) REFERENCES p (id), FOREIGN KEY (id) REFERENCES p (id))").unwrap();
+        assert_eq!(keys("c"), vec!["k_r(rid,pid)", "fk_q(qid)", "pid(pid)"]);
+        let sc = show("c");
+        assert!(sc.contains("KEY `fk_q` (`qid`)") && !sc.contains("nadb:fk"), "{}", sc);
+        run(&db, "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)").unwrap();
+        run(&db, "INSERT INTO c VALUES (1, 1, 2, 1), (2, 2, 1, 2)").unwrap();
+        assert_eq!(r_ok(&db, "SELECT id FROM c WHERE qid = 2"), vec!["1"]);
+        // DROP INDEX refused while a key needs it (1553); with the key, fine.
+        assert_eq!(run(&db, "DROP INDEX fk_q ON c").unwrap_err(), "Cannot drop index 'fk_q': needed in a foreign key constraint");
+        assert_eq!(run(&db, "ALTER TABLE c DROP INDEX k_r").unwrap_err(), "Cannot drop index 'k_r': needed in a foreign key constraint");
+        // A fitting index added later replaces the one made by itself...
+        run(&db, "CREATE INDEX q_and_r ON c (qid, rid)").unwrap();
+        assert_eq!(keys("c"), vec!["k_r(rid,pid)", "pid(pid)", "q_and_r(qid,rid)"]);
+        // ... but not one written by hand, and a dropped key leaves its index.
+        run(&db, "ALTER TABLE c DROP FOREIGN KEY fk_q").unwrap();
+        run(&db, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_2, ADD KEY (pid, qid)").unwrap();
+        assert_eq!(keys("c"), vec!["k_r(rid,pid)", "pid(pid)", "q_and_r(qid,rid)", "pid_2(pid,qid)"]);
+        run(&db, "ALTER TABLE c DROP INDEX q_and_r").unwrap();
+        // ALTER ADD FOREIGN KEY builds its index over the rows there.
+        run(&db, "ALTER TABLE c ADD COLUMN sid INT, ADD CONSTRAINT fk_s FOREIGN KEY (sid) REFERENCES p (id)").unwrap();
+        assert!(keys("c").contains(&"fk_s(sid)".to_string()));
+        run(&db, "UPDATE c SET sid = 2 WHERE id = 1").unwrap();
+        assert_eq!(r_ok(&db, "SELECT id FROM c WHERE sid = 2"), vec!["1"]);
+        // A dropped key and its index together.
+        run(&db, "ALTER TABLE c DROP FOREIGN KEY fk_s, DROP INDEX fk_s").unwrap();
+        assert!(!keys("c").contains(&"fk_s(sid)".to_string()));
+        // The made index stays one after another ALTER (its mark is kept).
+        run(&db, "ALTER TABLE c ADD CONSTRAINT fk_t FOREIGN KEY (qid) REFERENCES p (id)").unwrap();
+        run(&db, "ALTER TABLE c ADD COLUMN z INT").unwrap();
+        assert!(keys("c").iter().any(|k| k == "fk_t(qid)"), "{:?}", keys("c"));
+        run(&db, "ALTER TABLE c ADD UNIQUE KEY u_q (qid, id)").unwrap();
+        assert!(!keys("c").iter().any(|k| k.starts_with("fk_t(")), "{:?}", keys("c"));
+        // The constraint's name taken by an index: 1061.
+        assert_eq!(run(&db, "CREATE TABLE d (id INT PRIMARY KEY, x INT, y INT, KEY k (y), CONSTRAINT k FOREIGN KEY (x) REFERENCES p (id))").unwrap_err(), "Duplicate key name 'k'");
+    }
+
+    fn r_ok(db: &Mem, sql: &str) -> Vec<String> {
+        rows(db, sql).into_iter().map(|r| r.join(",")).collect()
     }
 }

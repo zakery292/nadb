@@ -58,6 +58,19 @@ struct Work {
     fks: Vec<(String, ForeignKey)>,
     checks: Vec<(String, Check)>,
     options: String,
+    /// Indexes made for a foreign key that had none (by name): MySQL drops
+    /// such an index by itself when another one comes that can serve.
+    made: Vec<String>,
+}
+
+/// The mark of an index made for a foreign key, kept in the stored CREATE
+/// TABLE (a comment, so SHOW CREATE TABLE and the parser do not see it).
+const FK_MADE: &str = "/*nadb:fk*/";
+
+/// Can this index serve the foreign key: its first columns are the key's,
+/// in order and whole?
+fn serves(ix: &Index, fk: &ForeignKey) -> bool {
+    ix.parts.len() >= fk.columns.len() && ix.parts.iter().zip(&fk.columns).all(|(p, c)| p.prefix.is_none() && p.column.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)))
 }
 
 fn find(v: &[(String, impl Sized)], n: &str) -> Option<usize> {
@@ -253,7 +266,7 @@ fn key_name(ix: &Index, taken: &[(String, Index)]) -> String {
 impl Work {
     fn from(ct: &CreateTable, old: &TableDef) -> Result<Work, String> {
         let short = old.name.rsplit('.').next().unwrap_or(&old.name).to_string();
-        let mut w = Work { short: short.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone() };
+        let mut w = Work { short: short.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone(), made: vec![] };
         let mut k = 0;
         let mut inline_unique = Vec::new();
         for (e, src) in &ct.elements {
@@ -277,6 +290,9 @@ impl Work {
                     }
                     let name = old.indexes.get(k).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
                     k += 1;
+                    if src.contains(FK_MADE) {
+                        w.made.push(name.clone());
+                    }
                     w.indexes.push((name, ix));
                 }
                 Elem::ForeignKey(i) => {
@@ -296,6 +312,50 @@ impl Work {
         Ok(w)
     }
 
+    /// The indexes foreign keys need, once the actions are done, as MySQL:
+    /// a key added without an index that serves it gets one (named after
+    /// its constraint, else its first column); one made that way goes when
+    /// another index serves every key it did; and an index a key that was
+    /// there before needs cannot be dropped (1553). `before`: the keys and
+    /// indexes the table had (none for CREATE TABLE).
+    fn fk_indexes(&mut self, before: &[(String, ForeignKey)], had: &[(String, Index)]) -> Result<(), String> {
+        let all = |w: &Work, skip: Option<usize>| -> Vec<Index> { w.primary.iter().cloned().chain(w.indexes.iter().enumerate().filter(|(i, _)| Some(*i) != skip).map(|(_, (_, x))| x.clone())).collect() };
+        for (n, fk) in &self.fks {
+            if all(self, None).iter().any(|ix| serves(ix, fk)) || find(before, n).is_none() {
+                continue;
+            }
+            if let Some((gone, _)) = had.iter().find(|(g, ix)| serves(ix, fk) && (if g == "PRIMARY" { self.primary.is_none() } else { find(&self.indexes, g).is_none() })) {
+                return Err(format!("Cannot drop index '{}': needed in a foreign key constraint", gone));
+            }
+        }
+        for m in self.made.clone() {
+            let Some(i) = find(&self.indexes, &m) else {
+                self.made.retain(|x| !x.eq_ignore_ascii_case(&m));
+                continue;
+            };
+            let users: Vec<&ForeignKey> = self.fks.iter().map(|(_, fk)| fk).filter(|fk| serves(&self.indexes[i].1, fk)).collect();
+            // (A key dropped leaves its index, as MySQL.)
+            if !users.is_empty() && users.iter().all(|fk| all(self, Some(i)).iter().any(|ix| serves(ix, fk))) {
+                self.indexes.remove(i);
+                self.made.retain(|x| !x.eq_ignore_ascii_case(&m));
+            }
+        }
+        for (n, fk) in self.fks.clone() {
+            if find(before, &n).is_some() || all(self, None).iter().any(|ix| serves(ix, &fk)) {
+                continue;
+            }
+            let ix = Index { kind: IndexKind::Plain, name: None, parts: fk.columns.iter().map(|c| IndexPart { column: Some(c.clone()), expr: None, prefix: None, desc: false }).collect(), using: None, comment: None, invisible: false };
+            let name = match &fk.name {
+                Some(c) if find(&self.indexes, c).is_some() || c.eq_ignore_ascii_case("PRIMARY") => return Err(format!("Duplicate key name '{}'", c)),
+                Some(c) => c.clone(),
+                None => key_name(&ix, &self.indexes),
+            };
+            self.made.push(name.clone());
+            self.indexes.push((name, ix));
+        }
+        Ok(())
+    }
+
     fn col(&self, n: &str) -> Option<usize> {
         self.cols.iter().position(|c| c.name.eq_ignore_ascii_case(n))
     }
@@ -305,7 +365,10 @@ impl Work {
         if let Some(p) = &self.primary {
             el.push(index_sql(None, p));
         }
-        el.extend(self.indexes.iter().map(|(n, ix)| index_sql(Some(n), ix)));
+        el.extend(self.indexes.iter().map(|(n, ix)| {
+            let s = index_sql(Some(n), ix);
+            if self.made.iter().any(|m| m.eq_ignore_ascii_case(n)) { s.replacen("KEY ", &format!("KEY {} ", FK_MADE), 1) } else { s }
+        }));
         el.extend(self.fks.iter().map(|(n, fk)| fk_sql(n, fk)));
         el.extend(self.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({}){}", qi(n), c.src, if c.enforced { "" } else { " /*!80016 NOT ENFORCED */" })));
         let mut s = format!("CREATE TABLE {} (\n  {}\n)", qi(&self.short), el.join(",\n  "));
@@ -599,6 +662,8 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
     };
     let mut w = Work::from(&ct, &old)?;
+    let before_fks = w.fks.clone();
+    let had: Vec<(String, Index)> = w.primary.iter().map(|p| ("PRIMARY".to_string(), p.clone())).chain(w.indexes.iter().cloned()).collect();
     // Generated columns' expressions name columns too.
     let exprs: Vec<(String, Expr)> = ct.columns.iter().filter_map(|c| c.generated.as_ref().map(|(e, _)| (format!("generated column {}", c.name), e.clone()))).collect();
     // Does it change the checks and nothing else?
@@ -612,6 +677,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         };
         w.apply(act, &exprs)?;
     }
+    w.fk_indexes(&before_fks, &had)?;
     w.name_checks();
     let sql = w.sql();
     let Some(Stmt::CreateTable(new_ct)) = crate::parse_script(&sql).map_err(|e| format!("ALTER TABLE built a statement nadb cannot read back ({}): {}", e, sql))?.into_iter().next().map(|p| p.stmt) else {
@@ -758,4 +824,20 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
 fn show(vals: &[Value]) -> String {
     vals.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("-")
+}
+
+/// CREATE TABLE's statement with the indexes its foreign keys need (as
+/// MySQL, which adds one for a key no index serves), or None when none is
+/// needed or the table is one this module cannot rewrite.
+pub(crate) fn with_fk_indexes(ct: &CreateTable, def: &TableDef) -> Result<Option<String>, String> {
+    if ct.foreign_keys.is_empty() {
+        return Ok(None);
+    }
+    let Ok(mut w) = Work::from(ct, def) else { return Ok(None) };
+    w.fk_indexes(&[], &[])?;
+    if w.made.is_empty() {
+        return Ok(None);
+    }
+    w.name_checks();
+    Ok(Some(w.sql()))
 }

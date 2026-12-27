@@ -890,6 +890,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("check that column/key exists") => (1091, "42000"),
         _ if d.contains("multiple primary key defined") => (1068, "42000"),
         _ if d.contains("invalid use of null value") => (1138, "22004"),
+        _ if d.starts_with("cannot drop index") && d.contains("needed in a foreign key constraint") => (1553, "HY000"),
         _ if d.contains("needed in a foreign key constraint") => (1828, "HY000"),
         _ if d.contains("is not a floating-point number") => (1265, "01000"),
         _ if d.starts_with("column ") && d.ends_with("is not a number") => (1366, "HY000"),
