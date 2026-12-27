@@ -421,6 +421,14 @@ pub struct Select {
     /// `UNION [ALL | DISTINCT]` members after this one (true = ALL). A
     /// union's own ORDER BY / LIMIT wrap it as a derived table (parser).
     pub union: Vec<(bool, Select)>,
+    /// FOR UPDATE, FOR SHARE.
+    pub lock: Option<RowLock>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLock {
+    pub share: bool,
+    pub nowait: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

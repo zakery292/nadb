@@ -59,7 +59,7 @@ by counting what the reference application's code uses.
 | ✅ M2.3 | Window functions: ranking, `LAG`/`LEAD`, `FIRST`/`LAST`/`NTH_VALUE`, aggregates, named windows, `ROWS` and `RANGE` frames; about 19,000 random queries answered as MySQL. Not the DISTINCT, `GROUPS` or `GROUP_CONCAT` forms (nor MySQL 8.0). Still open: a case-insensitive column compared with a subquery on a `_bin` column compares case-insensitively |
 | ✅ M2.4 | `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `IS_FREE_LOCK`, `IS_USED_LOCK`, `DO`: 30 steps with three connections answered as MySQL | 10 |
 | ✅ M2.5 | Views: `CREATE [OR REPLACE]`, `ALTER`, `DROP`, `SHOW CREATE VIEW`, `information_schema.VIEWS`, dumps with views; read with the definer's rights or the caller's. A view that only picks rows and columns uses its table's indexes. Read-only: MySQL can write through some views, nadb refuses that |
-| ⬜ M2.6 | `SELECT ... FOR UPDATE`: accepted, and conflicts are found at COMMIT. Check that it is enough for the places that use it; `SKIP LOCKED` skips nothing |
+| ✅ M2.6 | `SELECT ... FOR UPDATE` / `FOR SHARE` / `NOWAIT`: rows are locked, others wait (50 s), deadlocks get 1213; 112 steps with four connections answered as MySQL. `SKIP LOCKED` is refused. Locks cover the index ranges read, sometimes more of a range than InnoDB's |
 
 **M3. Missing, and commonly needed**
 

@@ -30,6 +30,7 @@ mod sysinfo;
 mod wal;
 mod limits;
 mod locks;
+mod rowlocks;
 mod prio;
 mod answer;
 #[cfg(feature = "alloc-trace")]

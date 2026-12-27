@@ -779,6 +779,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("select contains a variable or parameter", 1351, "HY000"),
         ("of the insert is not insertable-into", 1471, "HY000"),
         ("is not updatable", 1288, "HY000"),
+        ("lock wait timeout exceeded", 1205, "HY000"),
+        ("and nowait is set", 3572, "HY000"),
         ("you cannot use the window function '", 3593, "HY000"),
         ("you cannot use the alias '", 3594, "HY000"),
         ("legacy position indication", 3592, "HY000"),
@@ -1576,6 +1578,14 @@ impl Conn {
                     // not filtered per grant yet: docs/10).
                     if !d.eq_ignore_ascii_case("information_schema") {
                         needs.push(("SELECT", d, Some(n)));
+                    }
+                }
+                // FOR UPDATE keeps others from writing: for those who may
+                // change the table themselves.
+                if sel.lock.is_some_and(|l| !l.share) {
+                    for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).filter(|t| t.sub.is_none()) {
+                        let (d, n) = of(t);
+                        self.need("UPDATE", &d, Some(&n)).or_else(|e| self.need("DELETE", &d, Some(&n)).map_err(|_| e))?;
                     }
                 }
             }

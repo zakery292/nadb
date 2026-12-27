@@ -391,7 +391,7 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
-            union: Vec::new(),
+            union: Vec::new(), lock: None,
         })
     }
 
@@ -631,7 +631,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new() };
+        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None };
         if self.eat_kw("FROM") {
             if self.is_kw("DUAL") {
                 self.bump();
@@ -672,16 +672,26 @@ impl<'a> Parser<'a> {
         (sel.limit, sel.offset) = self.limit()?;
         // Locking reads: the statement is answered from a consistent state.
         if self.eat_kw("FOR") {
-            if !(self.eat_kw("UPDATE") || self.eat_kw("SHARE")) {
+            let share = !self.eat_kw("UPDATE");
+            if share && !self.eat_kw("SHARE") {
                 return self.err("expected FOR UPDATE or FOR SHARE");
             }
-            if self.eat_kw("NOWAIT") || self.eat_kw("SKIP") {
-                self.eat_kw("LOCKED");
+            // (OF: the others are locked too.)
+            if self.eat_kw("OF") {
+                self.ident()?;
+                while self.eat_sym(",") {
+                    self.ident()?;
+                }
             }
+            if self.eat_kw("SKIP") {
+                return self.err("SKIP LOCKED is not supported yet");
+            }
+            sel.lock = Some(RowLock { share, nowait: self.eat_kw("NOWAIT") });
         } else if self.eat_kw("LOCK") {
             self.expect_kw("IN")?;
             self.expect_kw("SHARE")?;
             self.expect_kw("MODE")?;
+            sel.lock = Some(RowLock { share: true, nowait: false });
         }
         Ok(sel)
     }

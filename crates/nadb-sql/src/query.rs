@@ -4354,7 +4354,7 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
     if all_tables(table, joins).all(|t| t.sub.is_none()) {
         return then(table, joins, cat, rd, ctx);
     }
-    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new() };
+    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None };
     let (head, ov) = derive(&head, cat, rd, ctx, s)?;
     then(head.from.as_ref().unwrap(), &head.joins, &ov.cat, &ov, ctx)
 }
@@ -4559,6 +4559,9 @@ fn few_keys(f: &Expr, sources: &Sources) -> bool {
 /// Does this write find its rows by a few unique keys, with nothing else to
 /// read? (The others take their time on a thread of their own.)
 pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    if let Stmt::Select(sel) = st {
+        return is_point_read(sel, cat, s);
+    }
     let (table, filter, exprs) = match st {
         Stmt::Update(u) if u.joins.is_empty() => (&u.table, &u.filter, u.sets.iter().map(|x| &x.2).collect()),
         Stmt::Delete(d) if d.targets.is_empty() => (&d.table, &d.filter, Vec::new()),
