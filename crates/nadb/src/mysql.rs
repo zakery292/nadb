@@ -1517,7 +1517,13 @@ impl Conn {
         // At most once a second, except before account and grant statements,
         // which always look again: a 1 s window to keep running ordinary
         // statements, never to act on accounts.
-        let due = acct.is_some() || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
+        // The window covers plain reads only, and never the system database:
+        // a stale session could DELETE the first account directly (review
+        // of 9b5ea9c) or read the password hashes.
+        let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+        let plain_read = matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN");
+        let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || sql.to_ascii_lowercase().contains(crate::auth::SYSTEM_DB);
+        let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
         if self.open_login && due {
             match self.accounts() {
                 Ok(None) => self.open_checked = Some(std::time::Instant::now()),
