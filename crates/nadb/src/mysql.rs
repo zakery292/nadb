@@ -739,6 +739,14 @@ pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> Strin
 }
 
 /// MySQL error code and SQLSTATE for one of nadb's error answers.
+/// What an expression worked out on this connection (no table, nothing
+/// replicated) runs with: this node's clock and a fresh seed. Ctx::default()
+/// has neither: NOW() failed on its empty time, UUID() and RAND() were constant.
+fn local_ctx() -> nadb_sql::eval::Ctx {
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
+    nadb_sql::eval::Ctx::new(wall, crate::server::random_seed())
+}
+
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     let d = detail.to_ascii_lowercase();
     if d.starts_with("multi-statement transaction required more than") {
@@ -1066,7 +1074,7 @@ impl Conn {
     fn value_of(&self, text: &str) -> Result<nadb_sql::value::Value, String> {
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
             Ok(nadb_sql::ast::Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
-                nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut nadb_sql::eval::Ctx::default(), &self.session()).map(|r| r.rows[0][0].clone())
+                nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, &mut local_ctx(), &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
         }
@@ -2130,14 +2138,20 @@ impl Conn {
                 let s = self.session();
                 let cat = nadb_sql::catalog::Catalog::default();
                 let rd = Empty;
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut nadb_sql::eval::Ctx::default(), &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
+                // This node's clock and a fresh seed: Ctx::default() had no
+                // time (NOW() failed) and a zero seed (UUID() and RAND() were
+                // constant). Errors by kind, as every other path (1690 for a
+                // DOUBLE out of range; it said 1105).
+                let mut ctx = local_ctx();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
                 match res {
                     Ok(rs) => {
                         let json = crate::server::result_json(&rs, 0, 0);
                         return self.answer(&json, binary, more, false);
                     }
                     Err(e) => {
-                        self.err(1105, "HY000", &e);
+                        let (code, state) = error_code("statement", &e);
+                        self.err(code, state, &e);
                         return false;
                     }
                 }
