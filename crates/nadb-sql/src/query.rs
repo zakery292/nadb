@@ -3958,6 +3958,106 @@ pub fn tables_read(sel: &Select) -> Vec<&TableRef> {
     out
 }
 
+/// The strongest row lock asked anywhere in a SELECT: its own, or a
+/// subquery's, a derived table's, a WITH query's or a UNION member's
+/// (review of 404b922: SELECT ... WHERE id IN (SELECT id FROM t FOR
+/// UPDATE) locked nothing). The statement takes it for every row it reads,
+/// which is at least what MySQL locks.
+pub fn strongest_lock(sel: &Select) -> Option<RowLock> {
+    let mut got: Option<RowLock> = None;
+    let mut add = |l: RowLock| {
+        got = Some(match got {
+            None => l,
+            Some(g) => RowLock { share: g.share && l.share, nowait: g.nowait || l.nowait },
+        })
+    };
+    each_select_in(sel, &mut |s| {
+        if let Some(l) = s.lock {
+            add(l)
+        }
+    });
+    got
+}
+
+/// The tables a SELECT reads in the parts that lock for writing (FOR
+/// UPDATE): what the privilege to lock is checked on.
+pub fn tables_locked(sel: &Select) -> Vec<&TableRef> {
+    let mut out = Vec::new();
+    each_select_in(sel, &mut |s| {
+        if s.lock.is_some_and(|l| !l.share) {
+            out.extend(s.from.iter().chain(s.joins.iter().map(|j| &j.table)).filter(|t| t.sub.is_none() && t.db.as_deref() != Some(DERIVED_DB)));
+        }
+    });
+    out
+}
+
+/// A lock asked in a subquery of a write (INSERT ... SELECT, UPDATE,
+/// DELETE, CREATE TABLE ... SELECT), whose reads take shared locks only:
+/// refused rather than ignored.
+pub fn refuse_lock_in_write(st: &Stmt) -> Result<(), String> {
+    let mut any = false;
+    let mut look = |sel: &Select| any |= strongest_lock(sel).is_some();
+    let exprs: Vec<&Expr> = match st {
+        Stmt::Insert(i) => {
+            i.select.iter().for_each(|s| look(s));
+            i.rows.iter().flatten().chain(i.on_duplicate.iter().map(|(_, e)| e)).collect()
+        }
+        Stmt::CreateTable(ct) => {
+            ct.select.iter().for_each(|s| look(s));
+            vec![]
+        }
+        Stmt::Update(u) => {
+            tables_joined_subs(&u.table, &u.joins).into_iter().for_each(&mut look);
+            u.sets.iter().map(|(_, _, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e)).chain(u.joins.iter().flat_map(|j| j.ons())).collect()
+        }
+        Stmt::Delete(x) => {
+            tables_joined_subs(&x.table, &x.joins).into_iter().for_each(&mut look);
+            x.filter.iter().chain(x.order_by.iter().map(|(e, _)| e)).chain(x.joins.iter().flat_map(|j| j.ons())).collect()
+        }
+        _ => return Ok(()),
+    };
+    for e in exprs {
+        walk(e, &mut |x| {
+            if let Expr::Subquery(s) | Expr::Exists(s) = x {
+                look(s)
+            }
+        });
+    }
+    if any {
+        return Err("FOR UPDATE or FOR SHARE in a subquery of INSERT, UPDATE, DELETE or CREATE TABLE ... SELECT is not supported yet: their reads take shared locks; lock the rows with a SELECT ... FOR UPDATE first".into());
+    }
+    Ok(())
+}
+
+fn tables_joined_subs<'a>(t: &'a TableRef, joins: &'a [Join]) -> Vec<&'a Select> {
+    std::iter::once(t).chain(joins.iter().map(|j| &j.table)).filter_map(|t| t.sub.as_deref()).collect()
+}
+
+/// `f` on a SELECT and on every SELECT in it.
+fn each_select_in<'a>(sel: &'a Select, f: &mut dyn FnMut(&'a Select)) {
+    f(sel);
+    for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
+        if let Some(s) = &t.sub {
+            each_select_in(s, f);
+        }
+    }
+    let mut subs: Vec<&'a Select> = Vec::new();
+    let exprs = sel.items.iter().filter_map(|it| if let SelItem::Expr(e, _) = it { Some(e) } else { None });
+    for e in exprs.chain(sel.filter.iter()).chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())) {
+        walk(e, &mut |x| {
+            if let Expr::Subquery(s) | Expr::Exists(s) = x {
+                subs.push(s)
+            }
+        });
+    }
+    for s in subs {
+        each_select_in(s, f);
+    }
+    for (_, m) in &sel.union {
+        each_select_in(m, f);
+    }
+}
+
 /// Every table a statement reads (what an UPDATE or DELETE changes, and
 /// what stands in its FROM, is read too).
 pub fn tables_of_stmt(st: &Stmt) -> Vec<&TableRef> {

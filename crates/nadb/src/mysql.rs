@@ -1761,8 +1761,8 @@ impl Conn {
                 }
                 // FOR UPDATE keeps others from writing: for those who may
                 // change the table themselves.
-                if sel.lock.is_some_and(|l| !l.share) {
-                    for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).filter(|t| t.sub.is_none()) {
+                {
+                    for t in nadb_sql::query::tables_locked(sel) {
                         let (d, n) = of(t);
                         self.need("UPDATE", &d, Some(&n)).or_else(|e| self.need("DELETE", &d, Some(&n)).map_err(|_| e))?;
                     }

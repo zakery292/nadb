@@ -1214,7 +1214,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         want.read(&seen, locks_exclusive(&r.stmt));
                     }
                 }
-                let nowait = matches!(&r.stmt, Stmt::Select(s) if s.lock.is_some_and(|l| l.nowait));
+                let nowait = matches!(&r.stmt, Stmt::Select(s) if nadb_sql::query::strongest_lock(s).is_some_and(|l| l.nowait));
                 match step {
                     // (Also what it failed for: the row it is a duplicate of
                     // may be on its way out.)
@@ -2640,11 +2640,11 @@ struct Waiting {
 }
 
 fn locks_exclusive(st: &Stmt) -> bool {
-    matches!(st, Stmt::Select(s) if s.lock.is_some_and(|l| !l.share))
+    matches!(st, Stmt::Select(s) if nadb_sql::query::strongest_lock(s).is_some_and(|l| !l.share))
 }
 
 fn locks_rows(st: &Stmt) -> bool {
-    matches!(st, Stmt::Select(s) if s.lock.is_some())
+    matches!(st, Stmt::Select(s) if nadb_sql::query::strongest_lock(s).is_some())
 }
 
 /// Must it be known what the statement reads? In a transaction, for a

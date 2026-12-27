@@ -220,6 +220,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    crate::query::refuse_lock_in_write(stmt)?;
     let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     match stmt {
@@ -604,6 +605,7 @@ impl Prepared {
 pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize) -> Result<Option<Prepared>, String> {
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
+    crate::query::refuse_lock_in_write(&Stmt::Insert(ins.clone()))?;
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
     }
@@ -1783,5 +1785,33 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
             assert_eq!(run(&db, sql).unwrap().affected, n, "{}", sql);
         }
         assert_eq!(r("SELECT flag FROM rw"), vec!["2"]);
+    }
+
+    /// Review of 404b922: a lock asked below the top level counts; in a
+    /// write's subquery it is refused (1235), not ignored.
+    #[test]
+    fn locks_in_subqueries() {
+        let sel = |sql: &str| match crate::parse_script(sql).unwrap().remove(0).stmt {
+            Stmt::Select(s) => crate::query::strongest_lock(&s).map(|l| (l.share, l.nowait)),
+            _ => panic!(),
+        };
+        assert_eq!(sel("SELECT 1 FROM t"), None);
+        assert_eq!(sel("SELECT id FROM t WHERE id IN (SELECT id FROM t FOR UPDATE)"), Some((false, false)));
+        assert_eq!(sel("SELECT * FROM (SELECT id FROM t FOR SHARE) d"), Some((true, false)));
+        assert_eq!(sel("WITH c AS (SELECT id FROM t FOR UPDATE NOWAIT) SELECT * FROM c"), Some((false, true)));
+        assert_eq!(sel("SELECT 1 UNION SELECT id FROM t FOR SHARE"), Some((true, false)));
+        assert_eq!(sel("SELECT (SELECT 1 FROM t FOR SHARE), EXISTS (SELECT 1 FROM u FOR UPDATE) FROM v FOR SHARE NOWAIT"), Some((false, true)));
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        for sql in [
+            "UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM t FOR UPDATE) x)",
+            "UPDATE t JOIN (SELECT id FROM t FOR SHARE) x USING (id) SET v = 1",
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.id = 5 FOR SHARE)",
+            "INSERT INTO t SELECT id + 10, v FROM t FOR UPDATE",
+            "CREATE TABLE t2 AS SELECT * FROM t FOR UPDATE",
+        ] {
+            assert!(run(&db, sql).unwrap_err().contains("FOR UPDATE or FOR SHARE in a subquery"), "{}", sql);
+        }
+        run(&db, "UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM t) x)").unwrap();
     }
 }

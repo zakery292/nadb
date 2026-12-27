@@ -266,7 +266,7 @@ pub fn writes(st: &nadb_sql::ast::Stmt) -> bool {
     use nadb_sql::ast::Stmt;
     match st {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => true,
-        Stmt::Select(s) => s.lock.is_some_and(|l| !l.share),
+        Stmt::Select(s) => nadb_sql::query::strongest_lock(s).is_some_and(|l| !l.share),
         s => s.is_ddl(),
     }
 }
