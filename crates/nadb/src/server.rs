@@ -232,6 +232,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut seen_term = 0u64;
     let mut last_wait_note = Instant::now() - Duration::from_secs(10);
     let mut peer_streak = 0u32;
+    let mut tick_deferred = false;
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
@@ -889,7 +890,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 outs.extend(node.step(now(), Input::Compact { upto }));
             }
         }
-        if now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
+        // After a long turn, peer messages that arrived during it are read
+        // first (the next turn takes them before anything else), then the
+        // timer: ticking straight after a 135 ms step found 181 ms of
+        // silence with heartbeats waiting unread, and started an election
+        // on a 9 M-row load. Once only, so a run of long turns cannot hold
+        // back a leader's heartbeats.
+        let long_turn = turn.elapsed() >= Duration::from_millis(10) && !tick_deferred;
+        tick_deferred = long_turn && now() >= next_tick;
+        if !long_turn && now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
             next_tick = now() + 1_000;
         }
