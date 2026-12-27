@@ -143,7 +143,17 @@ impl TableDef {
                 IndexKind::Primary => pk = Some(parts(ix)?),
                 IndexKind::Unique | IndexKind::Plain => {
                     let id = indexes.len() as u16 + 1;
-                    let name = ix.name.clone().unwrap_or_else(|| format!("index_{}", id));
+                    // Unnamed: MySQL's name, the first column (then _2, _3...).
+                    let name = ix.name.clone().unwrap_or_else(|| {
+                        let base = ix.parts.first().and_then(|p| p.column.clone()).unwrap_or_else(|| format!("index_{}", id));
+                        let mut n = base.clone();
+                        let mut k = 2;
+                        while indexes.iter().any(|d: &IdxDef| d.name.eq_ignore_ascii_case(&n)) || ct.indexes.iter().any(|o| o.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&n))) {
+                            n = format!("{}_{}", base, k);
+                            k += 1;
+                        }
+                        n
+                    });
                     indexes.push(IdxDef { id, name, unique: ix.kind == IndexKind::Unique, parts: parts(ix)? });
                 }
                 IndexKind::Fulltext | IndexKind::Spatial => return Err("FULLTEXT / SPATIAL indexes are not supported".into()),

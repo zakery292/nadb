@@ -77,6 +77,25 @@ pub(crate) fn check_create(cat: &Catalog, t: &TableDef) -> Result<(), String> {
     outgoing(cat, &Arc::new(t.clone())).map(|_| ())
 }
 
+/// ALTER TABLE with checks on: keys in other tables that point at `t` must
+/// still resolve against its new definition (a column they name may have
+/// been dropped or renamed).
+pub(crate) fn check_referrers(cat: &Catalog, t: &TableDef) -> Result<(), String> {
+    for c in cat.tables.values() {
+        if c.id == t.id {
+            continue;
+        }
+        for i in 0..c.foreign_keys.len() {
+            let fk = &c.foreign_keys[i];
+            let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(c), fk.ref_table) };
+            if full.eq_ignore_ascii_case(&t.name) {
+                resolve(cat, c, i).map_err(|e| format!("Cannot change table '{}': a foreign key of {} would break ({})", t.name, c.name, e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// DROP TABLE with checks on: refused while another table references it.
 pub(crate) fn check_drop(cat: &Catalog, t: &TableDef, dropping: &[String]) -> Result<(), String> {
     for l in incoming(cat, t) {

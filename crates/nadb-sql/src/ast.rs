@@ -202,9 +202,62 @@ pub struct CreateTable {
     pub checks: Vec<Check>,
     /// Table options in written order, e.g. ("ENGINE", Word("InnoDB")), ("DEFAULT CHARSET", ...).
     pub options: Vec<(String, OptVal)>,
+    /// Each element of the body as written, in order (ALTER TABLE rebuilds
+    /// the statement from these). A column's text leaves out its name.
+    pub elements: Vec<(Elem, String)>,
+    /// The table options as written (after the closing parenthesis).
+    pub options_src: String,
+}
+
+/// What an element of a CREATE TABLE body is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Elem {
+    Column(String),
+    Primary,
+    /// Position in `indexes`.
+    Index(usize),
+    /// Position in `foreign_keys`.
+    ForeignKey(usize),
+    /// Position in `checks`.
+    Check(usize),
+}
+
+/// ALTER TABLE name action, action...
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlterTable {
+    pub name: String,
+    pub actions: Vec<AlterAction>,
+}
+
+/// Where a column goes: FIRST, AFTER col, or (None) where it was / last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Keep,
+    First,
+    After(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterAction {
+    /// ADD [COLUMN] / MODIFY / CHANGE: `old` is the column replaced (None: a
+    /// new one); `def` holds the column as parsed, with its text.
+    Column { old: Option<String>, def: Box<CreateTable>, place: Place },
+    /// ADD of an index, key, foreign key or check: parsed into `def`.
+    Add(Box<CreateTable>),
+    DropColumn(String),
+    DropIndex(String),
+    DropForeignKey(String),
+    DropPrimary,
+    /// DROP CONSTRAINT / DROP CHECK: a foreign key, check or unique key.
+    DropConstraint(String),
+    RenameColumn { from: String, to: String },
+    RenameIndex { from: String, to: String },
 }
 
 impl CreateTable {
+    pub fn empty(name: String) -> CreateTable {
+        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new() }
+    }
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| match v {
             OptVal::Word(s) | OptVal::Str(s) => s.as_str(),
@@ -228,6 +281,7 @@ pub struct Insert {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     CreateTable(CreateTable),
+    AlterTable(AlterTable),
     Insert(Insert),
     DropTable { names: Vec<String>, if_exists: bool },
     Select(Select),

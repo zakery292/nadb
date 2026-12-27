@@ -1556,9 +1556,13 @@ mod tests {
     }
 
     fn q(db: &Mem, sql: &str) -> Vec<Vec<String>> {
-        let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("not a select: {}", sql) };
         let cat = Catalog::load(db).unwrap();
-        let rs = select(&sel, &cat, db, &mut Ctx::default(), &sess()).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        let rs = match crate::parse_script(sql).unwrap().remove(0).stmt {
+            Stmt::Select(sel) => select(&sel, &cat, db, &mut Ctx::default(), &sess()),
+            Stmt::Show(sh) => show_stmt(&sh, &cat, &sess()),
+            _ => panic!("not a select: {}", sql),
+        }
+        .unwrap_or_else(|e| panic!("{}: {}", sql, e));
         rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect()).collect()
     }
 
@@ -1713,6 +1717,58 @@ mod tests {
             };
         }
         Ok(o)
+    }
+
+    #[test]
+    fn alter_table() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE app.u (id INT NOT NULL AUTO_INCREMENT, email VARCHAR(50), n INT, PRIMARY KEY (id), KEY (n)) ENGINE=InnoDB").unwrap();
+        run(&db, "INSERT INTO u (email, n) VALUES ('a@x', 1), ('b@x', 2), ('b@x', 3)").unwrap();
+        // ADD COLUMN: existing rows take the default, or the type's implicit one.
+        run(&db, "ALTER TABLE u ADD nick VARCHAR(20) DEFAULT 'none', ADD COLUMN score INT NOT NULL AFTER email").unwrap();
+        assert_eq!(q(&db, "SELECT id, email, score, n, nick FROM u WHERE id = 2"), vec![vec!["2", "b@x", "0", "2", "none"]]);
+        let cols: Vec<String> = q(&db, "SHOW COLUMNS FROM u").into_iter().map(|r| r[0].clone()).collect();
+        assert_eq!(cols, ["id", "email", "score", "n", "nick"]);
+        assert!(run(&db, "ALTER TABLE u ADD nick INT").unwrap_err().contains("Duplicate column name"));
+        // A unique key over duplicate data is refused, and nothing changes.
+        assert!(run(&db, "ALTER TABLE u ADD UNIQUE INDEX ue (email)").unwrap_err().contains("Duplicate entry 'b@x'"));
+        run(&db, "UPDATE u SET email = 'c@x' WHERE id = 3").unwrap();
+        run(&db, "ALTER TABLE u ADD UNIQUE INDEX ue (email)").unwrap();
+        let r = run(&db, "INSERT INTO u (email, score, n) VALUES ('a@x', 0, 9)");
+        assert!(r.is_err_and(|e| e.to_lowercase().contains("duplicate entry")));
+        // The new index is used and agrees with the data.
+        assert_eq!(q(&db, "SELECT id FROM u WHERE email = 'c@x'"), vec![vec!["3"]]);
+        // MODIFY / CHANGE: type change keeps the values; rename follows into keys.
+        run(&db, "ALTER TABLE u MODIFY n BIGINT NOT NULL").unwrap();
+        run(&db, "ALTER TABLE u CHANGE email mail VARCHAR(80)").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM u WHERE mail = 'a@x'"), vec![vec!["1"]]);
+        let keys: Vec<(String, String)> = q(&db, "SHOW INDEX FROM u").into_iter().map(|r| (r[2].clone(), r[4].clone())).collect();
+        assert!(keys.contains(&("ue".into(), "mail".into())) && keys.contains(&("n".into(), "n".into())), "{:?}", keys);
+        // NOT NULL over NULLs is refused.
+        run(&db, "UPDATE u SET nick = NULL WHERE id = 1").unwrap();
+        assert!(run(&db, "ALTER TABLE u MODIFY nick VARCHAR(20) NOT NULL").unwrap_err().contains("Invalid use of NULL value"));
+        // DROP COLUMN leaves its keys; DROP INDEX; RENAME.
+        run(&db, "ALTER TABLE u DROP COLUMN n, DROP INDEX ue, RENAME COLUMN score TO points").unwrap();
+        assert_eq!(q(&db, "SELECT id, mail, points, nick FROM u ORDER BY id"), vec![vec!["1", "a@x", "0", "NULL"], vec!["2", "b@x", "0", "none"], vec!["3", "c@x", "0", "none"]]);
+        assert!(run(&db, "ALTER TABLE u DROP INDEX ue").unwrap_err().contains("check that column/key exists"));
+        // Auto-increment carries on after a rewrite.
+        run(&db, "INSERT INTO u (mail, points) VALUES ('d@x', 0)").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM u WHERE mail = 'd@x'"), vec![vec!["4"]]);
+        // Foreign keys: added over good data; refused over an orphan; and a
+        // referenced column cannot be dropped from under a child.
+        run(&db, "CREATE TABLE app.post (id INT PRIMARY KEY, uid INT)").unwrap();
+        run(&db, "INSERT INTO post VALUES (1, 1), (2, 4)").unwrap();
+        run(&db, "ALTER TABLE post ADD CONSTRAINT fk_u FOREIGN KEY (uid) REFERENCES u (id) ON DELETE CASCADE").unwrap();
+        assert!(run(&db, "INSERT INTO post VALUES (3, 99)").unwrap_err().contains("child row"));
+        run(&db, "DELETE FROM u WHERE id = 4").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM post"), vec![vec!["1"]]);
+        run(&db, "ALTER TABLE post DROP FOREIGN KEY fk_u").unwrap();
+        run(&db, "INSERT INTO post VALUES (3, 99)").unwrap();
+        assert!(run(&db, "ALTER TABLE post ADD FOREIGN KEY (uid) REFERENCES u (id)").unwrap_err().contains("child row"));
+        // The rebuilt CREATE reads back, and DISABLE KEYS stays a no-op.
+        let create = q(&db, "SHOW CREATE TABLE u")[0][1].clone();
+        assert!(create.contains("`points` INT NOT NULL") || create.contains("`points` int NOT NULL"), "{}", create);
+        assert!(crate::parse_script("ALTER TABLE u DISABLE KEYS").unwrap()[0].stmt == Stmt::Other("ALTER".into()));
     }
 
     /// Review finding (75d5edb): foreign keys were declared but not enforced.

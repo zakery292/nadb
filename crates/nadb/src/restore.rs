@@ -189,6 +189,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Stmt::Delete(_) => Stmt::Other("DELETE".into()),
             Stmt::Select(_) => Stmt::Other("SELECT".into()),
             Stmt::Show(_) => Stmt::Other("SHOW".into()),
+            Stmt::AlterTable(_) => Stmt::Other("ALTER".into()),
             other => other,
         };
         // Restore loads into --db: a statement naming a database itself
@@ -217,7 +218,7 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 }
                 continue;
             }
-            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Use(_) => unreachable!("mapped to Other above"),
+            Stmt::Select(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Show(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback | Stmt::Use(_) | Stmt::AlterTable(_) => unreachable!("mapped to Other above"),
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
             Stmt::DropTable { names, .. } => {

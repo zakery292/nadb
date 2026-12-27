@@ -190,6 +190,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let out = match stmt {
+        Stmt::AlterTable(a) => return crate::alter::alter(a, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
             let name = qualify(s, &ct.name);
             if cat.get(&name).is_some() {

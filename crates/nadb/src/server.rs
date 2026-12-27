@@ -666,8 +666,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         (Stmt::Begin | Stmt::Commit | Stmt::Rollback, None) => {
                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                         }
-                        (Stmt::CreateTable(_) | Stmt::DropTable { .. }, Some(_)) => {
-                            let _ = reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"CREATE and DROP inside a transaction are not supported yet: COMMIT first\"}".into());
+                        (Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_), Some(_)) => {
+                            let _ = reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"CREATE, ALTER and DROP inside a transaction are not supported yet: COMMIT first\"}".into());
                         }
                         (_, Some(id)) if !txs.contains_key(&id) => {
                             let _ = reply.send(TX_LOST.into());

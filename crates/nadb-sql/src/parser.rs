@@ -507,6 +507,19 @@ impl<'a> Parser<'a> {
                 names.push(self.table_name()?);
             }
             Stmt::DropTable { names, if_exists }
+        } else if self.is_kw("ALTER") && self.is_kw_at(1, "TABLE") {
+            let at = self.p;
+            self.bump();
+            self.bump();
+            match self.alter_table() {
+                Ok(Some(a)) => Stmt::AlterTable(a),
+                // DISABLE KEYS, ALGORITHM=..., anything else: read, not run.
+                _ => {
+                    self.p = at;
+                    self.skip_to_semicolon();
+                    Stmt::Other("ALTER".into())
+                }
+            }
         } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
             Stmt::Insert(self.insert()?)
         } else if self.is_kw("SELECT") || (matches!(self.peek(), Tok::Sym("(")) && self.is_kw_at(1, "SELECT")) {
@@ -556,10 +569,11 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.table_name()?;
-        let mut t = CreateTable { name, if_not_exists, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![] };
+        let mut t = CreateTable::empty(name);
+        t.if_not_exists = if_not_exists;
         self.expect_sym("(")?;
         loop {
-            self.table_element(&mut t)?;
+            self.element(&mut t)?;
             if self.eat_sym(",") {
                 continue;
             }
@@ -567,6 +581,7 @@ impl<'a> Parser<'a> {
             break;
         }
         // Table options.
+        let opt_start = self.p;
         while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             self.eat_sym(",");
             let mut key = self.ident()?.to_ascii_uppercase();
@@ -588,7 +603,117 @@ impl<'a> Parser<'a> {
             };
             t.options.push((key, val));
         }
+        if self.p > opt_start {
+            t.options_src = self.src[self.toks[opt_start].start..self.toks[self.p - 1].end].to_string();
+        }
         Ok(t)
+    }
+
+    /// One body element, with its text recorded in `t.elements`.
+    fn element(&mut self, t: &mut CreateTable) -> R<()> {
+        let start = self.p;
+        let before = (t.columns.len(), t.indexes.len(), t.foreign_keys.len(), t.checks.len());
+        self.table_element(t)?;
+        let end = self.toks[self.p - 1].end;
+        let elem = if t.columns.len() > before.0 {
+            Elem::Column(t.columns.last().unwrap().name.clone())
+        } else if t.indexes.len() > before.1 {
+            if t.indexes.last().unwrap().kind == IndexKind::Primary { Elem::Primary } else { Elem::Index(t.indexes.len() - 1) }
+        } else if t.foreign_keys.len() > before.2 {
+            Elem::ForeignKey(t.foreign_keys.len() - 1)
+        } else if t.checks.len() > before.3 {
+            Elem::Check(t.checks.len() - 1)
+        } else {
+            return Ok(());
+        };
+        // A column's text without its name, so a rename can put a new one.
+        let from = if matches!(elem, Elem::Column(_)) { self.toks[start + 1].start } else { self.toks[start].start };
+        t.elements.push((elem, self.src[from..end].to_string()));
+        Ok(())
+    }
+
+    /// ALTER TABLE: None when it holds an action nadb does not run (the
+    /// statement is then read as Other("ALTER"), as before).
+    fn alter_table(&mut self) -> R<Option<AlterTable>> {
+        let name = self.table_name()?;
+        let mut actions = Vec::new();
+        loop {
+            let a = if self.eat_kw("ADD") {
+                let column = self.eat_kw("COLUMN") || !(self.is_kw("PRIMARY") || self.is_kw("UNIQUE") || self.is_kw("KEY") || self.is_kw("INDEX") || self.is_kw("CONSTRAINT") || self.is_kw("FOREIGN") || self.is_kw("CHECK") || self.is_kw("FULLTEXT") || self.is_kw("SPATIAL"));
+                if matches!(self.peek(), Tok::Sym("(")) {
+                    return Ok(None); // ADD (col, col): not yet
+                }
+                let mut def = CreateTable::empty(name.clone());
+                self.element(&mut def)?;
+                if column {
+                    if def.columns.len() != 1 {
+                        return Ok(None);
+                    }
+                    AlterAction::Column { old: None, def: Box::new(def), place: self.place()? }
+                } else {
+                    AlterAction::Add(Box::new(def))
+                }
+            } else if self.is_kw("MODIFY") || self.is_kw("CHANGE") {
+                let change = self.is_kw("CHANGE");
+                self.bump();
+                self.eat_kw("COLUMN");
+                let old = if change { Some(self.ident()?) } else { None };
+                let mut def = CreateTable::empty(name.clone());
+                self.element(&mut def)?;
+                if def.columns.len() != 1 {
+                    return Ok(None);
+                }
+                let old = old.unwrap_or_else(|| def.columns[0].name.clone());
+                AlterAction::Column { old: Some(old), def: Box::new(def), place: self.place()? }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    AlterAction::DropPrimary
+                } else if self.eat_kw("INDEX") || self.eat_kw("KEY") {
+                    AlterAction::DropIndex(self.ident()?)
+                } else if self.eat_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    AlterAction::DropForeignKey(self.ident()?)
+                } else if self.eat_kw("CONSTRAINT") || self.eat_kw("CHECK") {
+                    AlterAction::DropConstraint(self.ident()?)
+                } else {
+                    self.eat_kw("COLUMN");
+                    AlterAction::DropColumn(self.ident()?)
+                }
+            } else if self.eat_kw("RENAME") {
+                if self.eat_kw("COLUMN") {
+                    let from = self.ident()?;
+                    self.expect_kw("TO")?;
+                    AlterAction::RenameColumn { from, to: self.ident()? }
+                } else if self.eat_kw("INDEX") || self.eat_kw("KEY") {
+                    let from = self.ident()?;
+                    self.expect_kw("TO")?;
+                    AlterAction::RenameIndex { from, to: self.ident()? }
+                } else {
+                    return Ok(None); // RENAME [TO] table: not yet
+                }
+            } else {
+                return Ok(None);
+            };
+            actions.push(a);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
+            return Ok(None);
+        }
+        Ok(Some(AlterTable { name, actions }))
+    }
+
+    fn place(&mut self) -> R<Place> {
+        Ok(if self.eat_kw("FIRST") {
+            Place::First
+        } else if self.eat_kw("AFTER") {
+            Place::After(self.ident()?)
+        } else {
+            Place::Keep
+        })
     }
 
     fn name_list(&mut self) -> R<Vec<String>> {

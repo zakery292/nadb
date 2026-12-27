@@ -50,6 +50,31 @@ that MySQL would serialize by waiting on row locks; it never blocks.
 Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits
 with unknown outcome): the total was exact both times.
 
+## ALTER TABLE
+
+`crates/nadb-sql/src/alter.rs`. Runs `ADD [COLUMN]` (with `FIRST` / `AFTER`),
+`MODIFY`, `CHANGE`, `RENAME COLUMN`, `DROP [COLUMN]`, `ADD` / `DROP` of
+`PRIMARY KEY`, `[UNIQUE] INDEX`/`KEY`, `[CONSTRAINT] FOREIGN KEY` and `CHECK`,
+`DROP CONSTRAINT`, `RENAME INDEX`, several per statement.
+
+The table's CREATE TABLE is rebuilt from its elements as written (each
+column keeps its text; keys and foreign keys are printed from the parse with
+explicit names, so later drops find them), parsed and checked like a CREATE,
+and the rows are rewritten under it: values carried by column name and
+coerced to the new type (1265 when one does not fit), new columns given their
+default or, NOT NULL without one, the type's implicit default as MySQL,
+generated columns recomputed, every index entry rebuilt. A unique key over
+duplicates (1062), NOT NULL over NULLs (1138), or a foreign key over orphans
+(1452) refuses the whole statement. Catalog entry and rows go in one log
+entry: readers see the old table or the new one. A transaction open across
+the ALTER fails at COMMIT (the catalog changed), and ALTER inside a
+transaction is refused, as CREATE and DROP are.
+
+The rewrite is the whole table in one batch, so ALTER is refused above
+1 M rows for now; an online, chunked rebuild is the next step for big tables.
+`SHOW CREATE TABLE` shows the rebuilt statement. Unnamed keys are now named
+as MySQL names them (the first column, then `_2`, `_3`).
+
 ## Measured compatibility
 
 `compat/check.js` runs a fixed list of things applications do through mysql2
@@ -75,6 +100,9 @@ the review fixes (the list grew by 6 checks):
 
 Failing: Sequelize `sync({ alter: true })` (`ALTER TABLE` not supported yet).
 
+With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
+23 / 23 (100 %).
+
 ## Known gaps (open)
 
 - **Comparisons ignore the collation.** `eval::compare` folds case and
@@ -86,7 +114,12 @@ Failing: Sequelize `sync({ alter: true })` (`ALTER TABLE` not supported yet).
   when one side is a column. Found by review of 36f73b5.
 - No user accounts, password checks or grants (doc 06).
 - No TLS.
-- `ALTER TABLE`, views,
+- `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
+  COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
+  `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
+  renaming or dropping a column a check or generated column names; adding
+  an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
+- Views,
   subqueries, `UNION`, `RIGHT JOIN`, window functions.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.
