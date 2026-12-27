@@ -7083,4 +7083,41 @@ mod tests {
         assert_eq!(show("SHOW INDEX FROM u").unwrap().len(), 1);
         assert!(run(&db, "DROP INDEX u_name ON u").is_err());
     }
+
+    /// TRUNCATE and DROP leave the rows for `sweep`, which clears them all
+    /// and nothing else, also from a view of the middle of it.
+    #[test]
+    fn rows_of_a_dropped_table_are_cleared_later() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT, KEY (v))").unwrap();
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY, v INT)").unwrap();
+        for i in 0..5 {
+            let rows = |o: i32| (0..500).map(|n| format!("({},1)", i * 500 + n + o)).collect::<Vec<_>>().join(",");
+            run(&db, &format!("INSERT INTO a VALUES {}", rows(1))).unwrap();
+            run(&db, &format!("INSERT INTO b VALUES {}", rows(1))).unwrap();
+        }
+        let ids = |db: &Mem| db.0.borrow().keys().map(|k| u32::from_be_bytes(k[..4].try_into().unwrap())).filter(|i| *i > 0).fold(BTreeMap::new(), |mut m, i| { *m.entry(i).or_insert(0) += 1; m });
+        assert_eq!(ids(&db), BTreeMap::from([(1, 5000), (2, 2500)]));
+        run(&db, "TRUNCATE a").unwrap();
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM a"), [["0"]]);
+        run(&db, "INSERT INTO a (v) VALUES (7)").unwrap();
+        assert_eq!(q(&db, "SELECT id, v FROM a"), [["1", "7"]]);
+        let sweep = |db: &Mem| {
+            let (b, o) = crate::ddl::sweep(db);
+            for (k, v) in b.changes {
+                match v {
+                    Some(v) => db.0.borrow_mut().insert(k, v),
+                    None => db.0.borrow_mut().remove(&k),
+                };
+            }
+            o.affected
+        };
+        assert_eq!((sweep(&db), sweep(&db)), (2000, 2000));
+        run(&db, "DROP TABLE b").unwrap();
+        while sweep(&db) > 0 {}
+        assert_eq!(ids(&db), BTreeMap::from([(3, 2)]));
+        // (The last sweep of a table may find nothing but the note of it.)
+        assert!(db.0.borrow().keys().all(|k| k[..6] != [0; 6] || k[6] != b'G'));
+        assert_eq!(q(&db, "SELECT id, v FROM a"), [["1", "7"]]);
+    }
 }

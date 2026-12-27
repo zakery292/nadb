@@ -27,24 +27,32 @@ fn quoted(full: &str) -> String {
     format!("`{}`.`{}`", db_of(full), short_of(full))
 }
 
-/// Every key of table `id` (rows and index entries) deleted in `batch`.
-pub(crate) fn delete_rows(rd: &dyn Reader, id: u32, batch: &mut Batch) {
-    let start = id.to_be_bytes().to_vec();
-    let end = prefix_end(&start);
-    let mut from = start.clone();
-    loop {
-        let page = rd.scan(&from, &end, 10_000);
-        for (k, _) in &page {
-            batch.del(k.clone());
-        }
-        match page.last() {
-            Some((k, _)) if page.len() == 10_000 => {
-                from = k.clone();
-                from.push(0);
-            }
-            _ => break,
-        }
+/// The rows and index entries of table `id` go later, a few at a time
+/// (`sweep`). One delete for each, in one entry, held the loop for 1.2 s for
+/// 300,000 rows, and a table of more than some millions could not be dropped
+/// at all (review of a9872a0). No table gets this id again.
+pub(crate) fn leave_rows(id: u32, batch: &mut Batch) {
+    batch.put(catalog_dropped_key(id), Vec::new());
+}
+
+/// How many keys one `sweep` clears.
+pub const SWEEP: usize = 2_000;
+
+/// Clear the next keys of a dropped table; `affected`: how many.
+pub fn sweep(rd: &dyn Reader) -> (Batch, Outcome) {
+    let mut batch = Batch::default();
+    let mut key = prefix(0, 0);
+    key.push(b'G');
+    let Some((k, next)) = rd.scan(&key, &prefix_end(&key), 1).pop() else { return Default::default() };
+    let start = k[key.len()..].to_vec();
+    let page = rd.scan(if next.is_empty() { &start } else { &next }, &prefix_end(&start), SWEEP);
+    let affected = page.len() as u64;
+    match page.last() {
+        Some((last, _)) if page.len() == SWEEP => batch.put(k, [last.as_slice(), &[0]].concat()),
+        _ => batch.del(k),
     }
+    page.into_iter().for_each(|(k, _)| batch.del(k));
+    (batch, Outcome { affected, ..Default::default() })
 }
 
 /// TRUNCATE [TABLE] t: every row goes, the definition stays and the
@@ -59,8 +67,14 @@ pub fn truncate(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             return Err(format!("Cannot truncate a table referenced in a foreign key constraint ({}, table {})", quoted(&full), quoted(&c.name)));
         }
     }
+    // The table goes on under a new id, with nothing in it.
+    let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+    let mut entry = rd.get(&catalog_table_key(&full)).filter(|v| v.len() >= 4).ok_or_else(|| format!("table {} does not exist", full))?;
+    entry[..4].copy_from_slice(&id.to_be_bytes());
     let mut batch = Batch::default();
-    delete_rows(rd, t.id, &mut batch);
+    batch.put(catalog_table_key(&full), entry);
+    batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+    leave_rows(t.id, &mut batch);
     // The counter starts at 1 again, whatever the table's AUTO_INCREMENT=
     // option: measured on MySQL 8.0.45 (review of a9872a0).
     batch.del(catalog_autoinc_key(t.id));
@@ -181,7 +195,7 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
 /// DROP {DATABASE | SCHEMA} [IF EXISTS] db: every table in it. Databases
 /// exist in nadb by having tables, so one with none drops nothing and is
 /// no error. Refused when a table elsewhere has a foreign key into it.
-pub fn drop_database(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<(Batch, Outcome), String> {
+pub fn drop_database(name: &str, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
     if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
         return Err(format!("Access denied for user to database '{}'", name));
     }
@@ -195,7 +209,7 @@ pub fn drop_database(name: &str, cat: &Catalog, rd: &dyn Reader, s: &Session) ->
         }
         batch.del(catalog_table_key(n));
         batch.del(catalog_autoinc_key(t.id));
-        delete_rows(rd, t.id, &mut batch);
+        leave_rows(t.id, &mut batch);
     }
     for v in cat.views.keys().filter(|n| n.starts_with(&pre)) {
         batch.del(crate::views::view_key(v));

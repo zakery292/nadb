@@ -34,6 +34,15 @@ pub fn catalog_autoinc_key(table: u32) -> Vec<u8> {
     k
 }
 
+/// A table id whose rows are to be cleared (TRUNCATE, DROP): how far that
+/// is, as the next key; empty: from the start.
+pub fn catalog_dropped_key(table: u32) -> Vec<u8> {
+    let mut k = prefix(0, 0);
+    k.push(b'G');
+    k.extend_from_slice(&table.to_be_bytes());
+    k
+}
+
 /// Smallest key above every key that starts with `p`.
 pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     let mut e = p.to_vec();

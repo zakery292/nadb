@@ -328,6 +328,9 @@ pub enum Stmt {
     RenameTable(Vec<(String, String)>),
     /// DROP {DATABASE | SCHEMA} [IF EXISTS] name.
     DropDatabase { name: String, if_exists: bool },
+    /// Clear some rows of dropped tables (ddl.rs): from the Peacekeeper to
+    /// itself, never read from a text.
+    Sweep,
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):
     /// its first word, upper case.
     Other(String),

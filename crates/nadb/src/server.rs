@@ -279,6 +279,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
+    // The clearing of dropped tables: the answer awaited, and when next.
+    let mut sweeping: Option<std::sync::mpsc::Receiver<crate::answer::Answer>> = None;
+    let mut next_sweep = Instant::now();
     // Committed entries a follower has yet to apply: applied in 5 ms slices
     // between other work, not all in the turn they commit in (a full
     // pipeline of eight prepared batches held a follower's loop for 168 ms
@@ -777,6 +780,22 @@ pub fn serve(opts: ServeOpts) -> ! {
         } else if !store.backlogged() && !node.is_recovering() {
             if acked == u64::MAX {
                 acked = node.last_index();
+            }
+            // The rows of dropped tables, some at a time, in line with the
+            // other writes: again at once while there are more.
+            if let Some(ans) = sweeping.as_ref().map(|s| s.try_recv()) {
+                match ans {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    ans => {
+                        sweeping = None;
+                        let more = ans.is_ok_and(|a| crate::field(a.as_str(), "affected").is_some_and(|n| n != "0"));
+                        next_sweep = Instant::now() + Duration::from_millis(if more { 20 } else { 1_000 });
+                    }
+                }
+            } else if Instant::now() >= next_sweep && sql_queue.len() < 1024 {
+                let (reply, back) = crate::answer::channel();
+                sql_queue.push_back(("main".into(), String::new(), Stmt::Sweep, None, reply, SqlOpts { conn: u64::MAX, ..Default::default() }));
+                sweeping = Some(back);
             }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {

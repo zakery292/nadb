@@ -244,7 +244,8 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
     let table = table_collation(ct);
     let mut lines = Vec::new();
     // A generated column, a CHECK and an expression keep their own words.
-    let own = |want: &Elem| ct.elements.iter().find(|(e, _)| e == want).map(|(_, s)| s.split_whitespace().collect::<Vec<_>>().join(" "));
+    // (Every space of them: it may stand in a text. Review of 7531afc.)
+    let own = |want: &Elem| ct.elements.iter().find(|(e, _)| e == want).map(|(_, s)| s.trim().to_string());
     for (def, c) in t.columns.iter().zip(&ct.columns) {
         let sh = shown(def, Some(c), &table);
         let mut l = format!("{} {}", name(&c.name), sh.full);
@@ -374,6 +375,12 @@ mod tests {
         assert_eq!((c[5].chars, c[1].chars), (Some((2, 2)), Some((36, 108))));
         assert_eq!(c[2].extra, "");
         assert_eq!(c[3].extra, "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)");
+    }
+
+    #[test]
+    fn a_check_keeps_its_text() {
+        let ddl = show("CREATE TABLE t (id INT PRIMARY KEY, x VARCHAR(20), CONSTRAINT c CHECK (x = 'a  b'))").1;
+        assert!(ddl.contains("CONSTRAINT c CHECK (x = 'a  b')"), "{}", ddl);
     }
 
     /// What cannot be written that way is shown as it was made.

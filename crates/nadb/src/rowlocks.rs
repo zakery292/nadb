@@ -49,7 +49,9 @@ impl Ranges {
             self.0.clear();
             self.0.insert(from, to);
         }
-        if !self.has(start) || !self.hits(end, &[end, &[0]].concat()) {
+        // (Only within ONE range: with both ends in two, what lies between
+        // was not noted, and a write there not seen: review of 6d3689f.)
+        if !self.0.range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(start))).next_back().is_some_and(|(_, e)| e.as_slice() >= end) {
             self.add(start.to_vec(), end.to_vec());
         }
     }
@@ -133,6 +135,32 @@ mod tests {
         assert_eq!(r.0.len(), 2);
         assert!(r.hits(b"a", b"c") && r.hits(b"e", b"f") && r.hits(b"g", b"z") && r.hits(b"j", b"jj"));
         assert!(!r.hits(b"a", b"b") && !r.hits(b"h", b"j") && !r.hits(b"k", b"z"));
+    }
+
+    /// A range noted between two others, touching both, is kept (review of
+    /// 6d3689f); and any order of notes covers what a plain set does.
+    #[test]
+    fn a_noted_range_has_no_gap() {
+        let mut r = Ranges::default();
+        for (s, e) in [("a", "b"), ("z", "zz"), ("a", "z")] {
+            r.note(s.as_bytes(), e.as_bytes());
+        }
+        assert!(r.has(b"m"));
+        let mut x = 7u64;
+        let mut next = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        for _ in 0..2_000 {
+            let (mut r, mut plain) = (Ranges::default(), [false; 40]);
+            for _ in 0..12 {
+                let s = next(40);
+                let e = (s + next(9)).min(40);
+                r.note(&[s as u8], &[e as u8]);
+                (s..e).for_each(|i| plain[i as usize] = true);
+            }
+            (0..40u8).for_each(|i| assert_eq!(r.has(&[i]), plain[i as usize], "{} in {:?}", i, r));
+        }
     }
 
     #[test]

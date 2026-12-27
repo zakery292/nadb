@@ -28,11 +28,11 @@ impl Batch {
     }
     /// The batch changes a table definition. Auto-increment counters live
     /// under the catalog prefix too but are read afresh by every statement,
-    /// so they do not count: a load into such a table must not make every
+    /// so they do not count (nor do the ids of dropped tables): a load into such a table must not make every
     /// node reload its catalog after every statement.
     pub fn touches_catalog(&self) -> bool {
         let cat = prefix(0, 0);
-        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| k.get(cat.len()) != Some(&b'A'))
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G')))
     }
 
     /// Log payload: tag, count, then (key, flag, value).
@@ -209,8 +209,9 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
             }
         }
         Stmt::Truncate(n) => return crate::ddl::truncate(n, cat, rd, s),
+        Stmt::Sweep => return Ok(crate::ddl::sweep(rd)),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
-        Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, rd, s),
+        Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
@@ -253,7 +254,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
                 }
                 batch.del(catalog_table_key(&name));
                 batch.del(catalog_autoinc_key(t.id));
-                crate::ddl::delete_rows(rd, t.id, &mut batch);
+                crate::ddl::leave_rows(t.id, &mut batch);
                 dropped += 1;
             }
             Outcome { affected: dropped, ..Default::default() }
@@ -1185,6 +1186,14 @@ mod tests {
         assert_eq!(first[5], Value::Text("2026-12-27 00:00:00".into()));
         assert!(matches!(&first[1], Value::Text(u) if u.len() == 36));
         run(&db, "DROP TABLE IF EXISTS `users`").unwrap();
+        // (Its rows are cleared after it, by the Peacekeeper: ddl::sweep.)
+        let (b, _) = crate::ddl::sweep(&db);
+        b.changes.into_iter().for_each(|(k, v)| {
+            match v {
+                Some(v) => db.0.borrow_mut().insert(k, v),
+                None => db.0.borrow_mut().remove(&k),
+            };
+        });
         assert_eq!(db.0.borrow().keys().filter(|k| k[..4] == t.id.to_be_bytes()).count(), 0);
     }
 
