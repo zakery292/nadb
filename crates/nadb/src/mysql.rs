@@ -730,6 +730,8 @@ struct Prepared {
     long: HashMap<usize, Vec<u8>>,
     /// Long data went over MAX_LONG_DATA: the next execute is refused.
     too_long: bool,
+    /// Long data arrived but could not be accepted: the next execute is refused.
+    long_lost: bool,
 }
 
 /// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
@@ -823,14 +825,46 @@ fn new_tx_id(conn: u32) -> u64 {
     (t ^ ((conn as u64) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ N.fetch_add(1, Ordering::Relaxed) as u64
 }
 
+/// Open MySQL connections on this node, and the most allowed (MySQL's
+/// max_connections). With the write timeout this bounds what slow clients
+/// can make the node hold (review of 4d5757d: 48 clients that stopped
+/// reading kept their answers in memory, 105 -> 624 MiB).
+static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_CONNECTIONS: usize = 1000;
+/// A client that takes longer than this to accept an answer is dropped
+/// (MySQL's net_write_timeout).
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct Open;
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn listen(l: TcpListener, members: Vec<Member>) {
-    for s in l.incoming().flatten() {
+    for mut s in l.incoming().flatten() {
+        if OPEN.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            OPEN.fetch_sub(1, Ordering::AcqRel);
+            // ER_CON_COUNT_ERROR, sent in place of the greeting.
+            let msg = b"Too many connections";
+            let mut p = vec![0xff, 0x10, 0x04];
+            p.extend_from_slice(b"#08004");
+            p.extend_from_slice(msg);
+            let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
+            f.push(0);
+            f.extend_from_slice(&p);
+            let _ = std::io::Write::write_all(&mut s, &f);
+            continue;
+        }
         let members = members.clone();
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("mysql-conn".into())
             .spawn(move || {
+                let _open = Open;
                 crate::prio::background();
                 let _ = s.set_nodelay(true);
+                let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                 let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 let mut c = Conn {
@@ -860,8 +894,10 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     let db = if c.db.is_empty() { "main".to_string() } else { c.db.clone() };
                     let _ = c.sql.run(&db, "ROLLBACK");
                 }
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            OPEN.fetch_sub(1, Ordering::AcqRel); // the guard never ran
+        }
     }
 }
 
@@ -1420,7 +1456,8 @@ impl Conn {
                     // Limits per connection (review of 2e9d8d7: prepared text
                     // and long data grew without bound, also on a stale open
                     // login after accounts existed).
-                    if !self.open_still(false, true) {
+                    // Always a fresh look: not a plain read (review of 9eae8b2).
+                    if !self.open_still(true, true) {
                         // answered (and closing if accounts now exist)
                     } else if self.stmts.len() >= MAX_STMTS {
                         self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
@@ -1432,7 +1469,7 @@ impl Conn {
                     let id = self.next_stmt;
                     self.next_stmt += 1;
                     let n = at.len();
-                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new(), too_long: false });
+                    self.stmts.insert(id, Prepared { sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -1458,6 +1495,11 @@ impl Conn {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         match self.stmts.get_mut(&id) {
                             None => self.err(1243, "HY000", "unknown prepared statement"),
+                            Some(st) if st.long_lost => {
+                                st.long_lost = false;
+                                st.long.clear();
+                                self.err(1105, "HY000", "long data for this statement was not kept (accounts could not be read when it arrived); send it again");
+                            }
                             Some(st) if st.too_long => {
                                 st.too_long = false;
                                 st.long.clear();
@@ -1484,9 +1526,17 @@ impl Conn {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         let p = u16::from_le_bytes([body[4], body[5]]) as usize;
                         // No answer to this packet, so a refusal shows at execute.
-                        if !self.open_still(false, false) {
+                        // Always a fresh look. If it cannot be made (accounts
+                        // unreadable) the chunk is not kept, and the statement
+                        // must not run without it: the next execute is refused
+                        // (review of 9eae8b2: it ran with the plain parameter).
+                        if !self.open_still(true, false) {
                             if self.closing {
                                 return Ok(());
+                            }
+                            if let Some(st) = self.stmts.get_mut(&id) {
+                                st.long.clear();
+                                st.long_lost = true;
                             }
                         } else if self.prepared_bytes().1 + body.len() - 6 > MAX_LONG_DATA {
                             if let Some(st) = self.stmts.get_mut(&id) {
@@ -1510,6 +1560,7 @@ impl Conn {
                         if let Some(st) = self.stmts.get_mut(&u32::from_le_bytes(body[0..4].try_into().unwrap())) {
                             st.long.clear();
                             st.too_long = false;
+                            st.long_lost = false;
                         }
                     }
                     self.ok(0, 0, false, "");

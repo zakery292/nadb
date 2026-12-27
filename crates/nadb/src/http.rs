@@ -32,6 +32,7 @@ pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>) {
 
 fn handle(stream: TcpStream, ev: &SyncSender<Ev>, ui: Option<&Path>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
     let mut r = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
     r.read_line(&mut first)?;

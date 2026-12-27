@@ -1451,13 +1451,35 @@ impl Drop for Owed<'_> {
     }
 }
 
+/// Client-port connections, capped like the MySQL port (each MySQL
+/// connection also holds one of these to the Peacekeeper, so the cap is
+/// higher). With the write timeout this bounds the answers slow readers can
+/// make a node hold (review of 4d5757d).
+static CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_CLIENTS: usize = 4000;
+
+struct ClientSlot;
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
-    for stream in l.incoming().flatten() {
+    for mut stream in l.incoming().flatten() {
+        if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+            CLIENTS.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
+            continue;
+        }
         let ev = ev.clone();
         let shared = shared.clone();
-        thread::spawn(move || {
+        let slot = ClientSlot;
+        let _ = thread::Builder::new().name("client".into()).spawn(move || {
+            let _slot = slot;
             crate::prio::background();
             let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
             let Ok(write_half) = stream.try_clone() else { return };
             let mut w = BufWriter::new(write_half);
             let mut r = BufReader::with_capacity(1 << 20, stream);
@@ -1548,10 +1570,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                             let resp = rx
                                 .recv_timeout(wait)
                                 .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
-                            if writeln!(w, "{}", resp).is_err() {
-                                return;
-                            }
-                            if w.flush().is_err() {
+                            // A client that stopped reading (write timeout) or went
+                            // away: close the connection, which also ends the reader.
+                            if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
+                                let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
                                 return;
                             }
                         }
