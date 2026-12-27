@@ -60,6 +60,26 @@ fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, Strin
     Ok(got)
 }
 
+/// The collation an expression compares under: a column's own; None for
+/// anything else (literals, functions), which compare folded as before.
+pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
+    match (e, &ctx.modes.0) {
+        (Expr::Col(q, n), Some(f)) => f(q.as_deref(), n),
+        _ => None,
+    }
+}
+
+/// A text value as the key it groups and deduplicates under: equal keys =
+/// equal under the collation (None: folded, trailing spaces ignored).
+pub fn text_key(t: &str, mode: Option<TextMode>) -> String {
+    match mode {
+        Some(TextMode::Exact { pad: true }) => t.trim_end_matches(' ').to_string(),
+        Some(TextMode::Exact { pad: false }) => t.to_string(),
+        Some(TextMode::Folded { pad: false }) => fold(t),
+        Some(TextMode::Folded { pad: true }) | None => fold(t.trim_end_matches(' ')),
+    }
+}
+
 /// `compare` under a collation: exact (code points) or folded, with or
 /// without trailing-space padding. Numbers and NULLs as `compare`.
 pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Ordering> {
@@ -264,10 +284,12 @@ fn dec_at(v: &Value, s: u8) -> i128 {
     }
 }
 
-fn like(text: &str, pat: &str) -> bool {
-    // % = any run, _ = one character, \ escapes; folded like the column.
-    let t: Vec<char> = fold(text).chars().collect();
-    let p: Vec<char> = fold(pat).chars().collect();
+fn like(text: &str, pat: &str, exact: bool) -> bool {
+    // % = any run, _ = one character, \ escapes; folded unless the column's
+    // collation is binary.
+    let f = |s: &str| if exact { s.to_string() } else { fold(s) };
+    let t: Vec<char> = f(text).chars().collect();
+    let p: Vec<char> = f(pat).chars().collect();
     fn m(t: &[char], p: &[char]) -> bool {
         match p.first() {
             None => t.is_empty(),
@@ -400,9 +422,10 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             boolv(r.map(|r| r != *not))
         }
         Expr::Like { e, pat, not } => {
+            let exact = matches!(mode_of(e, pat, "LIKE", ctx)?, Some(TextMode::Exact { .. }));
             let (v, p) = (ev(e, ctx)?, ev(pat, ctx)?);
             match (v.to_text(), p.to_text()) {
-                (Some(t), Some(p)) => Value::Int((like(&t, &p) != *not) as i64),
+                (Some(t), Some(p)) => Value::Int((like(&t, &p, exact) != *not) as i64),
                 _ => Value::Null,
             }
         }

@@ -161,8 +161,12 @@ With `ALTER TABLE` and the connection-reset fix: mysql2 32 / 32, Sequelize
   `>`, `>=`, `<=>`, `IN` and `BETWEEN` when one side is a column: exact for
   `*_bin`, folded otherwise, trailing spaces ignored only by PAD collations
   (not the 0900 ones). Two columns of different collations compared
-  directly are refused, 1267 "Illegal mix of collations", as MySQL. Two literals, `LIKE`, `GROUP BY`, `ORDER BY` and
-  `DISTINCT` still compare folded and padded. (Fixed after reviews of
+  directly are refused, 1267 "Illegal mix of collations", as MySQL.
+  `ORDER BY`, `GROUP BY`, `DISTINCT`, aggregate `DISTINCT` and `LIKE` on a
+  column follow its collation too (binary: case-sensitive, upper case
+  sorts first). Still folded and padded: literals and expressions such as
+  `LOWER(col)` or `CONCAT(...)` (MySQL carries the column's collation
+  through them), and `expr COLLATE name` is not parsed. (Fixed after reviews of
   36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
   `'alice'` too.)
 - Grants are per table and coarser than MySQL in places: no column

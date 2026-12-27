@@ -940,11 +940,14 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
 
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
+    // Each output column's and each ORDER BY key's collation.
+    let out_modes: Vec<_> = exprs.iter().map(|e| crate::eval::expr_mode(e, ctx)).collect();
+    let order_modes: Vec<_> = sel.order_by.iter().map(|(e, _)| match alias_of(e) { Some(i) => out_modes.get(i).copied().flatten(), None => crate::eval::expr_mode(e, ctx) }).collect();
     if !grouped {
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
         let mut emit = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
             let vals: Vec<Value> = exprs.iter().map(|e| eval(e, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
-            if sel.distinct && !seen.insert(distinct_key(&vals)) {
+            if sel.distinct && !seen.insert(distinct_key_in(&vals, &out_modes)) {
                 return Ok(true);
             }
             let keys: Vec<Value> = order_exprs
@@ -980,10 +983,11 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         let order: Vec<(Result<usize, Expr>, bool)> = sel.order_by.iter().map(|(e, d)| (alias_of(e).ok_or_else(|| lift_aggs(e, &mut aggs)), *d)).collect();
         let mut groups: Vec<(Row, Vec<AggState>)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
+        let group_modes: Vec<_> = group_exprs.iter().map(|g| crate::eval::expr_mode(g, ctx)).collect();
         let new_states = || aggs.iter().map(AggState::new).collect::<Result<Vec<_>, String>>();
         let mut feed = |row: &Row, ctx: &mut Ctx| -> Result<bool, String> {
             let key: Vec<Value> = group_exprs.iter().map(|g| eval(g, &|q, n| lookup(&sources, row, q, n), ctx)).collect::<Result<_, _>>()?;
-            let k = distinct_key(&key);
+            let k = distinct_key_in(&key, &group_modes);
             let gi = match index.get(&k) {
                 Some(&i) => i,
                 None => {
@@ -1026,7 +1030,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     continue;
                 }
             }
-            if sel.distinct && !seen.insert(distinct_key(&vals)) {
+            if sel.distinct && !seen.insert(distinct_key_in(&vals, &out_modes)) {
                 continue;
             }
             let keys: Vec<Value> = order
@@ -1048,7 +1052,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     (true, true) => std::cmp::Ordering::Equal,
                     (true, false) => std::cmp::Ordering::Less,
                     (false, true) => std::cmp::Ordering::Greater,
-                    _ => compare(&a.1[i], &b.1[i]).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => crate::eval::compare_in(&a.1[i], &b.1[i], order_modes[i]).unwrap_or(std::cmp::Ordering::Equal),
                 };
                 let o = if *d { o.reverse() } else { o };
                 if o != std::cmp::Ordering::Equal {
@@ -1062,14 +1066,15 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     Ok(ResultSet { columns: cols, rows })
 }
 
-fn distinct_key(vals: &[Value]) -> String {
+/// `modes[i]` is the collation of `vals[i]` (missing: folded).
+fn distinct_key_in(vals: &[Value], modes: &[Option<crate::value::TextMode>]) -> String {
     let mut k = String::new();
-    for v in vals {
+    for (i, v) in vals.iter().enumerate() {
         match v {
             Value::Null => k.push_str("\u{0}N"),
             Value::Text(t) => {
                 k.push_str("\u{0}T");
-                k.push_str(&fold(t.trim_end_matches(' ')));
+                k.push_str(&crate::eval::text_key(t, modes.get(i).copied().flatten()));
             }
             other => {
                 k.push_str("\u{0}V");
@@ -1113,7 +1118,8 @@ impl AggState {
         let args: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
         let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
         let any_null = vals.iter().any(|v| v.is_null());
-        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| set.as_mut().is_none_or(|s| s.insert(distinct_key(&vals)));
+        let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
+        let first_seen = |set: &mut Option<std::collections::HashSet<String>>| set.as_mut().is_none_or(|s| s.insert(distinct_key_in(&vals, &modes)));
         match self {
             AggState::Count { n, distinct } => {
                 if !any_null && first_seen(distinct) {
@@ -1221,9 +1227,10 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         return Err(e);
     }
     if !order_by.is_empty() {
+        let modes: Vec<_> = order_by.iter().map(|(e, _)| crate::eval::expr_mode(e, ctx)).collect();
         out.sort_by(|a, b| {
             for (i, (_, d)) in order_by.iter().enumerate() {
-                let o = compare(&a.2[i], &b.2[i]).unwrap_or_else(|| a.2[i].is_null().cmp(&b.2[i].is_null()).reverse());
+                let o = crate::eval::compare_in(&a.2[i], &b.2[i], modes[i]).unwrap_or_else(|| a.2[i].is_null().cmp(&b.2[i].is_null()).reverse());
                 let o = if *d { o.reverse() } else { o };
                 if o != std::cmp::Ordering::Equal {
                     return o;
@@ -1784,6 +1791,31 @@ mod tests {
             assert!(e.contains("Illegal mix of collations"), "{}: {}", on, e);
         }
         assert_eq!(q(&db, "SELECT COUNT(*) FROM bt b1 JOIN bt b2 ON b1.v = b2.v"), vec![vec!["1"]]);
+
+        // ORDER BY, GROUP BY, DISTINCT, COUNT(DISTINCT) and LIKE follow the
+        // column's collation too: binary is case-sensitive and orders by
+        // code point (upper case first); case-insensitive folds.
+        run(&db, "CREATE TABLE app.cb (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_bin)").unwrap();
+        run(&db, "CREATE TABLE app.cf (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)").unwrap();
+        for t in ["cb", "cf"] {
+            run(&db, &format!("INSERT INTO {} VALUES (1, 'b'), (2, 'A'), (3, 'a'), (4, 'B')", t)).unwrap();
+        }
+        let col = |rows: Vec<Vec<String>>| rows.into_iter().map(|r| r.join(":")).collect::<Vec<_>>().join(",");
+        assert_eq!(col(q(&db, "SELECT v FROM cb ORDER BY v, id")), "A,B,a,b");
+        assert_eq!(col(q(&db, "SELECT v FROM cf ORDER BY v, id")), "A,a,b,B");
+        assert_eq!(col(q(&db, "SELECT v, COUNT(*) FROM cb GROUP BY v ORDER BY v")), "A:1,B:1,a:1,b:1");
+        assert_eq!(col(q(&db, "SELECT COUNT(*) FROM cf GROUP BY v")), "2,2");
+        assert_eq!(q(&db, "SELECT DISTINCT v FROM cb").len(), 4);
+        assert_eq!(q(&db, "SELECT DISTINCT v FROM cf").len(), 2);
+        assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT v) FROM cb")), "4");
+        assert_eq!(col(q(&db, "SELECT COUNT(DISTINCT v) FROM cf")), "2");
+        assert_eq!(col(q(&db, "SELECT id FROM cb WHERE v LIKE 'a%' ORDER BY id")), "3");
+        assert_eq!(col(q(&db, "SELECT id FROM cf WHERE v LIKE 'a%' ORDER BY id")), "2,3");
+        // UPDATE ... ORDER BY ... LIMIT picks by the collation's order.
+        run(&db, "UPDATE cb SET id = id + 10 ORDER BY v LIMIT 1").unwrap();
+        assert_eq!(col(q(&db, "SELECT id FROM cb WHERE v = 'A'")), "12");
+        // A literal on its own still compares folded.
+        assert_eq!(col(q(&db, "SELECT 'a' LIKE 'A'")), "1");
         // A join: each side's qualifier finds its own collation.
         assert_eq!(q(&db, "SELECT ci.id FROM ci JOIN acc ON acc.u = 'alice' WHERE ci.a = 'abc' ORDER BY ci.id"), vec![vec!["1"], vec!["2"]]);
     }
