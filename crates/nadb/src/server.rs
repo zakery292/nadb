@@ -1005,6 +1005,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             match exec::insert_rows(ins, &ins.rows[r.next_row..end], cat, &rd, &mut r.ctx, &session, &mut r.batch) {
                                 Ok(o) => {
                                     r.out.affected += o.affected;
+                                    if o.insert_id > 0 {
+                                        r.out.insert_id = o.insert_id;
+                                    }
                                     if o.last_insert_id > 0 {
                                         if r.out.last_insert_id == 0 {
                                             r.out.last_insert_id = o.last_insert_id;
@@ -2269,10 +2272,11 @@ fn not_leader_json(node: &Node, client_addr: &BTreeMap<NodeId, String>) -> Strin
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"index\":{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}}}",
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
+        o.insert_id,
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default()
     )

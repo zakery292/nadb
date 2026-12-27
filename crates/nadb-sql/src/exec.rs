@@ -109,6 +109,10 @@ pub struct Outcome {
     /// UPDATE: rows the WHERE matched, changed or not.
     pub matched: u64,
     pub last_insert_id: u64,
+    /// The AUTO_INCREMENT value of the last row written when none was
+    /// generated: what MySQL's OK packet reports then (LAST_INSERT_ID()
+    /// stays as it was; review of b00aae3: VALUES (21), (22) reported 0).
+    pub insert_id: u64,
     pub note: Option<String>,
 }
 
@@ -286,6 +290,22 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
         None => (0..t.columns.len()).collect(),
     };
+    // The alias checked as MySQL does (review of b00aae3: each was a write).
+    if let Some((alias, cols)) = &ins.row_alias {
+        let short = name.rsplit('.').next().unwrap_or(&name);
+        if alias.eq_ignore_ascii_case(short) {
+            return Err(format!("Not unique table/alias: '{}'", alias));
+        }
+        if let Some(cs) = cols {
+            if cs.len() != targets.len() {
+                return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into());
+            }
+            if let Some((i, c)) = cs.iter().enumerate().find(|(i, c)| cs[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
+                let _ = i;
+                return Err(format!("Duplicate column name '{}'", c));
+            }
+        }
+    }
     let aliased: Vec<Expr> = match &ins.row_alias {
         Some(a) => ins.on_duplicate.iter().map(|(_, e)| row_alias_expr(e, a, &t, &targets)).collect::<Result<_, _>>()?,
         None => Vec::new(),
@@ -326,9 +346,11 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             }
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
+        let mut own_id = None;
         if let Some(ai) = ai_col {
             let v = vals[ai].as_ref().unwrap();
             let given = v.as_i128().filter(|&i| i > 0);
+            own_id = given.map(|i| i as u64);
             match given {
                 Some(i) => counter = counter.max(i as u64),
                 None => {
@@ -458,6 +480,10 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
             batch.put(k, v);
         }
         out.affected += 1;
+        // (Of a row written: one IGNORE skips does not count; as commit_step.)
+        if let Some(i) = own_id {
+            out.insert_id = i;
+        }
     }
     if ai_col.is_some() {
         batch.put(ai_key, counter.to_le_bytes().to_vec());
@@ -715,6 +741,9 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
             batch.put(k, v);
         }
         c.out.affected += 1;
+        if let Some(i) = r.ai {
+            c.out.insert_id = i;
+        }
     }
     if t.auto_inc_column().is_some() {
         batch.put(ai_key, c.counter.unwrap_or(0).to_le_bytes().to_vec());
@@ -1167,6 +1196,10 @@ mod tests {
         // Columns left out get their defaults; AUTO_INCREMENT goes on from the copied ids.
         let o = run(&db, "INSERT INTO b (v) SELECT v FROM a WHERE v > 10").unwrap();
         assert_eq!((o.affected, o.last_insert_id), (2, 4));
+        // Explicit ids: the packet's id is the last row's, LAST_INSERT_ID() is not set.
+        run(&db, "CREATE TABLE ids (id INT PRIMARY KEY AUTO_INCREMENT, v INT)").unwrap();
+        let o = run(&db, "INSERT INTO ids (id, v) SELECT 11, 1 UNION ALL SELECT 12, 2").unwrap();
+        assert_eq!((o.last_insert_id, o.insert_id), (0, 12));
         assert_eq!(rows(&db, "SELECT id, v, t FROM b ORDER BY id"), [["1", "20", "x"], ["2", "40", "y"], ["3", "60", "NULL"], ["4", "20", "d"], ["5", "30", "d"]].iter().map(|r| r.iter().map(|s| s.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>());
         // Values cross exactly: a double, bytes, a decimal into text.
         run(&db, "INSERT INTO b (id, f, bin, t) SELECT 9, 0.1 + 0.2, UNHEX('00ff'), 1.50").unwrap();
@@ -1193,6 +1226,20 @@ mod tests {
         assert!(e.contains("Column 'v' in field list is ambiguous"), "{}", e);
         let e = run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS n (id, x, y) ON DUPLICATE KEY UPDATE v = id").unwrap_err();
         assert!(e.contains("ambiguous"), "{}", e);
+        // Review of b00aae3: a bad alias list, or the table's own name, is refused.
+        run(&db, "CREATE TABLE am (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO am VALUES (1, 10)").unwrap();
+        for (sql, want) in [
+            ("INSERT INTO am (id, v) VALUES (1, 7) AS new (only) ON DUPLICATE KEY UPDATE v = new.only", "different column counts"),
+            ("INSERT INTO am (id, v) VALUES (1, 7) AS new (ni, nv, nx) ON DUPLICATE KEY UPDATE v = new.nv", "different column counts"),
+            ("INSERT INTO am (id, v) VALUES (1, 7) AS new (ni, ni) ON DUPLICATE KEY UPDATE v = new.ni", "Duplicate column name 'ni'"),
+            ("INSERT INTO am (id, v) VALUES (1, 7) AS am ON DUPLICATE KEY UPDATE v = am.v", "Not unique table/alias"),
+        ] {
+            let e = run(&db, sql).unwrap_err();
+            assert!(e.contains(want), "{}: {}", sql, e);
+        }
+        run(&db, "INSERT INTO am (id, v) VALUES (1, 7) AS new (ni, nv) ON DUPLICATE KEY UPDATE v = ni + nv").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM am"), vec![vec!["8".to_string()]]);
         // A qualified old value is no alias name.
         run(&db, "INSERT INTO a VALUES (1, 7, 'q') AS new ON DUPLICATE KEY UPDATE v = a.v + new.v").unwrap();
         assert_eq!(rows(&db, "SELECT v FROM a WHERE id = 1"), vec![vec!["106".to_string()]]);

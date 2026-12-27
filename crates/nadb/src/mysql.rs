@@ -810,6 +810,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
+        _ if d.contains("column names list have different column counts") => (1353, "HY000"),
         _ if d.starts_with("expression of generated column") => (3102, "HY000"),
         _ if d.starts_with("default value expression of column") => (3769, "HY000"),
         _ if d.starts_with("an expression of a check constraint") => (3814, "HY000"),
@@ -2312,8 +2313,11 @@ impl Conn {
             if id > 0 {
                 self.last_insert_id = id;
             }
+            // No id generated: the packet carries the last row's own
+            // AUTO_INCREMENT value, as MySQL; LAST_INSERT_ID() does not change.
+            let packet_id = if id > 0 { id } else { j.get("insert_id").map(|v| v.u64()).unwrap_or(0) };
             let info = j.get("note").and_then(|n| n.str()).unwrap_or("").to_string();
-            self.ok(affected, id, more, &info);
+            self.ok(affected, packet_id, more, &info);
             return true;
         };
         let rows: Vec<&Vec<J>> = match j.get("rows") {
