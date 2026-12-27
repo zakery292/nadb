@@ -121,6 +121,7 @@ MySQL. Reading the accounts is retried for up to 10 s through an election;
 if they still cannot be read the login is refused with 1105 "accounts
 cannot be read now; try again" (not 1045: the password was never checked),
 never let through.
+A password stands in quotes (`'` or `"`), as in MySQL.
 
 Bootstrap: with no account defined the port is open, as before; the first
 `CREATE USER` closes it. Dropping the last account opens it again. A

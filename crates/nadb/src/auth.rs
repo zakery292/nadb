@@ -212,6 +212,11 @@ impl Scan<'_> {
             (self.i > st).then(|| String::from_utf8_lossy(&self.s[st..self.i]).into_owned())
         }
     }
+    /// A password: 'quoted' or "quoted", nothing else (as MySQL).
+    fn text(&mut self) -> Option<String> {
+        self.ws();
+        matches!(self.s.get(self.i), Some(b'\'' | b'"')).then(|| self.name()).flatten()
+    }
     /// A database or table name: quoted, or a bare word that stops at '.'.
     fn ident(&mut self) -> Option<String> {
         self.ws();
@@ -269,9 +274,9 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
             if !p.kw("BY") {
                 return unsupported("IDENTIFIED ... AS (a stored hash)");
             }
-            match p.name() {
+            match p.text() {
                 Some(pw) => pw,
-                None => return Some(Err("CREATE USER: expected a password".into())),
+                None => return Some(Err("You have an error in your SQL syntax: CREATE USER takes the password in quotes".into())),
             }
         } else {
             String::new()
@@ -297,7 +302,7 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
         if !p.kw("BY") {
             return unsupported("ALTER USER other than IDENTIFIED BY");
         }
-        let Some(password) = p.name() else { return Some(Err("ALTER USER: expected a password".into())) };
+        let Some(password) = p.text() else { return Some(Err("You have an error in your SQL syntax: ALTER USER takes the password in quotes".into())) };
         if !p.end() {
             return unsupported("ALTER USER options");
         }
@@ -326,7 +331,7 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
         if !p.sym(b'=') {
             return Some(Err("SET PASSWORD: expected =".into()));
         }
-        let Some(password) = p.name() else { return Some(Err("SET PASSWORD: expected a password".into())) };
+        let Some(password) = p.text() else { return Some(Err("You have an error in your SQL syntax: SET PASSWORD takes the password in quotes".into())) };
         if !p.end() {
             return Some(Err("SET PASSWORD: unexpected text".into()));
         }
@@ -541,6 +546,11 @@ mod tests {
         assert_eq!(parse("DROP USER IF EXISTS a, 'b'@'h'"), Some(Ok(UserStmt::Drop { users: vec![("a".into(), "%".into()), ("b".into(), "h".into())], if_exists: true })));
         assert_eq!(parse("SET PASSWORD = 'z'"), Some(Ok(UserStmt::SetPassword { user: None, password: "z".into() })));
         assert!(matches!(parse("CREATE USER a IDENTIFIED BY 'x' PASSWORD EXPIRE"), Some(Err(_))));
+        // A password stands in quotes, and an error does not repeat it.
+        for sql in ["CREATE USER a IDENTIFIED BY pw1", "CREATE USER a IDENTIFIED BY `pw1`", "ALTER USER a IDENTIFIED WITH mysql_native_password BY pw1", "SET PASSWORD = pw1", "SET PASSWORD FOR a = `pw1`"] {
+            assert!(matches!(parse(sql), Some(Err(e)) if e.contains("takes the password in quotes") && !e.contains("pw1")), "{}", sql);
+        }
+        assert!(matches!(parse("SET PASSWORD = \"pw1\""), Some(Ok(UserStmt::SetPassword { user: None, password })) if password == "pw1"));
         assert!(matches!(parse("CREATE USER a IDENTIFIED WITH auth_socket"), Some(Err(_))));
         assert!(matches!(parse("ALTER USER a IDENTIFIED WITH auth_socket BY 'x'"), Some(Err(_))));
         assert!(matches!(parse("ALTER USER a IDENTIFIED WITH mysql_native_password BY 'x'"), Some(Ok(UserStmt::Alter { .. }))));
