@@ -1016,7 +1016,7 @@ fn own(j: usize, conds: &[Expr], sources: &Sources) -> Vec<Expr> {
 
 /// The tables with `first` in front, each of the next found by a key of
 /// those before it (one row's before several rows'). None if table 0 is not.
-fn led_by(sources: &Sources, filter: &[Expr], first: usize) -> Option<(Vec<usize>, Sources, Vec<Expr>)> {
+fn led_by(sources: &Sources, filter: &[Expr], first: usize, ctx: &Ctx) -> Option<(Vec<usize>, Sources, Vec<Expr>)> {
     let m = movable(sources);
     let mut order = vec![first];
     let mut left: Vec<usize> = (0..m).filter(|&i| i != first).collect();
@@ -1082,7 +1082,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
                 }
             }
         }
-        if let Some((most, (order, s, f))) = best.and_then(|((_, eqs), j)| Some((if eqs > 0 { TRY } else { TRY / 3 }, led_by(sources, filter, j)?))) {
+        if let Some((most, (order, s, f))) = best.and_then(|((_, eqs), j)| Some((if eqs > 0 { TRY } else { TRY / 3 }, led_by(sources, filter, j, ctx)?))) {
             // (A range may have many rows: less is staked on it.)
             let from = From0 { ordered: None, most, read: Cell::new(0) };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {
@@ -1099,7 +1099,7 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
     let (order, s, f) = if d == 0 {
         ((0..sources.len()).collect(), Sources { list: sources.list.clone(), found: Vec::new().into() }, filter.to_vec())
     } else {
-        match led_by(sources, filter, d) {
+        match led_by(sources, filter, d, ctx) {
             Some(x) if d < movable(sources) => x,
             _ => return false,
         }
