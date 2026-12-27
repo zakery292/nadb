@@ -736,6 +736,10 @@ struct Conn {
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
+    /// Logged in while no account existed (re-checked per statement).
+    open_login: bool,
+    /// Close after answering (the login no longer holds).
+    closing: bool,
     id: u32,
     last_insert_id: u64,
     in_tx: bool,
@@ -770,6 +774,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
+                    open_login: false,
+                    closing: false,
                     id,
                     last_insert_id: 0,
                     in_tx: false,
@@ -903,6 +909,8 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
+        } else {
+            self.open_login = true;
         }
         self.ok(0, 0, false, "");
         self.io.flush()
@@ -1118,6 +1126,9 @@ impl Conn {
                 other => self.err(1047, "08S01", &format!("command 0x{:02x} is not supported", other)),
             }
             self.io.flush()?;
+            if self.closing {
+                return Ok(());
+            }
         }
     }
 
@@ -1140,6 +1151,24 @@ impl Conn {
 
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        // Logged in while no account existed: valid only while that is
+        // still so (review of 431126e: such a session could drop the first
+        // account and reopen the port). Checked before every statement;
+        // once accounts exist the connection must log in again.
+        if self.open_login {
+            match self.accounts() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
+                    self.closing = true;
+                    return false;
+                }
+                Err(e) => {
+                    self.err(1045, "28000", &format!("Access denied: accounts cannot be read now ({})", e));
+                    return false;
+                }
+            }
+        }
         if let Some(st) = crate::auth::parse(sql) {
             return self.account_stmt(st, more);
         }
