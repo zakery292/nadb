@@ -474,7 +474,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
                 Ok((at, _)) => {
                     eprintln!("nadb: snapshot at {} is no longer needed (applied {})", at, store.applied());
-                    let _ = std::fs::remove_dir_all(crate::snapshot::incoming_dir(&opts.dir));
+                    crate::snapshot::drop_copy(&opts.dir).unwrap_or_else(|e| die(&format!("dropping a snapshot copy: {}", e)));
                     install = None;
                     outs = node.step(now(), Input::SnapshotFailed { index });
                 }

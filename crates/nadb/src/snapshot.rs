@@ -14,13 +14,14 @@
 //! start-up `settle` finishes a swap whose base was written, or throws an
 //! unfinished copy away.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nadb_core::{Index, Term};
+use nadb_store::disk::{self, File};
 use nadb_store::{Options, Store};
 
 use crate::codec::{fnv64, read_frame_max};
@@ -132,10 +133,11 @@ fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> {
     b.extend_from_slice(&term.to_le_bytes());
     let sum = fnv64(&b);
     b.extend_from_slice(&sum.to_le_bytes());
-    let mut f = File::create(marker_path(dir))?;
+    let mut f = File::create(&marker_path(dir))?;
     f.write_all(&b)?;
     f.sync_all()?;
-    File::open(incoming_dir(dir))?.sync_all()
+    // (`Store::open` made the name of the copy itself durable.)
+    disk::sync_dir(&incoming_dir(dir))
 }
 
 fn read_marker(dir: &Path) -> Option<(Index, Term)> {
@@ -150,25 +152,36 @@ fn read_marker(dir: &Path) -> Option<(Index, Term)> {
 pub fn swap(dir: &Path) -> io::Result<()> {
     let live = dir.join("store");
     let old = dir.join("store.old");
-    let _ = fs::remove_dir_all(&old);
+    let _ = disk::remove_dir_all(&old);
     if live.exists() {
-        fs::rename(&live, &old)?;
+        disk::rename(&live, &old)?;
     }
-    fs::rename(incoming_dir(dir), &live)?;
-    let _ = fs::remove_file(live.join("SNAPSHOT"));
-    File::open(dir)?.sync_all()?;
+    disk::rename(&incoming_dir(dir), &live)?;
+    let _ = disk::remove_file(&live.join("SNAPSHOT"));
+    disk::sync_dir(dir)?;
     // Deleting a big store takes a while: not on the caller's thread.
     // (Start-up removes what is left.)
-    let _ = std::thread::Builder::new().name("remove-old".into()).spawn(move || {
-        let _ = fs::remove_dir_all(&old);
-    });
+    if old.exists() {
+        let _ = std::thread::Builder::new().name("remove-old".into()).spawn(move || {
+            let _ = disk::remove_dir_all(&old);
+        });
+    }
     Ok(())
+}
+
+/// Throw a copy away.
+pub fn drop_copy(dir: &Path) -> io::Result<()> {
+    let inc = incoming_dir(dir);
+    if !inc.exists() {
+        return Ok(());
+    }
+    disk::remove_dir_all(&inc)
 }
 
 /// Start-up: finish an install whose log base was written, or drop a copy
 /// that never got that far.
 pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    let _ = fs::remove_dir_all(dir.join("store.old"));
+    let _ = disk::remove_dir_all(&dir.join("store.old"));
     if !incoming_dir(dir).exists() {
         return Ok(());
     }
@@ -179,7 +192,7 @@ pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
         }
         _ => {
             eprintln!("nadb: dropping an unfinished snapshot copy");
-            fs::remove_dir_all(incoming_dir(dir))
+            drop_copy(dir)
         }
     }
 }
@@ -188,7 +201,7 @@ pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
 /// `store.incoming`, durably, and mark it. Runs on its own thread.
 pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let inc = incoming_dir(dir);
-    let _ = fs::remove_dir_all(&inc);
+    drop_copy(dir)?;
     let sa = addr.to_socket_addrs()?.next().ok_or_else(|| bad("no address"))?;
     let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nadb-core", "crates/nadb-sim", "crates/nadb-store", "crates/nadb-sql", "crates/nadb"]
+members = ["crates/nadb-core", "crates/nadb-sim", "crates/nadb-store", "crates/nadb-sql", "crates/nadb-power", "crates/nadb"]
 
 [workspace.package]
 edition = "2021"

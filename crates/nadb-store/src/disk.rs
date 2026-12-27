@@ -1,0 +1,197 @@
+//! The file layer: every change to a file that must survive a power cut goes
+//! through here (the log, hard state and log base of a node too).
+//!
+//! In normal use each call is the `std::fs` one after a look at one flag. A
+//! test can `watch` a directory: it then sees every change under it in order,
+//! can make it fail, and can work out what a power cut would leave
+//! (crates/nadb-power). Reading needs no watching.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+
+/// One change. `file` names an open file (not a path: a file keeps its name
+/// when it is renamed).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change<'a> {
+    /// Opened for writing.
+    Open { file: u64, path: &'a Path, create: bool, truncate: bool },
+    Write { file: u64, at: u64, data: &'a [u8] },
+    SetLen { file: u64, len: u64 },
+    Sync { file: u64 },
+    MakeDir { path: &'a Path },
+    SyncDir { path: &'a Path },
+    Rename { from: &'a Path, to: &'a Path },
+    Remove { path: &'a Path },
+    /// A directory with all that is in it.
+    RemoveDir { path: &'a Path },
+}
+
+pub trait Watch: Send + Sync {
+    /// `act` makes the change; without it the change does not happen.
+    fn change(&self, what: Change, act: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+    /// How many of `n` bytes one write call takes (at least 1).
+    fn takes(&self, n: usize) -> usize {
+        n
+    }
+}
+
+static WATCHED: AtomicBool = AtomicBool::new(false);
+static WATCHERS: RwLock<Vec<(PathBuf, Arc<dyn Watch>)>> = RwLock::new(Vec::new());
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Show `w` every change under `dir` from now on; None ends it. (Files
+/// already open stay as they were opened.)
+pub fn watch(dir: &Path, w: Option<Arc<dyn Watch>>) {
+    let mut all = WATCHERS.write().unwrap_or_else(|p| p.into_inner());
+    all.retain(|(d, _)| d != dir);
+    all.extend(w.map(|w| (dir.to_path_buf(), w)));
+    WATCHED.store(!all.is_empty(), Relaxed);
+}
+
+fn watcher(path: &Path) -> Option<Arc<dyn Watch>> {
+    if !WATCHED.load(Relaxed) {
+        return None;
+    }
+    let all = WATCHERS.read().unwrap_or_else(|p| p.into_inner());
+    all.iter().find(|(d, _)| path.starts_with(d)).map(|(_, w)| w.clone())
+}
+
+fn change(path: &Path, what: Change, mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    match watcher(path) {
+        None => act(),
+        Some(w) => w.change(what, &mut act),
+    }
+}
+
+/// A file open for writing.
+pub struct File {
+    f: fs::File,
+    id: u64,
+    watch: Option<Arc<dyn Watch>>,
+}
+
+impl File {
+    fn open_with(path: &Path, create: bool, truncate: bool) -> io::Result<File> {
+        let mut o = OpenOptions::new();
+        o.read(true).write(true).create(create).truncate(truncate);
+        let Some(w) = watcher(path) else {
+            return Ok(File { f: o.open(path)?, id: 0, watch: None });
+        };
+        // (The process id: two runs over one directory must not share names.)
+        let id = (std::process::id() as u64) << 32 | NEXT.fetch_add(1, Relaxed);
+        let mut f = None;
+        w.change(Change::Open { file: id, path, create, truncate }, &mut || {
+            f = Some(o.open(path)?);
+            Ok(())
+        })?;
+        Ok(File { f: f.expect("the watcher let the open pass"), id, watch: Some(w) })
+    }
+
+    /// A new, empty file, in place of any there is.
+    pub fn create(path: &Path) -> io::Result<File> {
+        Self::open_with(path, true, true)
+    }
+
+    /// An existing file.
+    pub fn open(path: &Path) -> io::Result<File> {
+        Self::open_with(path, false, false)
+    }
+
+    fn change(&self, what: Change, mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        match &self.watch {
+            None => act(),
+            Some(w) => w.change(what, &mut act),
+        }
+    }
+
+    pub fn len(&self) -> io::Result<u64> {
+        Ok(self.f.metadata()?.len())
+    }
+
+    pub fn set_len(&self, len: u64) -> io::Result<()> {
+        self.change(Change::SetLen { file: self.id, len }, || self.f.set_len(len))
+    }
+
+    /// The contents, and the length if it changed, are on the disk after this.
+    pub fn sync_data(&self) -> io::Result<()> {
+        self.change(Change::Sync { file: self.id }, || self.f.sync_data())
+    }
+
+    pub fn sync_all(&self) -> io::Result<()> {
+        self.change(Change::Sync { file: self.id }, || self.f.sync_all())
+    }
+
+    pub fn write_all_at(&self, mut data: &[u8], mut at: u64) -> io::Result<()> {
+        let Some(w) = &self.watch else { return self.f.write_all_at(data, at) };
+        while !data.is_empty() {
+            let n = w.takes(data.len());
+            w.change(Change::Write { file: self.id, at, data: &data[..n] }, &mut || self.f.write_all_at(&data[..n], at))?;
+            (data, at) = (&data[n..], at + n as u64);
+        }
+        Ok(())
+    }
+}
+
+impl Write for File {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let Some(w) = &self.watch else { return self.f.write(data) };
+        let at = self.f.stream_position()?;
+        let n = w.takes(data.len());
+        w.change(Change::Write { file: self.id, at, data: &data[..n] }, &mut || self.f.write_all_at(&data[..n], at))?;
+        self.f.seek(SeekFrom::Start(at + n as u64))?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for File {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.f.seek(to)
+    }
+}
+
+/// Names made, changed and removed in `dir` are on the disk after this.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    change(dir, Change::SyncDir { path: dir }, || fs::File::open(dir)?.sync_all())
+}
+
+/// `path` itself is in its directory after a power cut.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(up) if up.as_os_str().is_empty() => sync_dir(Path::new(".")),
+        Some(up) => sync_dir(up),
+        None => Ok(()),
+    }
+}
+
+pub fn create_dir_all(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(up) = dir.parent().filter(|up| !up.as_os_str().is_empty()) {
+        create_dir_all(up)?;
+    }
+    change(dir, Change::MakeDir { path: dir }, || fs::create_dir(dir))
+}
+
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    change(from, Change::Rename { from, to }, || fs::rename(from, to))
+}
+
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    change(path, Change::Remove { path }, || fs::remove_file(path))
+}
+
+pub fn remove_dir_all(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    change(dir, Change::RemoveDir { path: dir }, || fs::remove_dir_all(dir))
+}

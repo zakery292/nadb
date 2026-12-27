@@ -32,6 +32,8 @@ mod auth;
 mod snapshot;
 mod sysinfo;
 mod wal;
+#[cfg(test)]
+mod power_tests;
 mod limits;
 mod locks;
 mod overlay;
@@ -140,6 +142,12 @@ fn real_main() {
         Some("serve") => {
             let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
             let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
+            #[cfg(feature = "power")]
+            if let Ok(to) = std::env::var("NADB_POWER_TRACE") {
+                let fault = std::env::var("NADB_POWER_FAULT").ok();
+                let sync = std::env::var("NADB_POWER_SYNC_MS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+                nadb_power::trace::Tracer::start(dir.as_ref(), to.as_ref(), fault.as_deref(), Duration::from_millis(sync)).unwrap_or_else(|e| die(&format!("{to}: {e}")));
+            }
             server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("status") => status(&cluster()),

@@ -1,0 +1,10 @@
+[package]
+name = "nadb-power"
+description = "Test tool: what a power cut or a disk error leaves of nadb's files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nadb-core = { path = "../nadb-core" }
+nadb-store = { path = "../nadb-store" }

@@ -11,6 +11,10 @@ nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
 ratatui = "0.29"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+nadb-power = { path = "../nadb-power", optional = true }
+
+[dev-dependencies]
+nadb-power = { path = "../nadb-power" }
 
 [[bin]]
 name = "nadb"
@@ -19,3 +23,5 @@ path = "src/main.rs"
 [features]
 # Dev tool: backtraces of large allocations (see src/alloctrace.rs).
 alloc-trace = []
+# Test tool: write down every change to the files (see crates/nadb-power).
+power = ["dep:nadb-power"]

@@ -22,20 +22,21 @@
 //! Hard state (term, vote) and the log base are small and written
 //! synchronously, each to two alternating slots (see below).
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::fs;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use nadb_core::{Entry, HardState, Index, Term};
+use nadb_store::disk::{self, File};
 
 use crate::codec::{fnv64, Dec, Enc};
 
 /// Start a new segment past this size.
 pub const SEGMENT_BYTES: u64 = 64 << 20;
 /// Zeros written ahead at a time, and the least there should be.
-const ROOM: u64 = 1 << 20;
-const ROOM_LEFT: u64 = 64 << 10;
+/// (Little of it in tests: they look at every byte.)
+const ROOM: u64 = if cfg!(test) { 16 << 10 } else { 1 << 20 };
+const ROOM_LEFT: u64 = ROOM / 16;
 
 struct Segment {
     first: Index,
@@ -111,12 +112,12 @@ impl Wal {
 
     pub fn open_with(dir: &Path, seg_limit: u64) -> io::Result<(Wal, (Index, Term), Vec<Entry>)> {
         let wdir = dir.join("wal");
-        fs::create_dir_all(&wdir)?;
+        disk::create_dir_all(&wdir)?;
         let legacy = dir.join("log");
         if legacy.exists() {
-            fs::rename(&legacy, seg_path(&wdir, 1))?;
-            File::open(&wdir)?.sync_all()?;
-            File::open(dir)?.sync_all()?;
+            disk::rename(&legacy, &seg_path(&wdir, 1))?;
+            disk::sync_dir(&wdir)?;
+            disk::sync_dir(dir)?;
         }
         let base = load_base(dir)?.unwrap_or((0, 0));
         let mut firsts: Vec<Index> = Vec::new();
@@ -136,19 +137,18 @@ impl Wal {
             let below_base = firsts.get(i + 1).is_some_and(|&nf| nf <= base.0 + 1);
             if cut || below_base {
                 // After a cut, or every entry in it is at or below the base.
-                fs::remove_file(&path)?;
+                disk::remove_file(&path)?;
                 continue;
             }
             if first > expect {
                 // A gap: nothing from here on can be used.
                 eprintln!("nadb: log segment {} starts after index {}; dropping it and later ones", first, expect - 1);
-                fs::remove_file(&path)?;
+                disk::remove_file(&path)?;
                 cut = true;
                 continue;
             }
-            let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
+            let f = File::open(&path)?;
+            let buf = fs::read(&path)?;
             let (es, offs, good) = read_segment(&buf, first);
             if good < buf.len() && buf[good..].iter().any(|b| *b != 0) {
                 eprintln!("nadb: log segment {} had {} bytes of torn or corrupt tail; cut back", first, buf.len() - good);
@@ -166,24 +166,24 @@ impl Wal {
         }
         // Drop leading segments that hold nothing above the base.
         while segs.len() > 1 && segs[0].last() <= base.0 {
-            fs::remove_file(&segs[0].path)?;
+            disk::remove_file(&segs[0].path)?;
             segs.remove(0);
         }
         if segs.is_empty() || segs.last().unwrap().last() < base.0 {
             // No segment continues the log after the base: start one there.
             for s in segs.drain(..) {
-                fs::remove_file(&s.path)?;
+                disk::remove_file(&s.path)?;
             }
             let path = seg_path(&wdir, base.0 + 1);
             File::create(&path)?;
-            File::open(&wdir)?.sync_all()?;
+            disk::sync_dir(&wdir)?;
             segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             entries.clear();
         }
         let active = segs.last().unwrap();
-        let mut f = OpenOptions::new().read(true).write(true).open(&active.path)?;
+        let mut f = File::open(&active.path)?;
         f.seek(SeekFrom::Start(active.end))?;
-        let (room, synced) = (f.metadata()?.len(), active.end);
+        let (room, synced) = (f.len()?, active.end);
         let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced };
         debug_assert_eq!(w.last_index(), base.0 + entries.len() as Index);
         Ok((w, base, entries))
@@ -201,7 +201,7 @@ impl Wal {
         self.file.flush()?;
         let first = self.last_index() + 1;
         let path = seg_path(&self.wdir(), first);
-        let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+        let f = File::create(&path)?;
         let old = std::mem::replace(&mut self.file, BufWriter::with_capacity(1 << 20, f));
         let old = old.into_inner().map_err(|e| e.into_error())?;
         old.set_len(self.segs.last().unwrap().end)?;
@@ -246,14 +246,14 @@ impl Wal {
         // Remove whole segments after the one holding `from`.
         while self.segs.len() > 1 && self.segs.last().unwrap().first > from {
             let s = self.segs.pop().unwrap();
-            fs::remove_file(&s.path)?;
+            disk::remove_file(&s.path)?;
             self.dir_dirty = true;
         }
         let seg = self.segs.last_mut().unwrap();
         let cut = if from >= seg.first { seg.offsets[(from - seg.first) as usize] } else { 0 };
         seg.offsets.truncate((from.max(seg.first) - seg.first) as usize);
         seg.end = cut;
-        let f = OpenOptions::new().read(true).write(true).open(&seg.path)?;
+        let f = File::open(&seg.path)?;
         f.set_len(cut)?;
         (self.room, self.synced) = (cut, cut);
         let mut f = f;
@@ -283,20 +283,20 @@ impl Wal {
             // Start the active segment right after the base.
             self.file.flush()?;
             for s in self.segs.drain(..) {
-                fs::remove_file(&s.path)?;
+                disk::remove_file(&s.path)?;
             }
             let path = seg_path(&self.wdir(), base.0 + 1);
-            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+            let f = File::create(&path)?;
             self.file = BufWriter::with_capacity(1 << 20, f);
             self.segs.push(Segment { first: base.0 + 1, path, offsets: Vec::new(), end: 0 });
             self.unsynced.clear();
             (self.room, self.synced) = (0, 0);
-            File::open(self.wdir())?.sync_all()?;
+            disk::sync_dir(&self.wdir())?;
             return Ok(());
         }
         while self.segs.len() > 1 && self.segs[0].last() <= base.0 {
             let s = self.segs.remove(0);
-            fs::remove_file(&s.path)?;
+            disk::remove_file(&s.path)?;
         }
         Ok(())
     }
@@ -335,7 +335,7 @@ impl Wal {
         }
         self.file.get_ref().sync_data()?;
         if self.dir_dirty {
-            File::open(self.wdir())?.sync_all()?;
+            disk::sync_dir(&self.wdir())?;
             self.dir_dirty = false;
         }
         Ok(())
@@ -380,7 +380,6 @@ pub fn load_base(dir: &Path) -> io::Result<Option<(Index, Term)>> {
 }
 
 pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
     let prev = load_base_slots(dir)?;
     let counter = prev.as_ref().map_or(1, |(c, _)| c + 1);
     let mut b = Vec::with_capacity(BASE_LEN);
@@ -400,10 +399,10 @@ pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
             f.write_all(&whole)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, &p)?;
-        return File::open(dir)?.sync_all();
+        disk::rename(&tmp, &p)?;
+        return disk::sync_dir(dir);
     }
-    let f = fs::OpenOptions::new().write(true).open(&p)?;
+    let f = File::open(&p)?;
     f.write_all_at(&b, (counter % 2) * SLOT)?;
     f.sync_data()
 }
@@ -459,7 +458,6 @@ pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
 }
 
 pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
     let prev = load_slots(dir)?;
     let counter = prev.as_ref().map_or(1, |(c, _)| c + 1);
     let mut b = Vec::with_capacity(SLOT_LEN);
@@ -483,10 +481,10 @@ pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
             f.write_all(&whole)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, &p)?;
-        return File::open(dir)?.sync_all();
+        disk::rename(&tmp, &p)?;
+        return disk::sync_dir(dir);
     }
-    let f = fs::OpenOptions::new().write(true).open(&p)?;
+    let f = File::open(&p)?;
     f.write_all_at(&b, (counter % 2) * SLOT)?;
     f.sync_data()
 }
@@ -494,6 +492,8 @@ pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nadb-test-{}-{}", name, std::process::id()));

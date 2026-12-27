@@ -271,6 +271,7 @@ version = "0.0.1"
 dependencies = [
  "lz4_flex",
  "nadb-core",
+ "nadb-power",
  "nadb-sql",
  "nadb-store",
  "ratatui",
@@ -279,6 +280,14 @@ dependencies = [
 [[package]]
 name = "nadb-core"
 version = "0.0.1"
+
+[[package]]
+name = "nadb-power"
+version = "0.0.1"
+dependencies = [
+ "nadb-core",
+ "nadb-store",
+]
 
 [[package]]
 name = "nadb-sim"
@@ -299,6 +308,8 @@ name = "nadb-store"
 version = "0.0.1"
 dependencies = [
  "lz4_flex",
+ "nadb-core",
+ "nadb-power",
 ]
 
 [[package]]

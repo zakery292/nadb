@@ -19,12 +19,13 @@
 
 pub mod cache;
 pub mod cpu;
+pub mod disk;
 mod mem;
 mod table;
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
@@ -859,7 +860,7 @@ pub struct Stats {
 
 impl Store {
     pub fn open(dir: &Path, opts: Options) -> io::Result<Store> {
-        fs::create_dir_all(dir)?;
+        disk::create_dir_all(dir)?;
         let mut s = Store {
             dir: dir.to_path_buf(),
             opts,
@@ -938,7 +939,7 @@ impl Store {
             let stray = name.ends_with(".tmp")
                 || name.strip_suffix(".sst").and_then(|n| n.parse::<u64>().ok()).is_some_and(|id| !named.contains(&id));
             if stray {
-                fs::remove_file(dir.join(&name))?;
+                disk::remove_file(&dir.join(&name))?;
             }
         }
         s.applied = s.checkpoint;
@@ -1188,7 +1189,7 @@ impl Store {
         match done {
             Done::Flushed { gen, id, applied, table } => {
                 if gen != self.gen {
-                    let _ = fs::remove_file(table_path(&self.dir, id));
+                    let _ = disk::remove_file(&table_path(&self.dir, id));
                     return Ok(());
                 }
                 if let Some(t) = table? {
@@ -1218,7 +1219,7 @@ impl Store {
                 };
                 if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present) || target == 0 || target > self.levels.len() {
                     for t in &tables {
-                        let _ = fs::remove_file(table_path(&self.dir, t.id));
+                        let _ = disk::remove_file(&table_path(&self.dir, t.id));
                     }
                     self.schedule();
                     return Ok(());
@@ -1399,7 +1400,7 @@ impl Store {
         self.applied = to;
         self.write_manifest()?;
         for id in removed {
-            let _ = fs::remove_file(table_path(&self.dir, id));
+            let _ = disk::remove_file(&table_path(&self.dir, id));
         }
         Ok(())
     }
@@ -1414,17 +1415,17 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[u64], written:
         if seq > *w {
             let tmp = dir.join("MANIFEST.tmp");
             {
-                let mut f = File::create(&tmp)?;
+                let mut f = disk::File::create(&tmp)?;
                 f.write_all(bytes)?;
                 f.sync_all()?;
             }
-            fs::rename(&tmp, dir.join("MANIFEST"))?;
-            File::open(dir)?.sync_all()?;
+            disk::rename(&tmp, &dir.join("MANIFEST"))?;
+            disk::sync_dir(dir)?;
             *w = seq;
         }
     }
     for id in delete {
-        let _ = fs::remove_file(table_path(dir, *id));
+        let _ = disk::remove_file(&table_path(dir, *id));
     }
     Ok(())
 }

@@ -11,12 +11,14 @@
 //! files with disjoint key ranges holds each key in exactly one file.
 
 use std::cmp::Ordering;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::Arc;
+
+use crate::disk;
 
 pub type Version = u64;
 
@@ -124,7 +126,7 @@ pub struct TableWriter {
     dir: PathBuf,
     id: u64,
     tmp: PathBuf,
-    w: BufWriter<File>,
+    w: BufWriter<disk::File>,
     off: u64,
     synced: u64,
     block: Vec<u8>,
@@ -144,7 +146,7 @@ impl TableWriter {
         Ok(TableWriter {
             dir: dir.to_path_buf(),
             id,
-            w: BufWriter::with_capacity(1 << 20, File::create(&tmp)?),
+            w: BufWriter::with_capacity(1 << 20, disk::File::create(&tmp)?),
             tmp,
             off: 0,
             synced: 0,
@@ -234,7 +236,7 @@ impl TableWriter {
         }
         if self.count == 0 {
             drop(self.w);
-            fs::remove_file(&self.tmp)?;
+            disk::remove_file(&self.tmp)?;
             return Ok(None);
         }
         let words = ((self.hashes.len() as u64 * 10).max(64)).div_ceil(64);
@@ -270,8 +272,8 @@ impl TableWriter {
         self.w.flush()?;
         self.w.get_ref().sync_all()?;
         drop(self.w);
-        fs::rename(&self.tmp, table_path(&self.dir, self.id))?;
-        File::open(&self.dir)?.sync_all()?;
+        disk::rename(&self.tmp, &table_path(&self.dir, self.id))?;
+        disk::sync_dir(&self.dir)?;
         open_table(&self.dir, self.id).map(Some)
     }
 }
