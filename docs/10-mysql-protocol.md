@@ -225,9 +225,63 @@ the review fixes (the list grew by 6 checks):
 
 Latest, with `ALTER TABLE`, bracketed joins and dates: mysql2 34 / 34,
 Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
+With `--against` a MySQL 8.0.45, 32 / 34 of mysql2: a binary parameter given
+back by `SELECT ?` is a Buffer (MySQL: text), and the AUTO_INCREMENT counter
+does not skip a number after a refused insert (MySQL's does).
+
+`check.js` also runs the features of MySQL listed in `compat/features.js`, a
+few statements each, on both servers. 2026-12-27, against MySQL 8.0.45:
+
+| Features | Same answer | Different | Refused |
+|---|---|---|---|
+| Queries | 10 | 1 | 10 |
+| Joins | 3 | 1 | 3 |
+| Subqueries and sets | 3 | 0 | 6 |
+| Window functions | 3 | 0 | 0 |
+| JSON | 6 | 0 | 4 |
+| Numbers | 8 | 2 | 3 |
+| Text | 8 | 0 | 5 |
+| Dates and times | 6 | 2 | 0 |
+| Writes | 12 | 1 | 3 |
+| Transactions and locks | 5 | 1 | 1 |
+| Schema | 12 | 0 | 15 |
+| Session and information | 8 | 5 | 6 |
+| All 153 | 84 | 13 | 56 |
+
+The list was chosen by hand and its features weigh the same, common or rare,
+so 84 of 153 is no measure of how many applications run.
+
+`compat/compare.js` asks both servers the same random and fixed statements
+(joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
+writes, row locks). Seed 1, 2026-12-27: 69,243 statements in 84 s, 4,084
+answered differently: 4,036 by the 26 open causes below (3,764 of them only
+in the type of a column) and 48 by accepted ones. How to run both: `compat/README.md`.
 
 ## Known gaps (open)
 
+- **Accepted, but not done** (no error, so easy to miss; found by the feature
+  list): a `CHECK` is stored and **not enforced**; `START TRANSACTION READ
+  ONLY` lets writes through; `SET time_zone` and `SET sql_mode` change
+  nothing; named time zones in `CONVERT_TZ` give NULL; a DECIMAL of 39 to 65
+  digits becomes a rounded number; `FOUND_ROWS()` does not know
+  `SQL_CALC_FOUND_ROWS`; `SHOW TABLE STATUS` and `SHOW PROCESSLIST` answer with
+  the columns of another statement.
+- Found by the random comparison, each an open entry in `compat/known.js`:
+  - Types: a computed column without values is typed as text; a subquery that
+    gives a `SUM` or `AVG` too; computed `UNSIGNED` columns are typed signed; a
+    `UNION` takes its type from the values, not from its members (`SELECT '1' ...
+    UNION SELECT i ...` is a number, a text in MySQL), so its sorting and
+    DISTINCT can differ too.
+  - Numbers: `COALESCE`, `IF` and `CASE` of mixed number types keep the type of
+    the value taken, so digits and rounding differ (`ROUND(COALESCE(m, 2.5e0),
+    1)` of -91.65: -91.7, MySQL -91.6); `ROUND(m, 3)` of a `DECIMAL(10,2)` has 3
+    digits, MySQL 2; the last digits of `SUM` and `AVG` of a division; a half in a
+    `DOUBLE` column cast to a whole number.
+  - Dates: a `DATE` compared with a `COALESCE` of a date and a text compares the time
+    too; `d IN (20260302, 5)` finds the date; `tm IN (SELECT text ...)` compares
+    as times; fractions of a second of dates made from texts.
+  - Counts: a `REPLACE` by the same row says 2 (MySQL 1); `DROP TABLE` says how
+    many tables.
 - A user variable or a parameter in `ORDER BY` or `GROUP BY` is a constant, as
   in MySQL; only a number written there is the position of a column. A `SET`
   of several variables reads the values from before it, and sets none if one

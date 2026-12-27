@@ -78,8 +78,8 @@ by counting what the reference application's code uses.
 
 | Id | What |
 |---|---|
-| ⬜ M4.1 | The random comparisons with MySQL (joins, JSON, dates, nesting) move into the repo, one command to run them all |
-| ⬜ M4.2 | The feature probe behind this list joins `compat/check.js`, so the list is measured on every run |
+| ✅ M4.1 | `node compat/compare.js NADB MYSQL`: random and fixed comparisons (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, grouping, writes, row locks), about a minute and a half; differences are new, open (26 causes today, see doc 10) or accepted |
+| ✅ M4.2 | `compat/check.js` also measures 153 features next to MySQL: 84 the same, 13 different, 56 refused (doc 10) |
 | ⬜ M4.3 | The application's migrations run from an empty database |
 
 M is done when M1 and M2 are empty, M4 passes, and what remains of M3 is
