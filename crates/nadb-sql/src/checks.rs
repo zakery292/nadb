@@ -192,7 +192,7 @@ fn refused(c: &Check, name: &str, t: &TableDef) -> Option<String> {
         for (k, fk) in t.foreign_keys.iter().enumerate() {
             let writes = |a: &Option<FkAction>, cascade: bool| matches!(a, Some(FkAction::SetNull | FkAction::SetDefault)) || cascade && matches!(a, Some(FkAction::Cascade));
             if fk.columns.iter().any(|x| x.eq_ignore_ascii_case(n)) && (writes(&fk.on_update, true) || writes(&fk.on_delete, false)) {
-                let fk_name = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", t.name.rsplit('.').next().unwrap_or(""), k + 1));
+                let fk_name = crate::fk::fk_name(&t.name, &t.foreign_keys, k);
                 return Some(format!("Column '{}' cannot be used in a check constraint '{}': needed in a foreign key constraint '{}' referential action.", n, name, fk_name));
             }
         }

@@ -1947,7 +1947,9 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(keys("c"), vec!["k_r(rid,pid)", "pid(pid)", "q_and_r(qid,rid)"]);
         // ... but not one written by hand, and a dropped key leaves its index.
         run(&db, "ALTER TABLE c DROP FOREIGN KEY fk_q").unwrap();
-        run(&db, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_2, ADD KEY (pid, qid)").unwrap();
+        // (Only the unnamed are counted, as MySQL: fk_q takes no number.)
+        assert_eq!(rows(&db, "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'c' AND CONSTRAINT_TYPE = 'FOREIGN KEY' ORDER BY 1").concat(), vec!["c_ibfk_1", "c_ibfk_2", "c_ibfk_3"]);
+        run(&db, "ALTER TABLE c DROP FOREIGN KEY c_ibfk_1, ADD KEY (pid, qid)").unwrap();
         assert_eq!(keys("c"), vec!["k_r(rid,pid)", "pid(pid)", "q_and_r(qid,rid)", "pid_2(pid,qid)"]);
         run(&db, "ALTER TABLE c DROP INDEX q_and_r").unwrap();
         // ALTER ADD FOREIGN KEY builds its index over the rows there.

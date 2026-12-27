@@ -297,7 +297,7 @@ impl Work {
                 }
                 Elem::ForeignKey(i) => {
                     let fk = ct.foreign_keys[*i].clone();
-                    let name = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", short, i + 1));
+                    let name = crate::fk::fk_name(&short, &ct.foreign_keys, *i);
                     w.fks.push((name, fk));
                 }
                 Elem::Check(_) => {} // below, with those behind a column

@@ -37,9 +37,16 @@ fn table_db(t: &TableDef) -> &str {
     t.name.split_once('.').map(|(d, _)| d).unwrap_or("")
 }
 
+/// The name of foreign key `i` of these: its own, else MySQL's
+/// `<table>_ibfk_<n>`, n counting the unnamed ones only (a named key
+/// before it takes no number).
+pub fn fk_name(table: &str, fks: &[crate::ast::ForeignKey], i: usize) -> String {
+    fks[i].name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", table.rsplit('.').next().unwrap_or(""), fks[..=i].iter().filter(|f| f.name.is_none()).count()))
+}
+
 fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Result<Link, String> {
     let fk = &child.foreign_keys[i];
-    let name = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", child.name.rsplit('.').next().unwrap_or(""), i + 1));
+    let name = fk_name(&child.name, &child.foreign_keys, i);
     let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(child), fk.ref_table) };
     let parent = if full.eq_ignore_ascii_case(&child.name) {
         child.clone()

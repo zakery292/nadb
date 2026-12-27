@@ -218,7 +218,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             data.entry("check_constraints").or_default().push(vec![s("def"), s(db), s(&c.name), s(&format!("({})", c.src))]);
         }
         for (fi, fk) in t.foreign_keys.iter().enumerate() {
-            let fname = fk.name.clone().unwrap_or_else(|| format!("{}_ibfk_{}", name, fi + 1));
+            let fname = crate::fk::fk_name(name, &t.foreign_keys, fi);
             let (rdb, rt) = fk.ref_table.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((db.to_string(), fk.ref_table.clone()));
             for (i, col) in fk.columns.iter().enumerate() {
                 data.entry("key_column_usage").or_default().push(vec![
