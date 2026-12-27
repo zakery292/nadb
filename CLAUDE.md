@@ -1,0 +1,53 @@
+# nadb — guide for AI assistants
+
+nadb (Not Another Database) is an experimental replicated SQL database in Rust:
+a Raft-style log (the leader is called the **Peacekeeper**, plus optional witness
+voters), a leveled LSM store, and a MySQL-flavoured SQL layer that can restore a
+`mysqldump` and prove parity (row counts **and** content checksums).
+
+Machine-specific notes (hosts, paths, data) live in `CLAUDE.local.md`, which is
+git-ignored. Read it if it exists.
+
+## Layout
+
+```
+crates/nadb-core   consensus: node state machine (pure, no I/O), elections, log, snapshots
+crates/nadb-sim    deterministic simulator: seeds × topologies, fault injection, invariant checks
+crates/nadb-store  storage: memtable → L0 → L1..L6 tables (LZ4 blocks, bloom filters), checkpoint, history
+crates/nadb-sql    parser, catalog, executor (INSERT/CREATE/…), canonical checksum
+crates/nadb        the server and CLI: event loop, WAL, client/HTTP API, restore, status/top
+ui/                web console (plain JS modules, served by `--ui ui`)
+viewer/            simulator trace viewer
+docs/00-09         design docs: read the relevant one before changing an area
+scripts/           local-cluster.sh, hosts-cluster.sh, reload.sh, seeds.sh, mutants.sh, store-mutants.sh
+```
+
+## Rules
+
+- **The event loop must never block.** An election can start after 150 ms of
+  silence. Long work runs on a thread or in slices of about 5 ms; STATUS
+  `"loop"` shows time per step, and the log prints "slow loop turn".
+- **Correctness is tested, not assumed.** A consensus change needs simulator
+  seeds (`scripts/seeds.sh`) and, if it fixes a bug, a unit test that fails
+  without the fix. Store changes run `scripts/store-mutants.sh`, consensus
+  changes `scripts/mutants.sh`.
+- **Restores must prove parity:** row counts and content checksums identical,
+  and a non-zero exit on any difference, skipped statement or error.
+- **Public repo:** no secrets, LAN addresses, hostnames, personal or company
+  names, real data or screenshots, in files or in commit messages. The
+  application whose dumps we test with is "the reference application". Grep
+  the diff before every push.
+- Heavy builds, simulator runs and benchmarks go on the build box (see
+  `CLAUDE.local.md`), not the shared dev machine.
+- Wipe-and-reload (`scripts/reload.sh --wipe`) is only for the test cluster,
+  never for anything that can't be replaced.
+
+## Commands
+
+```bash
+cargo build --release -p nadb
+cargo test --release -p nadb -p nadb-sql -p nadb-store -p nadb-core
+scripts/seeds.sh                    # simulator sweep
+scripts/local-cluster.sh start      # 3 nodes on localhost (NADB_DATA, NADB_CLUSTER)
+nadb status | nadb top | nadb restore dump.sql --db name | nadb sql "..."
+```
