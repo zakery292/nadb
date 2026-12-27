@@ -1,28 +1,33 @@
-// Driver compatibility checks for nadb's MySQL protocol.
+// What nadb's MySQL protocol and SQL can do, measured.
 //
-//   node check.js [host:port] [--db NAME] [--json report.json] [--against host:port --user U]
-//
-// Runs a fixed list of things applications do through mysql2 and Sequelize
-// and records each as pass or fail with the reason. With --against (a real
-// MySQL; password from MYSQL_PWD), every check also runs there and a check
-// passes only if nadb gives the same result MySQL gives.
-// The percentages are what this list measured, nothing more: a check not on
-// the list is not covered.
+// Two lists: things applications do through mysql2 and Sequelize (below),
+// each pass or fail with the reason, and the features of MySQL (features.js),
+// each the same answer, a different answer, or refused. With --against (a
+// real MySQL) every check must also give the result MySQL gives.
+// The percentages are what these lists measured, nothing more: what is not on
+// them is not covered.
 
 const mysql = require('mysql2/promise');
 const { Sequelize, DataTypes, Op } = require('sequelize');
+const { parse, address } = require('./lib/args');
+const { probe } = require('./lib/probe');
+const { makeDatabase } = require('./lib/server');
 
-const args = process.argv.slice(2);
-const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
-const target = args.find((a, i) => !a.startsWith('--') && (i === 0 || !args[i - 1].startsWith('--'))) || '127.0.0.1:3306';
-const dbName = opt('--db') || 'compat';
-const jsonOut = opt('--json');
-const against = opt('--against');
+const usage = `node check.js [HOST:PORT] [options]      (default 127.0.0.1:3306)
 
-function endpoint(hp, user, password) {
-  const [host, port] = hp.split(':');
-  return { host, port: Number(port || 3306), user: user || 'root', password: password || '', database: dbName };
-}
+  --against HOST:PORT  a MySQL to compare with; --user U and MYSQL_PWD for it
+  --db NAME            the database to work in, on both (default compat)
+  --only drivers|features
+  --json FILE          write the report; ../ui/compat.json shows it in the console
+
+NADB_USER and NADB_PWD: the account on nadb (default root without a password).`;
+const { words, opt, stop } = parse(process.argv.slice(2), { values: ['db', 'json', 'against', 'user', 'only'], usage });
+if (words.length > 1) stop('One address is enough; MySQL goes after --against.');
+if (opt.only && !['drivers', 'features'].includes(opt.only)) stop('--only takes drivers or features');
+const target = words[0] || '127.0.0.1:3306';
+const dbName = opt.db || 'compat';
+const mineAt = address(target, process.env.NADB_USER, process.env.NADB_PWD);
+const refAt = opt.against ? address(opt.against, opt.user, process.env.MYSQL_PWD) : null;
 
 // Each check returns a plain value (compared with MySQL when --against is
 // given) or throws. `expect` checks the value on its own.
@@ -355,10 +360,10 @@ async function runAll(ep) {
   return out;
 }
 
-(async () => {
-  const mine = await runAll(endpoint(target));
-  const ref = against ? await runAll(endpoint(against, opt('--user'), process.env.MYSQL_PWD)) : null;
-  const results = checks.map((ch, i) => {
+async function runDrivers() {
+  const mine = await runAll({ ...mineAt, database: dbName });
+  const ref = refAt ? await runAll({ ...refAt, database: dbName }) : null;
+  return checks.map((ch, i) => {
     const r = mine[i];
     let pass, why;
     if (r.error) { pass = false; why = r.error; } else {
@@ -373,6 +378,20 @@ async function runAll(ep) {
     }
     return { group: ch.group, name: ch.name, pass, why, ms: r.ms, mysql_agrees: mysqlAgrees };
   });
+}
+
+function printFeatures(list) {
+  const kinds = refAt ? ['same', 'different', 'refused', 'no mysql'] : ['answered', 'refused'];
+  const row = (title, of) => console.log(title.padEnd(26) + kinds.map((k) => String(of.filter((f) => f.status === k).length).padStart(11)).join(''));
+  console.log(`\n${'MySQL features'.padEnd(26)}${kinds.map((k) => k.padStart(11)).join('')}`);
+  for (const g of new Set(list.map((f) => f.group))) row(g, list.filter((f) => f.group === g));
+  row('all', list);
+  if (!refAt) console.log('Not compared with a MySQL (--against), so "answered" does not say that the answer is right.');
+  for (const f of list) if (!['same', 'answered'].includes(f.status)) console.log(`  ${f.status.padEnd(10)} ${f.id.padEnd(5)} ${f.group}: ${f.name}\n${' '.repeat(19)}${f.sql}\n${' '.repeat(19)}${f.why}`);
+}
+
+(async () => {
+  const results = opt.only === 'features' ? [] : await runDrivers();
   const groups = {};
   for (const r of results) {
     const g = (groups[r.group] ||= { passed: 0, total: 0 });
@@ -382,7 +401,20 @@ async function runAll(ep) {
     console.log(`${g.padEnd(10)} ${v.passed}/${v.total}  ${(100 * v.passed / v.total).toFixed(1)}%`);
   }
   for (const r of results) console.log(`  ${r.pass ? 'pass' : 'FAIL'}  ${r.group.padEnd(9)} ${r.name}${r.pass ? '' : '  — ' + r.why}`);
-  const report = { at: new Date().toISOString(), target, compared_with_mysql: !!ref, groups, results };
-  if (jsonOut) require('fs').writeFileSync(jsonOut, JSON.stringify(report, null, 2));
+
+  const report = { at: new Date().toISOString(), target, compared_with_mysql: !!refAt, groups, results };
+  if (opt.only !== 'drivers') {
+    for (const at of [mineAt, refAt]) if (at) await makeDatabase(at, dbName);
+    report.features = await probe(mineAt, refAt, dbName);
+    printFeatures(report.features);
+    // The console shows `results` by group. A feature is right only next to
+    // MySQL's answer, so without one there is nothing to show there.
+    const g = 'MySQL features', measured = report.features.filter((f) => refAt && f.status !== 'no mysql');
+    if (measured.length) {
+      groups[g] = { passed: measured.filter((f) => f.status === 'same').length, total: measured.length };
+      for (const f of measured) results.push({ group: g, name: `${f.group}: ${f.name}`, pass: f.status === 'same', why: f.status === 'same' ? '' : `${f.status}: ${f.why}`, ms: f.ms, mysql_agrees: f.status === 'same' });
+    }
+  }
+  if (opt.json) require('fs').writeFileSync(opt.json, JSON.stringify(report, null, 2));
   process.exit(0);
 })().catch((e) => { console.error('harness failed:', e.message); process.exit(2); });
