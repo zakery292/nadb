@@ -1081,7 +1081,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 }
             };
             for (st, a) in groups[gi].1.iter_mut().zip(&aggs) {
-                st.add(a, &|q, n| lookup(&sources, row, q, n), ctx)?;
+                st.add(a, &|q, n| lookup(&sources, row, q, n), ctx, &charge)?;
             }
             if groups.len() > MAX_RESULT_ROWS {
                 return Err(format!("more than {} groups", MAX_RESULT_ROWS));
@@ -1230,7 +1230,9 @@ impl AggState {
         })
     }
 
-    fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<(), String> {
+    /// `charge`: the result pool (review of 2ec0891: GROUP_CONCAT over a
+    /// join of 8 MiB values grew one aggregate past any limit, uncharged).
+    fn add(&mut self, e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, charge: &Charge) -> Result<(), String> {
         let Expr::Func(_, args) = e else { return Ok(()) };
         let args: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
         let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
@@ -1274,7 +1276,10 @@ impl AggState {
             }
             AggState::Concat { parts, distinct } => {
                 if !any_null && first_seen(distinct) {
-                    parts.push(vals.iter().map(|v| v.to_text().unwrap_or_default()).collect());
+                    let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
+                    // The part, its copy in the joined result, and its DISTINCT key.
+                    charge.add(part.len() * if distinct.is_some() { 3 } else { 2 } + 32)?;
+                    parts.push(part);
                 }
             }
         }
