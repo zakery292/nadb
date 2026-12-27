@@ -216,7 +216,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
         order_by: Vec::new(),
         limit: None,
         offset: 0,
-        union: Vec::new(), lock: None,
+        union: Vec::new(), lock: None, calc: false,
         ..sel.clone()
     };
     let rs = select_from(&first_step, cat, rd, ctx, s)?;
@@ -256,7 +256,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
         order_by,
         limit: sel.limit,
         offset: sel.offset,
-        union: Vec::new(), lock: None,
+        union: Vec::new(), lock: None, calc: false,
     };
     let mut out = select_from(&second_step, &held.cat, &held, ctx, s)?;
     for (c, (e, title)) in out.columns.iter_mut().zip(&items) {

@@ -2443,7 +2443,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String
         }
         rows.push(']');
     }
-    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), at, ms)
+    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), rs.found.map_or(String::new(), |n| format!(",\"found\":{}", n)), at, ms)
 }
 
 /// Store reads and the block cache, for STATUS.

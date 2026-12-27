@@ -44,6 +44,9 @@ pub struct Parser<'a> {
     factor_order: Vec<String>,
     /// The WITH names in scope, innermost last.
     ctes: Vec<Cte>,
+    /// Where the statement began, and whether it says SQL_CALC_FOUND_ROWS.
+    begin: usize,
+    calc: bool,
 }
 
 /// One `WITH` name: its columns' names, and its query (None while a
@@ -92,10 +95,29 @@ fn balanced(op: &str, mut parts: Vec<Expr>) -> Expr {
 
 type R<T> = Result<T, ParseError>;
 
+/// A number of more than 38 characters in at most 38 digits: without zeros
+/// in front, rounded after the 30th decimal or later. None: that would lose
+/// more.
+fn fitting(n: &str) -> Option<String> {
+    let (i, f) = n.split_once('.').unwrap_or((n, ""));
+    let i = i.trim_start_matches('0');
+    let room = 38usize.checked_sub(i.len())?.min(30);
+    if f.len() <= room {
+        return Some(if f.is_empty() { format!("0{}", i) } else { format!("{}.{}", if i.is_empty() { "0" } else { i }, f) });
+    }
+    if room < 30 {
+        return None;
+    }
+    let v: i128 = format!("{}{}", i, &f[..room]).parse().ok()?;
+    let up = f.as_bytes()[room] >= b'5';
+    let d = format!("{:0>31}", v + i128::from(up));
+    (d.len() <= 38).then(|| format!("{}.{}", &d[..d.len() - 30], &d[d.len() - 30..]))
+}
+
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new() })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new(), begin: 0, calc: false })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -536,7 +558,7 @@ impl<'a> Parser<'a> {
             order_by,
             limit,
             offset,
-            union: Vec::new(), lock: None,
+            union: Vec::new(), lock: None, calc: false,
         })
     }
 
@@ -718,6 +740,24 @@ impl<'a> Parser<'a> {
         bad.into_inner().map_or(Ok(()), |m| self.err(m))
     }
 
+    /// SQL_CALC_FOUND_ROWS: of the statement's first SELECT.
+    fn calc_found_rows(&mut self) -> R<bool> {
+        if !self.is_kw("SQL_CALC_FOUND_ROWS") {
+            return Ok(false);
+        }
+        // (Only DISTINCT and its like may stand between.)
+        let mut at = self.p;
+        while at > 0 && matches!(&self.toks[at - 1].tok, Tok::Word(w) if !w.eq_ignore_ascii_case("SELECT")) {
+            at -= 1;
+        }
+        if at == 0 || at - 1 != self.begin {
+            return self.err("Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'");
+        }
+        self.bump();
+        self.calc = true;
+        Ok(true)
+    }
+
     fn select_one(&mut self) -> R<Select> {
         self.expect_kw("SELECT")?;
         let outer = std::mem::take(&mut self.windows);
@@ -726,7 +766,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("DISTINCT") || self.eat_kw("DISTINCTROW") {
                 distinct = true;
             } else if !(self.eat_kw("ALL")
-                || self.eat_kw("SQL_CALC_FOUND_ROWS")
+                || self.calc_found_rows()?
                 || self.eat_kw("SQL_NO_CACHE")
                 || self.eat_kw("SQL_CACHE")
                 || self.eat_kw("HIGH_PRIORITY")
@@ -776,7 +816,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None };
+        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false };
         if self.eat_kw("FROM") {
             if self.is_kw("DUAL") {
                 self.bump();
@@ -1078,6 +1118,7 @@ impl<'a> Parser<'a> {
         if *self.peek() == Tok::End {
             return Ok(None);
         }
+        (self.begin, self.calc) = (self.p, false);
         let start = self.pos();
         let stmt = if let Some(a) = self.index_stmt()? {
             Stmt::AlterTable(a)
@@ -1157,7 +1198,8 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
             Stmt::Insert(self.insert()?)
         } else if self.sel_at(0) || (matches!(self.peek(), Tok::Sym("(")) && self.sel_at(1)) {
-            Stmt::Select(self.select_paren()?)
+            let sel = self.select_paren()?;
+            Stmt::Select(Select { calc: self.calc, ..sel })
         } else if self.is_kw("UPDATE") {
             Stmt::Update(self.update()?)
         } else if self.is_kw("DELETE") {
@@ -2009,6 +2051,11 @@ impl<'a> Parser<'a> {
         }
         Ok(match self.bump() {
             Tok::Num(n) if n.parse::<f64>().is_ok_and(f64::is_infinite) => return self.err(&format!("Illegal double '{}' value found during parsing", n)),
+            // More digits than nadb reckons with.
+            Tok::Num(n) if n.len() > 38 && !n.starts_with("0x") && !n.starts_with("0X") && !n.contains(['e', 'E']) => match fitting(&n) {
+                Some(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
+                None => return self.err(&format!("DECIMAL value is out of range in '{}': nadb has 38 digits", n)),
+            },
             Tok::Num(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
             Tok::Str(s) if !neg => Lit::Str(s),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
@@ -2653,6 +2700,45 @@ UNLOCK TABLES;";
         let Expr::Binary(op, _, r) = e else { panic!() };
         assert_eq!(op, "or");
         assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
+    }
+
+    #[test]
+    fn numbers_of_many_digits() {
+        let nines = "9".repeat(38);
+        for (n, want) in [
+            (format!("00000000000{}", nines), Some(format!("0{}", nines))),
+            (format!("{}9", nines), None),
+            (format!("1.{}", "1".repeat(40)), Some(format!("1.{}", "1".repeat(30)))),
+            (format!("0.{}", "9".repeat(40)), Some(format!("1.{}", "0".repeat(30)))),
+            (format!("0.{}6", "0".repeat(29)), Some(format!("0.{}6", "0".repeat(29)))),
+            (format!("1234567890.{}", "1".repeat(40)), None),
+        ] {
+            assert_eq!(super::fitting(&n), want, "{}", n);
+        }
+        assert!(crate::parse_script(&format!("SELECT {}1", nines)).unwrap_err().msg.contains("value is out of range in"));
+        assert!(crate::parse_script(&format!("SELECT {}1e0, 0x{}", nines, "ab".repeat(30))).is_ok());
+    }
+
+    #[test]
+    fn found_rows_are_counted_without_the_limit() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE f (id INT PRIMARY KEY, g INT)");
+        d.ok("INSERT INTO f VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)");
+        for (sql, rows, found) in [
+            ("SELECT SQL_CALC_FOUND_ROWS id FROM f ORDER BY id LIMIT 2 OFFSET 1", "2,3", Some(5)),
+            ("SELECT SQL_CALC_FOUND_ROWS id FROM f LIMIT 9, 1", "", Some(5)),
+            ("SELECT DISTINCT SQL_CALC_FOUND_ROWS g FROM f LIMIT 1", "1", Some(3)),
+            ("SELECT SQL_CALC_FOUND_ROWS id FROM f UNION ALL SELECT id FROM f LIMIT 3", "1,2,3", Some(10)),
+            ("SELECT SQL_CALC_FOUND_ROWS COUNT(*) FROM f LIMIT 1", "5", Some(1)),
+            ("SELECT id FROM f LIMIT 2", "1,2", None),
+        ] {
+            let crate::ast::Stmt::Select(sel) = crate::testkit::Db::stmt(sql) else { unreachable!() };
+            let r = crate::query::select(&sel, &d.cat(), &d, &mut crate::eval::Ctx::new(crate::testkit::NOW, 1), &d.s).unwrap();
+            assert_eq!((r.rows.iter().map(|r| r[0].to_text().unwrap()).collect::<Vec<_>>().join(","), r.found), (rows.to_string(), found), "{}", sql);
+        }
+        for bad in ["SELECT id FROM f UNION SELECT SQL_CALC_FOUND_ROWS id FROM f", "SELECT * FROM (SELECT SQL_CALC_FOUND_ROWS id FROM f) x"] {
+            assert!(crate::parse_script(bad).unwrap_err().msg.contains("Incorrect usage/placement"), "{}", bad);
+        }
     }
 }
 

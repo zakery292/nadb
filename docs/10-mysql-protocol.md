@@ -386,9 +386,11 @@ in the type of a column) and 48 by accepted ones. How to run both: `compat/READM
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
   list): `SET` of anything but the settings above (such as
   `group_concat_max_len`: GROUP_CONCAT is not cut); named time zones in `CONVERT_TZ`
-  give NULL, as in MySQL without zone tables; a DECIMAL of 39 to 65
-  digits becomes a rounded number; `FOUND_ROWS()` does not know
-  `SQL_CALC_FOUND_ROWS`.
+  give NULL, as in MySQL without zone tables.
+- A number of more than 38 digits is refused (1690); digits after the 30th
+  decimal are rounded away where MySQL shows them. `SQL_CALC_FOUND_ROWS` belongs to
+  the statement's first SELECT; MySQL also takes it in brackets before a UNION and
+  in INSERT ... SELECT, nadb says 1234. It reads the whole answer.
 - Found by the random comparison, each an open entry in `compat/known.js`:
   - Types: a computed column without values is typed as text; a subquery that
     gives a `SUM` or `AVG` too; computed `UNSIGNED` columns are typed signed; a

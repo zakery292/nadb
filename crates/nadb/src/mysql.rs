@@ -775,6 +775,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("incorrect parameters in the call to native function", 1583, "42000"),
         ("unknown collation: '", 1273, "HY000"),
         ("value is out of range in '", 1690, "22003"),
+        ("incorrect usage/placement of", 1234, "42000"),
         ("value found during parsing", 1367, "22007"),
         ("references invalid table(s) or column(s)", 1356, "HY000"),
         ("' is not view", 1347, "HY000"),
@@ -2800,7 +2801,7 @@ impl Conn {
             Some(J::Arr(r)) => r.iter().filter_map(|x| if let J::Arr(v) = x { Some(v) } else { None }).collect(),
             _ => Vec::new(),
         };
-        (self.row_count, self.rows_found) = (-1, rows.len() as u64);
+        (self.row_count, self.rows_found) = (-1, j.get("found").map_or(rows.len() as u64, |n| n.u64()));
         let types: Vec<ColType> = cols
             .iter()
             .enumerate()

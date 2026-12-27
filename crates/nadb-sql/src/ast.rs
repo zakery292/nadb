@@ -447,6 +447,8 @@ pub struct Select {
     pub union: Vec<(SetOp, Select)>,
     /// FOR UPDATE, FOR SHARE.
     pub lock: Option<RowLock>,
+    /// SQL_CALC_FOUND_ROWS (of a statement's own SELECT only).
+    pub calc: bool,
 }
 
 /// The last GROUP BY entry of `GROUP BY ... WITH ROLLUP`: a function of

@@ -68,6 +68,8 @@ pub struct ResultSet {
     /// The bytes this result holds against the node's result pool,
     /// released when the last copy is dropped.
     pub charge: Option<std::sync::Arc<Charge>>,
+    /// SQL_CALC_FOUND_ROWS: the rows there are without LIMIT.
+    pub found: Option<u64>,
 }
 
 /// Bytes of results being built or held, all queries of this node
@@ -3223,7 +3225,16 @@ pub fn uses_subquery(sel: &Select) -> bool {
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
-    crate::zone::read(cat, rd, ctx, s, |rd, ctx| select_here(sel, cat, rd, ctx, s))
+    crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
+        if !sel.calc {
+            return select_here(sel, cat, rd, ctx, s);
+        }
+        let mut r = select_here(&Select { calc: false, limit: None, offset: 0, ..sel.clone() }, cat, rd, ctx, s)?;
+        r.found = Some(r.rows.len() as u64);
+        r.rows.drain(..r.rows.len().min(sel.offset as usize));
+        r.rows.truncate(sel.limit.map_or(usize::MAX, |l| l as usize));
+        Ok(r)
+    })
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
@@ -3285,7 +3296,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         explain::counts(&src, &from);
         vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
     };
-    Some(Ok(ResultSet { columns: vec![col], rows, charge: None }))
+    Some(Ok(ResultSet { columns: vec![col], rows, charge: None, found: None }))
 }
 
 // ---------- UNION ----------
@@ -3453,7 +3464,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             at > distinct || seen.insert(distinct_key_in(r, &modes))
         });
     }
-    Ok(ResultSet { columns, rows, charge: Some(charge) })
+    Ok(ResultSet { columns, rows, charge: Some(charge), found: None })
 }
 
 fn text_mode(c: &Column) -> Option<TextMode> {
@@ -3783,7 +3794,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             }
         }
     }
-    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge) })
+    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge), found: None })
 }
 
 /// A column type for a computed derived-table column, from its values.
@@ -4102,7 +4113,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         // (A function or subquery is evaluated all the same: it may be an
         // error. Review of 0f28e78.)
         explain::nothing("Zero limit");
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
     }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
@@ -4144,7 +4155,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     }
     let early = early || ordered.is_some();
     if explain::block(sel, &sources, &exprs, &filter, ordered.as_ref().map(|(p, back, _)| (p, *back)), grouped, ctx)? {
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge) });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
     }
     if !grouped {
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
@@ -4315,7 +4326,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             rows.iter_mut().for_each(|r| as_text(&mut r[i]));
         }
     }
-    Ok(ResultSet { columns: cols, rows, charge: Some(charge) })
+    Ok(ResultSet { columns: cols, rows, charge: Some(charge), found: None })
 }
 
 /// GROUP BY ... WITH ROLLUP: the groups sorted by their keys, each prefix
@@ -5093,7 +5104,7 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
     if all_tables(table, joins).all(|t| t.sub.is_none()) {
         return then(table, joins, cat, rd, ctx);
     }
-    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None };
+    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false };
     let (head, ov) = derive(&head, cat, rd, ctx, s)?;
     then(head.from.as_ref().unwrap(), &head.joins, &ov.cat, &ov, ctx)
 }
@@ -5418,7 +5429,7 @@ fn text(s: impl Into<String>) -> Value {
 }
 
 fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
-    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None }
+    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None }
 }
 
 fn like_match(pat: &Option<String>, name: &str) -> bool {
@@ -5451,9 +5462,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             names.sort();
             if *full {
                 let kind = |n: &str| text(if cat.views.contains_key(&format!("{}.{}", db, n)) { "VIEW" } else { "BASE TABLE" });
-                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None }
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None, found: None }
             } else {
-                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None }
+                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None, found: None }
             }
         }
         Show::Columns { table, full } => {
