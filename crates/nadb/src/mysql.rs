@@ -739,6 +739,8 @@ struct Conn {
     host: String,
     /// Logged in while no account existed (re-checked per statement).
     open_login: bool,
+    /// When an open login last confirmed there are still no accounts.
+    open_checked: Option<std::time::Instant>,
     /// Close after answering (the login no longer holds).
     closing: bool,
     /// This account's grant rows and when they were read (None inside:
@@ -831,6 +833,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>) {
                     user: String::new(),
                     host: "%".into(),
                     open_login: false,
+                    open_checked: None,
                     closing: false,
                     grants: None,
                     id,
@@ -936,7 +939,9 @@ impl Conn {
         let accounts = match self.accounts() {
             Ok(a) => a,
             Err(e) => {
-                self.err(1045, "28000", &format!("Access denied for user '{}': accounts cannot be read now ({})", self.user, e));
+                // Not "access denied": the password was never checked, and a
+                // client would report wrong credentials for a leader change.
+                self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
                 self.io.flush()?;
                 return Err(std::io::Error::other("accounts unreadable"));
             }
@@ -970,8 +975,20 @@ impl Conn {
     }
 
     /// The accounts, or None when there are none (the port is then open).
+    /// A read: transient answers (an election, a dropped connection) are
+    /// retried for up to 10 s, so a login during a leader change waits
+    /// rather than being refused.
     fn accounts(&mut self) -> Result<Option<Vec<(String, String, String)>>, String> {
-        let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let ans = loop {
+            let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+            let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
+            let transient = matches!(err.as_deref(), Some("connection_lost" | "no_peacekeeper" | "not_leader" | "retry" | "busy" | "timeout"));
+            if !transient || std::time::Instant::now() >= until {
+                break ans;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
         let j = parse_json(&ans).ok_or("unreadable answer")?;
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
@@ -1496,21 +1513,27 @@ impl Conn {
         // still so (review of 431126e: such a session could drop the first
         // account and reopen the port). Checked before every statement;
         // once accounts exist the connection must log in again.
-        if self.open_login {
+        let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
+        // At most once a second, except before account and grant statements,
+        // which always look again: a 1 s window to keep running ordinary
+        // statements, never to act on accounts.
+        let due = acct.is_some() || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if self.open_login && due {
             match self.accounts() {
-                Ok(None) => {}
+                Ok(None) => self.open_checked = Some(std::time::Instant::now()),
                 Ok(Some(_)) => {
                     self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
                     self.closing = true;
                     return false;
                 }
                 Err(e) => {
-                    self.err(1045, "28000", &format!("Access denied: accounts cannot be read now ({})", e));
+                    self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
                     return false;
                 }
             }
         }
-        if let Some(st) = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql)) {
+        if let Some(st) = acct {
+            self.open_checked = None; // it may create the first account
             return self.account_stmt(st, more);
         }
         let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
