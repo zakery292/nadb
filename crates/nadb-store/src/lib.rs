@@ -304,6 +304,18 @@ pub struct Store {
     manifest_written: Arc<Mutex<u64>>,
     /// (MANIFEST seq, checkpoint it records), for versions not known durable yet.
     manifest_ckpts: Vec<(u64, Version)>,
+    /// Manifest jobs handed out and not yet finished. A job whose manifest
+    /// a newer one already made durable still deletes its replaced tables
+    /// afterwards, so the store is busy until every job is back (review of
+    /// a493cb1: a snapshot install could otherwise swap the directory while
+    /// an old job still unlinks table ids in it).
+    manifest_jobs: usize,
+    /// The state changed while a manifest job was out: one more is queued
+    /// when it returns, with every table deleted meanwhile. At most one
+    /// manifest job is ever out, so their memory is bounded (review of
+    /// a493cb1).
+    manifest_dirty: bool,
+    deferred_deletes: Vec<u64>,
     /// Checkpoint of the newest MANIFEST known to be durable.
     durable_ckpt: Version,
     /// Versions a reader needs kept (a snapshot being sent): the GC horizon
@@ -357,6 +369,9 @@ impl Store {
             manifest_seq: 0,
             manifest_written: Arc::new(Mutex::new(0)),
             manifest_ckpts: Vec::new(),
+            manifest_jobs: 0,
+            manifest_dirty: false,
+            deferred_deletes: Vec::new(),
             durable_ckpt: 0,
             pins: BTreeMap::new(),
             force_flush: false,
@@ -450,8 +465,14 @@ impl Store {
     /// Queue a MANIFEST write as a background job; `delete` are table files
     /// to remove once it (or a newer one) is durable.
     fn queue_manifest(&mut self, delete: Vec<u64>) {
+        if self.manifest_jobs > 0 {
+            self.manifest_dirty = true;
+            self.deferred_deletes.extend(delete);
+            return;
+        }
         self.manifest_seq += 1;
         self.manifest_ckpts.push((self.manifest_seq, self.checkpoint));
+        self.manifest_jobs += 1;
         self.pending.push(Job::Manifest { seq: self.manifest_seq, bytes: self.manifest_bytes(), delete, written: self.manifest_written.clone() });
     }
 
@@ -491,7 +512,7 @@ impl Store {
     /// Background jobs handed out and not yet finished (a store must be idle
     /// before its directory is replaced).
     pub fn busy(&self) -> bool {
-        self.flushing || self.compacting || !self.manifest_ckpts.is_empty() || !self.pending.is_empty()
+        self.flushing || self.compacting || self.manifest_jobs > 0 || self.manifest_dirty || !self.manifest_ckpts.is_empty() || !self.pending.is_empty()
     }
     pub fn horizon(&self) -> Version {
         self.horizon
@@ -719,7 +740,15 @@ impl Store {
                 self.queue_manifest(input_ids);
             }
             Done::Manifest { result } => {
+                self.manifest_jobs = self.manifest_jobs.saturating_sub(1);
                 result?;
+                if self.manifest_dirty {
+                    // Newer than everything deferred: written before their
+                    // replaced tables are deleted.
+                    self.manifest_dirty = false;
+                    let delete = std::mem::take(&mut self.deferred_deletes);
+                    self.queue_manifest(delete);
+                }
                 let w = *self.manifest_written.lock().unwrap_or_else(|p| p.into_inner());
                 for (seq, ck) in &self.manifest_ckpts {
                     if *seq <= w {

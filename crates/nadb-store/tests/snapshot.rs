@@ -205,3 +205,57 @@ fn compression_shrinks_repetitive_rows() {
     let raw = 20_000u64 * (12 + 8 + 1 + 4 + 100 + 4);
     assert!(st.table_bytes * 3 < raw, "{} bytes stored for {} raw", st.table_bytes, raw);
 }
+
+#[test]
+fn one_manifest_job_at_a_time_and_busy_until_it_is_back() {
+    // Review of a493cb1: queued manifest jobs (each a full state copy) must
+    // not pile up behind a slow manifest thread, and the store must stay
+    // busy (no snapshot install may swap the directory) until the last one,
+    // with its deletes, is back.
+    let dir = tmp("busy");
+    let mut s = Store::open(&dir, small()).unwrap();
+    let mut held = None;
+    let mut v = 0u64;
+    let mut after = 0;
+    // Hold the first manifest job; keep writing well past it (more flushes
+    // and compactions, each of which would have queued its own manifest).
+    while held.is_none() || after < 3_000 {
+        v += 1;
+        s.write(format!("key{:05}", v % 4_000).into_bytes(), v, Some(vec![7; 200]));
+        s.set_applied(v);
+        if held.is_some() {
+            after += 1;
+        }
+        for j in s.take_jobs() {
+            match j {
+                nadb_store::Job::Manifest { .. } => {
+                    assert!(held.is_none(), "a second manifest job was handed out while one was out");
+                    held = Some(j);
+                }
+                j => {
+                    let d = j.run(s.dir());
+                    s.finish(d).unwrap();
+                }
+            }
+        }
+        assert!(v < 200_000, "no manifest queued");
+    }
+    assert!(s.busy(), "busy while a manifest job is out");
+    let d = held.take().unwrap().run(s.dir());
+    s.finish(d).unwrap();
+    assert!(s.busy(), "busy until the coalesced manifest is written");
+    let jobs = s.take_jobs();
+    assert_eq!(jobs.iter().filter(|j| matches!(j, nadb_store::Job::Manifest { .. })).count(), 1, "one coalesced manifest job");
+    for j in jobs {
+        let d = j.run(s.dir());
+        s.finish(d).unwrap();
+    }
+    s.run_jobs_now().unwrap();
+    assert!(!s.busy(), "every job is back");
+    let want = s.scan(b"", None, v, usize::MAX).unwrap().len();
+    drop(s);
+    let s = Store::open(&dir, small()).unwrap();
+    let ck = s.checkpoint();
+    let got = s.scan(b"", None, ck, usize::MAX).unwrap().len();
+    assert!(got > 0 && got <= want, "reopened store reads its tables ({} of {})", got, want);
+}
