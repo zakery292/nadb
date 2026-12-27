@@ -19,8 +19,12 @@ struct TableTally {
     errors: u64,
     first_error: Option<String>,
     created: bool,
-    /// Has a primary key or unique key: an unsure INSERT can be retried safely.
-    keyed: bool,
+    /// Column sets (lower case) of the primary key and each unique key,
+    /// table-level or inline. An unsure INSERT is retried only when its rows
+    /// give every column of one of them (`retry_settles`).
+    keys: Vec<Vec<String>>,
+    /// The auto-increment column: NULL or 0 there means "generate one".
+    autoinc: Option<String>,
     retried: u64,
     /// Content checksum of the dump's rows (doc 08 §8).
     content: Content,
@@ -110,7 +114,9 @@ impl Content {
     }
 }
 
-pub fn run(members: Vec<Member>, file: &str, db: &str) {
+/// `verify_only`: write nothing; read the dump and check the database already
+/// holds exactly what it describes (same report, same exit code).
+pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     let f = std::fs::File::open(file).unwrap_or_else(|e| die(&format!("{}: {}", file, e)));
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut stmts = Statements::new(BufReader::with_capacity(4 << 20, f));
@@ -131,7 +137,11 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
     let mut sent = 0u64;
     let mut buf = Vec::new();
     let mut window: std::collections::VecDeque<Pending> = std::collections::VecDeque::new();
-    eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
+    if verify_only {
+        eprintln!("verify only: {} ({:.1} MB) against database '{}' (nothing is written)", file, total as f64 / 1e6, db);
+    } else {
+        eprintln!("restore: {} ({:.1} MB) into database '{}'", file, total as f64 / 1e6, db);
+    }
     while let Some(stmt) = stmts.next() {
         let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
         // Parse here too: to count rows per table, and to skip what nadb ignores without a round trip.
@@ -170,6 +180,15 @@ pub fn run(members: Vec<Member>, file: &str, db: &str) {
         }
         sent += 1;
         let item = Pending { text, parsed, table };
+        if verify_only {
+            // As if every statement succeeded: the checksums decide.
+            let r = match &item.parsed {
+                Stmt::Insert(i) => format!("{{\"ok\":true,\"affected\":{}}}", i.rows.len()),
+                _ => "{\"ok\":true}".to_string(),
+            };
+            settle(&mut conn, db, &mut tally, &mut other_errors, sent, item, r);
+            continue;
+        }
         if matches!(item.parsed, Stmt::Insert(_)) {
             // INSERTs are pipelined: up to WINDOW in flight, answers in order.
             if conn.send(db, &item.text).is_ok() {
@@ -233,7 +252,7 @@ struct Pending {
 fn needs_sync(r: &str) -> bool {
     matches!(
         field(r, "error"),
-        Some("not_leader") | Some("indeterminate") | Some("connection_lost") | Some("timeout") | Some("no_peacekeeper")
+        Some("not_leader") | Some("retry") | Some("indeterminate") | Some("connection_lost") | Some("timeout") | Some("no_peacekeeper")
     )
 }
 
@@ -296,8 +315,9 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
     let Pending { text: _, parsed, table } = &item;
     let (parsed, table) = (parsed, table);
     let mut r = r;
-    // Sent to a node that is not the Peacekeeper: it certainly did not run.
-    if field(&r, "error") == Some("not_leader") {
+    // Sent to a node that is not the Peacekeeper, or answered "retry" (it read
+    // a statement that was not confirmed): it certainly wrote nothing.
+    if matches!(field(&r, "error"), Some("not_leader") | Some("retry")) {
         r = conn.run(db, &item.text);
     }
     // "Indeterminate" (leadership changed mid-statement) or a dropped
@@ -307,7 +327,7 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
     // (it did). Either way the rows are then there exactly once.
     if let (Stmt::Insert(ins), Some(t)) = (&parsed, &table) {
         let unsure = |r: &str| matches!(field(r, "error"), Some("indeterminate") | Some("connection_lost") | Some("timeout"));
-        let keyed = tally.get(t).is_some_and(|e| e.keyed);
+        let keyed = tally.get(t).is_some_and(|e| retry_settles(e, ins));
         let mut tries = 0;
         while unsure(&r) && keyed && tries < 5 {
             tries += 1;
@@ -328,7 +348,7 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
         (Some(t), Stmt::CreateTable(ct)) => {
             let e = tally.get_mut(t).unwrap();
             e.created = ok;
-            e.keyed = ct.primary_key().is_some() || ct.indexes.iter().any(|i| matches!(i.kind, nadb_sql::ast::IndexKind::Unique));
+            (e.keys, e.autoinc) = key_columns(ct);
             if !ok {
                 e.errors += 1;
                 e.first_error.get_or_insert(detail(&r));
@@ -346,6 +366,46 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
         (None, _) if !ok => other_errors.push(detail(&r)),
         _ => {}
     }
+}
+
+/// The primary key and unique keys of a table as lower-case column sets
+/// (keys with a functional part are left out), and its auto-increment column.
+fn key_columns(ct: &nadb_sql::ast::CreateTable) -> (Vec<Vec<String>>, Option<String>) {
+    use nadb_sql::ast::IndexKind;
+    let mut keys: Vec<Vec<String>> = ct
+        .indexes
+        .iter()
+        .filter(|i| matches!(i.kind, IndexKind::Primary | IndexKind::Unique))
+        .filter_map(|i| i.parts.iter().map(|p| p.column.as_ref().map(|c| c.to_ascii_lowercase())).collect())
+        .collect();
+    for c in &ct.columns {
+        if c.inline_primary || c.inline_unique {
+            keys.push(vec![c.name.to_ascii_lowercase()]);
+        }
+    }
+    let autoinc = ct.columns.iter().find(|c| c.auto_increment).map(|c| c.name.to_ascii_lowercase());
+    (keys, autoinc)
+}
+
+/// A retry proves what happened to an unsure INSERT only if every row
+/// carries a whole key of its own: then the retry either succeeds (the first
+/// attempt did not commit) or hits a duplicate (it did). Rows whose key is
+/// generated (auto-increment left out, NULL or 0) would be inserted again.
+fn retry_settles(e: &TableTally, ins: &nadb_sql::ast::Insert) -> bool {
+    use nadb_sql::ast::{Expr, Lit};
+    let cols: Vec<String> = ins.columns.clone().unwrap_or_else(|| e.content.all.clone()).iter().map(|c| c.to_ascii_lowercase()).collect();
+    e.keys.iter().any(|key| {
+        let Some(at): Option<Vec<usize>> = key.iter().map(|k| cols.iter().position(|c| c == k)).collect() else {
+            return false;
+        };
+        ins.rows.iter().all(|row| {
+            at.iter().all(|&i| match row.get(i) {
+                Some(Expr::Lit(Lit::Null)) | None => false,
+                Some(Expr::Lit(l)) => !(e.autoinc.as_deref() == Some(cols[i].as_str()) && nadb_sql::eval::lit_value(l).as_f64() == Some(0.0)),
+                Some(_) => false,
+            })
+        })
+    })
 }
 
 /// Dump statements that change no data: session settings, table locks, the
@@ -537,5 +597,41 @@ mod tests {
         assert!(!harmless("ALTER", "ALTER TABLE `t` DISABLE KEYS, ADD COLUMN b INT"));
         assert!(!harmless("CREATE", "CREATE VIEW v AS SELECT 1"));
         assert!(!harmless("TRUNCATE", "TRUNCATE t"));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn table(ddl: &str) -> TableTally {
+        let Stmt::CreateTable(ct) = nadb_sql::parse_script(ddl).unwrap().remove(0).stmt else { panic!() };
+        let mut t = TableTally::default();
+        t.content.create(&ct, "db.t");
+        (t.keys, t.autoinc) = key_columns(&ct);
+        t
+    }
+
+    fn settles(t: &TableTally, insert: &str) -> bool {
+        let Stmt::Insert(ins) = nadb_sql::parse_script(insert).unwrap().remove(0).stmt else { panic!() };
+        retry_settles(t, &ins)
+    }
+
+    /// Review probes (genpk, inline): a retry proves the outcome only when
+    /// every row carries a whole key of its own.
+    #[test]
+    fn a_retry_settles_only_rows_that_carry_their_key() {
+        let gen = table("CREATE TABLE t (id INT AUTO_INCREMENT, v INT, PRIMARY KEY(id))");
+        assert!(!settles(&gen, "INSERT INTO t (v) VALUES (1),(2)"), "generated ids");
+        assert!(!settles(&gen, "INSERT INTO t VALUES (NULL,1)"), "NULL id is generated");
+        assert!(!settles(&gen, "INSERT INTO t VALUES (0,1)"), "0 id is generated");
+        assert!(!settles(&gen, "INSERT INTO t VALUES (5,1),(0,2)"), "one generated row is enough to refuse");
+        assert!(settles(&gen, "INSERT INTO t VALUES (5,1),(6,2)"), "explicit ids");
+        let inline = table("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+        assert!(settles(&inline, "INSERT INTO t VALUES (1,1)"), "inline primary key");
+        let uniq = table("CREATE TABLE t (id INT AUTO_INCREMENT, sn VARCHAR(9), ts INT, PRIMARY KEY(id), UNIQUE KEY u (sn, ts))");
+        assert!(settles(&uniq, "INSERT INTO t (sn, ts) VALUES ('a',1)"), "a whole unique key");
+        assert!(!settles(&uniq, "INSERT INTO t (sn) VALUES ('a')"), "part of a unique key");
+        assert!(!settles(&uniq, "INSERT INTO t (sn, ts) VALUES ('a',NULL)"), "NULL never collides");
     }
 }

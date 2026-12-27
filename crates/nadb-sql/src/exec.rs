@@ -552,7 +552,13 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
         let l = Layered { base: rd, batch };
         c.counter = Some(l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0));
     }
+    let first = c.next;
     while c.next < c.p.rows.len() {
+        // Checked before every row, so skipped duplicates count too; but only
+        // after one row, so every slice makes progress whatever the budget.
+        if c.next > first && started.elapsed() >= budget {
+            return Ok(false);
+        }
         let r = &mut c.p.rows[c.next];
         c.next += 1;
         if let Some(i) = r.ai {
@@ -591,9 +597,6 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
             batch.put(k, v);
         }
         c.out.affected += 1;
-        if c.next % 16 == 0 && started.elapsed() >= budget {
-            return Ok(false);
-        }
     }
     if t.auto_inc_column().is_some() {
         batch.put(ai_key, c.counter.unwrap_or(0).to_le_bytes().to_vec());
@@ -685,6 +688,29 @@ mod tests {
         assert!(!b.touches_catalog());
         b.put(catalog_table_key("app.t"), vec![1]);
         assert!(b.touches_catalog());
+    }
+
+    /// Skipped duplicates count against the slice budget (review probe), and
+    /// a zero budget still finishes, one row per slice, with the same result.
+    #[test]
+    fn ignored_rows_yield_and_zero_budget_finishes() {
+        let m = Mem::default();
+        run(&m, "CREATE TABLE app.t(id INT, PRIMARY KEY(id))").unwrap();
+        run(&m, "INSERT INTO t VALUES (1)").unwrap();
+        let cat = Catalog::load(&m).unwrap();
+        let sql = format!("INSERT IGNORE INTO t VALUES {},(2)", vec!["(1)"; 4096].join(","));
+        let Stmt::Insert(ins) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
+        let p = prepare_insert(&ins, &cat, &Session { database: "app".into() }, "2026-01-01 00:00:00", 4).unwrap().unwrap();
+        let mut c = Committing::new(p);
+        let mut b = Batch::default();
+        assert!(!commit_step(&ins, &mut c, &cat, &m, &mut b, std::time::Duration::ZERO).unwrap(), "ignored rows must still yield");
+        let mut slices = 1;
+        while !commit_step(&ins, &mut c, &cat, &m, &mut b, std::time::Duration::ZERO).unwrap() {
+            slices += 1;
+        }
+        // 4097 rows, one per slice: 4096 slices yield, the last one finishes.
+        assert_eq!(slices, 4096, "one row per zero-budget slice");
+        assert_eq!(c.outcome().affected, 1, "only (2) is new");
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //!   nadb serve ... [--http ADDR [--ui DIR]]   read-only HTTP JSON API (+ console files)
 //!   nadb sql "STATEMENT" [--db NAME]
 //!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
+//!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
@@ -108,9 +109,9 @@ fn main() {
             println!("{}", c.run(&get("--db").unwrap_or_else(|| "main".into()), text));
         }
         Some("restore") => {
-            let file = positional.first().map(|s| s.to_string()).unwrap_or_else(|| die("usage: nadb restore DUMP.sql --db NAME"));
+            let file = positional.first().map(|s| s.to_string()).unwrap_or_else(|| die("usage: nadb restore DUMP.sql --db NAME [--verify-only]"));
             let db = get("--db").unwrap_or_else(|| die("restore needs --db NAME (the database the dump's tables go into)"));
-            restore::run(cluster(), &file, &db);
+            restore::run(cluster(), &file, &db, flag("--verify-only"));
         }
         Some("bench") => bench(
             &cluster(),

@@ -199,6 +199,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
     let mut sql_inflight: std::collections::VecDeque<(u64, String, mpsc::Sender<String>)> = std::collections::VecDeque::new();
     let mut overlay: std::collections::VecDeque<(u64, Batch)> = std::collections::VecDeque::new();
+    // Answers decided against the overlay with nothing of their own to write
+    // (an error, an INSERT IGNORE that skipped every row): held until the
+    // statement they read (by req) is confirmed, since it might never commit.
+    let mut deferred: std::collections::VecDeque<(u64, mpsc::Sender<String>, String)> = std::collections::VecDeque::new();
     let mut sql_running: Option<Running> = None;
     // Row counts run on their own threads over a frozen view (exact, at one version).
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -500,6 +504,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let _ = reply.send(not_leader_json(&node, &client_addr));
             }
             overlay.clear();
+                    fail_deferred(&mut deferred);
         } else if !store.backlogged() && !node.is_recovering() && sql_may_start(&node, &store, &overlay, &sql_inflight, sql_running.as_ref().map(|r| &r.stmt).or(sql_queue.front().map(|q| &q.2)), catalog.is_some()) {
             let base = StoreReader { store: &store, at: store.applied() };
             let rd = OverlayReader { base: &base, overlay: &overlay };
@@ -563,13 +568,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                         true
                     }),
                 };
+                // Read an unconfirmed statement: hold the answer until it is confirmed.
+                let depends_on = if overlay.is_empty() { None } else { sql_inflight.back().map(|f| f.0) };
+                let answer = |reply: &mpsc::Sender<String>, text: String, deferred: &mut std::collections::VecDeque<(u64, mpsc::Sender<String>, String)>| match depends_on {
+                    Some(req) => deferred.push_back((req, reply.clone(), text)),
+                    None => {
+                        let _ = reply.send(text);
+                    }
+                };
                 match step {
                     Err(e) => {
-                        let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
                     }
                     Ok(false) => sql_running = Some(r), // more slices next turn
                     Ok(true) if r.batch.is_empty() => {
-                        let _ = r.reply.send(outcome_json(&r.out, None));
+                        answer(&r.reply, outcome_json(&r.out, None), &mut deferred);
                     }
                     Ok(true) => {
                         let req = next_req;
@@ -616,11 +629,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, ok, reply) = sql_inflight.remove(i).unwrap();
                     let _ = reply.send(ok);
+                    while deferred.front().is_some_and(|d| d.0 <= req) {
+                        let (_, reply, text) = deferred.pop_front().unwrap();
+                        let _ = reply.send(text);
+                    }
                 }
                 Output::Reject { req, .. } if sql_inflight.iter().any(|f| f.0 == req) => {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, _, reply) = sql_inflight.remove(i).unwrap();
                     overlay.clear();
+                    fail_deferred(&mut deferred);
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
                 Output::Ack { req, index, level, degraded } => {
@@ -675,6 +693,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     overlay.clear();
+                    fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
                 }
@@ -918,6 +937,15 @@ fn stream_frames(w: &mut impl Write, rx: Receiver<Vec<u8>>) -> std::io::Result<(
 /// rows against it.
 type SharedCatalog = std::sync::Arc<std::sync::Mutex<(u64, Option<std::sync::Arc<Catalog>>)>>;
 
+/// Counts an answer as paid when dropped (written, or the connection broke).
+struct Owed<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
     for stream in l.incoming().flatten() {
         let ev = ev.clone();
@@ -932,6 +960,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
             // request while a writer thread waits for earlier answers and
             // writes them back in request order. At most 16 outstanding.
             let mut writer: Option<(mpsc::SyncSender<(mpsc::Receiver<String>, Duration)>, thread::JoinHandle<()>)> = None;
+            // Answers owed on this connection. A non-SQL request (COUNT,
+            // STATUS, GET, ...) waits until it is zero, so it sees every
+            // statement sent before it on the connection.
+            let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -972,7 +1004,14 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     };
                     (Ev::Sql { db, text, stmt, prep, reply: tx }, Duration::from_secs(120))
                 } else {
-                    (Ev::Client { line: l, reply: tx }, Duration::from_secs(10))
+                    while owed.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // COUNT and CHECKSUM run on their own threads and always
+                    // answer; a whole table can take minutes. Anything else
+                    // answers within a loop turn or two.
+                    let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
+                    (Ev::Client { line: l, reply: tx }, Duration::from_secs(if slow { 1800 } else { 10 }))
                 };
                 if ev.send(ev_msg).is_err() {
                     break;
@@ -983,8 +1022,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                         Ok(s) => s,
                         Err(_) => return,
                     }));
+                    let owed = owed.clone();
                     let h = thread::spawn(move || {
                         for (rx, wait) in wrx {
+                            let _settle = Owed(&owed);
                             let resp = rx
                                 .recv_timeout(wait)
                                 .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
@@ -998,6 +1039,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog) {
                     });
                     writer = Some((wtx, h));
                 }
+                owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if writer.as_ref().unwrap().0.send((rx, wait)).is_err() {
                     break;
                 }
@@ -1185,6 +1227,14 @@ fn random_seed() -> u64 {
 fn die(msg: &str) -> ! {
     eprintln!("nadb: {}", msg);
     std::process::exit(1)
+}
+
+/// The statements these answers were decided against may not have
+/// committed. Nothing of theirs was written, so they can simply run again.
+fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, mpsc::Sender<String>, String)>) {
+    for (_, reply, _) in deferred.drain(..) {
+        let _ = reply.send("{\"ok\":false,\"error\":\"retry\",\"detail\":\"decided against an earlier statement that was not confirmed; nothing was written, run it again\"}".into());
+    }
 }
 
 /// A statement may start now. With nothing in flight: once the log is fully
