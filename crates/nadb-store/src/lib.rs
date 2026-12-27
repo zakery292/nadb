@@ -1170,7 +1170,9 @@ impl Store {
             let lo = lower.first().map_or(lo.clone(), |t| t.first_key.clone().min(lo.clone()));
             let hi = lower.last().map_or(hi.clone(), |t| t.last_key.clone().max(hi.clone()));
             let bottom = self.levels[target..].iter().flatten().all(|t| !t.overlaps(&lo, &hi));
-            let mut horizon = self.applied.saturating_sub(self.opts.history);
+            // Not past the checkpoint: after a power cut the log may end there,
+            // and nobody could read a store whose horizon is ahead of it.
+            let mut horizon = self.applied.saturating_sub(self.opts.history).min(self.checkpoint);
             if let Some((&low, _)) = self.pins.first_key_value() {
                 horizon = horizon.min(low);
             }
