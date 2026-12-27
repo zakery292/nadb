@@ -2798,9 +2798,52 @@ impl Tx {
     /// this transaction is rolled back instead).
     fn schema_changed_under(&self, now: Option<&Catalog>) -> bool {
         let (Some(was), Some(now)) = (self.began_with.as_deref(), now) else { return true };
-        self.tables_used().into_iter().any(|id| {
-            let Some((name, def)) = was.tables.iter().find(|(_, t)| t.id == id) else { return true };
-            now.get(name).is_none_or(|n| n.id != def.id || now.create_sql.get(name) != was.create_sql.get(name))
+        // Any view changed: which views a statement read is not recorded,
+        // so every one counts (review of d6aa829: CREATE OR REPLACE VIEW
+        // between two reads of it in one transaction went unseen).
+        let view = |v: &nadb_sql::views::View| (v.definer.clone(), v.invoker, v.text.clone(), v.named);
+        if was.views.len() != now.views.len() || was.views.iter().any(|(n, v)| now.views.get(n).is_none_or(|w| view(w) != view(v))) {
+            return true;
+        }
+        let used = self.tables_used();
+        if used.is_empty() {
+            return false;
+        }
+        // A table changed, made or dropped since BEGIN conflicts if it is one
+        // this transaction used, or if its foreign keys, before or after,
+        // point at one: a key added to a child of a parent whose rows this
+        // transaction deletes must see those deletes (review of d6aa829:
+        // the child was left pointing at a deleted parent).
+        let refs = |cat: &Catalog, t: &nadb_sql::catalog::TableDef| -> Vec<u32> {
+            let db = t.name.split_once('.').map(|(d, _)| d).unwrap_or("");
+            t.foreign_keys
+                .iter()
+                .filter_map(|fk| {
+                    let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", db, fk.ref_table) };
+                    cat.get(&full).map(|p| p.id)
+                })
+                .collect()
+        };
+        let names: HashSet<&String> = was.tables.keys().chain(now.tables.keys()).collect();
+        names.into_iter().any(|n| {
+            let (a, b) = (was.tables.get(n), now.tables.get(n));
+            let same = match (a, b) {
+                (Some(a), Some(b)) => a.id == b.id && was.create_sql.get(n) == now.create_sql.get(n),
+                _ => false,
+            };
+            if same {
+                return false;
+            }
+            let mut ids: Vec<u32> = Vec::new();
+            if let Some(a) = a {
+                ids.push(a.id);
+                ids.extend(refs(was, a));
+            }
+            if let Some(b) = b {
+                ids.push(b.id);
+                ids.extend(refs(now, b));
+            }
+            ids.iter().any(|i| used.contains(i))
         })
     }
 
