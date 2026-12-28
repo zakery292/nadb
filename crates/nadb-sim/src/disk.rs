@@ -37,6 +37,8 @@ pub struct SimDisk {
     durable: usize,
     epoch: usize,
     pub hard: HardState,
+    /// The longest promise made (Output::SavePromise), durable at once.
+    pub promise: u64,
     base: (Index, Term),
     state: Vec<(Term, u64)>,
 }

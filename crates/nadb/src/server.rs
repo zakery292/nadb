@@ -200,6 +200,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     } else {
         Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
     };
+    node.promised_before(wal::promise_at_start(&opts.dir, fresh, opts.election_ms * 1000));
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
         me.id, me.kind, me.peer_addr(), me.client_addr(), opts.dir.display(),
@@ -1943,6 +1944,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Output::SaveHardState(h) => {
                     wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)))
                 }
+                Output::SavePromise(us) => wal::save_promise(&opts.dir, us).unwrap_or_else(|e| die(&format!("saving the promise: {}", e))),
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),

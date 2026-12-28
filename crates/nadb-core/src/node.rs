@@ -114,6 +114,10 @@ pub struct Node {
     /// When this node started: what it promised before is not on disk, so
     /// it promises again for a whole election timeout (doc nadb/read-lease, b).
     started: Micros,
+    /// The promise read from disk at the start (0: none), and the one on
+    /// disk now. A voter waits out the larger of its own and the old one.
+    promise_before: Micros,
+    promise_disk: Micros,
     peers: BTreeMap<NodeId, Peer>,
     pending: Vec<Pending>,
 
@@ -227,6 +231,8 @@ impl Node {
             prevotes: None,
             leader_seen: None,
             started: now,
+            promise_before: 0,
+            promise_disk: 0,
             peers: BTreeMap::new(),
             pending: Vec::new(),
             out: Vec::new(),
@@ -584,7 +590,25 @@ impl Node {
     /// a vote request: the Peacekeeper may be answering reads on that promise.
     fn promised(&self) -> bool {
         let et = self.cfg.election_timeout;
-        self.role == Role::Leader || self.now < self.started + et || self.leader_seen.is_some_and(|t| self.now < t + et)
+        self.role == Role::Leader || self.now < self.started + et.max(self.promise_before) || self.leader_seen.is_some_and(|t| self.now < t + et)
+    }
+
+    /// What was on disk at the start: a promise made before it (`SavePromise`).
+    /// Called once, right after the node is made.
+    pub fn promised_before(&mut self, promise: Micros) {
+        (self.promise_before, self.promise_disk) = (promise, promise);
+    }
+
+    /// Before a promise is made (an Append or Snapshot taken): the disk holds
+    /// at least its length. A smaller one is written only once the larger one
+    /// from before the start has run out, counted from the start: a time on
+    /// disk would be of another boot's clock.
+    fn keep_promise(&mut self) {
+        let et = self.cfg.election_timeout;
+        if et > self.promise_disk || (et < self.promise_disk && self.now >= self.started + self.promise_disk) {
+            self.promise_disk = et;
+            self.out.push(Output::SavePromise(et));
+        }
     }
 
     /// The rules a candidate must pass for our vote, real or pre-vote. Kept in
@@ -983,6 +1007,7 @@ impl Node {
             self.reset_election_timer();
         }
         self.leader_seen = Some(self.now);
+        self.keep_promise();
 
         let rejected = prev_index;
         let fail = |n: &mut Node, hint: Index| {
@@ -1082,6 +1107,7 @@ impl Node {
             self.reset_election_timer();
         }
         self.leader_seen = Some(self.now);
+        self.keep_promise();
         let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
         if index <= have {
             // We already hold it: say how far our log matches.

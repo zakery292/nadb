@@ -556,6 +556,7 @@ impl Sim {
             match out {
                 Output::Send { to, msg } => self.net_send(id, to, msg),
                 Output::SaveHardState(h) => self.nodes[id as usize].disk.hard = h,
+                Output::SavePromise(us) => self.nodes[id as usize].disk.promise = us,
                 Output::AppendLog { entries } => self.nodes[id as usize].disk.append(&entries),
                 Output::TruncateLog { from } => self.nodes[id as usize].disk.truncate(from),
                 Output::Flush { seq } => {
@@ -779,7 +780,8 @@ impl Sim {
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
         let start = if n.clean { Node::restore_clean } else { Node::restore };
-        let node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
+        let mut node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
+        node.promised_before(n.disk.promise);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));

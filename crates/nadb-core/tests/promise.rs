@@ -1,0 +1,93 @@
+//! The promise a voter gives its Peacekeeper (doc nadb/read-lease, P428):
+//! no vote for anyone else while it runs, also after a restart.
+
+use nadb_core::{Config, HardState, Input, Message, Node, NodeKind, Output};
+
+const ET: u64 = 300_000;
+
+fn members() -> Vec<(u32, NodeKind)> {
+    vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Witness)]
+}
+
+fn cfg(et: u64) -> Config {
+    Config { election_timeout: et, heartbeat: et / 5, ..Config::default() }
+}
+
+fn heartbeat(n: &mut Node, now: u64, term: u64) -> Vec<Output> {
+    n.step(now, Input::Receive { from: 0, msg: Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0 } })
+}
+
+fn vote(n: &mut Node, now: u64, term: u64) -> Option<(u64, bool)> {
+    n.step(now, Input::Receive { from: 1, msg: Message::RequestVote { term, last_index: 99, last_term: 99 } }).into_iter().find_map(|o| match o {
+        Output::Send { to: 1, msg: Message::Vote { term, granted } } => Some((term, granted)),
+        _ => None,
+    })
+}
+
+fn prevote(n: &mut Node, now: u64, term: u64) -> Option<bool> {
+    n.step(now, Input::Receive { from: 1, msg: Message::PreVote { term, last_index: 99, last_term: 99 } }).into_iter().find_map(|o| match o {
+        Output::Send { to: 1, msg: Message::PreVoteResp { granted, .. } } => Some(granted),
+        _ => None,
+    })
+}
+
+fn saved(outs: &[Output]) -> Option<u64> {
+    outs.iter().find_map(|o| match o {
+        Output::SavePromise(us) => Some(*us),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_real_vote_is_refused_while_promised_and_its_term_not_taken() {
+    // The witness (2) heard Peacekeeper 0 of term 1 a moment ago.
+    let mut n = Node::new(2, members(), cfg(ET), 0, 7);
+    heartbeat(&mut n, ET + 1_000, 1);
+    // (A pre-vote granted before that heartbeat is not enough: the real
+    // vote that follows it is refused as well.)
+    assert_eq!(vote(&mut n, ET + 2_000, 2), Some((1, false)));
+    assert_eq!(n.term(), 1, "the candidate's term is not taken");
+    assert_eq!(prevote(&mut n, ET + 3_000, 2), Some(false));
+    // Once the promise has run out it votes.
+    assert_eq!(vote(&mut n, 2 * ET + 2_000, 2), Some((2, true)));
+}
+
+#[test]
+fn nothing_is_granted_for_an_election_timeout_after_a_start() {
+    for clean in [false, true] {
+        let start = if clean { Node::restore_clean } else { Node::restore };
+        let mut n = start(2, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+        assert_eq!(prevote(&mut n, 1_000, 2), Some(false));
+        assert_eq!(vote(&mut n, ET - 1_000, 2), Some((1, false)));
+        assert_eq!(vote(&mut n, ET + 1_000, 2), Some((2, true)), "clean {}", clean);
+    }
+}
+
+#[test]
+fn a_longer_promise_from_before_a_restart_is_waited_out() {
+    // Promised 1000 ms before the stop, now runs with 100 ms.
+    let mut n = Node::restore(2, members(), cfg(100_000), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    n.promised_before(1_000_000);
+    assert_eq!(vote(&mut n, 200_000, 2), Some((1, false)));
+    assert_eq!(vote(&mut n, 999_000, 2), Some((1, false)));
+    assert_eq!(vote(&mut n, 1_001_000, 2), Some((2, true)));
+}
+
+#[test]
+fn the_promise_is_on_disk_before_the_answer_and_is_lowered_only_after_the_old_one() {
+    let mut n = Node::new(2, members(), cfg(ET), 0, 7);
+    let outs = heartbeat(&mut n, 1_000, 1);
+    let save = outs.iter().position(|o| matches!(o, Output::SavePromise(ET))).expect("saved");
+    let answer = outs.iter().position(|o| matches!(o, Output::Send { msg: Message::AppendResp { .. }, .. })).expect("answered");
+    assert!(save < answer, "durable before the answer that makes the promise");
+    assert_eq!(saved(&heartbeat(&mut n, 2_000, 1)), None, "written once");
+
+    // A start with 1000 ms on disk and 300 ms now: the smaller value is
+    // written only once 1000 ms from the start have passed (a time on disk
+    // would be of another boot's clock).
+    let mut n = Node::restore(2, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    n.promised_before(1_000_000);
+    assert_eq!(saved(&heartbeat(&mut n, 500_000, 1)), None);
+    assert_eq!(saved(&heartbeat(&mut n, 999_000, 1)), None);
+    assert_eq!(saved(&heartbeat(&mut n, 1_000_000, 1)), Some(ET));
+}

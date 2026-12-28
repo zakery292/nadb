@@ -430,6 +430,51 @@ fn hard_state_path(dir: &Path) -> PathBuf {
     dir.join("hardstate")
 }
 
+/// The longest promise this node may have made to a Peacekeeper, in µs
+/// (doc nadb/read-lease): 8 bytes and their checksum, replaced whole.
+pub fn save_promise(dir: &Path, us: u64) -> io::Result<()> {
+    let mut b = us.to_le_bytes().to_vec();
+    b.extend_from_slice(&fnv64(&b).to_le_bytes());
+    let tmp = dir.join("promise.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&b)?;
+        f.sync_all()?;
+    }
+    disk::rename(&tmp, &dir.join("promise"))?;
+    disk::sync_dir(dir)
+}
+
+/// What `save_promise` wrote: None if there is no such file; an error if it
+/// cannot be read or is damaged.
+pub fn load_promise(dir: &Path) -> io::Result<Option<u64>> {
+    let b = match fs::read(dir.join("promise")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if b.len() != 16 || fnv64(&b[..8]).to_le_bytes() != b[8..] {
+        return Err(io::Error::other("the promise file is damaged"));
+    }
+    Ok(Some(u64::from_le_bytes(b[..8].try_into().unwrap())))
+}
+
+/// The promise a node waits out at its start (doc nadb/read-lease, b): the
+/// one on disk; none for a new node; for one of an older version, which
+/// promised no more than its election timeout, that; if the file cannot be
+/// read, the longest one allowed.
+pub fn promise_at_start(dir: &Path, fresh: bool, election_timeout: u64) -> u64 {
+    match load_promise(dir) {
+        Ok(Some(us)) => us,
+        Ok(None) if fresh => 0,
+        Ok(None) => election_timeout,
+        Err(e) => {
+            eprintln!("nadb: {}: waiting the longest promise allowed (30 s) before this node votes", e);
+            30_000_000
+        }
+    }
+}
+
 // Two 512-byte slots, written alternately and overwritten in place with one
 // fdatasync (it is on the event loop, and a rename plus two fsyncs took
 // seconds on a busy disk). Each slot: counter u64, term u64, voted flag u8,
@@ -545,6 +590,20 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn the_promise_file() {
+        let d = tmpdir("promise");
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(promise_at_start(&d, true, 300_000), 0, "a new node promised nothing");
+        assert_eq!(promise_at_start(&d, false, 300_000), 300_000, "an older version promised its election timeout");
+        save_promise(&d, 1_000_000).unwrap();
+        assert_eq!(load_promise(&d).unwrap(), Some(1_000_000));
+        assert_eq!(promise_at_start(&d, false, 100_000), 1_000_000);
+        std::fs::write(d.join("promise"), b"broken").unwrap();
+        assert!(load_promise(&d).is_err());
+        assert_eq!(promise_at_start(&d, false, 100_000), 30_000_000, "unreadable: the longest allowed");
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nadb-test-{}-{}", name, std::process::id()));

@@ -181,6 +181,10 @@ pub enum Output {
     Send { to: NodeId, msg: Message },
     /// Must be durable before any later output is executed.
     SaveHardState(HardState),
+    /// The longest promise this node may have made to a Peacekeeper (µs),
+    /// to be read back at the next start (`Node::promised_before`). Must be
+    /// durable before any later output is executed (doc nadb/read-lease).
+    SavePromise(Micros),
     /// Write entries to the log (volatile until a flush covers them).
     AppendLog { entries: Vec<Entry> },
     /// Remove log entries from `from` onwards.
