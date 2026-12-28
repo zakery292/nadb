@@ -347,7 +347,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             if entry.index > store.applied() {
                 match entry.payload.as_deref() {
                     Some(p) if p.first() == Some(&Batch::TAG) => {
-                        let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
+                        // An entry the leader proposed itself: its writes are
+                        // at hand in the overlay, not decoded again.
+                        let b = match overlay.take(entry.index, entry.term) {
+                            Some(b) => b,
+                            None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
+                        };
                         if b.touches_catalog() {
                             catalog = None;
                             forget_catalog(&shared_catalog);
@@ -1677,7 +1682,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 ok = "{\"ok\":true,\"affected\":1,\"note\":\"ended\"}".into();
                             }
                             sql_inflight.push_back((req, ok, r.reply));
-                            overlay.push(node.last_index(), r.opts.conn, std::mem::take(&mut r.batch));
+                            overlay.push(node.last_index(), node.term(), r.opts.conn, std::mem::take(&mut r.batch));
                             if !searching.is_empty() {
                                 overlay.since(node.last_index() - 1).for_each(|(i, keys)| recent.note(i, keys));
                             }
@@ -4436,7 +4441,7 @@ mod count_tests {
             }
             // The same under statements waiting for confirmation.
             let mut overlay = crate::overlay::Overlay::default();
-            overlay.push(1, 1, batch);
+            overlay.push(1, 1, 1, batch);
             let over = crate::overlay::OverlayReader { base: &base, overlay: &overlay };
             let mut got = Vec::new();
             over.visit(&lo, &hi, &mut |k, v| {
