@@ -895,8 +895,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     // Only checks change: the rows are asked those now enforced and stay as
     // they are, whatever the size of the table.
     if checks_only {
-        let was = |n: &str| old.checks.iter().any(|c| c.active() && c.name.eq_ignore_ascii_case(n));
-        let fresh: Vec<&crate::checks::CheckDef> = new.checks.iter().filter(|c| c.active() && !was(&c.name)).collect();
+        let fresh: Vec<&crate::checks::CheckDef> = new.checks.iter().filter(|c| c.active() && !c.asked_in(&old)).collect();
         if !fresh.is_empty() {
             let mut bad = None;
             rd.visit(&prefix(old.id, 0), &prefix(old.id, 1), &mut |_, v| {
@@ -1009,7 +1008,7 @@ fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
         && parts(&old.pk, &new.pk)
         && keys
         && new.foreign_keys.iter().all(|f| old.foreign_keys.contains(f))
-        && new.checks.iter().filter(|c| c.active()).all(|c| old.checks.iter().any(|o| o.active() && o.name.eq_ignore_ascii_case(&c.name)))
+        && new.checks.iter().filter(|c| c.active()).all(|c| c.asked_in(old))
 }
 
 fn referrer_error(name: &str, child: &str, e: String) -> String {

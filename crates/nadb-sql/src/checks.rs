@@ -33,6 +33,12 @@ impl std::fmt::Debug for CheckDef {
 }
 
 impl CheckDef {
+    /// Was this very condition asked of the rows of `old` already? (By its
+    /// name alone, one dropped and made anew with another condition was.)
+    pub fn asked_in(&self, old: &TableDef) -> bool {
+        old.checks.iter().any(|c| c.active() && c.name.eq_ignore_ascii_case(&self.name) && c.expr == self.expr)
+    }
+
     /// Is it asked? One that MySQL would have refused is not: only a table
     /// made before nadb enforced CHECK can hold it (doc 10).
     pub fn active(&self) -> bool {
@@ -459,6 +465,21 @@ mod tests {
     /// Tables of an older nadb, which kept a CHECK and did not ask it: they
     /// open; the constraint holds for what is written from now on; one that
     /// could not be made today stays off, and is listed so.
+    #[test]
+    fn another_condition_under_the_same_name() {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, v INT, CONSTRAINT c CHECK (v > 0))");
+        d.ok("INSERT INTO t VALUES (1,1)");
+        for more in ["", ", ADD COLUMN x INT", ", ADD COLUMN x INT DEFAULT 3"] {
+            let e = d.err(&format!("ALTER TABLE t DROP CHECK c, ADD CONSTRAINT c CHECK (v > 10){}", more));
+            assert!(e.contains("'c' is violated"), "{}: {}", more, e);
+        }
+        assert!(d.err("INSERT INTO t VALUES (2,0)").contains("'c' is violated"));
+        d.ok("ALTER TABLE t DROP CHECK c, ADD CONSTRAINT c CHECK (v < 10), ADD COLUMN x INT");
+        assert!(d.err("INSERT INTO t VALUES (2,11,1)").contains("'c' is violated"));
+        assert_eq!(d.q("SELECT * FROM t"), "1|1|NULL");
+    }
+
     #[test]
     fn older_tables_open() {
         let d = Db::new();
