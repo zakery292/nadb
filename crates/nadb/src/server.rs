@@ -930,8 +930,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let log = std::cell::RefCell::new(TxLog::default());
                         let logged = tx.is_some() && level == Isolation::Serializable;
                         let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
-                        let then = TxReader { base: &vr, batch: &moved, reserved: &none, log: None };
-                        let rd = TxReader { base: if moved.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
+                        let cat = moved.catalog(cat);
+                        let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
+                        let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
@@ -3024,32 +3025,83 @@ struct Tx {
 /// SELECTs read an earlier moment. A row that others changed in between is
 /// seen as written, but the moment has index entries of a row that nobody
 /// sees, and lacks some of the row written: the difference, by row.
+///
+/// And a value of a unique key may belong to two rows there: another
+/// transaction gave it up since that moment and this one took it, so the row
+/// that had it and the row that has it are both seen. A unique index has one
+/// entry for a value; then it is read as one that is not unique, with an
+/// entry of its own for the row that had it (P245).
 #[derive(Default)]
 struct Later {
-    /// Rows written (or undone) that were not looked at yet.
-    rows: Vec<Vec<u8>>,
+    /// Rows and index entries written (or undone), not looked at yet.
+    keys: Vec<Vec<u8>>,
     found: HashMap<Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>>,
-    all: std::sync::Arc<Batch>,
+    /// Entries of unique keys that are another row's at that moment: whose.
+    shared: HashMap<Vec<u8>, Vec<u8>>,
+    seen: std::sync::Arc<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    entries: Batch,
+    /// (Table, index) that are not unique here.
+    loose: HashSet<(u32, u16)>,
 }
 
 impl Later {
-    fn seen_from(&mut self, then: &dyn Reader, own: &Batch, cat: &Catalog) -> std::sync::Arc<Batch> {
-        let mut changed = false;
-        for k in std::mem::take(&mut self.rows) {
+    fn seen_from(&mut self, then: &dyn Reader, own: &Batch, cat: &Catalog) -> std::sync::Arc<Seen> {
+        if self.keys.is_empty() {
+            return self.seen.clone();
+        }
+        let (rows, mut entries): (Vec<_>, Vec<_>) = std::mem::take(&mut self.keys).into_iter().partition(|k| k[4..6] == [0, 0]);
+        for k in rows {
             let mut moved = match own.changes.get(&k) {
                 Some(new) => exec::entries_moved(cat, &k, then.get(&k).as_deref(), new.as_deref()),
                 None => Vec::new(),
             };
             // (What the write itself did to the index is in its own writes.)
             moved.retain(|(e, _)| !own.changes.contains_key(e));
-            changed |= if moved.is_empty() { self.found.remove(&k).is_some() } else { self.found.insert(k, moved).is_none() || true };
+            entries.extend(moved.iter().map(|(e, _)| e.clone()));
+            let before = if moved.is_empty() { self.found.remove(&k) } else { self.found.insert(k, moved) };
+            entries.extend(before.into_iter().flatten().map(|(e, _)| e));
         }
-        if changed {
-            let mut all = Batch::default();
-            all.changes.extend(self.found.values().flatten().cloned());
-            self.all = std::sync::Arc::new(all);
+        let mut seen = Seen::default();
+        seen.entries.changes.extend(self.found.values().flatten().cloned());
+        for e in entries {
+            // (An entry with a value is a unique one: the value is its row.)
+            let had = then.get(&e).filter(|v| !v.is_empty());
+            let now = own.changes.get(&e).or_else(|| seen.entries.changes.get(&e));
+            match (had, now) {
+                (Some(had), Some(now)) if now.as_ref() != Some(&had) => self.shared.insert(e, had),
+                _ => self.shared.remove(&e),
+            };
         }
-        self.all.clone()
+        for (e, had) in &self.shared {
+            // Its row as it was, if this transaction did not write it.
+            let row = [&e[..4], &[0, 0], had].concat();
+            if !own.changes.contains_key(&row) {
+                seen.loose.insert((u32::from_be_bytes(e[..4].try_into().unwrap()), u16::from_be_bytes(e[4..6].try_into().unwrap())));
+                seen.entries.changes.insert([&e[..], had].concat(), Some(Vec::new()));
+            }
+        }
+        self.seen = std::sync::Arc::new(seen);
+        self.seen.clone()
+    }
+}
+
+impl Seen {
+    fn catalog(&self, cat: std::sync::Arc<Catalog>) -> std::sync::Arc<Catalog> {
+        if self.loose.is_empty() {
+            return cat;
+        }
+        let mut c = (*cat).clone();
+        for t in c.tables.values_mut() {
+            if self.loose.iter().any(|(id, _)| *id == t.id) {
+                let id = t.id;
+                std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.unique = false);
+            }
+        }
+        std::sync::Arc::new(c)
     }
 }
 
@@ -3144,8 +3196,8 @@ impl Tx {
     /// Rows of its own that its SELECTs see from an earlier moment.
     fn moved<'a>(&self, keys: impl Iterator<Item = &'a Vec<u8>>) {
         if self.level == Isolation::RepeatableRead && self.snap.is_some() {
-            let rows = keys.filter(|k| k.get(4..6) == Some(&[0, 0]) && !k.starts_with(&[0; 4]));
-            self.later.lock().unwrap_or_else(|p| p.into_inner()).rows.extend(rows.cloned());
+            let of_tables = keys.filter(|k| k.len() > 6 && !k.starts_with(&[0; 4]));
+            self.later.lock().unwrap_or_else(|p| p.into_inner()).keys.extend(of_tables.cloned());
         }
     }
 

@@ -8,6 +8,7 @@
 const { compare, text } = require('../lib/compare');
 
 const RR = 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ', RC = 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED';
+const UNIQUE = [['a', 'SELECT id, u FROM ru WHERE u=10 ORDER BY id'], ['a', 'SELECT id FROM ru WHERE u IN (10,20,30) ORDER BY u, id'], ['a', 'SELECT id, u FROM ru ORDER BY id'], ['a', 'SELECT COUNT(*) FROM ru WHERE u>5'], ['a', 'SELECT x.id, y.id FROM ru x JOIN ru y ON y.u=x.u ORDER BY 1, 2']];
 const SCENARIOS = {
   'wait, then see the new row': [['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['a', 'UPDATE rl SET v=11 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'UPDATE rl SET v=v+1 WHERE id=1'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
   'rollback frees': [['a', 'BEGIN'], ['a', 'UPDATE rl SET v=99 WHERE id=1'], ['b', 'UPDATE rl SET v=v+5 WHERE id=1'], ['?b'], ['a', 'ROLLBACK'], ['?b'], ['a', 'SELECT v FROM rl WHERE id=1']],
@@ -30,12 +31,16 @@ const SCENARIOS = {
   'REPEATABLE READ: write what was read (the last wins)': [['a', RR], ['b', RR], ['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'SELECT v FROM rl WHERE id=1'], ['a', 'UPDATE rl SET v=11 WHERE id=1'], ['b', 'UPDATE rl SET v=12 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
   'READ COMMITTED: each read is of the present': [['a', RC], ['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'BEGIN'], ['b', 'UPDATE rl SET v=33 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1'], ['a', 'UPDATE rl SET v=v+1 WHERE id=1'], ['a', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
   'READ COMMITTED: two add to the same row': [['a', RC], ['b', RC], ['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'UPDATE rl SET v=v+1 WHERE id=1'], ['b', 'UPDATE rl SET v=v+1 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
+  // A value of a unique key that is two rows' at once, seen from the first moment (P245).
+  'REPEATABLE READ: a unique value given up and taken': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'UPDATE ru SET u=11 WHERE id=1'], ['a', 'UPDATE ru SET u=10 WHERE id=2'], ...UNIQUE, ['a', 'SAVEPOINT s'], ['a', 'UPDATE ru SET v=9 WHERE id=1'], ...UNIQUE, ['a', 'ROLLBACK TO s'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
+  'REPEATABLE READ: a unique value of a row deleted, taken by a new one': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'DELETE FROM ru WHERE id=1'], ['a', 'INSERT INTO ru VALUES (9,10,9)'], ...UNIQUE, ['a', 'DELETE FROM ru WHERE id=9'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
+  'REPEATABLE READ: a unique value that others moved, then given up here': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'UPDATE ru SET u=11 WHERE id=1'], ['b', 'UPDATE ru SET u=10 WHERE id=2'], ['a', 'UPDATE ru SET v=5 WHERE id=2'], ...UNIQUE, ['a', 'UPDATE ru SET u=40 WHERE id=2'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
 };
 const WAITS = { done: 'waits' };
 const sleep = (ms) => new Promise((f) => setTimeout(f, ms));
 
 module.exports = {
-  name: 'locks', about: 'row locks with four connections: who waits, who goes on, who loses', tables: ['rl'],
+  name: 'locks', about: 'row locks with four connections: who waits, who goes on, who loses', tables: ['rl', 'ru'],
   async run({ tally, opt, random, open }) {
     const names = Object.keys(SCENARIOS);
     for (let s = opt.at ? opt.at[0] : 0; s < (opt.at ? opt.at[0] + 1 : names.length); s++) {
@@ -58,7 +63,7 @@ async function play(steps, open, patience) {
     const conn = {}, last = {}, out = [];
     for (const who of ['a', 'b', 'c', 'd']) conn[who] = await open(at);
     try {
-      for (const sql of ['DROP TABLE IF EXISTS rl', 'CREATE TABLE rl (id INT PRIMARY KEY, g INT, v INT, KEY (g))', 'INSERT INTO rl VALUES (1,1,10),(2,1,20),(3,2,30),(4,9,40)']) await conn.a.ask(sql);
+      for (const sql of ['DROP TABLE IF EXISTS rl', 'CREATE TABLE rl (id INT PRIMARY KEY, g INT, v INT, KEY (g))', 'DROP TABLE IF EXISTS ru', 'CREATE TABLE ru (id INT PRIMARY KEY, u INT, v INT, UNIQUE KEY (u))', 'INSERT INTO ru VALUES (1,10,1),(2,20,2),(3,30,3),(4,NULL,4)', 'INSERT INTO rl VALUES (1,1,10),(2,1,20),(3,2,30),(4,9,40)']) await conn.a.ask(sql);
       for (const [who, sql] of steps) {
         if (who[0] === '!') { conn[who[1]].close(); await sleep(patience); out.push({ done: 'cut' }); continue; }
         const name = who.replace('?', '');

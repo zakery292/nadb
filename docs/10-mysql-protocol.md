@@ -75,6 +75,9 @@ SELECTs see:
 At REPEATABLE READ, as in MySQL, a value read by a plain SELECT may be old by
 the time it is written back: read it `FOR UPDATE`. A row that others changed
 since that moment and the transaction then writes itself is seen as written.
+So a value of a unique key can be seen in two rows, the one that had it then
+and the one this transaction gave it to: nadb always finds both, MySQL only
+the older one when it looks up that one value (P245).
 `WITH CONSISTENT SNAPSHOT` takes the moment at once, and `ROLLBACK TO` a
 savepoint set before the first read gives a new one. Checked beside MySQL
 8.0.45: the parts `isolation` and `locks` of `compare.js`.
