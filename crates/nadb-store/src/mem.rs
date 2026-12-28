@@ -23,6 +23,8 @@ pub struct Mem {
     /// No node and no chunk is empty.
     nodes: Arc<Vec<Arc<Node>>>,
     bytes: usize,
+    /// Node and chunk of the last insert.
+    finger: Option<(usize, usize)>,
 }
 
 /// What a record counts for in a memtable's size.
@@ -44,44 +46,78 @@ impl Mem {
         let rec = Arc::new(rec);
         let nodes = Arc::make_mut(&mut self.nodes);
         let before = |r: &Arc<Rec>| order(&r.key, r.ver, &rec.key, rec.ver);
-        let n = nodes.partition_point(|n| before(&n[0][0]) != Ordering::Greater).saturating_sub(1);
-        let last_node = n + 1 >= nodes.len();
-        let Some(node) = nodes.get_mut(n) else {
-            nodes.push(Arc::new(vec![Arc::new(vec![rec])]));
-            return;
+        // The chunk of the last insert, while the record still belongs there
+        // (from its first record on, below the next chunk's first): the
+        // records of a batch come in order, and each would else search the
+        // nodes, the node and the chunk again, a cache miss at every step.
+        let at = self.finger.filter(|&(n, c)| {
+            nodes.get(n).and_then(|node| node.get(c)).is_some_and(|chunk| before(&chunk[0]) != Ordering::Greater)
+                && nodes[n].get(c + 1).or_else(|| nodes.get(n + 1).map(|x| &x[0])).is_none_or(|next| before(&next[0]) == Ordering::Greater)
+        });
+        let (n, c) = match at {
+            Some(at) => at,
+            None => {
+                let n = nodes.partition_point(|n| before(&n[0][0]) != Ordering::Greater).saturating_sub(1);
+                let Some(node) = nodes.get(n) else {
+                    nodes.push(Arc::new(vec![Arc::new(vec![rec])]));
+                    self.finger = Some((0, 0));
+                    return;
+                };
+                (n, node.partition_point(|c| before(&c[0]) != Ordering::Greater).saturating_sub(1))
+            }
         };
-        let node = Arc::make_mut(node);
-        let c = node.partition_point(|c| before(&c[0]) != Ordering::Greater).saturating_sub(1);
+        let last_node = n + 1 >= nodes.len();
+        let node = Arc::make_mut(&mut nodes[n]);
         let last = last_node && c + 1 == node.len();
+        let room_after = node.get(c + 1).is_some_and(|x| x.len() < CHUNK);
         let chunk = Arc::make_mut(&mut node[c]);
-        match chunk.binary_search_by(before) {
+        // (After its last record: no search.)
+        let found = if before(chunk.last().unwrap()) == Ordering::Less { Err(chunk.len()) } else { chunk.binary_search_by(before) };
+        let mut to = c;
+        match found {
             Ok(i) => {
                 self.bytes -= rec_bytes(&chunk[i]);
                 chunk[i] = rec;
+                self.finger = Some((n, c));
                 return;
             }
             // Keys arriving in order fill their chunks instead of halving
-            // them, and nodes likewise.
-            Err(i) if i == CHUNK && last => {
-                let new = Arc::new(vec![rec]);
-                if node.len() == NODE {
-                    nodes.push(Arc::new(vec![new]));
-                } else {
-                    node.push(new);
-                }
+            // them (a new chunk after a full one; also between two, as the
+            // rows of one table among others do), and nodes likewise.
+            // The chunk after it is taken first while it has room: keys that
+            // come in falling order would each have a chunk of their own.
+            Err(i) if i == CHUNK && room_after => {
+                Arc::make_mut(&mut node[c + 1]).insert(0, rec);
+                self.finger = Some((n, c + 1));
                 return;
+            }
+            Err(i) if i == CHUNK => {
+                let new = Arc::new(vec![rec]);
+                if node.len() == NODE && last {
+                    nodes.push(Arc::new(vec![new]));
+                    self.finger = Some((n + 1, 0));
+                    return;
+                }
+                node.insert(c + 1, new);
+                to = c + 1;
             }
             Err(i) => {
                 chunk.insert(i, rec);
                 if chunk.len() > CHUNK {
                     let upper = chunk.split_off(CHUNK / 2);
                     node.insert(c + 1, Arc::new(upper));
+                    if i >= CHUNK / 2 {
+                        to = c + 1;
+                    }
                 }
             }
         }
         if node.len() > NODE {
             let upper = node.split_off(NODE / 2);
             nodes.insert(n + 1, Arc::new(upper));
+            self.finger = Some(if to >= NODE / 2 { (n + 1, to - NODE / 2) } else { (n, to) });
+        } else {
+            self.finger = Some((n, to));
         }
     }
 
@@ -151,7 +187,7 @@ pub struct MemIter {
 
 impl crate::table::Versions for MemIter {
     fn goto(&mut self, key: &[u8], ver: Version) {
-        *self = Mem { nodes: self.nodes.clone(), bytes: 0 }.seek(key, ver);
+        *self = Mem { nodes: self.nodes.clone(), bytes: 0, finger: None }.seek(key, ver);
     }
 }
 
@@ -216,12 +252,13 @@ mod tests {
             let got: Vec<_> = m.iter().map(|r| ((r.key.clone(), Reverse(r.ver)), r.val.clone())).collect();
             assert_eq!(got, model.clone().into_iter().collect::<Vec<_>>());
         };
-        for in_order in [false, true] {
+        // (Last: tables written in turn, in batches, each in order.)
+        for (in_order, streams) in [(false, false), (true, false), (true, true)] {
             let (mut m, mut model, mut kept) = (Mem::default(), Model::new(), Vec::new());
             let mut x = 7u64;
             for n in 0..20_000u64 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let key = format!("k{:05}", if in_order { n } else { (x >> 33) % if n % 3 == 0 { 7000 } else { 9 } }).into_bytes();
+                let key = if streams { format!("k{}{:05}", (n / 40) % 5, n) } else { format!("k{:05}", if in_order { n } else { (x >> 33) % if n % 3 == 0 { 7000 } else { 9 } }) }.into_bytes();
                 let ver = n / 3 + 1; // the same (key, version) comes up again
                 let val = (x >> 40 & 7 != 0).then(|| vec![n as u8; (x >> 50) as usize % 20]);
                 m.insert(Rec { key: key.clone(), ver, val: val.clone() });
@@ -249,6 +286,22 @@ mod tests {
             for (m, model) in &kept {
                 same(m, model);
             }
+        }
+    }
+
+    /// Keys in falling order after a full chunk fill chunks, too.
+    #[test]
+    fn falling_keys_share_their_chunks() {
+        for gap in [0u64, 100_000] {
+            let mut m = Mem::default();
+            let up = (0..CHUNK as u64 * 3).chain((0..20_000).rev().map(|i| gap + 1_000_000 + i));
+            for k in up {
+                m.insert(Rec { key: k.to_be_bytes().to_vec(), ver: 1, val: None });
+            }
+            let chunks: usize = m.nodes.iter().map(|n| n.len()).sum();
+            assert!(chunks <= 3 * 20_000 / CHUNK + 10, "{} chunks", chunks);
+            let keys: Vec<_> = m.iter().map(|r| r.key.clone()).collect();
+            assert!(keys.windows(2).all(|w| w[0] < w[1]) && keys.len() == 20_000 + CHUNK * 3);
         }
     }
 }

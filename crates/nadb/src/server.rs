@@ -300,6 +300,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut ahead_of_bulk = 0;
     // When something else than an INSERT of many rows last came.
     let mut small_at: Option<Instant> = None;
+    // How many INSERTs of many rows may be in flight beside small statements
+    // (BULK_BESIDE_SMALL), if one was held back by that, how long the loop was
+    // idle meanwhile, and since when that is counted.
+    // (With a flush for each: more go into one.)
+    let least_room = if opts.durability == Durability::Instant { 2 * BULK_BESIDE_SMALL } else { BULK_BESIDE_SMALL };
+    let (mut bulk_room, mut held_back, mut idled, mut room_at) = (least_room, false, Duration::ZERO, Instant::now());
     let mut tx_dropped: HashMap<u64, String> = HashMap::new();
     // Auto-increment values handed out inside open transactions, per
     // counter key, so two transactions never take the same id.
@@ -378,7 +384,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             if entry.index > store.applied() {
                 match entry.payload.as_deref() {
                     Some(p) if p.first() == Some(&Batch::TAG) => {
-                        let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
+                        // An entry the leader proposed itself: its writes are
+                        // at hand in the overlay, not decoded again.
+                        let b = match overlay.take(entry.index, entry.term) {
+                            Some(b) => b,
+                            None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
+                        };
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
@@ -442,6 +453,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // A peer's message wakes it: a write waits for one on each side,
             // and each lay up to a millisecond until the next tick.
             keep.asleep.store(true, Ordering::SeqCst);
+            let idle = Instant::now();
             let ev = peer_rx.try_recv().ok().or_else(|| match ev_rx.recv_timeout(Duration::from_micros(wait.max(1))) {
                 Ok(Ev::Wake) => peer_rx.try_recv().ok(),
                 Ok(ev) => Some(ev),
@@ -449,6 +461,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
             });
             keep.asleep.store(false, Ordering::SeqCst);
+            if held_back {
+                idled += idle.elapsed();
+            }
             ev
         };
         // While an install has the core paused, its inputs wait.
@@ -614,7 +629,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                if !is_bulk(&stmt) {
+                                if is_small(&stmt) {
                                     small_at = Some(Instant::now());
                                 }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
@@ -936,7 +951,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             while small_ones && released.is_empty() && sql_queue.len() < 1024 {
                 match ev_rx.try_recv() {
                     Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
-                        if !is_bulk(&stmt) {
+                        if is_small(&stmt) {
                             small_at = Some(Instant::now());
                         }
                         sql_queue.push_back((db, text, stmt, prep, reply, tx))
@@ -1171,8 +1186,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // What is confirmed is confirmed in order: a small write waits for
                 // every entry before it.
-                let bulk = if small_ones { BULK_BESIDE_SMALL } else { BULK_IN_FLIGHT };
-                if at.is_some_and(|i| is_bulk(&sql_queue[i].2)) && sql_inflight.len() >= bulk {
+                // Idle for half of the time with INSERTs held back: what confirms
+                // them is slow (a disk that is flushed for each: P279), and
+                // more fit on the way. (Not for every pause: P287.)
+                if room_at.elapsed() > ROOM_FOR {
+                    bulk_room = if idled > room_at.elapsed() / 2 { (bulk_room * 2).min(IN_FLIGHT / 4) } else { (bulk_room - bulk_room.div_ceil(8)).max(least_room) };
+                    (idled, room_at) = (Duration::ZERO, Instant::now());
+                }
+                held_back = small_ones && sql_inflight.len() >= bulk_room && at.is_some_and(|i| is_bulk(&sql_queue[i].2));
+                if held_back {
                     break;
                 }
                 let (stmt, alone) = match (&sql_running, at) {
@@ -1758,7 +1780,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 ok = "{\"ok\":true,\"affected\":1,\"note\":\"ended\"}".into();
                             }
                             sql_inflight.push_back((req, ok, r.reply));
-                            overlay.push(node.last_index(), r.opts.conn, std::mem::take(&mut r.batch));
+                            overlay.push(node.last_index(), node.term(), r.opts.conn, std::mem::take(&mut r.batch));
                             if !searching.is_empty() {
                                 overlay.since(node.last_index() - 1).for_each(|(i, keys)| recent.note(i, keys));
                             }
@@ -3232,15 +3254,28 @@ const AHEAD_OF_BULK: usize = 8;
 /// So long after a small statement others are expected.
 const SMALL_ONES: Duration = Duration::from_millis(100);
 
-/// INSERTs of many rows that may be proposed and not confirmed: with more, a
-/// small write waited 170 ms for 125 of them, and the rows not applied yet
-/// were so many that finding one took longer (measured: 16 to 32 is best).
-const BULK_IN_FLIGHT: usize = 24;
+/// INSERTs of many rows that may be proposed and not confirmed while small
+/// statements come: a small write waited 170 ms for 125 of them. (More where
+/// the loop would be idle.)
 const BULK_BESIDE_SMALL: usize = 8;
+/// So often that number is looked at again.
+const ROOM_FOR: Duration = Duration::from_millis(20);
 
 /// An INSERT of many rows: it takes the time of dozens of small statements.
 fn is_bulk(st: &Stmt) -> bool {
     matches!(st, Stmt::Insert(i) if i.rows.len() >= 20) || matches!(st, Stmt::Load(_))
+}
+
+/// One that somebody waits for beside INSERTs of many rows. (Not nadb's own:
+/// each connection reads its account again every second, and with 64 of them
+/// the INSERTs were held back with nothing beside them. P293.)
+fn is_small(st: &Stmt) -> bool {
+    let own = match st {
+        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref() == Some("nadb_system")),
+        Stmt::EndTemporary { .. } => true,
+        _ => false,
+    };
+    !own && !is_bulk(st)
 }
 
 fn is_read(st: &Stmt) -> bool {
@@ -4297,6 +4332,31 @@ impl Reader for TxReader<'_> {
         v
     }
 
+    fn get_many(&self, keys: &[&[u8]], most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+        if keys.iter().any(|k| is_counter(k)) {
+            return None;
+        }
+        let (lo, hi) = (*keys.iter().min()?, *keys.iter().max()?);
+        // (Through the reader below, which records nothing: each key is
+        // recorded here as a point, hit or miss, as `get` does.)
+        let found = self.base.scan(lo, &[hi, &[0]].concat(), most.saturating_add(1));
+        if found.len() > most {
+            return None;
+        }
+        let mut log = self.log.map(|l| l.borrow_mut());
+        Some(keys.iter().map(|&k| {
+            if let Some(v) = self.batch.changes.get(k) {
+                return v.clone();
+            }
+            let v = found.binary_search_by(|(f, _)| f.as_slice().cmp(k)).ok().map(|i| found[i].1.clone());
+            if let Some(l) = log.as_mut() {
+                l.read += v.as_ref().map_or(0, |v| v.len());
+                l.note_get(k.to_vec(), v.as_deref().map(value_hash));
+            }
+            v
+        }).collect())
+    }
+
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.count(start, end);
@@ -4623,6 +4683,54 @@ mod count_tests {
         assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// Keys looked up together give what a get of each gives, and record
+    /// the same: a point for each, hit or miss, no range; or nothing at all
+    /// when the range holds too many rows.
+    #[test]
+    fn keys_looked_up_together_read_and_record_as_gets() {
+        struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
+        impl Reader for Map {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k).cloned() }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                if s >= e { return vec![]; }
+                self.0.range(s.to_vec()..e.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        let reserved = HashMap::new();
+        let mut x = 11u64;
+        let mut r = |n: u64| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) % n };
+        let (mut answered, mut refused) = (0, 0);
+        for round in 0..400 {
+            let base = Map((0..r(30)).map(|_| (vec![b'k', r(60) as u8], vec![r(9) as u8])).collect());
+            let mut batch = Batch::default();
+            for _ in 0..r(8) {
+                batch.changes.insert(vec![b'k', r(60) as u8], (r(2) == 0).then(|| vec![99]));
+            }
+            let keys: Vec<Vec<u8>> = (0..1 + r(10)).map(|_| vec![b'k', r(60) as u8]).collect();
+            let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let (one, many) = (std::cell::RefCell::new(TxLog::default()), std::cell::RefCell::new(TxLog::default()));
+            let rd = |log| TxReader { base: &base, batch: &batch, reserved: &reserved, log: Some(log) };
+            let want: Vec<_> = keys.iter().map(|k| rd(&one).get(k)).collect();
+            match rd(&many).get_many(&keys, keys.len()) {
+                Some(got) => {
+                    answered += 1;
+                    assert_eq!(got, want, "round {}", round);
+                    let (one, many) = (one.borrow(), many.borrow());
+                    assert_eq!(many.gets, one.gets, "round {}", round);
+                    assert!(many.scans.is_empty() && many.read == one.read && many.bytes == one.bytes && !many.stale);
+                }
+                None => {
+                    refused += 1;
+                    let lo = *keys.iter().min().unwrap();
+                    let hi = [*keys.iter().max().unwrap(), &[0][..]].concat();
+                    assert!(base.scan(lo, &hi, usize::MAX).len() > keys.len(), "round {}: refused with few rows between", round);
+                    assert!(many.borrow().gets.is_empty() && many.borrow().scans.is_empty());
+                }
+            }
+        }
+        assert!(answered > 50 && refused > 50, "{} answered, {} refused", answered, refused);
+    }
+
     /// A backward read under staged writes gives the end of what a forward
     /// read gives, and records no more than it looked at.
     #[test]
@@ -4727,7 +4835,7 @@ mod count_tests {
             }
             // The same under statements waiting for confirmation.
             let mut overlay = crate::overlay::Overlay::default();
-            overlay.push(1, 1, batch);
+            overlay.push(1, 1, 1, batch);
             let over = crate::overlay::OverlayReader { base: &base, overlay: &overlay };
             let mut got = Vec::new();
             over.visit(&lo, &hi, &mut |k, v| {

@@ -101,6 +101,14 @@ impl Extra {
         self.session(s);
         self.kept = Arc::default();
     }
+    /// What it warned of so far, to go back to where a plan is given up and
+    /// all is read again.
+    pub(crate) fn warned_yet(&self) -> crate::warn::Warned {
+        self.kept().warned.clone()
+    }
+    pub(crate) fn go_back(&self, to: crate::warn::Warned) {
+        self.kept().warned = to;
+    }
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }

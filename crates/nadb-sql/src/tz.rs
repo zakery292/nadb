@@ -123,6 +123,15 @@ pub(crate) fn utc(t: Local, zone: i32) -> (i64, bool) {
     if is_named(zone) { with(zone, |r| r.utc(t)) } else { (t.0 - i64::from(zone) * 60, true) }
 }
 
+/// Of a time that is there twice: the first time after it that is not.
+pub(crate) fn single_after(t: i64, zone: i32) -> Option<i64> {
+    let (a, b) = (utc((t, false), zone).0, utc((t, true), zone).0);
+    if a == b {
+        return None;
+    }
+    with(zone, |r| r.from.iter().find(|x| x.0 > a && x.0 <= b).map(|x| x.0 + (t - a)))
+}
+
 /// The same with microseconds.
 pub(crate) fn local_us(us: i64, zone: i32) -> i64 {
     local(us.div_euclid(1_000_000), zone).0 * 1_000_000 + us.rem_euclid(1_000_000)

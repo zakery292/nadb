@@ -164,6 +164,8 @@ struct Fast {
     /// The last part is text whose key keeps trailing spaces: the row must
     /// be looked for among those that differ in them.
     spaces: bool,
+    /// That part is descending.
+    down: bool,
 }
 
 /// What a `Fast` key is for one row.
@@ -199,10 +201,10 @@ impl Fast {
         let mut best: Option<Fast> = None;
         for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
             let mut got = Vec::new();
-            let mut spaces = false;
+            let (mut spaces, mut down) = (false, false);
             for p in parts {
                 let tk = join_text_key(&t.columns[p.col].kind);
-                if spaces || p.prefix.is_some() || tk == TextKey::Never || (!matches!(tk, TextKey::No | TextKey::Exact) && p.desc) {
+                if spaces || p.prefix.is_some() || tk == TextKey::Never {
                     break;
                 }
                 let Some((_, e)) = eqs.iter().find(|(c, _)| *c == p.col) else { break };
@@ -213,10 +215,11 @@ impl Fast {
                 }
                 got.push((p.col, (*e).clone(), cell_of(e, sources)));
                 spaces = tk == TextKey::Spaces;
+                down = p.desc;
             }
             let full = unique && !got.is_empty() && got.len() == parts.len();
             if !got.is_empty() && best.as_ref().is_none_or(|b| (full, got.len()) > (b.full, b.parts.len())) {
-                best = Some(Fast { index, parts: got, full, spaces });
+                best = Some(Fast { index, parts: got, full, spaces, down });
             }
         }
         best
@@ -243,6 +246,10 @@ impl Fast {
                     Err(_) => return Key::Unfit,
                 },
             };
+            // (A time that is there twice: `conditions` asks for both.)
+            if own.is_none() && t.columns[*c].stamp && crate::zone::later(v).is_some() {
+                return Key::Unfit;
+            }
             if v.is_null() {
                 return Key::Never;
             }
@@ -258,9 +265,9 @@ impl Fast {
             let tk = join_text_key(kind);
             if !matches!(tk, TextKey::No | TextKey::Exact) {
                 let Some(f) = text_form(v, None) else { return Key::Unfit };
-                k.extend_from_slice(&f);
+                k.extend(turned(f, p.desc));
                 if tk == TextKey::Same {
-                    k.extend_from_slice(&[0, 1]);
+                    k.extend(turned(vec![0, 1], p.desc));
                 }
             } else {
                 let Some(v) = exact(v, kind) else { return Key::Unfit };
@@ -281,9 +288,9 @@ impl Fast {
             let end = prefix_end(&k);
             return (k, end);
         }
-        let mut end = k.clone();
-        end.push(0x21);
-        (k, end)
+        let (from, to) = space_range(self.down);
+        let end = to.map_or_else(|| prefix_end(&k), |t| [&k[..], &t].concat());
+        ([k, from.unwrap_or_default()].concat(), end)
     }
 
     /// Show `f` the rows of a key.
@@ -1090,6 +1097,9 @@ pub(super) struct Wish<'a> {
 /// Rows looked at before an order that promised few is given up.
 const TRY: usize = if cfg!(test) { 60 } else { 10_000 };
 
+/// Rows of a derived table that are few.
+const FEW_DERIVED: usize = if cfg!(test) { 6 } else { 1000 };
+
 /// Try the orders that may have to read only little: from a table that a
 /// key narrows where the first has none, or in the order of a key up to the
 /// LIMIT (`emit` is told which). True if one did it all; else `emit` is told
@@ -1118,7 +1128,14 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
                 }
             }
         }
-        if let Some((most, (order, s, f))) = best.and_then(|((_, eqs), j)| Some((if eqs > 0 { TRY } else { TRY / 3 }, led_by(sources, filter, j, ctx)?))) {
+        // A derived table of few rows, whose rows lead to the first by a key
+        // (SELECT m.* FROM m JOIN (SELECT device, MAX(ts) ... GROUP BY device)).
+        let few = |j: usize| {
+            let start = prefix(sources[j].def.id, 0);
+            sources[j].db == super::DERIVED_DB && rd.scan(&start, &prefix_end(&start), FEW_DERIVED + 1).len() <= FEW_DERIVED
+        };
+        let best = best.map(|((_, eqs), j)| (if eqs > 0 { TRY } else { TRY / 3 }, j)).or_else(|| (1..movable(sources)).find(|&j| sources[0].db != super::DERIVED_DB && few(j)).map(|j| (TRY, j)));
+        if let Some((most, (order, s, f))) = best.and_then(|(most, j)| Some((most, led_by(sources, filter, j, ctx)?))) {
             // (A range may have many rows: less is staked on it.)
             let from = From0 { ordered: None, most, read: Cell::new(0) };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {
@@ -1560,7 +1577,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
                     return Ok(());
                 }
                 let r = row[0].get_or_insert_with(|| Vec::new().into());
-                crate::value::row_decode_into(v, ncols, first.pick.need, r.own())?;
+                first.pick.decode_into(v, ncols, r.own())?;
                 for c in &first.checks[first.tested..] {
                     if !c.passes(&sources, &row, &mut ctx)? {
                         return Ok(());
