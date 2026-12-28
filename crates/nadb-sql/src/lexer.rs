@@ -93,6 +93,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                         i += 1;
                         break;
                     }
+                    // No name holds a NUL, as MySQL (1064): the hidden
+                    // columns' names start with one (P228).
+                    Some(0) => return Err(LexError { pos: i, msg: "a name cannot hold a NUL character".into() }),
                     Some(&x) => {
                         s.push(x);
                         i += 1;

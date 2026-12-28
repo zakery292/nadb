@@ -2448,4 +2448,34 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(r("SELECT * FROM k WHERE v + 1 = 3"), vec!["2", "2"]);
         assert!(ddl("k").contains("KEY `functional_index` ((v + 1))"), "{}", ddl("k"));
     }
+
+    /// P228: a hidden column (a keyless table's row id, a key's expression)
+    /// cannot be named: a NUL in a name is a syntax error, as MySQL (1064),
+    /// and name look-up passes hidden columns by.
+    #[test]
+    fn hidden_columns_cannot_be_named() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE np (a INT)").unwrap();
+        run(&db, "INSERT INTO np VALUES (1), (1)").unwrap();
+        for sql in [
+            "SELECT HEX(`\u{0}row`) FROM np",
+            "SELECT `np`.`\u{0}row` FROM np",
+            "SELECT a FROM np ORDER BY `\u{0}row`",
+            "SELECT a AS `x\u{0}y` FROM np",
+            "INSERT INTO np (a, `\u{0}row`) VALUES (3, X'0102')",
+            "REPLACE INTO np (a, `\u{0}row`) VALUES (4, X'0102')",
+            "UPDATE np SET `\u{0}row` = X'01'",
+            "CREATE TABLE `t\u{0}` (a INT)",
+            "CREATE VIEW v AS SELECT `\u{0}row` FROM np",
+        ] {
+            let e = crate::parse_script(sql).map(|_| ()).unwrap_err();
+            assert!(e.to_string().contains("NUL"), "{}: {}", sql.escape_debug(), e);
+        }
+        // A NUL in a string is a character like any other.
+        assert_eq!(rows(&db, "SELECT LENGTH('a\u{0}b')"), vec![vec!["3".to_string()]]);
+        // (And the look-up refuses one, whatever the way in.)
+        let cat = Catalog::load(&db).unwrap();
+        let t = cat.get("app.np").unwrap();
+        assert!(t.column(crate::catalog::HIDDEN_ROW).is_none() && t.columns.len() == 2);
+    }
 }

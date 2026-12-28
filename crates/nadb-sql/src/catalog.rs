@@ -391,7 +391,12 @@ impl TableDef {
         Ok(t)
     }
 
+    /// A column a statement names: never a hidden one (P228; their names
+    /// start with a NUL, which the lexer refuses anyway).
     pub fn column(&self, name: &str) -> Option<usize> {
+        if name.starts_with('\u{0}') {
+            return None;
+        }
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
     }
     /// Has the table no primary key of its own (its last column is the

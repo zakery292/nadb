@@ -63,8 +63,9 @@ impl Content {
         match nadb_sql::catalog::TableDef::new(ct, 0, name) {
             Ok(t) => {
                 self.shape = Some(t.shape());
-                self.all = t.columns.iter().map(|c| c.name.clone()).collect();
-                self.kinds = t.columns.into_iter().map(|c| (c.name.to_ascii_lowercase(), c.kind)).collect();
+                // (The columns a dump has: no hidden row id or key column.)
+                self.all = t.shown().iter().map(|c| c.name.clone()).collect();
+                self.kinds = t.shown().iter().map(|c| (c.name.to_ascii_lowercase(), c.kind.clone())).collect();
             }
             Err(e) => self.broken = Some(format!("table definition not usable: {}", e)),
         }

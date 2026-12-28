@@ -1927,6 +1927,12 @@ impl Conn {
                         }
                     }
                 }
+                // CREATE TABLE ... LIKE shows the other table's columns: SELECT
+                // on it, as MySQL (P233).
+                if let Some(like) = &ct.like {
+                    let (sd, sn) = split(like);
+                    needs.push(("SELECT", sd, Some(sn)));
+                }
                 // A foreign key reads its parent (a refused child row says
                 // whether a parent row exists) and blocks deletes there:
                 // REFERENCES on every parent (review of 322f967).
