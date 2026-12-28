@@ -417,6 +417,38 @@ fn carry_out(w: &Wanted, found: &[Reached], account: Option<(&str, &str)>, tell:
     Ok(())
 }
 
+/// How far this setup is, by the records of its machines.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Far {
+    /// There is something to install.
+    Open,
+    /// The first machine is marked as finished once the cluster runs and has its
+    /// account; it broke off before the last one was.
+    Marks,
+    Finished,
+}
+
+fn far(runs: &[&str]) -> Result<Far, String> {
+    match runs.iter().filter(|r| **r == "finished").count() {
+        0 => Ok(Far::Open),
+        n if n == runs.len() => Ok(Far::Finished),
+        _ if runs.iter().all(|r| matches!(*r, "finished" | "started")) => Ok(Far::Marks),
+        _ => Err("part of this cluster is set up and in use, and a machine of it is empty. Adding or replacing a node is not built yet. Nothing was changed".into()),
+    }
+}
+
+/// Only the marks are missing: nothing is installed or started again.
+fn mark(w: &Wanted, found: &[Reached], tell: Tell) -> Result<(), String> {
+    doing(tell, None, "doing", "this setup broke off at its last step: looking whether the cluster runs");
+    let j = found[w.first()].nadb(true, &format!("wait --config {} --secs 30 --write", CONF), "", SOON).map_err(|e| format!("part of this setup is finished, and its cluster does not run as it should: {}. Nothing was changed", e))?;
+    let left: Vec<&Reached> = found.iter().filter(|r| r.facts.text("run") != "finished").collect();
+    for (r, j) in left.iter().zip(each(&left, |r| r.nadb(true, &format!("install --finish --run {}", w.run), "", SOON))) {
+        j.map_err(|e| format!("node {}: {}", r.id(), e))?;
+    }
+    doing(tell, None, "done", format!("node {} leads; the setup is finished on all machines", j.num("leader").unwrap_or(-1.0)));
+    Ok(())
+}
+
 fn undo(w: &Wanted, found: &[Reached], tell: Tell) -> Result<(), String> {
     // All or none: one that is finished means a cluster that may be in use.
     for (r, j) in found.iter().zip(each(found, |r| r.nadb(true, &format!("uninstall --undo {} --dry-run", w.run), "", SOON))) {
@@ -584,16 +616,16 @@ pub fn run(a: Ask) -> Result<(), String> {
     if l.worst == Light::Red || l.found.len() < w.nodes.len() {
         return Err(format!("what is red stands in the way. Nothing was changed. Put it right and run it again: {}", again));
     }
-    let finished = l.found.iter().filter(|r| r.facts.text("run") == "finished").count();
-    if finished == w.nodes.len() {
+    let far = far(&l.found.iter().map(|r| r.facts.text("run")).collect::<Vec<_>>())?;
+    if far == Far::Marks && !a.check {
+        mark(&w, &l.found, &tell).map_err(|e| format!("{}\nTo go on: {}", e, again))?;
+    }
+    if far != Far::Open {
         tell(event("end", None, obj([("ok", true.into()), ("already", true.into())])));
         if !a.json {
             println!("\nThis cluster is set up already. Its state, on any of its machines: sudo nadb status --config {}", CONF);
         }
         return Ok(());
-    }
-    if finished > 0 && l.found.iter().any(|r| r.facts.text("run") == "none") {
-        return Err("part of this cluster is set up and in use, and a machine of it is empty. Adding or replacing a node is not built yet. Nothing was changed".into());
     }
 
     // The plan, as each machine works it out for itself.
@@ -724,6 +756,29 @@ mod tests {
         assert!(say(&[D, D, D, D], &["a", "b", "c", "d"]).contains("4 nodes stand the loss of 1"));
         assert!(say(&[D, D, D], &["a", "a", "a"]).contains("one and the same machine"));
         assert_eq!([0, -1500, 5000, -400_000].map(|ms| clock_check(ms).light), [Light::Green, Light::Green, Light::Amber, Light::Red]);
+    }
+
+    #[test]
+    fn how_far_it_is() {
+        const F: &str = "finished";
+        const S: &str = "started";
+        for (runs, want) in [
+            ([S, S, S], Far::Open),
+            ([S, "none", "none"], Far::Open),
+            ([F, S, S], Far::Marks),
+            ([S, F, S], Far::Marks),
+            ([S, S, F], Far::Marks),
+            ([F, F, S], Far::Marks),
+            ([F, S, F], Far::Marks),
+            ([S, F, F], Far::Marks),
+            ([F, F, F], Far::Finished),
+        ] {
+            assert_eq!(far(&runs), Ok(want), "{:?}", runs);
+        }
+        // (An empty machine, or one that says nothing.)
+        for runs in [[F, "none", S], [F, F, "none"], [F, F, ""]] {
+            assert!(far(&runs).unwrap_err().contains("not built yet"), "{:?}", runs);
+        }
     }
 
     #[test]
