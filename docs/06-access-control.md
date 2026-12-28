@@ -211,6 +211,26 @@ times round: `OLD NEW`, then `NEW OLD`, then `NEW`. Commands use `NEW` from the
 second round on; consoles log in again after the third.
 Going from no key to a key (or back) needs all nodes stopped at once.
 
+**A running cluster gets its key.** The data stays as it is, and so do
+accounts. Out for as long as one stop and start of all nodes takes (1.3 s with
+three nodes on one machine).
+
+    nadb backup --to DIR                       # with the old binary; keep that binary
+    nadb key new cluster.key                   # keep a copy off the nodes
+    export NADB_KEY_FILE=cluster.key           # and no --insecure-lan in NADB_SERVE_ARGS
+    scripts/hosts-cluster.sh deploy            # binary, console and key; nothing restarts yet
+    scripts/hosts-cluster.sh stop && scripts/hosts-cluster.sh start
+    nadb status                                # all up, one Peacekeeper
+
+Every `nadb` command (backups, checks) needs the key from then on, the console
+asks for a login, and MySQL clients go on as before, with TLS if they ask for
+it. To try the new binary first: `deploy` without the key and with
+`--insecure-lan` in NADB_SERVE_ARGS, and restart one node after the other; old
+and new nodes work together as long as none has a key.
+
+Back: `stop`, `deploy` the old binary with the old script, `start`. The files
+are the same for both; an old binary leaves `users.id` alone.
+
 ### 6.2 Without a key
 
 A node without a key listens on this machine only. If its address in
