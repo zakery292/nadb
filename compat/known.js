@@ -128,7 +128,6 @@ module.exports = [
   { id: 'time-between-no-time', part: 'fixed-times', kind: 'wrong', sql: /WHERE tm BETWEEN ('nope'|s) AND/, reason: 'TIME BETWEEN with a bound that is no time (docs/10)' },
   { id: 'time-in-mixed-list', part: 'fixed-times', kind: 'wrong', sql: /WHERE tm IN \(s,'10:0'\)/, reason: 'TIME IN a list of columns and constants (docs/10)' },
   { id: 'time-union-digits', part: 'fixed-times', kind: 'wrong', sql: /^SELECT tm FROM tmw UNION SELECT t3/, reason: 'UNION of TIME with other fractions of a second (docs/10)' },
-  { id: 'having-without-group', part: 'fixed-times', kind: 'accepted', sql: /HAVING COUNT\(\*\)/, mysql: /^ERR 1140 /, reason: 'a column that is not grouped is not refused (docs/10)' },
   { id: 'if-date-or-text', part: 'dates', kind: 'wrong', sql: /IF\(i > 0, (s, \w+|\w+, s)\)/,
     // (Seen: the same but for digits, or 0 where MySQL says NULL for a text that is no date.)
     when: (d) => every(d, (c) => c.digits || (c.nadb === '0' && c.mysql === null)),
