@@ -25,6 +25,7 @@ mod cluster;
 mod codec;
 mod kv;
 mod server;
+mod direct;
 mod settings;
 mod skip;
 mod top;
@@ -581,6 +582,8 @@ mod wire_tests {
 pub struct SqlConn {
     members: Vec<Member>,
     conn: Option<(TcpStream, BufReader<TcpStream>)>,
+    /// In place of `conn`: the Peacekeeper is this node.
+    here: Option<direct::Direct>,
     /// The transaction statements belong to (`tx:<id>` on each frame).
     pub tx: Option<u64>,
     /// `tx` is not known to have begun: its isolation level goes with each
@@ -632,11 +635,16 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None, key: None }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None, key: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
         let addr = addr.or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
+        self.here = addr.as_deref().filter(|_| self.via.is_some()).and_then(direct::Direct::to);
+        if self.here.is_some() {
+            self.conn = None;
+            return;
+        }
         self.conn = addr.and_then(|a| {
             let s = TcpStream::connect(&a).ok()?;
             s.set_nodelay(true).ok();
@@ -650,6 +658,9 @@ impl SqlConn {
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
         let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
+        if let Some(d) = &mut self.here {
+            return d.ask(&format!("SQL {} {}{}", text.len(), wire_name(db), tx), text, self.client.as_ref());
+        }
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
@@ -702,7 +713,7 @@ impl SqlConn {
 
     /// Forget the connection (after a failure mid-pipeline).
     pub fn reset(&mut self) {
-        self.conn = None;
+        (self.conn, self.here) = (None, None);
     }
 
     /// Run one statement on the Peacekeeper. Retries only when the statement
@@ -722,14 +733,15 @@ impl SqlConn {
     /// statement that is answered without the Peacekeeper.
     pub fn lost_locks(&mut self) -> bool {
         if self.pinned {
-            let gone = self.conn.as_ref().is_none_or(|(s, _)| {
+            let gone = self.here.as_ref().is_some_and(|d| d.lost()) || self.here.is_none() && self.conn.as_ref().is_none_or(|(s, _)| {
                 let _ = s.set_nonblocking(true);
                 let r = s.peek(&mut [0u8]);
                 let _ = s.set_nonblocking(false);
                 !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
             });
             if gone {
-                (self.conn, self.pinned, self.dropped) = (None, false, true);
+                self.reset();
+                (self.pinned, self.dropped) = (false, true);
             }
         }
         self.dropped
@@ -739,6 +751,9 @@ impl SqlConn {
     /// statements.
     pub fn line(&mut self, line: &str) -> String {
         self.ask(|c| {
+            if let Some(d) = &mut c.here {
+                return d.ask(line, "", c.client.as_ref());
+            }
             let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
             w.write_all(format!("{}\n", line).as_bytes())?;
             c.recv()
@@ -751,9 +766,9 @@ impl SqlConn {
             if attempt > 0 && self.key.as_ref().is_some_and(|k| k.1.load(std::sync::atomic::Ordering::Relaxed)) {
                 return format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED);
             }
-            if self.conn.is_none() {
+            if self.conn.is_none() && self.here.is_none() {
                 self.connect(None);
-                if self.conn.is_none() {
+                if self.conn.is_none() && self.here.is_none() {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -761,13 +776,14 @@ impl SqlConn {
             let answer = send(self);
             let lost = answer.as_ref().map_or(true, |r| field(r, "error") == Some("not_leader"));
             if self.pinned && lost {
-                (self.conn, self.pinned, self.dropped) = (None, false, true);
+                self.reset();
+                (self.pinned, self.dropped) = (false, true);
                 return format!("{{\"ok\":false,\"error\":\"locks_lost\",\"detail\":\"{}\"}}", LOCKS_LOST);
             }
             match answer {
                 Ok(r) if field(&r, "error") == Some("not_leader") => {
                     let hint = field(&r, "leader").filter(|l| *l != "null").map(String::from);
-                    self.conn = None;
+                    self.reset();
                     if attempt > 0 {
                         std::thread::sleep(Duration::from_millis(150));
                     }
@@ -776,7 +792,7 @@ impl SqlConn {
                 Ok(r) => return r,
                 Err(_) => {
                     // It may have been received: retrying could apply it twice.
-                    self.conn = None;
+                    self.reset();
                     return "{\"ok\":false,\"error\":\"connection_lost\",\"detail\":\"connection to the Peacekeeper dropped; the statement may or may not have run\"}".into();
                 }
             }
