@@ -524,7 +524,7 @@ struct Joins<'a> {
 /// next table's rows look theirs up by the columns they are joined on (a
 /// hash join) instead of reading the table again for each.
 pub(super) struct Buffer {
-    rows: Vec<Vec<Value>>,
+    rows: Held,
     /// The other side of each `column = value` it is joined on.
     pub probe: Vec<(Expr, Option<(usize, usize)>)>,
     modes: Vec<Option<TextMode>>,
@@ -538,6 +538,56 @@ pub(super) struct Buffer {
 }
 
 const END: u32 = u32::MAX;
+
+/// Rows as values, or once they are many, as they are stored: a value takes
+/// 32 bytes also in the columns that the statement does not read.
+struct Held {
+    plain: Vec<Vec<Value>>,
+    packed: Vec<u8>,
+    /// Where each packed row ends.
+    ends: Vec<usize>,
+    ncols: usize,
+}
+
+impl Held {
+    fn len(&self) -> usize {
+        self.plain.len() + self.ends.len()
+    }
+    /// Gives what the row takes.
+    fn push(&mut self, vals: Vec<Value>) -> usize {
+        if self.ends.is_empty() {
+            let n = row_bytes(&vals);
+            self.plain.push(vals);
+            return n;
+        }
+        let from = self.packed.len();
+        self.packed.extend(crate::value::row_encode(&vals));
+        self.ends.push(self.packed.len());
+        self.packed.len() - from + 8
+    }
+    /// Pack them, those to come too; gives what they take then.
+    fn pack(&mut self) -> usize {
+        for vals in std::mem::take(&mut self.plain) {
+            self.packed.extend(crate::value::row_encode(&vals));
+            self.ends.push(self.packed.len());
+        }
+        self.packed.len() + 8 * self.ends.len()
+    }
+    /// Row `i` into `at`, over the row that is there.
+    fn show<'b>(&'b self, i: usize, at: &mut Option<Cells<'b>>) {
+        if let Some(r) = self.plain.get(i) {
+            *at = Some(Cells::Lent(r));
+            return;
+        }
+        let from = i.checked_sub(1).map_or(0, |i| self.ends[i]);
+        let mut vals = match at.take() {
+            Some(Cells::Own(v)) => v,
+            _ => Vec::new(),
+        };
+        crate::value::row_decode_into(&self.packed[from..self.ends[i]], self.ncols, None, &mut vals).expect("a row packed here");
+        *at = Some(Cells::Own(vals));
+    }
+}
 
 enum Index {
     One(HashMap<JoinKey, (u32, u32)>),
@@ -696,7 +746,8 @@ impl Buffer {
         let charge = Charge::default();
         let by_key = if mine.len() == 1 { Index::One(HashMap::new()) } else { Index::Many(HashMap::new()) };
         let done = step.here.iter().map(|h| own.contains(h)).collect();
-        let mut b = Buffer { rows: Vec::new(), like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
+        let rows = Held { plain: Vec::new(), packed: Vec::new(), ends: Vec::new(), ncols: sources[j].def.columns.len() };
+        let mut b = Buffer { rows, like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
         if explain::on() {
             explain::held(plan);
             return Some(b);
@@ -704,7 +755,8 @@ impl Buffer {
         let (mut pick, tested) = Pick::new(j, own.iter(), sources, ctx);
         pick.most = most.map(AtomicUsize::new);
         let mut row = alone;
-        let mut held = 0;
+        // (What the rows take, and their keys.)
+        let (mut held, mut keys) = (0, 0);
         let mut fits = true;
         scan_rows(&sources[j].def, plan.as_ref(), &pick, rd, &mut |_, vals| {
             row[j] = Some(vals.into());
@@ -738,9 +790,8 @@ impl Buffer {
                 key.push(k);
             }
             let vals = row[j].take().unwrap().into_own();
-            let n = row_bytes(&vals) + if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
-            held += n;
-            if held > limit || b.rows.len() >= END as usize || b._charge.add(n).is_err() || !b.like.iter().all(|k| k.ok()) {
+            let k = if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
+            if b.rows.len() >= END as usize || !b.like.iter().all(|k| k.ok()) {
                 fits = false;
                 return Ok(false);
             }
@@ -756,8 +807,18 @@ impl Buffer {
                 }
             }
             b.next.push(END);
-            b.rows.push(vals);
-            Ok(true)
+            let n = b.rows.push(vals);
+            (held, keys) = (held + n, keys + k);
+            fits = b._charge.add(n + k).is_ok();
+            // (A second of two equal hours is marked by the read only.)
+            if fits && held + keys > if cfg!(test) { 3000 } else { limit / 4 } && !b.rows.plain.is_empty() && pick.seconds.is_empty() {
+                let n = b.rows.pack();
+                b._charge.sub(held);
+                held = n;
+                fits = b._charge.add(n).is_ok();
+            }
+            fits &= held + keys <= if b.rows.plain.is_empty() { limit * 2 } else { limit };
+            Ok(fits)
         })
         .ok()?;
         fits.then_some(b)
@@ -1021,7 +1082,7 @@ impl<'b> Joins<'b> {
         let mut matched = false;
         'rows: while (i as usize) < b.rows.len() {
             ctx.more.go_on()?;
-            row[j] = Some(Cells::Lent(&b.rows[i as usize]));
+            b.rows.show(i as usize, &mut row[j]);
             let this = i;
             i = if all { i + 1 } else { b.next[i as usize] };
             for (c, done) in self.steps[j].checks.iter().zip(&b.done) {
@@ -1561,8 +1622,8 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
         let rows = &held[order.iter().position(|&o| o == x).unwrap() - 1].rows;
         let (mut asked, mut got) = (0, 0);
         let mut row: Row = vec![None; n];
-        for r in rows.iter().step_by(rows.len().div_ceil(16).max(1)) {
-            row[x] = Some(Cells::Lent(r));
+        for r in (0..rows.len()).step_by(rows.len().div_ceil(16).max(1)) {
+            rows.show(r, &mut row[x]);
             asked += 1;
             if let Key::Bytes(k) = f.key(&written[d].def, written, &row, ctx) {
                 let (from, to) = f.range(k);
@@ -1653,8 +1714,9 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let ctx = RefCell::new(ctx.clone());
     work(&mut |each| {
         let ctx = &mut *ctx.borrow_mut();
-        let mut one = |i: usize, r: &[Value]| -> Result<(), String> {
-            let row: Row = vec![Some(Cells::Lent(r)), None];
+        let mut one = |i: usize| -> Result<(), String> {
+            let mut row: Row = vec![None, None];
+            held[0].rows.show(i, &mut row[0]);
             for c in &checks {
                 if !c.passes(&written, &row, ctx)? {
                     return Ok(());
@@ -1662,7 +1724,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
             }
             each(&written, &row, if paired { pair(i as u32, 0).ok_or(GAVE_UP)? } else { 1 << 63 | i as u64 }, ctx)
         };
-        ok.set(held[0].rows.iter().enumerate().filter(|(i, _)| !matched[*i].load(Ordering::Relaxed)).all(|(i, r)| one(i, r).is_ok()));
+        ok.set((0..held[0].rows.len()).filter(|&i| !matched[i].load(Ordering::Relaxed)).all(|i| one(i).is_ok()));
         ok.get()
     });
     ok.get()

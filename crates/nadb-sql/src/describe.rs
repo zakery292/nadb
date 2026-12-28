@@ -181,10 +181,16 @@ fn shown(def: &ColDef, c: Option<&Column>, table: &str) -> Shown {
     Shown { full, short, charset, collation, comment: c.and_then(|c| c.comment.clone()).unwrap_or_default(), default, extra: extra.join(" "), chars, precision }
 }
 
+/// What MySQL calls the primary key of a table that has none: its first
+/// unique key of whole columns that hold no NULL.
+pub fn stand_in(t: &TableDef) -> Option<&IdxDef> {
+    t.indexes.iter().find(|ix| t.hidden_key() && ix.unique && ix.parts.iter().all(|p| p.prefix.is_none() && !t.columns[p.col].nullable && t.key_expr(p.col).is_none()))
+}
+
 /// COLUMN_KEY: PRI, UNI (alone in a unique index), MUL (first in another).
 pub fn key(t: &TableDef, ci: usize) -> &'static str {
     let first = |ix: &&IdxDef| ix.parts.first().is_some_and(|p| p.col == ci);
-    if t.pk.iter().any(|p| p.col == ci) {
+    if t.pk.iter().any(|p| p.col == ci) || stand_in(t).is_some_and(|ix| ix.parts.iter().any(|p| p.col == ci)) {
         "PRI"
     } else if t.indexes.iter().filter(first).any(|ix| ix.unique && ix.parts.len() == 1) {
         "UNI"

@@ -43,6 +43,10 @@ pub fn known_collation(c: &str) -> bool {
 /// The character sets of MySQL 8.0.
 const CHARSETS: &str = " armscii8 ascii big5 binary cp1250 cp1251 cp1256 cp1257 cp850 cp852 cp866 cp932 dec8 eucjpms euckr gb18030 gb2312 gbk geostd8 greek hebrew hp8 keybcs2 koi8r koi8u latin1 latin2 latin5 latin7 macce macroman sjis swe7 tis620 ucs2 ujis utf16 utf16le utf32 utf8 utf8mb3 utf8mb4 ";
 
+pub fn known_charset(c: &str) -> bool {
+    !c.contains(' ') && CHARSETS.contains(&format!(" {} ", c))
+}
+
 /// A character set and a collation as a column or table is given them: do
 /// they exist, and do they belong together (P231)? The collations of the
 /// character sets known_collation does not list go by their name.

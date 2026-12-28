@@ -19,7 +19,8 @@ pub fn notes(toks: &[Token]) -> Warned {
     let table = matches!(first.as_str(), "CREATE" | "ALTER") && word(1) == "TABLE";
     let reads = matches!(first.as_str(), "SELECT" | "WITH" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "DO") || toks.first().is_some_and(|t| matches!(t.tok, Tok::Sym("(")));
     let mut warn = |code: u16, text: String| out.add(Level::Warning, code, text);
-    let mut upsert = false;
+    let zerofill = || format!("The ZEROFILL attribute {} Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.", SOON);
+    let (mut upsert, mut told) = (false, usize::MAX);
     for i in 0..toks.len() {
         let before = if i > 0 { word(i - 1) } else { String::new() };
         let (code, text) = match &toks[i].tok {
@@ -37,9 +38,16 @@ pub fn notes(toks: &[Token]) -> Warned {
                 "FOUND_ROWS" if sym(i + 1, "(") => (1287, format!("FOUND_ROWS() {} Consider using COUNT(*) instead.", SOON)),
                 "BINARY" if reads && !matches!(before.as_str(), "AS" | "USING" | "SET" | "CHARSET") && !matches!(toks.get(i + 1).map(|t| &t.tok), None | Some(Tok::Sym(")" | "," | ";" | "." | "=") | Tok::End)) => (1287, format!("'BINARY expr' {} Please use CAST instead", SOON)),
                 "TINYINT" if table && sym(i + 1, "(") && matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::Num(n)) if n == "1") => continue,
-                "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" if table && sym(i + 1, "(") && num(i + 2) => (1681, format!("Integer display width {}", SOON)),
+                "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" if table && sym(i + 1, "(") && num(i + 2) => {
+                    // (MySQL tells of a ZEROFILL behind it first.)
+                    if let Some(z) = (i + 4..i + 6).find(|&k| word(k) == "ZEROFILL") {
+                        warn(1681, zerofill());
+                        told = z;
+                    }
+                    (1681, format!("Integer display width {}", SOON))
+                }
                 "FLOAT" | "DOUBLE" | "REAL" if table && sym(i + 1, "(") && num(i + 2) && sym(i + 3, ",") => (1681, format!("Specifying number of digits for floating point data types {}", SOON)),
-                "ZEROFILL" if table => (1681, format!("The ZEROFILL attribute {} Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.", SOON)),
+                "ZEROFILL" if table && told != i => (1681, zerofill()),
                 "_UTF8" | "UTF8" if w.starts_with('_') || matches!(before.as_str(), "CHARSET" | "SET" | "NAMES" | "USING") || sym(i.wrapping_sub(1), "=") && matches!(word(i.wrapping_sub(2)).as_str(), "CHARSET" | "SET") => (3719, "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.".into()),
                 "_UTF8MB3" | "UTF8MB3" if w.starts_with('_') || matches!(before.as_str(), "CHARSET" | "SET" | "NAMES" | "USING") || sym(i.wrapping_sub(1), "=") && matches!(word(i.wrapping_sub(2)).as_str(), "CHARSET" | "SET") => (1287, format!("'utf8mb3' {} Please use utf8mb4 instead", SOON)),
                 _ => continue,

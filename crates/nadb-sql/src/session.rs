@@ -20,7 +20,7 @@ pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZE
 /// MySQL's modes in its own order, and whether nadb can be in them. One it
 /// cannot changes how a text is read or a value kept.
 const MODES: &[(&str, bool)] = &[
-    ("REAL_AS_FLOAT", false), ("PIPES_AS_CONCAT", false), ("ANSI_QUOTES", false), ("IGNORE_SPACE", true), ("ONLY_FULL_GROUP_BY", true), ("NO_UNSIGNED_SUBTRACTION", false), ("NO_DIR_IN_CREATE", true), ("ANSI", false),
+    ("REAL_AS_FLOAT", true), ("PIPES_AS_CONCAT", true), ("ANSI_QUOTES", true), ("IGNORE_SPACE", true), ("ONLY_FULL_GROUP_BY", true), ("NO_UNSIGNED_SUBTRACTION", false), ("NO_DIR_IN_CREATE", true), ("ANSI", true),
     ("NO_AUTO_VALUE_ON_ZERO", true), ("NO_BACKSLASH_ESCAPES", false), ("STRICT_TRANS_TABLES", true), ("STRICT_ALL_TABLES", true), ("NO_ZERO_IN_DATE", true), ("NO_ZERO_DATE", true), ("ALLOW_INVALID_DATES", false),
     ("ERROR_FOR_DIVISION_BY_ZERO", true), ("TRADITIONAL", true), ("HIGH_NOT_PRECEDENCE", false), ("NO_ENGINE_SUBSTITUTION", true), ("PAD_CHAR_TO_FULL_LENGTH", false), ("TIME_TRUNCATE_FRACTIONAL", false),
 ];
@@ -35,6 +35,9 @@ pub fn sql_mode(text: &str) -> Result<String, String> {
             return Err(format!("sql_mode {} is not supported yet", MODES[i].0));
         }
         on[i] = true;
+        if MODES[i].0 == "ANSI" {
+            on[..5].fill(true); // (REAL_AS_FLOAT to ONLY_FULL_GROUP_BY)
+        }
         if MODES[i].0 == "TRADITIONAL" {
             for n in ["STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ERROR_FOR_DIVISION_BY_ZERO", "NO_ENGINE_SUBSTITUTION"] {
                 on[MODES.iter().position(|m| m.0 == n).unwrap()] = true;
@@ -153,6 +156,8 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "error_count" => Value::UInt(s.warnings.1),
         "sql_notes" => Value::Int(!s.no_notes as i64),
         "max_error_count" => Value::UInt(s.errors_kept.unwrap_or(crate::warn::SHOWN as u64)),
+        "sql_select_limit" => Value::UInt(s.select_limit.unwrap_or(u64::MAX)),
+        "sql_safe_updates" => Value::Int(s.safe_updates as i64),
         "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
         "max_execution_time" => Value::UInt(s.exec_max),
         "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
@@ -210,7 +215,8 @@ mod tests {
         assert_eq!(sql_mode("traditional").unwrap(), "STRICT_TRANS_TABLES,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,TRADITIONAL,NO_ENGINE_SUBSTITUTION");
         assert_eq!(sql_mode("").unwrap(), "");
         assert!(sql_mode("bogus").unwrap_err().contains("can't be set"));
-        assert!(sql_mode("ANSI_QUOTES").unwrap_err().contains("not supported"));
+        assert!(sql_mode("HIGH_NOT_PRECEDENCE").unwrap_err().contains("not supported"));
+        assert_eq!(sql_mode("ANSI").unwrap(), "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI");
         assert_eq!(mode_bits(DEFAULT_SQL_MODE), 0);
         assert_eq!(mode_bits("NO_AUTO_VALUE_ON_ZERO"), KEEP_ZERO_ID | ZERO_DATE | ZERO_IN_DATE | DIVIDE_BY_ZERO | LOOSE_GROUP_BY);
     }
@@ -223,6 +229,23 @@ mod tests {
         for t in ["", "2:00", "+02:60", "+14:01", "-14:00", "Europe/Paris", "+2", "+002:00"] {
             assert_eq!(time_zone(t), Err(format!("Unknown or incorrect time zone: '{}'", t)));
         }
+    }
+
+    /// Measured on MySQL 8.0.45.
+    #[test]
+    fn safe_updates_want_a_key() {
+        let mut d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, KEY (b))");
+        d.ok("INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)");
+        d.s.safe_updates = true;
+        for sql in ["UPDATE t SET a = 1", "UPDATE t SET a = 1 WHERE a = 2", "DELETE FROM t", "DELETE FROM t WHERE 1 = 1"] {
+            assert_eq!(d.err(sql), crate::query::UNSAFE, "{}", sql);
+        }
+        for sql in ["UPDATE t SET a = 1 WHERE id > 0", "UPDATE t SET a = 3 WHERE b = 2", "UPDATE t SET a = 4 WHERE a = 3 LIMIT 1", "DELETE FROM t WHERE id = 2"] {
+            d.ok(sql);
+        }
+        assert_eq!(d.q("SELECT * FROM t"), "1|1|1");
+        assert_eq!(d.q("SELECT @@sql_safe_updates, @@sql_select_limit"), "1|18446744073709551615");
     }
 
     /// Measured on MySQL 8.0.45.

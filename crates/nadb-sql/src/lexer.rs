@@ -31,8 +31,8 @@ pub struct LexError {
     pub msg: String,
 }
 
-const SYMS: [&str; 30] = [
-    "->>", "<=>", "->", "<>", "!=", ">=", "<=", "||", "&&", "<<", ">>", ":=", "(", ")", ",", ";", ".", "=", ">", "<", "+", "-", "*", "/", "%", "^", "&", "|", "~", "!",
+const SYMS: [&str; 33] = [
+    "->>", "<=>", "->", "<>", "!=", ">=", "<=", "||", "|\u{1}", "&&", "<<", ">>", ":=", "(", ")", ",", ";", ".", "=", ">", "<", "+", "-", "*", "/", "%", "^", "&", "|", "~", "!", "{", "}",
 ];
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
@@ -160,6 +160,17 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
         if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|x| x.is_ascii_digit())) {
+            // 0b101 is 0x05 (0B101 is a name).
+            if c == b'0' && b.get(i + 1) == Some(&b'b') {
+                let n = b[i + 2..].iter().take_while(|c| matches!(c, b'0' | b'1')).count();
+                if n > 0 && !b.get(i + 2 + n).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 0x80..)) {
+                    let bits = format!("{}{}", "0".repeat((8 - n % 8) % 8), &src[i + 2..i + 2 + n]);
+                    let hex: String = bits.as_bytes().chunks(4).map(|c| char::from_digit(c.iter().fold(0, |n, b| n * 2 + u32::from(b - b'0')), 16).unwrap_or('0')).collect();
+                    i += 2 + n;
+                    out.push(Token { tok: Tok::Num(format!("0x{}", hex)), start, end: i });
+                    continue;
+                }
+            }
             if c == b'0' && matches!(b.get(i + 1), Some(b'x') | Some(b'X')) {
                 i += 2;
                 while i < b.len() && b[i].is_ascii_hexdigit() {

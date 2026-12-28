@@ -1226,6 +1226,14 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
     })
 }
 
+/// A text as the double it starts with: '12ab' is 12.
+fn number_in(v: Value) -> Value {
+    match v {
+        Value::Text(_) | Value::Bytes(_) => Value::Float(leading_number(&v.to_text().unwrap_or_default()).as_f64().unwrap_or(0.0)),
+        v => v,
+    }
+}
+
 /// The number a text starts with ("12.5kg" is 12.5, "x" is 0).
 pub(crate) fn leading_number(t: &str) -> Value {
     let t = t.trim_start();
@@ -1446,25 +1454,28 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),
         "abs" => match arg(0) {
-            Value::Int(i) => Value::Int(i.abs()),
+            Value::Int(i) => Value::Int(i.checked_abs().ok_or_else(|| format!("BIGINT value is out of range in 'abs({})'", i))?),
+            v @ (Value::UInt(_) | Value::Null) => v,
             Value::Dec(d, s) => Value::Dec(d.abs(), s),
             Value::Big(n) => Value::Big(Box::new(n.abs())),
-            Value::Null => Value::Null,
-            v => Value::Float(v.as_f64().unwrap_or(0.0).abs()),
+            v => Value::Float(as_float(&v).unwrap_or(0.0).abs()),
         },
-        "floor" | "ceil" | "ceiling" if matches!(arg(0), Value::Dec(..) | Value::Big(_)) => {
-            let n = Num::of(&arg(0)).ok_or("not a number")?;
-            let whole = n.round(0, true).ok_or("not a number")?;
-            let up = name != "floor";
-            let off = if whole.compare(&n).is_eq() || n.negative() == up { None } else { Num::scaled(if up { 1 } else { -1 }, 0) };
-            let v = off.map_or(Some(whole), |o| whole.plus(&o)).ok_or_else(|| format!("DECIMAL value is out of range in '{}({})'", name, n.text()))?.value();
-            match v {
-                Value::Dec(v, _) if i64::try_from(v).is_ok() => Value::Int(v as i64),
-                v => v,
+        // (Of an exact number a whole one, of any other a double.)
+        "floor" | "ceil" | "ceiling" => match number_in(arg(0)) {
+            v @ (Value::Null | Value::Int(_) | Value::UInt(_)) => v,
+            v @ (Value::Dec(..) | Value::Big(_)) => {
+                let n = Num::of(&v).ok_or("not a number")?;
+                let whole = n.round(0, true).ok_or("not a number")?;
+                let up = name != "floor";
+                let off = if whole.compare(&n).is_eq() || n.negative() == up { None } else { Num::scaled(if up { 1 } else { -1 }, 0) };
+                let v = off.map_or(Some(whole), |o| whole.plus(&o)).ok_or_else(|| format!("DECIMAL value is out of range in '{}({})'", name, n.text()))?.value();
+                match v {
+                    Value::Dec(v, _) if i64::try_from(v).is_ok() => Value::Int(v as i64),
+                    v => v,
+                }
             }
-        }
-        "floor" => arg(0).as_f64().map(|f| Value::Int(f.floor() as i64)).unwrap_or(Value::Null),
-        "ceil" | "ceiling" => arg(0).as_f64().map(|f| Value::Int(f.ceil() as i64)).unwrap_or(Value::Null),
+            v => v.as_f64().map_or(Value::Null, |f| Value::Float(if name == "floor" { f.floor() } else { f.ceil() })),
+        },
         "round" => {
             let d = arg(1).as_i128().unwrap_or(0).clamp(-81, 30) as i32;
             if a.len() > 1 && arg(1).is_null() {
@@ -1557,16 +1568,17 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             _ => Value::Null,
         },
         "format" => {
+            let mut way = ('.', Some(','), false);
             if a.len() > 2 {
-                match arg(2).to_text() {
-                    Some(l) if l.eq_ignore_ascii_case("en_US") => {}
-                    None => {}
-                    Some(l) => return Err(format!("FORMAT with locale '{}' is not supported yet (only en_US)", l)),
+                let name = arg(2).to_text();
+                match name.as_deref().and_then(crate::names::locale) {
+                    Some(l) => way = l,
+                    None => ctx.more.warn(1649, format!("Unknown locale: '{}'", name.as_deref().unwrap_or("NULL"))),
                 }
             }
             match (arg(0), arg(1).as_i128()) {
                 (Value::Null, _) | (_, None) => Value::Null,
-                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8)),
+                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8, way)),
             }
         }
         "md5" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::hex(&crate::hashfn::md5(&b)))).unwrap_or(Value::Null),
@@ -1599,6 +1611,26 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured on MySQL 8.0.45.
+    #[test]
+    fn numbers_spelled_in_other_ways() {
+        let d = crate::testkit::Db::new();
+        for (sql, want) in [
+            ("SELECT HEX(1.5), HEX(2.5), HEX(-1.5), HEX(1.4), HEX(1e0), HEX(2.5e0), HEX('1.5'), HEX(-1)", "2|3|FFFFFFFFFFFFFFFE|1|1|2|312E35|FFFFFFFFFFFFFFFF"),
+            ("SELECT FORMAT(1234567.891, 2, 'de_DE'), FORMAT(1234567.891, 2, 'fr_FR'), FORMAT(1234567.891, 2, 'de_CH'), FORMAT(1234567.891, 2, 'en_IN'), FORMAT(1234567.891, 2, 'xx')", "1.234.567,89|1234567,89|1'234'567.89|12,34,567.89|1,234,567.89"),
+            ("SELECT EXTRACT(DAY_MINUTE FROM '2019-07-02 01:02:03'), EXTRACT(DAY_HOUR FROM CAST('2019-07-02 01:02:03' AS DATETIME)), EXTRACT(HOUR_MINUTE FROM '-50:30:00'), EXTRACT(DAY_SECOND FROM CAST('100:01:02' AS TIME))", "20102|1|-5030|1000102"),
+            ("SELECT FLOOR(1.5), CEIL(-1.5), FLOOR(1.5e0), CEIL('1.5x'), FLOOR(X'41'), FLOOR(12345678901234567890.5), CEIL(9223372036854775807.5), FLOOR(NULL), CEIL(-0.5), FLOOR(-0.5)", "1|-1|1|2|65|12345678901234567890|9223372036854775808|NULL|0|-1"),
+            ("SELECT X'41'+0, 0x41*2, 5-0x01, X'05'%3, -X'05'", "65|130|4|2|-5"),
+            ("SELECT JSON_SEARCH('{\"a\":\"x\",\"b\":{\"a\":\"x\",\"c\":[\"x\",{\"a\":\"x\"}]}}', 'all', 'x', NULL, '$**.c', '$**.a')", "[\"$.b.c[0]\", \"$.b.c[1].a\", \"$.a\", \"$.b.a\"]"),
+            ("SELECT JSON_CONTAINS('[1,2]', '[[1,2]]'), JSON_CONTAINS('[[1,2],3]', '[[1]]'), JSON_CONTAINS('[1,[2,[3]]]', '[[3]]'), JSON_CONTAINS('[]', '[[]]'), JSON_CONTAINS('[1]', '[]'), JSON_CONTAINS('[[1],[2]]', '[1,2]')", "0|1|1|0|1|1"),
+            ("SELECT CAST(DATE'2020-01-02' AS SIGNED), CAST(TIME'01:02:03.6' AS SIGNED), CAST(TIMESTAMP'2020-01-02 03:04:05.5' AS UNSIGNED), CAST(DATE'2020-01-02' AS DECIMAL(10,1))", "20200102|10204|20200102030406|20200102.0"),
+            ("SELECT ABS(18446744073709551615), ABS(X'41'), ABS('-3x')", "18446744073709551615|65|3"),
+            ("SELECT ABS(-9223372036854775808)", "ERR BIGINT value is out of range in 'abs(-9223372036854775808)'"),
+        ] {
+            assert_eq!(d.q(sql), want, "{}", sql);
+        }
+    }
 
     #[test]
     fn like_as_a_plain_search_finds_it() {
@@ -1936,8 +1968,8 @@ fn substring_index(t: &str, d: &str, n: i128) -> String {
 }
 
 /// FORMAT(x, d): rounded to d places (half away from zero, as ROUND for
-/// exact numbers), thousands separated by commas.
-fn format_number(x: &Value, d: u8) -> String {
+/// exact numbers), its digits in groups as the locale has them.
+fn format_number(x: &Value, d: u8, (point, between, indian): (char, Option<char>, bool)) -> String {
     let fixed = match exact(x) {
         Some((v, s)) => {
             // More places than the number has: digits appended as text (in
@@ -1966,13 +1998,14 @@ fn format_number(x: &Value, d: u8) -> String {
     let (int, frac) = rest.split_once('.').map(|(i, f)| (i, Some(f))).unwrap_or((rest, None));
     let mut grouped = String::new();
     for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            grouped.push(',');
+        let left = int.len() - i;
+        if i > 0 && (left == 3 || if indian { left > 3 && left % 2 == 1 } else { left % 3 == 0 }) {
+            grouped.extend(between);
         }
         grouped.push(c);
     }
     match frac {
-        Some(f) => format!("{}{}.{}", sign, grouped, f),
+        Some(f) => format!("{}{}{}{}", sign, grouped, point, f),
         None => format!("{}{}", sign, grouped),
     }
 }
