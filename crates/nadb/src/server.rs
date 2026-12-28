@@ -634,10 +634,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Catalog) => {
                 // (What is not applied yet and changes it is waited for.)
                 if !overlay.touches_catalog() {
-                    if catalog.is_none() {
-                        let base = StoreReader { store: &store, at: store.applied() };
-                        catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
-                    }
+                    // (With the accounts of now: a change to them alone leaves
+                    // the catalog in place, and the old rights were published
+                    // as the new ones, until the next change.)
+                    renew(&mut catalog, &mut accounts_changed, &store).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                     publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 }
             }
