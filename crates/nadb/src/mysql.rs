@@ -1465,10 +1465,10 @@ impl Drop for Open {
     }
 }
 
-const FULL: (u16, &str, &str) = (1040, "08004", "Too many connections");
+const FULL: (u16, &str) = (1040, "Too many connections");
 /// (1053 is MySQL's for a server that is going down: a client or a proxy
 /// goes to another one.)
-const ALONE: (u16, &str, &str) = (1053, "08S01", "This node has had no Peacekeeper with a majority for some seconds; try another node");
+const ALONE: (u16, &str) = (1053, "This node has had no Peacekeeper with a majority for some seconds; try another node");
 
 /// When this node last led or heard from the one that does.
 pub static LED: Led = Led(std::sync::atomic::AtomicU64::new(0));
@@ -1492,10 +1492,11 @@ impl Led {
 }
 
 /// An error, sent in place of the greeting.
-fn refuse(mut s: &TcpStream, why: (u16, &str, &str)) {
+fn refuse(mut s: &TcpStream, why: (u16, &str)) {
     let mut p = vec![0xff];
     p.extend_from_slice(&why.0.to_le_bytes());
-    p.extend_from_slice(format!("#{}{}", why.1, why.2).as_bytes());
+    // (No SQL state: before the handshake a client reads it as text.)
+    p.extend_from_slice(why.1.as_bytes());
     let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
     f.push(0);
     f.extend_from_slice(&p);
@@ -2118,7 +2119,7 @@ impl Conn {
         if let Some(p) = Open::take() {
             return Ok(p);
         }
-        self.err(FULL.0, FULL.1, FULL.2);
+        self.err(FULL.0, "08004", FULL.1);
         self.io.flush()?;
         Err(std::io::Error::other("no place"))
     }
