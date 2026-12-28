@@ -100,10 +100,60 @@ pub(crate) fn validate(t: &TableDef, cat: &Catalog) -> Result<(), String> {
 
 /// A row about to be written, generated columns filled in.
 pub(crate) fn check_row(t: &TableDef, vals: &[Value], ctx: &mut Ctx) -> Result<(), String> {
-    if t.checks.is_empty() {
-        return Ok(());
+    if !t.checks.is_empty() {
+        check_some(t, &t.checks.iter().filter(|c| c.enforced).collect::<Vec<_>>(), vals, ctx)?;
     }
-    check_some(t, &t.checks.iter().filter(|c| c.enforced).collect::<Vec<_>>(), vals, ctx)
+    VIEW_CHECKS.with(|v| {
+        let v = v.borrow();
+        let look = |_: Option<&str>, n: &str| t.column(n).map(|i| vals[i].clone());
+        for c in v.iter().filter(|c| c.table == t.name) {
+            let (e, modes) = c.ready.as_ref().map_err(|e| e.clone())?;
+            let before = std::mem::replace(&mut ctx.modes, modes.clone());
+            let r = crate::eval::eval(e, &look, ctx);
+            ctx.modes = before;
+            // (A row the view would not show fails, NULL too.)
+            if crate::eval::truth(&r?) != Some(true) {
+                return Err(format!("CHECK OPTION failed '{}'", c.view));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A row written through a view WITH CHECK OPTION must meet its WHERE.
+struct ViewCheck {
+    table: String,
+    view: String,
+    ready: Result<(Expr, Modes), String>,
+}
+
+thread_local!(static VIEW_CHECKS: std::cell::RefCell<Vec<ViewCheck>> = const { std::cell::RefCell::new(Vec::new()) });
+
+/// Run `f` (a write through a view) with the checks of its rows on: each
+/// (table, view, condition over the table's columns).
+pub(crate) fn with_view_checks<T>(cat: &crate::catalog::Catalog, list: Vec<crate::views::ViewCheck>, f: impl FnOnce() -> T) -> T {
+    if list.is_empty() {
+        return f();
+    }
+    let ready: Vec<ViewCheck> = list
+        .into_iter()
+        .map(|(table, view, e)| {
+            let ready = match cat.get(&table) {
+                Some(t) => crate::query::for_check(&e, t),
+                None => Err(format!("table {} does not exist", table)),
+            };
+            ViewCheck { table, view, ready }
+        })
+        .collect();
+    struct Restore(Vec<ViewCheck>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let old = std::mem::take(&mut self.0);
+            VIEW_CHECKS.with(|v| *v.borrow_mut() = old);
+        }
+    }
+    let _restore = Restore(VIEW_CHECKS.with(|v| std::mem::replace(&mut *v.borrow_mut(), ready)));
+    f()
 }
 
 pub(crate) fn check_some(t: &TableDef, checks: &[&CheckDef], vals: &[Value], ctx: &mut Ctx) -> Result<(), String> {
@@ -127,7 +177,7 @@ fn violated(name: &str) -> String {
 /// Is this the error of a row that fails a constraint? (INSERT IGNORE
 /// leaves such a row out.)
 pub(crate) fn is_violation(e: &str) -> bool {
-    e.starts_with("Check constraint '") && e.ends_with("' is violated.")
+    (e.starts_with("Check constraint '") && e.ends_with("' is violated.")) || e.starts_with("CHECK OPTION failed '")
 }
 
 /// Functions a constraint cannot call (MySQL's list: what they give is not

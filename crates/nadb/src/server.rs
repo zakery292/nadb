@@ -2965,14 +2965,14 @@ fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<S
     if list.is_empty() || *right == needs_digest(&list) {
         return None;
     }
-    let rows: Vec<String> = list.iter().map(|n| format!("[\"{}\",{},\"{}\"]", esc(&n.view), n.account.as_ref().map_or("null".into(), |a| format!("\"{}\"", esc(a))), esc(&n.table))).collect();
+    let rows: Vec<String> = list.iter().map(|n| format!("[\"{}\",{},\"{}\",\"{}\"]", esc(&n.view), n.account.as_ref().map_or("null".into(), |a| format!("\"{}\"", esc(a))), esc(&n.table), esc(&n.privilege))).collect();
     Some(format!("{{\"ok\":false,\"error\":\"views\",\"needs\":[{}]}}", rows.join(",")))
 }
 
 pub(crate) fn needs_digest(list: &[nadb_sql::views::Need]) -> String {
     let mut b = Vec::new();
     for n in list {
-        for p in [Some(&n.view), n.account.as_ref(), Some(&n.table)] {
+        for p in [Some(&n.view), n.account.as_ref(), Some(&n.table), Some(&n.privilege)] {
             b.extend_from_slice(&p.map_or(u32::MAX, |p| p.len() as u32).to_be_bytes());
             b.extend_from_slice(p.map_or("", |p| p.as_str()).as_bytes());
         }
@@ -3396,7 +3396,7 @@ impl Tx {
         // Any view changed: which views a statement read is not recorded,
         // so every one counts (review of d6aa829: CREATE OR REPLACE VIEW
         // between two reads of it in one transaction went unseen).
-        let view = |v: &nadb_sql::views::View| (v.definer.clone(), v.invoker, v.text.clone(), v.named);
+        let view = |v: &nadb_sql::views::View| (v.definer.clone(), v.invoker, v.text.clone(), v.named, v.check, v.algorithm);
         if was.views.len() != now.views.len() || was.views.iter().any(|(n, v)| now.views.get(n).is_none_or(|w| view(w) != view(v))) {
             return true;
         }

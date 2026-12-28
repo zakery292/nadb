@@ -411,6 +411,14 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
 }
 
 fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+    // Through a view: into its table, the rows checked (CHECK OPTION).
+    let ins_view_name = ins.table.clone();
+    if let Some((ins, checks)) = crate::views::insert_through(ins, cat, s)? {
+        let view = qualify(s, &ins_view_name);
+        // (A column of the table the view has not, with no default: 1423.)
+        return crate::checks::with_view_checks(cat, checks, || insert_rows_inner(&ins, rows, cat, rd, ctx, s, batch))
+            .map_err(|e| if e.starts_with("Field '") && e.ends_with("' doesn't have a default value") { format!("Field of view '{}' underlying table doesn't have a default value", view) } else { e });
+    }
     let name = qualify(s, &ins.table);
     if cat.views.contains_key(&name) {
         return Err(format!("The target table {} of the INSERT is not insertable-into", name.rsplit('.').next().unwrap_or(&name)));
@@ -2631,5 +2639,56 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         // With checks off it is taken, as MySQL.
         let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
         run_as(&db, "ALTER TABLE fp CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", &off).unwrap();
+    }
+
+    /// M5.3: a view of one table (or for UPDATE a join) is written through,
+    /// WITH CHECK OPTION keeps the rows within its WHERE, as MySQL.
+    #[test]
+    fn views_are_written_through() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY, n INT, s VARCHAR(9) DEFAULT 'd', k INT)").unwrap();
+        run(&db, "INSERT INTO b VALUES (1, 1, 'a', 1), (2, 2, 'b', 1), (3, 30, 'c', 2)").unwrap();
+        run(&db, "CREATE VIEW v1 AS SELECT id, n, s AS label FROM b WHERE k = 1").unwrap();
+        run(&db, "UPDATE v1 SET label = 'A', n = n + 10").unwrap();
+        assert_eq!(r("SELECT id, n, s FROM b ORDER BY id"), vec!["1,11,A", "2,12,A", "3,30,c"]);
+        run(&db, "DELETE FROM v1 WHERE id = 2").unwrap();
+        run(&db, "INSERT INTO v1 (id, n, label) VALUES (5, 7, 'x')").unwrap();
+        assert_eq!(r("SELECT id, n, s, k FROM b ORDER BY id"), vec!["1,11,A,1", "3,30,c,2", "5,7,x,NULL"]);
+        // Expressions and aggregates.
+        run(&db, "CREATE VIEW v2 AS SELECT id, n * 2 AS dbl FROM b").unwrap();
+        assert_eq!(run(&db, "UPDATE v2 SET dbl = 1").unwrap_err(), "Column 'dbl' is not updatable");
+        assert_eq!(run(&db, "INSERT INTO v2 (id) VALUES (9)").unwrap_err(), "The target table v2 of the INSERT is not insertable-into");
+        run(&db, "CREATE VIEW v3 AS SELECT k, COUNT(*) c FROM b GROUP BY k").unwrap();
+        assert_eq!(run(&db, "DELETE FROM v3").unwrap_err(), "The target table v3 of the DELETE is not updatable");
+        assert_eq!(run(&db, "CREATE VIEW v4 AS SELECT k, COUNT(*) c FROM b GROUP BY k WITH CHECK OPTION").unwrap_err(), "CHECK OPTION on non-updatable view 'app.v4'");
+        // CHECK OPTION: LOCAL checks the view's own WHERE, CASCADED all.
+        run(&db, "CREATE VIEW w1 AS SELECT id, n FROM b WHERE n < 100").unwrap();
+        run(&db, "CREATE VIEW w2 AS SELECT id, n FROM w1 WHERE n > 0 WITH LOCAL CHECK OPTION").unwrap();
+        run(&db, "CREATE VIEW w3 AS SELECT id, n FROM w1 WHERE n > 0 WITH CASCADED CHECK OPTION").unwrap();
+        run(&db, "INSERT INTO w2 VALUES (10, 500)").unwrap();
+        assert_eq!(run(&db, "INSERT INTO w2 VALUES (11, -1)").unwrap_err(), "CHECK OPTION failed 'app.w2'");
+        assert_eq!(run(&db, "INSERT INTO w3 VALUES (12, 500)").unwrap_err(), "CHECK OPTION failed 'app.w3'");
+        assert_eq!(run(&db, "UPDATE w3 SET n = 0 WHERE id = 1").unwrap_err(), "CHECK OPTION failed 'app.w3'");
+        assert_eq!(r("SELECT TABLE_NAME, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_NAME IN ('v3', 'w2', 'w3') ORDER BY 1"), vec!["v3,NONE,NO", "w2,LOCAL,YES", "w3,CASCADED,YES"]);
+        // Joins: one table per UPDATE; never DELETE.
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY, bid INT, t VARCHAR(5))").unwrap();
+        run(&db, "INSERT INTO c VALUES (1, 1, 'one')").unwrap();
+        run(&db, "CREATE VIEW vj AS SELECT b.id, b.n, c.t FROM b JOIN c ON c.bid = b.id").unwrap();
+        run(&db, "UPDATE vj SET t = 'ONE' WHERE id = 1").unwrap();
+        assert_eq!(r("SELECT t FROM c"), vec!["ONE"]);
+        assert_eq!(run(&db, "UPDATE vj SET t = 'x', n = 0").unwrap_err(), "Can not modify more than one base table through a join view 'app.vj'");
+        assert_eq!(run(&db, "DELETE FROM vj").unwrap_err(), "Can not delete from join view 'app.vj'");
+        // A view next to a table of its table's name.
+        run(&db, "CREATE TABLE o (id INT PRIMARY KEY, x INT)").unwrap();
+        run(&db, "INSERT INTO o VALUES (1, 99)").unwrap();
+        run(&db, "UPDATE o AS b JOIN w1 ON w1.id = b.id SET w1.n = b.x").unwrap();
+        assert_eq!(r("SELECT n FROM b WHERE id = 1"), vec!["99"]);
+        // A write through a view takes its right on what is under it, for
+        // the definer: w2 (over w1 over b) is UPDATE on w1 and on b.
+        let cat = Catalog::load(&db).unwrap();
+        let st = crate::parse_script("UPDATE w2 SET n = 1").unwrap().remove(0).stmt;
+        let needs: Vec<String> = crate::views::write_needs(&st, &cat, &Session { database: "app".into(), ..Default::default() }).into_iter().map(|n| format!("{} {} {}", n.view, n.table, n.privilege)).collect();
+        assert_eq!(needs, ["app.w2 app.w1 UPDATE", "app.w1 app.b UPDATE"]);
     }
 }
