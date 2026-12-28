@@ -66,11 +66,17 @@ pub(crate) fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), Str
 /// values are UTF-8 inside nadb whatever the set, as MySQL's utf8mb4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Charset {
-    /// utf8mb4, utf16, utf32, and the sets nadb does not know the table of.
+    /// utf8mb4, and the sets nadb does not know the table of.
     #[default]
     Full,
-    /// utf8mb3 and ucs2: the Basic Multilingual Plane (no emoji).
+    /// utf8mb3: the Basic Multilingual Plane (no emoji).
     Mb3,
+    /// The sets of 2 and 4 bytes, as MySQL writes them to binary (P244):
+    /// ucs2 (the Basic Multilingual Plane), utf16, utf16le, utf32.
+    Ucs2,
+    Utf16,
+    Utf16le,
+    Utf32,
     /// MySQL's latin1, which is Windows-1252 (with its five holes as C1).
     Latin1,
     Ascii,
@@ -81,28 +87,33 @@ impl Charset {
         match name.to_ascii_lowercase().as_str() {
             "ascii" => Charset::Ascii,
             "latin1" => Charset::Latin1,
-            "utf8" | "utf8mb3" | "ucs2" => Charset::Mb3,
+            "utf8" | "utf8mb3" => Charset::Mb3,
+            "ucs2" => Charset::Ucs2,
+            "utf16" => Charset::Utf16,
+            "utf16le" => Charset::Utf16le,
+            "utf32" => Charset::Utf32,
             _ => Charset::Full,
         }
     }
     pub fn holds(self, c: char) -> bool {
         let u = c as u32;
         match self {
-            Charset::Full => true,
-            Charset::Mb3 => u <= 0xFFFF,
+            Charset::Full | Charset::Utf16 | Charset::Utf16le | Charset::Utf32 => true,
+            Charset::Mb3 | Charset::Ucs2 => u <= 0xFFFF,
             Charset::Ascii => u < 0x80,
             Charset::Latin1 => u < 0x80 || (0xA0..=0xFF).contains(&u) || CP1252.contains(&c) || matches!(u, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D),
         }
     }
     /// The first character (its byte position) the set cannot hold.
     pub fn first_bad(self, t: &str) -> Option<usize> {
-        if self == Charset::Full || (t.is_ascii() && self != Charset::Full) {
+        if self.holds('\u{10FFFF}') || t.is_ascii() {
             return None;
         }
         t.char_indices().find(|(_, c)| !self.holds(*c)).map(|(i, _)| i)
     }
-    /// The bytes of `t` in this set (latin1: one a character), for a
-    /// conversion to binary; None: as they are (UTF-8).
+    /// The bytes of `t` in this set (latin1: one a character; utf16 and
+    /// ucs2 big-endian, as MySQL), for a conversion to binary; None: as
+    /// they are (UTF-8).
     pub fn encode(self, t: &str) -> Option<Vec<u8>> {
         match self {
             Charset::Latin1 => Some(
@@ -113,6 +124,9 @@ impl Charset {
                     })
                     .collect(),
             ),
+            Charset::Ucs2 | Charset::Utf16 => Some(t.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+            Charset::Utf16le => Some(t.encode_utf16().flat_map(u16::to_le_bytes).collect()),
+            Charset::Utf32 => Some(t.chars().flat_map(|c| (c as u32).to_be_bytes()).collect()),
             _ => None,
         }
     }

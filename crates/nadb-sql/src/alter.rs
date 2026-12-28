@@ -991,6 +991,9 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
                 v.coerce(&c.kind).map_err(|e| {
                     if e.starts_with("Incorrect string value") {
                         crate::value::column_error(&c.name, e, row + 1)
+                    } else if matches!(c.kind, Kind::Bytes { .. }) && matches!(old.columns[i].kind, Kind::Text { .. }) && e.contains("is longer than") {
+                        // (Text into fewer bytes, as CHAR(3) utf16 into BINARY(3).)
+                        format!("Data too long for column '{}' at row {}", c.name, row + 1)
                     } else {
                         format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e)
                     }
