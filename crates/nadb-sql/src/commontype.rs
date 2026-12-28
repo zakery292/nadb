@@ -67,6 +67,18 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
         // COALESCE(k / 3, 1) * 3 is 1.00000000.
         Expr::Binary(o, a, b) if matches!(o.as_str(), "/" | "*" | "+" | "-" | "%" | "div") => Expr::Binary(o.clone(), Box::new(taken(on(a))), Box::new(taken(on(b)))),
         Expr::Func(n, a) if matches!(n.as_str(), "sum" | "avg") && a.len() == 1 => Expr::Func(n.clone(), vec![taken(on(&a[0]))]),
+        // Numbers and texts together are a text too: MySQL's
+        // HOUR(COALESCE(20270107, 'x')) reads '20270107' (838, out of
+        // range), where the number alone gives NULL.
+        Expr::Func(n, a) if matches!(n.as_str(), "hour" | "minute" | "second" | "microsecond" | "time" | "time_to_sec")
+            && matches!(a.first(), Some(Expr::Func(f, c)) if (f == "coalesce" || f == "ifnull")
+                && c.iter().any(|x| number(x))
+                && c.iter().any(|x| crate::query::is_text(x, sources) && date_kind(x, sources).is_none())) =>
+        {
+            let Expr::Func(f, c) = &a[0] else { unreachable!() };
+            let first = Expr::Func(f.clone(), c.iter().map(|x| if number(x) { Expr::Cast { e: bx(x), ty: "char".into() } } else { on(x) }).collect());
+            Expr::Func(n.clone(), std::iter::once(first).chain(a[1..].iter().map(on)).collect())
+        }
         // Numbers and dates together: texts.
         Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull" | "if") && {
             let a = &a[usize::from(n == "if").min(a.len())..];

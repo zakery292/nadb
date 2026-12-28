@@ -1544,7 +1544,7 @@ fn or_text(e: &Expr, sources: &Sources) -> bool {
 }
 
 /// Is it certainly a text (or a date, which is shown as one)?
-fn is_text(e: &Expr, sources: &Sources) -> bool {
+pub(crate) fn is_text(e: &Expr, sources: &Sources) -> bool {
     match e {
         Expr::Lit(Lit::Str(_)) => true,
         Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { .. } | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. })),
