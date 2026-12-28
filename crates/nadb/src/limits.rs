@@ -59,6 +59,13 @@ pub fn unproven() -> usize {
     (files().max(1024) as usize / 16).clamp(8, share(space(), 8 << 20, 8, 256))
 }
 
+/// Connections to the MySQL port that have not logged in yet, beside `most`
+/// that have: as many, if there are files (and address space) for them.
+pub fn unanswered(most: usize) -> usize {
+    let n = most.min(files().max(1024) as usize / 8);
+    if space().is_some() { (n / 2).max(1) } else { n }
+}
+
 /// What must stay free beside a new thread's stack: its signal stack, the
 /// allocator's next piece, and room for the threads already at work.
 fn spare(space: u64, stack: usize) -> u64 {

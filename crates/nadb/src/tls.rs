@@ -70,6 +70,10 @@ const MOST: usize = 64 << 10;
 impl Stream {
     /// For timeouts, addresses and closing; never to read or write.
     pub fn sock(&self) -> &TcpStream {
+        self.tcp()
+    }
+
+    pub fn tcp(&self) -> &Arc<TcpStream> {
         match self {
             Stream::Plain(s) => s,
             Stream::Tls(t) => &t.sock,
@@ -292,12 +296,12 @@ impl Drop for Tls {
     }
 }
 
-/// The handshake, all of it by `until`. `had`: what was already read of it.
-fn shake(mut s: Connection, sock: Arc<TcpStream>, had: &[u8], until: Instant) -> io::Result<Stream> {
+/// The handshake, all of it by `until`.
+fn shake(mut s: Connection, sock: Arc<TcpStream>, until: Instant) -> io::Result<Stream> {
     s.set_buffer_limit(None); // (`send` never hands it more than MOST)
     let plain = Stream::Plain(sock.clone());
     let mut t = Timed { s: &plain, until };
-    let mut raw = Raw { b: had.to_vec(), at: 0 };
+    let mut raw = Raw { b: Vec::new(), at: 0 };
     let mut out = Vec::new();
     loop {
         seal(&mut s, &mut out)?;
@@ -326,8 +330,8 @@ fn shake(mut s: Connection, sock: Arc<TcpStream>, had: &[u8], until: Instant) ->
 /// First byte of a TLS connection (a handshake record).
 pub const HELLO: u8 = 0x16;
 
-pub fn accept(cfg: &Arc<ServerConfig>, sock: Arc<TcpStream>, had: &[u8], until: Instant) -> io::Result<Stream> {
-    shake(ServerConnection::new(cfg.clone()).map_err(io::Error::other)?.into(), sock, had, until)
+pub fn accept(cfg: &Arc<ServerConfig>, sock: Arc<TcpStream>, until: Instant) -> io::Result<Stream> {
+    shake(ServerConnection::new(cfg.clone()).map_err(io::Error::other)?.into(), sock, until)
 }
 
 /// Call a node. `addr` only finds the session of the last call to it, which
@@ -337,7 +341,7 @@ pub fn call(sock: Arc<TcpStream>, addr: &str, until: Instant) -> io::Result<Stre
     let cfg = CFG.get_or_init(|| Arc::new(node_client()));
     let name: String = addr.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(50).collect();
     let name = ServerName::try_from(format!("n{}n", name)).map_err(io::Error::other)?;
-    shake(ClientConnection::new(cfg.clone(), name).map_err(io::Error::other)?.into(), sock, &[], until)
+    shake(ClientConnection::new(cfg.clone(), name).map_err(io::Error::other)?.into(), sock, until)
 }
 
 // ---------- settings ----------
@@ -543,7 +547,7 @@ pub mod tests {
     /// (caller, node)
     pub fn meet() -> (Stream, Stream) {
         let (a, b) = pair();
-        let t = std::thread::spawn(move || accept(&nodes_server().unwrap(), b, &[], soon()).unwrap());
+        let t = std::thread::spawn(move || accept(&nodes_server().unwrap(), b, soon()).unwrap());
         let a = call(a, "192.0.2.1:7200", soon()).unwrap();
         let b = t.join().unwrap();
         for s in [&a, &b] {

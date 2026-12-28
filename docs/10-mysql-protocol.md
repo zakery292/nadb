@@ -189,7 +189,8 @@ part is stored and shown but not matched against the client address yet
 
 | Limit | Value | Over it |
 |---|---|---|
-| MySQL connections per node | 1000 (MySQL's max_connections) | 1040 Too many connections |
+| MySQL connections per node | 1000 (MySQL's max_connections), counted from when a client has sent its login | 1040 Too many connections |
+| Connections that have not sent a login (the greeting unanswered, TLS not finished) | 1000 more per node (fewer when files or address space are short), 10 s each | the oldest of the address that has most of them is closed |
 | Client-port connections per node | 4000 (each MySQL connection also holds one) | `busy` |
 | Prepared statements per connection | 1024 (max_prepared_stmt_count) | 1461 |
 | Prepared statement text per connection | 64 MiB | 1153 |

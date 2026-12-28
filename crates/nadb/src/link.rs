@@ -438,7 +438,7 @@ fn let_in(sock: &Arc<TcpStream>, role: Role) -> io::Result<(Stream, NodeId)> {
             let _ = plain.write_all(say.as_bytes());
             return Err(refused(if first == MAGIC[0] { "it calls without TLS (--tls off there?)" } else { "no cluster key" }));
         }
-        s = tls::accept(&t.nodes, sock.clone(), &[], until)?;
+        s = tls::accept(&t.nodes, sock.clone(), until)?;
     }
     let channel = s.channel()?;
     let from = answer(&mut Timed { s: &s, until }, keys(), role, ME.load(Ordering::Relaxed), &channel)?;

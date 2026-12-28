@@ -67,7 +67,7 @@ fn secured(sock: Arc<std::net::TcpStream>) -> std::io::Result<Stream> {
     let until = Instant::now() + Duration::from_secs(10);
     let s = Stream::Plain(sock.clone());
     match tls::server() {
-        Some(t) if (Timed { s: &s, until }).first()? == tls::HELLO => tls::accept(&t.others, sock, &[], until),
+        Some(t) if (Timed { s: &s, until }).first()? == tls::HELLO => tls::accept(&t.others, sock, until),
         _ => Ok(s),
     }
 }

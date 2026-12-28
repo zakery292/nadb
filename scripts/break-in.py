@@ -5,7 +5,7 @@
 
 Starts its own three nodes on 127.0.0.1 with a cluster key: wrong, replayed
 and reflected handshakes (without TLS, to see what is said), then with TLS:
-somebody on the path, hundreds of half-open connections under load, forged and
+somebody on the path, hundreds of half-open connections on every port under load, forged and
 outdated tokens, accounts without grants, a change of keys without a stop, a
 killed Peacekeeper. Needs the mysql client and openssl.
 NADB_BIN: the binary; DRILL_PORT: first of the ports it uses (default 18150);
@@ -287,7 +287,7 @@ refused("one with another's key", "", "--key-file", A, "--tls-cert", f"{DIR}/own
 os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key")
 kill(1); TLS = "on"; start(1, [A]); up(A)
 
-step("600 half-open connections on each port of the Peacekeeper, for 12 s, under load")
+step("600 half-open connections on each of the four ports of the Peacekeeper, for 12 s, under load")
 lead, term = state(A)
 load = subprocess.Popen([BIN, "bench", "--n", "1000000", "--conc", "4"], env=env | {"NADB_KEY_FILE": A}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 held, until = [], time.time() + 12
@@ -297,9 +297,9 @@ def flood(port, first):
             try:
                 s = conn(port); s.sendall(first); held.append(s)
             except OSError: pass
-        while len(held) > 1800: held.pop(0).close()
+        while len(held) > 2400: held.pop(0).close()
         time.sleep(0.2)
-ts = [threading.Thread(target=flood, args=a) for a in ((PEER[lead], b"\x16\x03\x01\x02"), (CLIENT[lead], b""), (HTTP[lead], b"GET /api/status HT"))]
+ts = [threading.Thread(target=flood, args=a) for a in ((MYSQL[lead], b""), (PEER[lead], b"\x16\x03\x01\x02"), (CLIENT[lead], b""), (HTTP[lead], b"GET /api/status HT"))]
 [t.start() for t in ts]
 def fds(): return len(os.listdir(f"/proc/{procs[lead].pid}/fd")), int(re.search(r"Threads:\s+(\d+)", open(f"/proc/{procs[lead].pid}/status").read())[1]), int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{procs[lead].pid}/status").read())[1]) >> 10
 lat, bad, most = [], 0, (0, 0, 0)
@@ -309,10 +309,35 @@ while time.time() < until:
     most = tuple(map(max, most, fds())); time.sleep(0.05)
 [t.join() for t in ts]; load.kill(); load.wait()
 ok("honest commands and MySQL logins got through", bad <= len(lat) // 20 and len(lat) > 10, f"{len(lat)} rounds, {bad} failed; a put with its handshakes: median {statistics.median(lat):.0f} ms, worst {max(lat):.0f} ms")
-ok("the node held a bounded number", most[0] < 1100, f"at most {most[0]} files, {most[1]} threads, {most[2]} MiB")
+ok("the node held a bounded number", most[0] < 2200, f"at most {most[0]} files, {most[1]} threads, {most[2]} MiB")
 ok("the same Peacekeeper and term", state(A) == (lead, term), f"{(lead, term)}")
 for s in held: s.close()
 s = conn(CLIENT[lead]); s.sendall(b"\x16\x03\x01"); t = time.time(); take(s, 1); ok("one that says nothing more is dropped", time.time() - t < 7, f"{time.time() - t:.1f} s")
+
+step("the 1,000 places of the MySQL port")
+def silent(port): return conn(port)
+def half_tls(port): s = conn(port); s.sendall(ask + b"\x16\x03\x01\x02"); return s
+def half_login(port):  # an answer for another way to log in: asked for the right one, he says nothing
+    s = conn(port); s.sendall(packet(1, struct.pack("<IIB23x", 0x0200 | 0x8000 | 0x80000, 1 << 24, 45) + b"root\0" + b"\x20" + bytes(32) + b"caching_sha2_password\0")); return s
+for what, how in (("say nothing", silent), ("stop in the middle of TLS", half_tls), ("stop in the middle of the login", half_login)):
+    held, n, bad, until = [], 0, 0, time.time() + 11
+    def more():
+        while time.time() < until:
+            while len(held) > 1500: held.pop(0).close()
+            try: held.append(how(MYSQL[lead]))
+            except OSError: pass
+            time.sleep(0.002)
+    ts = [threading.Thread(target=more) for _ in range(4)]; [t.start() for t in ts]; time.sleep(4)
+    while time.time() < until: n += 1; bad += not sql("SELECT 1", password="root-pw", node=lead)[0]
+    [t.join() for t in ts]
+    ok(f"1,100 and more connections that {what}: others log in", len(held) > 1100 and bad <= n // 20 and n > 5, f"{len(held)} open, {n} logins, {bad} failed")
+    for s in held: s.close()
+s = conn(MYSQL[lead]); s.recv(500); t = time.time(); gone = False
+while not gone and time.time() - t < 30:
+    try: s.sendall(b"\1"); time.sleep(0.5); s.setblocking(False); gone = s.recv(1) == b""
+    except BlockingIOError: s.setblocking(True)
+    except OSError: gone = True
+ok("one that sends a byte now and then is dropped", time.time() - t < 12, f"{time.time() - t:.1f} s")
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
