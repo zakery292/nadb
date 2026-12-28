@@ -1,7 +1,7 @@
 //! nadb — Not Another Database (experimental).
 //!
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
-//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run]   this machine as node N: a systemd service (docs/13-setup.md)
+//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
@@ -20,6 +20,8 @@
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
 //!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
+//!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
+//!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
 //!   nadb version
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
@@ -42,6 +44,7 @@
 mod cluster;
 mod conf;
 mod codec;
+mod json;
 mod kv;
 mod link;
 mod links;
@@ -53,6 +56,7 @@ mod ansi;
 mod settings;
 mod skip;
 mod top;
+mod reach;
 mod trial;
 mod restore;
 mod http;
@@ -126,14 +130,16 @@ fn real_main() {
     if let Some(i) = args.iter().position(|a| a == "--page").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
         args.insert(i + 1, "0".into());
     }
-    // (`install` reads the file itself, for the service.)
-    if args.first().is_none_or(|a| a != "install") {
+    // (Those read the file themselves.)
+    if args.first().is_none_or(|a| !matches!(a.as_str(), "install" | "account")) {
         conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
     }
+    // (`uninstall --undo NAME`.)
+    let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--port", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -144,8 +150,11 @@ fn real_main() {
             Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
-            Some("install") => &["--id", "--config", "--key-file", "--dry-run"],
-            Some("uninstall") => &["--data", "--dry-run"],
+            Some("install") => &["--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
+            Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
+            Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
+            Some("account") => &["--config", "--user", "--password-stdin", "--json"],
+            Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
             Some("serve") => &["--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
@@ -162,7 +171,7 @@ fn real_main() {
                 die(&format!("{} does not take {} (it takes: {})", args[0], a, cmd_takes.join(" ")));
             }
             if a.starts_with("--") {
-                if VALUED.contains(&a) {
+                if valued(a) {
                     if args.get(i + 1).is_none_or(|v| v.starts_with("--")) {
                         die(&format!("{} needs a value", a));
                     }
@@ -185,7 +194,7 @@ fn real_main() {
                 continue;
             }
             if a.starts_with("--") {
-                skip = VALUED.contains(&a.as_str());
+                skip = valued(a);
                 continue;
             }
             out.push(a);
@@ -239,6 +248,29 @@ fn real_main() {
             }
             trial::run(trial::Ask { dir: get("--dir"), port: get("--port"), stop: flag("--stop") }).unwrap_or_else(|e| die(&e));
         }
+        Some("reach") => {
+            let id = get("--id").and_then(|n| n.parse().ok()).unwrap_or_else(|| die("reach needs --id N"));
+            let run = get("--run").unwrap_or_default();
+            let spec = get("--cluster").unwrap_or_else(|| die("reach needs --config FILE"));
+            let c = cluster::parse(&spec).unwrap_or_else(|e| die(&e));
+            let me = c.iter().find(|m| m.id == id).unwrap_or_else(|| die("no such node"));
+            say(if flag("--listen") { reach::listen(me, &run) } else { Ok(reach::look(&c, id, &run)) }, flag("--json"));
+        }
+        Some("wait") => {
+            let secs = get("--secs").map_or(60, |n| n.parse().unwrap_or_else(|_| die("--secs takes a number")));
+            say(reach::wait(&cluster(), secs, flag("--write")), flag("--json"));
+        }
+        Some("account") => {
+            if positional.iter().map(|p| p.as_str()).collect::<Vec<_>>() != ["new"] || !flag("--password-stdin") {
+                die("usage: nadb account new --user NAME --password-stdin --config FILE (the password on stdin, never on the command line)");
+            }
+            let file = get("--config").unwrap_or_else(|| die("account needs --config FILE"));
+            let settings = conf::read(&file).unwrap_or_else(|e| die(&e));
+            let mysql = settings.iter().find(|s| s.0 == "mysql").map(|s| s.1.as_str());
+            let mut password = String::new();
+            std::io::stdin().read_line(&mut password).unwrap_or_else(|e| die(&e.to_string()));
+            say(reach::account(mysql, &get("--user").unwrap_or_else(|| "root".into()), password.trim_end_matches(['\r', '\n'])), flag("--json"));
+        }
         Some(cmd @ ("install" | "uninstall")) => {
             if let Some(p) = positional.first() {
                 die(&format!("{} does not take '{}'", cmd, p));
@@ -246,8 +278,12 @@ fn real_main() {
             if args.iter().filter(|a| *a == "--key-file").count() > 1 {
                 die("--key-file given twice");
             }
-            let done = if cmd == "install" { install::install(get("--id"), get("--config"), get("--key-file"), flag("--dry-run")) } else { install::uninstall(flag("--data"), flag("--dry-run")) };
-            done.unwrap_or_else(|e| die(&e));
+            let done = if cmd == "install" {
+                install::install(&install::Ask { id: get("--id"), file: get("--config"), key_file: get("--key-file"), key_stdin: flag("--key-stdin"), dry: flag("--dry-run"), check: flag("--check"), run: get("--run"), finish: flag("--finish") })
+            } else {
+                install::uninstall(flag("--data"), get("--undo").as_deref(), flag("--dry-run"), flag("--yes"))
+            };
+            say(done, flag("--json"));
         }
         Some("version" | "--version") => println!("nadb {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH),
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
@@ -343,6 +379,19 @@ fn real_main() {
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             std::process::exit(2);
         }
+    }
+}
+
+/// What a command of a setup has to say, for a person or a program.
+fn say(done: Result<install::Said, String>, json: bool) {
+    match done {
+        Ok((_, j)) if json => println!("{}", j),
+        Ok((text, _)) => print!("{}", text),
+        Err(e) if json => {
+            println!("{}", json::obj([("ok", false.into()), ("error", e.into())]));
+            std::process::exit(1)
+        }
+        Err(e) => die(&e),
     }
 }
 

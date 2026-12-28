@@ -45,6 +45,10 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
             nodes.push((id.into(), spec));
             continue;
         }
+        // (How nadb setup gets to that machine.)
+        if name.strip_prefix("ssh.").is_some_and(|id| id.parse::<u32>().is_ok()) {
+            continue;
+        }
         if !VALUED.contains(&name) && !FLAGS.contains(&name) {
             return Err(err(format!("unknown setting '{}' (known: node.N {} {})", name, VALUED.join(" "), FLAGS.join(" "))));
         }
@@ -67,6 +71,20 @@ pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
         let spec = nodes.into_iter().map(|n| n.1).collect::<Vec<_>>().join(",");
         crate::cluster::parse(&spec)?;
         out.push(("cluster".into(), spec));
+    }
+    Ok(out)
+}
+
+/// The `ssh.N = user@host` lines, for nadb setup: node and machine.
+pub fn machines(text: &str) -> Result<Vec<(u32, String)>, String> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for l in text.lines() {
+        let Some((name, value)) = plain(l).split_once('=') else { continue };
+        let Some(id) = name.trim().strip_prefix("ssh.").and_then(|i| i.parse().ok()) else { continue };
+        if out.iter().any(|o| o.0 == id) {
+            return Err(format!("ssh.{} is there twice", id));
+        }
+        out.push((id, value.trim().trim_matches('"').to_string()));
     }
     Ok(out)
 }
@@ -148,6 +166,10 @@ mod tests {
         assert_eq!((get("dir"), get("key-file"), get("mysql")), (vec!["/srv/a # b"], vec!["/k/new", "/k/old"], vec!["0.0.0.0:3306"]));
         assert_eq!(parse("cluster = 0=D@h:1:2").unwrap(), [("cluster".to_string(), "0=D@h:1:2".to_string())]);
         assert!(parse("").unwrap().is_empty());
+        let t = "ssh.0 = root@db1 # first\nid = 1\nssh.2 = \"ssh://a@b:22\"";
+        assert_eq!(parse(t).unwrap().len(), 1);
+        assert_eq!(machines(t).unwrap(), [(0, "root@db1".to_string()), (2, "ssh://a@b:22".to_string())]);
+        assert!(machines("ssh.0 = a\nssh.0 = b").is_err() && parse("ssh.x = a").is_err());
     }
 
     #[test]

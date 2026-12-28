@@ -116,10 +116,20 @@ pub fn key_text(path: &str) -> Result<String, String> {
     if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
         return Err(err("others than its owner may use this file: chmod 600 it (and make a new key if it was ever readable to others)"));
     }
+    key_from(f).map_err(|e| err(&e))
+}
+
+/// The same from what is open already (`--key-stdin`).
+pub fn key_from(f: impl Read) -> Result<String, String> {
     let mut text = String::new();
-    f.take(4096).read_to_string(&mut text).map_err(|_| err("not text (a key is written in hex or base64)"))?;
-    decode_key(text.trim()).map_err(err)?;
+    f.take(4096).read_to_string(&mut text).map_err(|_| "not text (a key is written in hex or base64)")?;
+    decode_key(text.trim())?;
     Ok(text.trim().into())
+}
+
+/// A new key as it is written, for a cluster that is being made.
+pub fn fresh_key() -> io::Result<String> {
+    random::<32>().map(|b| crate::server::hex(&b))
 }
 
 fn decode_key(t: &str) -> Result<Vec<u8>, &'static str> {
@@ -140,7 +150,7 @@ pub fn new_key(path: &str) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
     let mut f = how.open(path)?;
-    writeln!(f, "{}", crate::server::hex(&random::<32>()?))?;
+    writeln!(f, "{}", fresh_key()?)?;
     f.sync_all()
 }
 

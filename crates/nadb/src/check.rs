@@ -294,6 +294,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 impl Client {
     /// As root, with `password` (None: there are no accounts yet).
     fn connect(port: u16, password: Option<&str>) -> std::io::Result<Client> {
+        Client::connect_as("root", port, password)
+    }
+
+    fn connect_as(user: &str, port: u16, password: Option<&str>) -> std::io::Result<Client> {
         let io = TcpStream::connect(("127.0.0.1", port))?;
         io.set_nodelay(true)?;
         io.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -308,7 +312,8 @@ impl Client {
         p.extend_from_slice(&(64u32 << 20).to_le_bytes());
         p.push(255);
         p.extend_from_slice(&[0; 23]);
-        p.extend_from_slice(b"root\0");
+        p.extend_from_slice(user.as_bytes());
+        p.push(0);
         let answer = password.map_or(Vec::new(), |w| crate::auth::scramble_response(&salt, w));
         p.push(answer.len() as u8);
         p.extend_from_slice(&answer);
@@ -454,10 +459,21 @@ impl Scratch {
 /// The first account (root) ends that everybody on this machine may log in.
 /// Is it there, and did `then` run as it? (If not: ask again.)
 pub fn first_account(port: u16, password: &str, then: &str) -> bool {
-    let first = format!("CREATE USER IF NOT EXISTS root IDENTIFIED BY '{}'", password);
-    let _ = Client::connect(port, None).map(|mut c| c.ask(3, first.as_bytes(), Duration::from_secs(5)));
-    let mine = Client::connect(port, Some(password)).map(|mut c| c.ask(3, then.as_bytes(), Duration::from_secs(5)));
-    matches!(mine, Ok(Ok(Answer::Fine)))
+    named_account(port, "root", password, then).is_ok_and(|a| a.1)
+}
+
+/// The same for any name. Whether it was made now, and whether `then` ran;
+/// or why there is no telling. Never an account over one that is there.
+pub fn named_account(port: u16, user: &str, password: &str, then: &str) -> Result<(bool, bool), String> {
+    let text = |t: &str| t.replace('\\', "\\\\").replace('\'', "''");
+    let first = format!("CREATE USER '{}' IDENTIFIED BY '{}'", text(user), text(password));
+    // (Without accounts everybody on this machine is let in; with one nobody without it.)
+    let made = Client::connect(port, None).and_then(|mut c| c.ask(3, first.as_bytes(), Duration::from_secs(10)));
+    let mut c = Client::connect_as(user, port, Some(password)).map_err(|e| match &made {
+        Ok(Answer::Error(_, why)) => why.clone(),
+        _ => e.to_string(),
+    })?;
+    Ok((matches!(made, Ok(Answer::Fine)), matches!(c.ask(3, then.as_bytes(), Duration::from_secs(5)), Ok(Answer::Fine))))
 }
 
 impl Drop for Scratch {

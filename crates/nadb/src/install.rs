@@ -2,6 +2,10 @@
 //! this machine. What is to be done is worked out first, as a list of steps;
 //! --dry-run prints that list, and without it the same list is carried out.
 //! So it can be repeated: a step whose result is there already says so.
+//!
+//! With `--run NAME` (nadb setup) what it makes is written down first, in
+//! `/etc/nadb/run-NAME`, and `nadb uninstall --undo NAME` removes that and
+//! nothing else. `--json`: one line, for a program that reads it.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -11,6 +15,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::cluster::Member;
+use crate::json::{obj, J};
 
 const UNIT: &str = include_str!("../../../packaging/nadb.service");
 const UNIT_AT: &str = "/etc/systemd/system/nadb.service";
@@ -50,6 +55,8 @@ enum Step {
     Remove(String),
     /// A folder with all in it.
     RemoveAll(String),
+    /// All in it, but not the folder: it was there before.
+    Empty(String),
     /// If it is empty by then.
     RemoveFolder(String),
 }
@@ -63,6 +70,31 @@ fn run_step(c: &str) -> Step {
 struct Machine {
     root: PathBuf,
     real: bool,
+    /// Write down what is made, under this name.
+    run: Option<String>,
+}
+
+/// What a run has made here.
+#[derive(Debug, PartialEq)]
+enum Run {
+    None,
+    Started,
+    /// The cluster is in use: no more undoing.
+    Finished,
+}
+
+fn record(run: &str) -> String {
+    format!("{}/run-{}", ETC, run)
+}
+
+/// (It is part of a file's name.)
+fn good_run(run: &str) -> Result<(), String> {
+    let ok = !run.is_empty() && run.len() <= 40 && run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ok { Ok(()) } else { Err("--run and --undo take a name of letters, digits and -".into()) }
+}
+
+fn here(run: Option<String>) -> Machine {
+    Machine { root: "/".into(), real: true, run }
 }
 
 impl Machine {
@@ -95,8 +127,53 @@ impl Machine {
         }
     }
 
+    fn run(&self, run: &str) -> Run {
+        match self.read(&record(run)) {
+            None => Run::None,
+            Some(t) if t.lines().any(|l| l == "finished") => Run::Finished,
+            Some(_) => Run::Started,
+        }
+    }
+
+    /// Add a line to the record of this run, on the disk before what it says
+    /// is done: a run that is broken off can be undone too.
+    fn note(&self, line: &str) -> Result<(), String> {
+        let Some(run) = &self.run else { return Ok(()) };
+        let at = record(run);
+        let err = |e: std::io::Error| format!("{}: {}", at, e);
+        let new = !self.at(ETC).exists();
+        if new {
+            std::fs::create_dir_all(self.at(ETC)).and_then(|_| std::fs::set_permissions(self.at(ETC), std::fs::Permissions::from_mode(0o750))).map_err(err)?;
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.at(&at)).map_err(err)?;
+        if new {
+            writeln!(f, "folder {}", ETC).map_err(err)?;
+        }
+        // (Once: after a second start it would say that it was there before.)
+        let what = |l: &str| l.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        if !self.read(&at).is_some_and(|t| t.lines().any(|l| what(l) == what(line))) {
+            writeln!(f, "{}", line).map_err(err)?;
+        }
+        f.sync_all().map_err(err)
+    }
+
+    /// The line for what this step is about to make.
+    fn makes(&self, s: &Step) -> Option<String> {
+        let new = |at: &str| !self.at(at).exists();
+        match s {
+            Step::Folder { at, owner: Owner::Nadb, .. } => Some(format!("data {} {}", at, if new(at) { "new" } else { "there" })),
+            Step::File { at, .. } if new(at) => Some(format!("made {}", at)),
+            Step::Run(c) if c[0] == "useradd" => Some("user".into()),
+            Step::Run(c) if c[1] == "enable" => Some("service".into()),
+            _ => None,
+        }
+    }
+
     fn carry_out(&self, steps: &[Step]) -> Result<(), String> {
         for s in steps {
+            if let Some(l) = self.makes(s) {
+                self.note(&l)?;
+            }
             self.step(s).map_err(|e| format!("{}. What was done before this stays; the same command goes on from there", e))?;
         }
         Ok(())
@@ -148,6 +225,15 @@ impl Machine {
                 // (A disk mounted there: empty is all it can be.)
                 if r.is_err() && std::fs::read_dir(self.at(at)).is_ok_and(|mut l| l.next().is_none()) { Ok(()) } else { r.map_err(|e| err(at, e)) }
             }
+            Step::Empty(at) => {
+                for f in std::fs::read_dir(self.at(at)).map_err(|e| err(at, e))?.flatten() {
+                    if f.file_name() != "lost+found" {
+                        let p = f.path();
+                        gone(if f.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }).map_err(|e| err(at, e))?;
+                    }
+                }
+                Ok(())
+            }
             Step::RemoveFolder(at) => {
                 let _ = std::fs::remove_dir(self.at(at));
                 Ok(())
@@ -195,10 +281,36 @@ fn told(steps: &[Step]) -> String {
             Step::Run(c) => writeln!(o, "command  {}", c.join(" ")),
             Step::Remove(at) => writeln!(o, "remove   {}", at),
             Step::RemoveAll(at) => writeln!(o, "remove   {} and ALL in it", at),
+            Step::Empty(at) => writeln!(o, "remove   ALL in {}", at),
             Step::RemoveFolder(at) => writeln!(o, "remove   {} if it is empty", at),
         };
     }
     o
+}
+
+fn json_of(s: &Step) -> J {
+    let whose = |w: Owner| J::from(match w {
+        Owner::Root => "root",
+        Owner::Group => "root:nadb",
+        Owner::Nadb => "nadb",
+    });
+    let one = |what: &str, at: &str| obj([("do", what.into()), ("at", at.into())]);
+    match s {
+        Step::Folder { at, mode, owner } => obj([("do", "folder".into()), ("at", at.as_str().into()), ("mode", format!("{:o}", mode).into()), ("owner", whose(*owner))]),
+        Step::File { at, mode, owner, what, there } => {
+            let (kind, text) = match what {
+                What::Text(t) => ("text", Some(t.as_str())),
+                What::Key(_) => ("key", None),
+                What::Program(_) => ("program", None),
+            };
+            obj([("do", "file".into()), ("at", at.as_str().into()), ("mode", format!("{:o}", mode).into()), ("owner", whose(*owner)), ("kind", kind.into()), ("text", text.into()), ("there", (*there).into())])
+        }
+        Step::Run(c) => obj([("do", "command".into()), ("command", c.join(" ").into())]),
+        Step::Remove(at) => one("remove", at),
+        Step::RemoveAll(at) => one("remove-all", at),
+        Step::Empty(at) => one("empty", at),
+        Step::RemoveFolder(at) => one("remove-if-empty", at),
+    }
 }
 
 /// Where the service cannot look: ProtectHome and PrivateTmp hide them.
@@ -226,7 +338,8 @@ fn node_conf(text: &str, id: &str, dir: &str) -> String {
     let mut o = format!("{}\nid = {}\ndir = {}\nkey-file = {}\n{}\n", HEAD, id, dir, KEY, REST);
     for l in text.lines().filter(|l| *l != HEAD && *l != REST) {
         let name = crate::conf::plain(l).split('=').next().unwrap_or("").trim();
-        if !matches!(name, "id" | "dir" | "key-file") {
+        // (Nor how somebody logs in to the machines.)
+        if !matches!(name, "id" | "dir" | "key-file") && !name.starts_with("ssh.") {
             o += l;
             o.push('\n');
         }
@@ -253,8 +366,17 @@ impl Plan {
     }
 }
 
+/// Where the cluster key comes from.
+enum KeyFrom<'a> {
+    /// The file that is named, or the one in the settings.
+    File(Option<&'a str>),
+    Given(String),
+    /// Not known yet, for a look and a plan.
+    Later,
+}
+
 /// What makes this machine node `id`. Nothing is changed here.
-fn plan(m: &Machine, id: Option<&str>, file: &str, key_file: Option<&str>, program: &Path) -> Result<Plan, String> {
+fn plan(m: &Machine, id: Option<&str>, file: &str, key: KeyFrom, program: &Path) -> Result<Plan, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("--config {}: {}", file, e))?;
     let settings = crate::conf::parse(&text).map_err(|e| format!("{}: {}", file, e))?;
     let get = |n: &str| settings.iter().find(|s| s.0 == n).map(|s| s.1.as_str());
@@ -292,16 +414,25 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key_file: Option<&str>, progr
     };
     values().map_err(|e| format!("{}: {}. Nothing was changed", file, e.trim_start_matches("--")))?;
 
-    let keys: Vec<&str> = match key_file {
-        Some(k) => vec![k],
-        None => settings.iter().filter(|s| s.0 == "key-file").map(|s| s.1.as_str()).collect(),
+    let named: Vec<&str> = settings.iter().filter(|s| s.0 == "key-file").map(|s| s.1.as_str()).collect();
+    let key = match key {
+        KeyFrom::Given(k) => Some(k),
+        KeyFrom::Later => None,
+        KeyFrom::File(f) => Some(match f.map_or(named, |f| vec![f])[..] {
+            [k] => crate::link::key_text(k)?,
+            [] => return Err("a cluster key is needed: make one with nadb key new cluster.key, bring the same file to every machine and give --key-file cluster.key".into()),
+            _ => return Err("one cluster key, not two: keys are changed after the installation (docs/06-access-control.md, section 6.1)".into()),
+        }),
     };
-    let key = match keys[..] {
-        [k] => crate::link::key_text(k)?,
-        [] => return Err("a cluster key is needed: make one with nadb key new cluster.key, bring the same file to every machine and give --key-file cluster.key".into()),
-        _ => return Err("one cluster key, not two: keys are changed after the installation (docs/06-access-control.md, section 6.1)".into()),
-    } + "\n";
+    let key = key.map(|k| k + "\n");
 
+    if let Some(run) = &m.run {
+        match m.run(run) {
+            Run::None if m.at(CONF).exists() || m.at(UNIT_AT).exists() => return Err("there is a node on this machine that this setup did not make. Nothing was changed".into()),
+            Run::Finished => return Err("this setup is finished, and its cluster in use. Nothing was changed".into()),
+            _ => {}
+        }
+    }
     let had = m.node();
     match &had {
         Some((was, d)) if was == id && d == dir => {}
@@ -311,7 +442,7 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key_file: Option<&str>, progr
         _ if m.used(dir)? => return Err(format!("{} is not empty, and no nadb was installed there. Nothing was changed. Name another folder (dir = ... in {}) or move away what is there", dir, file)),
         _ => {}
     }
-    if m.read(KEY).is_some_and(|old| old != key) && m.used(dir)? {
+    if key.is_some() && m.read(KEY).is_some_and(|old| Some(old) != key) && m.used(dir)? {
         return Err(format!("this node has another cluster key ({}). Nothing was changed. How to change the key: docs/06-access-control.md, section 6.1", KEY));
     }
     if m.read(UNIT_AT).is_some_and(|u| !u.starts_with(OURS)) {
@@ -336,7 +467,7 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key_file: Option<&str>, progr
     let program_file = (!packaged).then(|| file(PROGRAM, 0o755, Owner::Root, What::Program(program.into())));
     let rest = [
         file(CONF, 0o640, Owner::Group, What::Text(node_conf(&text, id, dir))),
-        file(KEY, 0o600, Owner::Nadb, What::Key(key)),
+        file(KEY, 0o600, Owner::Nadb, What::Key(key.unwrap_or_default())),
     ];
     let unit = file(UNIT_AT, 0o644, Owner::Root, What::Text(unit(if packaged { PACKAGED } else { PROGRAM }, dir)));
     steps.extend(program_file);
@@ -362,40 +493,223 @@ fn able(what: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn install(id: Option<String>, file: Option<String>, key_file: Option<String>, dry: bool) -> Result<(), String> {
-    let file = file.ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run] (the file: docs/13-setup.md)")?;
-    if !dry {
+#[derive(Default)]
+pub struct Ask {
+    pub id: Option<String>,
+    pub file: Option<String>,
+    pub key_file: Option<String>,
+    pub key_stdin: bool,
+    pub dry: bool,
+    /// Only look at the machine (`--check`).
+    pub check: bool,
+    pub run: Option<String>,
+    /// The run is over: its cluster is in use.
+    pub finish: bool,
+}
+
+/// What to say, and the same for a program.
+pub type Said = (String, J);
+
+pub fn install(ask: &Ask) -> Result<Said, String> {
+    if let Some(r) = &ask.run {
+        good_run(r)?;
+    }
+    let m = here(ask.run.clone());
+    if ask.finish {
+        able("install")?;
+        if m.run(ask.run.as_deref().ok_or("--finish needs --run NAME")?) == Run::None {
+            return Err("there is no such run here".into());
+        }
+        m.note("finished")?;
+        return Ok((String::new(), obj([("ok", true.into())])));
+    }
+    let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
+    if ask.check {
+        return Ok(look(&m, ask, file));
+    }
+    if !ask.dry {
         able("install")?;
     }
-    let program = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
-    let p = plan(&Machine { root: "/".into(), real: true }, id.as_deref(), &file, key_file.as_deref(), &program)?;
-    if !p.again {
-        for (what, at) in ports(&p) {
-            // (An address that is not here is told below.)
-            if std::net::TcpListener::bind(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
-                return Err(format!("{} is in use on this machine: choose another for {} in {}, or stop what uses it. Nothing was changed", at, what, file));
-            }
+    let key = match (ask.key_stdin, ask.dry) {
+        (false, _) => KeyFrom::File(ask.key_file.as_deref()),
+        (true, true) => KeyFrom::Later,
+        (true, false) => KeyFrom::Given(crate::link::key_from(std::io::stdin().lock()).map_err(|e| format!("--key-stdin: {}", e))?),
+    };
+    let p = plan(&m, ask.id.as_deref(), file, key, &program()?)?;
+    if let Some(at) = busy(&p).filter(|_| !p.again) {
+        return Err(format!("{} is in use on this machine: choose another for {} in {}, or stop what uses it. Nothing was changed", at.1, at.0, file));
+    }
+    let far = far(&p.me);
+    let mut out = String::new();
+    if far {
+        let _ = writeln!(out, "Note: {} is no address of this machine as far as it knows. Right behind address translation; otherwise look at --id.\n", p.me.host);
+    }
+    let node = |more: Vec<(String, J)>| J::Obj([("ok", true.into()), ("id", (p.me.id as u64).into()), ("kind", kind(&p.me).into())].into_iter().map(|(n, v): (&str, J)| (n.to_string(), v)).chain(more).collect());
+    if ask.dry {
+        let _ = write!(out, "Node {} ({}) of {}. This would be done; nothing was changed:\n\n{}", p.me.id, kind(&p.me), p.members.len(), told(&p.steps));
+        return Ok((out, node(vec![("steps".into(), p.steps.iter().map(json_of).collect::<Vec<_>>().into())])));
+    }
+    m.carry_out(&p.steps)?;
+    let role = answers(&p)?;
+    let _ = writeln!(out, "Node {} ({}) runs as the service nadb and starts with the machine. It is: {}.", p.me.id, kind(&p.me), role);
+    if ask.run.is_none() {
+        let up = p.members.iter().filter(|m| crate::request(&m.client_addr(), "STATUS").is_ok()).count();
+        let _ = writeln!(out, "{} of {} nodes answer{}.", up, p.members.len(), if up * 2 > p.members.len() { "" } else { ": a cluster works once more than half do. Install the others with the same file and key" });
+        let _ = writeln!(out, "\n  Log       journalctl -u nadb\n  Status    sudo nadb status --config {}", CONF);
+        let _ = match p.get("mysql").and_then(|a| a.rsplit(':').next()) {
+            Some(port) => writeln!(out, "  MySQL     mysql -h 127.0.0.1 -P {} -u root\n\nA new cluster has no accounts and lets in only who is on a node itself. So first, there:\n  CREATE USER 'root'@'%' IDENTIFIED BY '...';", port),
+            None => writeln!(out, "\nThere is no mysql = ... in the settings: programs cannot connect to this node."),
+        };
+    }
+    Ok((out, node(vec![("role".into(), role.into())])))
+}
+
+fn program() -> Result<PathBuf, String> {
+    std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())
+}
+
+/// Is the node's address none of this machine's?
+fn far(me: &Member) -> bool {
+    std::net::TcpListener::bind(format!("{}:0", me.host)).is_err()
+}
+
+/// The first of its ports that somebody else uses.
+fn busy(p: &Plan) -> Option<(&'static str, String)> {
+    // (An address that is not here is told apart from this.)
+    ports(p).into_iter().find(|(_, at)| std::net::TcpListener::bind(at).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse))
+}
+
+// ---------- a look at the machine ----------
+
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+pub enum Light {
+    Green,
+    Amber,
+    Red,
+}
+
+impl Light {
+    pub fn word(self) -> &'static str {
+        match self {
+            Light::Green => "green",
+            Light::Amber => "amber",
+            Light::Red => "red",
         }
     }
-    if std::net::TcpListener::bind(format!("{}:0", p.me.host)).is_err() {
-        eprintln!("nadb: note: {} is no address of this machine as far as it knows. Right behind address translation; otherwise look at --id", p.me.host);
+    pub fn of(word: &str) -> Light {
+        match word {
+            "green" => Light::Green,
+            "amber" => Light::Amber,
+            _ => Light::Red,
+        }
     }
-    if dry {
-        print!("Node {} ({}) of {}. This would be done; nothing was changed:\n\n{}", p.me.id, kind(&p.me), p.members.len(), told(&p.steps));
-        return Ok(());
+}
+
+/// What was looked at, how it is, and what to do about it.
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub what: String,
+    pub light: Light,
+    pub said: String,
+    pub fix: String,
+}
+
+impl Check {
+    pub fn new(what: &str, light: Light, said: impl Into<String>, fix: impl Into<String>) -> Check {
+        Check { what: what.into(), light, said: said.into(), fix: fix.into() }
     }
-    Machine { root: "/".into(), real: true }.carry_out(&p.steps)?;
-    let role = answers(&p)?;
-    println!("Node {} ({}) runs as the service nadb and starts with the machine. It is: {}.", p.me.id, kind(&p.me), role);
-    let up = p.members.iter().filter(|m| crate::request(&m.client_addr(), "STATUS").is_ok()).count();
-    println!("{} of {} nodes answer{}.", up, p.members.len(), if up * 2 > p.members.len() { "" } else { ": a cluster works once more than half do. Install the others with the same file and key" });
-    println!("\n  Log       journalctl -u nadb\n  Status    sudo nadb status --config {}", CONF);
-    if let Some(port) = p.get("mysql").and_then(|a| a.rsplit(':').next()) {
-        println!("  MySQL     mysql -h 127.0.0.1 -P {} -u root\n\nA new cluster has no accounts and lets in only who is on a node itself. So first, there:\n  CREATE USER 'root'@'%' IDENTIFIED BY '...';", port);
+    pub fn json(&self) -> J {
+        obj([("what", self.what.as_str().into()), ("light", self.light.word().into()), ("said", self.said.as_str().into()), ("fix", self.fix.as_str().into())])
+    }
+    pub fn read(j: &J) -> Check {
+        Check::new(j.text("what"), Light::of(j.text("light")), j.text("said"), j.text("fix"))
+    }
+    pub fn line(&self) -> String {
+        format!("{:<5}  {:<9} {}{}", self.light.word(), self.what, self.said, if self.fix.is_empty() { String::new() } else { format!("\n                 -> {}", self.fix) })
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+fn disk_check(free: u64, data: bool) -> Check {
+    let said = format!("{:.1} GiB free for the data", free as f64 / GIB as f64);
+    let (least, good) = if data { (GIB, 10 * GIB) } else { (GIB / 4, GIB) };
+    match free {
+        f if f < least => Check::new("disk", Light::Red, said, "make room, or choose a folder on a larger disk (dir = ...)"),
+        f if f < good => Check::new("disk", Light::Amber, said, "enough to begin; with a nearly full disk a node takes no more rows"),
+        _ => Check::new("disk", Light::Green, said, ""),
+    }
+}
+
+fn memory_check(have: u64, data: bool) -> Check {
+    let said = format!("{:.1} GiB of memory", have as f64 / GIB as f64);
+    if have < if data { GIB } else { GIB / 4 } {
+        Check::new("memory", Light::Amber, said, "enough to try; a data node does better with 2 GiB or more")
     } else {
-        println!("\nThere is no mysql = ... in the settings: programs cannot connect to this node.");
+        Check::new("memory", Light::Green, said, "")
     }
-    Ok(())
+}
+
+/// `--check`: nothing is changed, and nothing but root's rights is needed.
+fn look(m: &Machine, ask: &Ask, file: &str) -> Said {
+    use Light::*;
+    let mut c = Vec::new();
+    match able("install") {
+        Ok(()) => c.push(Check::new("system", Green, "Linux with systemd, as root", "")),
+        Err(e) => c.push(Check::new("system", Red, e, "")),
+    }
+    let run = ask.run.as_deref().map_or(Run::None, |r| m.run(r));
+    let there = m.at(CONF).exists() || m.at(UNIT_AT).exists();
+    c.push(match (&run, m.node()) {
+        (Run::Finished, _) => Check::new("node", Green, "this setup is finished here", ""),
+        (Run::Started, _) => Check::new("node", Green, "begun by this setup before; it goes on", ""),
+        (Run::None, Some((id, dir))) => Check::new("node", if ask.run.is_some() { Red } else { Green }, format!("node {} is on this machine, with its data in {}", id, dir), if ask.run.is_some() { "it is left alone: take another machine, or remove that node there yourself (nadb uninstall)" } else { "" }),
+        (Run::None, None) if there => Check::new("node", Red, format!("something of nadb is here ({} or {}), and it is not whole", CONF, UNIT_AT), "look at it and remove it yourself"),
+        _ => Check::new("node", Green, "no nadb on it yet", ""),
+    });
+    let p = if run == Run::Finished { None } else { Some(program().and_then(|x| plan(m, ask.id.as_deref(), file, KeyFrom::Later, &x))) };
+    let mut data = true;
+    match &p {
+        Some(Err(e)) if c[1].light != Red => c.push(Check::new("settings", Red, e.as_str(), "")),
+        Some(Ok(p)) => {
+            data = p.me.kind == nadb_core::NodeKind::Data;
+            if run == Run::None {
+                c.push(match busy(p) {
+                    Some((what, at)) => Check::new("ports", Red, format!("{} is in use", at), format!("choose another for {}, or stop what uses it", what)),
+                    None => Check::new("ports", Green, format!("{} are free", ports(p).iter().filter_map(|p| p.1.rsplit(':').next()).collect::<Vec<_>>().join(", ")), ""),
+                });
+            }
+            if far(&p.me) {
+                c.push(Check::new("address", Amber, format!("{} is no address of this machine as far as it knows", p.me.host), "right behind address translation; otherwise it is the wrong one"));
+            }
+            if run == Run::None && m.at(PROGRAM).exists() && program().is_ok_and(|p| p != Path::new(PROGRAM)) {
+                c.push(Check::new("program", Amber, format!("{} is there and is replaced", PROGRAM), ""));
+            }
+            // Of the folder, or the nearest above it that is there.
+            let dir = p.steps.iter().find_map(|s| if let Step::Folder { at, owner: Owner::Nadb, .. } = s { Some(PathBuf::from(at)) } else { None });
+            let free = dir.and_then(|d| d.ancestors().find(|a| m.at(&a.to_string_lossy()).exists()).and_then(crate::room::room));
+            c.push(free.map_or_else(|| Check::new("disk", Amber, "how much is free cannot be seen", ""), |f| disk_check(f.0, data)));
+        }
+        _ => {}
+    }
+    if let Some(have) = crate::limits::memory() {
+        c.push(memory_check(have as u64, data));
+    }
+    let worst = c.iter().map(|c| c.light).fold(Green, |a, b| if b > a { b } else { a });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let id = |f: &str| J::from(std::fs::read_to_string(f).ok().map(|t| t.trim().to_string()));
+    let j = obj([
+        ("ok", true.into()),
+        ("light", worst.word().into()),
+        ("run", match run { Run::None => "none", Run::Started => "started", Run::Finished => "finished" }.into()),
+        ("key", m.at(KEY).exists().into()),
+        ("now", now.into()),
+        ("machine", id("/etc/machine-id")),
+        ("boot", id("/proc/sys/kernel/random/boot_id")),
+        ("name", id("/proc/sys/kernel/hostname")),
+        ("checks", c.iter().map(Check::json).collect::<Vec<_>>().into()),
+    ]);
+    (c.iter().map(|c| c.line() + "\n").collect(), j)
 }
 
 fn kind(m: &Member) -> &'static str {
@@ -465,6 +779,11 @@ fn unplan(m: &Machine, data: bool) -> Result<Vec<Step>, String> {
         }
         steps.push(Step::RemoveAll(dir.clone()));
         steps.extend([KEY, CONF].map(|f| Step::Remove(f.into())));
+        for f in std::fs::read_dir(m.at(ETC)).into_iter().flatten().flatten() {
+            if let Some(n) = f.file_name().to_str().filter(|n| n.starts_with("run-")) {
+                steps.push(Step::Remove(format!("{}/{}", ETC, n)));
+            }
+        }
         steps.push(Step::RemoveFolder(ETC.into()));
         // (Only the one that was made here.)
         if m.user().is_some_and(|u| u.ends_with(&format!(":{}:{}", dir, NOLOGIN))) {
@@ -474,31 +793,77 @@ fn unplan(m: &Machine, data: bool) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-pub fn uninstall(data: bool, dry: bool) -> Result<(), String> {
+/// Back to before the run: what it wrote down, in reverse.
+fn unrun(m: &Machine, run: &str) -> Result<Vec<Step>, String> {
+    let Some(text) = m.read(&record(run)) else { return Ok(Vec::new()) };
+    if m.run(run) == Run::Finished {
+        return Err("this setup is finished, and there may be data in its cluster. Nothing was changed. nadb uninstall --data deletes the node with its data".into());
+    }
+    let mut steps = Vec::new();
+    for l in text.lines().rev() {
+        match l.split(' ').collect::<Vec<_>>()[..] {
+            ["service"] => steps.push(run_step("systemctl disable --now nadb")),
+            ["made", at] if [PROGRAM, CONF, KEY, UNIT_AT].contains(&at) => {
+                steps.push(Step::Remove(at.into()));
+                if at == UNIT_AT {
+                    steps.push(run_step("systemctl daemon-reload"));
+                }
+            }
+            ["data", dir, how @ ("new" | "there")] => {
+                good_dir(dir)?;
+                if !is_data(m, dir) {
+                    return Err(format!("{} does not look like the data of a node any more. Nothing was changed", dir));
+                }
+                if m.at(dir).exists() {
+                    steps.push(if how == "new" { Step::RemoveAll(dir.into()) } else { Step::Empty(dir.into()) });
+                }
+            }
+            ["user"] if m.user().is_some() => steps.push(run_step("userdel nadb")),
+            ["user"] | ["folder", ETC] => {}
+            // (Broken off within the line: nothing was made after it.)
+            _ if !text.ends_with(&format!("{}\n", l)) && text.ends_with(l) => {}
+            _ => return Err(format!("{}: '{}' is not understood. Nothing was changed", record(run), l)),
+        }
+    }
+    steps.push(Step::Remove(record(run)));
+    if text.lines().any(|l| l == format!("folder {}", ETC)) {
+        steps.push(Step::RemoveFolder(ETC.into()));
+    }
+    Ok(steps)
+}
+
+pub fn uninstall(data: bool, undo: Option<&str>, dry: bool, sure: bool) -> Result<Said, String> {
     if !dry {
         able("uninstall")?;
     }
-    let m = Machine { root: "/".into(), real: true };
-    let steps = unplan(&m, data)?;
+    let m = here(None);
+    let steps = match undo {
+        Some(run) => {
+            good_run(run)?;
+            unrun(&m, run)?
+        }
+        None => unplan(&m, data)?,
+    };
+    let done = |text: String| Ok((text, obj([("ok", true.into()), ("steps", steps.iter().map(json_of).collect::<Vec<_>>().into())])));
     if dry {
-        print!("This would be done; nothing was changed:\n\n{}", told(&steps));
-        return Ok(());
+        return done(format!("This would be done; nothing was changed:\n\n{}", told(&steps)));
     }
-    if data {
-        let (id, dir) = m.node().ok_or("no node here")?;
-        println!("This deletes node {} of this machine for good:\n\n{}\nThe other nodes keep their copies. If there are none, back up first (nadb backup --to DIR).\nType yes to go on:", id, told(&steps));
+    if steps.is_empty() {
+        return done("Nothing of that setup is on this machine.\n".into());
+    }
+    if (data || undo.is_some()) && !sure {
+        println!("This deletes {} of this machine for good:\n\n{}\n{}Type yes to go on:", m.node().map_or("what is left".into(), |n| format!("node {}", n.0)), told(&steps), if data { "The other nodes keep their copies. If there are none, back up first (nadb backup --to DIR).\n" } else { "" });
         let mut said = String::new();
         std::io::stdin().read_line(&mut said).map_err(|e| e.to_string())?;
         if said.trim() != "yes" {
-            return Err(format!("nothing was changed ({} and all else is as it was)", dir));
+            return Err("nothing was changed".into());
         }
     }
     m.carry_out(&steps)?;
-    match m.node() {
-        Some((id, dir)) => println!("The service is gone. The data of node {} stays in {}, its settings and the cluster key in {}: nadb install goes on with them, nadb uninstall --data deletes them.", id, dir, ETC),
-        None => println!("Nothing of nadb is left on this machine."),
-    }
-    Ok(())
+    done(match m.node() {
+        Some((id, dir)) => format!("The service is gone. The data of node {} stays in {}, its settings and the cluster key in {}: nadb install goes on with them, nadb uninstall --data deletes them.\n", id, dir, ETC),
+        None => "Nothing of nadb is left on this machine.\n".into(),
+    })
 }
 
 #[cfg(test)]
@@ -520,7 +885,7 @@ mod tests {
             std::fs::write(dir.join("root/etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
             std::fs::write(dir.join("shared.conf"), SHARED).unwrap();
             std::fs::write(dir.join("nadb"), "the program").unwrap();
-            let b = Box_ { m: Machine { root: dir.join("root"), real: false }, dir };
+            let b = Box_ { m: Machine { root: dir.join("root"), real: false, run: None }, dir };
             b.key("k", "ab");
             b
         }
@@ -532,7 +897,7 @@ mod tests {
             self.dir.join(f).to_str().unwrap().into()
         }
         fn plan(&self, id: &str, key: &str) -> Result<Plan, String> {
-            plan(&self.m, Some(id), &self.p("shared.conf"), Some(&self.p(key)), &self.dir.join("nadb"))
+            plan(&self.m, Some(id), &self.p("shared.conf"), KeyFrom::File(Some(&self.p(key))), &self.dir.join("nadb"))
         }
         fn conf(&self, more: &str) {
             std::fs::write(self.dir.join("shared.conf"), SHARED.to_string() + more).unwrap();
@@ -573,7 +938,7 @@ mod tests {
             assert!(u.lines().any(|x| x == l), "{}", l);
         }
         // From a package: the program stays where it is.
-        let p = plan(&b.m, Some("1"), &b.p("shared.conf"), Some(&b.p("k")), Path::new(PACKAGED)).unwrap();
+        let p = plan(&b.m, Some("1"), &b.p("shared.conf"), KeyFrom::File(Some(&b.p("k"))), Path::new(PACKAGED)).unwrap();
         assert!(told(&p.steps).contains("ExecStart=/usr/bin/nadb") && !told(&p.steps).contains("a copy of"));
     }
 
@@ -586,7 +951,7 @@ mod tests {
         assert!(again.again && again.steps.iter().all(|s| !matches!(s, Step::File { there: false, .. })), "{}", told(&again.steps));
         assert_eq!(commands(&again.steps).last().unwrap(), "systemctl start nadb");
         // Its own settings, and a change in them.
-        let own = |b: &Box_| plan(&b.m, None, b.m.at(CONF).to_str().unwrap(), Some(&b.p("k")), &b.dir.join("nadb")).unwrap();
+        let own = |b: &Box_| plan(&b.m, None, b.m.at(CONF).to_str().unwrap(), KeyFrom::File(Some(&b.p("k"))), &b.dir.join("nadb")).unwrap();
         assert_eq!(commands(&own(&b).steps).last().unwrap(), "systemctl start nadb");
         b.conf("cache-mb = 512\n");
         assert_eq!(commands(&b.plan("0", "k").unwrap().steps).last().unwrap(), "systemctl restart nadb");
@@ -625,8 +990,8 @@ mod tests {
             assert!(e.contains(says), "{}: {}", more, e);
         }
         b.conf("");
-        assert!(no(plan(&b.m, Some("0"), &b.p("shared.conf"), None, &b.dir)).contains("nadb key new"));
-        assert!(no(plan(&b.m, None, &b.p("shared.conf"), None, &b.dir)).contains("--id"));
+        assert!(no(plan(&b.m, Some("0"), &b.p("shared.conf"), KeyFrom::File(None), &b.dir)).contains("nadb key new"));
+        assert!(no(plan(&b.m, None, &b.p("shared.conf"), KeyFrom::File(None), &b.dir)).contains("--id"));
     }
 
     #[test]
@@ -654,5 +1019,80 @@ mod tests {
         std::fs::remove_file(b.m.at("/srv/nadb/photos")).unwrap();
         std::fs::write(b.m.at("/etc/passwd"), "nadb:x:1000:1000::/home/nadb:/bin/bash\n").unwrap();
         assert!(!commands(&unplan(&b.m, true).unwrap()).iter().any(|c| c.contains("userdel")));
+    }
+
+    #[test]
+    fn a_run_is_undone_and_nothing_else() {
+        let mut b = Box_::new("run");
+        b.m.run = Some("r1".into());
+        // A disk was mounted there already.
+        std::fs::create_dir_all(b.m.at("/var/lib/nadb/lost+found")).unwrap();
+        let steps = b.plan("0", "k").unwrap().steps;
+        assert_eq!(b.m.run("r1"), Run::None);
+        // Broken off at every step: undone, and carried on.
+        for n in 0..=steps.len() {
+            b.m.carry_out(&steps[..n]).unwrap();
+            let undo = unrun(&b.m, "r1").unwrap();
+            b.m.carry_out(&undo).unwrap();
+            for f in [ETC, UNIT_AT, PROGRAM] {
+                assert!(!b.m.at(f).exists(), "{} after {} steps", f, n);
+            }
+            assert!(b.m.at("/var/lib/nadb/lost+found").exists());
+        }
+        b.m.carry_out(&steps).unwrap();
+        std::fs::create_dir_all(b.m.at("/var/lib/nadb/wal")).unwrap();
+        // The same run goes on; the record does not change its mind.
+        let was = b.m.read(&record("r1")).unwrap();
+        b.m.carry_out(&b.plan("0", "k").unwrap().steps).unwrap();
+        assert_eq!(b.m.read(&record("r1")).unwrap(), was);
+        assert!(was.contains("data /var/lib/nadb there") && was.starts_with("folder /etc/nadb\nuser\n"), "{}", was);
+        // Another run leaves the machine alone.
+        b.m.run = Some("r2".into());
+        assert!(no(b.plan("0", "k")).contains("did not make"));
+        assert!(unrun(&b.m, "r2").unwrap().is_empty());
+        // Once in use it is not undone.
+        b.m.run = Some("r1".into());
+        b.m.note("finished").unwrap();
+        assert!(unrun(&b.m, "r1").err().unwrap().contains("finished"));
+        assert!(no(b.plan("0", "k")).contains("finished"));
+        b.m.carry_out(&unplan(&b.m, true).unwrap()).unwrap();
+        assert!(!b.m.at(ETC).exists());
+        for bad in ["", "../x", "a b", "a/b"] {
+            assert!(good_run(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_record_that_was_tampered_with_deletes_nothing() {
+        let mut b = Box_::new("rec");
+        b.m.run = Some("r".into());
+        for l in ["made /etc/passwd", "data /home/a new", "data /etc/x new", "rm all"] {
+            let _ = std::fs::remove_dir_all(b.m.at(ETC));
+            b.m.note(l).unwrap();
+            assert!(unrun(&b.m, "r").is_err(), "{}", l);
+        }
+    }
+
+    #[test]
+    fn a_plan_without_the_key_and_as_json() {
+        let b = Box_::new("json");
+        b.conf("ssh.0 = root@db1\n");
+        let p = plan(&b.m, Some("0"), &b.p("shared.conf"), KeyFrom::Later, &b.dir.join("nadb")).unwrap();
+        let j = J::from(p.steps.iter().map(json_of).collect::<Vec<_>>());
+        assert_eq!(J::parse(&j.to_string()), Some(j.clone()));
+        let J::List(l) = &j else { unreachable!() };
+        let conf = l.iter().find(|s| s.text("at") == CONF).unwrap();
+        assert!(conf.text("text").contains("node.2 = witness") && !conf.text("text").contains("db1"));
+        let with = J::from(b.plan("0", "k").unwrap().steps.iter().map(json_of).collect::<Vec<_>>()).to_string();
+        assert!(!with.contains("abab"));
+    }
+
+    #[test]
+    fn lights() {
+        assert_eq!([GIB / 2, 5 * GIB, 50 * GIB].map(|f| disk_check(f, true).light), [Light::Red, Light::Amber, Light::Green]);
+        assert_eq!(disk_check(2 * GIB, false).light, Light::Green);
+        assert_eq!(memory_check(GIB / 2, true).light, Light::Amber);
+        let c = disk_check(GIB, true);
+        assert_eq!(Check::read(&c.json()).line(), c.line());
     }
 }

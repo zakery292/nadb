@@ -71,7 +71,7 @@ fn expire(now: Instant) {
 
 /// Free and total bytes for this user where `dir` is.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn room(dir: &Path) -> Option<(u64, u64)> {
+pub fn room(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
         fn statvfs(path: *const std::ffi::c_char, to: *mut [u64; 32]) -> i32;
@@ -84,7 +84,7 @@ fn room(dir: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-fn room(_: &Path) -> Option<(u64, u64)> {
+pub fn room(_: &Path) -> Option<(u64, u64)> {
     None
 }
 
