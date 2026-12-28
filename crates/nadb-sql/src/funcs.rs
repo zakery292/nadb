@@ -39,6 +39,9 @@ struct Kept {
     warned: crate::warn::Warned,
     /// The columns an INSERT IGNORE was given a NULL for.
     nulls: Vec<String>,
+    /// Warnings of values worked out ahead (query::fixed), said once
+    /// though each thread of a scan works them out.
+    said_ahead: std::collections::HashSet<(u16, String)>,
 }
 
 impl std::fmt::Debug for Extra {
@@ -82,6 +85,17 @@ impl Extra {
     /// What the statement warned of so far (once).
     pub fn warned(&self) -> crate::warn::Warned {
         std::mem::take(&mut self.kept().warned)
+    }
+    /// A warning of a value worked out ahead: once for the statement.
+    pub(crate) fn warn_ahead(&self, w: crate::warn::Warning) {
+        let mut k = self.kept();
+        if k.said_ahead.insert((w.code, w.text.clone())) {
+            k.warned.add(w.level, w.code, w.text);
+        }
+    }
+    /// What `warned` took, back.
+    pub fn put_warned(&self, w: crate::warn::Warned) {
+        self.kept().warned = w;
     }
     /// For a statement that begins: nothing remembered yet.
     pub fn begin(&mut self, s: &crate::exec::Session) {
