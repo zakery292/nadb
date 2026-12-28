@@ -61,6 +61,8 @@ module.exports = [
   { id: 'mysql-range-checked-before-analyze', part: 'nesting', kind: 'wrong', sql: /\(SELECT SUM\([^]*\bFROM ns2 q1\b[^]*\bq1\.y >= q0\.x\b/,
     when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
     reason: "MySQL's 'Range checked for each record' over KEY (y, x) gives NULL or too little for a correlated range in a SUM subquery until ANALYZE TABLE; nadb's sums were checked by hand" },
+  { id: 'mysql-extreme-of-a-rounded-key', part: 'nesting', kind: 'wrong', sql: /\(SELECT (MIN|MAX)\((q\d)\.(\w+)\) FROM \w+ \2 WHERE \2\.\3 = \(SELECT AVG\(/,
+    reason: 'MAX(x) WHERE x = (SELECT AVG(x) ...) of 2.11 on an indexed INT: MySQL looks 2 up in the index and gives 2; with COUNT(*) beside it, or IGNORE INDEX, it gives NULL itself, as nadb does' },
   { id: 'ci-column-with-bin-subquery', part: 'fixed-text', kind: 'wrong', sql: /WHERE s (=|IN) \(SELECT k FROM/,
     reason: 'a case-insensitive column compared with a subquery on a _bin column (roadmap M2.3)' },
   { id: 'mysql-null-safe-row-of-a-subquery', part: 'syntax', kind: 'wrong', sql: /\) <=> \(SELECT /,

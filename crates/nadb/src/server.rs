@@ -2517,7 +2517,7 @@ impl Asker {
             if self.lost() {
                 return Asked::Ended;
             }
-            let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+            let stmt = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
                 // Nor at a time that SET timestamp says.)
