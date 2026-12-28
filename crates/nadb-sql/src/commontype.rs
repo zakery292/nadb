@@ -93,6 +93,8 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
                 _ => done,
             }
         }
+        // (A wide decimal's whole part stays a decimal: CEIL(w) * 54 is no BIGINT.)
+        Expr::Func(n, a) if matches!(n.as_str(), "floor" | "ceil" | "ceiling") && matches!(num_kind(e, sources), Some(Kind::Dec { .. })) => with_scale(Expr::Func(n.clone(), a.iter().map(on).collect()), 0),
         Expr::Func(n, a) if matches!(n.as_str(), "round" | "truncate") => {
             let done = Expr::Func(n.clone(), a.iter().map(on).collect());
             // (A column cut to fewer digits has them already.)
