@@ -3745,9 +3745,6 @@ fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bo
     !opts.long && opts.temp().is_none() && looked(false, || nadb_sql::query::is_plain_write(st, cat, session))
 }
 
-/// A look at a statement on the loop's own thread (which plan, which
-/// thread): if it fails, `or`, the careful answer. The statement then runs
-/// where a failure costs it alone, never the node (P315).
 /// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
 fn boot_us() -> u64 {
     #[repr(C)]
@@ -3779,6 +3776,9 @@ fn read_round_limit(election_ms: u64) -> u64 {
     (election_ms * 10).max(3_000) * 1_000
 }
 
+/// A look at a statement on the loop's own thread (which plan, which
+/// thread): if it fails, `or`, the careful answer. The statement then runs
+/// where a failure costs it alone, never the node (P315).
 fn looked(or: bool, f: impl FnOnce() -> bool) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(or)
 }
