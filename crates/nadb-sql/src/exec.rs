@@ -2958,4 +2958,28 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(flags("SELECT id + 1, k + 0, 1, 'x', NULL, NOW(), COUNT(*), SUM(v), UPPER(tx), CAST(1 AS DECIMAL(4,1)) FROM t"), [129, 128, 129, 1, 128, 129, 129, 128, 0, 129]);
         assert_eq!(flags("SELECT id FROM t UNION SELECT 1"), [1]);
     }
+
+    /// A scalar subquery as a column is of its column's type, as MySQL
+    /// (it was a text or a BIGINT); and a COALESCE that is added or
+    /// multiplied is the value it takes, all its digits.
+    #[test]
+    fn scalar_subquery_types_and_coalesce_digits() {
+        use crate::value::Kind;
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT, d DECIMAL(6,2), dt DATETIME, k DECIMAL(12,4))").unwrap();
+        run(&db, "INSERT INTO t VALUES (6, 1, 1.5, '2026-01-01 10:00:00', 1), (7, 2, 2.25, NULL, 1), (8, 2, 2.25, NULL, 1), (9, 2, 2.25, NULL, 1)").unwrap();
+        let Stmt::Select(sel) = crate::parse_script("SELECT (SELECT MIN(id) FROM t), (SELECT SUM(d) FROM t), (SELECT NOW()), (SELECT MAX(dt) FROM t), (SELECT v FROM t LIMIT 1), (SELECT (SELECT d FROM t LIMIT 1))").unwrap().remove(0).stmt else { panic!() };
+        let rs = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
+        let kinds: Vec<_> = rs.columns.iter().map(|c| c.kind.clone()).collect();
+        assert!(matches!(kinds[0], Some(Kind::Int { .. })), "{:?}", kinds[0]);
+        assert!(matches!(kinds[1], Some(Kind::Dec { scale: 2, .. })), "{:?}", kinds[1]);
+        assert!(matches!(kinds[2], Some(Kind::DateTime { .. })), "{:?}", kinds[2]);
+        assert!(matches!(kinds[3], Some(Kind::DateTime { .. })), "{:?}", kinds[3]);
+        assert!(matches!(kinds[4], Some(Kind::Int { .. })), "{:?}", kinds[4]);
+        assert!(matches!(kinds[5], Some(Kind::Dec { scale: 2, .. })), "{:?}", kinds[5]);
+        assert!(rs.columns.iter().all(|c| c.nullable));
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        assert_eq!(r("SELECT SUM(COALESCE(k / 3, 1)), SUM(IFNULL(k / 3, 1)), SUM(GREATEST(k / 3, 0)) FROM t"), ["1.33333333,1.33333333,1.33333333"]);
+        assert_eq!(r("SELECT COALESCE(k / 3, 1) * 3, COALESCE(k / 3, 1) + 0 FROM t WHERE id = 6"), ["1.00000000,0.33333333"]);
+    }
 }
