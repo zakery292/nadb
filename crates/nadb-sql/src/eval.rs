@@ -33,6 +33,9 @@ pub struct Ctx {
     /// Rows of the INSERT that earlier calls have written: a long one is run
     /// in pieces, and a row's number in it makes its hidden id.
     pub rows_before: usize,
+    /// An UPDATE with IGNORE (query::update): a generated value out of range
+    /// is the nearest one, with a warning (adjust::generated).
+    pub ignore: bool,
 }
 
 /// Column (qualifier, name) to its text mode.

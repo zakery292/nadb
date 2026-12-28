@@ -67,6 +67,27 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
     Ok(v)
 }
 
+/// `v`, worked out for generated column `c` of row `row`: out of range it
+/// is MySQL's 1264, and with IGNORE the nearest integer, with a warning.
+pub(crate) fn generated(v: Value, c: &ColDef, row: usize, ignore: bool, ctx: &mut Ctx) -> Result<Value, String> {
+    let e = match v.clone().coerce(&c.kind) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if !e.contains(" is out of range for ") || e.contains(" is out of range for bits") {
+        return Err(crate::value::generated_error(&c.name, e));
+    }
+    let told = format!("Out of range value for column '{}' at row {}", c.name, row);
+    let Kind::Int { bits, unsigned } = c.kind else { return Err(told) };
+    if !ignore {
+        return Err(told);
+    }
+    let (lo, hi): (i128, i128) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
+    let n = v.as_i128().or_else(|| v.as_f64().map(|f| if f < 0.0 { i128::MIN } else { i128::MAX })).unwrap_or(0).clamp(lo, hi);
+    ctx.more.warn(1264, told);
+    Ok(if unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) })
+}
+
 /// `v` as column `c` holds it, in a statement with IGNORE.
 pub(crate) fn adjusted(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     if v.is_null() {

@@ -7206,6 +7206,13 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let was = std::mem::replace(&mut ctx.ignore, u.ignore);
+    let r = update_here(u, cat, rd, ctx, s);
+    ctx.ignore = was;
+    r
+}
+
+fn update_here(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     // Through a view: the same UPDATE of its table, its rows checked.
     if let Some((u, checks)) = crate::views::update_through(u, cat, s)? {
         ctx.more.through_views(s);
@@ -7742,7 +7749,8 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            let v = generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            vals[ci] = crate::adjust::generated(v, c, 1, ctx.ignore, ctx)?;
         }
     }
     let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));

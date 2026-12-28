@@ -710,7 +710,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if let Some((e, _)) = &c.generated {
                 let snapshot = vals.clone();
                 let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                vals[ci] = crate::query::generated_value(e, &t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+                let v = crate::query::generated_value(e, &t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+                vals[ci] = crate::adjust::generated(v, c, rn + 1, ins.ignore, ctx)?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -758,7 +759,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
-                    let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx)?;
+                    let was = std::mem::replace(&mut ctx.ignore, ins.ignore);
+                    let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx);
+                    ctx.ignore = was;
+                    let written = written?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
                         crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
                         crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
@@ -1093,7 +1097,8 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = crate::query::generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            let v = crate::query::generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            vals[ci] = crate::adjust::generated(v, c, rn + 1, ins_ignore, ctx)?;
         }
     }
     for (ci, c) in t.columns.iter().enumerate() {
@@ -3300,5 +3305,22 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert!(d.err("INSERT INTO n (id, d) VALUES (4, '2018-05-05')").contains("violated"));
         assert_eq!(d.err("UPDATE n SET n = 2 WHERE d = 'x'"), "Incorrect date value: 'x' for column 'd' at row 1");
         assert_eq!(d.q("SELECT id FROM n WHERE d = 'x'"), "ERR Incorrect DATE value: 'x'");
+    }
+
+    // Answers measured on MySQL 8.0.45: a generated value out of range is
+    // 1264, and with IGNORE the nearest one (a CRC32 in a signed INT).
+    #[test]
+    fn a_generated_value_out_of_range() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, s VARCHAR(20), h INT GENERATED ALWAYS AS (CRC32(s)) STORED, t TINYINT GENERATED ALWAYS AS (id * 100) STORED)");
+        assert_eq!(d.err("INSERT INTO g (id, s) VALUES (1, 'whole')"), "Out of range value for column 'h' at row 1");
+        assert_eq!(d.err("INSERT INTO g (id, s) VALUES (1, NULL), (2, 'whole')"), "Out of range value for column 'h' at row 2");
+        let o = d.run("INSERT IGNORE INTO g (id, s) VALUES (1, 'whole'), (5, 'b')").unwrap();
+        let said: Vec<String> = o.warned.list.iter().map(|w| format!("{} {}", w.code, w.text)).collect();
+        assert_eq!(said, ["1264 Out of range value for column 'h' at row 1", "1264 Out of range value for column 't' at row 2"]);
+        let o = d.run("UPDATE IGNORE g SET s = 'a' WHERE id = 5").unwrap();
+        assert_eq!(o.warned.list.len(), 2);
+        assert_eq!(d.q("SELECT * FROM g ORDER BY id"), "1|whole|2147483647|100, 5|a|2147483647|127");
+        assert_eq!(d.err("UPDATE g SET s = 'whole' WHERE id = 5"), "Out of range value for column 'h' at row 1");
     }
 }
