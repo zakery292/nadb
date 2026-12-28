@@ -372,11 +372,13 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
             _ => return None,
         };
         near(q.as_deref(), name)?;
-        // An index leads to it: each row's own read is short, and a
-        // transaction's COMMIT need not look at more.
+        // An index leads to it: a transaction's COMMIT need not look at more
+        // than each row's own read. (Otherwise reading all once is worth it
+        // when the reads so far took as long: 100,000 of them took nine
+        // times as long as without the index, P254.)
         let t = &inner[mine.1 .0].def;
         let led = |parts: &[crate::catalog::Part]| parts.first().is_some_and(|p| p.col == mine.1 .1);
-        if led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts)) {
+        if rd.recorded() && (led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts))) {
             return None;
         }
         // Of one type and collation, so that equal is equal by the key.

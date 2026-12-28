@@ -3610,6 +3610,10 @@ struct TxReader<'a> {
 }
 
 impl Reader for TxReader<'_> {
+    fn recorded(&self) -> bool {
+        self.log.is_some()
+    }
+
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         // An AUTO_INCREMENT counter is past every id handed out: this
         // transaction's, committed ones and those reserved by other open

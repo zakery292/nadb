@@ -455,6 +455,11 @@ pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
 pub const PAGE_BYTES: usize = 1 << 20;
 
 pub trait Reader {
+    /// Every row read is kept for a transaction's COMMIT: read no more than
+    /// is needed.
+    fn recorded(&self) -> bool {
+        false
+    }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
