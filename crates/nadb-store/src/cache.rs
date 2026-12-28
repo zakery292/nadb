@@ -12,9 +12,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::table::Rec;
+use crate::table::Page;
 
-pub type Block = Arc<Vec<Rec>>;
+pub type Block = Arc<Page>;
 
 const SHARDS: usize = 16;
 
@@ -91,8 +91,8 @@ pub fn global() -> &'static Cache {
 }
 
 /// Memory a decoded block takes (keys, values and per-record overhead).
-pub fn block_bytes(recs: &[Rec]) -> u64 {
-    recs.iter().map(|r| (r.key.len() + r.val.as_ref().map_or(0, |v| v.len()) + 64) as u64).sum::<u64>() + 64
+pub fn block_bytes(b: &Page) -> u64 {
+    b.bytes() as u64 + 96
 }
 
 impl Cache {
@@ -188,7 +188,7 @@ mod tests {
     use super::*;
 
     fn blk(n: usize) -> Block {
-        Arc::new((0..n).map(|i| Rec { key: vec![i as u8; 100], ver: 1, val: Some(vec![0; 836]) }).collect())
+        Arc::new(Page::of(&(0..n).map(|i| crate::table::Rec { key: vec![i as u8; 100], ver: 1, val: Some(vec![0; 836]) }).collect::<Vec<_>>()))
     }
 
     #[test]

@@ -871,7 +871,10 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             };
             if got.kept && wrap.is_none_or(|(_, rest)| rest.iter().all(|x| matches!(x, Expr::Lit(_)))) {
                 let m = mode_all(&[e.as_ref()], "IN", ctx)?;
-                let set = got.set(&[&list[0]], &[m], &mut |_| match wrap {
+                // (The rows are this subquery's: as they are, it need not be
+                // named again, which was compared for each row outside.)
+                let what = if wrap.is_none() { &Expr::Star } else { &list[0] };
+                let set = got.set(&[what], &[m], &mut |_| match wrap {
                     None => Ok(From::Column(0)),
                     Some(_) => got.rows.iter().map(|r| ev(&wrapped(r), ctx)).collect::<Result<_, _>>().map(From::Made),
                 })?;

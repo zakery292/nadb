@@ -428,6 +428,95 @@ fn record<'a>(data: &'a [u8], p: &mut usize) -> io::Result<(&'a [u8], Version, O
     Ok((key, ver, val))
 }
 
+/// A block unpacked: its bytes as they are in the file, and where each record
+/// begins. (One piece of memory: a key looked for is compared with some of
+/// its records, and each of those on its own was a wait for memory.)
+#[derive(Default)]
+pub struct Page {
+    data: Vec<u8>,
+    at: Vec<u32>,
+}
+
+impl Page {
+    /// Every record is read once here: what is asked later is there.
+    fn new(data: Vec<u8>) -> io::Result<Page> {
+        let (mut at, mut p) = (Vec::new(), 0);
+        while p < data.len() {
+            at.push(p as u32);
+            record(&data, &mut p)?;
+        }
+        at.shrink_to_fit();
+        Ok(Page { data, at })
+    }
+
+    #[cfg(test)]
+    pub fn of(recs: &[Rec]) -> Page {
+        let mut data = Vec::new();
+        for r in recs {
+            data.extend_from_slice(&(r.key.len() as u32).to_le_bytes());
+            data.extend_from_slice(&r.key);
+            data.extend_from_slice(&r.ver.to_le_bytes());
+            data.push(r.val.is_some() as u8);
+            if let Some(v) = &r.val {
+                data.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                data.extend_from_slice(v);
+            }
+        }
+        Page::new(data).expect("made well")
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.at.len() * 4
+    }
+
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    /// Key and version of record `i`.
+    pub fn key(&self, i: usize) -> (&[u8], Version) {
+        let p = self.at[i] as usize;
+        let k = p + 4 + u32::from_le_bytes(self.data[p..p + 4].try_into().unwrap()) as usize;
+        (&self.data[p + 4..k], u64::from_le_bytes(self.data[k..k + 8].try_into().unwrap()))
+    }
+
+    /// Its value; None: a delete.
+    pub fn val(&self, i: usize) -> Option<&[u8]> {
+        let mut p = self.at[i] as usize;
+        record(&self.data, &mut p).expect("read before").2
+    }
+
+    fn rec(&self, i: usize) -> Rec {
+        let (key, ver) = self.key(i);
+        Rec { key: key.to_vec(), ver, val: self.val(i).map(<[u8]>::to_vec) }
+    }
+
+    /// The first record from `from` on that is not `before`, as
+    /// `partition_point`; quick when it is near.
+    fn first_not(&self, from: usize, before: impl Fn(&[u8], Version) -> bool) -> usize {
+        from + first_not(&self.at[from..], |&p| {
+            let p = p as usize;
+            let k = p + 4 + u32::from_le_bytes(self.data[p..p + 4].try_into().unwrap()) as usize;
+            before(&self.data[p + 4..k], u64::from_le_bytes(self.data[k..k + 8].try_into().unwrap()))
+        })
+    }
+
+    /// The same, wherever it is.
+    fn partition(&self, before: impl Fn(&[u8], Version) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (k, v) = self.key(mid);
+            if before(k, v) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
 /// One disjoint run of tables. Keep only the current unpacked block and
 /// reuse the caller's key buffer. Long counts leave the block cache alone.
 pub(super) struct Keys<'a> {
@@ -560,15 +649,8 @@ impl Table {
         Ok(data)
     }
 
-    fn read_block(&self, i: usize) -> io::Result<Vec<Rec>> {
-        let data = self.block_data(i)?;
-        let mut out = Vec::new();
-        let mut p = 0;
-        while p < data.len() {
-            let (key, ver, val) = record(&data, &mut p)?;
-            out.push(Rec { key: key.to_vec(), ver, val: val.map(<[u8]>::to_vec) });
-        }
-        Ok(out)
+    fn read_block(&self, i: usize) -> io::Result<Page> {
+        Page::new(self.block_data(i)?)
     }
 
     fn block_at(&self, key: &[u8], ver: Version) -> usize {
@@ -582,18 +664,19 @@ impl Table {
     pub fn seek(self: &Arc<Self>, key: &[u8], ver: Version) -> TableIter {
         let i = self.block_at(key, ver);
         let blk = self.load(i, Fill::Yes);
-        let pos = blk.iter().position(|r| order(&r.key, r.ver, key, ver) != Ordering::Less).unwrap_or(blk.len());
+        let pos = blk.partition(|k, v| order(k, v, key, ver) == Ordering::Less);
         TableIter { t: self.clone(), next_block: i + 1, blk, pos, fill: Fill::No }
     }
 
     /// Every record, for compaction: uses cached blocks but adds none.
     pub fn iter(self: &Arc<Self>) -> TableIter {
-        TableIter { t: self.clone(), next_block: 0, blk: Arc::new(Vec::new()), pos: 0, fill: Fill::No }
+        TableIter { t: self.clone(), next_block: 0, blk: Arc::default(), pos: 0, fill: Fill::No }
     }
 
-    /// Newest version of `key` at or below `at`, if this table holds one.
+    /// Newest version of `key` at or below `at`, if this table holds one
+    /// (its value None: a delete).
     /// Point reads fill the block cache.
-    pub fn get(self: &Arc<Self>, key: &[u8], at: Version) -> Option<Rec> {
+    pub fn get(self: &Arc<Self>, key: &[u8], at: Version) -> Option<(Version, Option<Vec<u8>>)> {
         if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() || !self.may_contain(key) {
             return None;
         }
@@ -603,10 +686,10 @@ impl Table {
         let mut i = self.block_at(key, at);
         loop {
             let blk = self.load(i, Fill::Yes);
-            let p = blk.partition_point(|r| order(&r.key, r.ver, key, at) == Ordering::Less);
+            let p = blk.partition(|k, v| order(k, v, key, at) == Ordering::Less);
             if p < blk.len() {
-                let r = &blk[p];
-                return (r.key == key).then(|| r.clone());
+                let (k, ver) = blk.key(p);
+                return (k == key).then(|| (ver, blk.val(p).map(<[u8]>::to_vec)));
             }
             i += 1;
             if i >= self.index.len() {
@@ -621,7 +704,7 @@ impl Table {
         let first = self.block_at(start, Version::MAX);
         for i in first..self.index.len() {
             let blk = self.load(i, if i == first { Fill::Yes } else { Fill::No });
-            let from = if i == first { blk.partition_point(|r| r.key.as_slice() < start) } else { 0 };
+            let from = if i == first { blk.partition(|k, _| k < start) } else { 0 };
             if !(from..blk.len()).all(|n| f(&blk, n)) {
                 return false;
             }
@@ -637,9 +720,9 @@ impl Table {
         if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() {
             return None;
         }
-        let before = |r: &Rec| order(&r.key, r.ver, key, at) == Ordering::Less;
+        let before = |k: &[u8], v: Version| order(k, v, key, at) == Ordering::Less;
         let mut last = spot.take().filter(|s| s.uid == self.uid);
-        let here = last.as_ref().is_some_and(|s| s.blk.last().is_some_and(|r| r.key.as_slice() >= key));
+        let here = last.as_ref().is_some_and(|s| s.blk.len().checked_sub(1).is_some_and(|n| s.blk.key(n).0 >= key));
         if !here {
             if !self.may_contain(key) {
                 *spot = last;
@@ -651,9 +734,9 @@ impl Table {
         }
         let mut s = last?;
         loop {
-            s.pos += first_not(&s.blk[s.pos..], before);
-            if let Some(r) = s.blk.get(s.pos) {
-                let found = (r.key == key).then(|| r.val.clone());
+            s.pos = s.blk.first_not(s.pos, before);
+            if s.pos < s.blk.len() {
+                let found = (s.blk.key(s.pos).0 == key).then(|| s.blk.val(s.pos).map(<[u8]>::to_vec));
                 *spot = Some(s);
                 return found;
             }
@@ -667,7 +750,7 @@ impl Table {
 
     fn load(&self, i: usize, fill: Fill) -> crate::cache::Block {
         if i >= self.index.len() {
-            return Arc::new(Vec::new());
+            return Arc::default();
         }
         let cache = crate::cache::global();
         if let Some(b) = cache.get(self.uid, i as u32) {
@@ -707,7 +790,7 @@ pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
     let mut left = tables.partition_point(|t| t.first_key.as_slice() < end);
     let end = end.to_vec();
     let mut blocks = 0; // of tables[left], still to read
-    let mut blk: crate::cache::Block = Arc::new(Vec::new());
+    let mut blk: crate::cache::Block = Arc::default();
     let mut i = 0;
     let mut fill = Fill::Yes;
     std::iter::from_fn(move || {
@@ -719,10 +802,10 @@ pub fn back(tables: Vec<Arc<Table>>, end: &[u8]) -> impl Iterator<Item = Rec> {
             blocks -= 1;
             blk = tables[left].load(blocks, fill);
             fill = Fill::No;
-            i = blk.partition_point(|r| r.key < end);
+            i = blk.partition(|k, _| k < end.as_slice());
         }
         i -= 1;
-        Some(blk[i].clone())
+        Some(blk.rec(i))
     })
 }
 
@@ -744,9 +827,9 @@ impl Iterator for TableIter {
     type Item = Rec;
     fn next(&mut self) -> Option<Rec> {
         loop {
-            if let Some(r) = self.blk.get(self.pos) {
+            if self.pos < self.blk.len() {
                 self.pos += 1;
-                return Some(r.clone());
+                return Some(self.blk.rec(self.pos - 1));
             }
             if self.next_block >= self.t.index.len() {
                 return None;

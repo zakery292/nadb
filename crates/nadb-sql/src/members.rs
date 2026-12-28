@@ -41,7 +41,45 @@ pub struct Set {
     indexes: RefCell<HashMap<(u64, u64, u64), Rc<Index>>>,
     /// The rows of the smallest and the largest value.
     ends: Option<(usize, usize)>,
+    /// All of them, if it is one column of whole numbers (and NULLs).
+    ints: Option<Ints>,
     charge: Charge,
+}
+
+/// Whole numbers to look one up in: a bit for each from the smallest on if
+/// they are close together, else in order.
+enum Ints {
+    Bits(i64, Vec<u64>),
+    Sorted(Vec<i64>),
+}
+
+impl Ints {
+    fn new(mut v: Vec<i64>) -> Ints {
+        v.sort_unstable();
+        v.dedup();
+        let (lo, hi) = (v.first().copied().unwrap_or(0), v.last().copied().unwrap_or(0));
+        // (No more bytes than the numbers themselves take.)
+        let span = hi.abs_diff(lo);
+        if span / 64 >= v.len() as u64 {
+            return Ints::Sorted(v);
+        }
+        let mut bits = vec![0u64; (span / 64) as usize + 1];
+        for x in v {
+            let at = x.abs_diff(lo);
+            bits[(at / 64) as usize] |= 1 << (at % 64);
+        }
+        Ints::Bits(lo, bits)
+    }
+
+    fn has(&self, x: i64) -> bool {
+        match self {
+            Ints::Sorted(v) => v.binary_search(&x).is_ok(),
+            Ints::Bits(lo, bits) => {
+                let at = x.abs_diff(*lo);
+                x >= *lo && bits.get((at / 64) as usize).is_some_and(|b| b >> (at % 64) & 1 == 1)
+            }
+        }
+    }
 }
 
 /// The first and last row of each key, and the row after each.
@@ -101,7 +139,7 @@ impl Set {
         if n > 32 || rows.len() >= END as usize {
             return None;
         }
-        let mut s = Set { from, modes: modes.to_vec(), like: vec![KeyKind::default(); n], shapes: Vec::new(), shape: Vec::new(), indexes: RefCell::default(), ends: None, charge: Charge::default() };
+        let mut s = Set { from, modes: modes.to_vec(), like: vec![KeyKind::default(); n], shapes: Vec::new(), shape: Vec::new(), indexes: RefCell::default(), ends: None, ints: None, charge: Charge::default() };
         let made: usize = s.from.iter().map(|f| if let From::Made(v) = f { row_bytes(v) } else { 0 }).sum();
         s.charge.add(made + rows.len() * 8).ok()?;
         for r in 0..rows.len() {
@@ -126,6 +164,18 @@ impl Set {
                 s.ends = Some((if than(lo) == Some(Ordering::Less) { r } else { lo }, if than(hi) == Some(Ordering::Greater) { r } else { hi }));
             }
         }
+        if n == 1 {
+            let of = |r| match s.at(rows, r, 0) {
+                Value::Int(i) => Some(Some(*i)),
+                Value::Null => Some(None),
+                _ => None,
+            };
+            if let Some(v) = (0..rows.len()).map(of).collect::<Option<Vec<_>>>() {
+                let v: Vec<i64> = v.into_iter().flatten().collect();
+                s.charge.add(v.len() * 8 + 8).ok()?;
+                s.ints = Some(Ints::new(v));
+            }
+        }
         Some(s)
     }
 
@@ -139,6 +189,13 @@ impl Set {
     /// Is the row `x` one of them (`x = ANY`)? Outside None: that has to be
     /// asked row by row.
     pub fn has(&self, rows: &[Vec<Value>], x: &[Value]) -> Option<Option<bool>> {
+        if let (Some(all), [Value::Int(i)]) = (&self.ints, x) {
+            return Some(match all.has(*i) {
+                true => Some(true),
+                false if self.shapes.contains(&0) => None,
+                false => Some(false),
+            });
+        }
         let all = (1u64 << x.len()) - 1;
         let (mut mask, mut floats) = (0u64, 0u64);
         for (c, v) in x.iter().enumerate().filter(|(_, v)| !v.is_null()) {
@@ -606,6 +663,18 @@ mod tests {
     use super::*;
 
     /// Every answer of a set is the one that comparing row by row gives.
+    #[test]
+    fn whole_numbers_are_found_wherever_they_lie() {
+        let far = [i64::MIN, i64::MAX, 0, -1, 63, 64, 65];
+        for v in [vec![], vec![7], vec![i64::MIN], vec![i64::MAX, i64::MAX - 1], vec![-64, -1, 0, 63, 64], far.to_vec(), (0..500).map(|i| i * 3 - 700).collect::<Vec<i64>>()] {
+            let set = Ints::new(v.clone());
+            let near = v.iter().flat_map(|x| [x.wrapping_sub(1), *x, x.wrapping_add(1), x.wrapping_add(64)]);
+            for x in near.chain(far) {
+                assert_eq!(set.has(x), v.contains(&x), "{x} in {v:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_set_answers_as_its_rows_do() {
         let mut seed = 7u64;

@@ -138,19 +138,24 @@ impl Mem {
 
     /// Records from the first at or after (key, version), in engine order.
     pub fn seek(&self, key: &[u8], ver: Version) -> MemIter {
+        let (n, c, i) = self.place(key, ver);
+        MemIter { nodes: self.nodes.clone(), n, c, i }
+    }
+
+    /// Where `seek` starts: node, chunk and record.
+    fn place(&self, key: &[u8], ver: Version) -> (usize, usize, usize) {
         let before = |r: &Arc<Rec>| order(&r.key, r.ver, key, ver) == Ordering::Less;
         let n = self.nodes.partition_point(|n| before(&n[0][0])).saturating_sub(1);
         let c = self.nodes.get(n).map_or(0, |n| n.partition_point(|c| before(&c[0])).saturating_sub(1));
         let i = self.nodes.get(n).map_or(0, |n| n[c].partition_point(before));
-        MemIter { nodes: self.nodes.clone(), n, c, i }
+        (n, c, i)
     }
 
     /// Show `f` the records from `start` on, in engine order, until it says
     /// false.
     pub fn walk<'a>(&'a self, start: &[u8], mut f: impl FnMut(&'a Rec) -> bool) {
-        let at = self.seek(start, Version::MAX);
-        let (mut c, mut i) = (at.c, at.i);
-        for node in self.nodes.iter().skip(at.n) {
+        let (n, mut c, mut i) = self.place(start, Version::MAX);
+        for node in self.nodes.iter().skip(n) {
             for chunk in &node[c..] {
                 if !chunk[i..].iter().all(|r| f(r)) {
                     return;

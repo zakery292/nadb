@@ -236,14 +236,14 @@ impl View {
             }
         }
         for t in &self.l0 {
-            if let Some(r) = t.get(key, self.at) {
-                return r.val;
+            if let Some((_, v)) = t.get(key, self.at) {
+                return v;
             }
         }
         for lv in &self.levels {
             let i = lv.partition_point(|t| t.last_key.as_slice() < key);
-            if let Some(r) = lv.get(i).and_then(|t| t.get(key, self.at)) {
-                return r.val;
+            if let Some((_, v)) = lv.get(i).and_then(|t| t.get(key, self.at)) {
+                return v;
             }
         }
         None
@@ -325,18 +325,12 @@ impl View {
     /// first of a long range): read where they lie, without a merge of
     /// everything. None: too much to look at.
     fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+        // (A block is held once, not by each of its records: the counts of
+        // blocks that all readers use are what the cores wait for.)
+        #[derive(Clone, Copy)]
         enum At<'a> {
             Mem(&'a Rec),
-            Table(cache::Block, usize),
-        }
-        impl std::ops::Deref for At<'_> {
-            type Target = Rec;
-            fn deref(&self) -> &Rec {
-                match self {
-                    At::Mem(r) => r,
-                    At::Table(b, i) => &b[*i],
-                }
-            }
+            Table(usize, usize),
         }
         if start >= end || limit == 0 {
             return None;
@@ -344,6 +338,7 @@ impl View {
         // Records looked at in each memtable, table and level.
         let few = limit.saturating_mul(2).saturating_add(16).min(128);
         let mut found: Vec<At> = Vec::new();
+        let mut blocks: Vec<cache::Block> = Vec::new();
         // What is below this key has been seen in all of them.
         let mut known: Option<Vec<u8>> = None;
         let mut places = 0;
@@ -370,9 +365,13 @@ impl View {
             let mut n = 0;
             for t in &run[run.partition_point(|t| t.last_key.as_slice() < start)..] {
                 let on = t.first_key.as_slice() < end && t.walk(start, &mut |b, i| {
-                    let go = b[i].key.as_slice() < end && !last(&mut n, &b[i].key);
+                    let k = b.key(i).0;
+                    let go = k < end && !last(&mut n, k);
                     if go {
-                        found.push(At::Table(b.clone(), i));
+                        if !blocks.last().is_some_and(|l| Arc::ptr_eq(l, b)) {
+                            blocks.push(b.clone());
+                        }
+                        found.push(At::Table(blocks.len() - 1, i));
                     }
                     go
                 });
@@ -382,21 +381,32 @@ impl View {
             }
             places += usize::from(n > 0);
         }
+        let mut found: Vec<(&[u8], Version, At)> = found
+            .into_iter()
+            .map(|a| match a {
+                At::Mem(r) => (r.key.as_slice(), r.ver, a),
+                At::Table(b, i) => (blocks[b].key(i).0, blocks[b].key(i).1, a),
+            })
+            .collect();
         if places > 1 {
-            found.sort_by(|a, b| table::order(&a.key, a.ver, &b.key, b.ver));
+            found.sort_by(|a, b| table::order(a.0, a.1, b.0, b.1));
         }
         let (mut page, mut held, mut decided) = (Vec::new(), 0, None);
-        for (i, r) in found.iter().enumerate() {
-            if known.as_ref().is_some_and(|k| r.key >= *k) {
+        for (i, &(key, ver, at)) in found.iter().enumerate() {
+            if known.as_ref().is_some_and(|k| key >= k.as_slice()) {
                 break;
             }
-            if r.ver > self.at || decided.is_some_and(|d: usize| found[d].key == r.key) {
+            if ver > self.at || decided.is_some_and(|d: usize| found[d].0 == key) {
                 continue;
             }
             decided = Some(i);
-            if let Some(v) = &r.val {
-                held += r.key.len() + v.len();
-                page.push((r.key.clone(), v.clone()));
+            let val = match at {
+                At::Mem(r) => r.val.as_deref(),
+                At::Table(b, i) => blocks[b].val(i),
+            };
+            if let Some(v) = val {
+                held += key.len() + v.len();
+                page.push((key.to_vec(), v.to_vec()));
                 if page.len() >= limit || held >= bytes {
                     return Some((page, true));
                 }
@@ -1625,13 +1635,12 @@ impl Store {
         let probe = |m: &Mem| m.get(key, at).map(|r| (r.ver, r.val.clone()));
         let hit = probe(&self.mem)
             .or_else(|| self.imm.as_ref().and_then(probe))
-            .or_else(|| self.l0.iter().find_map(|t| t.get(key, at)).map(|r| (r.ver, r.val)))
+            .or_else(|| self.l0.iter().find_map(|t| t.get(key, at)))
             .or_else(|| {
                 self.levels.iter().find_map(|lv| {
                     let i = lv.partition_point(|t| t.last_key.as_slice() < key);
                     lv.get(i).and_then(|t| t.get(key, at))
                 })
-                .map(|r| (r.ver, r.val))
             });
         Ok(hit.and_then(|(ver, val)| val.map(|v| (ver, v))))
     }
