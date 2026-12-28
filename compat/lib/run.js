@@ -61,6 +61,9 @@ class Tally {
    *  behaviour the entry names), gives nadb's answer. */
   async confirmed(k, sql, a, how) {
     if (!k || !k.confirm) return k;
+    // Never a statement that writes: MySQL's tables would then have the
+    // change twice, and all that is read after it would differ.
+    if (!/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE)\b/i.test(sql)) return undefined;
     const other = k.confirm(sql);
     if (!other || other === sql || !this.mysql) return undefined;
     return compare(a, await this.mysql.ask(other), how) ? undefined : k;
