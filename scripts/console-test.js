@@ -12,7 +12,7 @@
 // Chromium that runs already (with --ignore-certificate-errors), in place of
 // CHROMIUM.
 'use strict';
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const fs = require('fs'), https = require('https'), os = require('os'), path = require('path');
 
 const P = Number(process.env.DRILL_PORT || 18150), HERE = __dirname;
@@ -27,7 +27,11 @@ let fails = 0;
 const step = (t) => console.log(`\n== ${t}`);
 const ok = (what, good, seen = '') => { console.log(good ? '   ok:' : '   FAILED:', what, seen === '' ? '' : `(${seen})`); if (!good) fails++; };
 const run = (cmd, args, options) => { const p = spawn(cmd, args, { stdio: 'ignore', ...options }); running.push(p); return p; };
-const node = (i) => run(BIN, ['serve', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
+const node = (i) => {
+  const p = run(BIN, ['serve', '--id', i, '--dir', `${DIR}/${i}`, ...(i < 2 ? ['--http', `127.0.0.1:${HTTP[i]}`, '--ui', UI] : []), ...(i === 0 ? ['--mysql', `127.0.0.1:${MYSQL}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${DIR}/${i}.log`, 'a')] });
+  if (spawnSync(path.join(HERE, 'running.sh'), [i, p.pid, `${DIR}/${i}.log`, P + i, P + 100 + i, ...(i < 2 ? [HTTP[i]] : []), ...(i === 0 ? [MYSQL] : [])].map(String), { stdio: 'inherit' }).status) process.exit(1);
+  return p;
+};
 process.on('exit', () => { for (const p of running) p.kill('SIGKILL'); fs.rmSync(DIR, { recursive: true, force: true }); });
 const sql = (t, pw = '') => execFileSync('mysql', ['--no-defaults', '--ssl-mode=REQUIRED', '-h127.0.0.1', `-P${MYSQL}`, '-uroot', '-e', t], { env: { ...process.env, MYSQL_PWD: pw }, stdio: 'pipe' });
 

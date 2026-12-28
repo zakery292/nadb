@@ -20,7 +20,7 @@ real() { MYSQL_PWD=${MYSQL_AT_PWD:-} mysql --no-defaults --default-character-set
 fails=0
 is() { if [ -n "$2" ] && [ "$2" = "$3" ]; then echo "   ok: $1"; else echo "   FAILED: $1:"; diff <(echo "$2") <(echo "$3") | head -8; fails=$((fails + 1)); fi; }
 
-"$here/local-cluster.sh" start >/dev/null
+"$here/local-cluster.sh" start >/dev/null || exit 1
 for _ in $(seq 100); do nadb -e "SELECT 1" >/dev/null 2>&1 && break; sleep 0.1; done
 nadb <<'SQL' || exit 1
 CREATE DATABASE IF NOT EXISTS out1; USE out1;

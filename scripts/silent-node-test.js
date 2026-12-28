@@ -2,7 +2,7 @@
 // have rows and a named lock: how long do clients of the Peacekeeper wait?
 //   node scripts/silent-node-test.js BINARY [PORT]
 // Needs compat/node_modules (mysql2). Its own three nodes, with a cluster key.
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '18660'] = process.argv.slice(2), P = +p0;
@@ -14,11 +14,13 @@ const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${d
 (async () => {
   let bad = 0, lead = null;
   const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };
+  for (const i of [0, 1, 2]) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) return 1;
   for (let i = 0; i < 50 && lead == null; i++) {
     await wait(200);
     const l = execFileSync(bin, ['status'], { env }).toString().split('\n').find((x) => x.includes('peacekeeper'));
     if (l) lead = +l.trim().split(/\s+/)[0];
   }
+  if (lead == null) throw new Error('no Peacekeeper');
   const open = (n) => mysql.createConnection({ host: '127.0.0.1', port: P + 6 + n, user: 'root', connectTimeout: 9000 });
   const a = await open(lead), b = await open(lead), c = await open(1 - lead), d = await open(1 - lead);
   await a.query('CREATE DATABASE f'); await a.query('CREATE TABLE f.t (id INT PRIMARY KEY, n INT)');

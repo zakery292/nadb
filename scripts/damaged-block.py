@@ -24,10 +24,12 @@ def ok(what, good, seen=""):
     print("   ok:" if good else "   FAILED:", what, f"({seen})" if seen != "" else "", flush=True)
     if not good: fails.append(what)
 
-def start(i):
+def start(i, sure=True):
     a = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=512M", BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
     if i < 2: a += ["--mysql", f"127.0.0.1:{P + 20 + i}"]
     procs[i] = subprocess.Popen(a, env=env, stdout=subprocess.DEVNULL, stderr=open(f"{DIR}/{i}.log", "a"))
+    ports = [P + i, P + 10 + i, *([P + 20 + i] if i < 2 else [])]
+    if sure and subprocess.run([HERE + "/running.sh", str(i), str(procs[i].pid), f"{DIR}/{i}.log", *map(str, ports)]).returncode: sys.exit(1)
 
 def finish():
     for p in procs.values():
@@ -79,7 +81,7 @@ if now is not None:
     until(lambda: sql(now, "INSERT IGNORE INTO t.few VALUES (3, 30)")[0])
     ok("with every row, and it writes", sql(now, "SELECT SUM(v), (SELECT LENGTH(v) FROM t.big) FROM t.few")[1] == "60\t9437184")
 
-start(at)
+start(at, sure=False)  # (it may well stop again)
 time.sleep(4)
 back = procs[at].poll() is None
 ok("started again it does not lead with the damaged file", leader() != at, "stopped again" if not back else "follows")

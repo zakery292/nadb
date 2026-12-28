@@ -109,11 +109,12 @@ impl Cluster {
     fn leader(&mut self) -> Result<usize, String> {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(30) {
-            for i in 0..2 {
+            // (The witness too: without it the others go on, and nothing is tested.)
+            for i in 0..3 {
                 if let Some(Ok(Some(how))) = self.servers[i].child.as_mut().map(|c| c.try_wait()) {
-                    return Err(format!("node {i} stopped: {how}"));
+                    return Err(format!("node {i} is not running: {how}"));
                 }
-                if connect(self.client_port(i)).and_then(|mut c| ask(&mut c, "PUT instant probe x")).is_some_and(|a| a.contains("\"ok\":true")) {
+                if i < 2 && connect(self.client_port(i)).and_then(|mut c| ask(&mut c, "PUT instant probe x")).is_some_and(|a| a.contains("\"ok\":true")) {
                     return Ok(i);
                 }
             }

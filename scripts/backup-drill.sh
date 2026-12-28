@@ -29,7 +29,7 @@ refused() { # text, words the refusal must have, command...
   local what=$1 words=$2 out; shift 2
   if out=$("$@" 2>&1); then bad "$what was taken"; elif grep -qi -- "$words" <<<"$out"; then good "$what is refused: $(grep -i -m1 -- "$words" <<<"$out" | cut -c1-150)"; else bad "$what: another error: $out"; fi
 }
-cluster() { "$here/local-cluster.sh" "$@" >/dev/null; }
+cluster() { "$here/local-cluster.sh" "$@" >/dev/null || { bad "local-cluster.sh $*"; return 1; }; }
 kill_node() { # and wait until it is gone
   local pid; pid=$(cat "$NADB_DATA/$1.pid"); kill -9 "$pid"; while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
 }
@@ -44,7 +44,7 @@ as_drill() { user=drill; MYSQL_PWD=drill-pw; }
 
 ACCOUNTS=200
 step "load: types, views, counters, foreign keys, large values, an account"
-cluster start; up
+cluster start || exit 1; up
 sql <<SQL || bad "schema"
 CREATE DATABASE IF NOT EXISTS drill; USE drill;
 CREATE TABLE accounts (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, balance DECIMAL(12,2) NOT NULL, UNIQUE KEY by_name (name), CHECK (balance > -1000000));

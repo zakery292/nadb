@@ -1,24 +1,26 @@
 // A Peacekeeper that freezes (SIGSTOP) must not hold up clients of the other
 // data node, whenever they connected: node scripts/freeze-test.js BINARY [PORT]
 // Needs compat/node_modules (mysql2). Its own three nodes on this machine.
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '18640'] = process.argv.slice(2), P = +p0;
 const cluster = `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}`;
 const env = { ...process.env, NADB_CLUSTER: cluster }, wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-freeze-'));
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: 'ignore' }));
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 const FREEZE = 6000;
 (async () => {
   let bad = 0;
   const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };
   let lead = null;
+  for (const i of [0, 1, 2]) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) return 1;
   for (let i = 0; i < 50 && lead == null; i++) {
     await wait(200);
     const l = execFileSync(bin, ['status'], { env }).toString().split('\n').find((x) => x.includes('peacekeeper'));
     if (l) lead = +l.trim().split(/\s+/)[0];
   }
+  if (lead == null) throw new Error('no Peacekeeper');
   const port = P + 6 + (1 - lead), open = () => mysql.createConnection({ host: '127.0.0.1', port, user: 'root', connectTimeout: 9000 });
   const c = await open();
   await c.query('CREATE DATABASE f'); await c.query('CREATE TABLE f.t (id INT PRIMARY KEY)');

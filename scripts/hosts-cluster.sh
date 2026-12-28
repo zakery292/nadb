@@ -32,7 +32,9 @@ key_args() { local n=0; for _ in $(keys); do echo -n " --key-file cluster.key$([
 start_node() {
   local h; h=$(host_of "$1")
   $SSH "$h" "cd ~/nadb-run && if [ -f node.pid ] && kill -0 \$(cat node.pid) 2>/dev/null; then echo 'node $1 already running'; else
-    NADB_CLUSTER='$NADB_CLUSTER' NADB_TLS='${NADB_TLS:-}' nohup ./nadb serve --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
+    NADB_CLUSTER='$NADB_CLUSTER' NADB_TLS='${NADB_TLS:-}' nohup ./nadb serve --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & p=\$!; echo \$p > node.pid
+    # (One whose port is taken ends at once.)
+    sleep 1; if kill -0 \$p 2>/dev/null; then echo 'node $1 started on $h'; else rm -f node.pid; echo \"node $1 is not running: \$(tail -n 1 node.log)\" >&2; exit 1; fi; fi"
 }
 
 stop_node() {

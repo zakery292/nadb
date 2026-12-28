@@ -48,6 +48,8 @@ def start(i, keys, more=[], at="127.0.0.1"):
     a += [*more, "--tls", TLS] if TLS != "on" else more
     if i < 2: a += ["--mysql", f"{at}:{MYSQL[i]}", "--http", f"{at}:{HTTP[i]}", "--ui", HERE + "/../ui"]
     procs[i] = subprocess.Popen(a, env=env, stderr=open(f"{DIR}/{i}.log", "a"))
+    ports = [PEER[i], CLIENT[i], *([MYSQL[i], HTTP[i]] if i < 2 else [])]
+    if subprocess.run([HERE + "/running.sh", str(i), str(procs[i].pid), f"{DIR}/{i}.log", *map(str, ports)]).returncode: sys.exit(1)
 
 def kill(i):
     procs[i].kill(); procs[i].wait()

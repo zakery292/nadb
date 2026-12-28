@@ -18,6 +18,11 @@ procs, failed = {}, 0
 def start(i):
     log = open(f"{DIR}/{i}.log", "a")
     procs[i] = subprocess.Popen([BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"], env=ENV, stdout=log, stderr=log)
+    here = os.path.dirname(os.path.abspath(__file__))
+    if subprocess.run([here + "/running.sh", str(i), str(procs[i].pid), f"{DIR}/{i}.log", str(PORT + i), str(PORT + 10 + i)]).returncode:
+        global failed
+        failed += 1
+        sys.exit(1)
 
 
 def stop(i, how):
