@@ -2229,6 +2229,10 @@ impl Test {
     fn passes(&self, cell: Option<Raw>) -> Result<bool, String> {
         use std::cmp::Ordering as O;
         let Some(cell) = cell else { return Ok(matches!(self.op, TestOp::Null(true))) };
+        // (The commonest, without building a value: P208.)
+        if let (Raw::Int(a), TestOp::Cmp(pass, Value::Int(b))) = (&cell, &self.op) {
+            return Ok(pass[(a.cmp(b) as i8 + 1) as usize]);
+        }
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
