@@ -79,9 +79,32 @@ fn outgoing(cat: &Catalog, t: &Arc<TableDef>) -> Result<Vec<Link>, String> {
     (0..t.foreign_keys.len()).map(|i| resolve(cat, t, i)).collect()
 }
 
-/// CREATE TABLE with checks on: every key must resolve now, as MySQL.
+/// CREATE TABLE with checks on: every key must resolve now, as MySQL, its
+/// columns of types that go together (3780).
 pub(crate) fn check_create(cat: &Catalog, t: &TableDef) -> Result<(), String> {
-    outgoing(cat, &Arc::new(t.clone())).map(|_| ())
+    outgoing(cat, &Arc::new(t.clone()))?.iter().try_for_each(fits)
+}
+
+/// MySQL's rule for the two sides of a key (P239): integers of one size and
+/// sign, texts of one character set and collation (lengths may differ),
+/// otherwise one type; a decimal's precision may differ. (Only at CREATE /
+/// ALTER: a table made before keeps working.)
+fn fits(l: &Link) -> Result<(), String> {
+    for (&c, &p) in l.cols.iter().zip(&l.ref_cols) {
+        let (a, b) = (&l.child.columns[c].kind, &l.parent.columns[p].kind);
+        let ok = match (a, b) {
+            (Kind::Int { bits: x, unsigned: u }, Kind::Int { bits: y, unsigned: v }) => x == y && u == v,
+            (Kind::Text { mode: x, cs: u, members: None, .. }, Kind::Text { mode: y, cs: v, members: None, .. }) => x == y && u == v,
+            (Kind::Dec { unsigned: u, .. }, Kind::Dec { unsigned: v, .. }) => u == v,
+            (Kind::Float { single: x, .. }, Kind::Float { single: y, .. }) => x == y,
+            (Kind::Bytes { .. }, Kind::Bytes { .. }) => true,
+            (a, b) => a == b,
+        };
+        if !ok {
+            return Err(format!("Referencing column '{}' and referenced column '{}' in foreign key constraint '{}' are incompatible.", l.child.columns[c].name, l.parent.columns[p].name, l.name));
+        }
+    }
+    Ok(())
 }
 
 /// ALTER TABLE with checks on: keys in other tables that point at `t` must
@@ -96,7 +119,8 @@ pub(crate) fn check_referrers(cat: &Catalog, t: &TableDef) -> Result<(), String>
             let fk = &c.foreign_keys[i];
             let full = if fk.ref_table.contains('.') { fk.ref_table.clone() } else { format!("{}.{}", table_db(c), fk.ref_table) };
             if full.eq_ignore_ascii_case(&t.name) {
-                resolve(cat, c, i).map_err(|e| format!("Cannot change table '{}': a foreign key of {} would break ({})", t.name, c.name, e))?;
+                let l = resolve(cat, c, i).map_err(|e| format!("Cannot change table '{}': a foreign key of {} would break ({})", t.name, c.name, e))?;
+                fits(&l)?;
             }
         }
     }

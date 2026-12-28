@@ -1003,10 +1003,16 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
             Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
             v => v.to_text().unwrap_or_default(),
         };
-        return Ok(Value::Text(match size() {
+        let t = match size() {
             Some(n) if ty.starts_with("char") || ty.starts_with("nchar") => t.chars().take(n).collect(),
             _ => t,
-        }));
+        };
+        // CONVERT(x USING cs), CAST(x AS CHAR CHARACTER SET cs): what the
+        // set cannot hold becomes '?', as MySQL (P236).
+        let low = ty.to_ascii_lowercase();
+        let set = low.strip_prefix("using ").or_else(|| low.split_once("character set ").or_else(|| low.split_once("charset ")).map(|(_, r)| r));
+        let cs = set.map(|r| crate::value::Charset::of(r.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or(""))).unwrap_or_default();
+        return Ok(Value::Text(if cs.first_bad(&t).is_some() { t.chars().map(|c| if cs.holds(c) { c } else { '?' }).collect() } else { t }));
     };
     let v = match v {
         Value::Json(t) if matches!(kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. }) => Value::Text(crate::jsonfn::unquoted(&t)),

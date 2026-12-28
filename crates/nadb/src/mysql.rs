@@ -991,6 +991,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column count doesn't match value count") => (1136, "21S01"),
         _ if d.ends_with("' is not base table") => (1347, "HY000"),
         _ if d.starts_with("unknown algorithm '") => (1800, "HY000"),
+        _ if d.starts_with("incorrect string value: '") && d.contains("' for column '") => (1366, "HY000"),
+        _ if d.starts_with("referencing column '") && d.ends_with("are incompatible.") => (3780, "HY000"),
         _ if d.starts_with("functional index on a column is not supported") => (3762, "HY000"),
         _ if d.starts_with("expression of functional index '") => (3758, "HY000"),
         _ if d == "the primary key cannot be a functional index" => (3756, "HY000"),
@@ -2505,7 +2507,7 @@ impl Conn {
                 c.kind = Some(match c.name.as_str() {
                     "Id" => Kind::Int { bits: 64, unsigned: true },
                     "Time" => Kind::Int { bits: 32, unsigned: false },
-                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None },
+                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full },
                 });
             }
         }

@@ -59,7 +59,7 @@ impl Column {
     pub(crate) fn shown_kind(&self) -> Kind {
         self.kind.clone().unwrap_or_else(|| match self.whole {
             Some(unsigned) => Kind::Int { bits: 64, unsigned },
-            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None },
+            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full },
         })
     }
 
@@ -794,7 +794,7 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
     match e {
         // LONGTEXT, as MySQL (P170: it was VAR_STRING).
-        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }),
+        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }),
         Expr::Func(n, a) if n == "json_value" => match a.get(2) {
             Some(Expr::Lit(Lit::Str(ty))) => crate::eval::cast_kind(ty),
             _ => None,
@@ -3081,7 +3081,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
-    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
         let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
@@ -3793,7 +3793,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
             kind: match (c.kind.clone(), c.mode) {
                 // A computed text's collation is its column's (REGEXP_REPLACE
                 // of a _bin column stays _bin when held).
-                (Some(Kind::Text { max_chars, max_bytes, members, .. }), Some(m)) if c.table.is_empty() => Kind::Text { max_chars, max_bytes, mode: m, members },
+                (Some(Kind::Text { max_chars, max_bytes, members, cs, .. }), Some(m)) if c.table.is_empty() => Kind::Text { max_chars, max_bytes, mode: m, members, cs },
                 (Some(k), _) => k,
                 (None, _) => if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) },
             },
@@ -3906,7 +3906,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     // as a BLOB); its rows are checked against it below.
     for (c, w) in first.columns.iter_mut().zip(width.iter_mut()) {
         if let (None, Some(n @ 1..)) = (&c.kind, *w) {
-            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None });
+            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full });
         }
     }
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
@@ -3966,7 +3966,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
 
 /// A column type for a computed derived-table column, from its values.
 fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>) -> Kind {
-    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None };
+    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full };
     let mut vals = vals.into_iter().filter(|v| !v.is_null());
     let first = vals.next();
     // (Numbers and texts together are held as texts.)
@@ -5756,7 +5756,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));
@@ -7425,10 +7425,17 @@ mod tests {
         // Review (95e2e62): an inline PRIMARY KEY / UNIQUE survives MODIFY
         // and CHANGE; a parent's collation change cannot orphan children.
         run(&db, "CREATE TABLE app.p (code VARCHAR(16) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, tag INT UNIQUE)").unwrap();
-        run(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_pc FOREIGN KEY (code) REFERENCES p (code))").unwrap();
+        // (A key of two collations is MySQL's 3780 now (P239): one made with
+        // checks off, as an older table, still finds its rows.)
+        let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
+        assert!(run(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_pc FOREIGN KEY (code) REFERENCES p (code))").unwrap_err().ends_with("are incompatible."));
+        run_as(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_pc FOREIGN KEY (code) REFERENCES p (code))", &off).unwrap();
         run(&db, "INSERT INTO p VALUES ('abc', 1)").unwrap();
         run(&db, "INSERT INTO c VALUES (1, 'ABC')").unwrap();
         assert!(run(&db, "ALTER TABLE p MODIFY code VARCHAR(16) COLLATE utf8mb4_bin").unwrap_err().contains("would lose their parent"));
+        assert!(run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap_err().ends_with("are incompatible."));
+        run(&db, "ALTER TABLE c MODIFY code VARCHAR(16) COLLATE utf8mb4_0900_ai_ci").unwrap();
+        run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap();
         run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap();
         let keys: Vec<(String, String)> = q(&db, "SHOW INDEX FROM p").into_iter().map(|r| (r[2].clone(), r[4].clone())).collect();
         assert_eq!(keys, vec![("PRIMARY".to_string(), "code".to_string()), ("tag".to_string(), "tag".to_string())]);
@@ -7495,7 +7502,8 @@ mod tests {
         // Review (4a5d546): a binary child under a folded parent key; the
         // child index must not hide 'ABC' from a delete of 'abc'.
         run(&db, "CREATE TABLE app.p (code VARCHAR(16) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)").unwrap();
-        run(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code))").unwrap();
+        let off0 = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
+        run_as(&db, "CREATE TABLE app.c (id INT PRIMARY KEY, code VARCHAR(16) COLLATE utf8mb4_bin, KEY ix_code (code), CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code))", &off0).unwrap();
         run(&db, "INSERT INTO p VALUES ('abc')").unwrap();
         run(&db, "INSERT INTO c VALUES (1, 'ABC')").unwrap();
         assert!(run(&db, "DELETE FROM p WHERE code = 'abc'").unwrap_err().contains("parent row"));

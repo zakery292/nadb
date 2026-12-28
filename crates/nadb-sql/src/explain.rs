@@ -765,7 +765,7 @@ fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
 
 /// The columns of MySQL's EXPLAIN.
 fn columns() -> Vec<Column> {
-    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None };
+    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full };
     let big = Kind::Int { bits: 64, unsigned: true };
     let of = |n: &str, kind: Kind| Column { kind: Some(kind), ..Column::computed(n.into()) };
     vec![

@@ -86,7 +86,7 @@ fn volatile(e: &Expr) -> bool {
 /// one nadb can tell (a CAST says it).
 fn expr_kind(e: &Expr, cols: &[ColDef], table: TextMode) -> Option<Kind> {
     let of = |x: &Expr| expr_kind(x, cols, table);
-    let text = |m: TextMode| Kind::Text { max_chars: Some(768), max_bytes: None, mode: m, members: None };
+    let text = |m: TextMode| Kind::Text { max_chars: Some(768), max_bytes: None, mode: m, members: None, cs: crate::value::Charset::Full };
     let mode_of = |x: &Expr| match of(x) {
         Some(Kind::Text { mode, .. }) => mode,
         _ => table,
@@ -278,9 +278,17 @@ impl TableDef {
         let mut columns = Vec::new();
         for c in &ct.columns {
             let coll = c.collate.clone().unwrap_or_else(|| c.charset.as_deref().map(default_collation).unwrap_or_else(|| table_coll.clone()));
+            let mut kind = Kind::from_type(&c.ty, TextMode::from_collation(&coll));
+            // The characters it holds: those of its character set (P236).
+            if let Kind::Text { cs, .. } = &mut kind {
+                // (CHAR(n) BINARY's collation is "_bin": the table's set.)
+                let of = |x: &str| x.split('_').next().unwrap_or("").to_string();
+                let set = c.charset.clone().unwrap_or_else(|| Some(of(&coll)).filter(|x| !x.is_empty()).unwrap_or_else(|| of(&table_coll)));
+                *cs = crate::value::Charset::of(&set);
+            }
             columns.push(ColDef {
                 name: c.name.clone(),
-                kind: Kind::from_type(&c.ty, TextMode::from_collation(&coll)),
+                kind,
                 stamp: c.ty.base == ast::Base::Timestamp,
                 nullable: c.nullable(),
                 default: c.default.clone(),

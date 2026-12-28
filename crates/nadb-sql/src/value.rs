@@ -62,6 +62,83 @@ pub(crate) fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), Str
     }
 }
 
+/// What characters a text column can hold: its character set's (P236;
+/// values are UTF-8 inside nadb whatever the set, as MySQL's utf8mb4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Charset {
+    /// utf8mb4, utf16, utf32, and the sets nadb does not know the table of.
+    #[default]
+    Full,
+    /// utf8mb3 and ucs2: the Basic Multilingual Plane (no emoji).
+    Mb3,
+    /// MySQL's latin1, which is Windows-1252 (with its five holes as C1).
+    Latin1,
+    Ascii,
+}
+
+impl Charset {
+    pub fn of(name: &str) -> Charset {
+        match name.to_ascii_lowercase().as_str() {
+            "ascii" => Charset::Ascii,
+            "latin1" => Charset::Latin1,
+            "utf8" | "utf8mb3" | "ucs2" => Charset::Mb3,
+            _ => Charset::Full,
+        }
+    }
+    pub fn holds(self, c: char) -> bool {
+        let u = c as u32;
+        match self {
+            Charset::Full => true,
+            Charset::Mb3 => u <= 0xFFFF,
+            Charset::Ascii => u < 0x80,
+            Charset::Latin1 => u < 0x80 || (0xA0..=0xFF).contains(&u) || CP1252.contains(&c) || matches!(u, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D),
+        }
+    }
+    /// The first character (its byte position) the set cannot hold.
+    pub fn first_bad(self, t: &str) -> Option<usize> {
+        if self == Charset::Full || (t.is_ascii() && self != Charset::Full) {
+            return None;
+        }
+        t.char_indices().find(|(_, c)| !self.holds(*c)).map(|(i, _)| i)
+    }
+    /// The bytes of `t` in this set (latin1: one a character), for a
+    /// conversion to binary; None: as they are (UTF-8).
+    pub fn encode(self, t: &str) -> Option<Vec<u8>> {
+        match self {
+            Charset::Latin1 => Some(
+                t.chars()
+                    .map(|c| match CP1252.iter().position(|x| *x == c) {
+                        Some(i) => 0x80 + CP1252_AT[i],
+                        None => c as u32 as u8,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Windows-1252's characters at 0x80..0x9F (but its holes), and where.
+const CP1252: [char; 27] = ['€', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', 'Ž', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', 'ž', 'Ÿ'];
+const CP1252_AT: [u8; 27] = [0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F];
+
+/// MySQL's way to show bytes it could not take: up to 6, printable ones as
+/// they are, others as \xHH, then "..." if there were more.
+pub fn printable(b: &[u8]) -> String {
+    let mut o = String::new();
+    for &x in b.iter().take(6) {
+        if (0x20..0x7F).contains(&x) {
+            o.push(x as char);
+        } else {
+            o.push_str(&format!("\\x{:02X}", x));
+        }
+    }
+    if b.len() > 6 {
+        o.push_str("...");
+    }
+    o
+}
+
 impl TextMode {
     pub fn from_collation(c: &str) -> TextMode {
         let c = c.to_ascii_lowercase();
@@ -98,7 +175,8 @@ pub enum Kind {
     Dec { precision: u8, scale: u8, unsigned: bool },
     Float { single: bool, unsigned: bool },
     /// max_chars None = unbounded text types (bounded by bytes).
-    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members> },
+    /// `cs`: the characters its character set holds (P236).
+    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members>, cs: Charset },
     /// `fixed`: BINARY(n), whose values are padded with zero bytes to n
     /// (P191), not VARBINARY or a BLOB.
     Bytes { max: Option<u64>, fixed: bool },
@@ -177,12 +255,12 @@ impl Kind {
             Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24), unsigned: t.unsigned },
             Base::Double => Kind::Float { single: false, unsigned: t.unsigned },
             Base::Bit => Kind::Bit { bits: a(0).unwrap_or(1).min(64) as u8 },
-            Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None },
-            Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None },
-            Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None },
-            Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None },
-            Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None },
-            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }) },
+            Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None, cs: crate::value::Charset::Full },
+            Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None, cs: crate::value::Charset::Full },
+            Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None, cs: crate::value::Charset::Full },
+            Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None, cs: crate::value::Charset::Full },
+            Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None, cs: crate::value::Charset::Full },
+            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }), cs: crate::value::Charset::Full },
             // (BINARY is BINARY(1).)
             Base::Binary => Kind::Bytes { max: Some(a(0).unwrap_or(1) as u64), fixed: true },
             Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64), fixed: false },
@@ -452,7 +530,7 @@ impl Value {
                 }
                 Ok(Value::Float(if *single { f as f32 as f64 } else { f }))
             }
-            Kind::Text { max_chars, max_bytes, members, .. } => {
+            Kind::Text { max_chars, max_bytes, members, cs, .. } => {
                 let self_number = if members.is_some() { self.as_number() } else { None };
                 let t = match self {
                     Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
@@ -465,6 +543,10 @@ impl Value {
                         None => m.find(&t).or_else(|| t.trim().parse().ok().filter(|&n: &i128| n > 0).and_then(|n| m.named(n))).ok_or_else(|| format!("{:?} is not one of the allowed values", t)),
                     }
                     .map(Value::Text);
+                }
+                // A character the column's set has not: MySQL's 1366 (strict).
+                if let Some(i) = cs.first_bad(&t) {
+                    return Err(format!("Incorrect string value: '{}'", printable(&t.as_bytes()[i..])));
                 }
                 if let Some(mc) = max_chars {
                     if t.chars().count() > *mc as usize {
@@ -716,9 +798,21 @@ pub fn key_part_len(b: &[u8], kind: &Kind, desc: bool) -> Option<usize> {
 /// A value a column refuses, in MySQL's words where MySQL has them: a
 /// text or bytes too long is "Data too long for column 'c' at row n"
 /// (1406; it was "column c: ... is longer than ...", 1105).
+/// The error of a generated column's value: a text its set cannot hold
+/// is MySQL's 1366, named by the column.
+pub fn generated_error(column: &str, e: String) -> String {
+    if e.starts_with("Incorrect string value: '") {
+        column_error(column, e, 1)
+    } else {
+        format!("generated column {}: {}", column, e)
+    }
+}
+
 pub fn column_error(column: &str, e: String, row: usize) -> String {
     if e.contains(" is longer than ") {
         format!("Data too long for column '{}' at row {}", column, row)
+    } else if e.starts_with("Incorrect string value: '") {
+        format!("{} for column '{}' at row {}", e, column, row)
     } else {
         format!("column {}: {}", column, e)
     }
@@ -950,7 +1044,7 @@ mod tests {
         let dk = Kind::Dec { precision: 10, scale: 2, unsigned: false };
         assert!(key(&Value::Dec(-150, 2), &dk) < key(&Value::Dec(-1, 2), &dk));
         assert!(key(&Value::Dec(-1, 2), &dk) < key(&Value::Dec(0, 2), &dk));
-        let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None };
+        let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None, cs: crate::value::Charset::Full };
         let ts = ["", "a", "a\0", "a\0b", "ab", "b"];
         for w in ts.windows(2) {
             assert!(key(&Value::Text(w[0].into()), &tk) < key(&Value::Text(w[1].into()), &tk), "{:?} {:?}", w[0], w[1]);
@@ -960,12 +1054,12 @@ mod tests {
 
     #[test]
     fn folded_text_is_case_and_accent_blind() {
-        let k = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_unicode_ci"), members: None };
+        let k = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_unicode_ci"), members: None, cs: crate::value::Charset::Full };
         assert_eq!(key(&Value::Text("Bob@Example.com".into()), &k), key(&Value::Text("bob@example.com".into()), &k));
         assert_eq!(key(&Value::Text("Café ".into()), &k), key(&Value::Text("cafe".into()), &k)); // PAD SPACE collation
-        let k9 = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_0900_ai_ci"), members: None };
+        let k9 = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_0900_ai_ci"), members: None, cs: crate::value::Charset::Full };
         assert_ne!(key(&Value::Text("cafe ".into()), &k9), key(&Value::Text("cafe".into()), &k9)); // NO PAD
-        let kb = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_bin"), members: None };
+        let kb = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_bin"), members: None, cs: crate::value::Charset::Full };
         assert_ne!(key(&Value::Text("A".into()), &kb), key(&Value::Text("a".into()), &kb));
     }
 
@@ -977,7 +1071,7 @@ mod tests {
         assert!(Value::Int(10_000).coerce(&d).is_err());
         assert!(Value::Int(300).coerce(&Kind::Int { bits: 8, unsigned: true }).is_err());
         assert_eq!(Value::Text("2026-1-2 3:04:05.123456".into()).coerce(&Kind::DateTime { fsp: 3 }).unwrap(), Value::Text("2026-01-02 03:04:05.123".into()));
-        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }) };
+        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }), cs: crate::value::Charset::Full };
         assert_eq!(Value::Text("WARNING".into()).coerce(&e).unwrap(), Value::Text("warning".into()));
         assert!(Value::Text("nope".into()).coerce(&e).is_err());
     }

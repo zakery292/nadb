@@ -2965,7 +2965,7 @@ UNLOCK TABLES;";
         // X'..' is bytes (as 0x..), so binary data survives; a text column
         // still stores it as text.
         assert_eq!(i.rows[1][2], Expr::Lit(Lit::Num("0x41".into())));
-        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None }).unwrap(), crate::value::Value::Text("A".into()));
+        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }).unwrap(), crate::value::Value::Text("A".into()));
     }
 
     #[test]
