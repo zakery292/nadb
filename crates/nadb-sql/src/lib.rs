@@ -28,6 +28,7 @@ pub mod jsonfn;
 pub mod lexer;
 pub mod load;
 pub mod parser;
+mod names;
 pub mod query;
 pub mod regexpfn;
 pub mod showstatus;

@@ -4,7 +4,7 @@
 //! 8.0 for every function here.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::json::{escaped, normalize, unescape};
 use crate::value::{parse_number, Value};
@@ -739,37 +739,42 @@ fn pretty(j: &J, pad: usize, out: &mut String) {
 /// anywhere).
 struct Search<'a> {
     pat: &'a str,
-    roots: Option<HashSet<*const J>>,
     one: bool,
     out: Vec<String>,
 }
 
 impl Search<'_> {
-    fn go(&mut self, j: &J, path: &mut String, inside: bool) {
-        let inside = inside || self.roots.as_ref().is_some_and(|r| r.contains(&(j as *const J)));
-        if self.one && !self.out.is_empty() {
-            return;
-        }
-        let len = path.len();
-        match j {
-            J::Str(s) if inside && crate::eval::like(s, self.pat, true) => self.out.push(path.clone()),
-            J::Arr(a) => {
-                for (i, x) in a.iter().enumerate() {
-                    path.push_str(&format!("[{}]", i));
-                    self.go(x, path, inside);
-                    path.truncate(len);
-                }
+    fn go(&mut self, j: &J, path: &mut String) {
+        let (pat, one, out) = (self.pat, self.one, &mut self.out);
+        places(j, path, &mut |j, path| {
+            if matches!(j, J::Str(s) if !(one && !out.is_empty()) && crate::eval::like(s, pat, true)) {
+                out.push(path.to_string());
             }
-            J::Obj(m) => {
-                for (k, x) in m {
-                    path.push('.');
-                    if plain_name(k) { path.push_str(k) } else { escaped(k, path) }
-                    self.go(x, path, inside);
-                    path.truncate(len);
-                }
+        });
+    }
+}
+
+/// Every value in `j`, itself first, with its path.
+fn places<'a>(j: &'a J, path: &mut String, f: &mut dyn FnMut(&'a J, &str)) {
+    f(j, path);
+    let len = path.len();
+    match j {
+        J::Arr(a) => {
+            for (i, x) in a.iter().enumerate() {
+                path.push_str(&format!("[{}]", i));
+                places(x, path, f);
+                path.truncate(len);
             }
-            _ => {}
         }
+        J::Obj(m) => {
+            for (k, x) in m {
+                path.push('.');
+                if plain_name(k) { path.push_str(k) } else { escaped(k, path) }
+                places(x, path, f);
+                path.truncate(len);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1152,14 +1157,31 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
                     _ => return Err("Incorrect arguments to ESCAPE".into()),
                 }
             }
-            let mut roots = None;
+            let mut s = Search { pat: &pat, one, out: Vec::new() };
+            // Path by path, each place once.
+            let mut roots = Vec::new();
             for p in a.iter().skip(4) {
                 let p = need!(path(p, false)?);
-                roots.get_or_insert_with(HashSet::new).extend(seek(&d, &p, false).into_iter().map(|j| j as *const J));
+                roots.extend(seek(&d, &p, false).into_iter().map(|j| j as *const J));
             }
-            let all = roots.is_none();
-            let mut s = Search { pat: &pat, roots, one, out: Vec::new() };
-            s.go(&d, &mut "$".to_string(), all);
+            if a.len() > 4 {
+                let wanted: HashSet<*const J> = roots.iter().copied().collect();
+                let mut at = HashMap::new();
+                places(&d, &mut "$".to_string(), &mut |j, path| {
+                    if wanted.contains(&(j as *const J)) {
+                        at.insert(j as *const J, (j, path.to_string()));
+                    }
+                });
+                for r in roots {
+                    if let Some((j, path)) = at.get_mut(&r) {
+                        s.go(j, path);
+                    }
+                }
+                let mut seen = HashSet::new();
+                s.out.retain(|p| seen.insert(p.clone()));
+            } else {
+                s.go(&d, &mut "$".to_string());
+            }
             let mut out: Vec<J> = s.out.into_iter().map(J::Str).collect();
             match out.len() {
                 0 => Ok(Value::Null),

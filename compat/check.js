@@ -93,10 +93,10 @@ check('mysql2', 'binary data round trip (Buffer)', async ({ c }) => {
   const [rows] = await c.query("SELECT raw FROM m_items WHERE sku = 'a'");
   return Buffer.isBuffer(rows[0].raw) && rows[0].raw.equals(buf);
 }, eq(true));
-check('mysql2', 'binary parameter echoed by SELECT stays a Buffer', async ({ c }) => {
-  const [[r]] = await c.execute('SELECT ? AS a, ? AS b', [Buffer.from([0, 1, 255]), Buffer.from('abc')]);
-  return [Buffer.isBuffer(r.a) && r.a.equals(Buffer.from([0, 1, 255])), Buffer.isBuffer(r.b) && r.b.toString() === 'abc'];
-}, eq([true, true]));
+check('mysql2', 'a Buffer as a parameter outside a binary column is a text', async ({ c }) => {
+  const [[r]] = await c.execute('SELECT ? AS a, ? = ? AS b, HEX(?) AS c', [Buffer.from('abc'), Buffer.from('ab'), 'AB', Buffer.from([0, 1, 255])]);
+  return [r.a, r.b, r.c];
+}, eq(['abc', 1, '0001FF']));
 check('mysql2', 'foreign keys: ER_NO_REFERENCED_ROW_2 1452 and ER_ROW_IS_REFERENCED_2 1451', async ({ c }) => {
   await c.query('DROP TABLE IF EXISTS m_child');
   await c.query('DROP TABLE IF EXISTS m_parent');
@@ -141,8 +141,8 @@ check('mysql2', 'pool: 20 queries in parallel', async ({ pool }) => {
 }, eq(190));
 check('mysql2', 'LAST_INSERT_ID() after an insert', async ({ c }) => {
   await c.query("INSERT INTO m_items (sku) VALUES ('lid')");
-  return (await c.query('SELECT LAST_INSERT_ID() AS id'))[0][0].id;
-}, eq(4));
+  return (await c.query("SELECT id = LAST_INSERT_ID() AS same FROM m_items WHERE sku = 'lid'"))[0][0].same;
+}, eq(1)); // (Which number: MySQL uses one up for a refused insert, see features.js.)
 check('mysql2', 'EXPLAIN: columns and a key look-up', async ({ c }) => {
   const [r, f] = await c.query("EXPLAIN SELECT note FROM m_items WHERE sku = 'a'");
   return [f.map((x) => x.name).join(), r.length, r[0].id, r[0].select_type, r[0].type, r[0].key, r[0].key_len, r[0].ref, r[0].rows, r[0].Extra];

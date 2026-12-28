@@ -231,6 +231,9 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     if let Some(c) = ct.columns.iter().find(|c| c.ty.base == crate::ast::Base::Set && c.ty.members.len() > 64) {
         return Err(format!("Too many strings for column {} and SET", c.name));
     }
+    if let Some(why) = ct.columns.iter().find_map(|c| c.not_yet) {
+        return Err(why.into());
+    }
     let own = ct.columns.iter().flat_map(|c| c.generated.as_ref().map(|g| &g.0).into_iter().chain(match &c.default {
         Some(ast::Default::Expr(e)) => Some(e),
         _ => None,

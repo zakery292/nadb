@@ -20,5 +20,6 @@ module.exports = [
   list('bytes', 'binary strings that are no UTF-8: comparisons, sorts, joins, functions', ['bya', 'byk']),
   list('functions', 'functions one by one: bits, angles, addresses, UUID, AES, RAND(n), LAST_INSERT_ID(n), JSON_VALUE ... ON EMPTY, and their errors', ['fna', 'fnb', 'fnq1', 'fnq2', 'fnq3', 'fnq4', 'fnq5']),
   list('syntax', 'rows, ANY and ALL, ESCAPE, USING and NATURAL, hints, TABLE and VALUES, INSERT SET, LATERAL, := in a query', ['sya', 'syb', 'syc']),
+  list('spellings', 'other ways to write a thing: types, literals, WITH before a write; sql_select_limit, sql_safe_updates, sql_mode ANSI', ['spa', 'spb', 'spc', 'spd']),
   list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
 ];

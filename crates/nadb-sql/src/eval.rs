@@ -1064,6 +1064,14 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
     })
 }
 
+/// A text as the double it starts with: '12ab' is 12.
+fn number_in(v: Value) -> Value {
+    match v {
+        Value::Text(_) | Value::Bytes(_) => Value::Float(leading_number(&v.to_text().unwrap_or_default()).as_f64().unwrap_or(0.0)),
+        v => v,
+    }
+}
+
 /// The number a text starts with ("12.5kg" is 12.5, "x" is 0).
 pub(crate) fn leading_number(t: &str) -> Value {
     let t = t.trim_start();
@@ -1281,6 +1289,10 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Bytes(b) => Value::Text(b.iter().map(|x| format!("{:02X}", x)).collect()),
             Value::Int(i) => Value::Text(format!("{:X}", i)),
             Value::UInt(u) => Value::Text(format!("{:X}", u)),
+            // (Of a number the whole number nearest: a double's half goes to
+            // the even one, a decimal's away from zero.)
+            Value::Dec(d, s) => Value::Text(format!("{:X}", crate::value::rescale(d, s, 0).clamp(i64::MIN as i128, i64::MAX as i128) as i64)),
+            Value::Float(f) => Value::Text(format!("{:X}", f.round_ties_even() as i64)),
             v => Value::Text(v.to_text().unwrap_or_default().bytes().map(|x| format!("{:02X}", x)).collect()),
         },
         "unhex" => match arg(0).to_text() {
@@ -1294,8 +1306,16 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Null => Value::Null,
             v => Value::Float(v.as_f64().unwrap_or(0.0).abs()),
         },
-        "floor" => arg(0).as_f64().map(|f| Value::Int(f.floor() as i64)).unwrap_or(Value::Null),
-        "ceil" | "ceiling" => arg(0).as_f64().map(|f| Value::Int(f.ceil() as i64)).unwrap_or(Value::Null),
+        // (Of an exact number a whole one, of any other a double.)
+        "floor" | "ceil" | "ceiling" => match number_in(arg(0)) {
+            v @ (Value::Null | Value::Int(_) | Value::UInt(_)) => v,
+            Value::Dec(d, s) => {
+                let p = 10i128.pow(u32::from(s).min(38));
+                let n = if name == "floor" { d.div_euclid(p) } else { -(-d).div_euclid(p) };
+                i64::try_from(n).map_or(Value::Dec(n, 0), Value::Int)
+            }
+            v => v.as_f64().map_or(Value::Null, |f| Value::Float(if name == "floor" { f.floor() } else { f.ceil() })),
+        },
         "round" => {
             let d = arg(1).as_i128().unwrap_or(0).clamp(-38, 30) as i32;
             if a.len() > 1 && arg(1).is_null() {
@@ -1384,16 +1404,17 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             _ => Value::Null,
         },
         "format" => {
+            let mut way = ('.', Some(','), false);
             if a.len() > 2 {
-                match arg(2).to_text() {
-                    Some(l) if l.eq_ignore_ascii_case("en_US") => {}
-                    None => {}
-                    Some(l) => return Err(format!("FORMAT with locale '{}' is not supported yet (only en_US)", l)),
+                let name = arg(2).to_text();
+                match name.as_deref().and_then(crate::names::locale) {
+                    Some(l) => way = l,
+                    None => ctx.more.warn(1649, format!("Unknown locale: '{}'", name.as_deref().unwrap_or("NULL"))),
                 }
             }
             match (arg(0), arg(1).as_i128()) {
                 (Value::Null, _) | (_, None) => Value::Null,
-                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8)),
+                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8, way)),
             }
         }
         "md5" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::hex(&crate::hashfn::md5(&b)))).unwrap_or(Value::Null),
@@ -1759,8 +1780,8 @@ fn substring_index(t: &str, d: &str, n: i128) -> String {
 }
 
 /// FORMAT(x, d): rounded to d places (half away from zero, as ROUND for
-/// exact numbers), thousands separated by commas.
-fn format_number(x: &Value, d: u8) -> String {
+/// exact numbers), its digits in groups as the locale has them.
+fn format_number(x: &Value, d: u8, (point, between, indian): (char, Option<char>, bool)) -> String {
     let fixed = match exact(x) {
         Some((v, s)) => {
             // More places than the number has: digits appended as text (in
@@ -1782,13 +1803,14 @@ fn format_number(x: &Value, d: u8) -> String {
     let (int, frac) = rest.split_once('.').map(|(i, f)| (i, Some(f))).unwrap_or((rest, None));
     let mut grouped = String::new();
     for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            grouped.push(',');
+        let left = int.len() - i;
+        if i > 0 && (left == 3 || if indian { left > 3 && left % 2 == 1 } else { left % 3 == 0 }) {
+            grouped.extend(between);
         }
         grouped.push(c);
     }
     match frac {
-        Some(f) => format!("{}{}.{}", sign, grouped, f),
+        Some(f) => format!("{}{}{}{}", sign, grouped, point, f),
         None => format!("{}{}", sign, grouped),
     }
 }

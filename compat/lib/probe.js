@@ -52,14 +52,18 @@ async function probe(nadbAt, mysqlAt, db) {
 
 function verdict(statements, [mine, ref]) {
   let note = '', alone = false;
+  const both = statements.flatMap((_, i) => (ref && ref[i] && ref[i].error && mine[i].error ? [i] : [])); // (refused by MySQL too)
   for (const [i, st] of statements.entries()) {
     const sql = st.sql || st, a = mine[i], b = ref && ref[i];
     if (st.see === 'alone') alone = true;
-    if (!b) { if (a.error) return { status: 'refused', sql, why: text(a) }; continue; }
+    if (!b) { if (a.error) return { status: 'refused', at: i, sql, why: text(a) }; continue; }
     // MySQL's own refusal is an answer (a CHECK that fails), but only when
     // something before it was answered or nadb gives the same one.
+    // (What nadb does not have it says itself, also where MySQL's server is
+    // not set up for it.)
+    if (b.error && a.error && [1235, 1064].includes(a.error) && a.error !== b.error) return { status: 'refused', at: i, sql, why: `${text(a)}; MySQL here: ${text(b)}` };
     if (b.error && i === 0 && a.error !== b.error) return { status: 'no mysql', sql, why: text(b) };
-    if (a.error && !b.error) return { status: 'refused', sql, why: text(a) };
+    if (a.error && !b.error) return { status: 'refused', at: i, sql, why: text(a) };
     if (st.see && !b.error) {
       if (st.see === 'columns' && a.names.join() !== b.names.join()) return { status: 'different', sql, why: `columns ${a.names.join(', ')}; MySQL: ${b.names.join(', ')}` };
       continue;
@@ -70,7 +74,7 @@ function verdict(statements, [mine, ref]) {
     else if (d && d.kind === 'type') note = `same values, other column type: ${d.nadb}; MySQL: ${d.mysql}`;
     else if (d) return { status: 'different', sql, why: `${d.nadb}; MySQL: ${d.mysql}` };
   }
-  return { status: alone ? 'not asked' : ref ? 'same' : 'answered', why: note };
+  return { status: alone ? 'not asked' : ref ? 'same' : 'answered', why: note, both };
 }
 
 /** What MySQL's own help names and features.js does not (see NOT_MEASURED):

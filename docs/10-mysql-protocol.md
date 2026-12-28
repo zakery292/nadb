@@ -440,9 +440,12 @@ it is the default: nadb would forget it.
   (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,
   `NO_ENGINE_SUBSTITUTION`, `NO_DIR_IN_CREATE` and `IGNORE_SPACE` are taken
   without effect. Without STRICT nadb stays strict: a value that does not fit is
-  refused where MySQL cuts it and warns. Modes that change what a statement
-  means are refused (1235): `ANSI_QUOTES`, `ANSI`, `PIPES_AS_CONCAT`,
-  `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`,
+  refused where MySQL cuts it and warns. `ANSI`, `ANSI_QUOTES`,
+  `PIPES_AS_CONCAT` and `REAL_AS_FLOAT` are followed (`ansi.rs` writes the
+  statement as nadb reads it); refused in them: `||` in a CREATE or ALTER, and
+  SHOW CREATE with ANSI_QUOTES. Other modes that change what a statement
+  means are refused (1235):
+  `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`,
   `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
@@ -456,9 +459,15 @@ it is the default: nadb would forget it.
   offset, and refused with a clear text: a literal DEFAULT of a TIMESTAMP
   column, and an ALTER that rewrites a table that has one; and `SHOW CREATE
   TABLE` shows such a DEFAULT in UTC. Prepared rows go in one by one then.
-- `timestamp`, `insert_id`, `last_insert_id`, `sql_select_limit`,
-  `auto_increment_increment`, `auto_increment_offset` and `sql_auto_is_null` are
-  refused (1235) unless set to their default. Others are passed over.
+- **sql_select_limit** cuts a SELECT without a LIMIT of its own, and the lists
+  of SHOW; not the SELECT of an INSERT or CREATE TABLE.
+- **sql_safe_updates**: an UPDATE or DELETE without LIMIT that finds its rows by
+  no key is 1175. One of joined tables is then refused (1235).
+- `insert_id`, `last_insert_id`, `auto_increment_increment`,
+  `auto_increment_offset`, `sql_auto_is_null`, `lc_time_names`,
+  `default_week_format` and `div_precision_increment` are refused (1235) unless
+  set to their default, and so is SET NAMES of another character set than
+  UTF-8. Others are passed over.
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its

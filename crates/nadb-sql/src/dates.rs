@@ -1031,6 +1031,19 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         }
         "extract" => {
             let unit = text(0).unwrap_or_default();
+            // Two or more: DAY_MINUTE of the 2nd, 01:02 is 20102.
+            const NAMES: [&str; 5] = ["day", "hour", "minute", "second", "microsecond"];
+            let at = |n: &str| NAMES.iter().position(|x| *x == n);
+            if let Some((from, to)) = unit.split_once('_').and_then(|(a, b)| Some((at(a)?, at(b)?))).filter(|(a, b)| a < b) {
+                let Some((t, _)) = time_of(arg(1)) else { return Some(Ok(Value::Null)) };
+                let text = arg(1).to_text().unwrap_or_default();
+                let dated = text.contains(' ') && text.trim_start().get(..5).is_some_and(|h| h[..4].bytes().all(|c| c.is_ascii_digit()) && h.as_bytes()[4].is_ascii_punctuation()) || text.len() >= 12 && text.bytes().all(|c| c.is_ascii_digit());
+                let day = if from > 0 || !dated { 0 } else { Dt::parse(arg(1)).map_or(0, |x| x.d) };
+                let us = t.abs();
+                let all = [day, us / 3_600_000_000, us / 60_000_000 % 60, us / 1_000_000 % 60, us % 1_000_000];
+                let v = (from..=to).fold(0, |v, i| v * if i == 4 { 1_000_000 } else { 100 } + all[i]);
+                return Some(Ok(Value::Int(if t < 0 { -v } else { v })));
+            }
             if !matches!(unit.as_str(), "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second" | "microsecond" | "year_month") {
                 return Some(Err(format!("EXTRACT({}) is not supported yet", unit.to_uppercase())));
             }

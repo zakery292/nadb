@@ -16,7 +16,36 @@ pub enum Plan {
     /// each variable is set to (counted from the first, or from the last if
     /// a `*` comes before), and whether that is certain with several rows:
     /// the last one is then the one MySQL assigns last.
+    /// SELECT ... INTO @a, @b: without the INTO, and the variables.
+    Into { sql: String, names: Vec<String> },
     Reads { sql: String, sets: Vec<(usize, bool, String)>, many: bool },
+}
+
+/// SELECT ... INTO @a, @b, after the list of what it reads or at its end.
+fn into(sql: &str) -> Option<Result<Plan, ()>> {
+    let first = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '(').get(..6)?;
+    if !(first.eq_ignore_ascii_case("SELECT") || first.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("WITH"))) || !sql.contains('@') || !sql.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"INTO")) {
+        return None;
+    }
+    let toks = tokenize(sql).ok()?;
+    let mut depth = 0;
+    let at = toks.iter().position(|t| {
+        match t.tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && word(&t.tok, "INTO")
+    })?;
+    let (mut names, mut i) = (vec![variable(&toks.get(at + 1)?.tok)?], at + 2);
+    while matches!(toks[i].tok, Tok::Sym(",")) {
+        names.push(variable(&toks.get(i + 1)?.tok)?);
+        i += 2;
+    }
+    if sql.contains(":=") {
+        return Some(Err(()));
+    }
+    Some(Ok(Plan::Into { sql: format!("{} {}", &sql[..toks[at].start], &sql[toks[i - 1].end..]), names }))
 }
 
 impl Plan {
@@ -24,7 +53,7 @@ impl Plan {
     pub fn text(&self) -> String {
         match self {
             Plan::Items(l) => format!("SELECT {}", l.iter().map(|i| format!("({}) AS {}", i.text, quoted(i.alias.as_ref().unwrap_or(&i.title)))).collect::<Vec<_>>().join(", ")),
-            Plan::Reads { sql, .. } => sql.clone(),
+            Plan::Reads { sql, .. } | Plan::Into { sql, .. } => sql.clone(),
         }
     }
 }
@@ -53,6 +82,9 @@ fn variable(t: &Tok) -> Option<String> {
 /// None: no variable is assigned in it (SET's own assignments are not
 /// meant). An error: one is, where it cannot be answered.
 pub fn plan(sql: &str) -> Option<Result<Plan, ()>> {
+    if let Some(p) = into(sql) {
+        return Some(p);
+    }
     if !sql.contains(":=") {
         return None;
     }
@@ -260,6 +292,11 @@ mod tests {
         };
         assert_eq!(reads("SELECT x, @V := MAX(id), @w:=1 FROM t"), ("SELECT x, MAX(id) AS `@V := MAX(id)`, 1 AS `@w:=1` FROM t".into(), vec![(1, false, "@v".into()), (2, false, "@w".into())], false));
         assert_eq!(reads("SELECT @v:=id  FROM t LIMIT 1").0, "SELECT id AS `@v:=id  `  FROM t LIMIT 1");
+        for (q, sql, names) in [("SELECT 1, 2 INTO @a, @B", "SELECT 1, 2  ", vec!["@a", "@b"]), ("SELECT id INTO @a FROM t WHERE x = 'INTO @c'", "SELECT id   FROM t WHERE x = 'INTO @c'", vec!["@a"])] {
+            assert_eq!(plan(q), Some(Ok(Plan::Into { sql: sql.into(), names: names.into_iter().map(String::from).collect() })), "{}", q);
+        }
+        assert_eq!(plan("SELECT 1 INTO OUTFILE '@a'"), None);
+        assert_eq!(plan("INSERT INTO t VALUES (@a)"), None);
         let five = "(5)".to_string();
         assert_eq!(seen(None, "(5)").as_deref(), Some("CONCAT((5))"));
         assert_eq!(seen(Some(&five), "(7)").as_deref(), Some("(7)"));
