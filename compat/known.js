@@ -72,7 +72,7 @@ module.exports = [
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
     reason: 'a primary key compared with the AVG of a subquery: MySQL cuts it to a whole number and finds id 1 for 1.3333' },
-  { id: 'json-equal-through-folded-join', part: 'jointypes', kind: 'wrong', sql: /\bJOIN \w+ (\w+) ON (\w+)\.(g|s)=(\w+)\.\3 (LEFT )?JOIN \w+ (\w+) ON \6\.j=(\2|\4)\.\3\b/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
+  { id: 'json-equal-through-folded-join', part: 'jointypes', kind: 'wrong', sql: /\bJOIN \w+ (\w+) ON (\w+)\.(g|s)=(\w+)\.\3 (LEFT )?JOIN \w+ (\w+) ON (\6\.j=(\2|\4)\.\3|(\2|\4)\.\3=\6\.j)(?!\w)/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
     reason: 'a JSON column = a text column that is joined to a third by a _ci collation: MySQL puts the third column (ß, á) in place of the named one (a) and compares it as JSON, bytes, so rows go missing (the same rows match with p.id IN (2,3) and do not with p.id = 3); nadb compares the column named' },
   { id: 'joined-update-reads-own-write', part: 'joinwrites', kind: 'wrong',
     sql: /^UPDATE (\w+) (INNER )?JOIN (\w+) ON [^;]* SET (?=[^;]*\b(\1\.\w+=[^;,]*\b\3\.(\w+)\b[^;]*\b\3\.\5=|\3\.\w+=[^;,]*\b\1\.(\w+)\b[^;]*\b\1\.\6=))/,
