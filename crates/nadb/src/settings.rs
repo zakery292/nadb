@@ -31,6 +31,8 @@ pub struct Settings {
     /// sql_select_limit, sql_safe_updates.
     pub select_limit: Option<u64>,
     pub safe_updates: bool,
+    /// max_execution_time, in milliseconds; 0: none.
+    pub exec_max: u64,
 }
 
 impl Settings {
@@ -61,6 +63,9 @@ impl Settings {
         if self.safe_updates {
             o += " safe";
         }
+        if self.exec_max != 0 {
+            o += &format!(" mx:{}", self.exec_max);
+        }
         o
     }
     pub fn modes(&self) -> u8 {
@@ -78,7 +83,7 @@ impl Settings {
         s.isolation = self.isolation;
         s.stamp = self.stamp;
         (s.select_limit, s.safe_updates) = (self.select_limit, self.safe_updates);
-        (s.concat_max, s.no_notes, s.errors_kept) = (self.concat_max, self.no_notes, self.errors_kept);
+        (s.concat_max, s.no_notes, s.errors_kept, s.exec_max) = (self.concat_max, self.no_notes, self.errors_kept, self.exec_max);
     }
 }
 
@@ -92,6 +97,8 @@ pub enum Change {
     ConcatMax(u64),
     SelectLimit(u64),
     SafeUpdates(bool),
+    /// max_execution_time, in milliseconds.
+    ExecMax(u64),
     Stamp(u64),
     Notes(bool),
     ErrorsKept(u64),
@@ -223,7 +230,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && !matches!(name.as_str(), "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -263,6 +270,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "group_concat_max_len" => Some(("group_concat_max_len", 4, u64::MAX, rules::CONCAT_MAX)),
             "sql_select_limit" => Some(("sql_select_limit", 0, u64::MAX, u64::MAX)),
             "max_error_count" => Some(("max_error_count", 0, 65_535, crate::warnings::SHOWN)),
+            "max_execution_time" => Some(("max_execution_time", 0, u64::MAX, 0)),
             _ => None,
         };
         if v.is_null() && !default && counts.is_none() {
@@ -283,6 +291,10 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                     Value::Dec(d, 0) => *d,
                     _ => return Err((1232, "42000", format!("Incorrect argument type to variable '{}'", n))),
                 };
+                // (A number past an unsigned BIGINT is no number to it.)
+                if n == "max_execution_time" && asked > u64::MAX as i128 {
+                    return Err((1232, "42000", format!("Incorrect argument type to variable '{}'", n)));
+                }
                 let taken = asked.clamp(least as i128, most as i128) as u64;
                 if n == "max_error_count" && taken > crate::warnings::SHOWN {
                     return Err((1235, "42000", format!("max_error_count over {} is not supported yet", crate::warnings::SHOWN)));
@@ -293,13 +305,14 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 match n {
                     "max_error_count" => Change::ErrorsKept(taken),
                     "sql_select_limit" => Change::SelectLimit(taken),
+                    "max_execution_time" => Change::ExecMax(taken),
                     _ => Change::ConcatMax(taken),
                 }
             }
             "timestamp" => {
                 let secs = match &v {
                     _ if default => 0.0,
-                    Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_) => v.as_f64().unwrap_or(0.0),
+                    Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_) => v.as_f64().unwrap_or(0.0),
                     _ => return Err((1232, "42000", "Incorrect argument type to variable 'timestamp'".into())),
                 };
                 if secs < 0.0 && scope != Scope::Global {
@@ -351,6 +364,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::TimeZone(_, off) => *off == 0,
                 Change::Cipher(m) => *m == 0,
                 Change::ConcatMax(n) => *n == rules::CONCAT_MAX,
+                Change::ExecMax(n) => *n == 0,
                 Change::Notes(on) => *on,
                 Change::SelectLimit(n) => *n == u64::MAX,
                 Change::SafeUpdates(on) => !on,
@@ -504,6 +518,16 @@ mod tests {
     #[test]
     fn set_reads_assignments_not_substrings() {
         use Change::*;
+        // (max_execution_time: below.)
+        assert_eq!(set("SET max_execution_time = 300"), Ok(vec![ExecMax(300)]));
+        assert_eq!(set("SET @@session.max_execution_time = DEFAULT"), Ok(vec![ExecMax(0)]));
+        assert_eq!(set("SET max_execution_time = -1"), Ok(vec![Adjusted("max_execution_time", "-1".into()), ExecMax(0)]));
+        assert_eq!(set("SET max_execution_time = 18446744073709551615"), Ok(vec![ExecMax(u64::MAX)]));
+        for bad in ["SET max_execution_time = 18446744073709551616", "SET max_execution_time = '300'", "SET max_execution_time = ON", "SET max_execution_time = 1.5", "SET max_execution_time = 1e3", "SET max_execution_time = @none"] {
+            assert_eq!(set(bad), Err(1232), "{}", bad);
+        }
+        assert_eq!(set("SET GLOBAL max_execution_time = 0"), Ok(vec![]));
+        assert_eq!(set("SET GLOBAL max_execution_time = 5"), Err(1235));
         assert_eq!(set("SET autocommit=FALSE"), Ok(vec![Autocommit(false)]));
         assert_eq!(set("SET autocommit = 0, foreign_key_checks = OFF"), Ok(vec![Autocommit(false), ForeignKeys(false)]));
         assert_eq!(set("SET @@session.autocommit=1;"), Ok(vec![Autocommit(true)]));

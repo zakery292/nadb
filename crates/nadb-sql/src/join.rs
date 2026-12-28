@@ -256,7 +256,8 @@ impl Fast {
             let kind = &t.columns[*c].kind;
             let fraction = match v {
                 Value::Float(f) => f.is_finite() && f.fract() != 0.0,
-                Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).is_some_and(|p| m % p != 0),
+                Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).is_none_or(|p| m % p != 0) && *m != 0,
+                Value::Big(n) => n.short().places() > 0,
                 _ => false,
             };
             if fraction && matches!(kind, Kind::Int { .. }) {
@@ -563,7 +564,7 @@ impl KeyKind {
         let k = KeyKind::default();
         Some(match v {
             Value::Int(_) | Value::UInt(_) => KeyKind { whole: true, ..k },
-            Value::Dec(..) => KeyKind { dec: true, ..k },
+            Value::Dec(..) | Value::Big(_) => KeyKind { dec: true, ..k },
             Value::Float(_) => KeyKind { float: true, ..k },
             Value::Text(_) => KeyKind { text: true, ..k },
             Value::Bytes(_) => {
@@ -597,6 +598,11 @@ pub(super) fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, Ke
             }
             num(m as f64 / 10f64.powi(i32::from(s)))
         }
+        // (Equal to a smaller form with fewer zeros behind the point.)
+        Value::Big(n) => match n.short().value() {
+            Value::Big(n) => num(n.to_f64()),
+            v => return Some((join_key(&v, mode)?.0, kind)),
+        },
         Value::Float(f) => num(*f),
         Value::Text(t) => JoinKey::Text(crate::eval::text_key(t, mode).into_bytes()),
         // (Compared byte by byte the key of a text is its bytes too. Without

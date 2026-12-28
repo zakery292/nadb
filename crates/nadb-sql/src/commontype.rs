@@ -168,6 +168,41 @@ pub(crate) fn children(e: &Expr, on: &dyn Fn(&Expr) -> Expr) -> Expr {
     }
 }
 
+/// How many digits a number has before the point at most, by its type, as
+/// MySQL counts them.
+pub(crate) fn whole_digits(e: &Expr, sources: &Sources) -> u32 {
+    let of = |x: &Expr| whole_digits(x, sources);
+    let most = |a: &[Expr]| a.iter().map(of).max().unwrap_or(0);
+    let scale = |x: &Expr| if let Some(Kind::Dec { scale, .. }) = num_kind(x, sources) { u32::from(scale) } else { 0 };
+    let of_kind = |k: &Kind| match k {
+        Kind::Dec { precision, scale, .. } => u32::from(precision.saturating_sub(*scale)),
+        Kind::Int { bits, .. } => [(8, 3), (16, 5), (24, 7), (32, 10)].iter().find(|(b, _)| b == bits).map_or(19, |x| x.1),
+        _ => 19,
+    };
+    match e {
+        Expr::Lit(Lit::Num(n)) => n.split('.').next().unwrap_or("").trim_start_matches(['-', '0']).len() as u32,
+        Expr::Col(q, n) => crate::query::kind_of(sources, q.as_deref(), n).map_or(19, of_kind),
+        Expr::Cast { ty, .. } => crate::eval::cast_kind(ty).map_or(19, |k| of_kind(&k)),
+        Expr::Unary(_, x) => of(x),
+        Expr::Binary(o, a, b) => match o.as_str() {
+            "+" | "-" => of(a).max(of(b)) + 1,
+            "*" => of(a) + of(b),
+            "/" => of(a) + scale(b),
+            _ => of(a).max(of(b)),
+        },
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).map(of).max().unwrap_or(0),
+        Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            ("sum", [.., x]) => of(x) + 22,
+            ("round", [x, ..]) => of(x) + 1,
+            ("if", [_, rest @ ..]) => most(rest),
+            (SCALE, [x, _]) => of(x),
+            ("avg", [.., x]) => of(x),
+            (_, a) => most(a),
+        },
+        _ => 19,
+    }
+}
+
 fn with_scale(e: Expr, scale: u8) -> Expr {
     Expr::Func(SCALE.into(), vec![e, Expr::Lit(Lit::Num(scale.to_string()))])
 }
@@ -280,7 +315,7 @@ pub(crate) fn unite(kinds: &[Kind]) -> Option<Kind> {
     }
     if kinds.iter().any(|k| matches!(k, Kind::Dec { .. })) {
         let scale = kinds.iter().map(|k| if let Kind::Dec { scale, .. } = k { *scale } else { 0 }).max()?;
-        return Some(Kind::Dec { precision: 38, scale, unsigned: false });
+        return Some(Kind::Dec { precision: 65, scale, unsigned: false });
     }
     let unsigned = |k: &Kind| matches!(k, Kind::Int { unsigned: true, .. } | Kind::Year);
     if kinds.iter().all(unsigned) {

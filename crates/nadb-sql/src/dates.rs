@@ -974,7 +974,7 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             let (neg, b) = s.strip_prefix('-').map_or((false, &s[..]), |b| (true, b));
             let (w, f) = b.split_once('.').unwrap_or((b, ""));
             let (us, n, _) = fraction(f.as_bytes());
-            let t = (w.parse::<i64>().unwrap_or(0).min(4_000_000) * 1_000_000 + us).min(MAX_TIME);
+            let t = (w.parse::<i64>().unwrap_or(if w.len() > 18 && w.bytes().all(|b| b.is_ascii_digit()) { 4_000_000 } else { 0 }).min(4_000_000) * 1_000_000 + us).min(MAX_TIME);
             Some(time_text(if neg { -t } else { t }, n))
         })),
         "curtime" | "current_time" | "utc_time" => {
@@ -1001,7 +1001,7 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         "from_unixtime" => {
             let secs = match arg(0) {
                 Value::Null => return Some(Ok(Value::Null)),
-                Value::Dec(d, s) if *s <= 6 => Some((*d * 10i128.pow(6 - *s as u32), *s as usize)),
+                Value::Dec(d, s) if *s <= 6 => Some((d.saturating_mul(10i128.pow(6 - *s as u32)), *s as usize)),
                 Value::Int(i) => Some((*i as i128 * 1_000_000, 0)),
                 v => v.as_f64().map(|f| ((f * 1e6).round() as i128, 6)),
             };

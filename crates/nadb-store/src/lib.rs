@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
 pub use mem::Mem;
@@ -249,6 +249,73 @@ impl View {
         None
     }
 
+    /// `get` of many keys in rising order. Once the values hold `bytes` the
+    /// rest is not read: None on the outside.
+    pub fn get_sorted(&self, keys: &[&[u8]], bytes: usize) -> Vec<Option<Option<Vec<u8>>>> {
+        /// Keys a thread takes at a time.
+        const PART: usize = 1000;
+        debug_assert!(keys.windows(2).all(|w| w[0] <= w[1]));
+        let held = AtomicUsize::new(0);
+        if keys.len() < 4 * PART {
+            return self.get_part(keys, bytes, &held);
+        }
+        cpu::long();
+        let parts: Vec<_> = keys.chunks(PART).map(|k| (k, std::sync::OnceLock::new())).collect();
+        let next = AtomicUsize::new(0);
+        let panic = std::sync::Mutex::new(None);
+        let helpers = Helpers::take(cpu::slots().saturating_sub(1).min(parts.len() - 1));
+        helpers.with(&|| {
+            let work = || while let Some((k, found)) = parts.get(next.fetch_add(1, AtOrd::Relaxed)) {
+                cpu::run();
+                let _ = found.set(self.get_part(k, bytes, &held));
+            };
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                next.store(parts.len(), AtOrd::Relaxed);
+                panic.lock().unwrap().get_or_insert(p);
+            }
+        });
+        if let Some(p) = panic.into_inner().unwrap() {
+            std::panic::resume_unwind(p);
+        }
+        parts.into_iter().flat_map(|(k, found)| found.into_inner().unwrap_or_else(|| vec![None; k.len()])).collect()
+    }
+
+    fn get_part(&self, keys: &[&[u8]], bytes: usize, held: &AtomicUsize) -> Vec<Option<Option<Vec<u8>>>> {
+        let mut spots: Vec<Option<table::Spot>> = (0..self.l0.len() + self.levels.len()).map(|_| None).collect();
+        let mut at_table = vec![0; self.levels.len()];
+        let mut find = |key: &[u8]| {
+            for m in &self.mems {
+                if let Some(r) = m.get(key, self.at) {
+                    return r.val.clone();
+                }
+            }
+            let (l0, deep) = spots.split_at_mut(self.l0.len());
+            for (t, s) in self.l0.iter().zip(l0) {
+                if let Some(v) = t.get_on(key, self.at, s) {
+                    return v;
+                }
+            }
+            for ((lv, s), i) in self.levels.iter().zip(deep).zip(&mut at_table) {
+                while lv.get(*i).is_some_and(|t| t.last_key.as_slice() < key) {
+                    *i += 1;
+                }
+                if let Some(v) = lv.get(*i).and_then(|t| t.get_on(key, self.at, s)) {
+                    return v;
+                }
+            }
+            None
+        };
+        keys.iter().map(|k| {
+            if held.load(AtOrd::Relaxed) >= bytes {
+                return None;
+            }
+            cpu::rows(1);
+            let v = find(k);
+            held.fetch_add(v.as_ref().map_or(0, |v| v.len()), AtOrd::Relaxed);
+            Some(v)
+        }).collect()
+    }
+
     /// Up to `limit` live keys in [start, end).
     pub fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         let page: Vec<_> = self.clone().range(start, Some(end)).take(limit).collect();
@@ -337,13 +404,13 @@ impl View {
         None
     }
 
-    /// About how many records are in [start, end), of all versions: from the
+    /// About how many bytes are in [start, end), of all versions: from the
     /// index in memory, nothing is read. Coarse (blocks of some hundred), to
     /// be compared with another such number.
     pub fn about(&self, start: &[u8], end: &[u8]) -> u64 {
-        let levels = self.levels.iter().map(|l| {
+        let levels = self.levels.iter().flat_map(|l| {
             let from = l.partition_point(|t| t.last_key.as_slice() < start);
-            l[from..].iter().take_while(|t| t.first_key.as_slice() < end).map(|t| t.about(start, end)).sum::<u64>()
+            l[from..].iter().take_while(|t| t.first_key.as_slice() < end).map(|t| t.about(start, end))
         });
         let mems = self.mems.iter().map(|m| m.about(start, end));
         levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
@@ -423,23 +490,7 @@ impl View {
                 panic.lock().unwrap().get_or_insert(p);
             }
         };
-        let (shares, stop_by) = (cpu::shares(), cpu::stopper());
-        std::thread::scope(|s| {
-            // Leaving here waits for the helpers, who may need the slot.
-            let _pause = cpu::PauseOnDrop;
-            for _ in 0..helpers.0 {
-                // (A thread that cannot be started: the others do its part.)
-                let help = std::thread::Builder::new().spawn_scoped(s, || {
-                    let _cpu = shares.then(cpu::Share::join);
-                    let _stop = cpu::stop_by(stop_by.clone());
-                    run()
-                });
-                if help.is_err() {
-                    break;
-                }
-            }
-            run();
-        });
+        helpers.with(&run);
         if let Some(p) = panic.into_inner().unwrap() {
             std::panic::resume_unwind(p);
         }
@@ -575,7 +626,7 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
-        let stop_by = cpu::stopper();
+        let (stop_by, due) = (cpu::stopper(), cpu::due());
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
@@ -591,6 +642,7 @@ impl View {
                     std::thread::Builder::new().spawn_scoped(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let _stop = cpu::stop_by(stop_by);
+                        let _due = cpu::due_by(due);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
                                 let mut rows = Rows::default();
@@ -727,6 +779,28 @@ fn free<T: Send + 'static>(big: T) {
 struct Helpers(usize);
 
 impl Helpers {
+    /// Run `run` on this thread and each helper; back when all are done.
+    fn with(&self, run: &(dyn Fn() + Sync)) {
+        let (shares, stop_by, due) = (cpu::shares(), cpu::stopper(), cpu::due());
+        std::thread::scope(|s| {
+            // Leaving here waits for the helpers, who may need the slot.
+            let _pause = cpu::PauseOnDrop;
+            for _ in 0..self.0 {
+                // (A thread that cannot be started: the others do its part.)
+                let help = std::thread::Builder::new().spawn_scoped(s, || {
+                    let _cpu = shares.then(cpu::Share::join);
+                    let _stop = cpu::stop_by(stop_by.clone());
+                    let _due = cpu::due_by(due);
+                    run()
+                });
+                if help.is_err() {
+                    break;
+                }
+            }
+            run();
+        });
+    }
+
     fn take(limit: usize) -> Helpers {
         let mut got = 0;
         let _ = HELPERS.try_update(AtOrd::AcqRel, AtOrd::Acquire, |used| {
@@ -803,6 +877,19 @@ mod scan_tests {
         let keep = |v: &[u8]| v.first().is_some_and(|b| b % 3 == 0);
         for at in [60, 41, 7] {
             let v = s.view(at).unwrap();
+            // Many look-ups in rising order find what one each finds: keys
+            // near each other, far apart, twice, missing, before and past all.
+            for step in [1, 2, 7, 61, 1900] {
+                let mut keys: Vec<Vec<u8>> = (0..4100).step_by(step).flat_map(|k| [format!("k{k:05}"), format!("k{k:05}x")]).map(String::into_bytes).collect();
+                keys.extend([b"a".to_vec(), b"k02000".to_vec(), b"k02000".to_vec(), b"z".to_vec()]);
+                keys.sort();
+                let keys: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+                let want: Vec<_> = keys.iter().map(|k| Some(v.get(k))).collect();
+                assert!(v.get_sorted(&keys, usize::MAX) == want, "at {at} step {step}");
+                assert!(v.get_part(&keys, usize::MAX, &AtomicUsize::new(0)) == want, "at {at} step {step}, one thread");
+                let some = v.get_sorted(&keys, 5000);
+                assert!(some.iter().zip(&want).all(|(s, w)| s.is_none() || s == w) && (step > 7 || some.contains(&None)));
+            }
             for (lo, hi) in [("a", "z"), ("k00500", "k03210"), ("k01000", "k01000"), ("x", "z")] {
                 let (lo, hi) = (lo.as_bytes(), hi.as_bytes());
                 let want: Vec<_> = v.scan(lo, hi, usize::MAX).into_iter().filter(|(_, v)| keep(v)).collect();

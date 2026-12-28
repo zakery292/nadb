@@ -609,6 +609,8 @@ pub struct SqlConn {
     pub nofk: bool,
     /// Other settings of the connection, on each frame (`settings.rs`).
     pub opts: String,
+    /// A SELECT of the client's: the milliseconds it may run.
+    pub due: Option<u64>,
     /// What the statement asks of its connection (LAST_INSERT_ID() ...).
     pub who: String,
     /// The account's rights are limited (`views:<checked>` on each frame).
@@ -648,7 +650,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), due: None, who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -670,7 +672,8 @@ impl SqlConn {
         let via = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), self.key.as_ref().map(|k| format!(" k:{:x}", k.0)).unwrap_or_default());
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
+        let due = self.due.map(|ms| format!(" due:{}", ms)).unwrap_or_default();
+        let tx = format!("{}{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, due, views, self.who);
         if let Some(d) = &mut self.here {
             return d.ask(&format!("SQL {} {}{}", text.len(), wire_name(db), tx), text, self.given.take(), self.client.as_ref());
         }

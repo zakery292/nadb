@@ -489,6 +489,12 @@ pub trait Reader {
     fn get_many(&self, _keys: &[&[u8]], _most: usize) -> Option<Vec<Option<Vec<u8>>>> {
         None
     }
+    /// `get` of many keys in rising order, for a reader that records nothing
+    /// and holds no writes of its own (else None). A None inside: not read,
+    /// the values before it hold too much; ask for that one by `get`.
+    fn get_sorted(&self, _keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        None
+    }
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
     /// The last `limit` keys in [start, end), last first. Readers over a
@@ -541,7 +547,8 @@ pub trait Reader {
     fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
         false
     }
-    /// About how many entries are in [start, end), without reading them:
+    /// About how many bytes the entries in [start, end) take where they lie,
+    /// without reading them:
     /// coarse, to be compared with another such number. None: not known, or
     /// this reader records what is read (then few rows matter most).
     fn about(&self, _start: &[u8], _end: &[u8]) -> Option<u64> {

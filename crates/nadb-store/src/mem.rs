@@ -33,7 +33,7 @@ fn rec_bytes(r: &Rec) -> usize {
 }
 
 impl Mem {
-    /// About how many records are in [start, end): by whole chunks, so a few
+    /// About how many bytes are in [start, end): by whole chunks, so a few
     /// steps however many there are.
     pub fn about(&self, start: &[u8], end: &[u8]) -> u64 {
         let at = |key: &[u8]| {
@@ -43,7 +43,9 @@ impl Mem {
         };
         let ((n, c), (m, d)) = (at(start), at(end));
         let chunks = self.nodes.iter().take(m).skip(n).map(|x| x.len()).sum::<usize>() + d;
-        (chunks.saturating_sub(c) * CHUNK * 3 / 4) as u64
+        let chunks = chunks.saturating_sub(c);
+        let all = self.nodes.iter().map(|x| x.len()).sum::<usize>().max(1);
+        (chunks as u128 * self.bytes as u128 / all as u128) as u64
     }
 
     pub fn is_empty(&self) -> bool {

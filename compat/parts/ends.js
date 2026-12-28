@@ -10,7 +10,7 @@ module.exports = {
   setup: (r) => {
     const few = 2 + r.below(12), rows = 300 + r.below(500);
     return [
-      `CREATE TABLE en (id INT PRIMARY KEY, g INT, h INT NOT NULL, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, d DATE, v ${r.pick(['INT', 'DECIMAL(8,2)', 'DATETIME', 'BIGINT UNSIGNED'].slice(0, 2))}, w INT,`
+      `CREATE TABLE en (id INT PRIMARY KEY, g INT, h INT NOT NULL, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, d DATE, v ${r.pick(['INT', 'DECIMAL(8,2)', 'DECIMAL(50,12)', 'DOUBLE'])}, w INT,`
         + ` KEY gv (g${r.pick(['', ' DESC'])}, v${r.pick(['', ' DESC'])}), KEY sv (s, v), KEY gsv (g, s, v), KEY dv (d, v${r.pick(['', ' DESC'])}), KEY bv (b, v), KEY ghv (g, h, v), KEY sd (s DESC, id), KEY dd (h, d DESC), KEY bd (b DESC), ${r.pick(['KEY gd (g, d)', 'UNIQUE KEY gd (g, d, id)'])})`,
       `INSERT INTO en VALUES ${r.times(rows, (i) => `(${i},${[r.below(few), r.below(4), r.pick(["'dev'", "'DEV'", "'dév'", "'dev1'", "'a'", "'a b'", "'B'"]), r.pick(["'x'", "'X'", "'y'", "''"]), `'2026-01-0${1 + r.below(9)}'`, r.below(200) - 60, r.below(9)].map((x, k) => (k !== 1 && !r.below(12) ? 'NULL' : x))})`)}`,
     ];

@@ -61,8 +61,8 @@ module.exports = [
     when: (d) => every(d, (c) => c.mysql === null && c.nadb !== null),
     reason: 'MySQL matches the LEFT JOIN on p.k where q.k is written (equal to it but for trailing spaces) and misses the row; nadb follows q.k' },
   { id: 'mysql-reads-p-key-for-q-key-inner', part: 'jointypes', kind: 'wrong', sql: /JOIN \w+ q ON (q\.k=p\.k|p\.k=q\.k) JOIN \w+ r ON (q\.k=r\.j|r\.j=q\.k)\b/,
-    when: (d) => d.lengths && d.lengths[0] < d.lengths[1],
-    reason: 'the same in an inner join: MySQL finds rows whose q.k ("a ") is not r.j ("a"), because p.k is' },
+    confirm: (sql) => sql.replace(/ON (q\.k=p\.k|p\.k=q\.k)/, 'ON CONCAT(q.k)=p.k'),
+    reason: 'the same in an inner join: MySQL finds rows whose q.k ("a ") is not r.j ("a") because p.k is, or misses them the other way round' },
   { id: 'big-numbers-as-doubles', part: 'jointypes', kind: 'wrong', sql: /\w\.[un](\+1)?=\w\.f\b|\w\.f=\w\.[un]\b/,
     // (nadb compares them as doubles: MySQL gives nadb's answer when told so.)
     confirm: (sql) => sql.replace(/\b(\w)\.([un])(\+1)?=(\w)\.f\b/g, 'CAST($1.$2$3 AS DOUBLE)=$4.f').replace(/\b(\w)\.f=(\w)\.([un])\b/g, '$1.f=CAST($2.$3 AS DOUBLE)'),

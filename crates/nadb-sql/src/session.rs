@@ -159,6 +159,7 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "sql_select_limit" => Value::UInt(s.select_limit.unwrap_or(u64::MAX)),
         "sql_safe_updates" => Value::Int(s.safe_updates as i64),
         "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
+        "max_execution_time" => Value::UInt(s.exec_max),
         "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         _ => return None,

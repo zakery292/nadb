@@ -1441,8 +1441,26 @@ fn charset_of(collation: &str) -> String {
     collation.split('_').next().unwrap_or(collation).to_ascii_lowercase()
 }
 
+/// May a DECIMAL be made with these arguments? (Tables that are there have
+/// what they have.)
+pub(crate) fn decimal_args<N: TryInto<u64> + Copy>(args: &[N], of: &str) -> Result<(), String> {
+    let arg = |i: usize| args.get(i).map(|n| (*n).try_into().unwrap_or(u64::MAX));
+    let (p, s) = (arg(0).filter(|p| *p > 0).unwrap_or(10), arg(1).unwrap_or(0));
+    if s > u64::from(crate::big::PLACES) {
+        return Err(format!("Too big scale {} specified for column '{}'. Maximum is {}.", s, of, crate::big::PLACES));
+    }
+    if p > u64::from(crate::big::DIGITS) {
+        return Err(format!("Too-big precision {} specified for '{}'. Maximum is {}.", p, of, crate::big::DIGITS));
+    }
+    if p < s {
+        return Err(format!("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{}').", of));
+    }
+    Ok(())
+}
+
 /// Every character set and collation a CREATE TABLE names must be MySQL's.
 pub(crate) fn charsets(ct: &CreateTable) -> Result<(), String> {
+    ct.columns.iter().filter(|c| c.ty.base == crate::ast::Base::Decimal).try_for_each(|c| decimal_args(&c.ty.args, &c.name))?;
     let one = |keys: [&str; 2]| keys.iter().find_map(|k| ct.option(k));
     crate::value::charset_pair(one(["DEFAULT CHARSET", "CHARSET"]), one(["COLLATE", "DEFAULT COLLATE"]))?;
     // ("_bin": BINARY on a column, of whatever set it has.)

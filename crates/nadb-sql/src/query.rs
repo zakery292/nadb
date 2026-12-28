@@ -206,6 +206,7 @@ pub fn value_bytes(v: &Value) -> usize {
         + match v {
             Value::Text(t) | Value::Json(t) => t.len(),
             Value::Bytes(b) => b.len(),
+            Value::Big(_) => std::mem::size_of::<crate::big::Num>(),
             _ => 0,
         }
 }
@@ -510,6 +511,11 @@ fn locate(sources: &Sources, q: Option<&str>, n: &str) -> Option<(usize, usize)>
         found.push((q.map(str::to_string), n.to_string(), at));
     }
     Some(at)
+}
+
+/// The type of a column.
+pub(crate) fn kind_of<'a>(sources: &'a Sources, q: Option<&str>, n: &str) -> Option<&'a Kind> {
+    locate(sources, q, n).map(|(s, c)| &sources[s].def.columns[c].kind)
 }
 
 fn locate_in(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usize)> {
@@ -1206,6 +1212,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
+        "max_execution_time" => Some(Value::UInt(0)),
         "block_encryption_mode" => t(crate::aes::MODES[0]),
         "div_precision_increment" => u(4),
         "port" => u(3306),
@@ -1437,7 +1444,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     const INT: Kind = Kind::Int { bits: 64, unsigned: false };
     const FLOAT: Kind = Kind::Float { single: false, unsigned: false };
     let of = |e: &Expr| num_kind(e, sources);
-    let dec = |scale: u8| Kind::Dec { precision: 38, scale: scale.min(30), unsigned: false };
+    let dec = |scale: u8| Kind::Dec { precision: 65, scale: scale.min(30), unsigned: false };
     let scale = |k: &Kind| if let Kind::Dec { scale, .. } = k { *scale } else { 0 };
     // Together: a float, else a decimal of the most digits, else an integer.
     let all = |es: &[&Expr]| -> Option<Kind> {
@@ -1556,14 +1563,10 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 (None, Expr::Lit(Lit::Str(t))) => t.rsplit_once('.').map(|(_, f)| f.len().min(6) as u8).filter(|f| *f > 0).map(|f| Kind::Dec { precision: 11 + f, scale: f, unsigned: false }),
                 _ => None,
             },
-            // (Of a decimal with more digits than an integer has, a decimal.)
-            ("floor" | "ceil" | "ceiling", [x]) => of_arg(x).map(|k| {
-                let long = match x {
-                    Expr::Lit(Lit::Num(n)) => n.split('.').next().is_some_and(|n| n.len() > 18),
-                    Expr::Col(q, n) if !n.starts_with('@') => matches!(locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind), Some(Kind::Dec { precision, scale, .. }) if precision - scale > 18),
-                    _ => false,
-                };
-                if k == FLOAT { FLOAT } else if long && k != INT { dec(0) } else { INT }
+            // (A BIGINT if that certainly holds it.)
+            ("floor" | "ceil" | "ceiling", [x]) => of_arg(x).map(|k| match k {
+                Kind::Dec { scale, .. } => if crate::commontype::whole_digits(x, sources) + u32::from(scale > 0) < 19 { INT } else { dec(0) },
+                k => k,
             }),
             ("truncate", [x]) => of_arg(x),
             ("truncate", [x, d]) => match (of_arg(x)?, d) {
@@ -1607,7 +1610,7 @@ pub(crate) fn is_text(e: &Expr, sources: &Sources) -> bool {
 }
 
 fn as_text(v: &mut Value) {
-    if matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_)) {
+    if matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_)) {
         *v = v.to_text().map_or(Value::Null, Value::Text);
     }
 }
@@ -1618,19 +1621,14 @@ fn as_text(v: &mut Value) {
 pub(crate) fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
     let pad = !matches!(e, Expr::Case { .. } | Expr::Lit(_)) && !matches!(e, Expr::Func(n, _) if matches!(n.as_str(), "if" | "round" | "nullif"));
     if let Kind::Dec { scale, .. } = k {
-        let (x, s) = match v {
-            Value::Dec(x, s) => (*x, *s),
-            Value::Int(i) => (i128::from(*i), 0),
-            Value::UInt(u) => (i128::from(*u), 0),
+        let s = match v {
+            Value::Dec(_, s) => *s,
+            Value::Big(n) => n.places(),
+            Value::Int(_) | Value::UInt(_) => 0,
             _ => return,
         };
-        if s == *scale {
-            *v = Value::Dec(x, s);
-        } else if s > *scale {
-            *v = Value::Dec(crate::value::rescale(x, s, *scale), *scale);
-        } else if let (true, Some(x)) = (pad && s < *scale, 10i128.checked_pow(u32::from(*scale - s)).and_then(|m| x.checked_mul(m))) {
-            // (Where 38 digits do not hold them, fewer are shown.)
-            *v = Value::Dec(x, *scale);
+        if let Some(x) = if s >= *scale || pad { crate::value::with_places(v, *scale) } else { None } {
+            *v = x;
         }
     }
 }
@@ -2689,15 +2687,25 @@ fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound:
     plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
 }
 
-/// An index of fewer entries is read either way in no time.
-const WIDE_FROM: u64 = 20_000;
+/// An index of fewer bytes is read either way in no time (some 20,000
+/// entries on disk, 4,000 in memory).
+const WIDE_FROM: u64 = 300_000;
 
+/// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
-    let start = prefix(t.id, ix.id);
-    let Some(all) = rd.about(&start, &prefix_end(&start)).filter(|&n| n >= WIDE_FROM) else { return false };
+    let all = |id| {
+        let start = prefix(t.id, id);
+        rd.about(&start, &prefix_end(&start))
+    };
+    let Some(index) = all(ix.id).filter(|&n| n >= WIDE_FROM) else { return false };
     let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
-    read * 4 > all
+    // Measured: a row by the index costs as much as some 20 on the way
+    // through the table, at 100 bytes a row as at 1,000 (MySQL turns at 10
+    // to 15 %, its scan has one thread). Larger ones, more than 100 times
+    // their index entry, take their time to read.
+    let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
+    read * (16 / large).max(2) > index
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3138,12 +3146,16 @@ impl<'a> Pick<'a> {
 
 /// Entries per page of a scan.
 const PAGE: usize = 1000;
+/// And of a long read of an index: the more rows are looked up in one go,
+/// the nearer they are to each other.
+const WIDEST: usize = 32_000;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
 fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
+    let mut ahead = size / 4;
     if lo >= hi {
         return Ok(());
     }
@@ -3151,7 +3163,7 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
     // hours may be below `lo` by its bytes, and rows were left out.)
     loop {
         let (page, more) = rd.scan_page(&lo, &hi, size, back);
-        if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
+        if !visit_page(t, plan.index, &page, pick, rd, &mut ahead, f)? || !more {
             return Ok(());
         }
         let Some((last, _)) = page.last().cloned() else { return Ok(()) };
@@ -3166,31 +3178,59 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
-fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
-    for (k, v) in page {
-        let go = match index {
-            None => match pick.row(v, t.columns.len())? {
+/// `ahead`: how many rows of an index to look up in one go, more each time
+/// (0 at the start of a read): few are for nothing when `f` stops early.
+fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    let Some(i) = index else {
+        for (k, v) in page {
+            let go = match pick.row(v, t.columns.len())? {
                 Some(vals) => f(&k[6..], vals)?,
                 None => {
                     rd.refused(k);
                     true
                 }
-            },
-            Some(i) => {
-                let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
-                let key = row_key(t, &pk);
-                let Some(bytes) = rd.get(&key) else { continue };
-                match pick.row(&bytes, t.columns.len())? {
-                    Some(vals) => f(&pk, vals)?,
-                    None => {
-                        rd.refused(&key);
-                        true
-                    }
-                }
+            };
+            if !go {
+                return Ok(false);
             }
-        };
-        if !go {
-            return Ok(false);
+        }
+        return Ok(true);
+    };
+    let mut left = page;
+    while !left.is_empty() {
+        *ahead = (*ahead * 4).clamp(16, WIDEST);
+        let (now, rest) = left.split_at(left.len().min(*ahead));
+        left = rest;
+        let mut keys = Vec::with_capacity(now.len());
+        for (k, v) in now {
+            let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
+            keys.push((row_key(t, &pk), pk));
+        }
+        // Looked up in the order of the rows, where one is near the last,
+        // and given in the order of the index.
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
+        let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
+        let mut found: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+        if let Some(rows) = rd.get_sorted(&sorted) {
+            for (n, row) in order.into_iter().zip(rows) {
+                found[n] = row;
+            }
+        } else {
+            *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+        }
+        for ((key, pk), row) in keys.iter().zip(found) {
+            let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };
+            let go = match pick.row(&bytes, t.columns.len())? {
+                Some(vals) => f(pk, vals)?,
+                None => {
+                    rd.refused(key);
+                    true
+                }
+            };
+            if !go {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -3202,11 +3242,12 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
+    let mut ahead = 0;
     for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
-            let (page, more) = rd.scan_page(&from, end, PAGE, false);
-            if !visit_page(t, index, &page, pick, rd, f)? {
+            let (page, more) = rd.scan_page(&from, end, PAGE.max(ahead * 4).min(WIDEST), false);
+            if !visit_page(t, index, &page, pick, rd, &mut ahead, f)? {
                 return Ok(());
             }
             match page.last() {
@@ -3252,6 +3293,7 @@ fn truthy(v: &Value) -> bool {
         Value::Int(i) => *i != 0,
         Value::UInt(u) => *u != 0,
         Value::Dec(d, _) => *d != 0,
+        Value::Big(n) => !n.is_zero(),
         Value::Float(f) => *f != 0.0,
         Value::Text(_) => crate::eval::as_float(v).is_some_and(|f| f != 0.0),
         Value::Bytes(b) => !b.is_empty(),
@@ -4769,7 +4811,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             // '1' are one row (review of 668479a: 1 EXCEPT '1' kept 1).
             let text_at: Vec<bool> = (0..n).map(|i| texts[i] || rows.iter().chain(&r.rows).any(|row| matches!(row[i], Value::Text(_)))).collect();
             let key = |row: &Vec<Value>| {
-                if text_at.iter().any(|t| *t) && row.iter().enumerate().any(|(i, v)| text_at[i] && matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))) {
+                if text_at.iter().any(|t| *t) && row.iter().enumerate().any(|(i, v)| text_at[i] && matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_))) {
                     let mut row = row.clone();
                     row.iter_mut().zip(&text_at).filter(|(_, t)| **t).for_each(|(v, _)| as_text(v));
                     distinct_key_in(&row, &modes)
@@ -4854,12 +4896,12 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         if !texts[i] && (c.kind.is_none() || kinds[i].len() > 1) && kinds[i].iter().all(number) && !rows.iter().any(|r| matches!(r[i], Value::Text(_) | Value::Bytes(_) | Value::Json(_))) {
             let float = kinds[i].iter().any(|k| matches!(k, Some(Kind::Float { .. }))) || rows.iter().any(|r| matches!(r[i], Value::Float(_)));
             let declared = kinds[i].iter().filter_map(|k| if let Some(Kind::Dec { scale, .. }) = k { Some(*scale) } else { None });
-            let scale = declared.chain(rows.iter().filter_map(|r| if let Value::Dec(_, s) = &r[i] { Some(*s) } else { None })).max();
+            let scale = declared.chain(rows.iter().filter(|r| matches!(r[i], Value::Dec(..) | Value::Big(_))).map(|r| places_of(&r[i]))).max();
             if float {
                 c.kind = Some(Kind::Float { single: false, unsigned: false });
                 rows.iter_mut().filter(|r| !r[i].is_null()).for_each(|r| r[i] = r[i].as_f64().map_or(Value::Null, Value::Float));
             } else if let Some(scale) = scale {
-                let k = Kind::Dec { precision: 38, scale, unsigned: false };
+                let k = Kind::Dec { precision: 65, scale, unsigned: false };
                 rows.iter_mut().for_each(|r| fit_scale(&mut r[i], &k, &Expr::Star));
                 c.kind = Some(k);
             }
@@ -5009,6 +5051,9 @@ impl Reader for Derived<'_> {
     }
     fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
         !derived_key(s) && self.base.parallel(s, e, work)
+    }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        if keys.iter().any(|k| derived_key(k)) { None } else { self.base.get_sorted(keys) }
     }
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }
@@ -5328,10 +5373,11 @@ fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>)
     let mut vals = vals.into_iter().filter(|v| !v.is_null());
     let first = vals.next();
     // (Numbers and texts together are held as texts.)
-    match first.filter(|f| !matches!(f, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_)) || !vals.any(|v| matches!(v, Value::Text(_)))) {
+    match first.filter(|f| !matches!(f, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_)) || !vals.any(|v| matches!(v, Value::Text(_)))) {
         Some(Value::Int(_)) => Kind::Int { bits: 64, unsigned: false },
         Some(Value::UInt(_)) => Kind::Int { bits: 64, unsigned: true },
-        Some(Value::Dec(_, sc)) => Kind::Dec { precision: 38, scale: *sc, unsigned: false },
+        Some(Value::Dec(_, sc)) => Kind::Dec { precision: 65, scale: *sc, unsigned: false },
+        Some(Value::Big(n)) => Kind::Dec { precision: 65, scale: n.places().min(crate::big::PLACES), unsigned: false },
         Some(Value::Float(_)) => Kind::Float { single: false, unsigned: false },
         Some(Value::Bytes(_)) => Kind::Bytes { max: None, fixed: false },
         _ => text,
@@ -6448,7 +6494,13 @@ impl AggState {
             (args.iter().collect(), Vec::new())
         };
         let args: Vec<&Expr> = args.into_iter().filter(|a| !matches!(a, Expr::Keyword(k, _) if k == "DISTINCT")).collect();
-        let vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
+        let mut vals: Vec<Value> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| eval(a, row, ctx)).collect::<Result<_, _>>()?;
+        // (MySQL gathers the different ones with the digits of their type.)
+        if let (AggState::Sum { distinct: Some(_), scale: Some(d), .. }, Some(v)) = (&*self, vals.first_mut()) {
+            if places_of(v) > *d {
+                *v = crate::value::with_places(v, *d).unwrap_or(Value::Null);
+            }
+        }
         let any_null = vals.iter().any(|v| v.is_null());
         let modes: Vec<_> = args.iter().filter(|a| !matches!(a, Expr::Star)).map(|a| crate::eval::expr_mode(a, ctx)).collect();
         // A DISTINCT key that is kept is charged (review of 2ec0891:
@@ -6520,10 +6572,10 @@ impl AggState {
             AggState::Count { n, .. } => *n += 1,
             AggState::Sum { acc, float, n, held, .. } => {
                 add_to(acc, float, n, v, charge)?;
-                if let (Some(d), Some(Value::Dec(m, s))) = (*held, acc.as_mut()) {
-                    if *s > d {
-                        (*m, *s) = (crate::value::rescale(*m, *s, d), d);
-                    }
+                match (*held, acc.as_mut()) {
+                    (Some(d), Some(Value::Dec(m, s))) if *s > d => (*m, *s) = (crate::value::rescale(*m, *s, d), d),
+                    (Some(d), Some(a @ Value::Big(_))) if places_of(a) > d => *a = crate::value::with_places(a, d).unwrap_or(Value::Null),
+                    _ => {}
                 }
             }
             AggState::MinMax { best, at: from, max, mode } => {
@@ -6670,8 +6722,7 @@ impl AggState {
                 // is divided as 1.5000 (review: AVG(k * 2.33) lost its last
                 // digits where the values had fewer than the type).
                 let a = match (a, scale) {
-                    (Value::Dec(m, s), Some(d)) if d > s && d <= 30 => m.checked_mul(10i128.pow((d - s) as u32)).map_or(Value::Dec(m, s), |m| Value::Dec(m, d)),
-                    (Value::Int(i), Some(d)) if d > 0 && d <= 30 => (i as i128).checked_mul(10i128.pow(d as u32)).map_or(Value::Int(i), |m| Value::Dec(m, d)),
+                    (a @ (Value::Int(_) | Value::Dec(..) | Value::Big(_)), Some(d)) if d > places_of(&a) && d <= 30 => crate::value::with_places(&a, d).unwrap_or(a),
                     (a, _) => a,
                 };
                 arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null)
@@ -6812,6 +6863,15 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
         }
     }
     Ok(())
+}
+
+/// The digits after the point.
+fn places_of(v: &Value) -> u8 {
+    match v {
+        Value::Dec(_, s) => *s,
+        Value::Big(n) => n.places(),
+        _ => 0,
+    }
 }
 
 // ---------- UPDATE / DELETE ----------
@@ -7651,7 +7711,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         }
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
-                "autocommit", "group_concat_max_len", "max_error_count", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
+                "autocommit", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else if *n == "sql_notes" { if *global || !s.no_notes { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
@@ -8175,6 +8235,48 @@ mod tests {
         assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("Unknown column 'age' in 'having clause'"));
     }
 
+    /// The answers are MySQL 8.0's.
+    #[test]
+    fn decimals_of_65_digits() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, w DECIMAL(65,30), b DECIMAL(65,0), KEY kw (w), UNIQUE KEY kb (b DESC))").unwrap();
+        let most = "9".repeat(65);
+        run(&db, &format!("INSERT INTO d VALUES (1, '-12345678901234567890123456789012345.123456789012345678901234567895', 1), (2, 99999999999999999999999999999999999.999999999999999999999999999999, {0}), (3, 0.5, -{0}), (4, NULL, 170141183460469231731687303715884105727), (5, -0.5, -170141183460469231731687303715884105728)", most)).unwrap();
+        for (sql, want) in [
+            ("SELECT (SELECT GROUP_CONCAT(id ORDER BY w) FROM d WHERE id <> 4), GROUP_CONCAT(id ORDER BY b) FROM d", "1,5,3,2|3,5,1,4,2"),
+            ("SELECT GROUP_CONCAT(id ORDER BY id) FROM d WHERE w < 0", "1,5"),
+            ("SELECT GROUP_CONCAT(id ORDER BY id) FROM d FORCE INDEX (kb) WHERE b >= 170141183460469231731687303715884105727", "2,4"),
+            ("SELECT id FROM d WHERE b = -170141183460469231731687303715884105728", "5"),
+            ("SELECT p.id FROM d p JOIN d q ON p.b = q.b + 0.00 WHERE q.id = 2", "2"),
+            ("SELECT AVG(((2.61 / id) / (1.5 / id))), SUM(b), MAX(w), COUNT(DISTINCT w) FROM d", "1.74000000000000|0|99999999999999999999999999999999999.999999999999999999999999999999|4"),
+            ("SELECT b * 0.1, b DIV 100000000000000000000000000000000000000000000000000000, b % 7 FROM d WHERE id = 2", "9999999999999999999999999999999999999999999999999999999999999999.9|999999999999|4"),
+            ("SELECT FLOOR(w), CEIL(w), ROUND(w, 2), ABS(w), SIGN(w), -w, TRUNCATE(b, -3) FROM d WHERE id = 1", "-12345678901234567890123456789012346|-12345678901234567890123456789012345|-12345678901234567890123456789012345.12|12345678901234567890123456789012345.123456789012345678901234567895|-1|12345678901234567890123456789012345.123456789012345678901234567895|0"),
+            ("SELECT HEX(1.5), HEX(-2.5), HEX(18446744073709551615.0), HEX(2.5e0), HEX('1.5')", "2|FFFFFFFFFFFFFFFD|7FFFFFFFFFFFFFFF|2|312E35"),
+            ("SELECT CAST(CAST(b AS JSON) AS DECIMAL(65,0)) = b, JSON_ARRAY(b) = CAST(CONCAT('[', b, ']') AS JSON) FROM d WHERE id = 2", "1|1"),
+        ] {
+            assert_eq!(q(&db, sql)[0].join("|"), want, "{}", sql);
+        }
+        for (sql, want) in [
+            ("INSERT INTO d VALUES (6, 100000000000000000000000000000000000, 0)".to_string(), "Out of range value for column 'w' at row 1"),
+            (format!("INSERT INTO d VALUES (6, 0, {}.5)", most), "Out of range value for column 'b' at row 1"),
+            (format!("INSERT INTO d VALUES (6, 0, {})", most), "Duplicate entry"),
+            ("CREATE TABLE e (a DECIMAL(66,1))".into(), "Too-big precision 66 specified for 'a'. Maximum is 65."),
+            ("CREATE TABLE e (a DECIMAL(65,31))".into(), "Too big scale 31 specified for column 'a'. Maximum is 30."),
+            ("CREATE TABLE e (a DECIMAL(3,4))".into(), "M must be >= D (column 'a')."),
+            ("ALTER TABLE d ADD q DECIMAL(70,2)".into(), "Too-big precision 70"),
+            ("INSERT INTO d VALUES (6, CAST(1 AS DECIMAL(66,0)), 0)".into(), "Too-big precision 66"),
+        ] {
+            assert!(run(&db, &sql).as_ref().is_err_and(|e| e.contains(want)), "{}", sql);
+        }
+        run(&db, "INSERT IGNORE INTO d VALUES (6, -100000000000000000000000000000000000, 5)").unwrap();
+        assert_eq!(q(&db, "SELECT w FROM d WHERE id = 6")[0][0], "-99999999999999999999999999999999999.999999999999999999999999999999");
+        run(&db, "CREATE TABLE f AS SELECT id, b, w / 2 AS t FROM d").unwrap();
+        assert_eq!(q(&db, "SELECT b, t FROM f WHERE id = 2")[0].join("|"), format!("{}|50000000000000000000000000000000000.000000000000000000000000000000", most));
+        run(&db, "DELETE FROM d WHERE w < -1").unwrap();
+        run(&db, "UPDATE d SET b = b - 1 WHERE b > 0").unwrap();
+        assert_eq!(q(&db, "SELECT id FROM d FORCE INDEX (kb) WHERE b > 1 ORDER BY b"), vec![vec!["4"], vec!["2"]]);
+    }
+
     #[test]
     fn what_does_not_fit_is_an_error() {
         let db = Mem::default();
@@ -8186,7 +8288,7 @@ mod tests {
             "-9223372036854775808 DIV -1",
             "CAST(1 AS UNSIGNED) - 2",
             "1e308 * 10",
-            "CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) * CAST('3.0000000000' AS DECIMAL(11,10))",
+            "99999999999999999999999999999999999999999999999999999999999999999 * 1000000000000000000",
         ] {
             let r = run(&db, &format!("INSERT INTO n VALUES (1, {}, 0)", e));
             assert!(r.as_ref().is_err_and(|m| m.contains("value is out of range in '")), "{}: {:?}", e, r);
@@ -8194,8 +8296,13 @@ mod tests {
         for (e, want) in [
             ("CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) / CAST('3.0000000000' AS DECIMAL(11,10))", "4115226300411522630.04115226300000"),
             ("9223372036854775807 * 2.0", "18446744073709551614.0"),
+            ("CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) * CAST('3.0000000000' AS DECIMAL(11,10))", "37037036703703703670.37037036700000000000"),
             ("(1/3) * (1/3) * (1/3) * (1/3)", "0.0123456789629630"),
             ("-CAST(3 AS UNSIGNED)", "-3"),
+            ("-(-1.5) + 0", "1.5"),
+            ("-(-(-2))", "-2"),
+            ("FROM_UNIXTIME(99999999999999999999999999999999999999)", "NULL"),
+            ("SEC_TO_TIME(-99999999999999999999999)", "-838:59:59"),
         ] {
             assert_eq!(q(&db, &format!("SELECT {}", e)), vec![vec![want]], "{}", e);
         }
@@ -8359,7 +8466,7 @@ mod tests {
         let Stmt::Select(sel) = crate::parse_script("SELECT AVG(i), SUM(m), MAX(m), MIN(i), SUM(f), i / 2 FROM n GROUP BY i LIMIT 0").unwrap().remove(0).stmt else { unreachable!() };
         let r = select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap();
         let types: Vec<String> = r.columns.iter().map(|c| c.kind.as_ref().map(crate::value::type_name).unwrap_or_default()).collect();
-        assert_eq!(types, ["decimal(38,4)", "decimal(38,2)", "decimal(10,2)", "int", "double", "decimal(38,4)"]);
+        assert_eq!(types, ["decimal(65,4)", "decimal(65,2)", "decimal(10,2)", "int", "double", "decimal(65,4)"]);
     }
 
     #[test]
