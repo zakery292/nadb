@@ -85,4 +85,4 @@ so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
 **Who says "MySQL does the same" or "MySQL is wrong there" puts a receipt into `receipts/`, in the same commit.** Without one it
 counts as a fault of nadb. Add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
 and add the two files it makes. They hold what was sent, what each server answered, and MySQL's version; nobody types them. GitHub runs all
-of them again on every push, on its own MySQL, and fails if either server answers otherwise.
+of them again every night, on its own MySQL, and fails if either server answers otherwise.

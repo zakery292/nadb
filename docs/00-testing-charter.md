@@ -14,7 +14,7 @@ Its test code is hundreds of times bigger than the library.
 **Where nadb stands against that bar (28 December 2026): far below it.** About 70,000 lines of product
 and 23,000 lines of tests, comments and blank lines not counted: a third of the product, not a multiple.
 T6, T7, T8, T9 and T11 below do not exist. The "Gate" column says what is wanted; until today no test ran
-by itself when the code changed (now: `.github/workflows/tests.yml`). Branch coverage has never been
+by itself (now every night: `.github/workflows/tests.yml`). Branch coverage has never been
 measured. The number of lines is not the aim: tests that notice nothing are easy to write. What counts is
 how many planted faults are noticed, which branches never run under a test, and what others find.
 
