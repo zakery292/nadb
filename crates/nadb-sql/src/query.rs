@@ -708,7 +708,6 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "init_connect" => t(""),
         "performance_schema" => i(0),
         "query_cache_size" | "query_cache_type" => i(0),
-        "have_ssl" | "have_openssl" => t("DISABLED"),
         "default_storage_engine" | "storage_engine" => t("nadb"),
         "max_connections" => i(1000),
         "explicit_defaults_for_timestamp" => i(1),
@@ -723,7 +722,8 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "sql_select_limit" => Some(Value::UInt(u64::MAX)),
         "warning_count" | "error_count" => i(0),
         "identity" | "last_insert_id" => i(0),
-        _ => None,
+        // (Where there is no connection to ask about.)
+        n => crate::session::tls_variable(n, None),
     }
 }
 
@@ -6136,7 +6136,10 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                 "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
-            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
+            let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
+            names.sort_unstable();
+            let on = |on: bool| if on { "ON".to_string() } else { "OFF".into() };
+            let rows = names.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global && !crate::session::TLS_VARIABLES.contains(n) { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { on(*global || !s.manual_commit) } else if *n == "require_secure_transport" { on(v == Value::Int(1)) } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
@@ -6172,6 +6175,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             "CHARACTER" | "CHARSET" => simple(&["Charset", "Description", "Default collation", "Maxlen"], vec![vec![text("utf8mb4"), text("UTF-8 Unicode"), text("utf8mb4_0900_ai_ci"), Value::Int(4)]]),
             // There are none, but WHERE asks for these columns (mysqldump --routines).
             "FUNCTION" | "PROCEDURE" => simple(&["Db", "Name", "Type", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"], Vec::new()),
+            "STATUS" => simple(&["Variable_name", "Value"], crate::session::status(s).into_iter().map(|(n, v)| vec![text(n), text(v)]).collect()),
             _ => simple(&["Variable_name", "Value"], Vec::new()),
         },
     })

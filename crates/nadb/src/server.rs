@@ -2357,6 +2357,7 @@ fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: Nod
                             Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                             Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
                             Some(("zone", v)) => who.time_zone = v.to_string(),
+                            Some(("tls", v)) => who.tls = nadb_sql::session::Tls::of_text(&String::from_utf8_lossy(&unhex(v).unwrap_or_default())).map(Arc::new),
                             Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
                             Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
                             Some((w @ ("user" | "host"), v)) => {

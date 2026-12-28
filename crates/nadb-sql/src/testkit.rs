@@ -64,6 +64,7 @@ impl Db {
     pub fn q(&self, sql: &str) -> String {
         let r = match Db::stmt(sql) {
             Stmt::Select(sel) => crate::query::select(&sel, &self.cat(), self, &mut Ctx::new(NOW, 42), &self.s),
+            Stmt::Show(sh) => crate::query::show_stmt(&sh, &self.cat(), &self.s),
             other => panic!("not a query: {:?}", other),
         };
         match r {

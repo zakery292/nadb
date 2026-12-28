@@ -147,6 +147,8 @@ pub struct Session {
     /// SET SESSION TRANSACTION READ ONLY (@@transaction_read_only).
     pub read_only: bool,
     pub isolation: crate::session::Isolation,
+    /// TLS of this connection and its node (@@have_ssl, Ssl_cipher).
+    pub tls: Option<std::sync::Arc<crate::session::Tls>>,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {

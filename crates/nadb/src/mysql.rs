@@ -1649,7 +1649,15 @@ impl Conn {
     fn session(&self) -> nadb_sql::exec::Session {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
+        s.tls = self.tls().map(Arc::new);
         s
+    }
+
+    /// What this connection may say of TLS; None: the node has none.
+    fn tls(&self) -> Option<nadb_sql::session::Tls> {
+        let (cert, key) = tls::server()?.files.clone();
+        let (version, cipher) = self.io.w.speaks().map(|(v, c)| (v.to_string(), c)).unwrap_or_default();
+        Some(nadb_sql::session::Tls { required: tls::mode() == tls::Mode::Require, cert, key, version, cipher })
     }
 
     /// What the Peacekeeper needs to know of this connection to run `sql`:
@@ -1660,12 +1668,13 @@ impl Conn {
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
-        if sql.len() > 1 << 20 || !OF.iter().any(|w| has(w)) {
+        let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
+        if sql.len() > 1 << 20 || !(show || OF.iter().any(|w| has(w))) {
             return String::new();
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default())
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
     }
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {

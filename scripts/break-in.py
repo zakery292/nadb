@@ -284,6 +284,8 @@ strict = lambda ca: ("--ssl-mode=VERIFY_IDENTITY", f"--ssl-ca={ca}")
 cipher = "SELECT 1"
 ok("a client that checks the certificate", sql(cipher, password="root-pw", tls=strict(cert(0)))[0])
 good, out = sql(cipher, password="root-pw", tls=strict(cert(1))); ok("refuses another node's", not good and "certificate verify failed" in out)
+said = [sql("SHOW STATUS LIKE 'Ssl_cipher'; SELECT @@have_ssl", password="root-pw", tls=(m,))[1].split() for m in ("--ssl-mode=REQUIRED", "--ssl-mode=DISABLED")]
+ok("a client can ask whether it is encrypted", said[0][1:] == ["TLS_AES_256_GCM_SHA384", "YES"] and said[1] == ["Ssl_cipher", "YES"], said[0][1])
 def packet(seq, b): return struct.pack("<I", len(b))[:3] + bytes([seq]) + b
 ask = packet(1, struct.pack("<IIB23x", 0x0800 | 0x0200 | 0x8000, 1 << 24, 45))
 def upgrade(after):

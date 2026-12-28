@@ -84,6 +84,14 @@ impl Stream {
         matches!(self, Stream::Tls(_))
     }
 
+    /// Version and cipher, as OpenSSL (and so MySQL) names them.
+    pub fn speaks(&self) -> Option<(&'static str, String)> {
+        let Stream::Tls(t) = self else { return None };
+        let s = lock(&t.session);
+        let version = if s.protocol_version()? == rustls::ProtocolVersion::TLSv1_3 { "TLSv1.3" } else { "TLSv1.2" };
+        Some((version, cipher_name(s.negotiated_cipher_suite()?.suite().as_str()?)))
+    }
+
     /// A value only the two ends of this TLS session know: with somebody in
     /// between there are two sessions, and two values. Empty without TLS.
     pub fn channel(&self) -> io::Result<Vec<u8>> {
@@ -377,11 +385,23 @@ pub fn mode() -> Mode {
     }
 }
 
+/// TLS13_AES_128_GCM_SHA256 is TLS_AES_128_GCM_SHA256, and
+/// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 is ECDHE-ECDSA-AES128-GCM-SHA256.
+fn cipher_name(n: &str) -> String {
+    if let Some(n) = n.strip_prefix("TLS13_") {
+        return format!("TLS_{}", n);
+    }
+    let n = n.strip_prefix("TLS_").unwrap_or(n).replace("_WITH_", "_").replace("AES_", "AES").replace('_', "-");
+    n.strip_suffix("POLY1305-SHA256").map(|c| format!("{}POLY1305", c)).unwrap_or(n)
+}
+
 pub struct Server {
     /// For holders of the cluster key.
     pub nodes: Arc<ServerConfig>,
     /// For MySQL clients and browsers.
     pub others: Arc<ServerConfig>,
+    /// The files `others` was made from.
+    pub files: (String, String),
 }
 
 static SERVER: OnceLock<Server> = OnceLock::new();
@@ -456,6 +476,7 @@ pub fn serve(dir: &Path, id: u32, names: Vec<String>, own: Option<(String, Strin
             (c.display().to_string(), k.display().to_string(), format!("this node's own certificate {} (clients that check it need this file: docs/06 §6.5)", c.display()))
         }
     };
+    let files = (cert.clone(), key.clone());
     let (chain, key) = load(&cert, &key)?;
     let print = ring::digest::digest(&ring::digest::SHA256, &chain[0]);
     let print = print.as_ref().iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(":");
@@ -463,7 +484,7 @@ pub fn serve(dir: &Path, id: u32, names: Vec<String>, own: Option<(String, Strin
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .and_then(|c| c.with_no_client_auth().with_single_cert(chain, key))
         .map_err(|e| format!("{}: {}{}", cert, e, if own.is_none() { "; remove it and its key, and the node makes new ones" } else { "" }))?;
-    let _ = SERVER.set(Server { nodes: nodes_server()?, others: Arc::new(others) });
+    let _ = SERVER.set(Server { nodes: nodes_server()?, others: Arc::new(others), files });
     Ok(format!("{}, SHA-256 {}", what, print))
 }
 
@@ -533,6 +554,13 @@ fn load(cert: &str, key: &str) -> Result<(Vec<CertificateDer<'static>>, PrivateK
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn ciphers_have_openssls_names() {
+        for (a, b) in [("TLS13_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256"), ("TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "ECDHE-ECDSA-AES256-GCM-SHA384"), ("TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-RSA-CHACHA20-POLY1305")] {
+            assert_eq!(cipher_name(a), b);
+        }
+    }
 
     fn pair() -> (Arc<TcpStream>, Arc<TcpStream>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

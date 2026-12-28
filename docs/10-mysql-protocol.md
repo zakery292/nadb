@@ -530,8 +530,10 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   account sees every table name); `USE db` needs nothing. The internal
   client port takes the cluster key instead of a login; the HTTP API takes
   these accounts (doc 06 §6).
-- `REQUIRE SSL` on an account is not there; `@@have_ssl` says `DISABLED` also
-  when TLS is on.
+- `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,
+  `@@require_secure_transport` and the like say what the node has, and `SHOW
+  STATUS LIKE 'Ssl_cipher'` what the connection has (`SHOW STATUS` holds
+  `Ssl_cipher` and `Ssl_version`, nothing else).
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
