@@ -401,6 +401,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         what = "idle";
         keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
+        crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
         let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));

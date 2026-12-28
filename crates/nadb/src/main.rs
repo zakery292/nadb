@@ -35,6 +35,7 @@ mod cluster;
 mod codec;
 mod kv;
 mod link;
+mod links;
 mod tls;
 mod login;
 mod server;
@@ -624,20 +625,50 @@ pub struct SqlConn {
     /// Who waits for the answers: once gone, the connection is closed, which
     /// ends the statement.
     pub client: Option<Stream>,
+    /// Where `conn` goes to.
+    at: String,
+    /// The link is not for the next client: a statement is on its way, or
+    /// one was given up on and may still do something.
+    spoilt: bool,
+    /// So many looks (LOOK) without an answer are one too many.
+    looks: u32,
+}
+
+/// A node's link goes to the next client, if this one left nothing on it.
+impl Drop for SqlConn {
+    fn drop(&mut self) {
+        if self.via.is_some() && self.tx.is_none() && !(self.pinned || self.dropped || self.spoilt) {
+            if let Some(l) = self.conn.take() {
+                links::put(std::mem::take(&mut self.at), l);
+            }
+        }
+    }
 }
 
 /// How often a connection that waits for an answer looks at its client.
 const LOOK: Duration = Duration::from_secs(1);
+const LOOKS: u32 = 130;
 
 pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection held (GET_LOCK) are gone, and so is the connection";
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, client: None }
+        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, at: String::new(), spoilt: false, looks: LOOKS, client: None }
     }
 
-    fn connect(&mut self, addr: Option<String>) {
-        let addr = addr.or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
+    /// For the clients of node `me`.
+    pub fn of_node(members: Vec<Member>, me: nadb_core::NodeId) -> SqlConn {
+        let mut c = SqlConn::new(members);
+        c.via = Some(me);
+        c
+    }
+
+    /// `ask`: do not go by who this node thinks leads.
+    fn connect(&mut self, addr: Option<String>, ask: bool) {
+        let known = || (self.via.is_some() && !ask).then(|| links::leader(&self.members)).flatten();
+        let addr = addr.or_else(known).or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
+        self.at = addr.clone().unwrap_or_default();
+        self.spoilt = false;
         self.conn = addr.and_then(|a| {
             let s = link::connect(&a, Role::Client, Duration::from_secs(3)).ok()?;
             s.sock().set_read_timeout(Some(LOOK)).ok();
@@ -661,7 +692,7 @@ impl SqlConn {
     /// (connecting first if needed). Answers come back in order (`recv`).
     pub fn send(&mut self, db: &str, text: &str) -> std::io::Result<()> {
         if self.conn.is_none() {
-            self.connect(None);
+            self.connect(None, false);
         }
         let opts = format!("{}{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
@@ -682,7 +713,7 @@ impl SqlConn {
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     looks = if line.len() > had { 0 } else { looks + 1 };
                     had = line.len();
-                    if looks >= 130 {
+                    if looks >= self.looks {
                         return Err(e);
                     }
                     if self.client.as_ref().is_some_and(|c| c.gone()) {
@@ -709,6 +740,28 @@ impl SqlConn {
         self.ask(|c| c.once(db, text))
     }
 
+    /// The same for a statement that only reads. It may go over a link that
+    /// another client left: should that turn out to be dead, asking again
+    /// does no harm.
+    pub fn read(&mut self, db: &str, text: &str) -> String {
+        if self.via.is_some() && self.conn.is_none() && !self.dropped {
+            if let Some((at, l)) = links::take(&self.members) {
+                (self.conn, self.at, self.spoilt, self.looks) = (Some(l), at, true, 2);
+                let r = self.once(db, text);
+                self.looks = LOOKS;
+                if let Ok(r) = r {
+                    if !matches!(field(&r, "error"), Some("not_leader" | "timeout")) {
+                        self.spoilt = false;
+                        return r;
+                    }
+                }
+                self.conn = None;
+                links::forget(&self.at);
+            }
+        }
+        self.run(db, text)
+    }
+
     /// Is the connection that holds named locks gone? Looked at before a
     /// statement that is answered without the Peacekeeper.
     pub fn lost_locks(&mut self) -> bool {
@@ -733,13 +786,17 @@ impl SqlConn {
     fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
         for attempt in 0..40 {
             if self.conn.is_none() {
-                self.connect(None);
+                self.connect(None, attempt > 0);
                 if self.conn.is_none() {
                     std::thread::sleep(Duration::from_millis(250));
                     continue;
                 }
             }
+            let was = std::mem::replace(&mut self.spoilt, true);
             let answer = send(self);
+            if let Ok(r) = &answer {
+                self.spoilt = was || field(r, "error") == Some("timeout");
+            }
             let lost = answer.as_ref().map_or(true, |r| field(r, "error") == Some("not_leader"));
             if self.pinned && lost {
                 (self.conn, self.pinned, self.dropped) = (None, false, true);
@@ -752,7 +809,7 @@ impl SqlConn {
                     if attempt > 0 {
                         std::thread::sleep(Duration::from_millis(150));
                     }
-                    self.connect(hint);
+                    self.connect(hint, true);
                 }
                 Ok(r) => return r,
                 Err(_) => {

@@ -1245,6 +1245,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     // (As many as there are places: a pool of honest clients that all come at
     // once must not push itself out.)
     let gate = Gate::new(crate::limits::unanswered(most));
+    crate::links::sweep(members.clone());
     for s in l.incoming().flatten() {
         if OPEN.load(Ordering::Acquire) >= most {
             refuse(&s);
@@ -1266,7 +1267,11 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                 let client = Some(s.clone());
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
-                    sql: SqlConn { via: Some(me), client, ..SqlConn::new(members) },
+                    sql: {
+                        let mut sql = SqlConn::of_node(members, me);
+                        sql.client = client;
+                        sql
+                    },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
@@ -1820,7 +1825,7 @@ impl Conn {
         // every later look fail, and COMMIT never said so (review of d7be548).
         let tx = self.sql.tx.take();
         let ans = loop {
-            let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+            let ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
             let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
             let transient = matches!(err.as_deref(), Some("connection_lost" | "no_peacekeeper" | "not_leader" | "retry" | "busy" | "timeout"));
             if !transient || std::time::Instant::now() >= until {

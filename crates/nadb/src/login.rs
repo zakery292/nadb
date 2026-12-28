@@ -128,7 +128,7 @@ impl Door {
     /// Reads the accounts whenever somebody asks. A thread of its own: with
     /// no Peacekeeper it waits, and requests must not.
     pub fn keep_reading(&self) {
-        let mut sql = SqlConn { via: Some(self.me), ..SqlConn::new(self.members.clone()) };
+        let mut sql = SqlConn::of_node(self.members.clone(), self.me);
         loop {
             let mut l = self.look();
             while !l.asked {
