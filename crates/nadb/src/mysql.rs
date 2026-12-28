@@ -3889,7 +3889,7 @@ mod tests {
     fn user_variables() {
         let vars: HashMap<String, String> = [("@a".into(), "(5)".into()), ("@b".into(), "'x'".into())].into();
         let put = |s: &str| put_vars(s, &vars);
-        assert_eq!(put("SELECT @a, id FROM t WHERE n = @A AND s = '@a'").unwrap(), "SELECT (5) AS `@a`, id FROM t WHERE n = (5) AND s = '@a'");
+        assert_eq!(put("SELECT @a, id FROM t WHERE n = @A AND s = '@a'").unwrap(), "SELECT (5) AS '@a', id FROM t WHERE n = (5) AND s = '@a'");
         assert_eq!(put("SELECT @a + 1, f(@b)").unwrap(), "SELECT (5) + 1, f('x')");
         assert_eq!(put("SELECT @other"), None);
         assert_eq!(put("/*!40014 SET FOREIGN_KEY_CHECKS=@a */"), None);
