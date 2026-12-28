@@ -637,7 +637,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     let met = Gate::new(&t, if ins.replace { Use::Delete } else { Use::Update }, cat, s)?;
     let changed = Gate::new(&t, Use::Updated, cat, s)?;
     let first = ctx.rows_before;
+    // (A row a CHECK refuses under IGNORE is not counted: MySQL's next row
+    // has its number.)
+    let mut unseen = 0;
     for (rn, row) in rows.iter().enumerate().map(|(i, r)| (first + i, r)) {
+        let at = rn + 1 - unseen;
         if row.len() != targets.len() {
             return Err(format!("Column count doesn't match value count at row {}", rn + 1));
         }
@@ -663,7 +667,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 None => eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?,
             };
             let single = ins.select.is_none() && ins.rows.len() == 1;
-            vals[ci] = Some(crate::adjust::written(v, c, At { row: rn + 1, ignore: ins.ignore, insert: true, single }, ctx, s)?);
+            vals[ci] = Some(crate::adjust::written(v, c, At { row: at, ignore: ins.ignore, insert: true, single }, ctx, s)?);
         }
         // Defaults, auto-increment.
         for (ci, c) in t.columns.iter().enumerate() {
@@ -714,7 +718,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
         for (ci, c) in t.columns.iter().enumerate() {
             if let Some((e, _)) = &c.generated {
-                vals[ci] = crate::query::generate(e, c, &t, &vals, (rn + 1, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
+                vals[ci] = crate::query::generate(e, c, &t, &vals, (at, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -726,6 +730,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if ins.ignore && crate::checks::is_violation(&e) {
                 ctx.more.warn(0, e);
                 out.refused += 1;
+                unseen += 1;
                 // Left out before it takes an AUTO_INCREMENT value, as MySQL.
                 (counter, out.last_insert_id) = before;
                 continue;
@@ -760,17 +765,17 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let mut again = vals.clone();
                 for (ci, c) in t.columns.iter().enumerate() {
                     if let Some((e, _)) = &c.generated {
-                        again[ci] = crate::query::generate(e, c, &t, &again, (rn + 1, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
+                        again[ci] = crate::query::generate(e, c, &t, &again, (at, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
                     }
                 }
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
                 met.old_row(&old)?;
                 let mut new = old.clone();
-                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
+                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: at, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
-                    let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: rn + 1, ..crate::eval::Writes::of(s, ins.ignore) });
+                    let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: at, ..crate::eval::Writes::of(s, ins.ignore) });
                     let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx);
                     ctx.writes = was;
                     let written = written?;
@@ -3364,7 +3369,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
 
     /// P362: a BIT too big says 1264 without STRICT and 1406 under IGNORE
     /// with STRICT; a negative DECIMAL is 0 and 1264 in each; a DOUBLE is
-    /// rounded half to even first (MySQL 8.0's answers).
+    /// cut to its integer, a DECIMAL rounded (MySQL 8.0's answers; P389).
     #[test]
     fn a_bit_out_of_range() {
         let mut d = crate::testkit::Db::new();
@@ -3376,6 +3381,14 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         d.s.lax = true;
         assert_eq!(said(&d.ok("INSERT INTO b VALUES (5, -1), (6, 'xy'), (7, 2.5e0)")), [1264, 1264]);
         assert_eq!(d.q("SELECT id, x+0 FROM b ORDER BY id"), "1|7, 2|0, 3|7, 4|0, 5|7, 6|7, 7|2");
+        // P389: a DOUBLE given or generated is cut, a DECIMAL rounds.
+        d.s.lax = false;
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, n DOUBLE, m DECIMAL(5,2), s BIT(3) AS (n) STORED, v BIT(3) AS (n) VIRTUAL, r BIT(3) AS (m) STORED, CHECK (v < 7))");
+        assert!(said(&d.ok("INSERT INTO b VALUES (8, 6.9e0), (10, 7.9e0)")).is_empty());
+        d.ok("INSERT INTO g (id, n, m) VALUES (1, 6.9, 6.4)");
+        d.ok("INSERT INTO g (id, n, m) VALUES (2, 6.9, 6.9)");
+        assert_eq!(d.q("SELECT id, s+0, v+0, r+0 FROM g ORDER BY id"), "1|6|6|6, 2|6|6|7");
+        assert_eq!(d.q("SELECT x+0 FROM b WHERE id IN (8, 10) ORDER BY id"), "6, 7");
     }
 
     /// P366: a generated value goes as a value given to its column (MySQL

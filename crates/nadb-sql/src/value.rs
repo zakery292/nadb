@@ -653,10 +653,10 @@ impl Value {
         match (self, kind) {
             (Value::Text(t), Kind::Bit { .. }) if t.len() <= 8 => Value::Bytes(t.into_bytes()).coerce(kind),
             // (MySQL: a negative DECIMAL, -0.4 too, is out of range of a BIT,
-            // 1264 not 1406; a DOUBLE is rounded half to even first, so
-            // -0.5e0 is 0.)
+            // 1264 not 1406, a DECIMAL rounds (6.90 is 7); a DOUBLE is cut
+            // to its integer, given or generated: 6.9e0 is 6, 7.9e0 7, P389.)
             (Value::Dec(n, s), Kind::Bit { .. }) if n < 0 => Err(format!("{} is out of range for a BIT column", Value::Dec(n, s).to_text().unwrap_or_default())),
-            (Value::Float(f), Kind::Bit { .. }) if f.is_finite() && f.abs() < 9.2e18 => Value::Int(f.round_ties_even() as i64).coerce(kind),
+            (Value::Float(f), Kind::Bit { .. }) if f.is_finite() && f.abs() < 9.2e18 => Value::Int(f.trunc() as i64).coerce(kind),
             (v, _) => v.coerce(kind),
         }
     }
@@ -825,6 +825,10 @@ impl Value {
                     // (A negative DECIMAL or DOUBLE is out of range, -0.4 too;
                     // the text '-0.4' is 0.)
                     None if matches!(self, Value::Dec(n, _) if n < 0) || matches!(self, Value::Float(f) if f < 0.0) => -1,
+                    // (A DOUBLE is cut, as for a BIT: 6.9e0 is 2006, but
+                    // 2155.9e0 is out of range; P389.)
+                    None if matches!(self, Value::Float(f) if f > 2155.0) => -1,
+                    None if matches!(self, Value::Float(f) if f.is_finite() && f.abs() < 1e18) => self.as_f64().unwrap_or(0.0).trunc() as i128,
                     None => self.as_i128().ok_or("bytes as a YEAR are not supported yet")?,
                 };
                 year_of(n, t).map(Value::UInt).ok_or_else(|| format!("{} is out of range for year", n))

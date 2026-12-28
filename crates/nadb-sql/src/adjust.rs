@@ -231,7 +231,15 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
             };
             if matches!(kind, Kind::Year) {
                 let below = text.is_none() && (matches!(v, Value::Dec(n, _) if n < 0) || matches!(v, Value::Float(f) if f < 0.0));
-                return Ok(match year_of(if below { -1 } else { v.as_i128().unwrap_or(-1) }, text.as_deref()) {
+                let n = match v {
+                    _ if below => -1,
+                    // (A DOUBLE is cut: 6.9e0 is 2006, but 2155.9e0 is out
+                    // of range; P389.)
+                    Value::Float(f) if f > 2155.0 => -1,
+                    Value::Float(f) if f.is_finite() && f.abs() < 1e18 => f.trunc() as i128,
+                    _ => v.as_i128().unwrap_or(-1),
+                };
+                return Ok(match year_of(n, text.as_deref()) {
                     Some(y) => (Value::UInt(y), told),
                     None => (Value::UInt(0), lost(Range)),
                 });

@@ -171,6 +171,15 @@ impl Extra {
     pub(crate) fn warned_yet(&self) -> crate::warn::Warned {
         self.kept().warned.clone()
     }
+    /// The last warning told was a CHECK refusing a row (IGNORE): MySQL
+    /// does not count that row.
+    pub(crate) fn last_refused_by_check(&self) -> bool {
+        self.kept().warned.list.last().is_some_and(|w| crate::checks::is_violation(&w.text))
+    }
+    /// How many warnings were told so far.
+    pub(crate) fn told(&self) -> usize {
+        self.kept().warned.list.len()
+    }
     pub(crate) fn go_back(&self, to: crate::warn::Warned) {
         self.kept().warned = to;
     }

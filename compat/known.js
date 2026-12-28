@@ -158,6 +158,8 @@ module.exports = [
     reason: 'one transaction sees a value of a unique key in two rows: MySQL finds both in a scan or a range, and only the older one by u=10 (docs/10)' },
   { id: 'key-equals-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.(id|x)\) FROM \w+ \1 WHERE [^]*\b\1\.x = \(SELECT AVG\(/, confirm: (q) => q.replace(/(\w+\.x) = \(SELECT AVG\(/g, '$1 + 0 = (SELECT AVG('),
     reason: 'an indexed INT compared with the AVG of a subquery: MySQL rounds 2.6667 to 3 and finds that; with 2.6667 written out, or without the index, it finds nothing' },
+  { id: 'mysql-1030-virtual-update', part: 'ignore', kind: 'wrong', sql: /^UPDATE lgi SET /, mysql: /Got error 1 - 'Operation not permitted' from storage engine/,
+    reason: "a strict UPDATE that fails on a VIRTUAL column a CHECK reads: MySQL's warnings add InnoDB's error 1030 to the statement's own 1406" },
   { id: 'alter-temporary-rows', part: 'fixed-temporary', kind: 'wrong', sql: /^ALTER TABLE tl/, nadb: /^ok 0 /, mysql: /^ok 1 /,
     reason: 'ALTER of a temporary table reports no rows; MySQL copies it and reports how many' },
   { id: 'json-last-digit', part: 'jsondocs', kind: 'wrong', when: (d) => every(d, (c) => nearly(c.nadb, c.mysql)),

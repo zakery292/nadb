@@ -7411,7 +7411,10 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         targets.push((i, for_table(&into_kind(e, &t.columns[i].kind, &one_source(&t)), &t)?));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
+    // (A row a CHECK refuses under IGNORE is not counted, as MySQL.)
+    let mut unseen = 0;
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
+        let n = n - unseen;
         let mut vals = old.clone();
         for (ci, e) in &targets {
             // Later assignments see earlier ones (MySQL's single-table rule).
@@ -7428,7 +7431,11 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             vals[*ci] = v;
         }
         ctx.writes.row = n + 1;
+        let (affected, told) = (w.out.affected, ctx.more.told());
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
+        if w.ignore && w.out.affected == affected && ctx.more.told() > told && ctx.more.last_refused_by_check() {
+            unseen += 1;
+        }
     }
     Ok(w.finish())
 }
@@ -7903,6 +7910,14 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
 /// INSERT ... ON DUPLICATE KEY UPDATE.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], gate: &policy::Gate, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
+    // (MySQL works the VIRTUAL values of the row it read out first, their
+    // warnings with them; P389.)
+    // (Not the hidden column of a key on an expression.)
+    for c in t.columns.iter().filter(|c| !c.name.starts_with(crate::catalog::HIDDEN_EXPR)) {
+        if let Some((e, false)) = &c.generated {
+            crate::query::generate(e, c, t, old, (ctx.writes.row.max(1), ctx.writes), ctx)?;
+        }
+    }
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
             vals[ci] = crate::query::generate(e, c, t, &vals, (ctx.writes.row.max(1), ctx.writes), ctx)?;
