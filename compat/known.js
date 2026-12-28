@@ -59,6 +59,11 @@ module.exports = [
   { id: 'mysql-no-pad-index-under-pad-collate', kind: 'wrong', sql: /\bWHERE \w+ ?= ?'[^']*' COLLATE utf8mb4_bin\b/,
     when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },
+  { id: 'mysql-year-zero-under-an-index', part: 'chars', kind: 'wrong', sql: /\bFROM ey WHERE y (<=?|BETWEEN \d+ AND) \d+ ORDER BY id$/,
+    when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
+    // (MySQL gives nadb's answer without the index, and on a table without one.)
+    confirm: (sql) => sql.replace(/\bFROM ey WHERE /, 'FROM ey IGNORE INDEX (y) WHERE '),
+    reason: 'YEAR 0 (0000) below a number under 1901: MySQL\'s range over the index on y leaves the row out, a scan finds it' },
   { id: 'mysql-range-of-a-bin-char', part: 'chars', kind: 'wrong', sql: /\bWHERE b (BETWEEN '[^']*' AND|<=) '[^']*' ORDER BY id$/,
     when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
     // (MySQL gives nadb's answer without the index.)
