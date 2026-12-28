@@ -564,6 +564,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
+                                // Its transaction begins with it.
+                                if let (Some(id), Some(level)) = (tx.tx, tx.begin) {
+                                    if !txs.contains_key(&id) {
+                                        let (gen, cat) = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                        txs.insert(id, Tx::new(gen, cat, tx.conn, level));
+                                    }
+                                }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
                             }
                         }
@@ -1071,7 +1078,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), wrote: false });
+                            txs.insert(id, Tx::new(current, began_with, opts.conn, opts.who.as_ref().map(|w| w.isolation).unwrap_or_default()));
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -2452,6 +2459,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                             known.get_or_insert_with(|| Known::new(k, &stops));
                         } else if let Some(v) = t.strip_prefix("views:") {
                             tx.views = Some(v.to_string());
+                        } else if let Some(l) = t.strip_prefix("begin:") {
+                            tx.begin = Isolation::read(l);
                         } else if t == "nofk" {
                             tx.nofk = true;
                         } else {
@@ -3131,6 +3140,8 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
     tx: Option<u64>,
+    /// `tx` begins here, if it has not yet.
+    begin: Option<Isolation>,
     nofk: bool,
     /// Sent with a statement that asks for them.
     who: Option<Box<Session>>,
@@ -3253,6 +3264,12 @@ struct Tx {
     level: Isolation,
     /// REPEATABLE READ: its writes since `snap`, seen from there.
     later: std::sync::Arc<std::sync::Mutex<Later>>,
+}
+
+impl Tx {
+    fn new(catalog_gen: u64, began_with: Option<std::sync::Arc<Catalog>>, conn: u64, level: Isolation) -> Tx {
+        Tx { batch: Default::default(), log: TxLog::default(), catalog_gen, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn, locks: Default::default(), unread: 0, level, later: Default::default(), snap: None, views: HashSet::new(), wrote: false }
+    }
 }
 
 /// A transaction's own writes were made to the rows of the present; its

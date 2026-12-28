@@ -583,6 +583,14 @@ pub struct SqlConn {
     conn: Option<(TcpStream, BufReader<TcpStream>)>,
     /// The transaction statements belong to (`tx:<id>` on each frame).
     pub tx: Option<u64>,
+    /// `tx` is not known to have begun: its isolation level goes with each
+    /// statement (`begin:<level>`) until one is answered. BEGIN itself is not
+    /// sent. A statement that failed did nothing, so the next one may begin
+    /// it anew; after any other answer it never may, or what a transaction
+    /// did before its leader was lost would silently be missing.
+    pub begin: Option<&'static str>,
+    /// Something of it was sent.
+    pub begun: bool,
     /// SET FOREIGN_KEY_CHECKS = 0 (`nofk` on each frame).
     pub nofk: bool,
     /// Other settings of the connection, on each frame (`settings.rs`).
@@ -624,7 +632,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None, key: None }
+        SqlConn { members, conn: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None, key: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -641,7 +649,7 @@ impl SqlConn {
         let via = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), self.key.as_ref().map(|k| format!(" k:{:x}", k.0)).unwrap_or_default());
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
+        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
@@ -700,7 +708,14 @@ impl SqlConn {
     /// Run one statement on the Peacekeeper. Retries only when the statement
     /// certainly did not run (sent to a node that is not the Peacekeeper).
     pub fn run(&mut self, db: &str, text: &str) -> String {
-        self.ask(|c| c.once(db, text))
+        let ans = self.ask(|c| c.once(db, text));
+        if self.tx.is_some() && self.begin.is_some() {
+            self.begun = true;
+            if !matches!(field(&ans, "error"), Some("statement" | "syntax")) {
+                self.begin = None;
+            }
+        }
+        ans
     }
 
     /// Is the connection that holds named locks gone? Looked at before a
