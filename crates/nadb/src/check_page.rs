@@ -504,16 +504,7 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
         return error(&mut c, "403 Forbidden", "only the page itself may ask");
     }
     if q.method == "GET" {
-        let page = match q.path.as_str() {
-            "/" => Some(("text/html", include_str!("../../../ui/check.html"))),
-            "/style.css" => Some(("text/css", STYLE)),
-            "/js/check.js" => Some(("text/javascript", include_str!("../../../ui/js/check.js"))),
-            "/js/util.js" => Some(("text/javascript", include_str!("../../../ui/js/util.js"))),
-            "/js/check-report.js" => Some(("text/javascript", FILTER)),
-            _ => None,
-        };
-        // (There is nothing of anybody's in these.)
-        if let Some((kind, body)) = page {
+        if let Some((kind, body)) = page(&q.path) {
             return send(&mut c, "200 OK", kind, body);
         }
     }
@@ -589,6 +580,38 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
         }
         _ => error(&mut c, "404 Not Found", "there is nothing here"),
     }
+}
+
+/// The page's own files. (There is nothing of anybody's in these.)
+fn page(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/" => ("text/html", include_str!("../../../ui/check.html")),
+        "/style.css" => ("text/css", STYLE),
+        "/js/check.js" => ("text/javascript", include_str!("../../../ui/js/check.js")),
+        "/js/util.js" => ("text/javascript", include_str!("../../../ui/js/util.js")),
+        "/js/login.js" => ("text/javascript", include_str!("../../../ui/js/login.js")),
+        "/js/check-report.js" => ("text/javascript", FILTER),
+        _ => return None,
+    })
+}
+
+/// All that a page's scripts import is served too: without one of them none runs.
+#[cfg(test)]
+pub fn whole_page(page: impl Fn(&str) -> Option<(&'static str, &'static str)>, first: &str) {
+    let mut look = vec![first.to_string()];
+    let mut seen = 0;
+    while seen < look.len() {
+        let js = page(&look[seen]).unwrap_or_else(|| panic!("{} is not served", look[seen])).1;
+        for l in js.lines().filter(|l| l.starts_with("import ")) {
+            let name = format!("js/{}", l.split("'./").nth(1).and_then(|n| n.split('\'').next()).unwrap());
+            let name = if first.starts_with('/') { format!("/{}", name) } else { name };
+            if !look.contains(&name) {
+                look.push(name);
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen > 1);
 }
 
 /// A path as the page gives it, within our folder.
@@ -738,6 +761,11 @@ mod tests {
         let p = part(&j).unwrap();
         assert_eq!(p.matches("<details class=\"cause\"").count(), 2);
         assert!(p.contains("3 things must change") && p.contains("column &#39;b&#39; at row 7"));
+    }
+
+    #[test]
+    fn the_page_is_whole() {
+        whole_page(page, "/js/check.js");
     }
 
     #[test]
