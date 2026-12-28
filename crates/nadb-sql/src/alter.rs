@@ -913,6 +913,15 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         batch.put(catalog_table_key(&name), v);
         return Ok((batch, counted()));
     }
+    // Other names, and new columns at the end that are NULL in the rows there
+    // are: a row says which columns it holds, so none changes.
+    if !by_copy && !a.actions.iter().any(|x| matches!(x, AlterAction::Force)) && rows_stay(&old, &new, &from) {
+        let mut batch = Batch::default();
+        let mut v = old.id.to_be_bytes().to_vec();
+        v.extend_from_slice(sql.as_bytes());
+        batch.put(catalog_table_key(&name), v);
+        return Ok((batch, counted()));
+    }
     let new_ai = w.cols.iter().any(|c| c.auto_increment && c.origin.is_none());
     let first_row = rd.scan(&prefix(old.id, 0), &prefix(old.id, 1), 1);
     if new_ai && !first_row.is_empty() {
@@ -983,6 +992,24 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
     Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
+}
+
+/// Are the rows and index entries of `old`, as they lie, those of `new`?
+/// (`from`: the old column each new one is.)
+fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
+    let had = old.columns.len();
+    let same = |(i, c): (usize, &ColDef)| match old.columns.get(i) {
+        Some(c0) => from[i] == Some(i) && c.kind == c0.kind && c.stamp == c0.stamp && (c.nullable || !c0.nullable) && c.generated == c0.generated && c.auto_increment == c0.auto_increment,
+        None => from[i].is_none() && c.nullable && matches!(c.default, None | Some(Default::Value(Lit::Null))) && c.generated.is_none() && !c.auto_increment && c.name != HIDDEN_ROW,
+    };
+    let parts = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.col == b.col && a.prefix == b.prefix && a.desc == b.desc);
+    let keys = old.indexes.len() == new.indexes.len() && old.indexes.iter().zip(&new.indexes).all(|(a, b)| a.id == b.id && a.unique == b.unique && parts(&a.parts, &b.parts));
+    new.columns.len() >= had
+        && new.columns.iter().enumerate().all(same)
+        && parts(&old.pk, &new.pk)
+        && keys
+        && new.foreign_keys.iter().all(|f| old.foreign_keys.contains(f))
+        && new.checks.iter().filter(|c| c.active()).all(|c| old.checks.iter().any(|o| o.active() && o.name.eq_ignore_ascii_case(&c.name)))
 }
 
 fn referrer_error(name: &str, child: &str, e: String) -> String {

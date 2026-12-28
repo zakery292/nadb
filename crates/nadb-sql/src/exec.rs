@@ -1560,6 +1560,39 @@ mod tests {
     /// leaves the old table as it was and the copy to the sweep; (d) the
     /// copy needs nothing but the store; (e) a small table is one entry;
     /// (f) foreign keys to and from it, and views, follow the swap.
+    /// What changes no row writes the definition alone, whatever the size.
+    #[test]
+    fn alter_that_leaves_the_rows() {
+        let db = Mem::default();
+        let writes = |sql: &str| {
+            let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+            let (b, _) = execute(&stmt, sql, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(1_798_329_600_000_000, 42), &Session { database: "app".into(), ..Default::default() }).unwrap();
+            db.apply(&b);
+            b.changes.len()
+        };
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL, KEY ka (a), KEY kb (b))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1, 5, 6), (2, NULL, 7)").unwrap();
+        assert_eq!(writes("ALTER TABLE t RENAME COLUMN a TO a_whole, ADD COLUMN a FLOAT NULL, RENAME COLUMN b TO b_whole, ADD COLUMN b FLOAT NULL, ALGORITHM=INSTANT"), 1);
+        run(&db, "INSERT INTO t (id, b_whole, a, b) VALUES (3, 1, 2.5, 3.5)").unwrap();
+        run(&db, "UPDATE t SET b = 9.5 WHERE id = 2").unwrap();
+        assert_eq!(r("SELECT id, COALESCE(a, a_whole), COALESCE(b, b_whole) FROM t ORDER BY id"), ["1,5,6", "2,NULL,9.5", "3,2.5,3.5"]);
+        assert_eq!(r("SELECT id FROM t WHERE a_whole = 5"), ["1"]);
+        for (sql, all) in [
+            ("ALTER TABLE t ADD COLUMN n1 VARCHAR(9)", false),
+            ("ALTER TABLE t RENAME COLUMN n1 TO n2, RENAME INDEX ka TO kz", false),
+            ("ALTER TABLE t ADD COLUMN n3 INT DEFAULT 4", true),
+            ("ALTER TABLE t ADD COLUMN n4 INT NOT NULL", true),
+            ("ALTER TABLE t ADD COLUMN n5 INT AFTER id", true),
+            ("ALTER TABLE t DROP COLUMN n2", true),
+            ("ALTER TABLE t ADD COLUMN n6 INT, ADD KEY (n6)", true),
+            ("ALTER TABLE t ADD COLUMN n7 INT, FORCE", true),
+            ("ALTER TABLE t ADD COLUMN n8 INT, ALGORITHM=COPY", true),
+        ] {
+            assert_eq!(writes(sql) > 1, all, "{}", sql);
+        }
+    }
+
     #[test]
     fn alter_in_chunks() {
         let db = Mem::default();

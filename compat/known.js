@@ -184,6 +184,12 @@ module.exports = [
     // (MySQL by the same key gives nadb's answer; by the table the right one.)
     confirm: (sql) => sql.replace(/^SELECT id FROM co WHERE (\w)/, 'SELECT id FROM co FORCE INDEX (k$1) WHERE $1'),
     reason: 'a key on the first characters, KEY (t(2)), misses equal texts with a character without weight among them, in MySQL too: which answer comes is a matter of the plan (docs/10)' },
+  { id: 'alter-clause-by-clause', open: true, part: 'alters', kind: ['code', 'accepted', 'refused'], sql: /^ALTER TABLE al /,
+    // (Never the rows: those are read back after each.)
+    when: (d) => /ERR (1054|1060|1072|1091|3959|3819|1138|1265|1061|1364|1068) /.test(d.nadb + ' ' + d.mysql),
+    reason: 'several changes with one name in two of them: MySQL looks each up in the table as it was, nadb in what the changes before it made; with two faults another one is named' },
+  { id: 'alter-key-of-a-column-that-comes-again', open: true, part: 'alters', kind: 'wrong', sql: /^ALTER TABLE al .*((DROP COLUMN|RENAME COLUMN|CHANGE) .*ADD |ADD KEY ).*; SHOW COLUMNS FROM al$/,
+    reason: 'DROP COLUMN a, ADD COLUMN a in one ALTER: MySQL leaves the keys of the old one to the new one' },
   { id: 'order-by-a-using-column', open: true, part: ['names', 'fixed-order'], kind: 'accepted', sql: /(USING|NATURAL).* ORDER BY /, mysql: /^ERR 1052 Column '\w+' in order clause/,
     reason: 'ORDER BY id after USING (id): MySQL takes the selected column of that name first, behind its alias too (1052 if two have it); nadb the joined one' },
   { id: 'order-by-a-using-column-rows', open: true, part: 'fixed-order', kind: 'wrong', sql: /^SELECT oua\.id a, oub\.v FROM oua RIGHT JOIN/,

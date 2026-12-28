@@ -374,6 +374,13 @@ nothing about how nadb does it (`bycopy.rs`). `ALTER INDEX ... INVISIBLE`:
 the index is kept and checked, and no query reads by it (`FORCE INDEX` of it is
 1176), as in MySQL.
 
+What changes no row takes milliseconds whatever the size of the table: other
+names for columns and indexes, new columns at the end that may be NULL and
+have no other default, or both in one ALTER (as `RENAME COLUMN a TO a_old, ADD
+COLUMN a FLOAT NULL`), defaults, comments, checks that go. Not yet, though
+MySQL can: a new column with a default or between others, one that goes, a
+longer VARCHAR. `ALGORITHM=INSTANT` is read and does not refuse a copy.
+
 A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one
 log entry a piece, and the last entry swaps the tables. There is no limit on
 rows. While it runs:
