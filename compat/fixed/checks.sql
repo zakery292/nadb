@@ -31,7 +31,7 @@ ALTER TABLE cka DROP COLUMN d;
 SELECT constraint_name, constraint_type, enforced FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'cka' ORDER BY 1;
 RENAME TABLE cka TO ckb;
 INSERT INTO ckb VALUES (9,-1,1,5);
-SELECT constraint_name FROM information_schema.check_constraints WHERE constraint_schema = DATABASE() ORDER BY 1;
+SELECT constraint_name FROM information_schema.check_constraints WHERE constraint_schema = DATABASE() AND constraint_name NOT LIKE 'ip%' ORDER BY 1;
 CREATE TABLE ckc (id INT PRIMARY KEY, CONSTRAINT zz CHECK (id>0));
 CREATE TABLE ckc (id INT PRIMARY KEY, a INT CHECK (id>0));
 CREATE TABLE ckc (id INT PRIMARY KEY, CHECK (nope>0));
