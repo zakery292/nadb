@@ -946,12 +946,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // (Published above: shared, not a copy per read.)
                 let cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone().unwrap_or_default();
+                let newest = cat.clone();
                 let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
                 let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
-                let cat = match with_temporary(&mut temps, cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
+                let cat = match with_temporary(&mut temps, cat, &newest, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
@@ -3428,12 +3429,13 @@ pub(crate) struct SqlOpts {
 }
 
 /// The catalogs of connections with temporary tables: each beside the one
-/// it was made from (which is made anew whenever any table changes).
-type Temps = HashMap<u64, (std::sync::Arc<Catalog>, std::sync::Arc<Catalog>)>;
+/// it was made from, which may be that of a transaction's moment, and the
+/// newest then (made anew whenever any table changes, a temporary one too).
+type Temps = HashMap<u64, [std::sync::Arc<Catalog>; 3]>;
 
-fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<std::sync::Arc<Catalog>, String> {
+fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, newest: &std::sync::Arc<Catalog>, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<std::sync::Arc<Catalog>, String> {
     let Some(token) = opts.temp() else { return Ok(cat) };
-    if let Some((_, mine)) = temps.get(&token).filter(|(of, _)| std::sync::Arc::ptr_eq(of, &cat)) {
+    if let Some([_, _, mine]) = temps.get(&token).filter(|[of, then, _]| std::sync::Arc::ptr_eq(of, &cat) && std::sync::Arc::ptr_eq(then, newest)) {
         return Ok(mine.clone());
     }
     let mine = match nadb_sql::temporary::catalog(&cat, rd, &opts.session(db))? {
@@ -3443,7 +3445,7 @@ fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, rd: &dyn Read
     if temps.len() >= 64 {
         temps.clear();
     }
-    temps.insert(token, (cat, mine.clone()));
+    temps.insert(token, [cat, newest.clone(), mine.clone()]);
     Ok(mine)
 }
 
@@ -3453,7 +3455,7 @@ fn own_catalog(temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader, opts:
         return Ok(None);
     }
     let cat = shared.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-    cat.map(|cat| with_temporary(temps, cat, rd, opts, db)).transpose()
+    cat.map(|cat| with_temporary(temps, cat.clone(), &cat, rd, opts, db)).transpose()
 }
 
 /// What must be checked first of the views `stmt` reads: the answer to send
