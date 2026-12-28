@@ -23,6 +23,8 @@ pub struct Extra {
     /// None where the statement must not wait: on the thread all writes
     /// share. SLEEP and BENCHMARK are refused there.
     pub pause: Option<PauseFn>,
+    /// Set by another thread: nobody waits for the answer any more.
+    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     kept: Arc<Mutex<Kept>>,
 }
 
@@ -44,6 +46,13 @@ impl Extra {
     /// What LAST_INSERT_ID(n) said in this statement: the session's from now on.
     pub fn last_id(&self) -> Option<u64> {
         self.kept().last_id
+    }
+    /// An error once nobody waits for the answer any more.
+    pub fn go_on(&self) -> Result<(), String> {
+        if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("Query execution was interrupted".into());
+        }
+        Ok(())
     }
     /// For a statement that begins: nothing remembered yet.
     pub fn begin(&mut self, modes: u8) {

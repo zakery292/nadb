@@ -2,9 +2,11 @@
 //! NULL follows SQL's three-valued logic.
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use crate::ast::{Expr, Lit};
 use crate::parser::rows;
+use crate::query::members::{Answer, From};
 use crate::value::{Kind, fold, fold_cmp, parse_number, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
@@ -81,7 +83,7 @@ pub(crate) fn mode_of(a: &Expr, b: &Expr, op: &str, ctx: &Ctx) -> Result<Option<
 /// list, both BETWEEN bounds), checked before any value is compared, so
 /// neither the order of the operands nor an early match changes the
 /// outcome (review of cb7b738).
-fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
+pub(crate) fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
     // An explicit COLLATE decides; two different ones are an error.
     let explicit = |e: &Expr| match e {
         Expr::Func(n, _) => n == "collate",
@@ -354,7 +356,7 @@ fn exact(v: &Value) -> Option<(i128, u8)> {
     }
 }
 
-fn is_numeric(v: &Value) -> bool {
+pub(crate) fn is_numeric(v: &Value) -> bool {
     matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))
 }
 
@@ -609,7 +611,7 @@ fn like_chars<I: Iterator<Item = char> + Clone>(mut t: I, p: &[char]) -> bool {
 /// Runs a subquery for `eval`: (select, the outer row, exists-only) ->
 /// (column count, rows). Installed by the query layer for one statement
 /// (it needs the catalog and the reader, which expressions do not carry).
-pub type SubRunner<'a> = dyn Fn(&crate::ast::Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a;
+pub type SubRunner<'a> = dyn Fn(&crate::ast::Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<Rc<Answer>, String> + 'a;
 
 thread_local! {
     static SUB: std::cell::Cell<Option<*const SubRunner<'static>>> = const { std::cell::Cell::new(None) };
@@ -634,7 +636,8 @@ pub fn with_subqueries<R>(runner: &SubRunner<'_>, body: impl FnOnce() -> R) -> R
     body()
 }
 
-fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, exists: bool, ctx: &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> {
+fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, exists: bool, ctx: &mut Ctx) -> Result<Rc<Answer>, String> {
+    ctx.more.go_on()?;
     let Some(p) = SUB.with(|s| s.get()) else { return Err("subqueries are not supported here".into()) };
     // SAFETY: see with_subqueries; set only while the runner is borrowed.
     unsafe { (*p)(sel, row, exists, ctx) }
@@ -644,39 +647,49 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     Ok(match e {
         Expr::Subquery(sel) if rows::place(sel).is_some() => rows::value_at(rows::place(sel).expect("checked"))?,
-        Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &|e, ctx| Ok(truth(&ev(e, ctx)?)))?),
+        Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &ev)?),
         Expr::Subquery(sel) => {
-            let (cols, rows) = run_sub(sel, row, false, ctx)?;
-            if cols != 1 {
-                return Err(format!("Operand should contain 1 column(s), the subquery has {}", cols));
+            let got = run_sub(sel, row, false, ctx)?;
+            if got.cols != 1 {
+                return Err(format!("Operand should contain 1 column(s), the subquery has {}", got.cols));
             }
-            if rows.len() > 1 {
+            if got.rows.len() > 1 {
                 return Err("Subquery returns more than 1 row".into());
             }
-            rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null)
+            got.rows.first().and_then(|r| r.first().cloned()).unwrap_or(Value::Null)
         }
-        Expr::Exists(sel) => Value::Int(!run_sub(sel, row, true, ctx)?.1.is_empty() as i64),
+        Expr::Exists(sel) => Value::Int(!run_sub(sel, row, true, ctx)?.rows.is_empty() as i64),
         Expr::In { e, list, not } if sub_list(list).is_some() => {
             // (The rows of a subquery, each as `query::as_dates` wants it.)
             let (sel, wrap) = sub_list(list).expect("checked");
-            let (cols, rows) = run_sub(sel, row, false, ctx)?;
-            if cols != 1 {
-                return Err(format!("Operand should contain 1 column(s), the subquery has {}", cols));
+            let got = run_sub(sel, row, false, ctx)?;
+            if got.cols != 1 {
+                return Err(format!("Operand should contain 1 column(s), the subquery has {}", got.cols));
             }
-            if rows.is_empty() {
+            if got.rows.is_empty() {
                 // x IN (empty) is false and NOT IN true, even for a NULL x.
                 return Ok(Value::Int(*not as i64));
             }
-            let lits: Vec<Expr> = rows
-                .into_iter()
-                .map(|mut r| {
-                    let x = crate::query::value_lit(&r.swap_remove(0));
-                    match wrap {
-                        Some((f, rest)) => Expr::Func(f.clone(), std::iter::once(x).chain(rest.iter().cloned()).collect()),
-                        None => x,
+            let wrapped = |r: &Vec<Value>| {
+                let x = crate::query::value_lit(&r[0]);
+                match wrap {
+                    Some((f, rest)) => Expr::Func(f.clone(), std::iter::once(x).chain(rest.iter().cloned()).collect()),
+                    None => x,
+                }
+            };
+            if got.kept && wrap.is_none_or(|(_, rest)| rest.iter().all(|x| matches!(x, Expr::Lit(_)))) {
+                let m = mode_all(&[e.as_ref()], "IN", ctx)?;
+                let set = got.set(&[&list[0]], &[m], &mut |_| match wrap {
+                    None => Ok(From::Column(0)),
+                    Some(_) => got.rows.iter().map(|r| ev(&wrapped(r), ctx)).collect::<Result<_, _>>().map(From::Made),
+                })?;
+                if let Some(set) = set {
+                    if let Some(r) = set.has(&got.rows, &[ev(e, ctx)?]) {
+                        return Ok(boolv(r.map(|r| r != *not)));
                     }
-                })
-                .collect();
+                }
+            }
+            let lits: Vec<Expr> = got.rows.iter().map(wrapped).collect();
             return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
         }
         Expr::Lit(l) => lit_value(l),

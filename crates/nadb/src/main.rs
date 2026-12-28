@@ -582,13 +582,30 @@ pub struct SqlConn {
     /// another when it is lost, but `dropped` (locks.rs).
     pub pinned: bool,
     pub dropped: bool,
+    /// Who waits for the answers: once gone, the connection is closed, which
+    /// ends the statement.
+    pub client: Option<TcpStream>,
 }
+
+/// How often a connection that waits for an answer looks at its client.
+const LOOK: Duration = Duration::from_secs(1);
 
 pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection held (GET_LOCK) are gone, and so is the connection";
 
+/// Has the other end closed it?
+pub fn is_gone(s: &TcpStream) -> bool {
+    let _ = s.set_nonblocking(true);
+    let gone = match s.peek(&mut [0u8]) {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    };
+    let _ = s.set_nonblocking(false);
+    gone
+}
+
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false }
+        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, client: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -596,7 +613,7 @@ impl SqlConn {
         self.conn = addr.and_then(|a| {
             let s = TcpStream::connect(&a).ok()?;
             s.set_nodelay(true).ok();
-            s.set_read_timeout(Some(Duration::from_secs(130))).ok();
+            s.set_read_timeout(Some(LOOK)).ok();
             Some((s.try_clone().ok()?, BufReader::new(s)))
         });
     }
@@ -605,16 +622,12 @@ impl SqlConn {
         let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let tx = format!("{}{}{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
-        let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+        let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
         w.write_all(head.as_bytes())?;
         w.write_all(text.as_bytes())?;
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Err(std::io::Error::other("connection closed"));
-        }
-        Ok(line.trim().to_string())
+        self.recv()
     }
 
     /// Pipelining: send a statement without waiting for its answer
@@ -633,11 +646,25 @@ impl SqlConn {
     /// The answer to the oldest statement sent and not yet answered.
     pub fn recv(&mut self) -> std::io::Result<String> {
         let (_, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Err(std::io::Error::other("connection closed"));
+        let (mut line, mut had, mut looks) = (Vec::new(), 0, 0);
+        loop {
+            match r.read_until(b'\n', &mut line) {
+                Ok(0) if line.is_empty() => return Err(std::io::Error::other("connection closed")),
+                Ok(_) => return Ok(String::from_utf8(line).map_err(std::io::Error::other)?.trim().to_string()),
+                // (What was read so far is in `line`.)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    looks = if line.len() > had { 0 } else { looks + 1 };
+                    had = line.len();
+                    if looks >= 130 {
+                        return Err(e);
+                    }
+                    if self.client.as_ref().is_some_and(is_gone) {
+                        return Err(std::io::Error::other("the client is gone"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(line.trim().to_string())
     }
 
     pub fn members(&self) -> &[Member] {
@@ -676,13 +703,9 @@ impl SqlConn {
     /// statements.
     pub fn line(&mut self, line: &str) -> String {
         self.ask(|c| {
-            let (w, r) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
+            let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
             w.write_all(format!("{}\n", line).as_bytes())?;
-            let mut l = String::new();
-            if r.read_line(&mut l)? == 0 {
-                return Err(std::io::Error::other("connection closed"));
-            }
-            Ok(l.trim().to_string())
+            c.recv()
         })
     }
 

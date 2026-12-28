@@ -388,7 +388,7 @@ impl View {
                 panic.lock().unwrap().get_or_insert(p);
             }
         };
-        let shares = cpu::shares();
+        let (shares, stop_by) = (cpu::shares(), cpu::stopper());
         std::thread::scope(|s| {
             // Leaving here waits for the helpers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
@@ -396,6 +396,7 @@ impl View {
                 // (A thread that cannot be started: the others do its part.)
                 let help = std::thread::Builder::new().spawn_scoped(s, || {
                     let _cpu = shares.then(cpu::Share::join);
+                    let _stop = cpu::stop_by(stop_by.clone());
                     run()
                 });
                 if help.is_err() {
@@ -510,6 +511,7 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
+        let stop_by = cpu::stopper();
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
@@ -521,8 +523,10 @@ impl View {
             let from: std::io::Result<Vec<_>> = (0..n)
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
+                    let stop_by = stop_by.clone();
                     std::thread::Builder::new().spawn_scoped(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
+                        let _stop = cpu::stop_by(stop_by);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
                                 let mut rows = Rows::default();
@@ -749,6 +753,27 @@ mod scan_tests {
         assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
         let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, k, _| k < b"k03" || panic!("block checksum mismatch")), 3, 2))).unwrap_err();
         assert_eq!(p.downcast_ref::<&str>(), Some(&"block checksum mismatch"));
+        // A read that nobody waits for any more ends, on every thread it has;
+        // the next one of the same thread does not.
+        let stop = cpu::Stop::default();
+        {
+            let _told = cpu::stop_by(Some(stop.clone()));
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            for threads in [1, 3] {
+                stop.store(false, AtOrd::Relaxed);
+                let left = |v: &[u8]| {
+                    if n.fetch_add(1, AtOrd::Relaxed) == 20 {
+                        stop.store(true, AtOrd::Relaxed);
+                    }
+                    keep(v)
+                };
+                n.store(0, AtOrd::Relaxed);
+                let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.visit_with(b"a", b"z", &left, |_, _| true, threads, 2))).unwrap_err();
+                assert_eq!(p.downcast_ref::<&str>(), Some(&cpu::STOPPED));
+            }
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.parallel_with(b"a", b"z", &|rows| rows(&mut |_, _, _| true), 3, 2))).is_err());
+        }
+        assert!(v.get(b"a").is_none());
         assert_eq!(HELPERS.load(AtOrd::Acquire), 0);
         // Reads that share the CPU: right rows, never more threads at work
         // than there are slots, whatever the readers do (stop, panic, read

@@ -912,11 +912,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let line = if short { &queries.1 } else { &queries.0 };
                 let _ = line.send(Box::new(move || {
                         // (Its client has stopped waiting for the answer.)
-                        if asked.elapsed() > SQL_WAIT {
+                        if asked.elapsed() > SQL_WAIT || opts.stop.load(Ordering::Relaxed) {
                             return;
                         }
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
+                        let _stop = nadb_store::cpu::stop_by(Some(opts.stop.clone()));
+                        ctx.more.stop = Some(opts.stop.clone());
                         let t0 = Instant::now();
                         let at = view.at;
                         let session = opts.session(&db);
@@ -1223,9 +1225,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
                         let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
                         let note = r.tx.is_some();
+                        // (An ALTER goes on without its client.)
+                        let stop = (!stmt.is_ddl() && !matches!(stmt, Stmt::AlterStep)).then(|| r.opts.stop.clone());
+                        ctx.more.stop = stop.clone();
                         let started = crate::limits::thread("write", crate::STACK, move || {
                             crate::prio::background();
                             let _cpu = nadb_store::cpu::Share::join();
+                            let _stop = nadb_store::cpu::stop_by(stop);
                             let log = std::cell::RefCell::new(TxLog::default());
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let none = Batch::default();
@@ -2176,6 +2182,9 @@ fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut 
     }
 }
 
+/// An answer to wait for, how long, and what ends its statement then.
+type Waited = (mpsc::Receiver<crate::answer::Answer>, Duration, nadb_store::cpu::Stop);
+
 struct ClientSlot;
 impl Drop for ClientSlot {
     fn drop(&mut self) {
@@ -2210,7 +2219,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             // Requests are pipelined: this thread reads (and prepares) the next
             // request while a writer thread waits for earlier answers and
             // writes them back in request order. At most 16 outstanding.
-            let mut writer: Option<(mpsc::SyncSender<(mpsc::Receiver<crate::answer::Answer>, Duration)>, thread::JoinHandle<()>)> = None;
+            let mut writer: Option<(mpsc::SyncSender<Waited>, thread::JoinHandle<()>)> = None;
             // Answers owed on this connection. A non-SQL request (COUNT,
             // STATUS, GET, ...) waits until it is zero, so it sees every
             // statement sent before it on the connection.
@@ -2221,6 +2230,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             let mut had_tx = EndTx(&ev, conn, false);
             // The term its named locks were given in (0: it holds none).
             let mut since = 0;
+            // Its statements that may still run.
+            let mut stops: Vec<std::sync::Weak<std::sync::atomic::AtomicBool>> = Vec::new();
             'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -2251,6 +2262,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     return;
                 }
                 let (tx_reply, rx) = crate::answer::channel();
+                let stop = nadb_store::cpu::Stop::default();
                 // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
                 let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
                     let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
@@ -2267,7 +2279,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         _ => return,
                     };
                     let db = crate::name_of_wire(it.next().unwrap_or("main"));
-                    let mut tx = SqlOpts { conn, ..SqlOpts::default() };
+                    let mut tx = SqlOpts { conn, stop: stop.clone(), ..SqlOpts::default() };
                     for t in it {
                         if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
                             tx.tx = Some(id);
@@ -2338,18 +2350,21 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                 // (Started before the first request is handed over: if it cannot
                 // start, nothing has been done that the client is not told of.)
                 if writer.is_none() {
-                    let (wtx, wrx) = mpsc::sync_channel::<(mpsc::Receiver<crate::answer::Answer>, Duration)>(16);
+                    let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
                     let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
                         Ok(s) => Routed(s, route.clone()),
                         Err(_) => return,
                     }));
                     let owed = owed.clone();
                     let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
-                        for (rx, wait) in wrx {
+                        for (rx, wait, stop) in wrx {
                             let _settle = Owed(&owed);
                             let resp = rx
                                 .recv_timeout(wait)
-                                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into());
+                                .unwrap_or_else(|_| {
+                                    stop.store(true, Ordering::Relaxed);
+                                    "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into()
+                                });
                             // A client that stopped reading (write timeout) or went
                             // away: close the connection, which also ends the reader.
                             if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
@@ -2373,9 +2388,16 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     break;
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if writer.as_ref().unwrap().0.send((rx, wait)).is_err() {
+                stops.retain(|s| s.strong_count() > 0);
+                stops.push(Arc::downgrade(&stop));
+                if writer.as_ref().unwrap().0.send((rx, wait, stop.clone())).is_err() {
                     break;
                 }
+            }
+            // (Of a MySQL port: its client is gone. Others may have sent all
+            // they had to, and read on.)
+            if route.load(Ordering::Relaxed) != 0 {
+                stops.iter().filter_map(std::sync::Weak::upgrade).for_each(|s| s.store(true, Ordering::Relaxed));
             }
             // Finish writing the answers still owed, then close.
             if let Some((wtx, h)) = writer {
@@ -2919,6 +2941,8 @@ pub(crate) struct SqlOpts {
     /// needs (`views::Need`) was checked. Some("") at first, then the
     /// digest of the list that was found right.
     views: Option<String>,
+    /// Set when nobody waits for its answer any more.
+    stop: nadb_store::cpu::Stop,
     /// It waited for a row: since when, and may it go now?
     waits_since: Option<Instant>,
     woken: bool,
@@ -3079,6 +3103,9 @@ impl Drop for Slot {
 
 /// A caught panic as a statement error.
 pub(crate) fn panic_detail(p: Box<dyn std::any::Any + Send>) -> String {
+    if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::STOPPED) {
+        return nadb_store::cpu::STOPPED.into();
+    }
     let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
     format!("internal error while running the statement ({}); nothing was changed", m)
 }
