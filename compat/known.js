@@ -29,6 +29,17 @@ const nearly = (x, y) => {
   return a.every((v, i) => Math.abs(v - b[i]) <= 1e-15 * Math.abs(v));
 };
 
+/** The statement with TIMESTAMPs compared as moments, and every other use of
+ *  one as what the clock says, over the table without keys. */
+const moments = (sql) => {
+  const u = (x) => `UNIX_TIMESTAMP(${x})`, col = '(?:\\w\\.)?(?:ts|t3)';
+  return sql.replace(new RegExp(`\\b(${col})(=|<=>)(${col})\\b`, 'g'), (_, a, o, b) => `${u(a)}${o}${u(b)}`)
+    .replace(new RegExp(`\\b(${col}) (NOT )?IN \\(SELECT (${col}) `), (_, a, n, b) => `${u(a)} ${n || ''}IN (SELECT ${u(b)} `)
+    .replace('(g, ts) IN (SELECT g, ts ', '(g, UNIX_TIMESTAMP(ts)) IN (SELECT g, UNIX_TIMESTAMP(ts) ')
+    .replace(/(?<![(\w.])((?:\w\.)?ts)(?=<|>|=)|(?<=[<>=])(\w\.ts)\b/g, (x) => `CAST(${x} AS DATETIME)`)
+    .replace('PARTITION BY ts', 'PARTITION BY CONCAT(ts)').replace(/\bm[ig]\b/g, 'mn'); // (`mn`: the same rows, no key)
+};
+
 module.exports = [
   // ---------- accepted ----------
   { id: 'mysql-by-plan', kind: 'wrong', when: (d) => d.otherPlan === true,
@@ -92,6 +103,8 @@ module.exports = [
     // (MySQL gives nadb's answer without the index on (y, x).)
     confirm: (sql) => sql.replace(/^SELECT DISTINCT q0\.y, q0\.x FROM ns2 q0 /, 'SELECT DISTINCT q0.y, q0.x FROM ns2 q0 IGNORE INDEX (y) '),
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
+  { id: 'mysql-by-clock-or-by-key', part: 'moments', kind: ['wrong', 'accepted'], confirm: moments,
+    reason: 'the hour that is there twice: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
   { id: 'mysql-min-with-null-range', part: 'ends', kind: 'wrong', sql: /\bMIN\(v\)[^]*\bv IS NULL\b/, confirm: (q) => q.replace(/\bMIN\(v\)/g, 'MIN(v + 0)'),
     reason: 'MIN(v) by an index with WHERE v IS NULL OR ...: MySQL gives NULL for groups that have values, and the least value for MIN(v + 0)' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],

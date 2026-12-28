@@ -36,6 +36,8 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "moments.rs"]
+mod moments;
 #[path = "years.rs"]
 mod years;
 #[path = "upsert.rs"]
@@ -1282,6 +1284,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         Expr::Func(n, a) if n == crate::eval::AS_COLUMN => a.first().and_then(of),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            (crate::zone::MOMENT, [x]) => of(x),
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
             (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
             ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
@@ -1800,8 +1803,8 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
 }
 
 /// The ON conditions of a join, ready to be evaluated.
-fn typed_ons(sources: &mut Sources) -> Result<(), String> {
-    let dated = |e: &Expr| typed(e, sources, true);
+fn typed_ons(sources: &mut Sources, cat: &Catalog, s: &Session) -> Result<(), String> {
+    let dated = |e: &Expr| typed(&moments::condition(e, sources, cat, s), sources, true);
     let ons = sources.iter().map(|x| Ok((x.on.as_ref().map(dated).transpose()?, x.groups.iter().map(|g| g.on.as_ref().map(dated).transpose()).collect::<Result<Vec<_>, _>>()?, x.narrow.iter().map(dated).collect::<Result<Vec<_>, _>>()?))).collect::<Result<Vec<_>, String>>()?;
     for (x, (on, groups, narrow)) in sources.list.iter_mut().zip(ons) {
         (x.on, x.narrow) = (on, narrow);
@@ -2267,7 +2270,8 @@ fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
     if let Some(p) = prefix {
         f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
     }
-    if f.chars().any(|c| (c as u32) < 0x20) {
+    // (But for the mark of a time in the later of two equal hours.)
+    if f.chars().any(|c| (c as u32) < 0x20) && !(crate::zone::named() && crate::zone::is_later(v)) {
         return None;
     }
     let mut out = vec![1u8];
@@ -2344,7 +2348,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
                 let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                // (One that is there twice, found by what is no TIMESTAMP,
+                // is both; a range goes to the later: P286.)
+                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(other);
                 let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
+                let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -2362,11 +2370,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     op.as_str()
                 };
                 let cond = match op {
-                    "=" => Cond::Eq(vec![v]),
+                    "=" => Cond::Eq(std::iter::once(v).chain(later).collect()),
                     // (A range under another collation is not one of the key's.)
                     _ if crate::eval::always_exact(other, ctx) => continue,
-                    "<" => Cond::Range { lo: None, hi: Some((v, false)) },
-                    "<=" => Cond::Range { lo: None, hi: Some((v, true)) },
+                    "<" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), false)) },
+                    "<=" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
                     _ => Cond::Range { lo: Some((v, true)), hi: None },
                 };
@@ -2381,7 +2389,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     continue;
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
-                let Some(vals) = vals else { continue };
+                let Some(mut vals) = vals else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() && list.iter().any(crate::zone::by_row) {
+                    vals.extend(vals.clone().iter().filter_map(crate::zone::later));
+                }
                 by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
             }
             Expr::Between { e, lo, hi, not: false } => {
@@ -2389,7 +2400,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if !(known(lo) && known(hi)) {
                     continue;
                 }
-                let (Some(l), Some(h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
+                    h = crate::zone::range_end(&h).unwrap_or(h);
+                }
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
             }
             _ => {}
@@ -2896,6 +2910,13 @@ impl<'a> Pick<'a> {
         Ok(row)
     }
 
+    /// The same into the row that another was read into.
+    fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
+        crate::value::row_decode_into(b, ncols, self.need, row)?;
+        crate::zone::unmark(&self.seconds, row);
+        Ok(())
+    }
+
     fn passes(&self, b: &[u8]) -> Result<bool, String> {
         if let Some(n) = &self.most {
             if n.fetch_sub(1, Ordering::Relaxed) as isize <= 0 {
@@ -2931,7 +2952,12 @@ const PAGE: usize = 1000;
 fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
-    while lo < hi {
+    if lo >= hi {
+        return Ok(());
+    }
+    // (As long as there is more: the key of a time in the later of two equal
+    // hours may be below `lo` by its bytes, and rows were left out.)
+    loop {
         let (page, more) = rd.scan_page(&lo, &hi, size, back);
         if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
             return Ok(());
@@ -2945,7 +2971,6 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
         }
         size = (size * 4).min(PAGE);
     }
-    Ok(())
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
@@ -3404,6 +3429,11 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let more = rows.len() == page;
             for (k, v) in rows {
                 let row = row_of(&k, v)?;
+                // (Where an hour is there twice the first and the last
+                // moment need not have the smallest and the largest time.)
+                if value.is_some_and(|v| t.columns[v].stamp && crate::zone::twice(cell(&row, (0, v)))) {
+                    return None;
+                }
                 if passes(&row, &of_row)? {
                     return Some(Some(row));
                 }
@@ -3446,7 +3476,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                 return None;
             }
             let end = prefix_end(&group);
-            let (from, to) = (std::mem::replace(&mut lo, end.clone()), hi.clone().min(end));
+            // (What is left of the range in this group. Their bytes alone do
+            // not tell where a time of the later of two equal hours is.)
+            let to = if hi.starts_with(&group) { hi.clone() } else { end.clone() };
+            let from = Some(std::mem::replace(&mut lo, end)).filter(|l| l.starts_with(&group)).unwrap_or_else(|| group.clone());
             let kept = groups.list.len();
             let had = page.swap_remove(0);
             if !of_group.is_empty() && !passes(&row_of(&had.0, had.1.clone())?, &of_group)? {
@@ -3456,7 +3489,6 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                 }
                 continue;
             }
-            let from = from.max(group.clone());
             let mut feed = |row: Row| groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
             if value.is_none() {
                 if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
@@ -3541,8 +3573,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
             if !pick.passes(v)? {
                 return Ok(());
             }
-            crate::value::row_decode_into(v, src.def.columns.len(), pick.need, row[0].as_mut().unwrap().own())?;
-            crate::zone::unmark(&pick.seconds, row[0].as_mut().unwrap().own());
+            pick.decode_into(v, src.def.columns.len(), row[0].as_mut().unwrap().own())?;
             for c in &filter[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), &mut ctx)?) {
                     return Ok(());
@@ -3739,6 +3770,10 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // them while it runs.
         let mut deeper: Vec<(Option<String>, String)> = Vec::new();
         nested_cols(&bound, &mut deeper);
+        if crate::zone::named() {
+            // (And which of two equal hours a TIMESTAMP is of.)
+            deeper.extend(deeper.clone().into_iter().map(|(q, n)| (q, crate::zone::second_of(&n))));
+        }
         let passed: HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)> = deeper
             .into_iter()
             .filter_map(|(q, n)| {
@@ -3959,7 +3994,11 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(crate::zone::moment_lit(q, n, outer).unwrap_or(lit)), ty: format!("datetime({})", fsp) },
+                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
+                    let e = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
+                    // (zone::by_row knows it by this.)
+                    if crate::zone::named() { Expr::Func(crate::eval::AS_COLUMN.into(), vec![e]) } else { e }
+                }),
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -5472,17 +5511,17 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
     // What is compared with a date is compared as one.
-    let dated = |e: &Expr| typed(e, &sources, false);
-    let test = |e: &Expr| typed(e, &sources, true);
+    let dated = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, false);
+    let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     let sel = &Select {
-        filter: sel.filter.as_ref().map(test).transpose()?,
+        filter: sel.filter.as_ref().map(|e| typed(&moments::condition(e, &sources, cat, s), &sources, true)).transpose()?,
         having: sel.having.as_ref().map(test).transpose()?,
         group_by: sel.group_by.iter().map(dated).collect::<Result<_, _>>()?,
         order_by: sel.order_by.iter().map(|(e, d)| Ok((dated(e)?, *d))).collect::<Result<_, String>>()?,
         ..sel.clone()
     };
-    typed_ons(&mut sources)?;
+    typed_ons(&mut sources, cat, s)?;
     // Every name is checked before anything is read (an empty table or
     // LIMIT 0 hides none), and what the statement reads is noted.
     let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
@@ -6553,7 +6592,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     if let Some(f) = filter {
         let f = with_session(f, s);
         check_names(&f, &sources, "where clause")?;
-        conjuncts(&typed(&f, &sources, true)?, &mut conds);
+        conjuncts(&typed(&moments::condition(&f, &sources, cat, s), &sources, true)?, &mut conds);
     }
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
@@ -6849,13 +6888,13 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
 fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<(Sources, Vec<Expr>), String> {
     let mut sources = resolve_sources(table, joins, cat, s)?;
     ctx.modes = modes_for(&sources);
-    typed_ons(&mut sources)?;
+    typed_ons(&mut sources, cat, s)?;
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;
     }
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = typed(&with_session(f, s), &sources, true)?;
+        let f = typed(&moments::condition(&with_session(f, s), &sources, cat, s), &sources, true)?;
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }
@@ -7476,8 +7515,8 @@ mod tests {
     }
 
     /// Reads long ranges on three threads, a few rows at a time.
-    struct Split<'a>(&'a Mem, std::cell::Cell<bool>);
-    impl Reader for Split<'_> {
+    pub(super) struct Split<'a, R: Reader>(pub &'a R, pub std::cell::Cell<bool>);
+    impl<R: Reader> Reader for Split<'_, R> {
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
             self.0.get(k)
         }

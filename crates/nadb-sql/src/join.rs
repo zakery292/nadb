@@ -243,6 +243,10 @@ impl Fast {
                     Err(_) => return Key::Unfit,
                 },
             };
+            // (A time that is there twice: `conditions` asks for both.)
+            if own.is_none() && t.columns[*c].stamp && crate::zone::later(v).is_some() {
+                return Key::Unfit;
+            }
             if v.is_null() {
                 return Key::Never;
             }
@@ -1570,7 +1574,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
                     return Ok(());
                 }
                 let r = row[0].get_or_insert_with(|| Vec::new().into());
-                crate::value::row_decode_into(v, ncols, first.pick.need, r.own())?;
+                first.pick.decode_into(v, ncols, r.own())?;
                 for c in &first.checks[first.tested..] {
                     if !c.passes(&sources, &row, &mut ctx)? {
                         return Ok(());
