@@ -47,8 +47,11 @@ pub(crate) enum Ev {
     Link { from: NodeId, link: u64, up: bool },
     /// A peer's message waits, and the loop slept.
     Wake,
-    /// `who`: an account, whose rights count (the HTTP API).
-    Client { line: String, reply: crate::answer::Reply, who: Option<nadb_sql::acl::Who> },
+    /// `who`: an account, whose rights count (the HTTP API). `current`: its
+    /// TABLES, COUNT and ROWS must show the present (the console), so only a
+    /// Peacekeeper with proof answers them; otherwise they read this node's
+    /// own state, as the client port's always did.
+    Client { line: String, reply: crate::answer::Reply, who: Option<nadb_sql::acl::Who>, current: bool },
     Flushed { seq: u64 },
     Store(Done),
     /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
@@ -391,6 +394,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut install: Option<Install> = None;
     // A round to a majority for reads without a lease: when it began.
     let mut read_round: Option<(u64, u64, u64)> = None;
+    // Console reads that wait for a round (Ev::Client, `current`).
+    let mut console_held: Vec<Held> = Vec::new();
     // The link each peer's messages come over now (Ev::Link).
     let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
     // The term in which reads without proof were last logged.
@@ -739,8 +744,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 }
             }
-            Some(Ev::Client { line, reply, who }) => {
+            Some(Ev::Client { line, reply, who, current }) => {
+                let proof = node.read_proof(now());
+                let present = current && matches!(parse_command(&line), Cmd::Tables | Cmd::Count(_) | Cmd::Rows { .. });
+                if present && proof == nadb_core::ReadProof::AsBefore {
+                    READS_UNPROVEN.fetch_add(1, Ordering::Relaxed);
+                }
                 match parse_command(&line) {
+                    _ if present && node.role() != Role::Leader => {
+                        let _ = reply.send(not_leader_json(&node, &client_addr));
+                    }
+                    // No lease: it waits for a round (below), as a SELECT does.
+                    _ if present && proof == nadb_core::ReadProof::Round => {
+                        console_held.push(Held { line, reply, who, came: now(), confirmed: None });
+                    }
                     Cmd::Write { op, level } => {
                         let payload = kv::encode(&op);
                         if payload.len() > crate::codec::MAX_ENTRY {
@@ -1102,10 +1119,45 @@ pub fn serve(opts: ServeOpts) -> ! {
                     for q in sql_queue.iter_mut().filter(|q| is_read(&q.2) && q.5.turn.is_some_and(|t| t <= began)) {
                         q.5.confirmed = Some((term, c));
                     }
+                    for h in console_held.iter_mut().filter(|h| h.came <= began) {
+                        h.confirmed = Some((term, c));
+                    }
                     read_round = None;
                 }
             }
             let limit = read_round_limit(opts.election_ms);
+            // Console reads: answered once confirmed and applied that far
+            // (any state from that commit on is the present of some moment
+            // of the read), refused when this node stops leading.
+            let mut i = 0;
+            while i < console_held.len() {
+                let h = &mut console_held[i];
+                if h.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
+                    h.confirmed = None;
+                }
+                let ready = h.confirmed.is_some_and(|(_, c)| store.applied() >= c);
+                if leading.is_none() || ready || now().saturating_sub(h.came) > limit {
+                    let h = console_held.swap_remove(i);
+                    if leading.is_none() {
+                        let _ = h.reply.send(not_leader_json(&node, &client_addr));
+                    } else if ready {
+                        released.push_back(Ev::Client { line: h.line, reply: h.reply, who: h.who, current: false });
+                    } else {
+                        READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
+                        let _ = h.reply.send(format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: the read was not answered\"}}", limit / 1000));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if console_held.iter().any(|h| h.confirmed.is_none()) && leading.is_some() {
+                let t = now();
+                if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
+                    read_round = Some((t, node.term(), 0));
+                    READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                    outs.extend(node.round(t));
+                }
+            }
             let mut i = 0;
             while i < sql_queue.len() {
                 let q = &sql_queue[i];
@@ -3228,7 +3280,7 @@ fn client(mut stream: Stream, home: Home) {
                     // answer; a whole table can take minutes. Anything else
                     // answers within a loop turn or two.
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
-                    (Some(Ev::Client { line: l, reply: tx_reply, who: None }), Duration::from_secs(if slow { 1800 } else { 10 }))
+                    (Some(Ev::Client { line: l, reply: tx_reply, who: None, current: false }), Duration::from_secs(if slow { 1800 } else { 10 }))
                 }
             };
             // (Started before the first request is handed over: if it cannot
@@ -3306,6 +3358,15 @@ fn client(mut stream: Stream, home: Home) {
         let _ = spare.write_all(NO_ROOM);
     }
 }
+/// A console read waiting for a round to a majority (doc nadb/read-lease).
+struct Held {
+    line: String,
+    reply: crate::answer::Reply,
+    who: Option<nadb_sql::acl::Who>,
+    came: u64,
+    confirmed: Option<(u64, u64)>,
+}
+
 enum Cmd {
     Write { op: kv::Op, level: Durability },
     Barrier,

@@ -25,14 +25,15 @@ export function mountAccess(root, cluster) {
   /** The node to ask: always the same one, so that a change is seen after it was made. */
   function node() {
     const up = cluster.nodes.filter((n) => n.up);
-    return up.find((n) => n.base === st.base) || cluster.peacekeeper() || up[0] || null;
+    // (The Peacekeeper first: changes are made there, and it alone shows the present.)
+    return cluster.peacekeeper() || up.find((n) => n.base === st.base) || up[0] || null;
   }
 
   async function load() {
     const n = node();
     if (st.busy || !n) return;
     st.busy = true; st.base = n.base;
-    const [r, t] = await Promise.all([getJson(`${n.base}/api/access`, TIMEOUT), getJson(`${n.base}/api/tables`, TIMEOUT)]);
+    const [r, t] = await Promise.all([getJson(`${n.base}/api/access`, TIMEOUT), getJson(n.status && n.status.kind === 'data' ? cluster.readUrl(n, '/api/tables') : `${n.base}/api/tables`, TIMEOUT)]);
     st.busy = false; st.at = Date.now();
     if (r.ok) { st.data = r; st.error = null; } else st.error = `${n.label} does not show this: ${r.error}.`;
     if (t.ok) st.tables = t.tables.map((x) => x.name);

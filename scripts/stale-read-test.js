@@ -9,14 +9,16 @@
 // so one direction can be cut; the client ports are not cut. Reads go on
 // connections to the old Peacekeeper that were opened before the fault, as
 // text and as prepared statements. A read that answers the value from before
-// a write that the new Peacekeeper confirmed is stale: BAD.
+// a write that the new Peacekeeper confirmed is stale: BAD. The same for the
+// console (GET /api/rows on a kept HTTP connection), and a follower's console
+// must not answer as if current (only with local=1, and then says so).
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '18700', modeArg = 'freeze,cut,in,out', roundsArg = '3'] = process.argv.slice(2);
 const P = +p0, MODES = modeArg.split(','), ROUNDS = +roundsArg;
-const peerPort = (i) => P + i, clientPort = (i) => P + 3 + i, mysqlPort = (i) => P + 6 + i, via = (from, to) => P + 10 + 3 * from + to;
+const httpPort = (i) => P + 30 + i, peerPort = (i) => P + i, clientPort = (i) => P + 3 + i, mysqlPort = (i) => P + 6 + i, via = (from, to) => P + 10 + 3 * from + to;
 const kind = (i) => (i === 2 ? 'W' : 'D');
 // Node `me` sees itself at its own port and every other node through the proxy.
 const clusterOf = (me) => [0, 1, 2].map((i) => `${i}=${kind(i)}@127.0.0.1:${i === me ? peerPort(i) : via(me, i)}:${clientPort(i)}`).join(',');
@@ -47,7 +49,7 @@ const block = (from, to, yes) => {
 };
 const heal = () => { for (const f of [0, 1, 2]) for (const t of [0, 1, 2]) blocked[f][t] = false; };
 
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${mysqlPort(i)}`].map(String),
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${mysqlPort(i)}`, ...(i < 2 ? ['--http', `127.0.0.1:${httpPort(i)}`] : [])].map(String),
   { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 const statusEnv = { ...process.env, NADB_CLUSTER: clusterOf(-1) };
 // The Peacekeeper as node `n` (or any) says, null if none.
@@ -59,6 +61,7 @@ const leader = (n) => {
   } catch { return null; }
 };
 const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });
+const rows = (n, more = '') => fetch(`http://127.0.0.1:${httpPort(n)}/api/rows?table=f.t&limit=5${more}`).then((r) => r.json());
 const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.assign(new Error('no answer'), { code: 'TIMEOUT' }); })]);
 
 (async () => {
@@ -72,6 +75,10 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
     await c.query('CREATE DATABASE f'); await c.query('CREATE TABLE f.t (id INT PRIMARY KEY, v INT)');
     await c.query('INSERT INTO f.t VALUES (1, 0)');
     await c.end();
+    const f = 1 - lead, [a, b, c2] = await Promise.all([rows(lead), rows(f), rows(f, '&local=1')]);
+    say(a.ok && a.rows.length === 1, `console of the Peacekeeper answers: ${JSON.stringify(a.rows || a.error)}`);
+    say(b.error === 'not_leader', `console of a follower does not answer as if current: ${b.error || 'answered'}`);
+    say(c2.ok && c2.local === true, `console of a follower with local=1 answers its own copy and says so: local=${c2.local}`);
   }
   let value = 0;
   for (const mode of MODES) for (let round = 1; round <= ROUNDS; round++) {
@@ -82,7 +89,9 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
     const kt = await connect(lead), kp = await connect(lead);
     const readT = () => kt.query('SELECT v FROM f.t WHERE id = 1').then(([r]) => r[0].v);
     const readP = () => kp.execute('SELECT v FROM f.t WHERE id = ?', [1]).then(([r]) => r[0].v);
-    if (await readT() !== value || await readP() !== value) throw new Error('reads before the fault are wrong');
+    // (A refusal is no stale answer: it gives the expected value back.)
+    const readH = () => rows(lead).then((j) => (j.ok ? +j.rows[0][1] : j.error === 'not_leader' || j.error === 'timeout' ? value : Promise.reject(new Error(j.error))));
+    if (await readT() !== value || await readP() !== value || await readH() !== value) throw new Error('reads before the fault are wrong');
     const t0 = Date.now();
     if (mode === 'freeze') nodes[lead].kill('SIGSTOP');
     for (const n of [other, 2]) {
@@ -116,13 +125,13 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
         } catch (e) { errors++; note.push(`${how} error ${e.errno || e.code}`); }
       };
       if (mode === 'freeze') {
-        const first = [one(readT, 'text'), one(readP, 'prepared')];
+        const first = [one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console')];
         await wait(50);
         nodes[lead].kill('SIGCONT');
         await Promise.all(first);
       }
       // And again over the next 1.5 s, still cut off.
-      for (let i = 0; i < 15; i++) { await Promise.all([one(readT, 'text'), one(readP, 'prepared')]); await wait(100); }
+      for (let i = 0; i < 15; i++) { await Promise.all([one(readT, 'text'), one(readP, 'prepared'), one(readH, 'console')]); await wait(100); }
       console.log(`      ${mode} ${round}: node ${lead} -> ${other}, write confirmed after ${confirmed} ms; ${note.length ? note.join(', ') : 'all reads new'}`);
     }
     if (mode === 'freeze') nodes[lead].kill('SIGCONT');
