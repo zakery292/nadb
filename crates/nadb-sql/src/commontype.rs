@@ -49,6 +49,17 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
     let shown = |x: &Expr| shown_digits(x, sources).map_or_else(|| on(x), |d| Expr::Func("round".into(), vec![on(x), Expr::Lit(Lit::Num(d.to_string()))]));
     match e {
         Expr::Cast { e, ty } if ty.starts_with("char") => Expr::Cast { e: Box::new(shown(e)), ty: ty.clone() },
+        // A COALESCE, IFNULL, GREATEST or LEAST divided, or dividing, has
+        // the digits of the value it takes, not of its type: MySQL divides
+        // CAST(100 AS DECIMAL(12,5)) / COALESCE(i, k) with i's (none), and
+        // cuts at 9 digits (6.666666666), where k's 4 give 18 (and ...667).
+        Expr::Binary(o, a, b) if o == "/" => {
+            let own = |x: &Expr| match on(x) {
+                Expr::Func(f, mut v) if f == SCALE && v.len() == 2 && matches!(&v[0], Expr::Func(n, _) if one_of(n) && n != "if") => v.swap_remove(0),
+                other => other,
+            };
+            Expr::Binary(o.clone(), Box::new(own(a)), Box::new(own(b)))
+        }
         // Numbers and dates together: texts.
         Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull" | "if") && {
             let a = &a[usize::from(n == "if").min(a.len())..];

@@ -97,6 +97,9 @@ module.exports = [
   { id: 'views-are-read-only', part: 'fixed-views', kind: 'wrong', sql: /IS_UPDATABLE/, when: (d) => every(d, (c) => c.column === 'IS_UPDATABLE' && c.nadb === 'NO'),
     reason: 'no view is updatable (roadmap M2.5)' },
 
+  { id: 'exact-double-sum', part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(/,
+    when: (d) => every(d, (c) => typeof c.nadb === 'number' && typeof c.mysql === 'number' && Math.abs(c.nadb - c.mysql) <= 1e-13 * Math.max(1, Math.abs(c.nadb), Math.abs(c.mysql))),
+    reason: 'SUM and AVG of DOUBLEs are exact in nadb; MySQL adds them one by one and keeps the rounding (docs/10)' },
   // ---------- open: found by compare.js, not fixed ----------
   { id: 'type-without-values', open: true, kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text' },
@@ -108,8 +111,6 @@ module.exports = [
   { id: 'bytes-as-number-type', open: true, part: 'fixed-bytes', kind: 'type', sql: /^SELECT id,b\+1 FROM/, reason: 'a binary string in arithmetic is typed as INT, not DOUBLE' },
   { id: 'json-search-order', open: true, part: 'json', kind: 'wrong', sql: /JSON_SEARCH\(j,'all',[^)]*\*\*/,
     when: (d) => every(d, (c) => c.nadb && c.mysql && [...c.nadb].sort().join('') === [...c.mysql].sort().join('')), reason: 'JSON_SEARCH with ** in the path: the same places in another order' },
-  { id: 'sum-of-division', open: true, part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(.*(\/|%|DIV)/, when: (d) => every(d, (c) => near(c, 2e-2)),
-    reason: 'SUM and AVG of a division: the last digits differ, as the terms are rounded elsewhere' },
   { id: 'small-double-text', open: true, part: 'numbers', kind: 'wrong', sql: /^SELECT id, CONCAT\(/, when: (d) => every(d, (c) => (/e-\d+$/.test(c.mysql) && Number(c.nadb) === Number(c.mysql)) || (c.nadb === '0' && c.mysql === '-0')),
     reason: 'a DOUBLE below 1e-4 in a text: 0.0000714, MySQL writes 7.14e-5' },
   { id: 'minus-zero', open: true, part: 'numbers', kind: 'wrong', sql: /^SELECT id, CONCAT\(/, when: (d) => every(d, (c) => c.nadb === '0' && c.mysql === '-0'),

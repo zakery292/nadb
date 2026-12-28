@@ -2837,4 +2837,20 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(r("SELECT AVG(k * 2.33) OVER () FROM nf WHERE g = 2 LIMIT 1"), ["2.7183333333"]);
         assert_eq!(r("SELECT AVG(k * 2.33) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM nf WHERE g = 2 ORDER BY id"), ["3.4950000000", "1.7475000000", "2.3300000000"]);
     }
+
+    /// Division as MySQL's: a COALESCE has the digits of the value it takes
+    /// (none for an INT: cut at 9 digits), and a GROUP BY MySQL runs
+    /// through a temporary table holds the running sum at the argument's
+    /// digits (no index starts with g; one does with id).
+    #[test]
+    fn division_digits_as_mysql() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE nf (id INT PRIMARY KEY, i INT, k DECIMAL(12,4), g INT)").unwrap();
+        run(&db, "INSERT INTO nf VALUES (1, 15, 1, 0), (2, NULL, 15, 0), (3, 7, 2.5, 1), (4, NULL, 3, 1), (5, NULL, 1, 1)").unwrap();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        assert_eq!(r("SELECT CAST(100 AS DECIMAL(12,5)) / COALESCE(i, k) FROM nf WHERE id < 4 ORDER BY id"), ["6.666666666", "6.666666667", "14.285714285"]);
+        assert_eq!(r("SELECT g, SUM(-k / 3.94), AVG(-k / 3.94) FROM nf GROUP BY g ORDER BY g"), ["0,-4.06091371,-2.030456855000", "1,-1.64974620,-0.549915400000"]);
+        assert_eq!(r("SELECT SUM(-k / 3.94), AVG(-k / 3.94) FROM nf"), ["-5.71065990,-1.142131979695"]);
+        assert_eq!(r("SELECT id, SUM(-k / 3.94) FROM nf GROUP BY id ORDER BY id LIMIT 1"), ["1,-0.25380711"]);
+    }
 }
