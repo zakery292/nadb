@@ -7206,7 +7206,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    let was = std::mem::replace(&mut ctx.ignore, u.ignore);
+    let was = std::mem::replace(&mut ctx.ignore, u.ignore || s.lax);
     let r = update_here(u, cat, rd, ctx, s);
     ctx.ignore = was;
     r
@@ -7264,7 +7264,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false })?;
+            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false })?;
             vals[*ci] = v;
         }
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
@@ -7283,7 +7283,7 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => {
-            if !at.ignore {
+            if !at.ignore && !s.lax {
                 crate::exec::omitted_required(&t.columns[ci])?;
             }
             default_value(&t.columns[ci], ctx)?
@@ -7294,10 +7294,7 @@ fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str)
         }
         _ => eval(e, &look, ctx)?,
     };
-    if at.ignore {
-        return crate::adjust::adjusted(v, &t.columns[ci], at, ctx, s);
-    }
-    crate::adjust::strict(v, &t.columns[ci], at.row, ctx, s)
+    crate::adjust::written(v, &t.columns[ci], at, ctx, s)
 }
 
 /// The writes of an UPDATE, row by row.
@@ -7575,7 +7572,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut work = work.unwrap_or_else(|| row.clone());
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false })?;
+                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false, single: false })?;
                     let r = work[*si].as_mut().unwrap().own();
                     r[*ci] = v;
                     if let Some((_, h)) = crate::zone::seconds_in(&sources[*si].def).iter().find(|(c, _)| c == ci) {

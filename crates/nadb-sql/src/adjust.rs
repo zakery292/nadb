@@ -52,6 +52,21 @@ pub(crate) struct At {
     pub ignore: bool,
     /// An INSERT, which tells once for each column that it was given NULL.
     pub insert: bool,
+    /// An INSERT of one row of VALUES: without STRICT its NULL for a NOT
+    /// NULL column is still 1048, where more rows take the implicit value.
+    pub single: bool,
+}
+
+/// `v` as column `c` holds it: as IGNORE has it, or without STRICT (a
+/// dump sets SQL_MODE='NO_AUTO_VALUE_ON_ZERO'), or strictly.
+pub(crate) fn written(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+    if !at.ignore && !s.lax {
+        return strict(v, c, at.row, ctx, s);
+    }
+    if !at.ignore && at.single && v.is_null() && !c.nullable && !c.auto_increment {
+        return Err(format!("Column '{}' cannot be null", c.name));
+    }
+    adjusted(v, c, at, ctx, s)
 }
 
 /// `v` as column `c` holds it, in a statement without IGNORE.
@@ -68,7 +83,8 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
 }
 
 /// `v`, worked out for generated column `c` of row `row`: out of range it
-/// is MySQL's 1264, and with IGNORE the nearest integer, with a warning.
+/// is MySQL's 1264, and with IGNORE or without STRICT (`ignore`) the
+/// nearest integer, with a warning.
 pub(crate) fn generated(v: Value, c: &ColDef, row: usize, ignore: bool, ctx: &mut Ctx) -> Result<Value, String> {
     let e = match v.clone().coerce(&c.kind) {
         Ok(v) => return Ok(v),
@@ -96,6 +112,10 @@ pub(crate) fn adjusted(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session)
         }
         if !at.insert || ctx.more.first_null(&c.name) {
             ctx.more.warn(1048, format!("Column '{}' cannot be null", c.name));
+        }
+        // (An ENUM's is its '', not its first member as when left out.)
+        if matches!(&c.kind, Kind::Text { members: Some(m), .. } if !m.set) {
+            return Ok(Value::Text(String::new()));
         }
         return implicit(c);
     }
@@ -315,6 +335,12 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 Ok(d) if c.stamp && crate::zone::jumped(&d).is_some() => Ok((crate::zone::jumped(&d).unwrap_or(d), Some(Told::Words(1299, "Invalid TIMESTAMP value".into())))),
                 Ok(d) if crate::session::check_date(c, &d, s, false).is_ok() => Ok((if c.stamp { crate::zone::exact(&v, d) } else { d }, if fsp.is_none() && crate::dates::has_time(&v) { lost(Part) } else { None })),
                 Ok(_) => Ok((Value::Text(crate::dates::zero_date(fsp)), lost(Range))),
+                // The number 0 is the zero date, where the mode allows it.
+                Err(_) if v.as_f64() == Some(0.0) && !matches!(v, Value::Text(_) | Value::Bytes(_)) => {
+                    let zero = Value::Text(crate::dates::zero_date(fsp));
+                    let fine = crate::session::check_date(c, &zero, s, false).is_ok();
+                    Ok((zero, if fine { None } else { lost(Range) }))
+                }
                 Err(_) => {
                     let (d, l) = crate::dates::nearest_date(&v, fsp);
                     let d = Value::Text(d);

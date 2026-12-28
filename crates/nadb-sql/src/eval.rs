@@ -33,8 +33,9 @@ pub struct Ctx {
     /// Rows of the INSERT that earlier calls have written: a long one is run
     /// in pieces, and a row's number in it makes its hidden id.
     pub rows_before: usize,
-    /// An UPDATE with IGNORE (query::update): a generated value out of range
-    /// is the nearest one, with a warning (adjust::generated).
+    /// An UPDATE with IGNORE or without STRICT (query::update), or the ON
+    /// DUPLICATE KEY UPDATE of such an INSERT: a generated value out of
+    /// range is the nearest one, with a warning (adjust::generated).
     pub ignore: bool,
 }
 
@@ -1209,6 +1210,9 @@ pub const SCALE: &str = "as scale";
 /// A text compared with a number, as it is: 1292 if it is no number
 /// (query::texts_compared).
 pub const READ_AS_DOUBLE: &str = "as double read";
+/// The '' of an ENUM (its index 0) copied from one (INSERT ... SELECT):
+/// another ENUM keeps it, where a '' given is no member.
+pub const ENUM_ZERO: &str = "as enum zero";
 /// A text compared with a date or time, as it is: 1292 if it is none.
 pub const READ_AS_MOMENT: &str = "as datetime read";
 
@@ -1545,6 +1549,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
+        ENUM_ZERO => Value::Text(String::new()),
         READ_AS_DOUBLE => {
             let v = arg(0);
             if let Some(t) = crate::warn::not_a_number(&v, false) {

@@ -515,8 +515,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             // statement (MySQL reads it whole first too, so a table can be
             // copied into itself); its rows go in as constants.
             Some(sel) => {
-                let (rows, side) = crate::query::upsert::rows(ins, sel, cat, rd, ctx, s)?;
-                let rows: Vec<Vec<Expr>> = rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
+                let (rows, side, enums) = crate::query::upsert::rows(ins, sel, cat, rd, ctx, s)?;
+                let lit = |i: usize, v: &Value| if enums.get(i) == Some(&true) && matches!(v, Value::Text(t) if t.is_empty()) { Expr::Func(crate::eval::ENUM_ZERO.into(), Vec::new()) } else { crate::query::value_lit(v) };
+                let rows: Vec<Vec<Expr>> = rows.iter().map(|r| r.iter().enumerate().map(|(i, v)| lit(i, v)).collect()).collect();
                 let out = insert_beside(ins, &rows, side, cat, rd, ctx, s, &mut batch)?;
                 Outcome { note: insert_note(ins, rows.len(), &out), ..out }
             }
@@ -646,6 +647,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if c.generated.is_some() {
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
+            if matches!(expr, Expr::Func(n, a) if n == crate::eval::ENUM_ZERO && a.is_empty()) && matches!(&c.kind, Kind::Text { members: Some(m), .. } if !m.set) {
+                vals[ci] = Some(Value::Text(String::new()));
+                continue;
+            }
             let expr = &*crate::query::about::of_table(expr, &t, ctx)?;
             let v = match row_columns(expr, &t, &vals, ctx)? {
                 Some(own) => {
@@ -654,11 +659,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
                 None => eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?,
             };
-            vals[ci] = Some(if ins.ignore {
-                crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
-            } else {
-                crate::adjust::strict(v, c, rn + 1, ctx, s)?
-            });
+            let single = ins.select.is_none() && ins.rows.len() == 1;
+            vals[ci] = Some(crate::adjust::written(v, c, At { row: rn + 1, ignore: ins.ignore, insert: true, single }, ctx, s)?);
         }
         // Defaults, auto-increment.
         for (ci, c) in t.columns.iter().enumerate() {
@@ -670,7 +672,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 continue;
             }
             if let Err(e) = omitted_required(c) {
-                if !ins.ignore {
+                // (Without STRICT too: MySQL's 1364 is then a warning.)
+                if !ins.ignore && !s.lax {
                     return Err(e);
                 }
                 if rn == 0 {
@@ -711,7 +714,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let snapshot = vals.clone();
                 let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
                 let v = crate::query::generated_value(e, &t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-                vals[ci] = crate::adjust::generated(v, c, rn + 1, ins.ignore, ctx)?;
+                vals[ci] = crate::adjust::generated(v, c, rn + 1, ins.ignore || s.lax, ctx)?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -756,10 +759,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let old = row_decode(&bytes, t.columns.len())?;
                 met.old_row(&old)?;
                 let mut new = old.clone();
-                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true })?;
+                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
-                    let was = std::mem::replace(&mut ctx.ignore, ins.ignore);
+                    let was = std::mem::replace(&mut ctx.ignore, ins.ignore || s.lax);
                     let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx);
                     ctx.ignore = was;
                     let written = written?;
@@ -1051,6 +1054,9 @@ fn every_row_empty(ins: &ast::Insert) -> bool {
 #[allow(clippy::too_many_arguments)]
 /// One row as `insert_rows` builds it, for rows whose values are all given.
 fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool, gate: &Gate) -> Result<Option<PreparedRow>, String> {
+    // Without STRICT as with IGNORE: a row with something to say goes to the
+    // serial path, which says it in order (and errs where only one row was).
+    let loose = ins_ignore || s.lax;
     if row.len() != targets.len() {
         return Err(format!("Column count doesn't match value count at row {}", rn + 1));
     }
@@ -1061,11 +1067,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?;
-        vals[ci] = Some(if ins_ignore {
-            crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
-        } else {
-            crate::adjust::strict(v, c, rn + 1, ctx, s)?
-        });
+        vals[ci] = Some(crate::adjust::written(v, c, At { row: rn + 1, ignore: ins_ignore, insert: true, single: false }, ctx, s)?);
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if vals[ci].is_some() || c.generated.is_some() {
@@ -1076,12 +1078,12 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         if let Err(e) = omitted_required(c) {
-            return if ins_ignore { Ok(None) } else { Err(e) };
+            return if loose { Ok(None) } else { Err(e) };
         }
         vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
     }
     // (What there is to say, the serial path says in the order of the rows.)
-    if ins_ignore && ctx.more.warned().n > 0 {
+    if loose && ctx.more.warned().n > 0 {
         return Ok(None);
     }
     let mut ai = None;
@@ -1098,8 +1100,12 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
             let v = crate::query::generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-            vals[ci] = crate::adjust::generated(v, c, rn + 1, ins_ignore, ctx)?;
+            vals[ci] = crate::adjust::generated(v, c, rn + 1, loose, ctx)?;
         }
+    }
+    // (A generated value clamped said so too.)
+    if loose && ctx.more.warned().n > 0 {
+        return Ok(None);
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if !c.nullable && vals[ci].is_null() {
@@ -3322,5 +3328,42 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(o.warned.list.len(), 2);
         assert_eq!(d.q("SELECT * FROM g ORDER BY id"), "1|whole|2147483647|100, 5|a|2147483647|127");
         assert_eq!(d.err("UPDATE g SET s = 'whole' WHERE id = 5"), "Out of range value for column 'h' at row 1");
+    }
+
+    /// Without STRICT (a dump sets SQL_MODE='NO_AUTO_VALUE_ON_ZERO'): as
+    /// IGNORE, but a duplicate stays an error, and so does a NULL into NOT NULL
+    /// in a one-row INSERT. An ENUM's '' is kept, through copies too.
+    /// (Every answer here is what MySQL 8.0 gives.)
+    #[test]
+    fn writes_without_strict() {
+        let mut d = crate::testkit::Db::new();
+        d.s.lax = true;
+        d.s.modes = crate::session::mode_bits("NO_AUTO_VALUE_ON_ZERO");
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, s ENUM('a','b') NOT NULL, i TINYINT NOT NULL, d DATE NOT NULL, KEY (s))");
+        let said = |o: &Outcome| o.warned.list.iter().map(|w| format!("{} {}", w.code, w.text)).collect::<Vec<_>>();
+        let o = d.ok("INSERT INTO e VALUES (1, 'a', 300, '2020-02-31'), (2, 'zz', 'x', 0), (3, 0, -1, '0000-00-00')");
+        assert_eq!(said(&o), [
+            "1264 Out of range value for column 'i' at row 1", "1264 Out of range value for column 'd' at row 1",
+            "1265 Data truncated for column 's' at row 2", "1366 Incorrect integer value: 'x' for column 'i' at row 2",
+            "1265 Data truncated for column 's' at row 3",
+        ]);
+        assert_eq!(d.q("SELECT id, s, s+0, i, d FROM e ORDER BY id"), "1|a|1|127|0000-00-00, 2||0|0|0000-00-00, 3||0|-1|0000-00-00");
+        assert_eq!(d.err("INSERT INTO e VALUES (1, 'a', 1, '2020-01-01')"), "Duplicate entry '1' for key 'e.PRIMARY'");
+        assert_eq!(d.err("INSERT INTO e VALUES (4, NULL, 1, '2020-01-01')"), "Column 's' cannot be null");
+        assert_eq!(said(&d.ok("INSERT INTO e VALUES (4, NULL, 1, '2020-01-01'), (5, 'b', NULL, NULL)")), [
+            "1048 Column 's' cannot be null", "1048 Column 'i' cannot be null", "1048 Column 'd' cannot be null",
+        ]);
+        // Left out: the implicit value, the first member of an ENUM.
+        assert_eq!(said(&d.ok("INSERT INTO e (id) VALUES (6)")), ["1364 Field 'i' doesn't have a default value", "1364 Field 'd' doesn't have a default value"]);
+        assert_eq!(said(&d.ok("UPDATE e SET s = NULL WHERE id = 6")), ["1048 Column 's' cannot be null"]);
+        // '' sorts first, equals '' and 0, and groups.
+        assert_eq!(d.q("SELECT id FROM e ORDER BY s, id"), "2, 3, 4, 6, 1, 5");
+        assert_eq!(d.q("SELECT COUNT(*) FROM e WHERE s = '' AND s = 0"), "4");
+        assert_eq!(d.q("SELECT s+0, COUNT(*) FROM e GROUP BY s ORDER BY s"), "0|4, 1|1, 2|1");
+        d.ok("CREATE TABLE f (id INT PRIMARY KEY, s ENUM('a','b') NOT NULL)");
+        d.ok("INSERT INTO f SELECT id, s FROM e");
+        assert_eq!(d.q("SELECT id, s+0 FROM f ORDER BY id"), "1|1, 2|0, 3|0, 4|0, 5|2, 6|0");
+        d.ok("ALTER TABLE f MODIFY s ENUM('a','b','c') NOT NULL");
+        assert_eq!(d.q("SELECT COUNT(*) FROM f WHERE s = ''"), "4");
     }
 }

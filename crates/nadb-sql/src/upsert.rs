@@ -106,11 +106,19 @@ fn whole_views(mut sel: Select, cat: &Catalog, s: &Session) -> Select {
 }
 
 /// The rows to insert, and what the assignments read beside them.
-pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Vec<Vec<Value>>, Side), String> {
+/// Which columns of a result are an ENUM's.
+fn enums(columns: &[Column]) -> Vec<bool> {
+    columns.iter().map(|c| matches!(&c.kind, Some(Kind::Text { members: Some(m), .. }) if !m.set)).collect()
+}
+
+/// The rows of an INSERT ... SELECT; which of its columns are ENUMs' (their
+/// '' is kept as one: eval::ENUM_ZERO).
+pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Vec<Vec<Value>>, Side, Vec<bool>), String> {
     let of_schema = |t: &TableRef| t.sub.is_none() && crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database));
     let whole = sel.union.is_empty() && sel.group_by.is_empty() && !sel.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if has_agg(e))) && !sel.having.as_ref().is_some_and(has_agg);
     if ins.on_duplicate.is_empty() || !whole || sel.from.is_none() || sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(of_schema) {
-        return Ok((select(sel, cat, rd, ctx, s)?.rows, Side::default()));
+        let rs = select(sel, cat, rd, ctx, s)?;
+        return Ok((rs.rows, Side::default(), enums(&rs.columns)));
     }
     let into = cat.get(&crate::exec::qualify(s, &ins.table)).cloned();
     ctx.more.session(s);
@@ -157,7 +165,9 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
             let mut rs = select_top(&with, cat, rd, ctx, s)?;
             let n = rs.columns.len() - cols.len();
             let beside = if cols.is_empty() { Vec::new() } else { rs.rows.iter_mut().map(|r| r.split_off(n)).collect() };
-            Ok((rs.rows, Side { tables, cols, rows: beside }))
+            let mut kinds = enums(&rs.columns);
+            kinds.truncate(n);
+            Ok((rs.rows, Side { tables, cols, rows: beside }, kinds))
         };
         crate::eval::with_subqueries(&runner, || {
             if !has_derived(&sel) {

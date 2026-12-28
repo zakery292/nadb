@@ -1002,6 +1002,11 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
                 // character set, as MySQL (latin1 'é' is E9).
                 let v = match (&ov[i], &old.columns[i].kind, &c.kind) {
                     (Value::Text(t), Kind::Text { cs, .. }, Kind::Bytes { .. }) => cs.encode(t).map(Value::Bytes).unwrap_or_else(|| ov[i].clone()),
+                    // (An ENUM's '', its index 0, stays one in an ENUM.)
+                    (Value::Text(t), Kind::Text { members: Some(a), .. }, Kind::Text { members: Some(b), .. }) if t.is_empty() && !a.set && !b.set => {
+                        vals.push(Value::Text(String::new()));
+                        continue;
+                    }
                     _ => ov[i].clone(),
                 };
                 // (Spaces too many are an error here, where a write cuts them.)

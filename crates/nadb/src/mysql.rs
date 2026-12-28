@@ -3465,6 +3465,8 @@ impl Conn {
             if matches!(code, 1062 | 1452 | 3819) {
                 self.insert_id_used();
             }
+            // (The warnings before it, then the error.)
+            self.hear_json(&j);
             self.err(code, state, &detail);
             return false;
         }

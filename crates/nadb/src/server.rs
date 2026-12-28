@@ -1722,7 +1722,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: Vec::new(), want, altering: true });
                     }
                     Err(e) => {
-                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
+                        // What it said before it failed goes with it, as MySQL's
+                        // SHOW WARNINGS has it (a dump's duplicate after its 1265s).
+                        let mut said = std::mem::take(&mut r.out.warned);
+                        said.append(r.ctx.more.warned());
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"{}}}", esc(&e), crate::warnings::json(&said)), &mut deferred);
                     }
                     Ok(false) => {
                         if let Some(t) = r.tx.and_then(|id| txs.get_mut(&id)) {

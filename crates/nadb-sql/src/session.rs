@@ -228,7 +228,11 @@ pub(crate) fn no_zero_divisor<T>(ctx: &mut Ctx, ignore: bool, s: &Session, f: im
     let strict = !ignore && is_strict(s);
     let r = no_zero_divisor_here(ctx, ignore, s, f);
     match ctx.more.take_truncated() {
-        Some(t) if strict && r.is_ok() => Err(t),
+        // (MySQL stops at the first: what the rows said is not said too.)
+        Some(t) if strict && r.is_ok() => {
+            ctx.more.warned();
+            Err(t)
+        }
         _ => r,
     }
 }
