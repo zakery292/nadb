@@ -481,9 +481,12 @@ pub fn is_loopback(addr: &str) -> bool {
 }
 
 /// The address a node's own ports are bound to: with a key (or when told
-/// that the network is trusted) every address, else this machine's own.
+/// that the network is trusted) every address, else this machine's own. A
+/// node that --cluster says is at 127.x or ::1 is there only, key or not. (A
+/// name is not taken for that: many machines have their own at 127.0.1.1.)
 pub fn bind_ip(host: &str, port: u16) -> Result<IpAddr, String> {
-    if open_lan() || !keys().is_empty() {
+    let here = host.parse::<IpAddr>().is_ok_and(|a| a.is_loopback());
+    if open_lan() || !keys().is_empty() && !here {
         return Ok(IpAddr::from([0, 0, 0, 0]));
     }
     let addr = format!("{}:{}", host, port);

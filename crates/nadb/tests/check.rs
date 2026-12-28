@@ -44,3 +44,23 @@ fn a_missing_rule_blocks_and_its_equivalent_clears_it() {
     assert_eq!(check(&dir, &[], &[]).0, 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn its_node_has_a_key_and_accounts_of_its_own() {
+    let dir = std::env::temp_dir().join(format!("nadb-check-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A dump's views name accounts of the server it is from, which are not
+    // here; and an account statement does not lock us out.
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY, q INT);\nINSERT INTO t VALUES (1, 1);\n\
+        /*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=`shopkeeper`@`localhost` SQL SECURITY DEFINER */ /*!50001 VIEW v AS SELECT * FROM t */;\n\
+        CREATE DEFINER='a'@localhost VIEW w AS SELECT * FROM v;\nRENAME USER root TO other;\nDROP USER root;\nSELECT * FROM w;\nUPDATE v SET q = 2;\n";
+    std::fs::write(dir.join("a.sql"), sql).unwrap();
+    // The person's own cluster has another key, and wants TLS.
+    let key = dir.join("theirs");
+    let nadb = || Command::new(env!("CARGO_BIN_EXE_nadb"));
+    assert!(nadb().args(["key", "new"]).arg(&key).status().unwrap().success());
+    let out = nadb().args(["check", "a.sql"]).current_dir(&dir).env("TMPDIR", &dir).env("NADB_KEY_FILE", &key).env("NADB_TLS", "require").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && said.contains("but 2 statements are not known") && said.contains("2 CREATE VIEW"), "{}", said);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

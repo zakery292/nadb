@@ -239,6 +239,11 @@ start and says why. `--insecure-lan` turns that off, for test rigs on a
 trusted network: everybody there can read and change everything, and the node
 says so at each start.
 
+With a key a node listens on every address, but one that `--cluster` says is
+at 127.x is on its own machine only, key or not. `nadb check` works that way:
+the node it starts for itself has a key and a password nobody else gets to
+know, and both go with its folder.
+
 ### 6.3 Before the first account
 
 A new cluster has no accounts, and somebody has to make the first. Until then

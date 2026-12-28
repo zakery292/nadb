@@ -110,8 +110,7 @@ pub fn verify(scramble: &[u8], response: &[u8], stored: &str) -> bool {
     sha1(&h1).iter().zip(h2.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-/// The client's side, for tests.
-#[cfg(test)]
+/// The client's side (`nadb check`, and tests).
 pub fn scramble_response(scramble: &[u8], password: &str) -> Vec<u8> {
     let h1 = sha1(password.as_bytes());
     let h2 = sha1(&h1);
