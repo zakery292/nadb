@@ -243,6 +243,7 @@ fn log_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
 /// Run a test for the seeds that found something and for `n` more, and name
 /// those it fails for.
 fn run(name: &str, found: &[u64], n: u64, test: impl Fn(u64, &Path) -> Result<(), String>) {
+    crate::limits::files(); // (whole clusters in one process)
     let dir = test_dir(name);
     let mut bad = Vec::new();
     for seed in found.iter().copied().chain(seeds(n)) {

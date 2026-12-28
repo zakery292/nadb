@@ -62,6 +62,7 @@ fn main() {
     // process, so every thread gets 32 MiB (address space; only what is
     // touched is memory), this one included.
     if std::env::args().nth(1).as_deref() == Some("serve") {
+        limits::files();
         limits::keep();
     }
     std::env::set_var("RUST_MIN_STACK", STACK.to_string());

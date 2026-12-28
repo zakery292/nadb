@@ -73,6 +73,30 @@ pub fn thread<T: Send + 'static>(name: &str, stack: usize, work: impl FnOnce() -
     Builder::new().name(name.into()).stack_size(stack).spawn(work)
 }
 
+/// As many open files as the system lets this process have; how many that is.
+/// (Often 1,024 unless asked for more: that many connections, and the node
+/// could not open its own files.)
+pub fn files() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn getrlimit(what: i32, to: *mut [u64; 2]) -> i32;
+            fn setrlimit(what: i32, to: *const [u64; 2]) -> i32;
+        }
+        const RLIMIT_NOFILE: i32 = 7;
+        let mut r = [0; 2];
+        // Safety: plain calls that fill in and read the two numbers.
+        unsafe {
+            if getrlimit(RLIMIT_NOFILE, &mut r) == 0 && r[0] < r[1] && setrlimit(RLIMIT_NOFILE, &[r[1]; 2]) == 0 {
+                r[0] = r[1];
+            }
+        }
+        return r[0];
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
 /// First thing in a server, before it starts threads.
 pub fn keep() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
