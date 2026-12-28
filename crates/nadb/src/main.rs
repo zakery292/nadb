@@ -2,6 +2,7 @@
 //!
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
 //!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
+//!   nadb setup  --web [PORT] [--plan FILE] [--user NAME]   the same as a page in a browser on this machine
 //!   nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
@@ -60,6 +61,7 @@ mod top;
 mod reach;
 mod remote;
 mod setup;
+mod setup_page;
 mod trial;
 mod restore;
 mod http;
@@ -129,8 +131,8 @@ pub const STACK: usize = 32 << 20;
 
 fn real_main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // (`nadb check --page`: any free port.)
-    if let Some(i) = args.iter().position(|a| a == "--page").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
+    // (`nadb check --page` and `nadb setup --web`: any free port.)
+    if let Some(i) = args.iter().position(|a| a == "--page" || a == "--web").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
         args.insert(i + 1, "0".into());
     }
     // (Those read the file themselves.)
@@ -142,7 +144,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -154,7 +156,7 @@ fn real_main() {
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
             Some("install") => &["--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
-            Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json"],
+            Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
@@ -257,7 +259,7 @@ fn real_main() {
                 die(&format!("setup does not take '{}'", p));
             }
             let json = flag("--json");
-            let done = setup::run(setup::Ask { plan: get("--plan"), yes: flag("--yes"), check: flag("--check"), undo: flag("--undo"), json, user: get("--user"), password_file: get("--password-file") });
+            let done = setup::run(setup::Ask { plan: get("--plan"), yes: flag("--yes"), check: flag("--check"), undo: flag("--undo"), json, user: get("--user"), password_file: get("--password-file"), web: get("--web").map(|p| p.parse().unwrap_or_else(|_| die("--web takes a port"))) });
             if let Err(e) = done {
                 if json {
                     println!("{}", json::obj([("step", "end".into()), ("ok", false.into()), ("error", e.into())]));

@@ -1,0 +1,58 @@
+/* nadb setup --web (docs/13). Its colours and type are those of style.css. */
+
+.top.plain { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 2rem; padding-bottom: .7rem; }
+main.setup { max-width: 60rem; margin: 0 auto; }
+.setup h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 .4rem; }
+.setup [hidden] { display: none; }
+.setup summary { cursor: pointer; color: var(--keeper); font-weight: 600; }
+
+.steps { display: flex; flex-wrap: wrap; gap: .2rem 1.4rem; margin: 0; padding: 0; list-style-position: inside; color: var(--muted); }
+.steps li[aria-current] { color: var(--ink); font-weight: 600; }
+
+.answer { box-shadow: inset 4px 0 0 var(--muted); }
+.answer[data-state="red"] { box-shadow: inset 4px 0 0 var(--down); }
+.answer[data-state="amber"] { box-shadow: inset 4px 0 0 var(--warn); }
+.answer[data-state="green"] { box-shadow: inset 4px 0 0 var(--good); }
+
+/* The questions */
+.machines { list-style: none; margin: .8rem 0; padding: 0; }
+.machine { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) 7.5rem auto; gap: .2rem .7rem; align-items: end; border-top: 1px solid var(--rule); padding: .7rem 0; }
+.machine label { display: block; color: var(--muted); font-size: .87rem; }
+.machine input, .machine select { width: 100%; }
+.machine .said { grid-column: 1 / -1; margin: 0; min-height: 1.45em; overflow-wrap: anywhere; font-size: .87rem; }
+.field { display: grid; grid-template-columns: 11rem minmax(0, 18rem); gap: .15rem .8rem; align-items: center; margin: .6rem 0; }
+.field .help { grid-column: 2; }
+#more { margin-top: 1rem; }
+
+/* What was seen and done */
+.card h2 { overflow-wrap: anywhere; }
+.card h2 .muted { font-weight: 400; }
+.rows { list-style: none; margin: 0; padding: 0; width: auto; font-size: inherit; }
+.rows li { display: grid; grid-template-columns: 5.4rem 6rem minmax(0, 1fr); gap: .1rem .6rem; padding: .3rem 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.rows li:first-child { border-top: 0; }
+.rows .fix { grid-column: 3; white-space: pre-wrap; }
+.light { font-weight: 600; }
+.light::before { display: inline-block; width: 1.2em; }
+.light.green { color: var(--good); } .light.green::before { content: "\2713"; }
+.light.amber { color: var(--warn); } .light.amber::before { content: "\25C6"; }
+.light.red { color: var(--down); } .light.red::before { content: "\2715"; }
+.words { margin: 0 0 .6rem; padding-left: 1.2rem; }
+.words li { margin-bottom: .2rem; overflow-wrap: anywhere; }
+.doing { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.result { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: .5rem .8rem; margin: .8rem 0; }
+.result dt { color: var(--muted); }
+.result dd { margin: 0; overflow-wrap: anywhere; }
+.result button { margin-left: .5rem; font-size: .87rem; padding: .05rem .5rem; }
+
+@media (max-width: 640px) {
+  .machine { grid-template-columns: minmax(0, 1fr) auto; }
+  .machine > div:nth-child(-n + 2) { grid-column: 1 / -1; }
+  .field, .result { grid-template-columns: minmax(0, 1fr); }
+  .field .help { grid-column: 1; }
+  .result { gap: .1rem; }
+  .result dd { margin-bottom: .6rem; }
+  .rows li { grid-template-columns: 5.4rem minmax(0, 1fr); }
+  .rows li > :nth-child(n + 3) { grid-column: 1 / -1; }
+  .buttons button { flex: 1 1 auto; }
+  button, input, select { min-height: 2.5rem; font-size: 16px; }
+}

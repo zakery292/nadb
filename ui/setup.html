@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>nadb setup</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='3' width='14' height='3' rx='1' fill='%231d5f8a'/%3E%3Crect x='1' y='8' width='10' height='3' rx='1' fill='%2356606c'/%3E%3Crect x='1' y='13' width='12' height='2' rx='1' fill='%2356606c'/%3E%3C/svg%3E">
+<script type="module" src="js/setup.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top plain">
+  <div class="brand"><span class="wordmark">nadb</span> <span class="muted">setup</span></div>
+  <ol id="steps" class="steps" aria-label="Steps">
+    <li data-step="ask">Machines</li>
+    <li data-step="look">Look</li>
+    <li data-step="plan">Plan</li>
+    <li data-step="do">Install</li>
+    <li data-step="done">Done</li>
+  </ol>
+</header>
+<main id="main" class="setup" tabindex="-1">
+  <p id="error" class="panel error" role="alert" hidden></p>
+
+  <form id="ask" class="panel" hidden autocomplete="off">
+    <h1>Which machines?</h1>
+    <p>A cluster is three machines: two with the data and a witness (a small one that only votes), or three with the data. nadb gets to them with your <code>ssh</code>, with your keys, and takes no passwords.</p>
+    <p class="muted">Each one is looked at first. Nothing is changed before you have seen the plan and said yes.</p>
+    <p id="from-file" class="muted" hidden></p>
+    <ol id="machines" class="machines"></ol>
+    <button type="button" id="add">Add a machine</button>
+    <details id="more">
+      <summary>Ports and folder</summary>
+      <div class="field"><label for="mysql">Port for MySQL clients</label><input id="mysql" type="text" inputmode="numeric" spellcheck="false" value="3306"></div>
+      <div class="field"><label for="http">Port of the web console</label><input id="http" type="text" inputmode="numeric" spellcheck="false" value="7300"></div>
+      <div class="field"><label for="dir">Folder for the data</label><input id="dir" type="text" spellcheck="false" value="/var/lib/nadb"></div>
+    </details>
+    <div class="buttons left">
+      <button type="submit" class="primary" id="look">Look at the machines</button>
+      <button type="button" id="undo-old" class="danger quiet" hidden>Undo what this setup made</button>
+    </div>
+  </form>
+
+  <section id="work" hidden>
+    <div class="panel answer" id="answer">
+      <h1 id="title"></h1>
+      <p id="lead"></p>
+      <div id="account" hidden>
+        <div class="field"><label for="user">First account</label><input id="user" type="text" spellcheck="false" autocomplete="off"></div>
+        <div class="field"><label for="password">Its password</label><input id="password" type="password" autocomplete="new-password" aria-describedby="password-help">
+          <span id="password-help" class="help muted small">Leave it empty and one is made up, and shown once at the end.</span></div>
+      </div>
+      <dl id="result" class="result" hidden></dl>
+      <div class="buttons left" id="buttons"></div>
+    </div>
+    <div id="cards" aria-live="polite"></div>
+  </section>
+</main>
+<dialog id="sure" class="ask" aria-labelledby="sure-title">
+  <h1 id="sure-title">Undo this setup?</h1>
+  <p>This takes away what this setup made on these machines, and nothing else. A cluster that is finished is left alone.</p>
+  <form method="dialog" class="buttons"><button value="no">Keep it</button><button value="yes" class="danger">Undo</button></form>
+</dialog>
+<noscript><p class="panel">This page needs JavaScript. The same without a browser: nadb setup</p></noscript>
+</body>
+</html>

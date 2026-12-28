@@ -21,10 +21,10 @@ use crate::install::{Check, Light};
 use crate::json::{obj, J};
 use crate::remote::{q, why, Host};
 
-const SAVED: &str = "nadb-setup.conf";
-const CONF: &str = "/etc/nadb/nadb.conf";
-const KEY: &str = "/etc/nadb/cluster.key";
-const DATA: &str = "/var/lib/nadb";
+pub const SAVED: &str = "nadb-setup.conf";
+pub const CONF: &str = "/etc/nadb/nadb.conf";
+pub const KEY: &str = "/etc/nadb/cluster.key";
+pub const DATA: &str = "/var/lib/nadb";
 const SOON: Duration = Duration::from_secs(60);
 
 pub struct Ask {
@@ -36,11 +36,13 @@ pub struct Ask {
     pub json: bool,
     pub user: Option<String>,
     pub password_file: Option<String>,
+    /// As a page, on this port (0: any).
+    pub web: Option<u16>,
 }
 
-type Tell<'a> = &'a (dyn Fn(J) + Sync);
+pub type Tell<'a> = &'a (dyn Fn(J) + Sync);
 
-fn event(step: &str, node: Option<u32>, rest: J) -> J {
+pub fn event(step: &str, node: Option<u32>, rest: J) -> J {
     let J::Obj(rest) = rest else { unreachable!("an object") };
     J::Obj([("step".to_string(), J::from(step)), ("node".to_string(), node.map(|n| n as u64).into())].into_iter().chain(rest).collect())
 }
@@ -58,21 +60,21 @@ fn doing(tell: Tell, node: Option<u32>, state: &str, said: impl Into<String>) {
 // ---------- the plan ----------
 
 /// What the person asked for.
-struct Wanted {
+pub struct Wanted {
     text: String,
     settings: Vec<(String, String)>,
-    nodes: Vec<Node>,
+    pub nodes: Vec<Node>,
     /// The name of this run: by its nodes, so the same file goes on with it.
     run: String,
 }
 
-struct Node {
-    m: Member,
-    host: Host,
+pub struct Node {
+    pub m: Member,
+    pub host: Host,
 }
 
 impl Wanted {
-    fn read(text: String) -> Result<Wanted, String> {
+    pub fn read(text: String) -> Result<Wanted, String> {
         let settings = crate::conf::parse(&text)?;
         let get = |n: &str| settings.iter().find(|s| s.0 == n).map(|s| s.1.as_str());
         for (n, why) in [("id", "each machine gets its own"), ("key-file", "a setup makes the key"), ("insecure-lan", "a setup makes a key")] {
@@ -105,7 +107,7 @@ impl Wanted {
         Ok(Wanted { text, settings, nodes, run })
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
         self.settings.iter().find(|s| s.0 == name).map(|s| s.1.as_str())
     }
 
@@ -149,7 +151,7 @@ fn clock_check(off_ms: i64) -> Check {
 
 /// A machine that was reached, with this program on it for as long as this
 /// lives.
-struct Reached<'a> {
+pub struct Reached<'a> {
     node: &'a Node,
     temp: String,
     /// What to put before a command that needs root.
@@ -272,13 +274,24 @@ fn reach<'a>(w: &'a Wanted, n: &'a Node, programs: &dyn Fn(&str) -> Result<(Vec<
     Ok(r)
 }
 
-struct Look<'a> {
+pub struct Look<'a> {
     found: Vec<Reached<'a>>,
     worst: Light,
 }
 
+/// What a look leads to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stand {
+    /// Something is in the way.
+    Red,
+    /// It is set up already.
+    Already,
+    /// The plan is told, and waits for a yes.
+    Planned,
+}
+
 /// Look at everything. It changes nothing but the folder that goes again.
-fn look<'a>(w: &'a Wanted, tell: Tell) -> Look<'a> {
+pub fn look<'a>(w: &'a Wanted, tell: Tell) -> Look<'a> {
     let programs = programs();
     let worst = std::sync::Mutex::new(Light::Green);
     let show = |node: Option<u32>, c: &Check| {
@@ -372,12 +385,70 @@ fn paths(w: &Wanted, found: &[Reached], show: &(impl Fn(Option<u32>, &Check) + S
 
 // ---------- doing it ----------
 
-fn stopped() -> bool {
+pub fn stopped() -> bool {
     crate::check::on_stop().load(Ordering::Relaxed)
 }
 
+/// From the look to the plan, as each machine works it out for itself. `may`:
+/// if only the marks of the machines are missing, they are made.
+pub fn planned(w: &Wanted, l: &Look, may: bool, tell: Tell) -> Result<Stand, String> {
+    if l.worst == Light::Red || l.found.len() < w.nodes.len() {
+        return Ok(Stand::Red);
+    }
+    match far(&l.found.iter().map(|r| r.facts.text("run")).collect::<Vec<_>>())? {
+        Far::Open => {}
+        Far::Finished => return Ok(Stand::Already),
+        Far::Marks => {
+            if may {
+                mark(w, &l.found, tell).map_err(|e| format!("{}. Once it runs, the same setup goes on from here", e))?;
+            }
+            return Ok(Stand::Already);
+        }
+    }
+    for (r, j) in l.found.iter().zip(each(&l.found, |r| r.nadb(true, &format!("install --dry-run --key-stdin --id {} --config {} --run {}", r.id(), r.conf(), w.run), "", SOON))) {
+        let j = j.map_err(|e| format!("node {}: {}", r.id(), e))?;
+        let mut p = format!("{} and {} between the nodes", r.node.m.peer_port, r.node.m.client_port);
+        for (n, what) in [("mysql", "MySQL"), ("http", "console")] {
+            if let Some(at) = w.get(n) {
+                p += &format!(", {} {}", at, what);
+            }
+        }
+        tell(event("plan", Some(r.id()), obj([("kind", j.text("kind").into()), ("machine", r.node.host.0.as_str().into()), ("steps", j.get("steps").clone()), ("ports", p.into())])));
+    }
+    Ok(Stand::Planned)
+}
+
+/// A password for the first account.
+pub fn made_up() -> Result<String, String> {
+    crate::link::random::<12>().map(|b| crate::server::hex(&b)).map_err(|e| e.to_string())
+}
+
+/// The last word: where the cluster is. (No password: this may end up in a log.)
+pub fn end(w: &Wanted, secs: f64, user: &str) -> J {
+    let first = &w.nodes[w.first()].m;
+    let port = |n: &str| w.get(n).and_then(|a| a.rsplit(':').next());
+    let scheme = if w.get("tls") == Some("require") { "https" } else { "http" };
+    let console = port("http").map(|p| format!("{}://{}:{}/", scheme, first.host, p));
+    let mysql = port("mysql").map(|p| format!("mysql -h {} -P {} -u {} -p", first.host, p, user));
+    let user = mysql.is_some().then_some(user);
+    event("end", None, obj([("ok", true.into()), ("seconds", J::Num(secs)), ("console", console.into()), ("mysql", mysql.into()), ("user", user.into())]))
+}
+
+/// The same for a terminal. `password`: one that was made up.
+pub fn summary(end: &J, password: Option<&str>) -> String {
+    let mut o = format!("The cluster runs, after {:.0} s.\n\n", end.num("seconds").unwrap_or(0.0));
+    let password = password.map(|p| format!("{}   (shown this once)", p));
+    for (n, v) in [("Console", end.text("console")), ("MySQL", end.text("mysql")), ("Password", password.as_deref().unwrap_or("")), ("Status", &format!("sudo nadb status --config {}   on any of its machines", CONF))] {
+        if !v.is_empty() {
+            o += &format!("  {:<9} {}\n", n, v);
+        }
+    }
+    o + &format!("\nAny of the machines will do for programs. The cluster key is on them, in {}: keep a copy somewhere safe.\nNext: can a MySQL database move here?  nadb check dump.sql   And a backup:  nadb backup --to DIR", KEY)
+}
+
 /// Everything after the yes. `password`: for the account, if one is made.
-fn carry_out(w: &Wanted, found: &[Reached], account: Option<(&str, &str)>, tell: Tell) -> Result<(), String> {
+pub fn carry_out(w: &Wanted, l: &Look, account: Option<(&str, &str)>, tell: Tell) -> Result<(), String> {
+    let found = &l.found[..];
     // A run that goes on has its key on a machine already.
     let key = match found.iter().find(|r| r.facts.yes("key")) {
         Some(r) => {
@@ -520,6 +591,42 @@ fn ask_password(user: &str) -> Result<String, String> {
     said
 }
 
+/// A machine as the person named it: is it there, and what are its addresses?
+pub fn machine(to: &str) -> Result<(Host, Vec<String>), String> {
+    let h = Host::new(to)?;
+    let p = probe(&h)?;
+    let own = addresses(&h, &p);
+    Ok((h, own))
+}
+
+pub fn good_address(a: &str) -> Result<String, String> {
+    if a.is_empty() || a.contains([',', '=', '@', '#', '"']) || a.contains(|c: char| c.is_whitespace() || c.is_control()) { Err("an address or a name".into()) } else { Ok(a.into()) }
+}
+
+pub fn good_kind(k: &str) -> Result<String, String> {
+    if matches!(k, "data" | "witness") { Ok(k.into()) } else { Err("data or witness".into()) }
+}
+
+pub fn good_port(p: &str) -> Result<String, String> {
+    p.parse::<u16>().ok().filter(|p| *p >= 1024).map(|p| p.to_string()).ok_or("a port from 1024 on".into())
+}
+
+/// What was answered for one machine; `ports` between the nodes.
+pub struct Answer {
+    pub to: Host,
+    pub address: String,
+    pub kind: String,
+    pub ports: String,
+}
+
+/// The answers as a settings file, as one could write it.
+pub fn written(nodes: &[Answer], mysql: &str, http: &str, dir: &str) -> String {
+    let nodes: String = nodes.iter().enumerate().map(|(n, a)| format!("node.{} = {} {}:{}\nssh.{} = {}\n", n, a.kind, a.address, a.ports, n, a.to.0)).collect();
+    format!("# Written by nadb setup. The same again: nadb setup --plan {}\n{}mysql = {}\nhttp = {}\n{}", SAVED, nodes, mysql, http, if dir == DATA { String::new() } else { format!("dir = {}\n", dir) })
+}
+
+pub const PORTS: &str = "7100:7200";
+
 /// The addresses of a machine, the likeliest first: the one ssh goes to, if it
 /// is its own.
 fn addresses(h: &Host, p: &Probe) -> Vec<String> {
@@ -533,37 +640,43 @@ fn addresses(h: &Host, p: &Probe) -> Vec<String> {
 /// The questions. The answers become a settings file, as one could write it.
 fn guide() -> Result<String, String> {
     println!("This makes a cluster of nadb on machines that you reach with ssh.\nA cluster is three machines: two for the data and a witness (a small one that only votes), or three for the data.\nEach one is looked at first, and nothing is changed before you have seen the plan and said yes.\n");
-    let mut nodes = String::new();
-    let mut n = 0u32;
+    let mut nodes = Vec::new();
     loop {
+        let n = nodes.len();
         let to = ask(&format!("Machine {}, as ssh takes it (user@10.0.0.{}, or local for this one{})", n + 1, n + 1, if n > 0 { "; empty: that is all" } else { "" }), "")?;
         if to.is_empty() && n > 0 {
             break;
         }
-        let (h, p) = match Host::new(&to).and_then(|h| probe(&h).map(|p| (h, p))) {
+        let (to, own) = match machine(&to) {
             Ok(x) => x,
             Err(e) => {
                 println!("  {}", e);
                 continue;
             }
         };
-        let own = addresses(&h, &p);
         if own.len() > 1 {
             println!("  Its addresses: {}", own.join(", "));
         }
-        let at = ask_for("  Its address for the other nodes", own.first().map_or("", |a| a), |a| if a.is_empty() || a.contains([',', '=', '@', ' ']) { Err("an address or a name".into()) } else { Ok(a.to_string()) })?;
-        let kind = ask_for("  data or witness", "data", |k| if matches!(k, "data" | "witness") { Ok(k.to_string()) } else { Err("data or witness".into()) })?;
-        nodes += &format!("node.{} = {} {}:7100:7200\nssh.{} = {}\n", n, kind, at, n, h.0);
-        n += 1;
+        let address = ask_for("  Its address for the other nodes", own.first().map_or("", |a| a), good_address)?;
+        let kind = ask_for("  data or witness", "data", good_kind)?;
+        nodes.push(Answer { to, address, kind, ports: PORTS.into() });
     }
-    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p >= 1024).map(|p| p.to_string()).ok_or("a port from 1024 on".to_string());
-    let mysql = ask_for("Port for MySQL clients", "3306", port)?;
-    let http = ask_for("Port of the web console", "7300", port)?;
+    let mysql = ask_for("Port for MySQL clients", "3306", good_port)?;
+    let http = ask_for("Port of the web console", "7300", good_port)?;
     let dir = ask("Folder for the data", DATA)?;
-    Ok(format!("# Written by nadb setup. The same again: nadb setup --plan {}\n{}mysql = 0.0.0.0:{}\nhttp = 0.0.0.0:{}\n{}", SAVED, nodes, mysql, http, if dir == DATA { String::new() } else { format!("dir = {}\n", dir) }))
+    Ok(written(&nodes, &format!("0.0.0.0:{}", mysql), &format!("0.0.0.0:{}", http), &dir))
 }
 
 pub fn run(a: Ask) -> Result<(), String> {
+    if let Some(port) = a.web {
+        if a.yes || a.check || a.undo || a.json || a.password_file.is_some() {
+            return Err("--web takes --plan and --user: the rest is asked on the page".into());
+        }
+        if let Some(u) = &a.user {
+            crate::reach::good_user(u)?;
+        }
+        return crate::setup_page::serve(port, a.plan, a.user);
+    }
     let person = std::io::stdin().is_terminal() && !a.yes && !a.json;
     if !person && !a.yes && !a.check {
         return Err("there is nobody to ask: give --plan FILE and --yes (or --check, to look only)".into());
@@ -606,41 +719,23 @@ pub fn run(a: Ask) -> Result<(), String> {
         println!("\nLooking at the machines. (For that nadb is copied into a folder there, which is removed at the end.)\n");
     }
     if a.undo {
-        return undo_all(&w, &a, &tell);
+        return undo_all(&w, &|| Ok(a.yes || ask("This takes away what this setup made on these machines, and nothing else. Do it? (yes or no)", "")? == "yes"), &tell);
     }
     let l = look(&w, &tell);
     if stopped() {
         return Err("stopped; nothing was changed".into());
     }
     let again = format!("nadb setup --plan {}", crate::trial::quoted(&file));
-    if l.worst == Light::Red || l.found.len() < w.nodes.len() {
-        return Err(format!("what is red stands in the way. Nothing was changed. Put it right and run it again: {}", again));
-    }
-    let far = far(&l.found.iter().map(|r| r.facts.text("run")).collect::<Vec<_>>())?;
-    if far == Far::Marks && !a.check {
-        mark(&w, &l.found, &tell).map_err(|e| format!("{}\nTo go on: {}", e, again))?;
-    }
-    if far != Far::Open {
-        tell(event("end", None, obj([("ok", true.into()), ("already", true.into())])));
-        if !a.json {
-            println!("\nThis cluster is set up already. Its state, on any of its machines: sudo nadb status --config {}", CONF);
-        }
-        return Ok(());
-    }
-
-    // The plan, as each machine works it out for itself.
-    let ports = w.nodes.iter().map(|n| (n.m.peer_port, n.m.client_port)).collect::<Vec<_>>();
-    let todo: Vec<&Reached> = l.found.iter().filter(|r| r.facts.text("run") != "finished").collect();
-    for (r, j) in todo.iter().zip(each(&todo, |r| r.nadb(true, &format!("install --dry-run --key-stdin --id {} --config {} --run {}", r.id(), r.conf(), w.run), "", SOON))) {
-        let j = j.map_err(|e| format!("node {}: {}", r.id(), e))?;
-        let i = w.nodes.iter().position(|n| n.m.id == r.id()).unwrap_or(0);
-        let mut p = format!("{} and {} between the nodes", ports[i].0, ports[i].1);
-        for (n, what) in [("mysql", "MySQL"), ("http", "console")] {
-            if let Some(at) = w.get(n) {
-                p += &format!(", {} {}", at, what);
+    match planned(&w, &l, !a.check, &tell)? {
+        Stand::Red => return Err(format!("what is red stands in the way. Nothing was changed. Put it right and run it again: {}", again)),
+        Stand::Already => {
+            tell(event("end", None, obj([("ok", true.into()), ("already", true.into())])));
+            if !a.json {
+                println!("\nThis cluster is set up already. Its state, on any of its machines: sudo nadb status --config {}", CONF);
             }
+            return Ok(());
         }
-        tell(event("plan", Some(r.id()), obj([("kind", j.text("kind").into()), ("machine", r.node.host.0.as_str().into()), ("steps", j.get("steps").clone()), ("ports", p.into())])));
+        Stand::Planned => {}
     }
     if a.check {
         tell(event("end", None, obj([("ok", true.into()), ("light", l.worst.word().into())])));
@@ -653,11 +748,8 @@ pub fn run(a: Ask) -> Result<(), String> {
         return Err("--json needs --password-file FILE for the account it makes: a password in the output would end up in logs. Nothing was changed".into());
     }
     let user = a.user.as_deref().unwrap_or("root");
-    let mut made_up = false;
-    let mut fresh = || -> Result<String, String> {
-        made_up = true;
-        crate::link::random::<12>().map(|b| crate::server::hex(&b)).map_err(|e| e.to_string())
-    };
+    let mut shown = None;
+    let mut fresh = || made_up().inspect(|p| shown = Some(p.clone()));
     if person {
         println!("\nThen the nodes are started, and the account {} is made. No firewall is changed.", user);
         if l.worst == Light::Amber {
@@ -678,7 +770,7 @@ pub fn run(a: Ask) -> Result<(), String> {
         (true, None) => fresh()?,
     };
     let account = w.get("mysql").map(|_| (user, password.as_str()));
-    if let Err(e) = carry_out(&w, &l.found, account, &tell) {
+    if let Err(e) = carry_out(&w, &l, account, &tell) {
         if person && !stopped() {
             println!("\n{}\n", e);
             if ask("Type undo to take away what was made, or press Enter to keep it (the same command goes on from there)", "keep").is_ok_and(|a| a == "undo") {
@@ -690,25 +782,16 @@ pub fn run(a: Ask) -> Result<(), String> {
     }
     let secs = since.elapsed().as_secs_f64();
     drop(l);
-    let first = &w.nodes[w.first()].m;
-    let port = |n: &str| w.get(n).and_then(|a| a.rsplit(':').next()).map(String::from);
-    let console = port("http").map(|p| format!("http://{}:{}/", first.host, p));
-    let mysql = port("mysql").map(|p| format!("mysql -h {} -P {} -u {} -p", first.host, p, user));
-    let shown = made_up.then(|| password.clone());
-    tell(event("end", None, obj([("ok", true.into()), ("seconds", J::Num(secs)), ("console", console.clone().into()), ("mysql", mysql.clone().into()), ("user", account.map(|a| a.0).into())])));
+    let e = end(&w, secs, user);
     if !a.json {
-        println!("\nThe cluster runs, after {:.0} s.\n", secs);
-        for (n, v) in [("Console", console), ("MySQL", mysql), ("Password", shown.map(|p| format!("{}   (shown this once)", p))), ("Status", Some(format!("sudo nadb status --config {}   on any of its machines", CONF)))] {
-            if let Some(v) = v {
-                println!("  {:<9} {}", n, v);
-            }
-        }
-        println!("\nAny of the machines will do for programs. The cluster key is on them, in {}: keep a copy somewhere safe.\nNext: can a MySQL database move here?  nadb check dump.sql   And a backup:  nadb backup --to DIR", KEY);
+        println!("\n{}", summary(&e, shown.as_deref()));
     }
+    tell(e);
     Ok(())
 }
 
-fn undo_all(w: &Wanted, a: &Ask, tell: Tell) -> Result<(), String> {
+/// `sure`: asked once it is known that all machines can be reached.
+pub fn undo_all(w: &Wanted, sure: &dyn Fn() -> Result<bool, String>, tell: Tell) -> Result<(), String> {
     let programs = programs();
     let found: Vec<Reached> = each(&w.nodes, |n| reach(w, n, &programs).map_err(|c| seen(tell, Some(n.m.id), &c)).ok()).into_iter().flatten().collect();
     // One that does not answer may be set up already, and in use: the others
@@ -717,7 +800,7 @@ fn undo_all(w: &Wanted, a: &Ask, tell: Tell) -> Result<(), String> {
         let gone: Vec<String> = w.nodes.iter().filter(|n| found.iter().all(|r| r.id() != n.m.id)).map(|n| format!("node {} ({})", n.m.id, n.host.0)).collect();
         return Err(format!("not reached: {}. It may be in use already, so nothing was changed on any machine. If it is gone for good, undo each of the others by itself, on that machine: sudo nadb uninstall --undo {}", gone.join(", "), w.run));
     }
-    if !a.yes && ask("This takes away what this setup made on these machines, and nothing else. Do it? (yes or no)", "")? != "yes" {
+    if !sure()? {
         return Err("nothing was changed".into());
     }
     undo(w, &found, tell)?;

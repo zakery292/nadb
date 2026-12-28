@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -318,7 +318,6 @@ struct Shared {
     /// In the address that was printed: good for one page, once.
     ticket: String,
     state: Mutex<State>,
-    clients: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -357,13 +356,13 @@ impl Shared {
     }
 }
 
-fn secret() -> std::io::Result<String> {
+pub fn secret() -> std::io::Result<String> {
     let mut b = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(crate::server::hex(&b))
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -385,33 +384,12 @@ fn serving(port: u16) -> Result<(), String> {
     let stop = crate::check::on_stop();
     let dir = std::env::temp_dir().join(format!("nadb-check-page-{}-{}", std::process::id(), port));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-    let s = Arc::new(Shared { port, dir: dir.clone(), ticket: secret().map_err(|e| e.to_string())?, state: Mutex::default(), clients: AtomicUsize::new(0) });
+    let s = Arc::new(Shared { port, dir: dir.clone(), ticket: secret().map_err(|e| e.to_string())?, state: Mutex::default() });
     s.clear().map_err(|e| format!("{}: {}", dir.display(), e))?;
     println!("Open this page in a browser on this machine:\n\n  http://127.0.0.1:{}/#{}\n\nThe address works once, and from this machine only. What you drop there is kept in\n{} until the check is done.\nCtrl-C ends it.", port, s.ticket, dir.display());
     let _ = std::io::stdout().flush();
-    while !stop.load(Ordering::Relaxed) {
-        match l.accept() {
-            Ok((c, _)) => {
-                if s.clients.fetch_add(1, Ordering::AcqRel) >= 64 {
-                    s.clients.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let t = s.clone();
-                nadb_store::threads::detached(std::thread::Builder::new(), move || {
-                    struct Leaves<'a>(&'a AtomicUsize);
-                    impl Drop for Leaves<'_> {
-                        fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                    let _leaves = Leaves(&t.clients);
-                    let _ = c.set_nonblocking(false).and_then(|_| answer_one(&t, c));
-                })
-                .expect("start a thread");
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
+    let t = s.clone();
+    each_caller(&l, move |c| answer_one(&t, c), || stop.load(Ordering::Relaxed));
     // The check removes its own nadb.
     halt(&s);
     let until = Instant::now() + Duration::from_secs(15);
@@ -419,6 +397,22 @@ fn serving(port: u16) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::fs::remove_dir_all(&dir).map_err(|e| format!("{} is still there: {}", dir.display(), e))
+}
+
+/// A thread for each connection (64 at most), until `end` says so. `l` does not block.
+pub fn each_caller(l: &TcpListener, answer: impl Fn(TcpStream) -> std::io::Result<()> + Send + Sync + 'static, end: impl Fn() -> bool) {
+    let answer = Arc::new(answer);
+    while !end() {
+        match l.accept() {
+            // (Each thread has one of these.)
+            Ok(_) if Arc::strong_count(&answer) > 64 => {}
+            Ok((c, _)) => {
+                let answer = answer.clone();
+                nadb_store::threads::detached(std::thread::Builder::new(), move || drop(c.set_nonblocking(false).and_then(|_| answer(c)))).expect("start a thread");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// Ctrl-C for the check that runs.
@@ -435,18 +429,35 @@ fn halt(s: &Shared) {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    query: String,
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
     host: String,
     origin: Option<String>,
     site: Option<String>,
-    key: String,
+    pub key: String,
     length: Option<u64>,
 }
 
-fn read_request(r: &mut impl BufRead) -> Option<Request> {
+impl Request {
+    /// Not from another name for this machine (DNS rebinding), nor from another
+    /// site's page.
+    pub fn is_ours(&self, port: u16) -> bool {
+        let here = self.host == format!("127.0.0.1:{}", port) || self.host == format!("localhost:{}", port);
+        here && self.origin.as_ref().is_none_or(|o| o.strip_prefix("http://") == Some(&self.host)) && matches!(self.site.as_deref(), None | Some("same-origin" | "none"))
+    }
+
+    /// Its body, if it came whole and is not too long.
+    pub fn body(&self, from: &mut impl Read, most: u64) -> Option<String> {
+        let n = self.length.filter(|n| *n <= most)?;
+        let mut b = String::new();
+        from.take(n).read_to_string(&mut b).ok().filter(|g| *g as u64 == n)?;
+        Some(b)
+    }
+}
+
+pub fn read_request(r: &mut impl BufRead) -> Option<Request> {
     let mut head = r.take(32 << 10);
     let mut line = String::new();
     head.read_line(&mut line).ok()?;
@@ -469,7 +480,7 @@ fn read_request(r: &mut impl BufRead) -> Option<Request> {
             "host" => q.host = v,
             "origin" => q.origin = Some(v),
             "sec-fetch-site" => q.site = Some(v),
-            "x-nadb-check" => q.key = v,
+            "x-nadb-check" | "x-nadb-setup" => q.key = v,
             "content-length" => q.length = Some(v.parse().ok()?),
             "transfer-encoding" => return None,
             _ => {}
@@ -479,7 +490,7 @@ fn read_request(r: &mut impl BufRead) -> Option<Request> {
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-fn send(c: &mut TcpStream, status: &str, kind: &str, body: &str) -> std::io::Result<()> {
+pub fn send(c: &mut TcpStream, status: &str, kind: &str, body: &str) -> std::io::Result<()> {
     write!(c, "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\r\n", status, kind, body.len(), POLICY)?;
     c.write_all(body.as_bytes())?;
     c.flush()
@@ -489,7 +500,7 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", crate::server::esc(s))
 }
 
-fn error(c: &mut TcpStream, status: &str, said: &str) -> std::io::Result<()> {
+pub fn error(c: &mut TcpStream, status: &str, said: &str) -> std::io::Result<()> {
     send(c, status, "application/json", &format!("{{\"ok\":false,\"error\":{}}}", quoted(said)))
 }
 
@@ -498,9 +509,7 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
     c.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut r = BufReader::with_capacity(64 << 10, c.try_clone()?);
     let Some(q) = read_request(&mut r) else { return error(&mut c, "400 Bad Request", "not a request this page makes") };
-    // Another name for this machine (DNS rebinding), or another site's page.
-    let ours = [format!("127.0.0.1:{}", s.port), format!("localhost:{}", s.port)];
-    if !ours.contains(&q.host) || q.origin.as_ref().is_some_and(|o| o.strip_prefix("http://") != Some(&q.host)) || !matches!(q.site.as_deref(), None | Some("same-origin" | "none")) {
+    if !q.is_ours(s.port) {
         return error(&mut c, "403 Forbidden", "only the page itself may ask");
     }
     if q.method == "GET" {
@@ -508,14 +517,8 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
             return send(&mut c, "200 OK", kind, body);
         }
     }
-    let mut body = |most: u64| -> Option<String> {
-        let n = q.length.filter(|n| *n <= most)?;
-        let mut b = String::new();
-        (&mut r).take(n).read_to_string(&mut b).ok().filter(|g| *g as u64 == n)?;
-        Some(b)
-    };
     if (q.method.as_str(), q.path.as_str()) == ("POST", "/open") {
-        let given = body(200).unwrap_or_default();
+        let given = q.body(&mut r, 200).unwrap_or_default();
         let mut st = s.state();
         if st.key.is_some() || !same(&given, &s.ticket) {
             drop(st);
@@ -570,7 +573,7 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
             Ok(()) => send(&mut c, "200 OK", "application/json", ok),
             Err(e) => error(&mut c, "409 Conflict", &e),
         },
-        ("POST", "/start") => match body(1 << 20).ok_or("too long".to_string()).and_then(|b| start(s, &b)) {
+        ("POST", "/start") => match q.body(&mut r, 1 << 20).ok_or("too long".to_string()).and_then(|b| start(s, &b)) {
             Ok(()) => send(&mut c, "200 OK", "application/json", ok),
             Err(e) => error(&mut c, "409 Conflict", &e),
         },
