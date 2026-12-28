@@ -579,20 +579,20 @@ few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
 | Subqueries and sets | 19 | 0 | 0 |
 | Window functions | 19 | 0 | 0 |
 | JSON | 33 | 0 | 4 |
-| Numbers | 60 | 0 | 1 |
+| Numbers | 61 | 0 | 0 |
 | Text | 66 | 0 | 12 |
 | Dates and times | 69 | 0 | 1 |
 | Writes | 34 | 0 | 5 |
 | Transactions and locks | 13 | 1 | 0 |
 | Schema | 46 | 4 | 26 |
-| Session and information | 78 | 5 | 46 |
+| Session and information | 79 | 4 | 46 |
 | Comparing and deciding | 42 | 0 | 0 |
 | Aggregates | 19 | 0 | 0 |
 | Information and others | 35 | 0 | 6 |
 | Types | 39 | 1 | 0 |
 | Partitions | 0 | 0 | 5 |
 | Programs in the server | 0 | 0 | 8 |
-| All 767 | 618 | 11 | 118 |
+| All 767 | 620 | 10 | 117 |
 
 Of the other 20, 3 are never to come (spatial, XA, being a replication source),
 16 are not asked (most of them accounts) and 1 is one this MySQL cannot do itself.
@@ -602,7 +602,7 @@ was written, `SHOW INDEX` has no `Cardinality`, `SHOW OPEN TABLES` is empty and
 
 The list has a line for every function, statement, type and clause that we know
 of in MySQL 8.0, or a reason why not (`check.js --coverage` goes through the
-topics of MySQL's own help and names those without a line). They weigh the same, common or rare, so 618 of 767 is no measure of how many applications run:
+topics of MySQL's own help and names those without a line). They weigh the same, common or rare, so 620 of 767 is no measure of how many applications run:
 for that ask `nadb check` about your own dump and code (`12-check.md`).
 
 `compat/compare.js` asks both servers the same random and fixed statements

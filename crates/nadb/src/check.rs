@@ -1032,6 +1032,15 @@ impl Check {
                 if s.verb == "USE" {
                     conn.db = name_at(&toks, 1).0;
                 }
+                // (How long a statement takes here says nothing of the real
+                // place: the limit is read, and does not end what comes after.)
+                if s.verb == "SET" && toks.iter().any(|t| matches!(&t.tok, Tok::Word(w) if w.trim_start_matches("@@").eq_ignore_ascii_case("max_execution_time"))) {
+                    let off = b"SET SESSION max_execution_time = 0";
+                    let _ = conn.ask(3, off, WAIT);
+                    if let Some(twin) = &mut conn.twin {
+                        let _ = twin.run(3, off, WAIT);
+                    }
+                }
                 if matches!(s.verb.as_str(), "CREATE TABLE" | "CREATE VIEW") {
                     self.missing.remove(&full);
                 }
@@ -1085,6 +1094,7 @@ impl Check {
                     1046 | 1049 | 1051 | 1054 | 1109 | 1146 | 1176 | 1305 | 1824 if !mysql_takes && (log || matches!(code, 1046 | 1051 | 1109 | 1146 | 1824)) => find(Verdict::Unknown, &said, "MySQL refuses this too, unless what it names was made somewhere that was not given."),
                     1007 | 1050 | 1060 | 1061 | 1068 | 1091 | 3822 if !mysql_takes => find(Verdict::Unknown, &said, "MySQL refuses this too, if the files were run in this order."),
                     1298 => find(Verdict::Unknown, &said, "Load the names of the time zones into nadb first: nadb zones."),
+                    3024 => find(Verdict::Unknown, &said, "It has a time limit of its own, and this place may be slower than the real one."),
                     1213 | 1205 => find(Verdict::Unknown, &said, "It met another connection of the log; alone it may run."),
                     c if about_rows(c) && log && !mysql_takes => find(Verdict::Unknown, &said, "It depends on the rows, and these are not the ones it met in MySQL."),
                     c => {
