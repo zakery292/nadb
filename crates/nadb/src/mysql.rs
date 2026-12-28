@@ -779,13 +779,20 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
     nadb_sql::eval::Ctx::new(wall, crate::server::random_seed())
 }
 
-/// SLEEP and BENCHMARK on a connection's own thread: until the client is gone.
-fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::funcs::PauseFn> {
+/// SLEEP and BENCHMARK on a connection's own thread: until the client is
+/// gone, or `due` (max_execution_time).
+fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop, due: Option<std::time::Instant>) -> Option<nadb_sql::funcs::PauseFn> {
     use std::time::{Duration, Instant};
     let s = s.try_clone().ok()?;
     let looked = std::sync::Mutex::new(Instant::now());
     Some(std::sync::Arc::new(move |d: Duration| {
-        let until = Instant::now().checked_add(d);
+        if due.is_some_and(|d| Instant::now() >= d) {
+            return Err(nadb_store::cpu::TIMED_OUT.into());
+        }
+        let until = match (Instant::now().checked_add(d), due) {
+            (Some(u), Some(d)) => Some(u.min(d)),
+            (u, d) => u.or(d),
+        };
         loop {
             const STEP: Duration = Duration::from_millis(200);
             let left = until.map_or(STEP, |u| u.saturating_duration_since(Instant::now()));
@@ -806,10 +813,53 @@ fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::func
                 }
             }
             if left <= STEP && until.is_some() {
+                if due.is_some_and(|d| Instant::now() >= d) {
+                    return Err(nadb_store::cpu::TIMED_OUT.into());
+                }
                 return Ok(());
             }
         }
     }))
+}
+
+/// How many milliseconds the client's statement `sql` may run: a SELECT
+/// (also FOR UPDATE, WITH, TABLE, a bracketed one), by its own
+/// `/*+ MAX_EXECUTION_TIME(n) */` or else the session's max_execution_time
+/// (0: as long as it takes). Also: is that hint somewhere else (where MySQL
+/// passes it over with a warning)?
+fn statement_due(sql: &str, session: u64) -> (Option<u64>, bool) {
+    let t = sql.trim_start();
+    let first = t.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
+    let query = matches!(first.as_str(), "SELECT" | "WITH" | "TABLE") || t.starts_with('(');
+    let hint = |h: &str| -> Option<u64> {
+        let h = h.to_ascii_uppercase();
+        // (The hint's whole name: NO_MAX_EXECUTION_TIME is none of it.)
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let at = h.match_indices("MAX_EXECUTION_TIME").map(|(i, _)| i).find(|&i| !h[..i].ends_with(word) && !h[i + 18..].starts_with(word))?;
+        let r = h[at + 18..].trim_start().strip_prefix('(')?;
+        let end = r.find(')')?;
+        r[..end].trim().parse().ok()
+    };
+    let mut top = None;
+    let mut elsewhere = false;
+    let mut from = 0;
+    while let Some(i) = t[from..].find("/*+").map(|i| i + from) {
+        let Some(end) = t[i..].find("*/").map(|e| e + i) else { break };
+        if let Some(n) = hint(&t[i + 3..end]) {
+            let head = first == "SELECT" && t[6..i].trim().is_empty();
+            if head && top.is_none() {
+                top = Some(n);
+            } else {
+                elsewhere = true;
+            }
+        }
+        from = end + 2;
+    }
+    if !query {
+        return (None, elsewhere);
+    }
+    let ms = top.unwrap_or(session);
+    ((ms > 0).then_some(ms), elsewhere)
 }
 
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
@@ -1418,10 +1468,13 @@ impl Conn {
         // DOUBLE out of range; it said 1105).
         let mut ctx = local_ctx();
         let long = nadb_sql::query::waits(sel);
+        let due = self.sql.due.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        ctx.more.due = due;
         if long {
-            ctx.more.pause = patience(self.io.r.get_ref(), self.process.stopper());
+            ctx.more.pause = patience(self.io.r.get_ref(), self.process.stopper(), due);
         }
         let _cpu = long.then(nadb_store::cpu::Share::join);
+        let _due = nadb_store::cpu::due_by(due);
         ctx.more.stop = Some(self.process.stopper());
         let (s, cat) = (self.session(), nadb_sql::catalog::Catalog::default());
         let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)))?;
@@ -2825,6 +2878,11 @@ impl Conn {
         if !self.open_still(due, true) {
             return false;
         }
+        let (due, misplaced) = statement_due(sql, self.set.exec_max);
+        self.sql.due = due;
+        if misplaced {
+            self.warned.add(Level::Warning, 3125, "MAX_EXECUTION_TIME hint is supported by top-level standalone SELECT statements only");
+        }
         if let Some(w) = ["PREPARE", "EXECUTE", "DEALLOCATE", "DROP"].into_iter().find(|w| first == *w) {
             match self.named_stmt(w, sql) {
                 Ok(None) => {}
@@ -3093,6 +3151,7 @@ impl Conn {
                         Change::Cipher(m) => self.set.cipher = m,
                         Change::ConcatMax(n) => self.set.concat_max = if n == nadb_sql::session::CONCAT_MAX { 0 } else { n },
                         Change::Stamp(n) => self.set.stamp = n,
+                        Change::ExecMax(n) => self.set.exec_max = n,
                         Change::Notes(on) => self.set.no_notes = !on,
                         Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
                         Change::Adjusted(name, v) => self.warned.add(Level::Warning, 1292, format!("Truncated incorrect {} value: '{}'", name, v)),
@@ -3486,6 +3545,28 @@ impl nadb_sql::catalog::Reader for Empty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_select_runs_as_long_as_its_hint_or_the_session_says() {
+        assert_eq!(statement_due("SELECT 1", 0), (None, false));
+        assert_eq!(statement_due("  select * FROM t", 300), (Some(300), false));
+        for q in ["WITH x AS (SELECT 1) SELECT * FROM x", "(SELECT 1) UNION SELECT 2", "TABLE t", "SELECT 1 FOR UPDATE"] {
+            assert_eq!(statement_due(q, 300), (Some(300), false), "{}", q);
+        }
+        for q in ["SET @x = (SELECT 1)", "DO (SELECT 1)", "INSERT INTO t SELECT 1", "CREATE TABLE u AS SELECT 1", "UPDATE t SET a = 1"] {
+            assert_eq!(statement_due(q, 300), (None, false), "{}", q);
+        }
+        assert_eq!(statement_due("SELECT /*+ MAX_EXECUTION_TIME(200) */ 1", 0), (Some(200), false));
+        assert_eq!(statement_due("SELECT /*+ BKA(t) max_execution_time ( 50 ) */ 1", 300), (Some(50), false));
+        assert_eq!(statement_due("SELECT /*+ MAX_EXECUTION_TIME(0) */ 1", 300), (None, false));
+        assert_eq!(statement_due("INSERT /*+ MAX_EXECUTION_TIME(200) */ INTO t SELECT 1", 0), (None, true));
+        assert_eq!(statement_due("SELECT * FROM (SELECT /*+ MAX_EXECUTION_TIME(200) */ 1) d", 0), (None, true));
+        assert_eq!(statement_due("SELECT /*+ NO_ICP(t) */ 1", 0), (None, false));
+        // (P306: another hint's name that holds it is not it.)
+        assert_eq!(statement_due("SELECT /*+ NO_MAX_EXECUTION_TIME(1) */ SLEEP(0.03)", 0), (None, false));
+        assert_eq!(statement_due("SELECT /*+ MAX_EXECUTION_TIME_X(1) */ 1", 300), (Some(300), false));
+        assert_eq!(statement_due("SELECT /*+ NO_MAX_EXECUTION_TIME(1) MAX_EXECUTION_TIME(5) */ 1", 0), (Some(5), false));
+    }
 
     #[test]
     fn a_lock_call_that_may_be_skipped_is_refused() {

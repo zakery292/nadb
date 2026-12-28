@@ -1030,7 +1030,11 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             for i in 0..crate::funcs::bits(&n).unwrap_or(0) {
                 // (May it go on?)
                 if i % 64 == 0 {
-                    pause(std::time::Duration::ZERO)?;
+                    // (Out of time it says 0, as MySQL: the next read ends it.)
+                    match pause(std::time::Duration::ZERO) {
+                        Err(e) if e.ends_with("maximum statement execution time exceeded") => break,
+                        r => r?,
+                    }
                 }
                 ev(e, ctx)?;
             }

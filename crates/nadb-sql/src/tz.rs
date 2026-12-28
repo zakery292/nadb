@@ -367,26 +367,27 @@ pub(crate) mod tests {
             assert_eq!(d.q(&format!("SELECT id FROM {} ORDER BY ts", t)), "7, 8, 9, 1, 2, 3, 4, 5, 6", "{}", t);
             assert_eq!(d.q(&format!("SELECT ts AS x, id FROM {} ORDER BY x DESC LIMIT 2, 2", t)), "2026-10-25 01:10:00|4, 2026-10-25 01:30:00|3", "{}", t);
         }
-        // (With an index a time is the first moment that reads so: MySQL has
-        // the same two answers.)
-        for (cond, n, i) in [
-            ("ts = '2026-10-25 01:30:00'", "3, 5", "3"),
-            ("ts >= '2026-10-25 01:20:00' AND ts < '2026-11-01'", "3, 5, 6", "3, 5, 6"),
-            ("ts > '2026-10-25 01:30:00' AND ts < '2027-01-01'", "6", "6"),
-            ("ts <= '2026-10-25 01:30:00' AND ts > '2026-10-01'", "1, 2, 3, 4, 5", "1, 2, 3"),
-            ("ts IN ('2026-10-25 01:10:00', '2026-10-25 01:30:00')", "2, 3, 4, 5", "2, 3"),
-            ("ts >= '2026-03-29 01:30:00' AND ts < '2026-04-01'", "8, 9", "8, 9"),
-            ("ts > '2026-03-29 01:30:00' AND ts < '2026-04-01'", "8, 9", "8, 9"),
-            ("ts < '2026-03-29 01:30:00'", "7", "7"),
-            ("ts > '2026-10-25'", "1, 2, 3, 4, 5, 6", "1, 2, 3, 4, 5, 6"),
+        // What MySQL finds without an index. (By one it takes a time for the
+        // first moment that reads so; nadb has one answer: P302.)
+        for (cond, want) in [
+            ("ts = '2026-10-25 01:30:00'", "3, 5"),
+            ("ts >= '2026-10-25 01:20:00' AND ts < '2026-11-01'", "3, 5, 6"),
+            ("ts > '2026-10-25 01:30:00' AND ts < '2027-01-01'", "6"),
+            ("ts <= '2026-10-25 01:30:00' AND ts > '2026-10-01'", "1, 2, 3, 4, 5"),
+            ("ts IN ('2026-10-25 01:10:00', '2026-10-25 01:30:00')", "2, 3, 4, 5"),
+            ("ts >= '2026-03-29 01:30:00' AND ts < '2026-04-01'", "8, 9"),
+            ("ts > '2026-03-29 01:30:00' AND ts < '2026-04-01'", "8, 9"),
+            ("ts < '2026-03-29 01:30:00'", "7"),
+            ("ts > '2026-10-25'", "1, 2, 3, 4, 5, 6"),
             // (A last digit of 9 at the end of a range.)
-            ("ts <= '2026-10-25 00:59:59' AND ts > '2026-10-01'", "1", "1"),
-            ("ts BETWEEN '2026-03-29 00:59:59' AND '2026-03-29 02:29:59'", "7, 8", "7, 8"),
-            ("DATE(ts) = '2026-10-25'", "1, 2, 3, 4, 5, 6", "1, 2, 3, 4, 5, 6"),
-            ("ts = dt", "1, 2, 3, 4, 5, 6, 7, 8, 9", "1, 2, 3, 4, 5, 6, 7, 8, 9"),
+            ("ts <= '2026-10-25 00:59:59' AND ts > '2026-10-01'", "1"),
+            ("ts BETWEEN '2026-03-29 00:59:59' AND '2026-03-29 02:29:59'", "7, 8"),
+            ("DATE(ts) = '2026-10-25'", "1, 2, 3, 4, 5, 6"),
+            ("ts = dt", "1, 2, 3, 4, 5, 6, 7, 8, 9"),
         ] {
-            assert_eq!(d.q(&format!("SELECT id FROM n WHERE {} ORDER BY id", cond)), n, "{}", cond);
-            assert_eq!(d.q(&format!("SELECT id FROM i WHERE {} ORDER BY id", cond)), i, "{}", cond);
+            for t in ["n", "i", "w"] {
+                assert_eq!(d.q(&format!("SELECT id FROM {} WHERE {} ORDER BY id", t, cond)), want, "{} {}", t, cond);
+            }
         }
         for (cond, want) in [("ts <= '2026-03-29 00:59:59'", "7"), ("ts >= '2026-03-29 02:00:00' AND ts < '2026-04-01'", "8, 9"), ("ts > '2026-03-29 00:59:59' AND ts <= '2026-03-29 02:29:59'", "8")] {
             assert_eq!(d.q(&format!("SELECT id FROM w WHERE {} ORDER BY id", cond)), want, "{}", cond);

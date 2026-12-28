@@ -1205,6 +1205,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
+        "max_execution_time" => Some(Value::UInt(0)),
         "block_encryption_mode" => t(crate::aes::MODES[0]),
         "div_precision_increment" => i(4),
         "port" => i(3306),
@@ -2400,9 +2401,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 // (In a key a TIMESTAMP finds its own moment.)
                 let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
-                // is both; a range goes to the later: P286.)
-                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(other);
-                let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
+                // is both; a range goes to the later: P286, P302.)
+                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
+                let Some(v) = own.or_else(|| val(other, ctx).map(|v| if twice { crate::zone::clock(v) } else { v })) else { continue };
                 let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
@@ -2441,7 +2442,8 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
                 let Some(mut vals) = vals else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && list.iter().any(crate::zone::by_row) {
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    vals = vals.into_iter().map(crate::zone::clock).collect();
                     vals.extend(vals.clone().iter().filter_map(crate::zone::later));
                 }
                 by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
@@ -2456,8 +2458,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if [lo, hi].iter().any(|x| if folded { matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. })) } else { crate::eval::always_exact(x, ctx) }) {
                     continue;
                 }
-                let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
+                let (Some(mut l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    (l, h) = (crate::zone::clock(l), crate::zone::clock(h));
                     h = crate::zone::range_end(&h).unwrap_or(h);
                 }
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
@@ -2603,15 +2606,27 @@ fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound:
     plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
 }
 
-/// An index of fewer entries is read either way in no time.
-const WIDE_FROM: u64 = 20_000;
+/// An index of fewer bytes is read either way in no time (some 20,000
+/// entries on disk, 4,000 in memory).
+const WIDE_FROM: u64 = 300_000;
 
+/// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
-    let start = prefix(t.id, ix.id);
-    let Some(all) = rd.about(&start, &prefix_end(&start)).filter(|&n| n >= WIDE_FROM) else { return false };
+    let all = |id| {
+        let start = prefix(t.id, id);
+        rd.about(&start, &prefix_end(&start))
+    };
+    let Some(index) = all(ix.id).filter(|&n| n >= WIDE_FROM) else { return false };
     let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
-    read * 4 > all
+    // Measured: a row by the index costs as much as some 20 on the way
+    // through the table, at 100 bytes a row as at 1,000 (MySQL turns at 10
+    // to 15 %, its scan has one thread). Larger ones, more than 100 times
+    // their index entry, take their time to read.
+    let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
+    // (A text is folded to be compared: that way through costs more, P307.)
+    let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
+    read * (if texts { 10 } else { 16 } / large).max(2) > index
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3098,8 +3113,8 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 
 /// What a scan does with each stored row before giving it out.
 #[derive(Default)]
-struct Pick<'a> {
-    need: Option<&'a [bool]>,
+struct Pick {
+    need: Option<Vec<bool>>,
     /// zone::unmark; empty but in a named zone.
     seconds: Vec<(usize, usize)>,
     /// By column, ascending.
@@ -3108,15 +3123,15 @@ struct Pick<'a> {
     most: Option<AtomicUsize>,
 }
 
-impl<'a> Pick<'a> {
+impl Pick {
     /// The leading simple ones of `conds` as tests, and how many that is
     /// (they are ANDed in order, so none after an unsimple one: that one may
     /// be an error the row must still raise).
-    fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &'a Sources, ctx: &mut Ctx) -> (Pick<'a>, usize) {
+    fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, ctx: &mut Ctx) -> (Pick, usize) {
         let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.as_deref(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
+        (Pick { need: sources[si].need.clone(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
@@ -3124,14 +3139,14 @@ impl<'a> Pick<'a> {
     }
 
     fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-        let mut row = row_decode_some(b, ncols, self.need)?;
+        let mut row = row_decode_some(b, ncols, self.need.as_deref())?;
         crate::zone::unmark(&self.seconds, &mut row);
         Ok(row)
     }
 
     /// The same into the row that another was read into.
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
-        crate::value::row_decode_into(b, ncols, self.need, row)?;
+        crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
         Ok(())
     }
@@ -3165,12 +3180,16 @@ impl<'a> Pick<'a> {
 
 /// Entries per page of a scan.
 const PAGE: usize = 1000;
+/// And of a long read of an index: the more rows are looked up in one go,
+/// the nearer they are to each other.
+const WIDEST: usize = 32_000;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
 fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
+    let mut ahead = size / 4;
     if lo >= hi {
         return Ok(());
     }
@@ -3178,7 +3197,7 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
     // hours may be below `lo` by its bytes, and rows were left out.)
     loop {
         let (page, more) = rd.scan_page(&lo, &hi, size, back);
-        if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
+        if !visit_page(t, plan.index, &page, pick, rd, &mut ahead, f)? || !more {
             return Ok(());
         }
         let Some((last, _)) = page.last().cloned() else { return Ok(()) };
@@ -3193,31 +3212,59 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
-fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
-    for (k, v) in page {
-        let go = match index {
-            None => match pick.row(v, t.columns.len())? {
+/// `ahead`: how many rows of an index to look up in one go, more each time
+/// (0 at the start of a read): few are for nothing when `f` stops early.
+fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    let Some(i) = index else {
+        for (k, v) in page {
+            let go = match pick.row(v, t.columns.len())? {
                 Some(vals) => f(&k[6..], vals)?,
                 None => {
                     rd.refused(k);
                     true
                 }
-            },
-            Some(i) => {
-                let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
-                let key = row_key(t, &pk);
-                let Some(bytes) = rd.get(&key) else { continue };
-                match pick.row(&bytes, t.columns.len())? {
-                    Some(vals) => f(&pk, vals)?,
-                    None => {
-                        rd.refused(&key);
-                        true
-                    }
-                }
+            };
+            if !go {
+                return Ok(false);
             }
-        };
-        if !go {
-            return Ok(false);
+        }
+        return Ok(true);
+    };
+    let mut left = page;
+    while !left.is_empty() {
+        *ahead = (*ahead * 4).clamp(16, WIDEST);
+        let (now, rest) = left.split_at(left.len().min(*ahead));
+        left = rest;
+        let mut keys = Vec::with_capacity(now.len());
+        for (k, v) in now {
+            let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
+            keys.push((row_key(t, &pk), pk));
+        }
+        // Looked up in the order of the rows, where one is near the last,
+        // and given in the order of the index.
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
+        let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
+        let mut found: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+        if let Some(rows) = rd.get_sorted(&sorted) {
+            for (n, row) in order.into_iter().zip(rows) {
+                found[n] = row;
+            }
+        } else {
+            *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+        }
+        for ((key, pk), row) in keys.iter().zip(found) {
+            let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };
+            let go = match pick.row(&bytes, t.columns.len())? {
+                Some(vals) => f(pk, vals)?,
+                None => {
+                    rd.refused(key);
+                    true
+                }
+            };
+            if !go {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -3229,11 +3276,12 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
+    let mut ahead = 0;
     for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
-            let (page, more) = rd.scan_page(&from, end, PAGE, false);
-            if !visit_page(t, index, &page, pick, rd, f)? {
+            let (page, more) = rd.scan_page(&from, end, PAGE.max(ahead * 4).min(WIDEST), false);
+            if !visit_page(t, index, &page, pick, rd, &mut ahead, f)? {
                 return Ok(());
             }
             match page.last() {
@@ -3629,6 +3677,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
         let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
+        // (Both of two equal hours: no one range.)
+        if only.values().flatten().any(|c| matches!(c, Cond::Eq(v) if v.iter().any(crate::zone::is_later))) {
+            return None;
+        }
         let plan = plan_from(&one, &only)?;
         let of = prefix(t.id, 0);
         let lo = plan.ranges.iter().map(|r| &r.0).min()?.strip_prefix(&of[..])?.to_vec();
@@ -3637,12 +3689,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some((lo, hi))
     });
     let (mut walked, mut refused) = (0, 0);
+    // In a named zone the bytes of two keys do not tell which time is later
+    // (with KEY (ts DESC) groups were left out): the reader knows.
+    let odd = crate::zone::named() && crate::zone::has_stamp(t);
     // The first row (from the back: the last) of a range that passes.
     // `had`: the first of the group, which was read to find it.
     let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
         let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
-        let mut had = Some(had).filter(|h| !back && h.0 >= lo);
-        while lo < hi {
+        let mut had = Some(had).filter(|h| !back && !odd && h.0 >= lo);
+        while odd || lo < hi {
             let rows = match had.take() {
                 Some(h) if h.0 < hi => vec![h.clone()],
                 Some(_) => break,
@@ -3678,8 +3733,8 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         }
         Some(None)
     };
-    for (mut lo, hi) in ranges {
-        while lo < hi {
+    for (mut lo, hi) in ranges.into_iter().filter(|(lo, hi)| lo < hi) {
+        while odd || lo < hi {
             // Avoid a seek per row on high-cardinality keys. Occasionally
             // sample a short page and abandon this plan if groups are tiny.
             let sample = walked % 64 == 32;
@@ -4228,11 +4283,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
-                    let e = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
-                    // (zone::by_row knows it by this.)
-                    if crate::zone::named() { Expr::Func(crate::eval::AS_COLUMN.into(), vec![e]) } else { e }
-                }),
+                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) }),
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -5017,6 +5068,9 @@ impl Reader for Derived<'_> {
     }
     fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
         !derived_key(s) && self.base.parallel(s, e, work)
+    }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        if keys.iter().any(|k| derived_key(k)) { None } else { self.base.get_sorted(keys) }
     }
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }
@@ -7640,7 +7694,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         }
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
-                "autocommit", "group_concat_max_len", "max_error_count", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
+                "autocommit", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else if *n == "sql_notes" { if *global || !s.no_notes { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
