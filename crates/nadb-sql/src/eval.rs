@@ -287,6 +287,7 @@ impl Ctx {
         }
         match &self.div0 {
             Some(f) => f.store(what, std::sync::atomic::Ordering::Relaxed),
+            None if what == 1 && self.more.quiet_division => {}
             None if what == 1 => self.more.warn(1365, "Division by 0"),
             None => self.more.warn(3020, "Invalid argument for logarithm"),
         }

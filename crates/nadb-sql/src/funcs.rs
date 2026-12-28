@@ -29,6 +29,9 @@ pub struct Extra {
     pub concat_max: u64,
     /// When a SELECT must end (max_execution_time).
     pub due: Option<std::time::Instant>,
+    /// sql_mode without ERROR_FOR_DIVISION_BY_ZERO: 1/0 is NULL and says
+    /// nothing (P309).
+    pub quiet_division: bool,
     /// Which statement this is (`next_serial`), for what `eval` remembers;
     /// 0: none, nothing is remembered.
     pub serial: u64,
@@ -74,6 +77,7 @@ impl Extra {
     pub fn session(&mut self, s: &crate::exec::Session) {
         self.cipher = crate::session::cipher(s.modes);
         self.concat_max = s.concat_max;
+        self.quiet_division = s.modes & crate::session::DIVIDE_BY_ZERO != 0;
     }
     pub fn warn(&self, code: u16, text: impl Into<String>) {
         self.kept().warned.add(crate::warn::Level::Warning, code, text);

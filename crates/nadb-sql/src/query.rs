@@ -8864,6 +8864,14 @@ mod tests {
         ] {
             assert_eq!(run_q(sql).0, want, "{}", sql);
         }
+        // (P309) Without ERROR_FOR_DIVISION_BY_ZERO 1/0 is NULL, no warning.
+        let quiet = Session { modes: crate::session::mode_bits("STRICT_TRANS_TABLES"), ..sess() };
+        for sql in ["SELECT 1/0, v/0, v % 0 FROM c", "SELECT id FROM c WHERE v = 1/0", "SELECT id FROM c WHERE v + 0 = 1/0", "SELECT LN(0) IS NULL"] {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let mut ctx = Ctx::new(1_767_225_600_000_000, 7);
+            select(&sel, &cat, &db, &mut ctx, &quiet).unwrap();
+            assert_eq!(ctx.more.warned().n, (sql == "SELECT LN(0) IS NULL") as u64, "{}", sql);
+        }
         // A part that warns says it for each row, as MySQL's select list.
         assert_eq!(run_q("SELECT v + ('4x' + 0) FROM c"), ("9 1 NULL 104".into(), 4));
         assert_eq!(run_q("SELECT v + 1/0 FROM c"), ("NULL NULL NULL NULL".into(), 4));
