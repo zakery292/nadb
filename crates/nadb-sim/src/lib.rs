@@ -649,6 +649,7 @@ impl Sim {
             Message::RecoveryProbe { .. } => ("Probe", String::new()),
             Message::RecoveryResp { .. } => ("ProbeResp", String::new()),
             Message::Snapshot { index, .. } => ("Snapshot", format!(",\"si\":{}", index)),
+            Message::Release { .. } => ("Release", String::new()),
         };
         let r = match recv {
             Some(t) => format!("\"r\":{}", t),

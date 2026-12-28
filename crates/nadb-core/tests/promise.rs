@@ -14,7 +14,7 @@ fn cfg(et: u64) -> Config {
 }
 
 fn heartbeat(n: &mut Node, now: u64, term: u64) -> Vec<Output> {
-    n.step(now, Input::Receive { from: 0, msg: Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0 } })
+    n.step(now, Input::Receive { from: 0, msg: Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: Some(now) } })
 }
 
 fn vote(n: &mut Node, now: u64, term: u64) -> Option<(u64, bool)> {

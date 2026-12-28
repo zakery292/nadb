@@ -88,6 +88,18 @@ pub struct HardState {
     pub voted_for: Option<NodeId>,
 }
 
+/// A successful AppendResp of a node that knows the read lease carries
+/// in `rejected`: bit 63 (no older version writes anything there on
+/// success: always 0), feature bits 48..63 (FEATURE_*), and in the low 48
+/// bits its promise in µs. Later features add bits, not fields.
+pub const MARK: u64 = 1 << 63;
+pub const FEATURE_LEASE: u64 = 1 << 48;
+pub const PROMISE_BITS: u64 = (1 << 48) - 1;
+
+pub fn mark(promise: Micros) -> u64 {
+    MARK | FEATURE_LEASE | promise.min(PROMISE_BITS)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     RequestVote { term: Term, last_index: Index, last_term: Term },
@@ -104,6 +116,9 @@ pub enum Message {
         /// Entries up to here are on disk on a majority (incl. a data node):
         /// they can never be rolled back, so a follower may compact them.
         durable: Index,
+        /// When the Peacekeeper sent it (its own clock, µs), to be echoed
+        /// (doc nadb/read-lease). On the wire only to a node proven new.
+        sent: Option<Micros>,
     },
     /// The entries a follower needs were compacted away on the Peacekeeper:
     /// take its state at `index` instead (a data node fetches it; a witness,
@@ -118,9 +133,17 @@ pub enum Message {
         /// Last matching index that is on disk.
         flushed: Index,
         /// On failure: the `prev_index` of the Append that was refused, so the
-        /// Peacekeeper can ignore stale or duplicated refusals.
+        /// Peacekeeper can ignore stale or duplicated refusals. On success:
+        /// 0 from nodes before the read lease (no version reads it then), or
+        /// `MARK | features | promise` (see `mark`).
         rejected: Index,
+        /// The `sent` of the newest Append of this term taken from the
+        /// Peacekeeper; only to an Append that carried one.
+        echo: Option<Micros>,
     },
+    /// The Peacekeeper of `term` gives up its lease and frees the voters
+    /// from their promise to it (a clean stop). Only to nodes proven new.
+    Release { term: Term },
     /// "Would you vote for me in `term`?" — asked before a real election and
     /// changes no one's term (Raft thesis §9.6). Refused by anyone who heard a
     /// live Peacekeeper within the election timeout, so a node coming back
@@ -139,6 +162,7 @@ impl Message {
             | Message::Vote { term, .. }
             | Message::Append { term, .. }
             | Message::AppendResp { term, .. }
+            | Message::Release { term, .. }
             | Message::Snapshot { term, .. }
             | Message::PreVote { term, .. }
             | Message::PreVoteResp { term, .. }

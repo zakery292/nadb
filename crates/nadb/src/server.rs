@@ -228,6 +228,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Outbound peer threads.
     let keep = Arc::new(Keepalive {
         heard: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, AtomicU64::new(0))).collect(),
+        proven_new: opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, std::sync::atomic::AtomicBool::new(false))).collect(),
         voters: opts.cluster.len(),
         ..Keepalive::default()
     });
@@ -1938,7 +1939,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Message::Append { term, entries, .. } if entries.is_empty() => *term,
                             _ => 0,
                         };
-                        let _ = tx.try_send((Instant::now(), encode_message(&msg), hb)); // full or down: drop, the protocol retries
+                        // (To a peer not proven new: nothing it would refuse.)
+                        let msg = match keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire)) {
+                            true => Some(msg),
+                            false => crate::codec::for_old(msg),
+                        };
+                        if let Some(msg) = msg {
+                            let _ = tx.try_send((Instant::now(), encode_message(&msg), hb)); // full or down: drop, the protocol retries
+                        }
                     }
                 }
                 Output::SaveHardState(h) => {
@@ -2258,6 +2266,10 @@ struct Keepalive {
     /// keep its followers from electing while its loop is too busy to run
     /// the quorum check (review of f1afac6).
     heard: BTreeMap<NodeId, AtomicU64>,
+    /// Peers proven to know the read lease's fields, by what came over
+    /// their present link to us (doc nadb/read-lease, "Wire and old
+    /// nodes"): until then they are sent nothing older nodes refuse.
+    proven_new: BTreeMap<NodeId, std::sync::atomic::AtomicBool>,
     voters: usize,
 }
 
@@ -2526,6 +2538,20 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
         if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
             return;
         }
+        // What this link proves of the peer's version ends with it.
+        struct Unproven<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+        impl Drop for Unproven<'_> {
+            fn drop(&mut self) {
+                if let Some(n) = self.0 {
+                    n.store(false, Ordering::Release);
+                }
+            }
+        }
+        let new = keep.proven_new.get(&from);
+        if let Some(n) = new {
+            n.store(false, Ordering::Release);
+        }
+        let _unproven = Unproven(new);
         loop {
             let frame = match read_frame(&mut r) {
                 Ok(f) => f,
@@ -2547,6 +2573,14 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                         m => m.term(),
                     };
                     keep.heard_term.fetch_max(real, Ordering::Relaxed);
+                    let shows = match &msg {
+                        Message::AppendResp { success: true, rejected, .. } => Some(rejected & nadb_core::MARK != 0),
+                        Message::Append { sent: Some(_), .. } | Message::Release { .. } => Some(true),
+                        _ => None,
+                    };
+                    if let (Some(is_new), Some(n)) = (shows, new) {
+                        n.store(is_new, Ordering::Release);
+                    }
                     if let Some(at) = keep.heard.get(&from) {
                         at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }

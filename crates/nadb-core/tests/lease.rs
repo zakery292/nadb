@@ -1,0 +1,135 @@
+//! The read lease (doc nadb/read-lease, P428): a Peacekeeper may read on
+//! its own only while a majority is bound to it by echoed promises.
+
+use nadb_core::{mark, Config, Input, Message, Node, NodeKind, Output, ReadProof, Role};
+
+const ET: u64 = 300_000;
+
+fn cfg() -> Config {
+    Config { election_timeout: ET, heartbeat: ET / 5, ..Config::default() }
+}
+
+fn members() -> Vec<(u32, NodeKind)> {
+    vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Witness)]
+}
+
+/// Flushes as the driver would, and gives the outputs back.
+fn drive(n: &mut Node, now: u64, input: Input) -> Vec<Output> {
+    let mut outs = n.step(now, input);
+    let mut i = 0;
+    while i < outs.len() {
+        if let Output::Flush { seq } = outs[i] {
+            let more = n.step(now, Input::FlushDone { seq });
+            outs.extend(more);
+        }
+        i += 1;
+    }
+    outs
+}
+
+/// Node 0 elected by node 1, at about `ET * 2`.
+fn leader() -> (Node, u64) {
+    let mut n = Node::new(0, members(), cfg(), 0, 7);
+    let mut now = 0;
+    while n.role() != Role::Leader {
+        now += 10_000;
+        assert!(now < 10 * ET, "no election");
+        let mut outs = drive(&mut n, now, Input::Tick);
+        while let Some(o) = outs.pop() {
+            if let Output::Send { to: 1, msg } = o {
+                let answer = match msg {
+                    Message::PreVote { term, .. } => Message::PreVoteResp { term, granted: true, current: term - 1 },
+                    Message::RequestVote { term, .. } => Message::Vote { term, granted: true },
+                    _ => continue,
+                };
+                outs.extend(drive(&mut n, now, Input::Receive { from: 1, msg: answer }));
+            }
+        }
+    }
+    (n, now)
+}
+
+/// A successful answer of `from` to an Append sent at `sent`.
+fn answer(n: &mut Node, now: u64, from: u32, marked: bool, sent: Option<u64>) -> Vec<Output> {
+    let (term, last) = (n.term(), n.last_index());
+    let rejected = if marked { mark(ET) } else { 0 };
+    drive(n, now, Input::Receive { from, msg: Message::AppendResp { term, success: true, received: last, flushed: last, rejected, echo: sent } })
+}
+
+#[test]
+fn no_lease_without_an_echo_and_none_after_it_runs_out() {
+    let (mut n, t) = leader();
+    assert_eq!(n.read_proof(t), ReadProof::Round, "nobody echoed yet: closed");
+    // Marked, but its Append carried no `sent` (an unproven link): nothing.
+    answer(&mut n, t + 1_000, 1, true, None);
+    assert_eq!(n.read_proof(t + 1_000), ReadProof::Round);
+    // Echo of an Append sent at t: bound until t + ET/2.
+    answer(&mut n, t + 2_000, 2, true, Some(t));
+    assert_eq!(n.read_proof(t + 2_000), ReadProof::Lease { until: t + ET / 2 });
+    assert_eq!(n.read_proof(t + ET / 2 - 1), ReadProof::Lease { until: t + ET / 2 });
+    assert_eq!(n.read_proof(t + ET / 2), ReadProof::Round, "the lease is over at its end");
+}
+
+#[test]
+fn no_lease_before_its_own_entry_is_committed() {
+    let (mut n, t) = leader();
+    // An echo, but the answer says nothing is on that voter yet.
+    let term = n.term();
+    drive(&mut n, t + 1_000, Input::Receive { from: 2, msg: Message::AppendResp { term, success: true, received: 0, flushed: 0, rejected: mark(ET), echo: Some(t) } });
+    assert!(n.commit_index() < n.last_index());
+    assert_eq!(n.read_proof(t + 1_000), ReadProof::Round);
+}
+
+#[test]
+fn only_proven_old_voters_read_as_before_and_silence_never_does() {
+    let (mut n, t) = leader();
+    // One answered without the mark, the other is silent: closed.
+    answer(&mut n, t + 1_000, 1, false, None);
+    assert_eq!(n.read_proof(t + 1_000), ReadProof::Round);
+    // Both proven old: no lease can exist, reads are as before.
+    answer(&mut n, t + 2_000, 2, false, None);
+    assert_eq!(n.read_proof(t + 2_000), ReadProof::AsBefore);
+    // One of them answers marked after all (upgraded): it echoes, a lease.
+    answer(&mut n, t + 3_000, 2, true, Some(t + 2_500));
+    assert_eq!(n.read_proof(t + 3_000), ReadProof::Lease { until: t + 2_500 + ET / 2 });
+}
+
+#[test]
+fn a_round_is_confirmed_by_a_majority_echo_since_it_began() {
+    let (mut n, t) = leader();
+    let since = t + 10_000;
+    let sent: Vec<u64> = n.round(since).into_iter().filter_map(|o| match o {
+        Output::Send { msg: Message::Append { sent, .. }, .. } => sent,
+        _ => None,
+    }).collect();
+    assert_eq!(sent, vec![since, since], "one heartbeat to each, sent now");
+    assert!(!n.confirmed(since));
+    answer(&mut n, since + 500, 1, true, Some(since - 1));
+    assert!(!n.confirmed(since), "an echo of an older Append does not count");
+    answer(&mut n, since + 600, 2, true, Some(since));
+    assert!(n.confirmed(since));
+}
+
+#[test]
+fn resign_frees_the_voters_and_a_late_release_does_nothing() {
+    let (mut n, t) = leader();
+    let outs = n.resign(t + 1_000);
+    assert_eq!(n.role(), Role::Follower);
+    let releases: Vec<u32> = outs.iter().filter_map(|o| match o {
+        Output::Send { to, msg: Message::Release { .. } } => Some(*to),
+        _ => None,
+    }).collect();
+    assert_eq!(releases, vec![1, 2]);
+
+    // A voter promised to 0 of term 1 is free on its Release at once.
+    let mut v = Node::new(2, members(), cfg(), 0, 9);
+    let hb = |term| Message::Append { term, prev_index: 0, prev_term: 0, entries: vec![], commit: 0, leader_last: 0, durable: 0, sent: Some(ET) };
+    drive(&mut v, ET + 1_000, Input::Receive { from: 0, msg: hb(1) });
+    let pre = |v: &mut Node, now| drive(v, now, Input::Receive { from: 1, msg: Message::PreVote { term: 2, last_index: 9, last_term: 9 } }).into_iter().any(|o| matches!(o, Output::Send { msg: Message::PreVoteResp { granted: true, .. }, .. }));
+    assert!(!pre(&mut v, ET + 2_000), "promised");
+    // A Release of another term does nothing.
+    drive(&mut v, ET + 3_000, Input::Receive { from: 0, msg: Message::Release { term: 0 } });
+    assert!(!pre(&mut v, ET + 4_000));
+    drive(&mut v, ET + 5_000, Input::Receive { from: 0, msg: Message::Release { term: 1 } });
+    assert!(pre(&mut v, ET + 6_000), "freed by its Peacekeeper's Release");
+}
