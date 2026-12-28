@@ -1652,11 +1652,35 @@ impl<'a> Parser<'a> {
                 } else {
                     return Ok(None); // SET VISIBLE / INVISIBLE: not yet
                 }
+            } else if self.eat_kw("ALGORITHM") {
+                self.eat_sym("=");
+                let w = self.ident()?;
+                AlterAction::Hint((!["DEFAULT", "INSTANT", "INPLACE", "COPY"].iter().any(|k| w.eq_ignore_ascii_case(k))).then(|| format!("Unknown ALGORITHM '{}'", w)))
+            } else if self.eat_kw("LOCK") {
+                self.eat_sym("=");
+                let w = self.ident()?;
+                AlterAction::Hint((!["DEFAULT", "NONE", "SHARED", "EXCLUSIVE"].iter().any(|k| w.eq_ignore_ascii_case(k))).then(|| format!("Unknown LOCK type '{}'", w)))
+            } else if self.eat_kw("FORCE") {
+                AlterAction::Hint(None)
+            } else if self.is_kw("CONVERT") && self.is_kw_at(1, "TO") {
+                self.bump();
+                self.bump();
+                if self.eat_kw("CHARACTER") {
+                    self.expect_kw("SET")?;
+                } else {
+                    self.expect_kw("CHARSET")?;
+                }
+                let charset = self.ident()?;
+                let collate = if self.eat_kw("COLLATE") { Some(self.ident()?) } else { None };
+                AlterAction::Convert { charset, collate }
+            } else if let Some((k, v)) = self.alter_option()? {
+                AlterAction::TableOption(k, v)
             } else {
                 return Ok(None);
             };
             actions.push(a);
-            if !self.eat_sym(",") {
+            // (Table options may follow one another without a comma.)
+            if !self.eat_sym(",") && !self.option_next() {
                 break;
             }
         }
@@ -1664,6 +1688,42 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         Ok(Some(AlterTable { name, index_stmt: false, actions }))
+    }
+
+    /// Does a table option start here (ALTER TABLE t ENGINE=... COMMENT=...)?
+    fn option_next(&self) -> bool {
+        const KEYS: &[&str] = &["ENGINE", "COMMENT", "AUTO_INCREMENT", "ROW_FORMAT", "CHARSET", "CHARACTER", "COLLATE", "DEFAULT", "STATS_PERSISTENT", "STATS_AUTO_RECALC", "STATS_SAMPLE_PAGES", "KEY_BLOCK_SIZE", "PACK_KEYS", "CHECKSUM", "DELAY_KEY_WRITE", "AVG_ROW_LENGTH", "MAX_ROWS", "MIN_ROWS", "COMPRESSION", "ENCRYPTION", "ALGORITHM", "LOCK", "FORCE"];
+        KEYS.iter().any(|k| self.is_kw(k)) && !(self.is_kw("CHARACTER") && !self.is_kw_at(1, "SET"))
+    }
+
+    /// One table option of an ALTER TABLE, its key as CREATE TABLE keeps it
+    /// (DEFAULT CHARSET, COLLATE, ...); None: not one.
+    fn alter_option(&mut self) -> R<Option<(String, OptVal)>> {
+        if !self.option_next() || self.is_kw("ALGORITHM") || self.is_kw("LOCK") || self.is_kw("FORCE") {
+            return Ok(None);
+        }
+        let mut key = self.ident()?.to_ascii_uppercase();
+        if key == "DEFAULT" {
+            key = self.ident()?.to_ascii_uppercase();
+        }
+        if key == "CHARACTER" {
+            self.expect_kw("SET")?;
+            key = "CHARSET".into();
+        }
+        let key = match key.as_str() {
+            "CHARSET" => "DEFAULT CHARSET".to_string(),
+            _ => key,
+        };
+        self.eat_sym("=");
+        let val = match self.bump() {
+            Tok::Str(s) => OptVal::Str(s),
+            Tok::Word(w) | Tok::Quoted(w) | Tok::Num(w) => OptVal::Word(w),
+            _ => {
+                self.p -= 1;
+                return self.err("expected a table option value");
+            }
+        };
+        Ok(Some((key, val)))
     }
 
     /// CREATE [UNIQUE] INDEX n ON t (...) and DROP INDEX n ON t, as the ALTER

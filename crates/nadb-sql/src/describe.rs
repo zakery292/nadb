@@ -349,7 +349,8 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
     }
     let cs = charset_of(&table);
     let mut o = format!("CREATE TABLE {} (\n  {}\n) ENGINE=InnoDB", name(short), lines.join(",\n  "));
-    if let Some(n) = t.auto_increment_start.filter(|n| *n > 1) {
+    // (Only of a table with an AUTO_INCREMENT column, as MySQL.)
+    if let Some(n) = t.auto_increment_start.filter(|n| *n > 1 && t.auto_inc_column().is_some()) {
         o.push_str(&format!(" AUTO_INCREMENT={}", n));
     }
     o.push_str(&format!(" DEFAULT CHARSET={}", cs));

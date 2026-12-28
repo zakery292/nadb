@@ -380,6 +380,72 @@ impl Work {
         s
     }
 
+    /// The table options, as CREATE TABLE parses them.
+    fn option_list(&self) -> Vec<(String, OptVal)> {
+        match crate::parse_script(&format!("CREATE TABLE x (a INT) {}", self.options)).ok().and_then(|v| v.into_iter().next()).map(|p| p.stmt) {
+            Some(Stmt::CreateTable(ct)) => ct.options,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Set (Some) or remove (None) an option, every spelling of its key.
+    fn set_option(&mut self, key: &str, v: Option<OptVal>) {
+        let same = |k: &str| {
+            let k = k.strip_prefix("DEFAULT ").unwrap_or(k);
+            let key = key.strip_prefix("DEFAULT ").unwrap_or(key);
+            k.eq_ignore_ascii_case(key) || (k.eq_ignore_ascii_case("CHARACTER SET") && key.eq_ignore_ascii_case("CHARSET"))
+        };
+        let mut list: Vec<(String, OptVal)> = self.option_list().into_iter().filter(|(k, _)| !same(k)).collect();
+        if let Some(v) = v {
+            list.push((key.to_string(), v));
+        }
+        self.options = list
+            .iter()
+            .map(|(k, v)| match v {
+                OptVal::Str(s) => format!("{}={}", k, qs(s)),
+                OptVal::Word(w) => format!("{}={}", k, w),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    /// The table's default character set and collation.
+    fn texts_default(&self) -> (String, String) {
+        let list = self.option_list();
+        let get = |n: &str| list.iter().find(|(k, _)| k.strip_prefix("DEFAULT ").unwrap_or(k).eq_ignore_ascii_case(n)).map(|(_, v)| opt_text(v).to_ascii_lowercase());
+        let charset = get("CHARSET").or_else(|| get("CHARACTER SET"));
+        let collate = get("COLLATE");
+        match (charset, collate) {
+            (_, Some(c)) => (charset_of(&c), c),
+            (Some(cs), None) => {
+                let c = default_collation(&cs);
+                (cs, c)
+            }
+            (None, None) => ("utf8mb4".into(), default_collation("utf8mb4")),
+        }
+    }
+
+    fn set_texts_default(&mut self, charset: &str, collate: &str) {
+        self.set_option("COLLATE", None);
+        self.set_option("DEFAULT CHARSET", Some(OptVal::Word(charset.into())));
+        if *collate != default_collation(charset) {
+            self.set_option("COLLATE", Some(OptVal::Word(collate.into())));
+        }
+    }
+
+    /// Every text column that takes the table's default gets it written out.
+    fn pin_texts(&mut self) {
+        let (charset, collate) = self.texts_default();
+        for c in self.cols.iter_mut() {
+            let Some(col) = column_ast(&c.name, &c.src) else { continue };
+            if !is_text(&col.ty.base) || col.charset.is_some() || col.collate.is_some() {
+                continue;
+            }
+            let at = type_end(&c.src);
+            c.src = format!("{} CHARACTER SET {} COLLATE {}{}", &c.src[..at], charset, collate, &c.src[at..]);
+        }
+    }
+
     fn place(&mut self, c: WCol, at: Option<usize>, place: &Place) -> Result<(), String> {
         let i = match place {
             Place::First => 0,
@@ -505,6 +571,55 @@ impl Work {
             AlterAction::Default { column, value } => {
                 let i = self.col(column).ok_or_else(|| format!("Unknown column '{}' in '{}'", column, self.short))?;
                 self.cols[i].src = set_default(&self.cols[i].src, value.as_deref())?;
+            }
+            AlterAction::Hint(None) => {}
+            AlterAction::Hint(Some(e)) => return Err(e.clone()),
+            AlterAction::TableOption(k, v) => {
+                // A new default for the table's texts: the columns there are
+                // keep theirs, now written out (as MySQL).
+                if k == "DEFAULT CHARSET" || k == "COLLATE" {
+                    self.pin_texts();
+                    let (charset, collate) = match k.as_str() {
+                        "COLLATE" => (charset_of(opt_text(v)), opt_text(v).to_ascii_lowercase()),
+                        _ => (opt_text(v).to_ascii_lowercase(), default_collation(opt_text(v))),
+                    };
+                    self.set_texts_default(&charset, &collate);
+                } else {
+                    self.set_option(k, Some(v.clone()));
+                }
+            }
+            AlterAction::Convert { charset, collate } => {
+                let charset = if charset.eq_ignore_ascii_case("DEFAULT") { "utf8mb4".to_string() } else { charset.to_ascii_lowercase() };
+                let collate = collate.as_deref().map(str::to_ascii_lowercase).unwrap_or_else(|| default_collation(&charset));
+                if !collate.starts_with(&format!("{}_", charset)) && !(charset == "binary" && collate == "binary") {
+                    return Err(format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", collate, charset));
+                }
+                let (table_cs, _) = self.texts_default();
+                let new_len = charset_bytes(&charset);
+                for c in self.cols.iter_mut() {
+                    let Some(col) = column_ast(&c.name, &c.src) else { continue };
+                    if !is_text(&col.ty.base) {
+                        continue;
+                    }
+                    let old_cs = col.charset.clone().or_else(|| col.collate.as_deref().map(charset_of)).unwrap_or_else(|| table_cs.clone());
+                    let mut src = strip_charsets(&c.src);
+                    // A TEXT whose characters would no longer fit grows, as
+                    // MySQL (latin1 TEXT into utf8mb4: MEDIUMTEXT).
+                    let (old_len, cap) = (charset_bytes(&old_cs), match col.ty.base {
+                        Base::TinyText => Some(255u64),
+                        Base::Text => Some(65_535),
+                        Base::MediumText => Some(16_777_215),
+                        _ => None,
+                    });
+                    if let Some(cap) = cap.filter(|_| new_len > old_len) {
+                        let need = cap / old_len * new_len;
+                        let to = [(255u64, "TINYTEXT"), (65_535, "TEXT"), (16_777_215, "MEDIUMTEXT"), (u64::MAX, "LONGTEXT")].into_iter().find(|(c, _)| *c >= need).map(|(_, n)| n).unwrap_or("LONGTEXT");
+                        let word = src.split(|ch: char| !ch.is_ascii_alphanumeric()).next().unwrap_or("").len();
+                        src = format!("{}{}", to, &src[word..]);
+                    }
+                    c.src = src;
+                }
+                self.set_texts_default(&charset, &collate);
             }
             AlterAction::RenameTable(_) => return Err("RENAME with other changes in one ALTER TABLE is not supported yet: rename in its own statement".into()),
             AlterAction::RenameColumn { from, to } => {
@@ -698,7 +813,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
     // Only defaults change: the rows stay as they are (as MySQL, which
     // changes no row either), so a table of any size takes it at once.
-    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. })) {
+    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::TableOption(..))) {
         // A value the column cannot hold is refused now, not at the next
         // INSERT (MySQL's 1067).
         for act in &a.actions {
@@ -710,6 +825,16 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
+        // AUTO_INCREMENT=n: the next id is n, or past the ids used (MySQL).
+        for act in &a.actions {
+            let AlterAction::TableOption(k, val) = act else { continue };
+            if k != "AUTO_INCREMENT" {
+                continue;
+            }
+            let n: u64 = opt_text(val).parse().map_err(|_| format!("Incorrect value for AUTO_INCREMENT: '{}'", opt_text(val)))?;
+            let used = rd.get(&catalog_autoinc_key(old.id)).and_then(|b| b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))).unwrap_or(0);
+            batch.put(catalog_autoinc_key(old.id), n.saturating_sub(1).max(used).to_le_bytes().to_vec());
+        }
         return Ok((batch, Outcome::default()));
     }
     // Only checks change: the rows are asked those now enforced and stay as
@@ -1234,6 +1359,118 @@ pub fn refuse_while_copying(batch: &Batch, rd: &dyn Reader) -> Result<(), String
         }
     }
     Ok(())
+}
+
+fn opt_text(v: &OptVal) -> &str {
+    match v {
+        OptVal::Str(s) | OptVal::Word(s) => s,
+    }
+}
+
+fn charset_of(collation: &str) -> String {
+    collation.split('_').next().unwrap_or(collation).to_ascii_lowercase()
+}
+
+/// The most bytes a character takes in a character set.
+fn charset_bytes(cs: &str) -> u64 {
+    match cs.to_ascii_lowercase().as_str() {
+        "utf8mb4" | "utf16" | "utf16le" | "utf32" | "gb18030" => 4,
+        "utf8" | "utf8mb3" | "ujis" | "eucjpms" => 3,
+        "ucs2" | "big5" | "gbk" | "gb2312" | "sjis" | "cp932" | "euckr" => 2,
+        _ => 1,
+    }
+}
+
+fn is_text(b: &Base) -> bool {
+    matches!(b, Base::Char | Base::Varchar | Base::TinyText | Base::Text | Base::MediumText | Base::LongText | Base::Enum | Base::Set)
+}
+
+/// A column of the table being altered, parsed from its text.
+fn column_ast(name: &str, src: &str) -> Option<Column> {
+    match crate::parse_script(&format!("CREATE TABLE x ({} {})", qi(name), src)).ok()?.into_iter().next()?.stmt {
+        Stmt::CreateTable(mut ct) if ct.columns.len() == 1 => ct.columns.pop(),
+        _ => None,
+    }
+}
+
+/// Where a column's type ends in its text: the name, then its (...).
+fn type_end(src: &str) -> usize {
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    let mut j = i;
+    while j < b.len() && b[j] == b' ' {
+        j += 1;
+    }
+    if j < b.len() && b[j] == b'(' {
+        let (mut depth, mut quote) = (0, None::<u8>);
+        while j < b.len() {
+            match (quote, b[j]) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'\'' | b'"') => quote = Some(b[j]),
+                (None, b'(') => depth += 1,
+                (None, b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    i
+}
+
+/// A column's text without its CHARACTER SET / CHARSET / COLLATE clauses
+/// (outside quotes and brackets: a generated column's COLLATE stays).
+fn strip_charsets(src: &str) -> String {
+    let (b, mut out, mut i) = (src.as_bytes(), Vec::<u8>::new(), 0);
+    let (mut depth, mut quote) = (0i32, None::<u8>);
+    let word_at = |i: usize, w: &str| -> Option<usize> {
+        let end = i + w.len();
+        (end <= b.len() && b[i..end].eq_ignore_ascii_case(w.as_bytes()) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && b.get(end).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')).then_some(end)
+    };
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'\'' || c == b'"' || c == b'`' {
+            quote = Some(c);
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+        } else if depth == 0 {
+            let head = word_at(i, "CHARACTER").and_then(|e| {
+                let e2 = e + src[e..].len() - src[e..].trim_start().len();
+                word_at(e2, "SET")
+            }).or_else(|| word_at(i, "CHARSET")).or_else(|| word_at(i, "COLLATE"));
+            if let Some(mut e) = head {
+                e += src[e..].len() - src[e..].trim_start().len();
+                if b.get(e) == Some(&b'=') {
+                    e += 1;
+                    e += src[e..].len() - src[e..].trim_start().len();
+                }
+                let rest = &src[e..];
+                let n = if rest.starts_with('`') { rest[1..].find('`').map_or(rest.len(), |x| x + 2) } else { rest.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(rest.len()) };
+                i = e + n;
+                while out.ends_with(b" ") && b.get(i) == Some(&b' ') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string()).trim_end().to_string()
 }
 
 fn show(vals: &[Value]) -> String {

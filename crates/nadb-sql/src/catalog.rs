@@ -122,6 +122,8 @@ pub(crate) fn default_collation(charset: &str) -> String {
         "utf8" | "utf8mb3" => "utf8mb3_general_ci".into(),
         "binary" => "binary".into(),
         "ascii" => "ascii_general_ci".into(),
+        // (MySQL's default for latin1.)
+        "latin1" => "latin1_swedish_ci".into(),
         other => format!("{}_general_ci", other),
     }
 }

@@ -2332,4 +2332,52 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         run(&db, "INSERT INTO cnk VALUES (1), (1)").unwrap();
         assert_eq!(r("SELECT * FROM cnk"), vec!["1", "1"]);
     }
+
+    /// M5.3: ALTER TABLE's ALGORITHM= / LOCK= / FORCE, table options and
+    /// CONVERT TO CHARACTER SET, as MySQL 8.0.45.
+    #[test]
+    fn alter_options_and_convert() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        let ddl = |t: &str| {
+            let cat = Catalog::load(&db).unwrap();
+            crate::describe::create_table(&cat, cat.get(&format!("app.{}", t)).unwrap())
+        };
+        run(&db, "CREATE TABLE o (id INT PRIMARY KEY, v VARCHAR(5)) COMMENT='hi'").unwrap();
+        run(&db, "INSERT INTO o VALUES (1, 'a')").unwrap();
+        run(&db, "ALTER TABLE o ADD COLUMN x INT, ALGORITHM=INPLACE, LOCK=NONE").unwrap();
+        run(&db, "ALTER TABLE o ALGORITHM=INSTANT, ADD COLUMN y INT").unwrap();
+        run(&db, "ALTER TABLE o FORCE").unwrap();
+        assert_eq!(run(&db, "ALTER TABLE o ALGORITHM=FAST").unwrap_err(), "Unknown ALGORITHM 'FAST'");
+        assert_eq!(run(&db, "ALTER TABLE o LOCK=ALL").unwrap_err(), "Unknown LOCK type 'ALL'");
+        run(&db, "ALTER TABLE o ENGINE=InnoDB COMMENT='new' ROW_FORMAT=DYNAMIC").unwrap();
+        assert_eq!(r("SELECT * FROM o"), vec!["1,a,NULL,NULL"]);
+        assert!(ddl("o").ends_with("COMMENT='new'") && !ddl("o").contains("AUTO_INCREMENT="), "{}", ddl("o"));
+        // AUTO_INCREMENT=n: the next id is n, never one already used.
+        run(&db, "CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO ai (v) VALUES (1), (2)").unwrap();
+        run(&db, "ALTER TABLE ai AUTO_INCREMENT=100").unwrap();
+        run(&db, "INSERT INTO ai (v) VALUES (3)").unwrap();
+        run(&db, "ALTER TABLE ai AUTO_INCREMENT=5").unwrap();
+        run(&db, "INSERT INTO ai (v) VALUES (4)").unwrap();
+        assert_eq!(r("SELECT id FROM ai ORDER BY id"), vec!["1", "2", "100", "101"]);
+        // A new default: columns there are keep theirs.
+        run(&db, "CREATE TABLE cv (id INT PRIMARY KEY, v VARCHAR(5), t TEXT) DEFAULT CHARSET=latin1").unwrap();
+        run(&db, "INSERT INTO cv VALUES (1, 'é', 'X')").unwrap();
+        run(&db, "ALTER TABLE cv DEFAULT CHARACTER SET utf8mb4").unwrap();
+        assert!(ddl("cv").contains("`v` varchar(5) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL") && ddl("cv").contains("DEFAULT CHARSET=utf8mb4"), "{}", ddl("cv"));
+        // CONVERT TO: every text column, TEXT grown where characters widen.
+        run(&db, "ALTER TABLE cv CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").unwrap();
+        let d = ddl("cv");
+        assert!(d.contains("`v` varchar(5) COLLATE utf8mb4_bin DEFAULT NULL") && d.contains("`t` mediumtext COLLATE utf8mb4_bin") && d.contains("COLLATE=utf8mb4_bin"), "{}", d);
+        assert_eq!(r("SELECT id FROM cv WHERE v = 'É'"), Vec::<String>::new(), "now binary");
+        assert_eq!(r("SELECT id FROM cv WHERE v = 'é' AND t = 'X'"), vec!["1"]);
+        run(&db, "ALTER TABLE cv CONVERT TO CHARACTER SET utf8mb4").unwrap();
+        assert_eq!(r("SELECT id FROM cv WHERE v = 'É'"), vec!["1"], "folded again");
+        assert!(run(&db, "ALTER TABLE cv CONVERT TO CHARACTER SET utf8mb4 COLLATE latin1_bin").unwrap_err().contains("is not valid for CHARACTER SET"));
+        // A default with an accent, a generated column's COLLATE stay as they are.
+        run(&db, "CREATE TABLE g (id INT PRIMARY KEY, a VARCHAR(5) DEFAULT 'é' CHARACTER SET latin1, b VARCHAR(9) AS (CONCAT(a, 'x') COLLATE utf8mb4_bin))").unwrap();
+        run(&db, "ALTER TABLE g CONVERT TO CHARACTER SET utf8mb4").unwrap();
+        assert!(ddl("g").contains("DEFAULT 'é'") && ddl("g").contains("COLLATE utf8mb4_bin"), "{}", ddl("g"));
+    }
 }
