@@ -1536,8 +1536,9 @@ impl Store {
         }
         let horizon = self.may_forget();
         self.compacting = true;
-        // (Not the bottom: a delete hides what is below.)
-        self.pending.push(Job::Compact { gen: self.gen, inputs: self.l0.clone(), target: 0, horizon, bottom: false, ids: self.next_file.clone(), table_size: self.opts.table_size });
+        // Not the bottom: a delete hides what is below. One table whatever
+        // its size: made in pieces, they would be merged again every second.
+        self.pending.push(Job::Compact { gen: self.gen, inputs: self.l0.clone(), target: 0, horizon, bottom: false, ids: self.next_file.clone(), table_size: u64::MAX });
     }
 
     /// Jobs to run in the background; hand each result to `finish`.
@@ -1941,7 +1942,7 @@ mod gap_tests {
     fn quiet_moments_leave_one_place_to_look_in() {
         let dir = std::env::temp_dir().join(format!("nadb-tidy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut st = Store::open(&dir, Options { mem_limit: 1 << 12, history: 0, ..Default::default() }).unwrap();
+        let mut st = Store::open(&dir, Options { mem_limit: 1 << 12, history: 0, table_size: 1, ..Default::default() }).unwrap();
         let rows = |st: &Store| st.view(st.applied()).ok().unwrap().scan(b"a", b"z", 1000);
         let mut ver = 0;
         let mut round = |st: &mut Store, del: bool| {
@@ -1970,6 +1971,9 @@ mod gap_tests {
         st.tidy();
         st.run_jobs_now().unwrap();
         assert_eq!(st.l0.len(), 1);
+        assert!(st.l0[0].size > 1, "larger than a table of a level");
+        (0..9).for_each(|_| st.tidy());
+        assert!(st.pending.is_empty(), "and that was it");
         assert_eq!(st.levels[0].iter().map(|t| t.id).collect::<Vec<_>>(), at, "level 1 as it was");
         assert_eq!(rows(&st), before);
         drop(st);
