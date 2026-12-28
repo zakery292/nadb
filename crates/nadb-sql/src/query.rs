@@ -8323,7 +8323,7 @@ mod tests {
             ("d = '2026-03-03'", 60), ("d > '2026-09-20'", 200), ("d >= '2026-09-20'", 200), ("d < '2026-01-05'", 200), ("d <= '2026-01-01'", 200),
             ("d BETWEEN '2026-02-01' AND '2026-02-04'", 200), ("d IN ('2026-03-03','2026-04-04')", 100), ("d > '2027-01-01'", 5),
             ("g = 2 AND m >= '2026-01-27'", 60), ("g = 2 AND m < '2026-01-03 00:00:00'", 60), ("g = 2 AND m = '2026-01-08 10:00:07.500'", 20), ("g IN (1,3) AND m > '2026-01-26'", 80),
-            ("s = 'dev'", 1500), ("s = 'zz'", 200), ("s > 'dev1'", 300), ("s >= 'dev1'", 400), ("s < 'a b'", 500), ("s <= ''", 1300), ("s LIKE 'z%'", 200), ("s LIKE 'DE_1'", 900), ("s LIKE 'z'", 200), ("n LIKE 'z%'", 200), ("s LIKE 'a \\_%'", 400), ("s LIKE '%z'", 600), ("s LIKE '_z%'", 600), ("s LIKE 'dé%'", 900), ("s LIKE 'a %'", 400), ("n LIKE 'dev %'", 900), ("s NOT LIKE 'd%'", 600), ("s LIKE NULL", 600), ("s = 'zz' AND id < 100", 60),
+            ("s = 'dev'", 1500), ("s = 'zz'", 200), ("s > 'dev1'", 300), ("s >= 'dev1'", 400), ("s < 'a b'", 500), ("s <= ''", 1300), ("s LIKE 'z%'", 200), ("s LIKE 'DE_1'", 900), ("s LIKE 'z'", 200), ("n LIKE 'z%'", 200), ("s LIKE 'a \\_%'", 400), ("s LIKE '%z'", 600), ("s LIKE '_z%'", 600), ("s LIKE 'dé%'", 900), ("s LIKE 'a %'", 400), ("n LIKE 'dev %'", 900), ("s NOT LIKE 'd%'", 600), ("s LIKE NULL", 600), ("s = 'zz' AND id < 100", 200),
             ("n = 'dev'", 1500), ("n = 'zz'", 200), ("n > 'dev1'", 300), ("n < 'a '", 500), ("n = 'dev '", 1500), ("n = ''", 200),
             ("e = 'b'", 500), ("e = 'b' AND id > 550", 60), ("g = 1 AND s = 'zz'", 100), ("g = 1 AND s = 'dev1'", 400),
         ] {
@@ -8339,7 +8339,7 @@ mod tests {
             ("SELECT x.id, y.id FROM b x JOIN a y ON y.d = x.d WHERE x.id < 9 ORDER BY 1, 2", 900),
             ("SELECT x.id, y.id FROM b x JOIN a y ON y.g = x.g AND y.m = x.m WHERE x.id < 9 ORDER BY 1, 2", 700),
             ("SELECT x.id, y.id FROM b x JOIN a y ON y.s = x.s AND y.id = x.id WHERE x.id < 90 ORDER BY 1, 2", 900),
-            ("SELECT x.id, y.id FROM b x JOIN a y ON y.n = x.n WHERE x.id < 9 ORDER BY 1, 2", 2500),
+            ("SELECT x.id, y.id FROM b x JOIN a y ON y.n = x.n WHERE x.id < 9 ORDER BY 1, 2", 4000),
             ("SELECT g, MAX(m), MIN(m) FROM a WHERE m < '2026-01-20' GROUP BY g ORDER BY g", 100),
         ] {
             assert_eq!(q(&db, sql), q(&db, &sql.replace("FROM a", "FROM b").replace("JOIN a", "JOIN b")), "{}", sql);

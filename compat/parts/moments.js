@@ -12,7 +12,7 @@ module.exports = {
     const at = () => `FROM_UNIXTIME(${START[this.zone] + r.below(16) * 900})`;
     const rows = Array.from({ length: 24 }, (_, i) => `(${i + 1},${r.below(3)},${r.below(8) ? at() : 'NULL'},${at()})`).join(',');
     const cols = '(id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, t3 TIMESTAMP(3) NULL, dt DATETIME';
-    const names = ['mn', 'mi', 'mg'], keys = ['', ', KEY (ts), KEY (dt)', ', KEY (g, ts), KEY (t3)'];
+    const names = ['mn', 'mi', 'mg'], down = () => r.pick(['', ' DESC']), keys = ['', `, KEY (ts${down()}), KEY (dt${down()})`, `, KEY (g${down()}, ts${down()}), KEY (t3${down()})`];
     // (`dt` is what the clock says.)
     return ["SET time_zone='+00:00'", ...names.flatMap((t, i) => [`CREATE TABLE ${t} ${cols}${keys[i]})`, `INSERT INTO ${t} (id,g,ts,t3) VALUES ${rows}`]), `SET time_zone='${this.zone}'`, ...names.map((t) => `UPDATE ${t} SET dt=ts`), "SET time_zone='+00:00'"];
   },
