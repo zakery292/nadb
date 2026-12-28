@@ -2266,12 +2266,26 @@ fn text_key(kind: &Kind) -> TextKey {
 /// text probe; None when it cannot narrow (not text, control characters).
 fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
     let Value::Text(t) = v else { return None };
-    let mut f = fold(t.trim_end_matches(' '));
+    // (The mark of the later of two hours is one of a time's own.)
+    form_bytes(fold(t.trim_end_matches(' ')), prefix, crate::zone::named() && crate::zone::is_later(v))
+}
+
+/// The same for a key of `kind`: under a binary collation the text as it is.
+/// (Without its spaces at the end, and with none that has control
+/// characters: where shorter texts are padded, those come before a space.)
+fn text_form_of(v: &Value, kind: &Kind) -> Option<Vec<u8>> {
+    match (v, kind) {
+        (Value::Text(t), Kind::Text { mode: TextMode::Exact { .. }, .. }) => form_bytes(t.trim_end_matches(' ').to_string(), None, false),
+        _ => text_form(v, None),
+    }
+}
+
+fn form_bytes(mut f: String, prefix: Option<u32>, marked: bool) -> Option<Vec<u8>> {
     if let Some(p) = prefix {
         f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
     }
     // (But for the mark of a time in the later of two equal hours.)
-    if f.chars().any(|c| (c as u32) < 0x20) && !(crate::zone::named() && crate::zone::is_later(v)) {
+    if f.chars().any(|c| (c as u32) < 0x20) && !marked {
         return None;
     }
     let mut out = vec![1u8];
@@ -2424,6 +2438,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if !(known(lo) && known(hi)) {
                     continue;
                 }
+                // (Under another collation it is not one range of the key's.)
+                let folded = exact_key(&sources[si].def.columns[col].kind);
+                if [lo, hi].iter().any(|x| if folded { matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. })) } else { crate::eval::always_exact(x, ctx) }) {
+                    continue;
+                }
                 let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
                 if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
                     h = crate::zone::range_end(&h).unwrap_or(h);
@@ -2433,9 +2452,13 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             // s LIKE 'dev%': every match begins with 'dev' in the form the key
             // holds, and so does every key of a range from 'dev' to 'dev'.
             Expr::Like { e, pat, not: false } => {
-                let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { mode: TextMode::Folded { .. }, members: None, .. })) else { continue };
+                let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { members: None, .. })) else { continue };
+                let exact = exact_key(&sources[si].def.columns[col].kind);
+                if exact && matches!(crate::eval::expr_mode(pat, ctx), Some(TextMode::Folded { .. })) {
+                    continue;
+                }
                 let Some(Value::Text(p)) = Some(pat).filter(|p| known(p)).and_then(|p| val(p, ctx)) else { continue };
-                let start: String = fold(&p).chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
+                let start: String = if exact { p.to_string() } else { fold(&p) }.chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
                 if !start.trim_end_matches(' ').is_empty() {
                     let v = Value::Text(start.into());
                     by_col.entry(col).or_default().push(Cond::Range { lo: Some((v.clone(), true)), hi: Some((v, true)) });
@@ -2610,10 +2633,10 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
             if tk == TextKey::Never {
                 break;
             }
-            if tk == TextKey::Exact && (eq.is_none() || p.prefix.is_some()) {
+            if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none() && !matches!(kind, Kind::Text { members: None, .. })) {
                 break;
             }
-            if !matches!(tk, TextKey::No | TextKey::Exact) {
+            if !matches!(tk, TextKey::No | TextKey::Exact) || tk == TextKey::Exact && eq.is_none() {
                 // Text: equal under `compare` = same folded form, trailing
                 // spaces aside. Unless the key is exactly that form, read
                 // every key that starts with it followed by a byte below
@@ -2653,14 +2676,14 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 for c in conds.into_iter().flatten() {
                     if let Cond::Range { lo: l, hi: h } = c {
                         if let Some((v, _)) = l {
-                            match text_form(v, None) {
+                            match text_form_of(v, kind) {
                                 Some(f) if lo.as_ref().is_none_or(|x| f > *x) => lo = Some(f),
                                 Some(_) => {}
                                 None => ok = false,
                             }
                         }
                         if let Some((v, _)) = h {
-                            match text_form(v, None) {
+                            match text_form_of(v, kind) {
                                 Some(f) => {
                                     let e = prefix_end(&f);
                                     if hi.as_ref().is_none_or(|x| e < *x) {
@@ -8327,6 +8350,32 @@ mod tests {
             let sql = format!("SELECT id, v, n FROM x WHERE {} ORDER BY id", c);
             assert_eq!(q(&db, &sql), q(&db, &sql.replace(" ORDER", " AND RAND() < 2 ORDER").replace("WHERE ", "WHERE id + 0 >= 0 AND ").replace("v ", "v + 0 ").replace("n ", "n + 0 ").replace("SELECT id, v + 0", "SELECT id, v")), "{}", c);
             assert!(reads(&db, &sql) < 60, "{}: {}", c, reads(&db, &sql));
+        }
+    }
+
+    #[test]
+    fn ranges_of_a_binary_text_key() {
+        let db = Mem::default();
+        for (n, coll) in ["utf8mb4_bin", "utf8mb4_0900_bin"].iter().enumerate() {
+            for (m, desc) in ["", " DESC"].iter().enumerate() {
+                let t = format!("t{}{}", n, m);
+                let cols = format!("(id INT PRIMARY KEY, b VARCHAR(12) COLLATE {}", coll);
+                run(&db, &format!("CREATE TABLE {} {}, KEY b(b{}))", t, cols, desc)).unwrap();
+                run(&db, &format!("CREATE TABLE {}p {})", t, cols)).unwrap();
+                let texts = ["dev", "DEV", "dev ", "dev1", "de", "", "zz", "d\u{e9}v", "a b", "a", "a\\t", "a\\tb", "d", "Z", "\u{1F600}x", "de\\0v"];
+                let rows = (0..320).map(|i| format!("({},'{}')", i, texts[i % 16])).collect::<Vec<_>>().join(",");
+                for x in [t.clone(), format!("{}p", t)] {
+                    run(&db, &format!("INSERT INTO {} VALUES {}", x, rows)).unwrap();
+                }
+                for (c, most) in [
+                    ("b LIKE 'dev%'", 130), ("b LIKE 'zz%'", 45), ("b LIKE 'DE%'", 45), ("b LIKE 'q%'", 5), ("b LIKE 'd_v'", 300), ("b LIKE 'a %'", 170), ("b > 'dev'", 330), ("b >= 'zz'", 90), ("b < 'Z'", 250), ("b <= 'a'", 330),
+                    ("b < 'a '", 330), ("b > 'a'", 700), ("b BETWEEN 'dev' AND 'dev1'", 130), ("b BETWEEN 'DEV' AND 'dev'", 700), ("b > 'a\\t'", 700), ("b < ''", 700), ("b >= 'd' AND b < 'e'", 330), ("b LIKE 'Z%' COLLATE utf8mb4_0900_ai_ci", 330),
+                ] {
+                    let sql = format!("SELECT id FROM {} WHERE {} ORDER BY id", t, c);
+                    assert_eq!(q(&db, &sql), q(&db, &sql.replace(&t, &format!("{}p", t))), "{} {} {}", c, coll, desc);
+                    assert!(reads(&db, &sql) <= most, "{}: {}", c, reads(&db, &sql));
+                }
+            }
         }
     }
 

@@ -589,7 +589,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                if is_small(&stmt) {
+                                if is_small(&db, &stmt) {
                                     small_at = Some(Instant::now());
                                 }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
@@ -883,7 +883,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             while small_ones && released.is_empty() && sql_queue.len() < 1024 {
                 match ev_rx.try_recv() {
                     Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
-                        if is_small(&stmt) {
+                        if is_small(&db, &stmt) {
                             small_at = Some(Instant::now());
                         }
                         sql_queue.push_back((db, text, stmt, prep, reply, tx))
@@ -3123,9 +3123,9 @@ fn is_bulk(st: &Stmt) -> bool {
 /// One that somebody waits for beside INSERTs of many rows. (Not nadb's own:
 /// each connection reads its account again every second, and with 64 of them
 /// the INSERTs were held back with nothing beside them. P293.)
-fn is_small(st: &Stmt) -> bool {
+fn is_small(db: &str, st: &Stmt) -> bool {
     let own = match st {
-        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref() == Some("nadb_system")),
+        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref().unwrap_or(db) == "nadb_system"),
         Stmt::EndTemporary { .. } => true,
         _ => false,
     };
