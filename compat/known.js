@@ -48,6 +48,9 @@ module.exports = [
     reason: 'a table that is written may be read in a subquery; MySQL refuses that (docs/10)' },
   { id: 'children-go-first', part: ['joinwrites', 'fixed-writes'], kind: 'accepted', sql: /^DELETE \w+, ?\w+ FROM/, mysql: /^ERR 1451 /,
     reason: 'a joined DELETE takes the rows of a child table before their parents\' (docs/10)' },
+  { id: 'extreme-of-equal-texts', part: 'linked', kind: 'wrong', sql: /\bM(IN|AX)\(x\.b\)/,
+    when: (d) => every(d, (c) => typeof c.nadb === 'string' && typeof c.mysql === 'string' && c.nadb !== c.mysql && c.nadb.replace(/ +$/, '') === c.mysql.replace(/ +$/, '')),
+    reason: "MIN, MAX of 'a' and 'a ', equal in a collation with PAD SPACE: either; MySQL gives one or the other by the key it reads" },
   { id: 'mysql-json-beside-an-equal-text', part: 'jointypes', kind: 'wrong', sql: /^SELECT .* p JOIN jtq q ON p\.(\w)=q\.(\w) .*\b(r\.j=[pq]\.[gsk]\b|[pq]\.[gsk]=r\.j\b)/,
     // (Equal for the join, but not what the optimizer puts one for the other by.)
     confirm: (sql) => sql.replace(/ ON p\.(\w)=q\.(\w) /, ' ON CONCAT(p.$1)=CONCAT(q.$2) '),

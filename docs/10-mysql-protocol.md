@@ -589,8 +589,16 @@ it is the default: nadb would forget it.
   SET NAMES of another character set than UTF-8. Others are passed over.
 - A parameter (`?`) as the date of `CONVERT_TZ`, `DATE_ADD`, `DATE_SUB`,
   `ADDDATE`, `SUBDATE`, `TIMESTAMP` or `UNIX_TIMESTAMP` is a DATETIME(6), as in
-  MySQL. In the other date functions it is what the text looks like, where
-  MySQL gives `TIME(?)`, `ADDTIME(?, ...)` and `TIMEDIFF(?, ...)` six digits.
+  MySQL; that of `SEC_TO_TIME` is a number, the first of `ADDTIME` and `SUBTIME`
+  a TIME(6), and one in `GREATEST` or `LEAST` is of the type of the other values
+  (`GREATEST(n, ?)` with '10' compares numbers). In the other date functions it
+  is what the text looks like, where MySQL gives `TIME(?)` and
+  `TIMEDIFF(?, ...)` six digits. In `COALESCE`, `IFNULL` and `IF` it keeps its own type, where
+  MySQL gives it that of the others: `COALESCE(?, n)` with 'x' is 'x' (MySQL: 0).
+  A date object in `SEC_TO_TIME` or among numbers in `GREATEST` is read as a
+  text (MySQL: as a date).
+- `TIMEDIFF(d, '01:00:00')` of a DATE is NULL (MySQL: 838:59:59), and so is
+  `ADDTIME(t, d)` with a DATE column as the time (MySQL: 29:00:00 for 5:00).
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
@@ -877,9 +885,10 @@ Other than MySQL:
   by text.
   A `SET` has at most 64 members (1097).
 - Joins without an index build a table of the joined rows in memory and look
-  the keys up there (so do joins over most of a long table, doc 08). Compared with MySQL over every pair of column types, 57
-  of 30,629 joins differ: they compare whole numbers above 2^53 with a `DOUBLE`, or a
-  `_bin` with a `_0900_` column where only trailing spaces differ.
+  the keys up there (so do joins over most of a long table, doc 08). Compared with MySQL over
+  every pair of column types, those that differ compare whole numbers above 2^53
+  with a `DOUBLE`, or a `_bin` with a `_0900_` column where only trailing spaces
+  differ.
 - Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
   stands for `CREATE VIEW`. The internal client port takes the cluster key
   instead of a login; the HTTP API takes these accounts (doc 06 §6).

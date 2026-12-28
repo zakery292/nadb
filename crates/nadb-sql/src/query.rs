@@ -42,6 +42,7 @@ mod moments;
 mod years;
 #[path = "about.rs"]
 pub(crate) mod about;
+pub use about::BOUND;
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]
@@ -1357,6 +1358,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 fsp: a.iter().map(|x| match (of(x), x) {
                     (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), _) => fsp,
                     (Some(_), _) => 0,
+                    (_, Expr::Lit(Lit::Str(_))) if n == "sec_to_time" => 6,
                     (_, Expr::Lit(Lit::Str(t) | Lit::Num(t))) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
                     (_, Expr::Col(q, n)) => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
                         Some(Kind::Int { .. } | Kind::Year | Kind::Bit { .. }) => 0,
@@ -1368,6 +1370,19 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }),
             ("now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp", a) => Some(Kind::DateTime { fsp: digits(a.first()) }),
             (crate::dates::FIT, [_, k, ..]) => Some(if matches!(k, Expr::Lit(Lit::Null)) { Kind::Date } else { Kind::DateTime { fsp: digits(Some(k)) } }),
+            ("timestamp", [x, y]) => {
+                let part = |e: &Expr| match (of(e), e) {
+                    (Some(Kind::DateTime { fsp } | Kind::Time { fsp }), _) => fsp,
+                    (Some(_), _) => 0,
+                    (_, Expr::Lit(Lit::Str(t) | Lit::Num(t))) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
+                    _ => num_kind(e, sources).map_or(if matches!(e, Expr::Lit(_)) { 0 } else { 6 }, |k| match k {
+                        Kind::Dec { scale, .. } => scale.min(6),
+                        Kind::Float { .. } => 6,
+                        _ => 0,
+                    }),
+                };
+                Some(Kind::DateTime { fsp: part(x).max(part(y)) })
+            }
             ("timestamp", [x]) => Some(of(x).and_then(stamp).unwrap_or(Kind::DateTime {
                 fsp: match x {
                     Expr::Lit(Lit::Str(t)) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
@@ -1412,7 +1427,10 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 (false, true, d) => Kind::Time { fsp: d as u8 },
                 (_, _, d) => Kind::DateTime { fsp: d as u8 },
             }),
-            ("addtime" | "subtime", [x, _]) => of(x),
+            ("addtime" | "subtime", [x, _]) => match of(x)? {
+                k @ Kind::Time { .. } => Some(k),
+                k => stamp(k),
+            },
             ("timestampadd", [Expr::Lit(Lit::Str(u)), _, x]) => match of(x)? {
                 Kind::Date if crate::dates::whole_days(u) => Some(Kind::Date),
                 k => stamp(k),
@@ -2257,6 +2275,36 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     }
                 }
             }
+            // A DATE to which a time is added is a DATETIME. As the time added
+            // a date is its time of day if it is a constant, a CAST or NOW(),
+            // and none (NULL) if it is read as a text, a column for one, as
+            // in MySQL. TIMEDIFF takes no two types.
+            fn as_time_of_day(x: &Expr) -> bool {
+                match x {
+                    Expr::Cast { .. } => true,
+                    Expr::Func(n, a) if n == crate::dates::FIT || n == crate::zone::MOMENT => a.first().is_some_and(as_time_of_day),
+                    Expr::Func(n, _) => matches!(n.as_str(), "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" | "curdate" | "current_date" | "utc_date"),
+                    _ => false,
+                }
+            }
+            if matches!((n.as_str(), args.len()), ("addtime" | "subtime" | "timediff" | "timestamp", 2)) {
+                let kinds = [kind(&args[0]), kind(&args[1])];
+                if n == "timediff" && kinds.contains(&Some(Kind::Date)) && kinds[0] != kinds[1] {
+                    return Ok(Expr::Func(n.clone(), vec![Expr::Lit(Lit::Null), Expr::Lit(Lit::Null)]));
+                }
+                let dated = matches!(kinds[1], Some(Kind::Date | Kind::DateTime { .. }));
+                if n != "timediff" && dated && !as_time_of_day(&args[1]) {
+                    args[1] = Expr::Lit(Lit::Null);
+                }
+                for (i, x) in args.iter_mut().enumerate() {
+                    if kinds[i] == Some(Kind::Date) && !(n == "timestamp" && i == 0) && !matches!(x, Expr::Lit(Lit::Null)) {
+                        *x = fit(x.clone(), &Kind::DateTime { fsp: 0 })?;
+                    }
+                    if i == 1 && n != "timediff" && dated && !matches!(x, Expr::Lit(Lit::Null)) {
+                        *x = Expr::Func("time".into(), vec![x.clone()]);
+                    }
+                }
+            }
             // (Of a DATETIME, not of a text, DAY_MINUTE has no day.)
             // (But of a column, and of what reckons with dates.)
             fn keeps_day(x: &Expr) -> bool {
@@ -2322,7 +2370,7 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                         args.push(plain(x));
                     }
                 }
-                "abs" | "round" | "floor" | "ceil" | "ceiling" | "truncate" | "mod" | "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "sign" => args = args.into_iter().map(plain).collect(),
+                "abs" | "round" | "floor" | "ceil" | "ceiling" | "truncate" | "mod" | "pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "sign" | "sec_to_time" => args = args.into_iter().map(plain).collect(),
                 _ => {}
             }
             Expr::Func(n.clone(), args)

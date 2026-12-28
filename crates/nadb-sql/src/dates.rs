@@ -952,7 +952,9 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "datediff" => int(dt().and_then(|x| Some(x.days()? - Dt::parse(arg(1))?.days()?))),
         "timediff" | "addtime" | "subtime" => {
             let (Some(x), Some(y)) = (text(0), text(1)) else { return Some(Ok(Value::Null)) };
-            let dated = |s: &str| s.len() >= 10 && s.as_bytes()[4] == b'-';
+            // (With a time: a date alone is read as a time, 2026 is 20 min 26 s.
+            // A DATE comes as a DATETIME: query::typed.)
+            let dated = |s: &str| s.len() > 10 && s.as_bytes()[4] == b'-';
             if name == "timediff" {
                 if dated(&x) != dated(&y) {
                     return Some(Ok(Value::Null));
@@ -975,8 +977,11 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         }
         "sec_to_time" => txt(text(0).and_then(|s| {
             let (neg, b) = s.strip_prefix('-').map_or((false, &s[..]), |b| (true, b));
+            // (The number a text begins with.)
+            let b = &b[..b.bytes().enumerate().take_while(|&(i, c)| c.is_ascii_digit() || c == b'.' && !b[..i].contains('.')).count()];
             let (w, f) = b.split_once('.').unwrap_or((b, ""));
             let (us, n, _) = fraction(f.as_bytes());
+            let n = if matches!(arg(0), Value::Text(_)) { 6 } else { n };
             let t = (w.parse::<i64>().unwrap_or(if w.len() > 18 && w.bytes().all(|b| b.is_ascii_digit()) { 4_000_000 } else { 0 }).min(4_000_000) * 1_000_000 + us).min(MAX_TIME);
             Some(time_text(if neg { -t } else { t }, n))
         })),
@@ -988,6 +993,8 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         }
         "timestamp" => match a.len() {
             1 => txt(dt().filter(|x| x.days().is_some()).map(|x| Dt { timed: true, ..x }.text())),
+            // (Not a time: one with a date.)
+            _ if text(1).is_some_and(|t| t.len() > 10 && t.as_bytes()[4] == b'-') => Value::Null,
             _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, x.fsp.max(f))).map(|x| x.text())),
         },
         "unix_timestamp" | UNIX_OF_UTC => {

@@ -1354,6 +1354,9 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
         let args: Vec<u64> = ty.split(['(', ',', ')']).skip(1).filter_map(|n| n.trim().parse().ok()).collect();
         crate::alter::decimal_args(&args, "")?;
     }
+    if ty == crate::query::about::BOUND {
+        return Ok(v);
+    }
     let Some(kind) = cast_kind(ty) else {
         let t = match v {
             Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,

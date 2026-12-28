@@ -3419,7 +3419,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        Ok(self.src[start..self.pos()].trim().to_ascii_lowercase())
+        let ty = self.src[start..self.pos()].trim().to_ascii_lowercase();
+        const TYPES: [&str; 16] = ["binary", "char", "character", "nchar", "national", "date", "datetime", "time", "year", "decimal", "dec", "double", "float", "real", "json", "nadb"];
+        let word = ty.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        if TYPES.contains(&word) || word == "signed" || word == "unsigned" {
+            return Ok(ty);
+        }
+        self.err("not a type of CAST")
     }
     fn column_ref(&mut self) -> R<Expr> {
         let a = self.ident()?;

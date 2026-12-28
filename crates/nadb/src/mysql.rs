@@ -770,6 +770,11 @@ pub enum Place {
     Limit,
     /// Where a date and time belongs: MySQL reads any value as DATETIME(6).
     Moment,
+    /// The number of seconds of SEC_TO_TIME: a DECIMAL(65,30).
+    Number,
+    /// One of the values of GREATEST or LEAST: of the type of the others. Or
+    /// what ADDTIME and SUBTIME add to (query::about::given).
+    Among,
 }
 
 /// The place of the token `i`.
@@ -784,6 +789,24 @@ fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
     let first = i > 0 && (matches!(toks[i - 1].tok, Tok::Sym("(" | "," | "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>")) || word(&toks[i - 1].tok, &["SELECT", "WHERE", "AND", "OR", "ON", "BETWEEN", "NOT", "HAVING", "BY", "WHEN", "THEN", "ELSE"]));
     if first && (sym(next, "+") || sym(next, "-")) && toks.get(next + 1).is_some_and(|t| word(&t.tok, &["INTERVAL"])) {
         return Place::Moment;
+    }
+    if i > 1 && sym(i - 1, "(") && sym(next, ")") && word(&toks[i - 2].tok, &["SEC_TO_TIME"]) {
+        return Place::Number;
+    }
+    if i > 1 && sym(i - 1, "(") && sym(next, ",") && word(&toks[i - 2].tok, &["ADDTIME", "SUBTIME"]) {
+        return Place::Among;
+    }
+    if i > 1 && (sym(i - 1, "(") || sym(i - 1, ",")) && (sym(next, ")") || sym(next, ",")) {
+        let mut depth = 0;
+        for (j, t) in toks[..i].iter().enumerate().rev() {
+            match t.tok {
+                Tok::Sym(")") => depth += 1,
+                Tok::Sym("(") if depth > 0 => depth -= 1,
+                Tok::Sym("(") if j > 0 && word(&toks[j - 1].tok, &["GREATEST", "LEAST"]) => return Place::Among,
+                Tok::Sym("(") => break,
+                _ => {}
+            }
+        }
     }
     let (mut a, mut b) = (i, i + 1);
     while a > 0 && toks[a - 1].tok == Tok::Sym("(") && toks.get(b).is_some_and(|t| t.tok == Tok::Sym(")")) && !(a > 1 && matches!(toks[a - 2].tok, Tok::Word(_)) && !word(&toks[a - 2].tok, &["BY"])) {
@@ -821,6 +844,8 @@ fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     Cow::Borrowed(match place {
         Place::Moment => return Cow::Owned(format!("CAST({} AS DATETIME(6))", lit)),
+        Place::Number => return Cow::Owned(format!("CAST({} AS DECIMAL(65,30))", lit)),
+        Place::Among => return Cow::Owned(format!("CAST({} AS {})", lit, nadb_sql::query::BOUND)),
         Place::Item => "NULL",
         // ('5' bound as a text, (5) out of a variable.)
         Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| lit.strip_prefix('(').and_then(|l| l.strip_suffix(')'))).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
