@@ -11,8 +11,8 @@
 //! never counted as good, and there is no percentage: one trigger that keeps
 //! the stock right outweighs ten thousand INSERTs.
 
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use nadb_sql::lexer::{tokenize, Tok, Token};
 
 use crate::check_beside::{self as beside, Conn, Place, Reply};
+/// SQL in an application's source (`--source`).
+#[path = "check_source.rs"]
+mod source;
 
 /// One statement of a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +232,8 @@ struct Client {
     uneven: Vec<String>,
     said: Reply,
     in_tx: bool,
+    /// The rows the last statement wrote.
+    rows: u64,
 }
 
 /// Send `p` as MySQL's packets.
@@ -290,7 +295,7 @@ impl Client {
         let io = TcpStream::connect(("127.0.0.1", port))?;
         io.set_nodelay(true)?;
         io.set_read_timeout(Some(Duration::from_millis(200)))?;
-        let mut c = Client { io, db: String::new(), twin: None, uneven: Vec::new(), said: Reply::default(), in_tx: false };
+        let mut c = Client { io, db: String::new(), twin: None, uneven: Vec::new(), said: Reply::default(), in_tx: false, rows: 0 };
         c.read(Duration::from_secs(10))?; // its greeting
         // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
         let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
@@ -322,6 +327,7 @@ impl Client {
             let until = Instant::now() + wait;
             let io = &mut self.io;
             self.said = beside::answer(&mut || packet(io, until).map(|p| p.1), &mut self.in_tx)?;
+            self.rows = self.said.changed;
             return Ok(match &self.said.error {
                 Some((code, e)) => Answer::Error(*code, e.clone()),
                 None => Answer::Fine,
@@ -343,7 +349,10 @@ impl Client {
                 self.write(0, &[&[0x19], id].concat())?;
                 Ok(Answer::Fine)
             }
-            Some(0) => Ok(Answer::Fine),
+            Some(0) => {
+                self.rows = lenenc(&first[1..]);
+                Ok(Answer::Fine)
+            }
             _ => {
                 while !is_eof(&self.read(wait)?) {} // the columns
                 loop {
@@ -358,6 +367,18 @@ impl Client {
             }
         }
     }
+}
+
+/// A number of the protocol, at the start of `b`.
+fn lenenc(b: &[u8]) -> u64 {
+    let n = match b.first() {
+        Some(0xFC) => 2,
+        Some(0xFD) => 3,
+        Some(0xFE) => 8,
+        Some(n) => return *n as u64,
+        None => 0,
+    };
+    b.iter().skip(1).take(n).rev().fold(0, |v, b| v << 8 | *b as u64)
 }
 
 /// A nadb of our own, for as long as this lives.
@@ -443,6 +464,8 @@ struct Finding {
     line: usize,
     verdict: Verdict,
     what: String,
+    /// The statement, cut.
+    sql: String,
     why: String,
     instead: String,
     /// So often (a query log).
@@ -726,7 +749,28 @@ struct Check {
     db: String,
     begins: bool,
     beside: Option<Beside>,
+    /// The tables the files made, with the rows they put in.
+    tables: BTreeMap<String, u64>,
+    source: Option<source::Found>,
+    /// Say how far it is (`--progress`): when it last did.
+    said: Option<Instant>,
 }
+
+fn shown(p: &Path) -> String {
+    let p = p.display().to_string();
+    p.strip_prefix("./").map_or(p.clone(), String::from)
+}
+
+/// The start of a statement, for a person.
+fn cut(sql: &[u8], most: usize) -> String {
+    let t = String::from_utf8_lossy(&sql[..sql.len().min(most * 4)]);
+    let mut out: String = t.chars().take(most).collect();
+    if out.len() < sql.len() && (t.chars().nth(most).is_some() || sql.len() > most * 4) {
+        out.push_str(" ...");
+    }
+    out
+}
+
 
 /// The MySQL beside it, and what came of comparing.
 struct Beside {
@@ -913,6 +957,17 @@ impl Check {
         Ok(())
     }
 
+    /// A line on stderr now and then, for `nadb check --page`: `at` of `of`
+    /// (bytes, or statements) of this file are done.
+    fn tick(&mut self, file: usize, at: impl FnOnce() -> (u64, u64)) {
+        if self.said.is_none_or(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        self.said = Some(Instant::now());
+        let (at, of) = at();
+        eprintln!("{{\"statements\":{},\"rows\":{},\"file\":\"{}\",\"files\":[{},{}],\"at\":[{},{}],\"must_change\":{}}}", self.total, self.tables.values().sum::<u64>(), crate::server::esc(&self.files[file]), file + 1, self.files.len(), at, of, self.of(Verdict::MustChange).len());
+    }
+
     /// Run one statement and judge it: its finding, if there is one to tell.
     fn judge(&mut self, conn: &mut Client, file: usize, p: &Piece, dump: bool, log: bool) -> Option<Finding> {
         let toks = words(&p.text);
@@ -923,7 +978,7 @@ impl Check {
         let full = s.full(&conn.db);
         self.total += 1;
         self.begins |= matches!(s.verb.as_str(), "BEGIN" | "START");
-        let find = |verdict, why: &str, instead: &str| Some(Finding { file, line: p.line, verdict, what: s.told(&p.text), why: why.into(), instead: instead.into(), times: 1 });
+        let find = |verdict, why: &str, instead: &str| Some(Finding { file, line: p.line, verdict, what: s.told(&p.text), sql: cut(&p.text, 600), why: why.into(), instead: instead.into(), times: 1 });
         // Accounts would close our own node to us.
         if matches!(s.verb.as_str(), "GRANT" | "REVOKE" | "CREATE USER" | "ALTER USER" | "DROP USER" | "CREATE ROLE" | "DROP ROLE") || s.verb == "SET" && word(toks.get(1)) == "PASSWORD" {
             return find(Verdict::Unknown, "Accounts and rights are not tried here.", "Make the accounts on nadb by hand.");
@@ -944,6 +999,12 @@ impl Check {
                 }
                 if matches!(s.verb.as_str(), "CREATE TABLE" | "CREATE VIEW") {
                     self.missing.remove(&full);
+                }
+                match s.verb.as_str() {
+                    "CREATE TABLE" if !log => _ = self.tables.entry(full.clone()).or_default(),
+                    "DROP TABLE" if !log => _ = self.tables.remove(&full),
+                    "INSERT" | "REPLACE" | "LOAD" if !log && !p.marks => *self.tables.entry(full.clone()).or_default() += conn.rows,
+                    _ => {}
                 }
                 if p.marks {
                     return find(Verdict::Unknown, "It has ? for its values: it was read, not run.", "Give a query log, which has the values.");
@@ -995,6 +1056,7 @@ impl Check {
                                 if let Some(twin) = &mut conn.twin {
                                     let _ = twin.run(3, t.as_bytes(), WAIT);
                                 }
+                                self.tables.entry(full.clone()).or_default();
                                 format!("{}. Here it was made without that, to try the rest", said)
                             }
                             _ => said,
@@ -1030,7 +1092,10 @@ impl Check {
 
     fn script(&mut self, c: &mut Client, file: usize, path: &Path) -> Result<(), String> {
         let bad = |e: std::io::Error| format!("{}: {}", path.display(), e);
-        let mut from = BufReader::with_capacity(1 << 20, std::fs::File::open(path).map_err(bad)?);
+        let open = std::fs::File::open(path).map_err(bad)?;
+        // (Another handle on the same place in the file.)
+        let (mut place, of) = (open.try_clone().map_err(bad)?, open.metadata().map_or(0, |m| m.len()));
+        let mut from = BufReader::with_capacity(1 << 20, open);
         let head = String::from_utf8_lossy(&from.fill_buf().map_err(bad)?[..]).chars().take(200).collect::<String>();
         let dump = head.contains("MySQL dump") || head.contains("MariaDB dump");
         let mut s = Splitter::new(from);
@@ -1039,6 +1104,7 @@ impl Check {
             if STOP.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
+            self.tick(file, || (place.stream_position().unwrap_or(0), of));
             let toks = words(&p.text);
             if word(toks.first()) == "USE" {
                 self.db = match toks.get(1).map(|t| &t.tok) {
@@ -1061,7 +1127,9 @@ impl Check {
         let prepares = list.iter().any(|l| matches!(l, Logged::Prepared(..)));
         let executed: HashSet<String> = list.iter().filter_map(|l| if let Logged::Query(_, p) = l { prepares.then(|| alike(&p.text)) } else { None }).collect();
         let mut told = HashSet::new();
-        for entry in list {
+        let of = list.len() as u64;
+        for (k, entry) in list.into_iter().enumerate() {
+            self.tick(file, || (k as u64, of));
             if STOP.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
@@ -1194,21 +1262,27 @@ fn files_of(path: &str) -> Result<Vec<PathBuf>, String> {
     if out.is_empty() { Err(format!("{}: no .sql file in it", path)) } else { Ok(out) }
 }
 
-const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--db NAME] [--report FILE.json] [--beside mysql://USER@HOST:PORT]
+const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--source FOLDER] [--db NAME] [--report FILE.json] [--html FILE.html]
+                  [--beside mysql://USER@HOST:PORT]
+       nadb check --page [PORT]
+       nadb check REPORT.json --html FILE.html
 
   FILE.sql   a mysqldump and migrations, in the order they are run; of a folder all .sql by name
   --queries  what the application asks: MySQL's general log or slow log, or a file of SQL
+  --source   the application's source: SQL in its .js .ts .py .php .rb .java .go .cs files is tried too
   --db       the database of statements that name none (default: app)
   --report   write the report to a file too, as JSON
   --beside   an EMPTY MySQL (a container, say), where the same is run and the answers are compared;
              or mysql://USER@/path/of/mysqld.sock. The password in MYSQL_PWD
+  --html     the same as one page to pass on, which needs nothing else
+  --page     drop the files on a page in your browser instead; only this machine can open it
 
 It runs them on a nadb of its own, in a temporary folder on this machine, and removes it.
 Exit code: 0 everything given ran, and as in MySQL as far as nadb knows; 1 something must change;
 2 not checked; 3 nothing must change, but something runs differently or is not known: read the report.";
 
 /// The files, then the queries: how many of those there were.
-fn run_all(c: &mut Check, files: &[PathBuf], start: &str, queries: Option<&str>, db: Option<&str>) -> Result<Option<usize>, String> {
+fn run_all(c: &mut Check, files: &[PathBuf], start: &str, queries: Option<&str>, db: Option<&str>, source: Option<source::Found>) -> Result<Option<usize>, String> {
     let mut conn = c.open(start)?;
     for (i, f) in files.iter().enumerate() {
         c.script(&mut conn, i, f)?;
@@ -1217,7 +1291,7 @@ fn run_all(c: &mut Check, files: &[PathBuf], start: &str, queries: Option<&str>,
     if !files.is_empty() {
         c.tables_beside("(after the files)", files.len() - 1)?;
     }
-    Ok(match queries {
+    let logged = match queries {
         Some(q) => {
             // (Databases by the names of the log only if the files made them.)
             let own = db.is_none() && (files.is_empty() || c.db != start);
@@ -1226,12 +1300,33 @@ fn run_all(c: &mut Check, files: &[PathBuf], start: &str, queries: Option<&str>,
             Some(n)
         }
         None => None,
-    })
+    };
+    if let Some(s) = source {
+        c.source(s)?;
+    }
+    Ok(logged)
+}
+
+/// What `nadb check` was asked for, beside the files.
+#[derive(Default)]
+pub struct Ask {
+    pub queries: Option<String>,
+    pub db: Option<String>,
+    pub report: Option<String>,
+    pub html: Option<String>,
+    pub source: Option<String>,
+    pub beside: Option<String>,
+    pub progress: bool,
 }
 
 /// Returns the exit code.
-pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>, beside: Option<&str>) -> i32 {
-    match check(paths, queries, db, json, beside) {
+pub fn run(paths: &[String], ask: &Ask) -> i32 {
+    // A report that is there already, to be made into a page.
+    let done = match (paths, &ask.html) {
+        ([p], Some(to)) if p.to_ascii_lowercase().ends_with(".json") => std::fs::read_to_string(p).map_err(|e| format!("{}: {}", p, e)).and_then(|j| write_page(&j, to)).map(|_| 0),
+        _ => check(paths, ask),
+    };
+    match done {
         Ok(code) => code,
         Err(e) => {
             eprintln!("nadb check: {}", e);
@@ -1240,17 +1335,13 @@ pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Opti
     }
 }
 
-fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>, beside: Option<&str>) -> Result<i32, String> {
-    if paths.is_empty() && queries.is_none() {
-        return Err(USAGE.into());
-    }
-    let mut files = Vec::new();
-    for p in paths {
-        files.extend(files_of(p)?);
-    }
-    if let Some(q) = queries.filter(|q| !Path::new(q).is_file()) {
-        return Err(format!("{}: no such file", q));
-    }
+fn write_page(json: &str, to: &str) -> Result<(), String> {
+    let page = crate::check_page::whole(json).ok_or("this is not a report of nadb check (--report FILE.json)")?;
+    std::fs::write(to, page).map_err(|e| format!("{}: {}", to, e))
+}
+
+/// Ctrl-C and SIGTERM end it, and what it made is removed.
+pub fn on_stop() -> &'static AtomicBool {
     extern "C" fn stop(_: i32) {
         STOP.store(true, Ordering::Relaxed);
     }
@@ -1262,17 +1353,34 @@ fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option
         signal(2, stop);
         signal(15, stop);
     }
+    &STOP
+}
+
+fn check(paths: &[String], ask: &Ask) -> Result<i32, String> {
+    let (queries, db) = (ask.queries.as_deref(), ask.db.as_deref());
+    if paths.is_empty() && queries.is_none() && ask.source.is_none() {
+        return Err(USAGE.into());
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        files.extend(files_of(p)?);
+    }
+    if let Some(q) = queries.filter(|q| !Path::new(q).is_file()) {
+        return Err(format!("{}: no such file", q));
+    }
+    let source = ask.source.as_deref().map(source::read).transpose()?;
+    on_stop();
     let t0 = Instant::now();
-    let names: Vec<String> = files.iter().map(|f| f.display().to_string()).chain(queries.map(String::from)).collect();
+    let names: Vec<String> = files.iter().map(|f| shown(f)).chain(queries.map(|q| shown(Path::new(q)))).collect();
     let start = db.unwrap_or("app").to_string();
-    let mut c = Check { node: Scratch::start()?, files: names, findings: Vec::new(), ran: HashMap::new(), made: Vec::new(), missing: HashMap::new(), triggers: Vec::new(), seen: HashMap::new(), total: 0, db: start.clone(), begins: false, beside: None };
-    if let Some(b) = beside {
+    let mut c = Check { node: Scratch::start()?, files: names, findings: Vec::new(), ran: HashMap::new(), made: Vec::new(), missing: HashMap::new(), triggers: Vec::new(), seen: HashMap::new(), total: 0, db: start.clone(), begins: false, beside: None, tables: BTreeMap::new(), source: None, said: ask.progress.then(Instant::now) };
+    if let Some(b) = &ask.beside {
         let at = Place::read(b)?;
         let version = beside::empty(&mut at.open()?)?;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         c.beside = Some(Beside { at, version, clock, compared: 0, refused: 0, own: 0, tables: 0, rows: 0, differs: Vec::new(), told: HashMap::new() });
     }
-    let done = run_all(&mut c, &files, &start, queries, db);
+    let done = run_all(&mut c, &files, &start, queries, db, source);
     if let Some(b) = &c.beside {
         // What was made there goes, also when the check was stopped.
         let stopped = STOP.swap(false, Ordering::Relaxed);
@@ -1284,8 +1392,11 @@ fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option
     let logged = done?;
     let text = c.report(logged, t0.elapsed());
     print!("{}", text);
-    if let Some(j) = json {
+    if let Some(j) = &ask.report {
         std::fs::write(j, c.json(logged)).map_err(|e| format!("{}: {}", j, e))?;
+    }
+    if let Some(h) = &ask.html {
+        write_page(&c.json(logged), h)?;
     }
     Ok(if c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) { 1 } else if c.findings.is_empty() && c.beside.as_ref().is_none_or(|b| b.differs.is_empty()) { 0 } else { 3 })
 }
@@ -1321,7 +1432,10 @@ impl Check {
         if self.beside.is_some() {
             out.push("AUTO_INCREMENT numbers left out: after an INSERT that is refused or meets a row that is there, MySQL skips numbers and nadb does not. The two were made equal again, or every later id would differ.".into());
         }
-        out.push("SQL written in the application's source, its driver, its load, and accounts and rights.".into());
+        out.push(match &self.source {
+            None => "SQL written in the application's source (--source FOLDER), its driver, its load, and accounts and rights.".into(),
+            Some(s) => format!("SQL that is in no file: what the application puts together while it runs, and what query builders and ORMs make. Only a query log has it.{} Also its driver, its load, and accounts and rights.", s.left_out()),
+        });
         out
     }
 
@@ -1406,6 +1520,9 @@ impl Check {
         if self.begins {
             o += &format!("\nTransactions\n  nadb's isolation level is {} unless the application sets one; MySQL's is REPEATABLE-READ. {}\n", nadb_sql::session::Isolation::default().name(), "At SERIALIZABLE a COMMIT can be refused with 1213: run the transaction again, or set REPEATABLE READ.");
         }
+        if let Some(s) = &self.source {
+            o += &format!("\nSource\n  {}\n", s.told());
+        }
         o += "\nNot looked at\n";
         for u in self.unseen(logged) {
             o += &format!("  {}\n", u);
@@ -1423,7 +1540,7 @@ impl Check {
         let items: Vec<String> = self
             .findings
             .iter()
-            .map(|f| format!("{{\"file\":{},\"line\":{},\"verdict\":\"{}\",\"what\":{},\"why\":{},\"instead\":{},\"times\":{}}}", q(&self.files[f.file]), f.line, f.verdict.word(), q(&f.what), q(&f.why), q(&f.instead), f.times))
+            .map(|f| format!("{{\"file\":{},\"line\":{},\"verdict\":\"{}\",\"what\":{},\"why\":{},\"instead\":{},\"times\":{},\"sql\":{}}}", q(&self.files[f.file]), f.line, f.verdict.word(), q(&f.what), q(&f.why), q(&f.instead), f.times, q(&f.sql)))
             .collect();
         let beside = self.beside.as_ref().map_or(String::new(), |b| {
             let list: Vec<String> = b.differs.iter().map(|d| format!("{{\"file\":{},\"line\":{},\"sql\":{},\"kind\":{},\"nadb\":{},\"mysql\":{},\"times\":{}}}", q(&self.files[d.file]), d.line, q(&d.what), q(d.of.kind), q(&d.of.nadb), q(&d.of.mysql), d.times)).collect();
@@ -1432,7 +1549,7 @@ impl Check {
         let mut ran: Vec<String> = self.ran.iter().map(|(v, n)| format!("{}:{}", q(v), n)).collect();
         ran.sort();
         format!(
-            "{{\"nadb\":{},{}\"statements\":{},\"verdict\":{},\"must_change\":{},\"needs_a_change\":{},\"differs\":{},\"unknown\":{},\"ran\":{{{}}},\"findings\":[{}],\"not_looked_at\":[{}]}}\n",
+            "{{\"nadb\":{},{}\"statements\":{},\"verdict\":{},\"must_change\":{},\"needs_a_change\":{},\"differs\":{},\"unknown\":{},\"ran\":{{{}}},\"tables\":[{}],{}\"findings\":[{}],\"not_looked_at\":[{}]}}\n",
             q(env!("CARGO_PKG_VERSION")),
             beside,
             self.total,
@@ -1442,6 +1559,8 @@ impl Check {
             count(Verdict::Differs),
             count(Verdict::Unknown),
             ran.join(","),
+            self.tables.iter().map(|(t, n)| format!("{{\"name\":{},\"rows\":{}}}", q(t), n)).collect::<Vec<_>>().join(","),
+            self.source.as_ref().map_or(String::new(), |s| s.json()),
             items.join(","),
             self.unseen(logged).iter().map(|u| q(u)).collect::<Vec<_>>().join(",")
         )

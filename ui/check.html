@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>nadb check</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='3' width='14' height='3' rx='1' fill='%231d5f8a'/%3E%3Crect x='1' y='8' width='10' height='3' rx='1' fill='%2356606c'/%3E%3Crect x='1' y='13' width='12' height='2' rx='1' fill='%2356606c'/%3E%3C/svg%3E">
+<script src="js/check-report.js" defer></script>
+<script type="module" src="js/check.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top plain">
+  <div class="brand"><span class="wordmark">nadb</span> <span class="muted">check</span></div>
+</header>
+<main id="main" class="check" tabindex="-1">
+  <p id="error" class="panel error" role="alert" hidden></p>
+
+  <section id="give" class="panel" hidden>
+    <h1>What would have to change to move this database to nadb?</h1>
+    <p>Drop a dump of it here. nadb runs every statement on a database made for this check, and says which it refuses and what to do instead.</p>
+    <p class="stays">Everything stays on this machine. Nothing is sent anywhere, and your MySQL is not touched.</p>
+    <div id="drop" class="drop">
+      <p>Drop a dump, a folder of migrations, a query log or the application's source</p>
+      <button type="button" id="pick-files">Choose files</button>
+      <button type="button" id="pick-folder">Choose a folder</button>
+      <input id="files" type="file" multiple hidden>
+      <input id="folder" type="file" webkitdirectory hidden>
+    </div>
+    <ul id="items" class="items" aria-label="What is checked"></ul>
+    <p id="order" class="muted small" hidden>Dumps and migrations are run in this order.</p>
+    <details>
+      <summary>How to make these files</summary>
+      <p>The dump, with its rows if you can (rows that nadb refuses are found too):</p>
+      <pre class="sql">mysqldump --routines --events --triggers shop &gt; shop.sql</pre>
+      <p>The query log, over a time in which the application does all it does. It slows MySQL down a little:</p>
+      <pre class="sql">SET GLOBAL general_log_file = '/tmp/queries.log'; SET GLOBAL general_log = ON;</pre>
+      <p>Of the source, SQL written as text is tried. What an ORM or query builder makes is in no file: only the query log has it.</p>
+      <p><label for="db">Database of statements that name none</label> <input id="db" type="text" placeholder="app" autocomplete="off" spellcheck="false"></p>
+    </details>
+    <p class="give-end"><button type="button" id="start" class="main" disabled>Check it</button> <span id="start-said" class="muted" role="status"></span></p>
+  </section>
+
+  <section id="going" class="panel" aria-live="polite" hidden>
+    <h1 id="going-title">Checking</h1>
+    <div class="bar"><span id="bar"></span></div>
+    <p id="going-file" class="mono"></p>
+    <p id="going-said" class="going"></p>
+    <p id="going-must" class="going error"></p>
+    <p><button type="button" id="stop">Stop</button></p>
+  </section>
+
+  <div id="done" hidden>
+    <p class="toolbar">
+      <button type="button" id="save-html">Save as a page to pass on</button>
+      <button type="button" id="save-json" class="quiet">Save as JSON</button>
+      <button type="button" id="again" class="quiet">Check something else</button>
+    </p>
+    <div id="report"></div>
+  </div>
+</main>
+<noscript><p class="panel">This page needs JavaScript. Without it: nadb check FILE.sql --html report.html</p></noscript>
+</body>
+</html>

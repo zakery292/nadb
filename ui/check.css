@@ -1,0 +1,67 @@
+/* nadb check: the page and the report (docs/12). Its colours and type are
+   those of style.css. */
+
+.top.plain { display: block; padding-bottom: .7rem; }
+main.check { max-width: 68rem; margin: 0 auto; }
+.check h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 .4rem; }
+.check > div > .toolbar { margin-bottom: 1rem; }
+.check [hidden] { display: none; }
+
+/* The answer */
+.answer { box-shadow: inset 4px 0 0 var(--muted); }
+.answer[data-state="bad"] { box-shadow: inset 4px 0 0 var(--down); }
+.answer[data-state="warn"] { box-shadow: inset 4px 0 0 var(--warn); }
+.answer[data-state="good"] { box-shadow: inset 4px 0 0 var(--good); }
+.answer p:last-child { margin-bottom: 0; }
+
+/* Causes and places */
+.check summary { cursor: pointer; }
+.cause { border-top: 1px solid var(--rule); padding: .55rem 0; }
+.cause > summary { font-weight: 600; overflow-wrap: anywhere; }
+.cause-n {
+  display: inline-block; min-width: 1.9rem; text-align: center; margin: 0 .3rem 0 .1rem; padding: 0 .35rem;
+  border: 1px solid var(--rule-strong); border-radius: var(--r-sm); background: var(--paper);
+}
+.instead { margin: .5rem 0; padding: .4rem .6rem; background: var(--keeper-wash); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.places { list-style: none; margin: .3rem 0 0; padding: 0; }
+.place { padding: .4rem 0 .2rem; }
+.where { margin: 0 0 .2rem; overflow-wrap: anywhere; }
+.place .small { margin-bottom: .2rem; overflow-wrap: anywhere; }
+pre.sql {
+  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: .82rem;
+  max-height: 10rem; overflow: auto; background: var(--paper); padding: .4rem .5rem; border-radius: var(--r-sm);
+}
+.more-left { color: var(--warn); margin: .4rem 0 0; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin: .4rem 0; }
+.two dt { color: var(--muted); font-size: .84rem; }
+.two dd { margin: 0; }
+.tables { max-width: 40rem; }
+.tables td { overflow-wrap: anywhere; }
+.filter { position: sticky; top: 0; z-index: 2; background: var(--paper); padding: .5rem 0; margin-bottom: .5rem; }
+.filter input { flex: 1 1 12rem; }
+.filter select { max-width: 16rem; }
+
+/* The files to check */
+.drop { border: 2px dashed var(--rule-strong); border-radius: var(--r-md); padding: 1.4rem 1rem; text-align: center; margin: .8rem 0; }
+.drop.over { border-color: var(--keeper); background: var(--keeper-wash); }
+.drop p { margin-bottom: .7rem; }
+.stays { color: var(--good); font-weight: 600; }
+.items { list-style: none; margin: 0 0 .8rem; padding: 0; }
+.items li { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .7rem; padding: .45rem 0; border-top: 1px solid var(--rule); }
+.item-name { flex: 1 1 14rem; overflow-wrap: anywhere; font-weight: 600; }
+.item-name .muted { display: block; font-weight: 400; font-size: .87rem; }
+.check .bar { max-width: none; }
+.going { margin: 0; }
+button.main { border-color: var(--keeper); }
+.give-end, .going + p { margin: .9rem 0 0; }
+.where strong { margin-left: .3rem; }
+
+@media (max-width: 640px) {
+  .two { grid-template-columns: 1fr; }
+  .filter { position: static; }
+  .filter select, .filter input { flex: 1 1 100%; max-width: 100%; }
+}
+@media print {
+  .filter { display: none; }
+  pre.sql { max-height: none; }
+}
