@@ -2282,6 +2282,17 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert!(run(&db, "INSERT INTO kid VALUES (2)").is_err());
         run(&db, "DELETE FROM pp").unwrap();
         assert_eq!(r("SELECT COUNT(*) FROM kid"), vec!["0"]);
+        // Copied in chunks (ten rows, chunks of three): ids kept, then made.
+        run(&db, "CREATE TABLE big (n INT)").unwrap();
+        run(&db, "INSERT INTO big VALUES (5), (3), (9), (1), (7), (2), (8), (0), (6), (4)").unwrap();
+        run(&db, "ALTER TABLE big ADD COLUMN m INT DEFAULT 1").unwrap();
+        assert_eq!(r("SELECT GROUP_CONCAT(n ORDER BY n), SUM(m) FROM big"), vec!["0,1,2,3,4,5,6,7,8,9,10"]);
+        assert_eq!(r("SELECT n FROM big LIMIT 4"), vec!["5", "3", "9", "1"], "written order");
+        run(&db, "ALTER TABLE big ADD PRIMARY KEY (n)").unwrap();
+        run(&db, "ALTER TABLE big DROP PRIMARY KEY").unwrap();
+        run(&db, "INSERT INTO big VALUES (1, 1)").unwrap();
+        assert_eq!(r("SELECT COUNT(*), COUNT(DISTINCT n) FROM big"), vec!["11,10"]);
+        assert_eq!(r("SELECT n FROM big LIMIT 3"), vec!["0", "1", "2"], "the order of the key it lost");
         // A UNIQUE NOT NULL key alone: still no primary key, MySQL's too.
         run(&db, "CREATE TABLE u (a INT NOT NULL UNIQUE, b INT)").unwrap();
         run(&db, "INSERT INTO u VALUES (2, 1), (1, 2)").unwrap();

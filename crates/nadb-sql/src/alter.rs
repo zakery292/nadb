@@ -1110,7 +1110,9 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
     let mut cat2 = cat.clone();
     cat2.tables.insert(c.name.clone(), new.clone());
     let short = c.name.rsplit_once('.').map_or(c.name.as_str(), |(_, s)| s).to_string();
-    let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, ..Ctx::default() };
+    // (New hidden row ids keep one salt through the copy: rows stay in
+    // their order from chunk to chunk.)
+    let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, row_salt: Some(c.new_id as u64), ..Ctx::default() };
     let mut batch = Batch::default();
     let began = std::time::Instant::now();
     let r: Result<(), String> = (|| {
