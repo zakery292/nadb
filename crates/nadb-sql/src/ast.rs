@@ -224,6 +224,8 @@ pub struct CreateTable {
     /// CREATE TABLE ... [AS] SELECT: the columns and rows come from this
     /// query too (exec writes the table out as a plain CREATE TABLE).
     pub select: Option<Box<Select>>,
+    /// CREATE TABLE t LIKE u (or (LIKE u)): u's definition, not its rows.
+    pub like: Option<String>,
 }
 
 /// What an element of a CREATE TABLE body is.
@@ -283,7 +285,7 @@ pub enum AlterAction {
 
 impl CreateTable {
     pub fn empty(name: String) -> CreateTable {
-        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None }
+        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None, like: None }
     }
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| match v {

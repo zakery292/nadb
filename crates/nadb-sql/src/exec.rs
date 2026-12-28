@@ -274,6 +274,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateView(v) => return crate::views::create(v, cat, rd, ctx, s),
         Stmt::DropView { names, if_exists } => return crate::views::drop(names, *if_exists, cat, s),
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
+        Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
             let name = qualify(s, &ct.name);
             if cat.get(&name).is_some() || cat.views.contains_key(&name) {
@@ -983,6 +984,23 @@ fn row_alias_expr(e: &Expr, (alias, cols): &(String, Option<Vec<String>>), t: &T
 /// of the type it has (a table column's, else one fitted to the values);
 /// then the rows go in, by name, in the same batch (one entry, as MySQL 8:
 /// a failed row leaves no table). As MySQL, no keys are copied.
+/// CREATE TABLE t LIKE u: u's definition as a CREATE TABLE of t (M5.3).
+fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    let name = qualify(s, &ct.name);
+    let from = qualify(s, ct.like.as_deref().unwrap_or_default());
+    if cat.views.contains_key(&from) {
+        return Err(format!("'{}' is not BASE TABLE", from));
+    }
+    let def = cat.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
+    let sql = cat.create_sql.get(&from).ok_or_else(|| format!("table {} does not exist", from))?;
+    let (db, short) = name.split_once('.').unwrap_or(("", &name));
+    let text = crate::alter::like_sql(sql, def, short)?;
+    let q = |n: &str| format!("`{}`", n.replace('`', "``"));
+    let text = text.replacen(&format!("CREATE TABLE {}", q(short)), &format!("CREATE TABLE {}{}.{}", if ct.if_not_exists { "IF NOT EXISTS " } else { "" }, q(db), q(short)), 1);
+    let stmt = crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... LIKE: {}", e.msg))?.remove(0).stmt;
+    execute(&stmt, &text, cat, rd, ctx, s)
+}
+
 fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let name = qualify(s, &ct.name);
     if cat.get(&name).is_some() {
@@ -2263,5 +2281,38 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         run(&db, "INSERT INTO u VALUES (2, 1), (1, 2)").unwrap();
         assert!(run(&db, "INSERT INTO u VALUES (1, 3)").is_err());
         assert_eq!(r("SELECT * FROM u ORDER BY a"), vec!["1,2", "2,1"]);
+    }
+
+    /// M5.3: CREATE TABLE t LIKE u, as MySQL 8.0.45: columns, keys and
+    /// checks (renamed t_chk_n in the old names' order), no foreign key
+    /// (its index stays), no rows, the counter from 1.
+    #[test]
+    fn create_table_like() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+        run(&db, "CREATE TABLE src (id INT AUTO_INCREMENT PRIMARY KEY, p INT, v VARCHAR(10) NOT NULL DEFAULT 'q', g INT AS (p * 2), UNIQUE KEY uv (v), CONSTRAINT fp FOREIGN KEY (p) REFERENCES p (id), CHECK (p >= 0), CONSTRAINT named CHECK (v <> 'bad')) AUTO_INCREMENT=50").unwrap();
+        run(&db, "INSERT INTO p VALUES (1)").unwrap();
+        run(&db, "INSERT INTO src (p, v) VALUES (1, 'a')").unwrap();
+        run(&db, "CREATE TABLE cp LIKE src").unwrap();
+        run(&db, "CREATE TABLE cp2 (LIKE src)").unwrap();
+        assert_eq!(r("SELECT COUNT(*) FROM cp"), vec!["0"]);
+        run(&db, "INSERT INTO cp (p, v) VALUES (99, 'z')").unwrap();
+        assert_eq!(r("SELECT id, p, v, g FROM cp"), vec!["1,99,z,198"]);
+        assert!(run(&db, "INSERT INTO cp (v) VALUES ('bad')").unwrap_err().contains("cp_chk_1"));
+        assert!(run(&db, "INSERT INTO cp (v) VALUES ('z')").is_err(), "the unique key came too");
+        let cat = Catalog::load(&db).unwrap();
+        let ddl = crate::describe::create_table(&cat, cat.get("app.cp").unwrap());
+        assert!(ddl.contains("CONSTRAINT `cp_chk_2` CHECK (p >= 0)") && !ddl.contains("FOREIGN") && !ddl.contains("AUTO_INCREMENT=") && ddl.contains("KEY `fp` (`p`)"), "{}", ddl);
+        assert!(run(&db, "CREATE TABLE cp LIKE src").unwrap_err().contains("already exists"));
+        run(&db, "CREATE TABLE IF NOT EXISTS cp LIKE src").unwrap();
+        assert!(run(&db, "CREATE TABLE nx LIKE nothere").unwrap_err().contains("does not exist"));
+        run(&db, "CREATE VIEW vw AS SELECT * FROM src").unwrap();
+        assert!(run(&db, "CREATE TABLE cv LIKE vw").unwrap_err().ends_with("is not BASE TABLE"));
+        // A keyless table stays keyless.
+        run(&db, "CREATE TABLE nk (a INT)").unwrap();
+        run(&db, "CREATE TABLE cnk LIKE nk").unwrap();
+        run(&db, "INSERT INTO cnk VALUES (1), (1)").unwrap();
+        assert_eq!(r("SELECT * FROM cnk"), vec!["1", "1"]);
     }
 }

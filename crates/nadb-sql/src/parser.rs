@@ -1446,6 +1446,19 @@ impl<'a> Parser<'a> {
         let name = self.table_name()?;
         let mut t = CreateTable::empty(name);
         t.if_not_exists = if_not_exists;
+        // CREATE TABLE t LIKE u, CREATE TABLE t (LIKE u).
+        let bracket = matches!(self.peek(), Tok::Sym("(")) && self.is_kw_at(1, "LIKE");
+        if self.is_kw("LIKE") || bracket {
+            if bracket {
+                self.expect_sym("(")?;
+            }
+            self.expect_kw("LIKE")?;
+            t.like = Some(self.table_name()?);
+            if bracket {
+                self.expect_sym(")")?;
+            }
+            return Ok(t);
+        }
         // CREATE TABLE t [(...)] [options] [AS] SELECT ...: where the query starts.
         let query_next = |p: &Self| {
             p.is_kw("AS") || p.sel_at(0) || (matches!(p.peek(), Tok::Sym("(")) && (p.sel_at(1) || matches!(p.peek_at(1), Tok::Sym("("))))

@@ -1241,6 +1241,37 @@ fn show(vals: &[Value]) -> String {
 /// CREATE TABLE's statement with the indexes its foreign keys need (as
 /// MySQL, which adds one for a key no index serves), or None when none is
 /// needed or the table is one this module cannot rewrite.
+/// CREATE TABLE `short` LIKE the table of `sql` (its stored CREATE TABLE):
+/// columns, keys and checks as MySQL copies them; no foreign keys (an index
+/// made for one stays, as a key of its own), no AUTO_INCREMENT counter;
+/// every check renamed <new>_chk_n, in the order of the old names (as
+/// MySQL 8.0.45: check names are the database's, so none is kept).
+pub(crate) fn like_sql(sql: &str, def: &TableDef, short: &str) -> Result<String, String> {
+    let Some(Stmt::CreateTable(ct)) = crate::parse_script(sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
+        return Err(format!("catalog entry for {} is not a CREATE TABLE", def.name));
+    };
+    let mut w = Work::from(&ct, def)?;
+    w.checks.sort_by_key(|(n, _)| n.to_lowercase());
+    for (i, (n, _)) in w.checks.iter_mut().enumerate() {
+        *n = format!("{}_chk_{}", short, i + 1);
+    }
+    w.short = short.to_string();
+    w.fks.clear();
+    w.made.clear();
+    // (Every AUTO_INCREMENT=n of the options goes: the copy starts at 1.)
+    let mut opts = String::new();
+    let mut rest = w.options.as_str();
+    while let Some(i) = rest.to_ascii_uppercase().find("AUTO_INCREMENT") {
+        opts.push_str(&rest[..i]);
+        let after = rest[i + "AUTO_INCREMENT".len()..].trim_start();
+        let after = after.strip_prefix('=').unwrap_or(after).trim_start();
+        rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    opts.push_str(rest);
+    w.options = opts.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok(w.sql())
+}
+
 pub(crate) fn with_fk_indexes(ct: &CreateTable, def: &TableDef) -> Result<Option<String>, String> {
     if ct.foreign_keys.is_empty() {
         return Ok(None);
