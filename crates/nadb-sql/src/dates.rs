@@ -1,14 +1,20 @@
 //! MySQL's date and time functions. Dates are text in nadb ("2026-03-29",
 //! "2026-03-29 01:02:03.456"), so these read text and answer text; what
 //! cannot be read as a date answers NULL, as in MySQL. The session's time
-//! zone is an offset, `zone::offset`.
+//! zone is `zone::offset`.
 
 use crate::value::Value;
 
 const DAY: i64 = 86_400_000_000; // microseconds
-/// The session's time zone in microseconds east.
-fn east() -> i64 {
-    i64::from(crate::zone::offset()) * 60_000_000
+/// UNIX_TIMESTAMP of a time in UTC.
+pub(crate) const UNIX_OF_UTC: &str = "\u{1}unix";
+
+/// UTC in the session's time zone, in microseconds, and back.
+fn to_local(us: i64) -> i64 {
+    crate::tz::local_us(us, crate::zone::offset())
+}
+fn to_utc(us: i64) -> i64 {
+    crate::tz::utc_us(us, crate::zone::offset())
 }
 
 const EPOCH: i64 = 719_528; // TO_DAYS('1970-01-01')
@@ -140,9 +146,9 @@ impl Dt {
             // An offset, +hh:mm: the time in the session's zone.
             if let [s @ (b'+' | b'-'), h1, h2, b':', m1, m2] = rest {
                 if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) {
-                    let off = zone(&String::from_utf8_lossy(rest))?;
+                    let off = minutes(&String::from_utf8_lossy(rest))?;
                     let _ = s;
-                    return Dt::at(x.micros()? - off + east(), true, x.fsp).map(|x| (x, true));
+                    return Dt::at(to_local(x.micros()? - i64::from(off) * 60_000_000), true, x.fsp).map(|x| (x, true));
                 }
             }
         }
@@ -250,7 +256,7 @@ const MAX_TIME: i64 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
 
 /// A time zone as microseconds east: +hh:mm, or UTC. Names answer NULL, as
 /// MySQL's without its time zone tables.
-fn zone(s: &str) -> Option<i64> {
+fn minutes(s: &str) -> Option<i32> {
     let (sign, r) = match s.as_bytes().first()? {
         b'+' => (1, &s[1..]),
         b'-' => (-1, &s[1..]),
@@ -260,8 +266,25 @@ fn zone(s: &str) -> Option<i64> {
     if h.is_empty() || h.len() > 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let min = sign * (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?);
-    (m < "60" && (-839..=840).contains(&min)).then_some(min * 60_000_000)
+    let min = sign * (h.parse::<i32>().ok()? * 60 + m.parse::<i32>().ok()?);
+    (m < "60" && (-839..=840).contains(&min)).then_some(min)
+}
+
+/// A zone as CONVERT_TZ names it, for `tz::local`; None: there is none.
+pub(crate) fn zone(s: &str) -> Result<Option<i32>, String> {
+    match minutes(s) {
+        Some(m) => Ok(Some(m)),
+        None if s.is_empty() || s.starts_with(['+', '-']) => Ok(None),
+        None => crate::tz::find(s),
+    }
+}
+
+/// The moment a text with an offset (+01:00) names, in microseconds.
+pub(crate) fn utc_of(t: &str) -> Option<i64> {
+    let t = t.trim();
+    let (head, off) = t.split_at_checked(t.len().checked_sub(6)?)?;
+    let off = minutes(off).filter(|_| off.starts_with(['+', '-']))?;
+    Some(Dt::parse(&Value::Text(head.into())).filter(|x| x.timed)?.micros()? - i64::from(off) * 60_000_000)
 }
 
 /// WEEK()'s number and the year it belongs to, as MySQL counts them.
@@ -876,7 +899,7 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         "date" | "time" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter" | "dayofweek" | "weekday" | "dayofyear" | "weekofyear" | "dayname" | "monthname" | "last_day" | "to_days" | "from_days"
         | "time_to_sec" | "sec_to_time" | "to_seconds" => 1..=1,
         "week" | "yearweek" | "timestamp" | "from_unixtime" => 1..=2,
-        "unix_timestamp" | "curtime" | "current_time" | "utc_time" => 0..=1,
+        "unix_timestamp" | UNIX_OF_UTC | "curtime" | "current_time" | "utc_time" => 0..=1,
         "datediff" | "timediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "addtime" | "subtime" | "time_format" => 2..=2,
         "timestampdiff" | "timestampadd" | "convert_tz" | "maketime" => 3..=3,
         "date_add" | "date_sub" | "adddate" | "subdate" => 2..=3,
@@ -947,7 +970,7 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             Some(time_text(if neg { -t } else { t }, n))
         })),
         "curtime" | "current_time" | "utc_time" => {
-            let utc = (name == "utc_time").then(|| crate::zone::shifted(now, -crate::zone::offset()));
+            let utc = (name == "utc_time").then(|| crate::zone::utc_now(now));
             let now = utc.as_deref().unwrap_or(now);
             let f = arg(0).as_i128().unwrap_or(0).clamp(0, 6) as usize;
             txt(now.get(11..if f == 0 { 19 } else { 20 + f }).map(String::from))
@@ -956,9 +979,9 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             1 => txt(dt().filter(|x| x.days().is_some()).map(|x| Dt { timed: true, ..x }.text())),
             _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, x.fsp.max(f))).map(|x| x.text())),
         },
-        "unix_timestamp" => {
-            let x = if a.is_empty() { Dt::parse(&Value::Text(now[..19].into())) } else { dt() };
-            match x.map(|x| (x.micros().map_or(0, |us| us - east()), x.fsp)) {
+        "unix_timestamp" | UNIX_OF_UTC => {
+            let x = if a.is_empty() { Dt::parse(&Value::Text(crate::zone::utc_now(&now[..19]))) } else { dt() };
+            match x.map(|x| (x.micros().map_or(0, |us| if name == UNIX_OF_UTC || a.is_empty() { us } else { to_utc(us) }), x.fsp)) {
                 None if a.first().is_some_and(|v| v.is_null()) => Value::Null,
                 None => Value::Int(0),
                 // Outside what a timestamp holds: 0.
@@ -974,7 +997,7 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
                 Value::Int(i) => Some((*i as i128 * 1_000_000, 0)),
                 v => v.as_f64().map(|f| ((f * 1e6).round() as i128, 6)),
             };
-            let x = secs.filter(|(us, _)| (0..32_536_771_200_000_000).contains(us)).and_then(|(us, f)| Dt::at(us as i64 + east(), true, f));
+            let x = secs.filter(|(us, _)| (0..32_536_771_200_000_000).contains(us)).and_then(|(us, f)| Dt::at(to_local(us as i64), true, f));
             match (x, a.len()) {
                 (x, 1) => txt(x.map(|x| x.text())),
                 (x, _) => txt(x.zip(text(1)).and_then(|(x, f)| format(&x, &f))),
@@ -988,17 +1011,24 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             },
             _ => Value::Null,
         },
-        "convert_tz" => txt((|| {
-            let (from, to) = (zone(&text(1)?)?, zone(&text(2)?)?);
+        "convert_tz" => {
+            let named = |i: usize| text(i).map_or(Ok(None), |t| zone(&t));
+            let (from, to) = match (named(1), named(2)) {
+                (Ok(f), Ok(t)) => (f, t),
+                (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+            };
+            txt((|| {
+            let (from, to) = (from?, to?);
             let x = Dt { timed: true, ..dt()? };
-            let utc = x.micros()? - from;
+            let utc = crate::tz::utc_us(x.micros()?, from);
             // Outside what a timestamp holds (the second 0 is), it is left as
             // it is.
             if !(1_000_000..32_536_771_200_000_000).contains(&utc) {
                 return Some(x.text());
             }
-            Some(Dt::at(utc + to, true, x.fsp)?.text())
-        })()),
+            Some(Dt::at(crate::tz::local_us(utc, to), true, x.fsp)?.text())
+            })())
+        }
         "extract" => {
             let unit = text(0).unwrap_or_default();
             if !matches!(unit.as_str(), "year" | "quarter" | "month" | "week" | "day" | "hour" | "minute" | "second" | "microsecond" | "year_month") {

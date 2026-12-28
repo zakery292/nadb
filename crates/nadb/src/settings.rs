@@ -2,6 +2,7 @@
 //! autocommit, foreign_key_checks, sql_mode, time_zone and whether its
 //! transactions may write. Other settings are passed over, as before.
 
+use nadb_sql::tz::NAMED;
 use nadb_sql::lexer::{tokenize, Tok};
 use nadb_sql::session as rules;
 use nadb_sql::session::Isolation;
@@ -34,7 +35,9 @@ impl Settings {
     pub fn frame(&self) -> String {
         let modes = self.modes();
         let mut o = String::new();
-        if self.time_zone.1 != 0 {
+        if self.time_zone.1 == NAMED {
+            o += &format!(" tn:{}", self.time_zone.0.bytes().map(|b| format!("{:02x}", b)).collect::<String>());
+        } else if self.time_zone.1 != 0 {
             o += &format!(" tz:{}", self.time_zone.1);
         }
         if modes != 0 {
@@ -289,7 +292,12 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 if !matches!(v, Value::Text(_)) && !default {
                     return Err((1232, "42000", "Incorrect argument type to variable 'time_zone'".into()));
                 }
-                let (n, off) = rules::time_zone(if default { "SYSTEM" } else { &shown_value }).map_err(|e| (1298, "HY000", e))?;
+                let zone = if default { "SYSTEM" } else { &shown_value };
+                // (A name: whether there is one is seen by who sets it.)
+                let (n, off) = match rules::time_zone(zone) {
+                    Err(_) if zone.starts_with(|c: char| c.is_ascii_alphabetic()) => (zone.to_string(), NAMED),
+                    z => z.map_err(|e| (1298, "HY000", e))?,
+                };
                 Change::TimeZone(n, off)
             }
         };
@@ -430,7 +438,8 @@ mod tests {
         assert_eq!(set("SET sql_select_limit=DEFAULT, timestamp=DEFAULT, unique_checks=0"), Ok(vec![Stamp(0)]));
         assert_eq!(set("SET time_zone='+2:00'"), Ok(vec![TimeZone("+02:00".into(), 120)]));
         assert_eq!(set("/*!40103 SET TIME_ZONE=@v */"), Ok(vec![TimeZone("+00:00".into(), 0)]));
-        assert_eq!(set("SET time_zone='Europe/Paris'"), Err(1298));
+        assert_eq!(set("SET time_zone='Europe/Paris'"), Ok(vec![TimeZone("Europe/Paris".into(), NAMED)]));
+        assert_eq!(set("SET time_zone='2:00'"), Err(1298));
         assert_eq!(set("SET time_zone=5"), Err(1232));
         assert_eq!(set("SET TRANSACTION READ ONLY"), Ok(vec![ReadOnly { next: true, on: true }]));
         assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"), Ok(vec![Isolation { next: false, level: Level::ReadCommitted }, ReadOnly { next: false, on: false }]));

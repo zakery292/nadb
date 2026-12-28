@@ -68,4 +68,10 @@ async function makeDatabase(at, name) {
   try { await c.query(`CREATE DATABASE IF NOT EXISTS \`${name}\``); } finally { await c.end(); }
 }
 
-module.exports = { Server, makeDatabase };
+/** The one a part had beside it. */
+async function dropDatabase(at, name) {
+  const c = await mysql.createConnection(at);
+  try { await c.query(`DROP DATABASE IF EXISTS \`${name}\``); } finally { await c.end(); }
+}
+
+module.exports = { Server, makeDatabase, dropDatabase };

@@ -774,7 +774,7 @@ pub(crate) fn narrow(src: &mut Source, for_: Use, cat: &Catalog, s: &Session) ->
     }
     let Some(rows) = &cat.rows else { return Ok(()) };
     if let Some(g) = rows.guard(&t, for_)? {
-        src.def = g.table.clone();
+        src.def = crate::zone::with_seconds(g.table.clone());
         src.policy = Some(g.plan.iter().map(|e| map_cols(e, &mut |_, n| Some(Expr::Col(Some(src.binding.clone()), n.to_string())))).collect());
     }
     Ok(())

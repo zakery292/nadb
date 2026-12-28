@@ -284,8 +284,8 @@ pub(super) fn block(sel: &Select, sources: &Sources, exprs: &[Expr], filter: &[E
     // (`tighten` may have moved the tables.)
     let mut written: Vec<&TableRef> = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).collect();
     let names = sources.iter().map(|s| match written.iter().position(|t| binding(t).eq_ignore_ascii_case(&s.binding)) {
-        Some(i) => binding(written.remove(i)).to_string(),
-        None => s.binding.clone(),
+        Some(i) => shown(binding(written.remove(i))).to_string(),
+        None => shown(&s.binding).to_string(),
     }).collect();
     trace(|t| (t.after, t.names) = (after, names));
     if sources.is_empty() {
@@ -467,7 +467,7 @@ fn table_name(sources: &Sources, j: usize) -> String {
         Some((_, id)) => format!("<derived{}>", id),
         None if t.names.len() == sources.len() => t.names[j].clone(),
         None if src.binding.eq_ignore_ascii_case(&src.short) => src.short.clone(),
-        None => src.binding.clone(),
+        None => shown(&src.binding).to_string(),
     })
 }
 
@@ -484,7 +484,7 @@ fn access(sources: &Sources, j: usize, conds: &[Expr], plan: &super::Plan, row: 
         match e {
             Some(Expr::Col(q, n)) if !n.starts_with('@') => locate(sources, q.as_deref(), n).map_or(("func".into(), false), |(s, c)| {
                 let (src, col) = (&sources[s], &sources[s].def.columns[c].name);
-                (if src.db == DERIVED_DB { format!("{}.{}", src.binding, col) } else { format!("{}.{}.{}", src.db, table_name(sources, s), col) }, false)
+                (if src.db == DERIVED_DB { format!("{}.{}", shown(&src.binding), col) } else { format!("{}.{}.{}", src.db, table_name(sources, s), col) }, false)
             }),
             Some(e) if refs(e, sources).is_none_or(|r| !r.is_empty()) => ("func".into(), false),
             _ => ("const".into(), true),
@@ -714,7 +714,7 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
     if let Some(why) = refused {
         return Err(why.to_string());
     }
-    super::policy::enter(cat, rd, s, |cat, rd| explain_here(st, cat, rd, ctx, s))
+    super::policy::enter(cat, rd, s, |cat, rd| crate::tz::reading(cat, rd, || explain_here(st, cat, rd, ctx, s)))
 }
 
 fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
@@ -727,7 +727,7 @@ fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
         }
     }
     let _off = Off;
-    let _zone = crate::zone::Zone::new(s.offset);
+    let _zone = crate::zone::enter(s, &ctx.now)?;
     trace(|t| *t = Trace::default());
     ON.set(true);
     let rd = &NoRows(rd);
@@ -930,7 +930,7 @@ mod tests {
         ] {
             assert_eq!(short(&db, sql), want, "{}", sql);
         }
-        for (sql, err) in [("ANALYZE SELECT 1", "not supported"), ("FORMAT=JSON SELECT 1", "not supported"), ("FORMAT=x SELECT 1", "Unknown EXPLAIN format name: 'x'"), ("SELECT * FROM nope", "does not exist"), ("SELECT nope FROM a", "unknown column"), ("INSERT INTO a (nope) VALUES (1)", "unknown column"), ("DROP TABLE a", "expected")] {
+        for (sql, err) in [("ANALYZE SELECT 1", "not supported"), ("FORMAT=JSON SELECT 1", "not supported"), ("FORMAT=x SELECT 1", "Unknown EXPLAIN format name: 'x'"), ("SELECT * FROM nope", "does not exist"), ("SELECT nope FROM a", "Unknown column"), ("INSERT INTO a (nope) VALUES (1)", "unknown column"), ("DROP TABLE a", "expected")] {
             let e = tell(&db, sql).unwrap_err();
             assert!(e.contains(err), "{}: {}", sql, e);
         }

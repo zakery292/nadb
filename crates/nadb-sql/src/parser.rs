@@ -3,6 +3,7 @@
 //! whole dump can be read; `Stmt::Other` says what was skipped.
 
 use crate::ast::*;
+use crate::fullname;
 use crate::lexer::{tokenize, Tok, Token};
 
 #[path = "rows.rs"]
@@ -54,8 +55,15 @@ pub struct Parser<'a> {
     rows: isize,
     /// The last union member read is a VALUES statement.
     values: bool,
-    /// Names of three parts are read here.
+    /// The default database, when it is known.
+    db: Option<String>,
+    /// What fullname.rs has to see: a name of three parts was read; a table
+    /// of another database, or a derived one.
     three: bool,
+    told_db: bool,
+    /// An expression of a table's own is read: its columns are the table's,
+    /// whatever stands before them (as MySQL).
+    own: bool,
     /// Subqueries whose rows were given places so far (rows.rs).
     places: u64,
     /// The WITH names in scope, innermost last.
@@ -107,12 +115,21 @@ const MAX_HEIGHT: usize = 2000;
 pub const NATURAL: &str = "natural join";
 
 /// A union read as a derived table, with its own ORDER BY and LIMIT.
-fn over_union(head: Select, order_by: Vec<(Expr, bool)>, limit: Option<u64>, offset: u64) -> Select {
+fn over_union(head: Select, order_by: Vec<(Expr, bool)>, limit: Option<u64>, offset: u64) -> R<Select> {
+    if !head.union.is_empty() {
+        let mut of = None;
+        order_by.iter().for_each(|(e, _)| crate::query::walk(e, &mut |x| if let Expr::Col(Some(q), _) = x {
+            of = of.or(q.rsplit(crate::query::upsert::OF_DB).next());
+        }));
+        if let Some(t) = of {
+            return Err(ParseError { pos: NOWHERE, msg: format!("Table '{}' from one of the SELECTs cannot be used in global ORDER clause", t) });
+        }
+    }
     // Names in a union's ORDER BY are its result columns.
     let order_by = order_by.into_iter().map(|(e, d)| (crate::query::unqualify(&e), d)).collect();
     let name = "\u{0}union".to_string();
     let from = TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None, shared: None, lateral: false, hints: Vec::new() };
-    Select { items: vec![SelItem::Wild(None)], from: Some(from), order_by, limit, offset, ..Select::nothing() }
+    Ok(Select { items: vec![SelItem::Wild(None)], from: Some(from), order_by, limit, offset, ..Select::nothing() })
 }
 
 /// `parts` joined by an associative operator, as a balanced tree: as many
@@ -150,7 +167,13 @@ fn fitting(n: &str) -> Option<String> {
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, three: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false })
+    }
+
+    /// Its statements are read for a session whose database is `db` ("": none).
+    pub fn in_db(mut self, db: &str) -> Self {
+        self.db = Some(db.to_string()).filter(|d| !d.is_empty());
+        self
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -361,7 +384,11 @@ impl<'a> Parser<'a> {
         let sub = self.query_in_brackets();
         if !matches!(self.peek(), Tok::Sym("(")) || sub {
             let table = self.from_ref()?;
-            self.joined = Joined::Table(table.alias.clone().unwrap_or_else(|| table.name.clone()));
+            let name = table.alias.as_ref().unwrap_or(&table.name);
+            let derived = table.sub.is_some() || table.db.as_deref() == Some(crate::query::DERIVED_DB);
+            let of = if derived { Some("") } else { table.db.as_deref() };
+            self.told_db |= of.is_some();
+            self.joined = Joined::Table(of.map_or(name.clone(), |d| fullname::beside(name, d)));
             return Ok(vec![Join { kind: JoinKind::Inner, table, on: None, groups: Vec::new() }]);
         }
         self.bump();
@@ -595,9 +622,9 @@ impl<'a> Parser<'a> {
                 let (limit, offset) = self.limit()?;
                 if self.values && head.limit.is_none() && head.from.is_none() {
                     rows::unsorted(&head, &order_by)?;
-                    return Ok(if head.union.is_empty() { Select { limit, offset, ..head } } else if limit.is_none() { head } else { over_union(head, Vec::new(), limit, offset) });
+                    return Ok(if head.union.is_empty() { Select { limit, offset, ..head } } else if limit.is_none() { head } else { over_union(head, Vec::new(), limit, offset)? });
                 }
-                return Ok(over_union(head, order_by, limit, offset));
+                return over_union(head, order_by, limit, offset);
             }
             // (VALUES ROW(1), ROW(2) ORDER BY ...)
             if self.values && !paren {
@@ -605,7 +632,7 @@ impl<'a> Parser<'a> {
                 rows::unsorted(&head, &by)?;
                 if !head.union.is_empty() && head.limit.is_some() {
                     let (limit, offset) = (head.limit.take(), std::mem::take(&mut head.offset));
-                    return Ok(over_union(head, Vec::new(), limit, offset));
+                    return over_union(head, Vec::new(), limit, offset);
                 }
             }
             return Ok(head);
@@ -657,7 +684,7 @@ impl<'a> Parser<'a> {
         if order_by.is_empty() && limit.is_none() && offset == 0 {
             return Ok(head);
         }
-        Ok(over_union(head, order_by, limit, offset))
+        over_union(head, order_by, limit, offset)
     }
 
     /// One union member: `SELECT ...` or `( SELECT ... )` (true).
@@ -893,6 +920,14 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.bump();
                 items.push(SelItem::Wild(Some(t)));
+            } else if matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) && [1, 3].iter().all(|&i| matches!(self.peek_at(i), Tok::Sym("."))) && matches!(self.peek_at(4), Tok::Sym("*")) {
+                let d = self.ident()?;
+                self.bump();
+                let t = self.ident()?;
+                self.bump();
+                self.bump();
+                self.three = true;
+                items.push(SelItem::Wild(Some(fullname::full(&d, &t))));
             } else {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
@@ -950,6 +985,8 @@ impl<'a> Parser<'a> {
                         .into_iter()
                         .flat_map(|it| match it {
                             SelItem::Wild(None) if shares => vec![SelItem::Joined(Box::new(self.joined.clone()))],
+                            // (Of two of one name the plain one is the default database's.)
+                            SelItem::Wild(None) if self.told_db => self.joined.tables().into_iter().map(|b| SelItem::Wild(Some(if b.contains('\u{3}') { b } else { fullname::beside(&b, fullname::DEFAULT) }))).collect(),
                             SelItem::Wild(None) => self.joined.tables().into_iter().map(|b| SelItem::Wild(Some(b))).collect(),
                             it => vec![it],
                         })
@@ -996,9 +1033,17 @@ impl<'a> Parser<'a> {
             }
             // (OF: the others are locked too.)
             if self.eat_kw("OF") {
-                sel.lock_of.push(self.ident()?);
-                while self.eat_sym(",") {
-                    sel.lock_of.push(self.ident()?);
+                loop {
+                    let t = self.ident()?;
+                    sel.lock_of.push(if self.eat_sym(".") {
+                        self.three = true;
+                        fullname::full(&t, &self.ident()?)
+                    } else {
+                        t
+                    });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
                 }
             }
             let skip = self.eat_kw("SKIP");
@@ -1080,13 +1125,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("SET")?;
         let mut sets = Vec::new();
         loop {
-            let (mut q, mut c) = (None, self.ident()?);
-            // [[database.]table.]column
-            for _ in 0..2 {
-                if self.eat_sym(".") {
-                    q = Some(std::mem::replace(&mut c, self.ident()?));
-                }
-            }
+            let Expr::Col(q, c) = self.column_ref()? else { return self.err("expected a column") };
             self.expect_sym("=")?;
             sets.push((q, c, self.expr()?));
             if !self.eat_sym(",") {
@@ -1250,8 +1289,9 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         (self.begin, self.calc, self.rows) = (self.p, false, 0);
+        (self.three, self.told_db, self.own) = (false, false, false);
         let start = self.pos();
-        let stmt = if let Some(a) = self.index_stmt()? {
+        let mut stmt = if let Some(a) = self.index_stmt()? {
             Stmt::AlterTable(a)
         } else if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || (self.is_kw_at(1, "TEMPORARY") && self.is_kw_at(2, "TABLE"))) {
             self.bump();
@@ -1403,6 +1443,11 @@ impl<'a> Parser<'a> {
             return self.err("expected ';' after the statement");
         }
         self.rows_read()?;
+        if self.three || self.told_db {
+            fullname::resolve(&mut stmt, self.db.as_deref(), self.three).map_err(|msg| ParseError { pos: NOWHERE, msg })?;
+            // (EXPLAIN reads its statement by itself.)
+            (self.three, self.told_db) = (false, false);
+        }
         Ok(Some(Parsed { stmt, start, end }))
     }
 
@@ -1599,6 +1644,7 @@ impl<'a> Parser<'a> {
     }
 
     fn create_table(&mut self) -> R<CreateTable> {
+        self.own = true;
         let if_not_exists = if self.eat_kw("IF") {
             self.expect_kw("NOT")?;
             self.expect_kw("EXISTS")?;
@@ -1670,6 +1716,7 @@ impl<'a> Parser<'a> {
                 return self.err("CREATE TABLE ... IGNORE | REPLACE SELECT is not supported yet");
             }
             self.eat_kw("AS");
+            self.own = false;
             t.select = Some(Box::new(self.select()?));
         }
         if t.select.is_none() && t.elements.is_empty() {
@@ -1708,6 +1755,7 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE: None when it holds an action nadb does not run (the
     /// statement is then read as Other("ALTER"), as before).
     fn alter_table(&mut self) -> R<Option<AlterTable>> {
+        self.own = true;
         let name = self.table_name()?;
         let mut actions = Vec::new();
         loop {
@@ -1928,6 +1976,7 @@ impl<'a> Parser<'a> {
             let text = format!("{} INDEX `{}` {}{}", kind.unwrap_or(""), index.replace('`', "``"), rest, using);
             let mut p = Parser::new(text.trim_start())?;
             let mut def = CreateTable::empty(name.clone());
+            p.own = true;
             p.element(&mut def)?;
             if def.indexes.len() != 1 || !matches!(p.peek(), Tok::End) {
                 return self.err("CREATE INDEX name ON table (columns)");
@@ -2378,7 +2427,13 @@ impl<'a> Parser<'a> {
             self.bump();
             Some(Vec::new())
         } else if matches!(self.peek(), Tok::Sym("(")) && !paren_select(self) {
-            Some(self.name_list()?)
+            self.bump();
+            let mut v = vec![self.insert_column(&table)?];
+            while self.eat_sym(",") {
+                v.push(self.insert_column(&table)?);
+            }
+            self.expect_sym(")")?;
+            Some(v)
         } else {
             None
         };
@@ -2442,10 +2497,7 @@ impl<'a> Parser<'a> {
                     named.push(path);
                 }
                 self.expect_sym("=")?;
-                self.three = true;
-                let e = self.expr();
-                self.three = false;
-                on_duplicate.push((c, e?));
+                on_duplicate.push((c, self.expr()?));
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -2455,19 +2507,29 @@ impl<'a> Parser<'a> {
         Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select, row_alias: alias, named, subqueries })
     }
 
+    /// `[[database.]table.]column` of the table of an INSERT.
+    fn insert_column(&mut self, table: &str) -> R<String> {
+        let mut path = vec![self.ident()?];
+        while path.len() < 3 && self.eat_sym(".") {
+            path.push(self.ident()?);
+        }
+        let (db, short) = table.split_once('.').map_or((self.db.as_deref(), table), |(d, t)| (Some(d), t));
+        let ok = match &path[..] {
+            [d, t, _] => t == short && db.is_none_or(|x| x == d),
+            [t, _] => t == short,
+            _ => true,
+        };
+        if !ok {
+            return Err(ParseError { pos: NOWHERE, msg: format!("Unknown column '{}' in 'field list'", path.join(".")) });
+        }
+        Ok(path.pop().expect("one"))
+    }
+
     /// `INSERT ... SET a = 1, b = DEFAULT`: the columns and the row.
     fn insert_set(&mut self, table: &str) -> R<(Vec<String>, Vec<Expr>)> {
         let (mut names, mut row) = (Vec::new(), Vec::new());
         loop {
-            // [[database.]table.]column
-            let mut path = vec![self.ident()?];
-            while path.len() < 3 && self.eat_sym(".") {
-                path.push(self.ident()?);
-            }
-            let name = path.pop().expect("one");
-            if !path.is_empty() && path.join(".") != table && Some(path[path.len() - 1].as_str()) != table.rsplit('.').next() {
-                return self.err(format!("unknown column {}.{}", path.join("."), name));
-            }
+            let name = self.insert_column(table)?;
             if !self.eat_sym(":=") {
                 self.expect_sym("=")?;
             }
@@ -3086,10 +3148,13 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Col(Some(a), "*".into()));
             }
             let b = self.ident()?;
-            // (database.table.column: so far in ON DUPLICATE KEY UPDATE only.)
-            if self.three && self.eat_sym(".") {
+            if self.eat_sym(".") {
                 let c = self.ident()?;
-                return Ok(Expr::Col(Some(format!("{}{}{}", a, crate::query::upsert::OF_DB, b)), c));
+                if self.own {
+                    return Ok(Expr::Col(Some(b), c));
+                }
+                self.three = true;
+                return Ok(Expr::Col(Some(fullname::full(&a, &b)), c));
             }
             return Ok(Expr::Col(Some(a), b));
         }
@@ -3119,7 +3184,12 @@ fn is_type_word(w: &str) -> bool {
 
 /// Parse a whole script (e.g. a mysqldump file).
 pub fn parse_script(src: &str) -> Result<Vec<Parsed>, ParseError> {
-    let mut p = Parser::new(src)?;
+    parse_in(src, "")
+}
+
+/// The same for a session whose database is `db`.
+pub fn parse_in(src: &str, db: &str) -> Result<Vec<Parsed>, ParseError> {
+    let mut p = Parser::new(src)?.in_db(db);
     let mut out = Vec::new();
     while let Some(s) = p.next_stmt()? {
         out.push(s);

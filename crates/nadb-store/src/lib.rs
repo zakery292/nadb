@@ -379,6 +379,7 @@ impl View {
         if cuts.len() < 2 {
             return false;
         }
+        cpu::long();
         let mut edges = vec![start];
         edges.extend(cuts);
         edges.push(end);
@@ -550,6 +551,9 @@ impl View {
     /// `threads`: all such reads of the process together. `blocks`: per stretch.
     fn visit_with(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), mut f: impl FnMut(&[u8], &[u8]) -> bool, threads: usize, blocks: usize) {
         let cuts = self.cuts(start, end, blocks);
+        if cuts.len() >= 2 {
+            cpu::long();
+        }
         let helpers = Helpers::take(threads.min(cuts.len() + 1));
         if cuts.len() < 2 || helpers.0 < 2 {
             return self.visit(start, end, |k, v| !keep(v) || f(k, v));

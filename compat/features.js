@@ -5,6 +5,7 @@
 // or { sql, see } where answers cannot be the same word for word:
 //   see: 'columns'  only the titles of the columns are compared
 //   see: 'works'    only that it is answered, as MySQL does
+// ({db} in a statement is the database.)
 // What stands here is measured, nothing else: a feature not on the list is
 // not covered, and one small example is not the whole of a feature.
 
@@ -48,6 +49,7 @@ const FEATURES = {
   Joins: [
     ['INNER, LEFT, CROSS JOIN', '', 'SELECT p.id a, q.id b FROM fp p LEFT JOIN fq q ON q.g = p.g ORDER BY 1, 2', 'SELECT COUNT(*) x FROM fp CROSS JOIN fq'],
     ['RIGHT JOIN', 'M3.3', 'SELECT p.id a, q.id b FROM fp p RIGHT JOIN fq q ON q.g = p.g ORDER BY 1, 2'],
+    ['database.table.column', '', 'SELECT {db}.fp.id, {db}.q.t FROM fp JOIN fq q ON {db}.fp.id = {db}.q.id ORDER BY {db}.fp.id'],
     ['USING', '', 'SELECT id, fp.t a, fq.t b FROM fp JOIN fq USING (id) ORDER BY id'],
     ['SELECT * over USING', '', 'SELECT * FROM (SELECT id, g FROM fp) a JOIN (SELECT id, t FROM fq) b USING (id) ORDER BY id'],
     ['NATURAL JOIN', '', 'SELECT COUNT(*) x FROM fp NATURAL JOIN (SELECT id, g FROM fq) z'],
@@ -139,6 +141,7 @@ const FEATURES = {
     ['DATE_FORMAT, STR_TO_DATE, EXTRACT, LAST_DAY', '', "SELECT DATE_FORMAT(dt, '%W %d %M %Y %H:%i') a, STR_TO_DATE('05/01/2026', '%d/%m/%Y') b, EXTRACT(YEAR_MONTH FROM d) c, LAST_DAY(d) e FROM fp ORDER BY id"],
     ['UNIX_TIMESTAMP, FROM_UNIXTIME, CONVERT_TZ', '', "SELECT UNIX_TIMESTAMP(dt) a, FROM_UNIXTIME(86400) b, CONVERT_TZ(dt, '+00:00', '+05:30') c FROM fp ORDER BY id"],
     ['Named time zones', '', "SELECT CONVERT_TZ('2026-07-01 12:00:00', 'UTC', 'Europe/Paris') x"],
+    ['SET time_zone to a name', '', "SET time_zone = 'Europe/London'", "SELECT UNIX_TIMESTAMP('2026-07-01 12:00:00') x", "SET time_zone = '+00:00'"],
     ['NOW, CURDATE, CURTIME, UTC_TIMESTAMP, SYSDATE', '', "SELECT NOW() > '2020-01-01' a, CURDATE() > '2020-01-01' b, CURTIME() >= '00:00:00' c, UTC_TIMESTAMP() > '2020-01-01' d, SYSDATE() > '2020-01-01' e"],
     ['SET time_zone', '', "SET time_zone = '+02:00'", 'SELECT FROM_UNIXTIME(0) x', "SET time_zone = '+00:00'"],
     ['TIME columns: compare, sort, TIMEDIFF, ADDTIME', 'M1.2', "SELECT id FROM fp WHERE tm > '9:30' ORDER BY tm", "SELECT TIMEDIFF(tm, '01:00:00') a, ADDTIME(tm, '00:30:00') b, TIME_TO_SEC(tm) c FROM fp ORDER BY id"],

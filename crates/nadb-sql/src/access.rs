@@ -233,7 +233,7 @@ impl<'c> Check<'c> {
                 // (An expression is refused when it runs, or no such column.)
                 let item = v.def.columns.iter().position(|d| d.name.eq_ignore_ascii_case(c)).and_then(|i| sel.items.get(i));
                 let Some(SelItem::Expr(Expr::Col(q, n), _)) = item else { continue };
-                let of = |t: &&Src| q.as_ref().map_or_else(|| matches!(&t.cols, Cols::Of(d) if d.column(n).is_some()), |q| q.eq_ignore_ascii_case(&t.binding));
+                let of = |t: &&Src| q.as_ref().map_or_else(|| matches!(&t.cols, Cols::Of(d) if d.column(n).is_some()), |q| means(&t.binding, q));
                 for t in scope.iter().filter(of) {
                     if !inner.a.column(what, &t.db, &t.tbl, n) {
                         return Err(inner.on_column(what, &t.tbl, n));
@@ -316,7 +316,7 @@ impl<'c> Check<'c> {
             let sel = v.query_text();
             let mut res = Ok(());
             for (q, n) in columns_under(v, col) {
-                let scope = sel.from.iter().flat_map(|f| inner.scope(f, &sel.joins)).filter(|s| q.map_or_else(|| matches!(&s.cols, Cols::Of(d) if d.column(n).is_some()), |q| q.eq_ignore_ascii_case(&s.binding)));
+                let scope = sel.from.iter().flat_map(|f| inner.scope(f, &sel.joins)).filter(|s| q.map_or_else(|| matches!(&s.cols, Cols::Of(d) if d.column(n).is_some()), |q| means(&s.binding, q)));
                 for s in scope {
                     res = res.and_then(|_| inner.reads(&Src { asked: t.asked, target: true, ..s }, n));
                 }
@@ -419,7 +419,7 @@ impl<'c> Check<'c> {
     }
 
     fn star(&self, of: Option<&str>, scopes: &[Vec<Src<'c>>]) -> R {
-        for t in scopes.last().into_iter().flatten().filter(|t| of.is_none_or(|w| w.eq_ignore_ascii_case(&t.binding))) {
+        for t in scopes.last().into_iter().flatten().filter(|t| of.is_none_or(|w| means(&t.binding, w))) {
             if let Cols::Of(def) = &t.cols {
                 self.every("SELECT", (&t.db, &t.tbl), def)?;
                 if self.above(t) {
@@ -458,14 +458,13 @@ impl<'c> Check<'c> {
         if n.starts_with('@') {
             return Ok(());
         }
-        // (Of a name of three parts, the table's: that may ask one too many.)
         // (MySQL asks nothing of what USING compares beyond SELECT.)
         let using = q.is_some_and(|q| q.starts_with(USING_LEFT));
-        let q = q.filter(|_| !using).map(|q| q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q));
+        let q = q.filter(|_| !using);
         let mut lacks = None;
         for scope in scopes.iter().rev() {
             let (mut found, mut maybe) = (false, false);
-            for t in scope.iter().filter(|t| q.is_none_or(|q| q.eq_ignore_ascii_case(&t.binding))) {
+            for t in scope.iter().filter(|t| q.is_none_or(|q| means(&t.binding, q))) {
                 match &t.cols {
                     Cols::Of(def) if def.column(n).is_some() => {
                         found = true;
@@ -526,7 +525,9 @@ impl<'c> Check<'c> {
                 let set_of = |t: &TableRef| -> Vec<&'c str> {
                     let name = t.alias.as_ref().unwrap_or(&t.name);
                     let is = |q: &Option<String>, c: &str| match q {
-                        Some(q) => q.eq_ignore_ascii_case(name),
+                        // (Of two tables of that name the one that has it.)
+                        Some(q) if q.eq_ignore_ascii_case(name) => true,
+                        Some(q) => means(name, q) && scope.iter().any(|s| s.binding.eq_ignore_ascii_case(name) && !matches!(&s.cols, Cols::Of(d) if d.column(c).is_none())),
                         None => scope.len() == 1 || scope.iter().any(|s| s.binding.eq_ignore_ascii_case(name) && matches!(&s.cols, Cols::Of(d) if d.column(c).is_some())),
                     };
                     u.sets.iter().filter(|(q, c, _)| is(q, c)).map(|(_, c, _)| c.as_str()).collect()
@@ -819,6 +820,13 @@ impl<'c> Check<'c> {
             _ => Ok(()),
         }
     }
+}
+
+/// May `q` before a column stand for the table that goes by `binding`?
+/// (fullname.rs: `t` for either of two tables t, then it is asked of both.
+/// Of a name of three parts that was not resolved, the table's.)
+fn means(binding: &str, q: &str) -> bool {
+    crate::fullname::called(binding, q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q))
 }
 
 /// The word DEFAULT for a value: no column.

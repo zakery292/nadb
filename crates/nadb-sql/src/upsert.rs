@@ -33,7 +33,7 @@ impl Scope {
             Some((d, t)) => (d, Some(t)),
             None => (None, None),
         };
-        let hits = self.0.iter().enumerate().filter(|(_, t)| table.is_none_or(|x| t.binding.eq_ignore_ascii_case(x)) && db.is_none_or(|d| t.db.eq_ignore_ascii_case(d))).filter_map(|(i, t)| t.def.column(n).map(|c| (i, c)));
+        let hits = self.0.iter().enumerate().filter(|(_, t)| table.is_none_or(|x| called(&t.binding, x)) && db.is_none_or(|d| t.db.eq_ignore_ascii_case(d))).filter_map(|(i, t)| t.def.column(n).map(|c| (i, c)));
         let (mut first, mut own) = (None, 0);
         for (i, c) in hits {
             first = first.or(Some((i, c)));
@@ -67,7 +67,7 @@ pub(crate) struct Side {
 impl Side {
     /// The table of the SELECT it is a column of.
     pub fn of(&self, q: Option<&str>, n: &str) -> Option<&str> {
-        self.tables.iter().find(|t| q.is_none_or(|q| q.rsplit(OF_DB).next().is_some_and(|q| t.binding.eq_ignore_ascii_case(q))) && t.def.column(n).is_some()).map(|t| &*t.binding)
+        self.tables.iter().find(|t| q.is_none_or(|q| q.rsplit(OF_DB).next().is_some_and(|q| called(&t.binding, q))) && t.def.column(n).is_some()).map(|t| &*t.binding)
     }
 }
 
@@ -141,7 +141,7 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
             let mut with = Select { calc: false, ..sel.clone() };
             for &(i, c) in &cols {
                 if tables.iter().filter(|t| t.binding == tables[i].binding).count() > 1 {
-                    return Err(format!("ON DUPLICATE KEY UPDATE with a column of one of two tables called {} is not supported yet: give them aliases", tables[i].binding));
+                    return Err(format!("ON DUPLICATE KEY UPDATE with a column of one of two tables called {} is not supported yet: give them aliases", shown(&tables[i].binding)));
                 }
                 with.items.push(SelItem::Expr(Expr::Col(Some(tables[i].binding.clone()), tables[i].def.columns[c].name.clone()), None));
             }

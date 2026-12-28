@@ -15,6 +15,7 @@
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
+//!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
 //!   nadb key new FILE                        a new cluster key
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
@@ -71,6 +72,7 @@ mod check;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod zones;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
 #[cfg(feature = "alloc-trace")]
@@ -111,7 +113,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -119,6 +121,7 @@ fn real_main() {
             Some("restore") => &["--cluster", "--key-file", "--tls", "--db", "--verify-only"],
             Some("backup") => &["--cluster", "--key-file", "--tls", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
+            Some("zones") => &["--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
@@ -273,6 +276,12 @@ fn real_main() {
                 std::process::exit(check_page::serve(p.parse().unwrap_or_else(|_| die("--page takes a port"))));
             }
             std::process::exit(check::run(&files, &check::Ask { queries: get("--queries"), db: get("--db"), report: get("--report"), html: get("--html"), source: get("--source"), beside: get("--beside"), progress: flag("--progress") }));
+        }
+        Some("zones") => {
+            if !positional.is_empty() {
+                die("usage: nadb zones [--from DIR] (default /usr/share/zoneinfo)");
+            }
+            zones::load(cluster(), &get("--from").unwrap_or_else(|| "/usr/share/zoneinfo".into()));
         }
         Some("bench") => bench(
             &cluster(),
@@ -655,6 +664,8 @@ pub struct SqlConn {
     /// another when it is lost, but `dropped` (locks.rs).
     pub pinned: bool,
     pub dropped: bool,
+    /// The statement of the next `run`, if it was parsed already.
+    pub given: Option<nadb_sql::ast::Stmt>,
     /// Who waits for the answers: once gone, the connection is closed, which
     /// ends the statement.
     pub client: Option<Stream>,
@@ -688,7 +699,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, client: None, key: None, at: String::new(), spoilt: false, looks: LOOKS }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), spoilt: false, looks: LOOKS }
     }
 
     /// For the clients of node `me`.
@@ -731,7 +742,7 @@ impl SqlConn {
         };
         let mut head = format!("SQL {}{} {}{}", kind, text.len(), wire_name(db), tx);
         if let Some(d) = &mut self.here {
-            return d.ask(&head, text, self.client.as_ref());
+            return d.ask(&head, text, self.given.take(), self.client.as_ref());
         }
         head.push('\n');
         // Header and text written apart: no copy of a large statement.
@@ -791,7 +802,15 @@ impl SqlConn {
     /// Run one statement on the Peacekeeper. Retries only when the statement
     /// certainly did not run (sent to a node that is not the Peacekeeper).
     pub fn run(&mut self, db: &str, text: &str) -> String {
+        self.run_given(db, text, None)
+    }
+
+    /// `given`: the statement in `text`, if it was parsed already. (It goes
+    /// with this text only.)
+    fn run_given(&mut self, db: &str, text: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
+        self.given = given;
         let ans = self.ask(|c| c.once(db, text));
+        self.given = None;
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;
             if !matches!(field(&ans, "error"), Some("statement" | "syntax")) {
@@ -840,7 +859,7 @@ impl SqlConn {
     pub fn line(&mut self, line: &str) -> String {
         self.ask(|c| {
             if let Some(d) = &mut c.here {
-                return d.ask(line, "", c.client.as_ref());
+                return d.ask(line, "", None, c.client.as_ref());
             }
             let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
             w.write_all(format!("{}\n", line).as_bytes())?;

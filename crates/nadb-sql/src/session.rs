@@ -13,6 +13,7 @@ pub const KEEP_ZERO_ID: u8 = 1; // 0 in an AUTO_INCREMENT column stays 0
 pub const ZERO_DATE: u8 = 2; // '0000-00-00'
 pub const ZERO_IN_DATE: u8 = 4; // '2026-00-01' (a DATE; a DATETIME never takes it)
 pub const DIVIDE_BY_ZERO: u8 = 8; // 1/0 written gives NULL, not 1365
+pub const LOOSE_GROUP_BY: u8 = 128; // without ONLY_FULL_GROUP_BY: ungrouped columns may be shown
 
 pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
@@ -50,6 +51,7 @@ pub fn mode_bits(mode: &str) -> u8 {
     let strict = has("STRICT_TRANS_TABLES") || has("STRICT_ALL_TABLES");
     let unless = |n: &str, bit: u8| if strict && has(n) { 0 } else { bit };
     (if has("NO_AUTO_VALUE_ON_ZERO") { KEEP_ZERO_ID } else { 0 }) | unless("NO_ZERO_DATE", ZERO_DATE) | unless("NO_ZERO_IN_DATE", ZERO_IN_DATE) | unless("ERROR_FOR_DIVISION_BY_ZERO", DIVIDE_BY_ZERO)
+        | if has("ONLY_FULL_GROUP_BY") { 0 } else { LOOSE_GROUP_BY }
 }
 
 /// `block_encryption_mode` has three bits of `Session::modes`.
@@ -261,7 +263,7 @@ mod tests {
         assert!(sql_mode("bogus").unwrap_err().contains("can't be set"));
         assert!(sql_mode("ANSI_QUOTES").unwrap_err().contains("not supported"));
         assert_eq!(mode_bits(DEFAULT_SQL_MODE), 0);
-        assert_eq!(mode_bits("NO_AUTO_VALUE_ON_ZERO"), KEEP_ZERO_ID | ZERO_DATE | ZERO_IN_DATE | DIVIDE_BY_ZERO);
+        assert_eq!(mode_bits("NO_AUTO_VALUE_ON_ZERO"), KEEP_ZERO_ID | ZERO_DATE | ZERO_IN_DATE | DIVIDE_BY_ZERO | LOOSE_GROUP_BY);
     }
 
     #[test]

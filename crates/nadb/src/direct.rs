@@ -34,11 +34,12 @@ impl Direct {
         self.asker.lost()
     }
 
-    /// A line of the client port and the text that goes with it, answered.
-    pub fn ask(&mut self, line: &str, text: &str, client: Option<&Stream>) -> std::io::Result<String> {
+    /// A line of the client port and the text that goes with it (`given`: the
+    /// text's statement, if it was parsed already), answered.
+    pub fn ask(&mut self, line: &str, text: &str, given: Option<nadb_sql::ast::Stmt>, client: Option<&Stream>) -> std::io::Result<String> {
         let (reply, answer) = crate::answer::channel();
         let stop = nadb_store::cpu::Stop::default();
-        let (ev, wait) = match self.asker.ask(line, &mut |_| Some(text.to_string()), &reply, &stop) {
+        let (ev, wait) = match self.asker.ask(line, &mut |_| Some(text.to_string()), given, &reply, &stop) {
             Asked::This(ev, wait) => (ev, wait),
             Asked::Ended => return Ok(NOT_LEADER.into()),
             Asked::Else | Asked::Broken => return Err(std::io::Error::other("not a request")),

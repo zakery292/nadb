@@ -15,7 +15,9 @@ pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(8
 pub const ADD_ID: &str = "ALTER TABLE users ADD COLUMN id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT ''";
 /// Is this the error of a users table from before `id`?
 pub fn no_id(e: &str) -> bool {
-    e.to_lowercase().contains("unknown column id")
+    // (Without quotes: so say older versions, one of which may answer.)
+    let e = e.to_lowercase().replace('\'', "");
+    e.split_once("unknown column id").is_some_and(|(_, on)| !on.starts_with(|c: char| c.is_alphanumeric() || "_.$".contains(c)))
 }
 
 /// Grants: one row per account and level; db and tbl are '*' for "every".
@@ -714,6 +716,16 @@ pub fn lit(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_from_before_ids_is_known_by_its_error() {
+        for e in ["Unknown column 'id' in 'field list'", "unknown column id", "unknown column id in nadb_system.users"] {
+            assert!(no_id(e), "{}", e);
+        }
+        for e in ["Unknown column 'idle' in 'field list'", "unknown column id_2", "Unknown column 'x' in 'field list'", ""] {
+            assert!(!no_id(e), "{}", e);
+        }
+    }
 
     #[test]
     fn sha1_vectors() {

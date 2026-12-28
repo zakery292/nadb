@@ -64,7 +64,7 @@ pub fn view_key(name: &str) -> Vec<u8> {
 }
 
 fn parse_select(text: &str, db: &str) -> Result<Select, String> {
-    match crate::parse_script(text).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) {
+    match crate::parse_in(text, db).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) {
         Some(Stmt::Select(sel)) => map_refs(&sel, &mut |t| Ok(t.db.is_none().then(|| TableRef { db: Some(db.into()), ..t.clone() }))),
         _ => Err("not a SELECT".into()),
     }
@@ -233,7 +233,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
     let mut out = Vec::new();
     for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
-        if of.is_some_and(|w| !w.eq_ignore_ascii_case(&binding)) {
+        if of.is_some_and(|w| !crate::fullname::called(&binding, w)) {
             continue;
         }
         let names: Vec<String> = match &t.sub {
@@ -349,7 +349,7 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
     let out = map_refs(sel, &mut |t| {
         let Some(v) = cat.views.get(&full_name(t, s)) else { return Ok(None) };
         if let Some(h) = t.hints.first() {
-            return Err(format!("Key '{}' doesn't exist in table '{}'", h, t.alias.as_deref().unwrap_or(&t.name)));
+            return Err(format!("Key '{}' doesn't exist in table '{}'", h, crate::fullname::shown(t.alias.as_deref().unwrap_or(&t.name))));
         }
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1)?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());

@@ -225,7 +225,7 @@ pub fn referenced_key(t: &TableDef, cols: &[String]) -> String {
 /// collation): an index of `t` narrows the search only where `t`'s column
 /// agrees with it (review: a binary child index under a folded parent key
 /// missed 'ABC' when looking for 'abc').
-fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rule: &[&Kind], rd: &dyn Reader, batch: &Batch, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>, String> {
+pub(crate) fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rule: &[&Kind], rd: &dyn Reader, batch: &Batch, limit: usize) -> Result<Vec<(Vec<u8>, Vec<Value>)>, String> {
     let l = Layered { base: rd, batch };
     let mut out = Vec::new();
     let narrow = cols.iter().zip(rule).all(|(c, k)| same_equality(&t.columns[*c].kind, k));
