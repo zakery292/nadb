@@ -43,10 +43,10 @@ class Tally {
     const how = { tol: this.part.tol, names: this.part.names };
     this.statements++;
     let d = compare(a, b, how);
-    if (this.opt.plant && !d && r.chance(0.1)) this.plant(sql, a, b, how, where, r);
+    if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
-    const k = reason(this.part.name, sql, d);
+    const k = await this.confirmed(reason(this.part.name, sql, d), sql, a, how);
     const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
     if (!k) this.fresh.push(found);
     else {
@@ -56,13 +56,23 @@ class Tally {
     return false;
   }
 
+  /** The entry, if it holds: one with `confirm` holds only when MySQL,
+   *  asked the statement `confirm` makes of it (written around the MySQL
+   *  behaviour the entry names), gives nadb's answer. */
+  async confirmed(k, sql, a, how) {
+    if (!k || !k.confirm) return k;
+    const other = k.confirm(sql);
+    if (!other || other === sql || !this.mysql) return undefined;
+    return compare(a, await this.mysql.ask(other), how) ? undefined : k;
+  }
+
   /** --plant: spoil nadb's answer and see that it is noticed, and not
    *  excused by a rule for known differences. */
-  plant(sql, a, b, how, where, r) {
+  async plant(sql, a, b, how, where, r) {
     const [what, spoiled] = spoil(a, r);
     this.planted++;
     const d = compare(spoiled, b, how);
-    const k = d && reason(this.part.name, sql, d);
+    const k = d && await this.confirmed(reason(this.part.name, sql, d), sql, spoiled, how);
     if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
     else if (k && !k.open) this.excused.push({ what, where, sql, why: `would pass as known, "${k.id}"` });
   }
@@ -92,6 +102,7 @@ async function runPart(part, opt) {
   if (part.second) for (const at of [opt.nadb, opt.mysql]) await makeDatabase(at, `${opt.db}_two`);
   const nadb = await new Server('nadb', opt.nadb, opt.db).open();
   const mysql = await new Server('mysql', opt.mysql, opt.db).open().catch((e) => { nadb.close(); throw e; });
+  tally.mysql = mysql;
   const named = (sql) => sql.replace(/\{db\}/g, opt.db);
   const both = (sql, params) => Promise.all([nadb.ask(named(sql), params), mysql.ask(named(sql), params)]);
   const drop = async () => { for (const t of [...(part.tables || [])].reverse()) await both(`DROP TABLE IF EXISTS ${t}`); };
