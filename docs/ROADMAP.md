@@ -4,7 +4,7 @@ The one place that says what is done and what comes next. The numbered docs
 hold the design; when a doc and this page disagree about status, this page is
 right. Update the row in the same commit as the work.
 
-Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2026-12-27.
+Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2026-12-28.
 
 ## Where it stands
 
@@ -152,7 +152,18 @@ is refused with a clear error, never answered wrongly.
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |
+| ✅ R7 | A node that is cut off or frozen no longer keeps the rows its clients locked: the Peacekeeper closes its links after 5 s of silence and rolls back what was open | 09 |
+| ◐ R8 | Jepsen (its MySQL tests and three of ours): crashes, freezes and network cuts, two shapes, two durabilities; no confirmed write lost, SERIALIZABLE holds, REPEATABLE READ shows what MySQL's shows. It found R7. Open: runs of hours, separate machines, wrong clocks, the harness in this repository | 00 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
+
+## G — Getting started
+
+| Id | What | Doc |
+|---|---|---|
+| ✅ G1 | `nadb try` (three nodes on one machine), `nadb install` (a systemd service, with undo), a settings file, a Debian package, release files built and tested on GitHub's machines | 13 |
+| ✅ G2 | `nadb setup`: from machines that ssh reaches to a running cluster with an account, by questions or from a plan; `--check`, `--undo`, `--json` | 13 |
+| 🔨 G3 | The same in the browser: `nadb setup --web` | 13 |
+| ⬜ G4 | Tried on fresh virtual machines with real ssh, sudo and systemd (so far in containers) | 13 |
 
 ## S — Real use
 
@@ -201,6 +212,10 @@ data, so its disk and the backup (R2) matter then.
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
 | ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
 | ⬜ P6 | Transaction reads on several threads |
+| ⬜ P7 | A read of one row by its key costs 37 µs of the server's CPU, MySQL's 11: first below 25, then towards 16, which gives about 120,000 reads a second on the four cores of the benchmark (82,000 now) |
+| ⬜ P8 | Waiting for a locked row: with 32 clients on eight rows and `--durability instant` half the transactions take 8 ms and one in a hundred 260 ms. Aim: below 150 ms, no fewer commits, and nobody left behind |
+| ⬜ P9 | What runs inside (checkpoints, compaction, log cleaning) with its times in `/metrics`, to be laid beside a stall |
+| 🔨 P10 | `ALTER TABLE` that rewrites a table while others write to it (built, being tested; the primary key and foreign keys that must be asked again still stop writes) |
 | ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a twelfth of it, more with large rows) reads the table; a subquery tied to the outer row by a key asks that key; a joined table met by many rows is held in memory, packed when it is large; rows found by an index are looked up in key order, many at a time, on several threads (08) |
 
 ## Later, not planned
