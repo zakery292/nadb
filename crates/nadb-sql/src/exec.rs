@@ -1857,6 +1857,18 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         run(&db, "ALTER TABLE bx DROP COLUMN b2").unwrap();
         assert_eq!(r("SELECT HEX(b) FROM bx WHERE b = CAST('A' AS BINARY(3)) OR b = x'410000'"), vec!["410000"]);
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a'"), vec!["2"]);
+        // Bytes that are no UTF-8 were all the same value (0xFF = 0xFE), in
+        // comparisons, sorts, joins and writes. As measured on MySQL 8.0.45.
+        run(&db, "CREATE TABLE rb (id INT PRIMARY KEY, b VARBINARY(20), i INT)").unwrap();
+        run(&db, "INSERT INTO rb VALUES (1, x'ff', 5), (2, x'fe', 6), (3, x'c3a9', 7), (4, x'c3', 8), (5, 'a', 1), (6, 'A', NULL), (7, x'fffe', 0)").unwrap();
+        assert_eq!(r("SELECT id FROM rb ORDER BY b"), vec!["6", "5", "4", "3", "2", "1", "7"]);
+        assert_eq!(r("SELECT id FROM rb WHERE b > x'c3' AND b <> x'fe' ORDER BY id"), vec!["1", "3", "7"]);
+        assert_eq!(r("SELECT x.id, y.id FROM rb x JOIN rb y ON x.b = y.b WHERE x.id < 3 ORDER BY x.id"), vec!["1,1", "2,2"]);
+        assert_eq!(r("SELECT HEX(MIN(b)), HEX(MAX(b)), COUNT(DISTINCT b), HEX(GROUP_CONCAT(b ORDER BY id DESC SEPARATOR '')) FROM rb WHERE id < 5"), vec!["C3,FF,4,C3C3A9FEFF"]);
+        assert_eq!(r("SELECT HEX(CONCAT(b, 1)), HEX(LEFT(b, 1)), HEX(REVERSE(b)), HEX(REPLACE(b, x'ff', 'q')), HEX(UPPER(b)), LOCATE(x'fe', b) FROM rb WHERE id = 7"), vec!["FFFE31,FF,FEFF,71FE,FFFE,2"]);
+        assert_eq!(r("SELECT x'ff' = x'fe', x'41' = 'a', x'05' = 5, x'35' = 5, CAST('5' AS BINARY) = 5, x'4142' + 0, x'ff' IN ('a', x'fe')"), vec!["0,0,1,0,1,16706,0"]);
+        assert_eq!(r("SELECT id FROM rb WHERE i = x'05' OR i IN (x'06') OR i BETWEEN x'07' AND x'08' ORDER BY id"), vec!["1", "2", "3", "4"]);
+        assert_eq!(run(&db, "UPDATE rb SET i = 9 WHERE b = x'fe'").unwrap().affected, 1);
         // The index serves an equality on the bytes; another collation asked
         // for reads around it.
 let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::parse_script(sql).unwrap().remove(0).stmt, None, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().rows);

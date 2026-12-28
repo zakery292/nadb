@@ -532,6 +532,37 @@ pub fn fold(s: &str) -> String {
     o
 }
 
+/// The characters of `fold(s)`, one by one.
+#[derive(Clone)]
+pub struct Folded<'a> {
+    rest: std::str::Chars<'a>,
+    more: [char; 3],
+    at: usize,
+    n: usize,
+}
+
+pub fn folded(s: &str) -> Folded<'_> {
+    Folded { rest: s.chars(), more: ['\0'; 3], at: 0, n: 0 }
+}
+
+impl Iterator for Folded<'_> {
+    type Item = char;
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        if self.at < self.n {
+            self.at += 1;
+            return Some(self.more[self.at - 1]);
+        }
+        let c = self.rest.next()?;
+        if c.is_ascii() {
+            return Some(c.to_ascii_lowercase());
+        }
+        (self.more, self.n) = fold_char(c);
+        self.at = 1;
+        Some(self.more[0])
+    }
+}
+
 /// The order of `fold(a)` and `fold(b)`, without making them: only as far as
 /// they are the same is read (sorting eight texts of 4 MiB took 24 s: P201).
 pub fn fold_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -548,12 +579,6 @@ pub fn fold_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
     while !a.is_char_boundary(at) || !b.is_char_boundary(at) {
         at -= 1;
-    }
-    fn folded(s: &str) -> impl Iterator<Item = char> + '_ {
-        s.chars().flat_map(|c| {
-            let (to, n) = fold_char(c);
-            to.into_iter().take(n)
-        })
     }
     folded(&a[at..]).cmp(folded(&b[at..]))
 }

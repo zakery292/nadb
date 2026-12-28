@@ -2037,6 +2037,8 @@ impl Test {
             _ => None,
         };
         let mut val = |e: &Expr| match e {
+            // (A number or a text, as the column is.)
+            e if crate::binfn::is_hex(e) => None,
             Expr::Lit(l) => Some(lit_value(l)),
             Expr::Unary("-", x) if matches!(**x, Expr::Lit(_)) => eval(e, &|_, _| None, ctx).ok(),
             _ => None,
@@ -4629,7 +4631,7 @@ enum AggState {
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
     /// `keys`: with DISTINCT, each part's key (for merging).
-    Concat { parts: Vec<(Vec<Value>, String)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String },
+    Concat { parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String },
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
@@ -4798,11 +4800,11 @@ impl AggState {
             AggState::Concat { parts, distinct, keys: part_keys, .. } => {
                 if let Some(k) = if any_null { None } else { first_seen(distinct)? } {
                     part_keys.extend(k);
-                    let part: String = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
+                    let part = crate::binfn::joined(vals.iter(), "");
                     let keys: Vec<Value> = order.iter().map(|(k, _)| eval(k, row, ctx)).collect::<Result<_, _>>()?;
                     // The part and its copy in the joined result (a DISTINCT key
                     // is charged by first_seen), and its sort keys.
-                    charge.add(part.len() * 2 + 32 + row_bytes(&keys))?;
+                    charge.add(row_bytes(std::slice::from_ref(&part)) * 2 + 32 + row_bytes(&keys))?;
                     parts.push((keys, part));
                 }
             }
@@ -4882,7 +4884,7 @@ impl AggState {
                 }
             }
             (AggState::Concat { parts, distinct, keys, .. }, AggState::Concat { parts: more, keys: more_keys, .. }) => {
-                charge.add(more.iter().map(|(k, p)| row_bytes(k) + p.len() * 2 + 32).sum())?;
+                charge.add(more.iter().map(|(k, p)| row_bytes(k) + row_bytes(std::slice::from_ref(p)) * 2 + 32).sum())?;
                 match distinct {
                     None => parts.extend(more),
                     Some(mine) => {
@@ -4963,7 +4965,7 @@ impl AggState {
                                     (false, true) => std::cmp::Ordering::Greater,
                                     // Text as the default collation orders it (case and accents folded).
                                     _ => match (&a.0[i], &b.0[i]) {
-                                        (Value::Text(x), Value::Text(y)) => crate::value::fold(x).cmp(&crate::value::fold(y)),
+                                        (Value::Text(x), Value::Text(y)) => crate::value::fold_cmp(x, y),
                                         (x, y) => compare(x, y).unwrap_or(std::cmp::Ordering::Equal),
                                     },
                                 };
@@ -4975,7 +4977,7 @@ impl AggState {
                             std::cmp::Ordering::Equal
                         });
                     }
-                    Value::Text(parts.into_iter().map(|(_, p)| p).collect::<Vec<_>>().join(&sep))
+                    crate::binfn::joined(parts.iter().map(|(_, p)| p), &sep)
                 }
             }
         }

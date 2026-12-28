@@ -103,6 +103,8 @@ enum Side {
 impl Side {
     fn of(e: &Expr, sources: &Sources) -> Option<Side> {
         match e {
+            // (A number or a text, as the other side is.)
+            e if crate::binfn::is_hex(e) => None,
             Expr::Lit(l) => Some(Side::Val(lit_value(l))),
             _ => cell_of(e, sources).map(Side::Cell),
         }
@@ -517,7 +519,7 @@ enum Found {
 #[derive(PartialEq, Eq, Hash)]
 enum JoinKey {
     Num(u64),
-    Text(String),
+    Text(Vec<u8>),
 }
 
 /// What the values of a joined column are (all numbers, or all texts).
@@ -527,16 +529,18 @@ struct KeyKind {
     dec: bool,
     float: bool,
     text: bool,
+    /// Bytes that do not meet texts as they are.
+    bytes: bool,
 }
 
 impl KeyKind {
     /// Numbers are compared exactly, or as floats when one is a float: a
     /// decimal's key does not serve the second.
     fn ok(&self) -> bool {
-        !(self.dec && self.float) && !(self.text && (self.whole || self.dec || self.float))
+        !(self.dec && self.float) && !(self.bytes && (self.text || self.whole || self.dec || self.float)) && !(self.text && (self.whole || self.dec || self.float))
     }
     fn and(self, o: KeyKind) -> KeyKind {
-        KeyKind { whole: self.whole || o.whole, dec: self.dec || o.dec, float: self.float || o.float, text: self.text || o.text }
+        KeyKind { whole: self.whole || o.whole, dec: self.dec || o.dec, float: self.float || o.float, text: self.text || o.text, bytes: self.bytes || o.bytes }
     }
 }
 
@@ -545,7 +549,7 @@ fn join_text_key(kind: &Kind) -> TextKey {
     if has_members(kind) { TextKey::Same } else { text_key(kind) }
 }
 
-/// The key of a value; None if it has none (a document, bytes).
+/// The key of a value; None if it has none (a document).
 fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
     let num = |f: f64| JoinKey::Num(if f == 0.0 { 0 } else { f.to_bits() });
     let k = KeyKind::default();
@@ -560,7 +564,13 @@ fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
             (num(m as f64 / 10f64.powi(i32::from(s))), KeyKind { dec: true, ..k })
         }
         Value::Float(f) => (num(*f), KeyKind { float: true, ..k }),
-        Value::Text(t) => (JoinKey::Text(crate::eval::text_key(t, mode)), KeyKind { text: true, ..k }),
+        Value::Text(t) => (JoinKey::Text(crate::eval::text_key(t, mode).into_bytes()), KeyKind { text: true, ..k }),
+        // (Compared byte by byte the key of a text is its bytes too. Without
+        // a key 4,096 by 32,768 rows took 22 s: P205.)
+        Value::Bytes(b) => {
+            let alike = mode == Some(TextMode::Exact { pad: false });
+            (JoinKey::Text(b.clone()), KeyKind { text: alike, bytes: !alike, ..k })
+        }
         _ => return None,
     })
 }

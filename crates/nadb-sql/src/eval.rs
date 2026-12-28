@@ -215,6 +215,9 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
         let t = |s: &'_ str| if pad { s.trim_end_matches(' ').len() } else { s.len() };
         return Some(x[..t(x)].cmp(&y[..t(y)]));
     }
+    if let Some(o) = crate::binfn::compare(a, b, Some(mode)) {
+        return Some(o);
+    }
     let (x, y) = (text_of(a)?, text_of(b)?);
     let end = |s: &'_ str, p: bool| if p { s.trim_end_matches(' ').len() } else { s.len() };
     Some(match mode {
@@ -354,6 +357,9 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
     if is_numeric(a) || is_numeric(b) {
         return as_float(a)?.partial_cmp(&as_float(b)?);
+    }
+    if let Some(o) = crate::binfn::compare(a, b, None) {
+        return Some(o);
     }
     let (x, y) = (text_of(a)?, text_of(b)?);
     Some(fold_cmp(x.trim_end_matches(' '), y.trim_end_matches(' ')))
@@ -522,33 +528,53 @@ fn has_quotient(e: &Expr) -> bool {
 
 pub(crate) fn like(text: &str, pat: &str, exact: bool) -> bool {
     // % = any run, _ = one character, \ escapes; folded unless the column's
-    // collation is binary.
-    let f = |s: &str| if exact { s.to_string() } else { fold(s) };
-    let t: Vec<char> = f(text).chars().collect();
-    let p: Vec<char> = f(pat).chars().collect();
+    // collation is binary. The text is read only as far as it takes (folded
+    // whole first, 'y%' over 130 texts of 4 MiB took 4 s: P207).
+    if exact {
+        like_chars(text.chars(), &pat.chars().collect::<Vec<_>>())
+    } else {
+        like_chars(crate::value::folded(text), &fold(pat).chars().collect::<Vec<_>>())
+    }
+}
+
+fn like_chars<I: Iterator<Item = char> + Clone>(mut t: I, p: &[char]) -> bool {
     // A loop, not recursion: a text can be megabytes long. On a mismatch
     // only the last % takes one more character (an earlier one never needs to).
-    let (mut i, mut j, mut any) = (0, 0, None);
+    let (mut j, mut any) = (0, None);
     loop {
         if p.get(j) == Some(&'%') {
             j += 1;
-            any = Some((i, j));
+            if j == p.len() {
+                return true;
+            }
+            any = Some((t.clone(), j));
             continue;
         }
-        if i == t.len() {
-            return j == p.len();
-        }
+        let mut next = t.clone();
+        let Some(c) = next.next() else { return j == p.len() };
         let used = match p.get(j) {
             Some('_') => 1,
-            Some('\\') if j + 1 < p.len() => 2 * usize::from(t[i] == p[j + 1]),
-            Some(c) => usize::from(t[i] == *c),
+            Some('\\') if j + 1 < p.len() => 2 * usize::from(c == p[j + 1]),
+            Some(x) => usize::from(c == *x),
             None => 0,
         };
         if used > 0 {
-            (i, j) = (i + 1, j + used);
-        } else if let Some((from, after)) = any {
-            any = Some((from + 1, after));
-            (i, j) = (from + 1, after);
+            (t, j) = (next, j + used);
+        } else if let Some((from, after)) = &mut any {
+            // From the next place at which what follows the % can begin.
+            from.next();
+            let first = Some(p[*after]).filter(|c| !matches!(c, '_' | '\\' | '%'));
+            if let Some(first) = first {
+                let mut ahead = from.clone();
+                loop {
+                    match ahead.next() {
+                        None => return false,
+                        Some(c) if c == first => break,
+                        _ => from.clone_from(&ahead),
+                    }
+                }
+            }
+            (t, j) = (from.clone(), *after);
         } else {
             return false;
         }
@@ -685,7 +711,16 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 }
                 _ => {}
             }
-            let (x, y) = (ev(a, ctx)?, ev(b, ctx)?);
+            let (mut x, mut y) = (ev(a, ctx)?, ev(b, ctx)?);
+            if matches!(x, Value::Bytes(_)) || matches!(y, Value::Bytes(_)) {
+                let maths = !matches!(op.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>" | "||");
+                if maths || is_numeric(&y) {
+                    crate::binfn::as_number(a, &mut x);
+                }
+                if maths || is_numeric(&x) {
+                    crate::binfn::as_number(b, &mut y);
+                }
+            }
             let m = if matches!(op.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") { mode_of(a, b, op, ctx)? } else { None };
             let compare = |x: &Value, y: &Value| compare_in(x, y, m);
             match op.as_str() {
@@ -731,7 +766,10 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
             let mut saw_null = false;
             for item in list {
-                let w = ev(item, ctx)?;
+                let mut w = ev(item, ctx)?;
+                if is_numeric(&v) {
+                    crate::binfn::as_number(item, &mut w);
+                }
                 match compare_in(&v, &w, m) {
                     Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
                     None => saw_null = true,
@@ -745,7 +783,11 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
         }
         Expr::Between { e, lo, hi, not } => {
-            let (v, l, h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
+            let (v, mut l, mut h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
+            if is_numeric(&v) {
+                crate::binfn::as_number(lo, &mut l);
+                crate::binfn::as_number(hi, &mut h);
+            }
             let m = mode_all(&[e.as_ref(), lo.as_ref(), hi.as_ref()], "BETWEEN", ctx)?;
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
@@ -763,7 +805,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 v => v.to_text().map(|t| t.bytes().map(|x| x as char).collect()),
             };
             let binary = matches!(v, Value::Bytes(_)) || matches!(p, Value::Bytes(_));
-            let (t, p) = if binary { (bytes(&v), bytes(&p)) } else { (v.to_text(), p.to_text()) };
+            let (t, p) = if binary { (bytes(&v).map(Into::into), bytes(&p).map(Into::into)) } else { (text_of(&v), text_of(&p)) };
             match (t, p) {
                 (Some(t), Some(p)) => Value::Int((like(&t, &p, exact || binary) != *not) as i64),
                 _ => Value::Null,
@@ -847,6 +889,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
 pub fn as_float(v: &Value) -> Option<f64> {
     match v {
         Value::Text(t) => leading_number(t).as_f64(),
+        Value::Bytes(b) => leading_number(&String::from_utf8_lossy(b)).as_f64(),
         v => v.as_f64(),
     }
 }
@@ -1008,6 +1051,9 @@ fn widen(v: i128, from: u8, to: u8) -> Value {
 
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)) {
+        return r;
+    }
+    if let Some(r) = crate::binfn::func(name, &a, &mut |a| func(name, a, ctx)) {
         return r;
     }
     let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
@@ -1227,6 +1273,33 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn like_as_a_plain_search_finds_it() {
+        // The plain way: every length for every %.
+        fn slow(t: &[char], p: &[char]) -> bool {
+            match p {
+                [] => t.is_empty(),
+                ['%', rest @ ..] => (0..=t.len()).any(|i| slow(&t[i..], rest)),
+                ['_', rest @ ..] => !t.is_empty() && slow(&t[1..], rest),
+                ['\\', c, rest @ ..] => t.first() == Some(c) && slow(&t[1..], rest),
+                [c, rest @ ..] => t.first() == Some(c) && slow(&t[1..], rest),
+            }
+        }
+        let mut seed = 7u64;
+        let mut r = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let (texts, pats) = (["a", "A", "b", "é", "ß", "%", "_"], ["a", "B", "%", "%", "_", "é", "s", "\\%", "\\_"]);
+        for _ in 0..200_000 {
+            let t: String = (0..r(8)).map(|_| texts[r(texts.len())]).collect();
+            let p: String = (0..r(7)).map(|_| pats[r(pats.len())]).collect();
+            let c = |s: &str| s.chars().collect::<Vec<_>>();
+            assert_eq!(like(&t, &p, true), slow(&c(&t), &c(&p)), "{:?} {:?}", t, p);
+            assert_eq!(like(&t, &p, false), slow(&c(&fold(&t)), &c(&fold(&p))), "{:?} {:?} folded", t, p);
+        }
+    }
     use crate::Parser;
 
     fn run(s: &str) -> Value {
@@ -1640,6 +1713,11 @@ fn conv(n: &str, from: i128, to: i128) -> Option<String> {
 /// FIELD and FIND_IN_SET: the 1-based place of the first argument, 0 if it
 /// is not there. Text compares under `mode` (the operands' collation).
 fn field_like(name: &str, a: &[Value], mode: Option<TextMode>) -> Value {
+    if name == "find_in_set" {
+        if let Some(Ok(v)) = crate::binfn::func(name, a, &mut |_| Ok(Value::Null)) {
+            return v;
+        }
+    }
     let same = |x: &str, y: &str| compare_in(&Value::Text(x.to_string()), &Value::Text(y.to_string()), mode) == Some(Ordering::Equal);
     let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
     if name == "find_in_set" {
@@ -1660,7 +1738,7 @@ fn field_like(name: &str, a: &[Value], mode: Option<TextMode>) -> Value {
     let pos = a.iter().skip(1).position(|v| {
         !v.is_null()
             && if texts {
-                same(&v.to_text().unwrap_or_default(), &x.to_text().unwrap_or_default())
+                compare_in(v, &x, mode) == Some(Ordering::Equal)
             } else if numbers {
                 compare(v, &x) == Some(Ordering::Equal)
             } else {
