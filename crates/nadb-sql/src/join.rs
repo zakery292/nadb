@@ -350,13 +350,13 @@ const MANY_FOUND: usize = if cfg!(test) { 40 } else { 2000 };
 const FEW: usize = 64;
 
 /// What is known of a joined table before any row is read.
-pub(super) struct Step<'a> {
+pub(super) struct Step {
     /// All that can narrow its read, and what is checked once it is bound.
     pub conds: Vec<Expr>,
     pub here: Vec<Expr>,
     checks: Vec<Check>,
     /// The leading ones of `here` that are tested on the stored bytes.
-    pick: Pick<'a>,
+    pick: Pick,
     tested: usize,
     fast: Option<Fast>,
     /// The planner agreed with `fast` (or did not) for some row.
@@ -390,7 +390,7 @@ pub(super) fn at_levels(sources: &Sources, filter: &[Expr]) -> Vec<Option<usize>
         .collect()
 }
 
-pub(super) fn steps<'a>(sources: &'a Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<Step<'a>> {
+pub(super) fn steps(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<Step> {
     let at = at_levels(sources, filter);
     (0..sources.len())
         .map(|j| {
@@ -422,7 +422,7 @@ pub(super) fn join_rows(sources: &Sources, filter: &[Expr], stable: bool, rd: &d
     run_steps(sources, filter, &steps, stable, rd, None, ctx, &mut |row| emit(row)).map(|_| ())
 }
 
-fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step<'b>], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
+fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
     let at = at_levels(sources, filter);
     // Last, the conditions not checked on the way (on LEFT JOINed tables).
     let last: Vec<Check> = filter.iter().zip(&at).filter(|(_, l)| l.is_none()).map(|(c, _)| Check::new(c, sources, ctx)).collect();
@@ -436,6 +436,31 @@ fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step<'b>], s
         }
         emit(row)
     })
+}
+
+/// Steps for a table and one row before it, kept for one such row after
+/// another: a subquery that reads the row outside as `column = its column`.
+pub(super) struct Again {
+    sources: Sources,
+    filter: Vec<Expr>,
+    steps: Vec<Step>,
+}
+
+impl Again {
+    /// None: no key finds the rows.
+    pub fn new(sources: Sources, filter: Vec<Expr>, ctx: &mut Ctx) -> Option<Again> {
+        let steps = steps(&sources, &filter, ctx);
+        steps[1].fast.as_ref()?;
+        Some(Again { sources, filter, steps })
+    }
+
+    /// Give `emit` each row that goes with `first`, until it says false.
+    pub fn rows(&self, first: Vec<Value>, stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&[Value], &mut Ctx) -> Result<bool, String>) -> Result<(), String> {
+        debug_assert!(at_levels(&self.sources, &self.filter).iter().all(Option::is_some));
+        let mut row: Row = vec![Some(first.into()), None];
+        let jn = Joins { sources: &self.sources, steps: &self.steps, stable, rd, from: None, nth: Cell::new(0) };
+        jn.run(1, 0, 2, &mut row, ctx, &mut |row, ctx| emit(row[1].as_deref().expect("bound"), ctx)).map(|_| ())
+    }
 }
 
 /// The index that the conditions on table `j` alone read it by.
@@ -487,7 +512,7 @@ const GAVE_UP: &str = "too many rows for this order";
 /// Nested loops over the tables of a FROM.
 struct Joins<'a> {
     sources: &'a Sources,
-    steps: &'a [Step<'a>],
+    steps: &'a [Step],
     stable: bool,
     rd: &'a dyn Reader,
     from: Option<&'a From0>,
@@ -1438,7 +1463,7 @@ struct Lead<'a> {
     /// first's.
     paired: bool,
     /// How the first table would be read for the rows of the others.
-    instead: Option<(&'a Step<'a>, &'a Sources, usize)>,
+    instead: Option<(&'a Step, &'a Sources, usize)>,
     /// The first of two tables is LEFT JOINed to the second: the second's
     /// rows without a match come last, with NULLs. What all rows must meet.
     outer: Option<&'a [Expr]>,

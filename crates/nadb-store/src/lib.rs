@@ -318,14 +318,100 @@ impl View {
 
     /// Up to `limit` live keys in [start, end).
     pub fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let page: Vec<_> = self.clone().range(start, Some(end)).take(limit).collect();
-        cpu::rows(page.len() + 1);
-        page
+        self.scan_page(start, end, limit, usize::MAX).0
+    }
+
+    /// `scan_page` of a few rows (what an index gives for one value, the
+    /// first of a long range): read where they lie, without a merge of
+    /// everything. None: too much to look at.
+    fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+        /// Records looked at in each memtable, table and level.
+        const FEW: usize = 32;
+        enum At<'a> {
+            Mem(&'a Rec),
+            Table(cache::Block, usize),
+        }
+        impl std::ops::Deref for At<'_> {
+            type Target = Rec;
+            fn deref(&self) -> &Rec {
+                match self {
+                    At::Mem(r) => r,
+                    At::Table(b, i) => &b[*i],
+                }
+            }
+        }
+        if start >= end || limit == 0 {
+            return None;
+        }
+        let mut found: Vec<At> = Vec::new();
+        // What is below this key has been seen in all of them.
+        let mut known: Option<Vec<u8>> = None;
+        let mut places = 0;
+        // Is this record to be the last of its place?
+        let mut last = |n: &mut usize, key: &[u8]| {
+            *n += 1;
+            if *n == FEW && known.as_deref().is_none_or(|k| key < k) {
+                known = Some(key.to_vec());
+            }
+            *n == FEW
+        };
+        for m in &self.mems {
+            let mut n = 0;
+            m.walk(start, |r| {
+                let go = r.key.as_slice() < end && !last(&mut n, &r.key);
+                if go {
+                    found.push(At::Mem(r));
+                }
+                go
+            });
+            places += usize::from(n > 0);
+        }
+        for run in self.l0.iter().map(std::slice::from_ref).chain(self.levels.iter().map(|l| &l[..])) {
+            let mut n = 0;
+            for t in &run[run.partition_point(|t| t.last_key.as_slice() < start)..] {
+                let on = t.first_key.as_slice() < end && t.walk(start, &mut |b, i| {
+                    let go = b[i].key.as_slice() < end && !last(&mut n, &b[i].key);
+                    if go {
+                        found.push(At::Table(b.clone(), i));
+                    }
+                    go
+                });
+                if !on {
+                    break;
+                }
+            }
+            places += usize::from(n > 0);
+        }
+        if places > 1 {
+            found.sort_by(|a, b| table::order(&a.key, a.ver, &b.key, b.ver));
+        }
+        let (mut page, mut held, mut decided) = (Vec::new(), 0, None);
+        for (i, r) in found.iter().enumerate() {
+            if known.as_ref().is_some_and(|k| r.key >= *k) {
+                break;
+            }
+            if r.ver > self.at || decided.is_some_and(|d: usize| found[d].key == r.key) {
+                continue;
+            }
+            decided = Some(i);
+            if let Some(v) = &r.val {
+                held += r.key.len() + v.len();
+                page.push((r.key.clone(), v.clone()));
+                if page.len() >= limit || held >= bytes {
+                    return Some((page, true));
+                }
+            }
+        }
+        known.is_none().then_some((page, false))
     }
 
     /// `scan` that also stops once the rows hold `bytes`; and may there be
     /// more?
     pub fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        if let Some((page, more)) = self.short(start, end, limit, bytes) {
+            cpu::rows(page.len() + 1);
+            return (page, more);
+        }
         let (mut page, mut held) = (Vec::new(), 0);
         for (k, v) in self.clone().range(start, Some(end)) {
             held += k.len() + v.len();
@@ -889,6 +975,26 @@ mod scan_tests {
                 assert!(v.get_part(&keys, usize::MAX, &AtomicUsize::new(0)) == want, "at {at} step {step}, one thread");
                 let some = v.get_sorted(&keys, 5000);
                 assert!(some.iter().zip(&want).all(|(s, w)| s.is_none() || s == w) && (step > 7 || some.contains(&None)));
+            }
+            // Short ranges, and the first rows of long ones.
+            let all: Vec<_> = v.clone().range(b"a", Some(b"z")).collect();
+            for from in (0..4100).step_by(3) {
+                let lo = format!("k{from:05}").into_bytes();
+                for (len, limit, bytes) in [(1, 9, 9000), (2, 1, 9000), (20, 7, 9000), (20, 100, 300), (400, 2, 9000), (400, 1000, 9000)] {
+                    let hi = format!("k{:05}", from + len).into_bytes();
+                    let mut held = 0;
+                    let mut want: Vec<_> = Vec::new();
+                    let mut more = false;
+                    for (k, x) in all.iter().filter(|(k, _)| *k >= lo && *k < hi) {
+                        held += k.len() + x.len();
+                        want.push((k.clone(), x.clone()));
+                        more = want.len() >= limit || held >= bytes;
+                        if more {
+                            break;
+                        }
+                    }
+                    assert!(v.scan_page(&lo, &hi, limit, bytes) == (want, more), "at {at} from {from} len {len} limit {limit}");
+                }
             }
             for (lo, hi) in [("a", "z"), ("k00500", "k03210"), ("k01000", "k01000"), ("x", "z")] {
                 let (lo, hi) = (lo.as_bytes(), hi.as_bytes());

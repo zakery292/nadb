@@ -615,6 +615,20 @@ impl Table {
         }
     }
 
+    /// Show `f` the records from `start` on, by block and place, until it
+    /// says false; true: the table ended first.
+    pub(super) fn walk(&self, start: &[u8], f: &mut impl FnMut(&crate::cache::Block, usize) -> bool) -> bool {
+        let first = self.block_at(start, Version::MAX);
+        for i in first..self.index.len() {
+            let blk = self.load(i, if i == first { Fill::Yes } else { Fill::No });
+            let from = if i == first { blk.partition_point(|r| r.key.as_slice() < start) } else { 0 };
+            if !(from..blk.len()).all(|n| f(&blk, n)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// `get` for keys asked in rising order: `spot` is where the last one
     /// was, and keys close together find their block there, without the
     /// filter, the block index and the cache. Some: the version visible at

@@ -2624,7 +2624,9 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     // to 15 %, its scan has one thread). Larger ones, more than 100 times
     // their index entry, take their time to read.
     let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
-    read * (16 / large).max(2) > index
+    // (A text is folded to be compared: that way through costs more, P307.)
+    let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
+    read * (if texts { 10 } else { 16 } / large).max(2) > index
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3103,8 +3105,8 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 
 /// What a scan does with each stored row before giving it out.
 #[derive(Default)]
-struct Pick<'a> {
-    need: Option<&'a [bool]>,
+struct Pick {
+    need: Option<Vec<bool>>,
     /// zone::unmark; empty but in a named zone.
     seconds: Vec<(usize, usize)>,
     /// By column, ascending.
@@ -3113,15 +3115,15 @@ struct Pick<'a> {
     most: Option<AtomicUsize>,
 }
 
-impl<'a> Pick<'a> {
+impl Pick {
     /// The leading simple ones of `conds` as tests, and how many that is
     /// (they are ANDed in order, so none after an unsimple one: that one may
     /// be an error the row must still raise).
-    fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &'a Sources, ctx: &mut Ctx) -> (Pick<'a>, usize) {
+    fn new<'e>(si: usize, conds: impl Iterator<Item = &'e Expr>, sources: &Sources, ctx: &mut Ctx) -> (Pick, usize) {
         let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.as_deref(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
+        (Pick { need: sources[si].need.clone(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
@@ -3129,14 +3131,14 @@ impl<'a> Pick<'a> {
     }
 
     fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-        let mut row = row_decode_some(b, ncols, self.need)?;
+        let mut row = row_decode_some(b, ncols, self.need.as_deref())?;
         crate::zone::unmark(&self.seconds, &mut row);
         Ok(row)
     }
 
     /// The same into the row that another was read into.
     fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
-        crate::value::row_decode_into(b, ncols, self.need, row)?;
+        crate::value::row_decode_into(b, ncols, self.need.as_deref(), row)?;
         crate::zone::unmark(&self.seconds, row);
         Ok(())
     }
