@@ -1128,6 +1128,10 @@ pub struct Store {
     gen: u64,
     flushing: bool,
     compacting: bool,
+    /// Flushes since level 0 last went down, and calls of `tidy` since the
+    /// last flush.
+    flushes: usize,
+    quiet: u32,
     pending: Vec<Job>,
     /// MANIFEST versions: each new one gets the next number; the newest written wins.
     manifest_seq: u64,
@@ -1199,6 +1203,8 @@ impl Store {
             gen: 0,
             flushing: false,
             compacting: false,
+            flushes: 0,
+            quiet: 0,
             pending: Vec::new(),
             manifest_seq: 0,
             manifest_written: Arc::new(Mutex::new(0)),
@@ -1445,8 +1451,10 @@ impl Store {
     fn pick_compaction(&mut self) {
         loop {
             let mut best: Option<(f64, usize)> = None;
-            if self.l0.len() > self.opts.max_tables {
-                best = Some((self.l0.len() as f64 / self.opts.max_tables.max(1) as f64, 0));
+            // (Counted in flushes: `tidy` makes fewer tables of them.)
+            let l0 = if self.l0.is_empty() { 0 } else { self.l0.len().max(self.flushes) };
+            if l0 > self.opts.max_tables {
+                best = Some((l0 as f64 / self.opts.max_tables.max(1) as f64, 0));
             }
             for lv in 1..=self.levels.len() {
                 if lv + 1 >= MAX_LEVELS {
@@ -1467,6 +1475,7 @@ impl Store {
             // taking all keeps "level 0 is newer than level 1" true), or one
             // table of a deeper level, the next after the level's cursor.
             let upper: Vec<Arc<Table>> = if from == 0 {
+                self.flushes = 0;
                 self.l0.clone()
             } else {
                 let lv = &self.levels[from - 1];
@@ -1495,19 +1504,40 @@ impl Store {
             let lo = lower.first().map_or(lo.clone(), |t| t.first_key.clone().min(lo.clone()));
             let hi = lower.last().map_or(hi.clone(), |t| t.last_key.clone().max(hi.clone()));
             let bottom = self.levels[target..].iter().flatten().all(|t| !t.overlaps(&lo, &hi));
-            // Not past the checkpoint: after a power cut the log may end there,
-            // and nobody could read a store whose horizon is ahead of it.
-            let mut horizon = self.applied.saturating_sub(self.opts.history).min(self.checkpoint);
-            if let Some((&low, _)) = self.pins.first_key_value() {
-                horizon = horizon.min(low);
-            }
-            let horizon = horizon.max(self.horizon);
+            let horizon = self.may_forget();
             let mut inputs = upper;
             inputs.extend(lower);
             self.compacting = true;
             self.pending.push(Job::Compact { gen: self.gen, inputs, target, horizon, bottom, ids: self.next_file.clone(), table_size: self.opts.table_size });
             return;
         }
+    }
+
+    /// Up to where a compaction may drop old versions.
+    fn may_forget(&self) -> Version {
+        // Not past the checkpoint: after a power cut the log may end there,
+        // and nobody could read a store whose horizon is ahead of it.
+        let mut horizon = self.applied.saturating_sub(self.opts.history).min(self.checkpoint);
+        if let Some((&low, _)) = self.pins.first_key_value() {
+            horizon = horizon.min(low);
+        }
+        horizon.max(self.horizon)
+    }
+
+    /// To be called about once a second. When nothing has been flushed for a
+    /// while, the tables of level 0 become one, which stays in level 0: each
+    /// of them is one more place to look in for every key. They go down to
+    /// level 1 after as many flushes as without it, so that level is not
+    /// rewritten more often.
+    pub fn tidy(&mut self) {
+        self.quiet = self.quiet.saturating_add(1);
+        if self.quiet < 3 || self.l0.len() < 2 || self.compacting || self.flushing || self.imm.is_some() {
+            return;
+        }
+        let horizon = self.may_forget();
+        self.compacting = true;
+        // (Not the bottom: a delete hides what is below.)
+        self.pending.push(Job::Compact { gen: self.gen, inputs: self.l0.clone(), target: 0, horizon, bottom: false, ids: self.next_file.clone(), table_size: self.opts.table_size });
     }
 
     /// Jobs to run in the background; hand each result to `finish`.
@@ -1541,6 +1571,8 @@ impl Store {
                     free(old);
                 }
                 self.flushing = false;
+                self.flushes += 1;
+                self.quiet = 0;
                 self.checkpoint = applied;
                 self.queue_manifest(Vec::new());
             }
@@ -1558,7 +1590,7 @@ impl Store {
                     }
                     Err(e) => return Err(e),
                 };
-                if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present) || target == 0 || target > self.levels.len() {
+                if gen != self.gen || input_ids.is_empty() || !input_ids.iter().all(present) || target > self.levels.len() {
                     for t in &tables {
                         let _ = disk::remove_file(&table_path(&self.dir, t.id));
                     }
@@ -1582,10 +1614,15 @@ impl Store {
                 if !gone.is_empty() {
                     free(gone);
                 }
-                let dst = &mut self.levels[target - 1];
-                dst.extend(tables.into_iter().map(Arc::new));
-                dst.sort_by(|a, b| a.first_key.cmp(&b.first_key));
-                assert!(dst.windows(2).all(|t| t[0].last_key < t[1].first_key), "nadb-store: compaction left overlapping tables in level {}", target);
+                if target == 0 {
+                    // Older than what was flushed meanwhile.
+                    self.l0.extend(tables.into_iter().map(Arc::new));
+                } else {
+                    let dst = &mut self.levels[target - 1];
+                    dst.extend(tables.into_iter().map(Arc::new));
+                    dst.sort_by(|a, b| a.first_key.cmp(&b.first_key));
+                    assert!(dst.windows(2).all(|t| t[0].last_key < t[1].first_key), "nadb-store: compaction left overlapping tables in level {}", target);
+                }
                 self.horizon = self.horizon.max(horizon);
                 self.queue_manifest(input_ids);
             }
@@ -1896,5 +1933,48 @@ mod gap_tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(hops > 5000, "it did step over some: {}", hops);
+    }
+
+    /// Level 0 becomes one table in a quiet moment, and goes down after as
+    /// many flushes as before; deletes in it still hide what is below.
+    #[test]
+    fn quiet_moments_leave_one_place_to_look_in() {
+        let dir = std::env::temp_dir().join(format!("nadb-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = Store::open(&dir, Options { mem_limit: 1 << 12, history: 0, ..Default::default() }).unwrap();
+        let rows = |st: &Store| st.view(st.applied()).ok().unwrap().scan(b"a", b"z", 1000);
+        let mut ver = 0;
+        let mut round = |st: &mut Store, del: bool| {
+            for i in 0..60u32 {
+                ver += 1;
+                let key = format!("k{:03}", i).into_bytes();
+                let val = (!del || i % 2 == 0).then(|| vec![b'0' + (ver % 10) as u8; 100]);
+                st.write(key, ver, val);
+                st.set_applied(ver);
+            }
+            st.force_flush = true;
+            st.schedule();
+            st.run_jobs_now().unwrap();
+        };
+        for _ in 0..5 {
+            round(&mut st, false);
+        }
+        assert!(!st.levels.is_empty() && !st.levels[0].is_empty(), "went down");
+        while st.l0.len() < 2 {
+            round(&mut st, true);
+        }
+        let (before, at) = (rows(&st), st.levels[0].iter().map(|t| t.id).collect::<Vec<_>>());
+        assert_eq!(before.len(), 30);
+        (0..2).for_each(|_| st.tidy());
+        assert!(st.pending.is_empty(), "not at once");
+        st.tidy();
+        st.run_jobs_now().unwrap();
+        assert_eq!(st.l0.len(), 1);
+        assert_eq!(st.levels[0].iter().map(|t| t.id).collect::<Vec<_>>(), at, "level 1 as it was");
+        assert_eq!(rows(&st), before);
+        drop(st);
+        let st = Store::open(&dir, Options::default()).unwrap();
+        assert_eq!((st.l0.len(), rows(&st)), (1, before));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

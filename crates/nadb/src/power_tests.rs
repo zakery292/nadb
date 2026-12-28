@@ -690,6 +690,7 @@ impl Group {
         for t in 0..5 {
             go_on!();
             let up = self.up(i);
+            up.store.tidy();
             let jobs = if matches!(up.install, Some(Install::Committing)) { Vec::new() } else { up.store.take_jobs_upto(up.node.durable_index()) };
             for j in jobs {
                 let kind = match j {

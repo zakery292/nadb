@@ -1830,6 +1830,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         }
         if install.is_none() && last_compact.elapsed() >= Duration::from_secs(1) {
             last_compact = Instant::now();
+            store.tidy();
             let done = if node.kind() == NodeKind::Data { store.durable_checkpoint() } else { node.commit_index() };
             let upto = compact_point(&node, done.min(node.last_index()));
             if upto > node.snapshot_index() {

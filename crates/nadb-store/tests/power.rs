@@ -83,6 +83,9 @@ fn store_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
         let mut jobs: [Vec<(usize, Job)>; 3] = Default::default();
         let mut done: Vec<(usize, bool, Done)> = Vec::new();
         for _ in 0..rng.below(250) {
+            if rng.below(4) == 0 {
+                (0..3).for_each(|_| s.tidy());
+            }
             // (Not every time: the server does more than one thing in a turn.)
             for j in if rng.below(4) > 0 { s.take_jobs() } else { Vec::new() } {
                 let kind = match j {

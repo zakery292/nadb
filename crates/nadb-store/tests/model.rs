@@ -116,7 +116,11 @@ fn run_seed(seed: u64, steps: usize) {
                 apply(&mut s, &op);
                 m.ops.push(op);
             }
-            70..=79 => held.extend(s.take_jobs()),
+            70..=79 => {
+                // (A quiet moment: level 0 may become one table.)
+                (0..r.below(6)).for_each(|_| s.tidy());
+                held.extend(s.take_jobs())
+            }
             80..=86 => {
                 // Background jobs finish, in random order.
                 while !held.is_empty() {
