@@ -162,6 +162,8 @@ pub struct Session {
     pub stamp: u64,
     /// SET group_concat_max_len; 0: the default.
     pub concat_max: u64,
+    /// SET max_execution_time, in milliseconds; 0: none.
+    pub exec_max: u64,
     /// @@warning_count and @@error_count: of the statement before.
     pub warnings: (u64, u64),
     /// SET sql_notes = 0.

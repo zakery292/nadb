@@ -411,7 +411,7 @@ impl View {
                 panic.lock().unwrap().get_or_insert(p);
             }
         };
-        let (shares, stop_by) = (cpu::shares(), cpu::stopper());
+        let (shares, stop_by, due) = (cpu::shares(), cpu::stopper(), cpu::due());
         std::thread::scope(|s| {
             // Leaving here waits for the helpers, who may need the slot.
             let _pause = cpu::PauseOnDrop;
@@ -420,6 +420,7 @@ impl View {
                 let help = std::thread::Builder::new().spawn_scoped(s, || {
                     let _cpu = shares.then(cpu::Share::join);
                     let _stop = cpu::stop_by(stop_by.clone());
+                    let _due = cpu::due_by(due);
                     run()
                 });
                 if help.is_err() {
@@ -563,7 +564,7 @@ impl View {
         edges.push(end);
         edges.dedup(); // versions of one key can start several blocks
         let (edges, n) = (&edges, helpers.0);
-        let stop_by = cpu::stopper();
+        let (stop_by, due) = (cpu::stopper(), cpu::due());
         let shares = cpu::shares(); // helpers wait for CPU only if this thread does
         let read = std::thread::scope(|s| {
             // Leaving here waits for the workers, who may need the slot.
@@ -579,6 +580,7 @@ impl View {
                     std::thread::Builder::new().spawn_scoped(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let _stop = cpu::stop_by(stop_by);
+                        let _due = cpu::due_by(due);
                         let read = std::panic::AssertUnwindSafe(|| {
                             for e in edges.windows(2).skip(w).step_by(n) {
                                 let mut rows = Rows::default();
