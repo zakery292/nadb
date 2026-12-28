@@ -178,7 +178,11 @@ pub fn create_dir_all(dir: &Path) -> io::Result<()> {
     if let Some(up) = dir.parent().filter(|up| !up.as_os_str().is_empty()) {
         create_dir_all(up)?;
     }
-    change(dir, Change::MakeDir { path: dir }, || fs::create_dir(dir))
+    // (Another node that starts at the same moment may have made it since we looked.)
+    change(dir, Change::MakeDir { path: dir }, || match fs::create_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        made => made,
+    })
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {

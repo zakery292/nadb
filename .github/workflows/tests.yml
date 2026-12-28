@@ -66,6 +66,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Build, and start both
+        id: up
         run: |
           cargo build --release --locked -p nadb
           (cd compat && npm ci --ignore-scripts --no-audit --no-fund)
@@ -82,11 +83,11 @@ jobs:
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
 
       - name: What Jepsen found in ParticleDB
-        if: always()
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: node compat/particledb.js 127.0.0.1:21020 127.0.0.1:3306
 
       - name: Transfers against a ledger, on nadb and on MySQL
-        if: always()
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: |
           MYSQL_PWD= node compat/bank.js 127.0.0.1:21020,127.0.0.1:21021
           NADB_PWD=root node compat/bank.js 127.0.0.1:3306
