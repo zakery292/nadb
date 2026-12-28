@@ -1,7 +1,7 @@
 //! Statement execution on the Peacekeeper (doc 08 §4): a statement reads
 //! the current state and produces a change batch; replicas only apply batches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::adjust::At;
 use crate::ast::{self, Default as Dflt, Expr, Stmt};
@@ -1031,11 +1031,21 @@ pub struct Committing {
     next: usize,
     counter: Option<u64>,
     out: Outcome,
+    /// What the rows up to `ahead` find under their unique keys, looked up
+    /// together (for this slice only: others write between slices).
+    known: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    ahead: usize,
+    /// Their keys lie among too many rows: looked up one by one.
+    wide: bool,
 }
+
+/// Rows whose keys are looked up together, and the fewest worth it.
+const AHEAD: usize = 4096;
+const TOGETHER: usize = 16;
 
 impl Committing {
     pub fn new(p: Prepared) -> Committing {
-        Committing { p, next: 0, counter: None, out: Outcome::default() }
+        Committing { p, next: 0, counter: None, out: Outcome::default(), known: HashMap::new(), ahead: 0, wide: false }
     }
     pub fn outcome(&self) -> &Outcome {
         &self.out
@@ -1055,11 +1065,16 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
         c.counter = Some(l.get(&ai_key).map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())).unwrap_or(0));
     }
     let first = c.next;
+    c.known.clear();
+    c.ahead = c.next;
     while c.next < c.p.rows.len() {
         // Checked before every row, so skipped duplicates count too; but only
         // after one row, so every slice makes progress whatever the budget.
         if c.next > first && started.elapsed() >= budget {
             return Ok(false);
+        }
+        if c.next >= c.ahead && !c.wide && c.p.rows.len() - c.next >= TOGETHER {
+            look_ahead(c, rd);
         }
         let r = &mut c.p.rows[c.next];
         c.next += 1;
@@ -1067,11 +1082,20 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
             c.counter = c.counter.max(Some(i));
         }
         let dup = {
-            let l = Layered { base: rd, batch };
-            if l.get(&r.rk).is_some() {
+            // (The statement's own rows first, as Layered: then what was
+            // looked up together, then the reader.)
+            let known = &c.known;
+            let get = |k: &[u8]| match batch.changes.get(k) {
+                Some(v) => v.is_some(),
+                None => match known.get(k) {
+                    Some(v) => v.is_some(),
+                    None => rd.get(k).is_some(),
+                },
+            };
+            if get(&r.rk) {
                 Some(duplicate(&t, None, &r.vals))
             } else {
-                r.entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, i)| duplicate(&t, Some(&t.indexes[*i]), &r.vals))
+                r.entries.iter().find(|(k, _, u, _)| *u && get(k)).map(|(_, _, _, i)| duplicate(&t, Some(&t.indexes[*i]), &r.vals))
             }
         };
         if let Some(d) = dup {
@@ -1105,6 +1129,31 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
         batch.put(ai_key, c.counter.unwrap_or(0).to_le_bytes().to_vec());
     }
     Ok(true)
+}
+
+/// Look up the primary keys of the next rows, and the keys of each unique
+/// index, together: AUTO_INCREMENT at the end of a table is one descent
+/// over an empty range instead of one for each row. A family whose keys lie
+/// among more rows than it has is looked up one by one, and once one is,
+/// so is the rest of the statement.
+fn look_ahead(c: &mut Committing, rd: &dyn Reader) {
+    let rows = &c.p.rows[c.next..(c.next + AHEAD).min(c.p.rows.len())];
+    c.ahead = c.next + rows.len();
+    let unique: std::collections::BTreeSet<usize> = rows.iter().flat_map(|r| r.entries.iter().filter(|e| e.2).map(|e| e.3)).collect();
+    let families = std::iter::once(None).chain(unique.into_iter().map(Some));
+    for f in families {
+        let keys: Vec<&[u8]> = match f {
+            None => rows.iter().map(|r| r.rk.as_slice()).collect(),
+            Some(i) => rows.iter().flat_map(|r| r.entries.iter().filter(move |e| e.2 && e.3 == i).map(|e| e.0.as_slice())).collect(),
+        };
+        match rd.get_many(&keys, keys.len()) {
+            Some(found) => c.known.extend(keys.into_iter().map(|k| k.to_vec()).zip(found)),
+            None => {
+                c.wide = true;
+                return;
+            }
+        }
+    }
 }
 
 /// `commit_step` to the end in one go (tests).
@@ -1319,9 +1368,25 @@ mod tests {
 
     #[derive(Default)]
     struct Mem(RefCell<BTreeMap<Vec<u8>, Vec<u8>>>);
+    thread_local! {
+        /// get_many asked: answered, and given up (too many rows between).
+        static MANY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
     impl Reader for Mem {
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
             self.0.borrow().get(k).cloned()
+        }
+        fn get_many(&self, keys: &[&[u8]], most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+            let (lo, hi) = (*keys.iter().min()?, *keys.iter().max()?);
+            let found = self.scan(lo, &[hi, &[0]].concat(), most + 1);
+            let (a, w) = MANY.get();
+            if found.len() > most {
+                MANY.set((a, w + 1));
+                return None;
+            }
+            MANY.set((a + 1, w));
+            let found: BTreeMap<_, _> = found.into_iter().collect();
+            Some(keys.iter().map(|k| found.get(*k).cloned()).collect())
         }
         fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
             self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -1602,6 +1667,13 @@ mod tests {
                 })
                 .collect();
             stmts.push(format!("{} INTO m (id,sn,ts,v,d) VALUES {}", verb, rows.join(",")));
+            // Ids in order past the others (looked up together), some
+            // already there.
+            if round % 4 == 3 {
+                let from = 2990 + round as u64 * 50;
+                let rows: Vec<String> = (0..1 + next() % 120).map(|i| format!("({},'Q{}','2026-01-01 00:00:0{}',1,2)", from + i, (round * 1000) as u64 + i, i % 10)).collect();
+                stmts.push(format!("{} INTO m (id,sn,ts,v,d) VALUES {}", verb, rows.join(",")));
+            }
         }
         // A row without an id needs the serial path (the counter decides it).
         stmts.push("INSERT INTO m (sn,ts,v,d) VALUES ('Z1','2026-01-01 00:00:00',1,2)".into());
@@ -1654,6 +1726,8 @@ mod tests {
         let Stmt::Insert(ins) = crate::parse_script(stmts.last().unwrap()).unwrap().remove(0).stmt else { unreachable!() };
         assert!(prepare_insert(&ins, &Catalog::load(&a).unwrap(), &s, "2026-01-01 00:00:00", 4, 7).unwrap().is_some(), "a keyless table's rows take the parallel path");
         assert!(same_err >= 1, "no duplicate-key errors were compared");
+        let (answered, wide) = MANY.get();
+        assert!(answered >= 3 && wide >= 3, "keys looked up together {} times, given up {} times", answered, wide);
     }
 
     /// Measured on MySQL 8.0.45: applications read the key out of the text.
