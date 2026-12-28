@@ -6,6 +6,9 @@
 //! has any table, before anything is run, and what the check made is dropped
 //! at the end.
 
+use std::collections::BTreeSet;
+
+use nadb_sql::lexer::{tokenize, Tok, Token};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -606,16 +609,23 @@ pub fn empty(c: &mut Conn) -> Result<String, String> {
 }
 
 /// The tables there now, as `database`, `table`.
-pub fn tables(c: &mut Conn) -> Result<Vec<(String, String)>, String> {
+pub fn tables(c: &mut Conn, made: &BTreeSet<String>) -> Result<Vec<(String, String)>, String> {
     let l = c.list("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') ORDER BY 1, 2")?;
-    Ok(l.into_iter().map(|r| (r[0].clone(), r[1].clone())).collect())
+    Ok(l.into_iter().map(|r| (r[0].clone(), r[1].clone())).filter(|t| made.contains(&t.0)).collect())
 }
 
-/// Drop the databases the check made (there was none before it).
-pub fn clean(c: &mut Conn) -> Result<(), String> {
+/// May the check make database `name` there? One that is there and that it
+/// did not make came from somebody else since it began.
+pub fn may_make(c: &mut Conn, name: &str, made: &BTreeSet<String>) -> Result<bool, String> {
+    let there = c.list("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")?;
+    Ok(made.contains(name) || !there.iter().any(|d| d[0].eq_ignore_ascii_case(name)))
+}
+
+/// Drop the databases the check made, and only those.
+pub fn clean(c: &mut Conn, made: &BTreeSet<String>) -> Result<(), String> {
     c.list("SET FOREIGN_KEY_CHECKS = 0")?;
-    for d in c.list("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')")? {
-        c.list(&format!("DROP DATABASE `{}`", d[0].replace('`', "``")))?;
+    for d in made {
+        c.list(&format!("DROP DATABASE IF EXISTS `{}`", d.replace('`', "``")))?;
     }
     Ok(())
 }
@@ -630,9 +640,36 @@ pub fn same_counter(c: &mut Conn, table: &str, next: Option<u64>) {
     }
 }
 
+/// The statement with its strings and comments blanked: 'RAND()' asks for
+/// nothing.
+fn bare(sql: &str) -> Option<String> {
+    let mut out = vec![b' '; sql.len()];
+    for t in tokenize(sql).ok()? {
+        if !matches!(t.tok, Tok::Str(_) | Tok::End) {
+            out.get_mut(t.start..t.end)?.copy_from_slice(sql.as_bytes().get(t.start..t.end)?);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What never goes to the MySQL beside it, whatever the statement: its files,
+/// other servers, and its own databases.
+pub fn is_off_limits(toks: &[Token]) -> bool {
+    let name = |t: Option<&Token>| match t.map(|t| &t.tok) {
+        Some(Tok::Word(w) | Tok::Quoted(w)) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    toks.iter().enumerate().any(|(i, t)| match name(Some(t)).as_str() {
+        "OUTFILE" | "DUMPFILE" | "INFILE" | "LOAD_FILE" | "FEDERATED" | "DIRECTORY" | "TABLESPACE" | "CONNECTION" => matches!(t.tok, Tok::Word(_)),
+        "MYSQL" | "SYS" | "PERFORMANCE_SCHEMA" => matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Sym("."))) || i > 0 && matches!(name(toks.get(i - 1)).as_str(), "USE" | "DATABASE" | "SCHEMA" | "EXISTS"),
+        _ => false,
+    })
+}
+
 /// Words that ask what differs between any two servers, or two moments.
 pub fn is_its_own(sql: &[u8]) -> bool {
-    let t = String::from_utf8_lossy(&sql[..sql.len().min(64 << 10)]).to_ascii_lowercase();
+    let t = String::from_utf8_lossy(&sql[..sql.len().min(64 << 10)]);
+    let t = bare(&t).unwrap_or(t.into_owned()).to_ascii_lowercase();
     let call = ["rand", "uuid", "uuid_short", "connection_id", "version", "user", "current_user", "session_user", "system_user", "sysdate", "random_bytes", "sleep", "benchmark"];
     t.contains("@@")
         || ["information_schema", "performance_schema", "mysql.", "sys."].iter().any(|w| t.match_indices(w).any(|(i, _)| i == 0 || !t.as_bytes()[i - 1].is_ascii_alphanumeric() && t.as_bytes()[i - 1] != b'_'))
@@ -683,5 +720,22 @@ mod tests {
         let own = |s: &str| is_its_own(s.as_bytes());
         assert!(own("SELECT UUID ()") && own("select a from b order by rand()") && own("SELECT @@version") && own("SELECT * FROM information_schema.tables"));
         assert!(!own("SELECT brand(1), user, my_user FROM strand") && !own("SELECT `user` FROM t WHERE uuid = 'x'") && !own("SELECT sys_name FROM mysqlx"));
+    }
+
+    #[test]
+    fn what_is_the_servers_own() {
+        for q in ["SELECT RAND()", "SELECT rand ( )", "SELECT @@version", "SELECT 'a', UUID()", "SELECT * FROM information_schema.TABLES", "SELECT CURRENT_USER"] {
+            assert!(is_its_own(q.as_bytes()), "{}", q);
+        }
+        for q in ["SELECT 'RAND()'", "SELECT 1 -- UUID()\n", "SELECT \"@@version\"", "SELECT brand (1)", "SELECT 'it''s mysql.user'", "SELECT 1 /* sleep(1) */"] {
+            assert!(!is_its_own(q.as_bytes()), "{}", q);
+        }
+        let off = |q: &str| is_off_limits(&tokenize(q).unwrap());
+        for q in ["SELECT LOAD_FILE('/x')", "SELECT load_file ('/x')", "/*!50000 SELECT LOAD_FILE('/x') */", "SELECT 1 INTO OUTFILE '/x'", "INSERT INTO mysql.user VALUES (1)", "SELECT * FROM `mysql`.`user`", "USE mysql", "DROP DATABASE IF EXISTS sys", "CREATE TABLE t (a INT) DATA DIRECTORY='/x'", "CREATE TABLE t (a INT) ENGINE=FEDERATED"] {
+            assert!(off(q), "{}", q);
+        }
+        for q in ["SELECT 'LOAD_FILE(1)'", "SELECT mysql FROM t", "SELECT `directory` FROM t"] {
+            assert!(!off(q), "{}", q);
+        }
     }
 }

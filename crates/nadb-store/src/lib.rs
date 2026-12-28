@@ -20,6 +20,7 @@
 pub mod cache;
 pub mod cpu;
 pub mod disk;
+mod gaps;
 mod mem;
 mod table;
 
@@ -216,6 +217,7 @@ pub struct View {
     mems: Vec<Mem>,
     l0: Vec<Arc<Table>>,
     levels: Vec<Vec<Arc<Table>>>,
+    gaps: Arc<gaps::Gaps>,
 }
 
 impl View {
@@ -277,6 +279,26 @@ impl View {
 
     /// `scan_page` from the end.
     pub fn scan_rev_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+        let (mut out, mut held) = (Vec::new(), 0);
+        let mut walk = gaps::Walk::new(&self.gaps, self.at, end, true);
+        let mut from = end.to_vec();
+        while start < from.as_slice() {
+            match self.back_to(start, &from, limit, bytes, &mut out, &mut held, &mut walk) {
+                Some(to) => from = to,
+                None => break,
+            }
+        }
+        cpu::rows(out.len() + 1);
+        let more = out.len() >= limit || held >= bytes;
+        if !more {
+            walk.end(start);
+        }
+        (out, more)
+    }
+
+    /// Some: nothing is live from there to where it was.
+    #[allow(clippy::too_many_arguments)]
+    fn back_to(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize, out: &mut Vec<(Vec<u8>, Vec<u8>)>, held: &mut usize, walk: &mut gaps::Walk) -> Option<Vec<u8>> {
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in &self.mems {
             srcs.push(Box::new(m.back_visible(end, self.at).map(Arc::unwrap_or_clone)));
@@ -294,8 +316,7 @@ impl View {
         for (i, s) in srcs.iter_mut().enumerate() {
             heap.extend(s.next().map(|r| entry(r, i)));
         }
-        let (mut out, mut held) = (Vec::new(), 0);
-        while out.len() < limit && held < bytes {
+        while out.len() < limit && *held < bytes {
             let Some(key) = heap.peek().map(|h| h.0.clone()).filter(|k| k.as_slice() >= start) else { break };
             let mut newest = None;
             while heap.peek().is_some_and(|h| h.0 == key) {
@@ -306,13 +327,14 @@ impl View {
                 heap.extend(srcs[i].next().map(|r| entry(r, i)));
             }
             if let Some(v) = newest {
-                held += key.len() + v.len();
+                walk.live(&key);
+                *held += key.len() + v.len();
                 out.push((key, v));
+            } else if let Some(to) = walk.dead(&key) {
+                return Some(to);
             }
         }
-        cpu::rows(out.len() + 1);
-        let more = out.len() >= limit || held >= bytes;
-        (out, more)
+        None
     }
 
     /// Exact live-key count for [start, end).
@@ -416,9 +438,18 @@ impl View {
     /// source and values lent from the block they are in, so a row `f` does
     /// not want costs no copy. For long reads: leaves the block cache alone.
     pub fn visit(&self, start: &[u8], end: &[u8], mut f: impl FnMut(&[u8], &[u8]) -> bool) {
-        if start >= end {
-            return;
+        let mut walk = gaps::Walk::new(&self.gaps, self.at, start, false);
+        let mut from = start.to_vec();
+        while from.as_slice() < end {
+            match self.visit_to(&from, end, &mut f, &mut walk) {
+                Some(to) => from = to,
+                None => return,
+            }
         }
+    }
+
+    /// Some: nothing is live from where it was to there.
+    fn visit_to(&self, start: &[u8], end: &[u8], f: &mut impl FnMut(&[u8], &[u8]) -> bool, walk: &mut gaps::Walk) -> Option<Vec<u8>> {
         enum Source<'a> {
             Mem(table::Visible<mem::MemIter>, Option<Arc<Rec>>),
             Disk(table::Keys<'a>),
@@ -465,6 +496,8 @@ impl View {
             }
         }
         let mut decided = None::<Vec<u8>>;
+        // Records in a row of a source that this read has no use for.
+        let mut waste = vec![0u32; sources.len()];
         let mut seen = 0usize;
         while let Some(mut head) = heap.peek_mut() {
             seen += 1;
@@ -478,10 +511,23 @@ impl View {
             }
             // A visible tombstone also decides the key, hiding older puts.
             if *ver <= self.at && decided.as_ref() != Some(key) {
-                if *live && !f(key, sources[*i].val()) {
-                    break;
+                if *live {
+                    walk.live(key);
+                    if !f(key, sources[*i].val()) {
+                        cpu::rows(seen);
+                        return None;
+                    }
+                } else if let Some(to) = walk.dead(key) {
+                    cpu::rows(seen);
+                    return Some(to);
                 }
                 decided.get_or_insert_with(Vec::new).clone_from(key);
+                waste[*i] = 0;
+            } else {
+                waste[*i] += 1;
+                if let (0, Source::Disk(keys)) = (waste[*i] % 8, &mut sources[*i]) {
+                    keys.goto(key, if *ver > self.at { self.at } else { 0 });
+                }
             }
             if let Some(next) = sources[*i].next(key) {
                 (*ver, *live) = next;
@@ -489,7 +535,9 @@ impl View {
                 std::collections::binary_heap::PeekMut::pop(head);
             }
         }
+        walk.end(end);
         cpu::rows(seen + 1);
+        None
     }
 
     /// `visit` of the rows whose value passes `keep`. A long range is read by
@@ -582,24 +630,46 @@ impl View {
     pub fn range(self, start: &[u8], end: Option<&[u8]>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         let at = self.at;
         let end: Option<Vec<u8>> = end.map(|e| e.to_vec());
+        let mut walk = gaps::Walk::new(&self.gaps, at, start, false);
+        let mut recs = Some(self.recs(start));
+        let mut decided: Option<Vec<u8>> = None;
+        std::iter::from_fn(move || loop {
+            let Some(r) = recs.as_mut()?.next().filter(|r| end.as_ref().is_none_or(|e| r.key < *e)) else {
+                recs = None;
+                if let Some(e) = &end {
+                    walk.end(e);
+                }
+                return None;
+            };
+            if r.ver > at || decided.as_deref() == Some(&r.key[..]) {
+                continue;
+            }
+            if let Some(v) = r.val {
+                walk.live(&r.key);
+                decided = Some(r.key.clone());
+                return Some((r.key, v));
+            }
+            if let Some(to) = walk.dead(&r.key) {
+                recs = Some(self.recs(&to));
+            }
+            decided = Some(r.key);
+        })
+    }
+
+    /// The records from `start` on, those a read at `at` needs at least.
+    fn recs(&self, start: &[u8]) -> Merge<'static> {
+        let at = self.at;
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
-        for m in self.mems {
+        for m in &self.mems {
             srcs.push(Box::new(table::Visible::new(m.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
             srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
         }
-        for lv in self.levels {
-            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv, start), at)));
+        for lv in &self.levels {
+            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
         }
-        let mut decided: Option<Vec<u8>> = None;
-        Merge::new(srcs).take_while(move |r| end.as_ref().map_or(true, |e| r.key < *e)).filter_map(move |r| {
-            if r.ver > at || decided.as_deref() == Some(&r.key[..]) {
-                return None;
-            }
-            decided = Some(r.key.clone());
-            r.val.map(|v| (r.key, v))
-        })
+        Merge::new(srcs)
     }
 }
 
@@ -865,6 +935,11 @@ pub struct Store {
     /// Freeze the memtable on the next schedule whatever its size.
     force_flush: bool,
     gets: AtomicU64,
+    /// Highest version written; above `applied` while a change is under way.
+    written: Version,
+    /// (Shared with the views. A rollback starts a new one: what was seen
+    /// then may never have been.)
+    gaps: Arc<gaps::Gaps>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -916,6 +991,8 @@ impl Store {
             pins: BTreeMap::new(),
             force_flush: false,
             gets: AtomicU64::new(0),
+            written: 0,
+            gaps: Default::default(),
         };
         let mut named = Vec::new();
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
@@ -1086,6 +1163,10 @@ impl Store {
     /// Record a change at `ver` (None = delete). `ver` must be above `applied`.
     pub fn write(&mut self, key: Vec<u8>, ver: Version, val: Option<Vec<u8>>) {
         assert!(ver > self.applied, "nadb-store: write at {} but already applied {}", ver, self.applied);
+        self.written = self.written.max(ver);
+        if val.is_some() {
+            self.gaps.put(&key, ver);
+        }
         self.mem.insert(Rec { key, ver, val });
     }
 
@@ -1389,7 +1470,10 @@ impl Store {
             return Err(TooOld { horizon: self.horizon });
         }
         let mems = std::iter::once(&self.mem).chain(&self.imm).cloned().collect();
-        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone() })
+        if self.written <= self.applied {
+            self.gaps.arm(self.applied);
+        }
+        Ok(View { at, mems, l0: self.l0.clone(), levels: self.levels.clone(), gaps: self.gaps.clone() })
     }
 
     /// Forget every version above `to` (doc 02: failures beyond the durability
@@ -1402,6 +1486,8 @@ impl Store {
             return Err(io::Error::other(format!("rollback to {} is below the history horizon {}; this node needs a rebuild", to, self.horizon)));
         }
         self.gen += 1;
+        self.gaps = Default::default();
+        self.written = to;
         // (A MANIFEST job is counted as out until it is back; an older one
         // than the one below writes nothing.)
         self.pending.retain(|j| matches!(j, Job::Manifest { .. }));
@@ -1471,4 +1557,126 @@ fn install_manifest(dir: &Path, seq: u64, bytes: &[u8], delete: &[u64], written:
         let _ = disk::remove_file(&table_path(dir, *id));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    /// A key written many times, in tables: a read of now or of long ago
+    /// gives its one row, and does not go through them all.
+    #[test]
+    fn a_hot_key_in_tables_costs_little() {
+        let dir = std::env::temp_dir().join(format!("nadb-hot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = Store::open(&dir, Options { mem_limit: 1 << 20, history: 1_000_000, ..Default::default() }).unwrap();
+        for ver in 1..=100_000u64 {
+            let k = if ver % 1000 == 0 { format!("k{:03}", ver / 1000 % 9) } else { "k004".into() };
+            st.write(k.into_bytes(), ver, Some(ver.to_string().into_bytes()));
+            st.set_applied(ver);
+            if ver % 5000 == 0 {
+                st.run_jobs_now().unwrap();
+            }
+        }
+        for at in [1, 999, 1000, 45_678, 90_000, 99_999, 100_000] {
+            let v = st.view(at).unwrap();
+            let mut got = Vec::new();
+            v.visit(b"k", b"l", |k, v| {
+                got.push((k.to_vec(), v.to_vec()));
+                true
+            });
+            let last = |n: u64| (1..=at).rev().find(|v| if v % 1000 == 0 { v / 1000 % 9 == n } else { n == 4 });
+            let want: Vec<_> = (0..9).filter_map(|n| Some((format!("k{:03}", n).into_bytes(), last(n)?.to_string().into_bytes()))).collect();
+            assert_eq!(got, want, "at {}", at);
+        }
+        let v = st.view(100_000).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            v.visit(b"k", b"l", |_, _| true);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(t.elapsed().as_millis() < 400, "{:?} for 200 reads", t.elapsed());
+    }
+
+    /// Reads of old and new versions, both ways, while rows come and go in
+    /// long empty stretches: the same rows as a model, notes or not.
+    #[test]
+    fn stepping_over_what_is_empty_loses_no_row() {
+        let dir = std::env::temp_dir().join(format!("nadb-gaps-{}", std::process::id()));
+        let mut hops = 0;
+        for seed in 1..=12u64 {
+            let _ = fs::remove_dir_all(&dir);
+            let mut st = Store::open(&dir, Options { mem_limit: 20_000, history: 50, ..Default::default() }).unwrap();
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut rnd = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+            let (mut model, mut held): (Model, Vec<(View, Model)>) = Default::default();
+            for ver in 1..=4000u64 {
+                for _ in 0..1 + rnd(3) {
+                    // Mostly deletes, of neighbours; a wave that moves on.
+                    let n = if rnd(3) == 0 { rnd(400) } else { (ver / 12 + rnd(12)) % 400 };
+                    let key = format!("k{:04}", n).into_bytes();
+                    let val = (rnd(5) == 0).then(|| vec![b'v'; 1 + rnd(30) as usize]);
+                    match &val {
+                        Some(v) => drop(model.insert(key.clone(), v.clone())),
+                        None => drop(model.remove(&key)),
+                    }
+                    st.write(key, ver, val);
+                }
+                st.set_applied(ver);
+                if rnd(20) == 0 {
+                    st.run_jobs_now().unwrap();
+                }
+                if rnd(4) == 0 {
+                    held.push((st.view(ver).unwrap(), model.clone()));
+                }
+                if held.len() > 12 {
+                    held.swap_remove(rnd(13) as usize);
+                }
+                if ver == 3000 && st.horizon() < 2990 {
+                    // What was seen above it may never have been.
+                    let (v, m) = (st.view(ver).unwrap(), model.clone());
+                    st.rollback(2990).unwrap();
+                    model = st.view(2990).unwrap().rows().collect();
+                    for n in 2991..=3000 {
+                        st.write(b"k0000".to_vec(), n, None);
+                        model.remove(b"k0000".as_slice());
+                        st.set_applied(n);
+                    }
+                    held = vec![(v, m)];
+                }
+                for _ in 0..3 {
+                    let now = (st.view(ver).unwrap(), model.clone());
+                    let (v, m) = if held.is_empty() || rnd(2) == 0 { &now } else { &held[rnd(held.len() as u64) as usize] };
+                    let (a, b) = (rnd(400), rnd(420));
+                    let (lo, hi) = (format!("k{:04}", a.min(b)).into_bytes(), format!("k{:04}", a.max(b)).into_bytes());
+                    let want: Vec<_> = m.range(lo.clone()..hi.clone()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let back: Vec<_> = want.iter().rev().cloned().collect();
+                    let limit = 1 + rnd(4) as usize;
+                    match rnd(5) {
+                        0 => assert_eq!(v.scan(&lo, &hi, 9999), want),
+                        1 => assert_eq!(v.scan(&lo, &hi, limit), want[..limit.min(want.len())]),
+                        2 => assert_eq!(v.scan_rev(&lo, &hi, 9999), back),
+                        3 => assert_eq!(v.scan_rev(&lo, &hi, limit), back[..limit.min(back.len())]),
+                        _ => {
+                            let mut got = Vec::new();
+                            v.visit(&lo, &hi, |k, v| {
+                                got.push((k.to_vec(), v.to_vec()));
+                                got.len() < limit * 9
+                            });
+                            assert_eq!(got, want[..(limit * 9).min(want.len())]);
+                        }
+                    }
+                }
+            }
+            hops += st.gaps.hops();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(hops > 5000, "it did step over some: {}", hops);
+    }
 }

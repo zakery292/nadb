@@ -11,7 +11,8 @@
 //! never counted as good, and there is no percentage: one trigger that keeps
 //! the stock right outweighs ten thousand INSERTs.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -744,6 +745,14 @@ struct Beside {
     differs: Vec<Other>,
     /// Differences told already, by shape.
     told: HashMap<(String, &'static str), usize>,
+    /// The databases the check made there; none else is compared or dropped.
+    made: RefCell<BTreeSet<String>>,
+    /// Somebody else is at work on that MySQL: nothing more is sent to it.
+    lost: Option<String>,
+}
+
+fn not_ours(db: &str) -> String {
+    format!("database {} came to the MySQL beside it while the check ran, and not from the check. Give it a MySQL that nobody else uses", db)
 }
 
 struct Other {
@@ -780,6 +789,13 @@ impl Check {
         c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
         if let Some(b) = &self.beside {
             let mut twin = b.at.open()?;
+            if let Some(e) = &b.lost {
+                return Err(e.clone());
+            }
+            if !beside::may_make(&mut twin, db, &b.made.borrow())? {
+                return Err(not_ours(db));
+            }
+            b.made.borrow_mut().insert(db.to_string());
             let name = db.replace('`', "``");
             for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name), "SET time_zone = '+00:00'".into(), "SET innodb_lock_wait_timeout = 10".into(), "SET lock_wait_timeout = 10".into()] {
                 twin.run(3, sql.as_bytes(), WAIT).map_err(|e| format!("the MySQL beside it: {}", e))?;
@@ -813,8 +829,22 @@ impl Check {
         let has = |w: &str| toks.iter().any(|t| word(Some(t)) == w);
         let makes = s.verb.split_once(' ').is_some_and(|(v, k)| matches!(v, "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") && matches!(k.trim_start_matches("TEMPORARY "), "TABLE" | "VIEW" | "INDEX" | "DATABASE" | "SCHEMA"));
         let turns = matches!(s.verb.as_str(), "USE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE") || s.verb == "SET" && !["GLOBAL", "PERSIST", "PERSIST_ONLY"].iter().any(|w| has(w)) && !p.text.windows(8).any(|w| w.eq_ignore_ascii_case(b"@@global"));
-        if !(reads || writes || makes || turns) || ["OUTFILE", "DUMPFILE", "INFILE"].iter().any(|w| has(w)) {
+        if !(reads || writes || makes || turns) || beside::is_off_limits(toks) {
             return None;
+        }
+        if b.lost.is_some() {
+            return None;
+        }
+        let makes_db = matches!(s.verb.as_str(), "CREATE DATABASE" | "CREATE SCHEMA");
+        if makes_db {
+            match beside::may_make(twin, &s.name, &b.made.borrow()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    b.lost = Some(not_ours(&s.name));
+                    return None;
+                }
+                Err(_) => return None,
+            }
         }
         let refused = match ans {
             Answer::Lost(_) => return None,
@@ -843,6 +873,13 @@ impl Check {
         let theirs = std::mem::take(&mut twin.reply);
         let _ = if after.is_empty() { Ok(()) } else { twin.run(3, after, WAIT) };
         let took = theirs.error.is_none();
+        if took && !refused {
+            if makes_db {
+                b.made.borrow_mut().insert(s.name.clone());
+            } else if matches!(s.verb.as_str(), "DROP DATABASE" | "DROP SCHEMA") {
+                b.made.borrow_mut().remove(&s.name);
+            }
+        }
         if p.marks {
             return Some(!took);
         }
@@ -887,8 +924,8 @@ impl Check {
         let Some(at) = self.beside.as_ref().map(|b| b.at.clone()) else { return Ok(()) };
         let mut c = self.open(&self.db.clone())?;
         let mut other = at.open()?;
-        let all = beside::tables(&mut other)?;
         let b = self.beside.as_mut().expect("asked above");
+        let all = beside::tables(&mut other, &b.made.borrow())?;
         (b.tables, b.rows) = (0, 0);
         for (db, t) in all {
             let sql = format!("SELECT * FROM `{}`.`{}`", db.replace('`', "``"), t.replace('`', "``"));
@@ -1270,13 +1307,13 @@ fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option
         let at = Place::read(b)?;
         let version = beside::empty(&mut at.open()?)?;
         let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        c.beside = Some(Beside { at, version, clock, compared: 0, refused: 0, own: 0, tables: 0, rows: 0, differs: Vec::new(), told: HashMap::new() });
+        c.beside = Some(Beside { at, version, clock, compared: 0, refused: 0, own: 0, tables: 0, rows: 0, differs: Vec::new(), told: HashMap::new(), made: RefCell::default(), lost: None });
     }
     let done = run_all(&mut c, &files, &start, queries, db);
     if let Some(b) = &c.beside {
         // What was made there goes, also when the check was stopped.
         let stopped = STOP.swap(false, Ordering::Relaxed);
-        if let Err(e) = b.at.open().and_then(|mut m| beside::clean(&mut m)) {
+        if let Err(e) = b.at.open().and_then(|mut m| beside::clean(&mut m, &b.made.borrow())) {
             eprintln!("nadb check: the databases made on the MySQL beside it are still there: {}", e);
         }
         STOP.store(stopped, Ordering::Relaxed);

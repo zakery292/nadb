@@ -457,6 +457,17 @@ impl<'a> Keys<'a> {
         Self { tables, block, data: Vec::new(), pos: 0, ahead: Vec::new(), ahead_pos: 0, ahead_end: block, more: 1, val: 0..0 }
     }
 
+    /// Go on in the block that holds (key, version), if that is not this one:
+    /// a key written 100,000 times fills many (P262).
+    pub fn goto(&mut self, key: &[u8], ver: Version) {
+        let Some(t) = self.tables.first() else { return };
+        let block = t.block_at(key, ver);
+        if block >= self.block {
+            self.data.clear();
+            (self.block, self.pos, self.ahead_end, self.more) = (block, 0, block, 1);
+        }
+    }
+
     pub fn next(&mut self, key: &mut Vec<u8>) -> Option<(Version, bool)> {
         while self.pos == self.data.len() {
             let t = self.tables.first()?;

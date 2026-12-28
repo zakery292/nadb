@@ -65,7 +65,7 @@ refused, and what the check made is dropped at the end.
 | Refused by nadb, taken by MySQL | "must change", no longer "not known". A write is tried there and taken back |
 | Refused by both | no finding, unless the error number differs |
 | AUTO_INCREMENT | MySQL uses up numbers for an INSERT that fails or meets a row that is there, nadb does not. The two are made equal again, or every later id would differ |
-| Accounts, `SET GLOBAL`, files, `KILL`, `FLUSH` | never sent to it |
+| Accounts, `SET GLOBAL`, `KILL`, `FLUSH`, whatever names a file (`LOAD_FILE()`, `INTO OUTFILE`, `DATA DIRECTORY`), another server or MySQL's own databases | never sent to it |
 
 A difference is told once for statements of one shape. Exit code 3 when only
 answers differ.
