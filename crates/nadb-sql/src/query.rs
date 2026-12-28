@@ -3197,10 +3197,16 @@ fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Valu
 
 /// `f`, which works out a constant ahead of the rows: its warnings are
 /// said once for the statement, however often it is worked out (by each
-/// thread of a scan, by the plan and the scan).
+/// thread of a scan, by the plan and the scan). A division by 0 is no
+/// error of a write here: a row's is (an UPDATE of an empty table that
+/// divides by 0 changes nothing and says nothing, as MySQL's).
 fn ahead<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> T {
     let mut said = Vec::new();
+    let divided = ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed));
     let v = ahead_quietly(ctx, &mut said, f);
+    if let (Some(d), Some(was)) = (&ctx.div0, divided) {
+        d.store(was, std::sync::atomic::Ordering::Relaxed);
+    }
     for w in said {
         ctx.more.warn_ahead(w);
     }
@@ -8444,6 +8450,9 @@ mod tests {
             ("SELECT p.id FROM d p JOIN d q ON p.b = q.b + 0.00 WHERE q.id = 2", "2"),
             ("SELECT AVG(((2.61 / id) / (1.5 / id))), SUM(b), MAX(w), COUNT(DISTINCT w) FROM d", "1.74000000000000|0|99999999999999999999999999999999999.999999999999999999999999999999|4"),
             ("SELECT b * 0.1, b DIV 100000000000000000000000000000000000000000000000000000, b % 7 FROM d WHERE id = 2", "9999999999999999999999999999999999999999999999999999999999999999.9|999999999999|4"),
+            // (P: CEIL of a wide decimal is a decimal, MySQL 8.0.45.)
+            ("SELECT CEIL(w) * 9223372036854775807, FLOOR(w) * 54 FROM d WHERE id = 1", "-113868789553634907000073863000007380038242075930337415|-666666660666666666066666666606666684"),
+            ("SELECT CEIL(w / 100000000000000000) * 100, FLOOR(w / 100000000000000000) * 9223372036854775807 FROM d WHERE id = 1", "-12345678901234567800|-1138687895536349070911688954730187953"),
             ("SELECT FLOOR(w), CEIL(w), ROUND(w, 2), ABS(w), SIGN(w), -w, TRUNCATE(b, -3) FROM d WHERE id = 1", "-12345678901234567890123456789012346|-12345678901234567890123456789012345|-12345678901234567890123456789012345.12|12345678901234567890123456789012345.123456789012345678901234567895|-1|12345678901234567890123456789012345.123456789012345678901234567895|0"),
             ("SELECT HEX(1.5), HEX(-2.5), HEX(18446744073709551615.0), HEX(2.5e0), HEX('1.5')", "2|FFFFFFFFFFFFFFFD|7FFFFFFFFFFFFFFF|2|312E35"),
             ("SELECT CAST(CAST(b AS JSON) AS DECIMAL(65,0)) = b, JSON_ARRAY(b) = CAST(CONCAT('[', b, ']') AS JSON) FROM d WHERE id = 2", "1|1"),

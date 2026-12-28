@@ -14,7 +14,7 @@ const DOUBLE: Kind = Kind::Float { single: false, unsigned: false };
 /// `e` with values of mixed number types made one type.
 pub(crate) fn as_numbers(e: &Expr, sources: &Sources) -> Expr {
     let mut any = false;
-    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi")));
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi" | "floor" | "ceil" | "ceiling")));
     if !any {
         return e.clone();
     }
@@ -93,6 +93,8 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
                 _ => done,
             }
         }
+        // (A wide decimal's whole part stays a decimal: CEIL(w) * 54 is no BIGINT.)
+        Expr::Func(n, a) if matches!(n.as_str(), "floor" | "ceil" | "ceiling") && matches!(num_kind(e, sources), Some(Kind::Dec { .. })) => with_scale(Expr::Func(n.clone(), a.iter().map(on).collect()), 0),
         Expr::Func(n, a) if matches!(n.as_str(), "round" | "truncate") => {
             let done = Expr::Func(n.clone(), a.iter().map(on).collect());
             // (A column cut to fewer digits has them already.)
