@@ -394,7 +394,8 @@ impl TableDef {
     /// A column a statement names: never a hidden one (P228; their names
     /// start with a NUL, which the lexer refuses anyway).
     pub fn column(&self, name: &str) -> Option<usize> {
-        if name.starts_with('\u{0}') {
+        // (LATERAL's key is of a table made for the query, and is looked up.)
+        if name == HIDDEN_ROW || name.starts_with(HIDDEN_EXPR) {
             return None;
         }
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
