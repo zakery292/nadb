@@ -41,6 +41,15 @@ pub enum RowStmt {
 }
 
 impl RowStmt {
+    /// The accounts and roles it names.
+    pub fn each_account(&mut self, f: &mut dyn FnMut(&mut Who)) {
+        match self {
+            RowStmt::CreatePolicy { policy, .. } => policy.to.iter_mut().for_each(f),
+            RowStmt::AlterPolicy { to: Some(to), .. } => to.iter_mut().for_each(f),
+            RowStmt::Option { who, .. } => f(who),
+            _ => {}
+        }
+    }
     /// Only told, nothing changed.
     pub fn asks(&self) -> bool {
         matches!(self, RowStmt::ShowPolicies(_) | RowStmt::ShowMappings)
@@ -328,8 +337,8 @@ fn create_mapping(p: &mut Scan) -> P<RowStmt> {
                 m.role_claim = Some(text(p, "ROLE FROM")?);
             } else {
                 m.role = match p.account() {
-                    Some(r) => Some(role_list(&[r])),
-                    None => return bad("ROLE takes a role, or FROM and a claim"),
+                    Some(r) if r.0 != crate::auth::ME => Some(role_list(&[r])),
+                    _ => return bad("ROLE takes a role, or FROM and a claim"),
                 };
             }
         } else if p.kw("LEEWAY") {

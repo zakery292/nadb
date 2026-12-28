@@ -820,3 +820,60 @@ ad+ w_d Pw_1x w_rows
 ad> DELETE FROM at WHERE b = -1
 ad> DELETE IGNORE FROM at WHERE b = -1
 ad> UPDATE at SET b = 1 WHERE b = -1
+# Accounts of one name: the host decides, before the password ('HERE' is
+# where the server says that the client is).
+root> CREATE USER w_h@'%' IDENTIFIED BY 'broadpass'
+root> GRANT SELECT ON w_rows.at TO w_h@'%'
+h1+ w_h broadpass w_rows
+h1> SELECT CURRENT_USER(), USER(), SESSION_USER(), SYSTEM_USER()
+h1> SELECT b FROM at WHERE 1 = 0
+root> CREATE USER w_h@'HERE' IDENTIFIED BY 'narrowpass'
+root> GRANT SELECT (a) ON w_rows.at TO w_h@'HERE'
+h2+ w_h broadpass w_rows
+h2+ w_h narrowpass w_rows
+h2> SELECT CURRENT_USER(), USER()
+h2> SHOW GRANTS
+h2> SHOW GRANTS FOR CURRENT_USER()
+h2> SELECT a FROM at WHERE 1 = 0
+h2> SELECT b FROM at WHERE 1 = 0
+# (The same the other way: where the account chosen has no grant on a database,
+# MySQL takes that of a less specific one. In nadb only its own count.)
+root> GRANT SELECT ON w_rows.* TO w_h@'%'
+root> CREATE TABLE w_rows.az (a INT)
+h2> USE w_rows
+h2= SELECT a FROM az
+h2> SELECT CURRENT_USER(), USER()
+h1> SELECT CURRENT_USER()
+# (MySQL looks for grants by the client's host each time, so a new account takes
+# those of a connection from before. In nadb it keeps its account's.)
+h1= SELECT b FROM at WHERE 1 = 0
+root> CREATE USER w_h@'%.%.%.%' IDENTIFIED BY 'patternpass'
+root> CREATE USER w_h@'192.0.2.%' IDENTIFIED BY 'elsewhere'
+h3+ w_h patternpass
+h3+ w_h elsewhere
+# (Its own password: that of the account chosen.)
+h2> ALTER USER CURRENT_USER() IDENTIFIED BY 'narrow2'
+h3+ w_h narrow2
+h3+ w_h narrowpass
+h2> SET PASSWORD = 'narrow3'
+h3+ w_h narrow3
+h3+ w_h narrow2
+root> DROP USER w_h@'HERE'
+h3+ w_h narrow3
+h3+ w_h broadpass
+h3+ w_h patternpass
+h3> SELECT CURRENT_USER(), USER()
+h3> SHOW GRANTS
+root> DROP USER w_h@'%.%.%.%'
+h3+ w_h patternpass
+h3+ w_h elsewhere
+h3+ w_h broadpass
+h3> SELECT CURRENT_USER()
+root> DROP USER w_h@'%'
+h3+ w_h broadpass
+h3+ w_h elsewhere
+root> SHOW GRANTS FOR w_h@'192.0.2.%'
+root> CREATE USER w_h@'Some.Example.ORG' IDENTIFIED BY 'p'
+root> CREATE USER w_h@'some.example.org' IDENTIFIED BY 'p'
+root> SHOW GRANTS FOR w_h@'some.example.org'
+h3+ w_h p

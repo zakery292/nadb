@@ -635,7 +635,11 @@ fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
         ("database" | "schema", 0) => Some(if s.database.is_empty() { Value::Null } else { Value::Text(s.database.clone()) }),
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
         ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
-        ("user" | "current_user" | "session_user" | "system_user", 0) => Some(Value::Text(format!("{}@%", if s.user.is_empty() { "root" } else { &s.user }))),
+        // (The account, which may be of many hosts; and who is there.)
+        ("user" | "current_user" | "session_user" | "system_user", 0) => {
+            let at = if name == "current_user" || s.from.is_empty() { &s.host } else { &s.from };
+            Some(Value::Text(format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if at.is_empty() { "%" } else { at })))
+        }
         ("current_role", 0) => Some(Value::Text(s.roles.clone().unwrap_or_else(|| "NONE".into()))),
         ("version", 0) => Some(Value::Text(SERVER_VERSION.into())),
         ("row_count", 0) => Some(Value::Int(s.row_count)),

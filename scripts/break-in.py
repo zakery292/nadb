@@ -13,7 +13,7 @@ DRILL_DIR: where (default: a new directory, removed at the end); DRILL_OTHER:
 another address of this machine, to be somebody who is not local (default: one
 of a container bridge, else any; for a few seconds a node listens there).
 """
-import atexit, hashlib, hmac, json, os, re, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import atexit, hashlib, hmac, http.client, json, os, re, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("NADB_BIN", HERE + "/../target/release/nadb")
@@ -374,6 +374,33 @@ while not gone and time.time() - t < 30:
     except BlockingIOError: s.setblocking(True)
     except OSError: gone = True
 ok("one that sends a byte now and then is dropped", time.time() - t < 12, f"{time.time() - t:.1f} s")
+
+step("accounts of one name")
+sql("CREATE USER bob@'%' IDENTIFIED BY 'broad-pw'; CREATE USER bob@'127.0.0.1' IDENTIFIED BY 'narrow-pw'; CREATE USER bob@'127.0.5.%' IDENTIFIED BY 'five-pw'; CREATE USER bob@'127.0.0.0/255.255.0.0' IDENTIFIED BY 'mask-pw';"
+    "CREATE USER bob@'127.0.6.0/24' IDENTIFIED BY 'net-pw'; CREATE USER bob@'192.0.2.%' IDENTIFIED BY 'far-pw'; CREATE USER bob@'app.example.org' IDENTIFIED BY 'name-pw'; CREATE USER lost@'app.example.org' IDENTIFIED BY 'lost-pw';"
+    "GRANT SELECT ON shop.* TO bob@'%'; GRANT SELECT ON shop.items TO bob@'127.0.0.1'; GRANT SELECT ON *.* TO bob@'192.0.2.%', bob@'app.example.org', lost@'app.example.org'", password="root-pw")
+time.sleep(1.3)
+def at(frm, password, user="bob"):
+    r = subprocess.run(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", f"--bind-address={frm}", "-h127.0.0.1", f"-P{MYSQL[0]}", f"-u{user}", "-N", "-B", "-e", "SELECT CURRENT_USER()"], env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else re.sub(r".*(ERROR \d+).*", r"\1", r.stderr.strip().splitlines()[-1])
+def web_at(frm, path, tok=None, body=None):
+    c = http.client.HTTPSConnection("127.0.0.1", HTTP[0], timeout=15, source_address=(frm, 0), context=ssl.create_default_context(cafile=cert(0)))
+    c.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), ({"Authorization": "Bearer " + tok} if tok else {}) | ({"Content-Type": "application/json"} if body is not None else {}))
+    r = c.getresponse(); return r.status, json.loads(r.read())
+bobs = {"127.0.0.1": ("narrow-pw", "bob@127.0.0.1"), "127.0.5.9": ("mask-pw", "bob@127.0.0.0/255.255.0.0"), "127.0.6.9": ("net-pw", "bob@127.0.6.0/24"), "127.0.7.9": ("mask-pw", "bob@127.0.0.0/255.255.0.0"), "127.9.9.9": ("broad-pw", "bob@%")}
+for frm, (pw, who) in bobs.items():  # (a mask goes before a pattern)
+    seen = [(p, at(frm, p)) for p in ("broad-pw", "narrow-pw", "five-pw", "mask-pw", "net-pw", "far-pw", "name-pw")]
+    ok(f"from {frm} only the password of {who} is taken", all(s == (who if p == pw else "ERROR 1045") for p, s in seen), "; ".join(f"{p}: {s}" for p, s in seen if s != "ERROR 1045"))
+ok("an account that no address can fit lets nobody in", all(at(f, "lost-pw", "lost") == "ERROR 1045" for f in ("127.0.0.1", "127.0.5.9")))
+sql("DROP USER bob@'127.0.0.0/255.255.0.0'", password="root-pw"); time.sleep(1.3)
+ok("... and with that gone, the pattern", at("127.0.5.9", "five-pw") == "bob@127.0.5.%" and at("127.0.7.9", "broad-pw") == "bob@%" and at("127.0.7.9", "mask-pw") == "ERROR 1045")
+_, j = web_at("127.0.0.1", "/api/login", body={"user": "bob", "password": "narrow-pw"}); narrow = j.get("token")
+_, j = web_at("127.9.9.9", "/api/login", body={"user": "bob", "password": "broad-pw"}); broad = j.get("token")
+ok("the same for the API", narrow and broad and web_at("127.0.0.1", "/api/login", body={"user": "bob", "password": "broad-pw"})[0] == 401 and web_at("127.9.9.9", "/api/login", body={"user": "bob", "password": "narrow-pw"})[0] == 401
+   and web_at("127.0.0.1", "/api/login", body={"user": "lost", "password": "lost-pw"})[0] == 401)
+rows = lambda frm, t, tok: web_at(frm, f"/api/rows?table=shop.{t}", tok)[0]
+ok("each token has the rights of its own account", [rows("127.0.0.1", "items", narrow), rows("127.0.0.1", "wages", narrow), rows("127.9.9.9", "wages", broad)] == [200, 403, 200])
+s, j = web_at("127.9.9.9", "/api/status", narrow); ok("a token goes nowhere that its account may not", (s, j["error"]) == (401, "elsewhere"), j.get("detail", ""))
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):

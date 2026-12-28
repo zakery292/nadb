@@ -134,6 +134,7 @@ impl Plan<'_> {
                 if self.exists(&w) {
                     return if *if_not_exists { Ok(out) } else { Err(failed("CREATE USER", &[&w])) };
                 }
+                named(&w)?;
                 self.out_of_policies(std::slice::from_ref(&w), &mut out);
                 // The first account administers the rest: everything, with
                 // the right to grant it.
@@ -169,6 +170,7 @@ impl Plan<'_> {
                 if !there.is_empty() && !if_not_exists {
                     return Err(failed("CREATE ROLE", &there));
                 }
+                roles.iter().try_for_each(named)?;
                 self.out_of_policies(&roles.iter().filter(|r| !self.exists(r)).cloned().collect::<Vec<_>>(), &mut out);
                 for r in roles.iter().filter(|r| !self.exists(r)) {
                     out.push(new_user(r, LOCKED)?);
@@ -488,6 +490,11 @@ fn new_id() -> R<String> {
     crate::link::random::<16>().map(|b| crate::server::hex(&b)).or_else(|e| no(1105, e.to_string()))
 }
 
+/// (MySQL's account without a name is for whoever has none of his own.)
+fn named(w: &Who) -> R<()> {
+    if w.0.is_empty() { no(1235, "nadb does not run accounts without a name: every login has its own") } else { Ok(()) }
+}
+
 fn new_user(w: &Who, auth: &str) -> R<String> {
     Ok(format!("INSERT INTO users (user, host, plugin, auth_string, id) VALUES ({}, {}, 'mysql_native_password', {}, {})", lit(&w.0), lit(&w.1), lit(auth), lit(&new_id()?)))
 }
@@ -557,6 +564,8 @@ mod tests {
             ("ann", "SET GLOBAL mandatory_roles = ''", 1227),
             ("root", "CREATE USER ann IDENTIFIED BY 'p'", 1396),
             ("root", "CREATE ROLE x, r1", 1396),
+            ("root", "CREATE USER ''@'localhost' IDENTIFIED BY 'p'", 1235),
+            ("root", "CREATE ROLE ''", 1235),
             ("root", "DROP USER x, ann", 1396),
             ("root", "GRANT SELECT ON app.t TO nobody", 1410),
             ("root", "GRANT SELECT (z) ON app.t TO bob", 1054),

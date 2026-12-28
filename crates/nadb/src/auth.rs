@@ -172,6 +172,33 @@ pub enum UserStmt {
 
 pub use nadb_sql::acl::Who;
 
+/// In place of a name: CURRENT_USER.
+pub(crate) const ME: &str = "\0me";
+
+impl UserStmt {
+    /// With `me` where it says CURRENT_USER.
+    pub fn for_me(mut self, me: &Who) -> UserStmt {
+        let one = |w: &mut Who| if w.0 == ME { *w = me.clone() };
+        let of_roles = |r: &mut Roles| if let Roles::AllBut(l) | Roles::These(l) = r { l.iter_mut().for_each(one) };
+        match &mut self {
+            UserStmt::Create { user, host, .. } | UserStmt::Alter { user, host, .. } => if user == ME { (*user, *host) = me.clone() },
+            UserStmt::Drop { users, .. } | UserStmt::Grant { users, .. } | UserStmt::Revoke { users, .. } => users.iter_mut().for_each(one),
+            UserStmt::SetPassword { user, .. } => user.iter_mut().for_each(one),
+            UserStmt::ShowGrants(who, using) => who.iter_mut().chain(using).for_each(one),
+            UserStmt::CreateRole { roles, .. } | UserStmt::DropRole { roles, .. } => roles.iter_mut().for_each(one),
+            UserStmt::GrantRoles { roles, users, .. } | UserStmt::RevokeRoles { roles, users } => roles.iter_mut().chain(users).for_each(one),
+            UserStmt::SetRole(r) => of_roles(r),
+            UserStmt::SetDefaultRole { roles, users } => {
+                of_roles(roles);
+                users.iter_mut().for_each(one);
+            }
+            UserStmt::Row(r) => r.each_account(&mut |w| one(w)),
+            UserStmt::SetGlobal { .. } => {}
+        }
+        self
+    }
+}
+
 /// Which roles, in SET ROLE and SET DEFAULT ROLE.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Roles {
@@ -272,8 +299,21 @@ impl Scan<'_> {
         }
     }
     pub(crate) fn account(&mut self) -> Option<(String, String)> {
+        // CURRENT_USER [()], and USER(): who asks.
+        let at = self.i;
+        if self.kw("CURRENT_USER") {
+            if self.sym(b'(') && !self.sym(b')') {
+                return None;
+            }
+            return Some((ME.into(), String::new()));
+        }
+        if self.kw("USER") && self.sym(b'(') && self.sym(b')') {
+            return Some((ME.into(), String::new()));
+        }
+        self.i = at;
         let u = self.name()?;
-        let h = if self.sym(b'@') { self.name()? } else { "%".into() };
+        // (Hosts have no case and no spaces around them.)
+        let h = if self.sym(b'@') { self.name()?.trim().to_ascii_lowercase() } else { "%".into() };
         Some((u, h))
     }
     pub(crate) fn end(&mut self) -> bool {
@@ -704,6 +744,15 @@ mod tests {
         assert_eq!(parse("CREATE USER 'app'@'%' IDENTIFIED BY 'it''s'"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "it's".into(), if_not_exists: false })));
         assert_eq!(parse("create user if not exists app identified with mysql_native_password by \"p\\\"w\";"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "p\"w".into(), if_not_exists: true })));
         assert_eq!(parse("ALTER USER `app`@`10.%` IDENTIFIED BY 'n'"), Some(Ok(UserStmt::Alter { user: "app".into(), host: "10.%".into(), password: "n".into(), if_exists: false })));
+        // (A host has no case; CURRENT_USER is who asks, also in a policy.)
+        assert_eq!(parse("CREATE USER a@' LocalHost '").unwrap().unwrap(), UserStmt::Create { user: "a".into(), host: "localhost".into(), password: String::new(), if_not_exists: false });
+        let me = ("ann".to_string(), "192.0.2.%".to_string());
+        for sql in ["ALTER USER CURRENT_USER() IDENTIFIED BY 'x'", "ALTER USER current_user IDENTIFIED BY 'x'", "ALTER USER USER() IDENTIFIED BY 'x'"] {
+            assert_eq!(parse(sql).unwrap().unwrap().for_me(&me), UserStmt::Alter { user: me.0.clone(), host: me.1.clone(), password: "x".into(), if_exists: false }, "{}", sql);
+        }
+        assert_eq!(parse("SET PASSWORD FOR CURRENT_USER() = 'x'").unwrap().unwrap().for_me(&me), UserStmt::SetPassword { user: Some(me.clone()), password: "x".into() });
+        assert_eq!(parse("DROP USER `current_user`, user").unwrap().unwrap().for_me(&me), UserStmt::Drop { users: vec![("current_user".into(), "%".into()), ("user".into(), "%".into())], if_exists: false });
+        assert!(format!("{:?}", parse("CREATE POLICY p ON t TO CURRENT_USER USING (a = 1)").unwrap().unwrap().for_me(&me)).contains("192.0.2.%"));
         assert_eq!(parse("DROP USER IF EXISTS a, 'b'@'h'"), Some(Ok(UserStmt::Drop { users: vec![("a".into(), "%".into()), ("b".into(), "h".into())], if_exists: true })));
         assert_eq!(parse("SET PASSWORD = 'z'"), Some(Ok(UserStmt::SetPassword { user: None, password: "z".into() })));
         assert!(matches!(parse("CREATE USER a IDENTIFIED BY 'x' PASSWORD EXPIRE"), Some(Err(_))));

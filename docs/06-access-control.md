@@ -80,9 +80,51 @@ there too. An UPDATE of several tables asks this of every table it names.
 `SHOW COLUMNS`, `DESCRIBE` and `SHOW INDEX` take any right on the table or a
 column of it; of the rights on its database only SELECT.
 
+### 2.1 Which account a login is for
+
+As in MySQL an account is a name *and* a host, and `'bob'@'%'` and
+`'bob'@'192.0.2.%'` are two accounts, each with its own password, grants, roles and
+options. Of the accounts with the name, the one whose host fits the client's
+address and says it most closely is the one. It is chosen **before** the
+password is looked at and no other is tried: from `192.0.2.7` the password of
+`'bob'@'%'` is refused if there is a `'bob'@'192.0.2.%'`. `CURRENT_USER()` is the
+account chosen, `USER()` the name and where the client is. The order (measured
+on MySQL 8.0.45, `crates/nadb/src/hosts.rs`):
+
+1. an IPv4 address: `192.0.2.7`
+2. a network with its bits, `192.0.2.0/24`; of several the *widest* (so MySQL
+   does it: `/8` before `/24`)
+3. a network with its mask, `192.0.2.0/255.255.255.0`; the narrowest
+4. text without wildcards: `localhost`, an IPv6 address
+5. text with `%` or `_`, the later the first of them stands the better:
+   `192.0.2.%` before `192.%` before `%.7`
+6. `%`, then `''`; both are any address
+
+Equals go by the text of the host. A network with bits set outside of its mask
+(`192.0.2.7/8`) or a mask with holes fits nothing. A client that comes as
+`::ffff:192.0.2.7` is `192.0.2.7`. IPv6 addresses are compared as text, in the
+short form (`2001:db8::%`); there are no IPv6 networks.
+
+`localhost` is a client from `127.0.0.1` or `::1`, as in MySQL without
+`skip_name_resolve`. **nadb looks up no other host name**: whoever answers for
+an address chooses its name. An account like `'bob'@'app.example.org'` is
+made, with a warning (1105), and nobody can log in to it; where it is the only
+`bob`, `bob` cannot log in (1045). Before this rule nadb let such a name in
+from anywhere: before an upgrade look for hosts other than `%` in
+`nadb_system.users`, that of the administrator first.
+
+The same on the MySQL port and for the console and HTTP API. A token of the
+HTTP API is of the account chosen at the login, and is refused where that
+account could not log in from (401 `elsewhere`). `KILL`, `SHOW PROCESSLIST`,
+`DEFINER`, `SET PASSWORD` and `ALTER USER CURRENT_USER()` mean the account
+chosen too, and so does `current_user()` in a policy (`bob@192.0.2.%`).
+
 Deliberately **not** copied from MySQL:
-- Host-qualified users (`'bob'@'10.%'`). Source-network limits are an
-  attribute of the user instead, so `bob` is one user, not several.
+- Grants of another account of the same name. MySQL looks up grants on
+  databases and tables by the client's host once more, so where the account
+  chosen has none, those of `'bob'@'%'` count for `'bob'@'192.0.2.%'` too, and a new
+  account takes over the open connections of a less specific one. In nadb an
+  account has what it was granted and what its roles have, nothing else.
 - Implicit user creation by `GRANT`. A grant to an unknown user is an error.
 - Anonymous users. None, ever.
 

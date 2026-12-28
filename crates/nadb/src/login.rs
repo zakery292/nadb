@@ -98,6 +98,7 @@ pub type No = (u16, &'static str, &'static str);
 const LOGIN: No = (401, "login", "log in first (POST /api/login)");
 const EXPIRED: No = (401, "expired", "this login has expired: log in again");
 const ENDED: No = (401, "ended", "this login has ended (the account or its password was changed): log in again");
+const ELSEWHERE: No = (401, "elsewhere", "this login is of an account that may not log in from here: log in again");
 const BAD: No = (401, "login", "this node does not know this login: log in again");
 const NOBODY: No = (403, "no_accounts", "there are no accounts yet, and until then only this node's own machine may look: create the first account there (CREATE USER on the MySQL port)");
 const UNKNOWN: No = (503, "accounts", "the accounts cannot be read now (no Peacekeeper to ask): try again");
@@ -190,7 +191,7 @@ impl Door {
         }
         let first = self.look().known.is_none();
         let (known, _) = self.accounts(None, Duration::from_millis(if first { 2000 } else { 300 }));
-        judge(keys, known.as_ref(), crate::link::open_lan() || ip.is_loopback(), bearer, unix_now())
+        judge(keys, known.as_ref(), crate::link::open_lan() || ip.is_loopback(), bearer, ip, unix_now())
     }
 
     /// A token for this name and password.
@@ -211,8 +212,7 @@ impl Door {
             return Err(OPEN);
         }
         // The same work and the same words for a name that does not exist.
-        // (The account for a name is chosen as the MySQL port does.)
-        let found = known.iter().find(|a| a.user == user && a.host == "%").or_else(|| known.iter().find(|a| a.user == user));
+        let found = crate::hosts::choose(&known, |a| (&a.user, &a.host), user, ip);
         let want = hmac::sign(&self.blind, found.map_or("nobody", |a| &a.hash).as_bytes());
         let right = hmac::verify(&self.blind, native_hash(password).as_bytes(), want.as_ref()).is_ok();
         match found {
@@ -330,7 +330,7 @@ fn unix_now() -> u64 {
 }
 
 /// `may_open`: this caller may look around a cluster without accounts.
-fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&str>, now: u64) -> Result<Who, No> {
+fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&str>, ip: IpAddr, now: u64) -> Result<Who, No> {
     if known.is_some_and(|k| k.is_empty()) {
         return if may_open { Ok(Who::Open("no_accounts")) } else { Err(NOBODY) };
     }
@@ -339,8 +339,12 @@ fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&st
     if t.expires <= now {
         return Err(EXPIRED);
     }
+    // (A login does not go with its token to where it could not be made.)
+    if !crate::hosts::fits(&t.host, ip) {
+        return Err(ELSEWHERE);
+    }
     let Some(known) = known else { return Ok(Who::StatusOnly) };
-    let a = known.iter().find(|a| a.user == t.user && a.host == t.host).ok_or(ENDED)?;
+    let a = known.iter().find(|a| a.user == t.user && a.host == t.host && a.hash != LOCKED).ok_or(ENDED)?;
     hmac::verify(&key.token, account_bytes(a).as_bytes(), &t.stamp).map_err(|_| ENDED)?;
     Ok(Who::Account(a.access.clone()))
 }
@@ -400,9 +404,9 @@ fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
         r => r,
     };
     let users = users?.unwrap_or_default();
-    // (Roles do not log in, and alone they close nothing: as the MySQL port.)
-    let users: Vec<_> = users.into_iter().filter(|u| at(u, 2) != LOCKED).collect();
-    if users.is_empty() {
+    // (Roles alone close nothing: as the MySQL port. They do not log in, but
+    // may be the account that a name stands for.)
+    if users.iter().all(|u| at(u, 2) == LOCKED) {
         return Ok(Vec::new());
     }
     let acl = crate::accounts::read(sql, &mut Vec::new())?;
@@ -472,6 +476,8 @@ fn near(ip: IpAddr) -> String {
 mod tests {
     use super::*;
 
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
     fn key(b: u8) -> Key {
         Key::new(&[b; 32])
     }
@@ -499,7 +505,7 @@ mod tests {
         let keys = [key(1)];
         let app = |pw| account("app", pw);
         let t = token(&keys[0], &app("a"), 1000);
-        let see = |keys: &[Key], known: Vec<Account>, t: &str, now| word(judge(keys, Some(&Arc::new(known)), false, Some(t), now));
+        let see = |keys: &[Key], known: Vec<Account>, t: &str, now| word(judge(keys, Some(&Arc::new(known)), false, Some(t), HERE, now));
         assert_eq!(see(&keys, vec![account("root", "a"), app("a")], &t, 999), "in");
         assert_eq!(see(&keys, vec![app("a")], &t, 1000), "expired");
         assert_eq!(see(&keys, vec![app("b")], &t, 999), "ended", "another password");
@@ -527,18 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn a_token_goes_nowhere_its_account_may_not() {
+        let keys = [key(1)];
+        let a = |host: &str| Account { host: host.into(), ..account("app", "a") };
+        for (host, ip, want) in [("%", "192.0.2.9", "in"), ("localhost", "127.0.0.1", "in"), ("localhost", "192.0.2.9", "elsewhere"), ("192.0.2.%", "::ffff:192.0.2.9", "in"), ("192.0.2.%", "192.0.3.9", "elsewhere"), ("app.example.org", "192.0.2.9", "elsewhere")] {
+            let t = token(&keys[0], &a(host), 1000);
+            let known = Arc::new(vec![account("app", "a"), a(host)]);
+            assert_eq!(word(judge(&keys, Some(&known), false, Some(&t), ip.parse().unwrap(), 1)), want, "{} {}", host, ip);
+            assert_eq!(word(judge(&keys, None, false, Some(&t), ip.parse().unwrap(), 1)), if want == "in" { "status" } else { want });
+        }
+    }
+
+    #[test]
     fn who_gets_in_without_one() {
         let keys = [key(1)];
         let (none, some): (Known, Known) = (Arc::new(vec![]), Arc::new(vec![account("app", "a")]));
         let t = token(&keys[0], &some[0], 1000);
-        assert_eq!(word(judge(&keys, Some(&none), true, None, 1)), "no_accounts");
-        assert!(matches!(judge(&keys, Some(&none), false, None, 1), Err((403, _, _))));
-        assert_eq!(word(judge(&keys, Some(&some), true, None, 1)), "login");
+        assert_eq!(word(judge(&keys, Some(&none), true, None, HERE, 1)), "no_accounts");
+        assert!(matches!(judge(&keys, Some(&none), false, None, HERE, 1), Err((403, _, _))));
+        assert_eq!(word(judge(&keys, Some(&some), true, None, HERE, 1)), "login");
         // The accounts cannot be read: nothing but the status, and that
         // only with a token of ours.
-        assert_eq!(word(judge(&keys, None, true, None, 1)), "accounts");
-        assert_eq!(word(judge(&keys, None, true, Some(&t), 1)), "status");
-        assert_eq!(word(judge(&keys, None, true, Some(&t), 1000)), "expired");
+        assert_eq!(word(judge(&keys, None, true, None, HERE, 1)), "accounts");
+        assert_eq!(word(judge(&keys, None, true, Some(&t), HERE, 1)), "status");
+        assert_eq!(word(judge(&keys, None, true, Some(&t), HERE, 1000)), "expired");
         assert!(!Who::StatusOnly.may_read("a.b"));
     }
 

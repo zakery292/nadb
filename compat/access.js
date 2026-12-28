@@ -31,7 +31,9 @@ const DB = 'w_rows';
 const { words, opt, stop } = parse(process.argv.slice(2), { values: ['file', 'only', 'random', 'seed'], flags: ['all'], usage });
 
 // Where the client connects from is not the account's host.
-const plain = (s) => String(s).replace(/'(\w*)'@'[\d.]+'/g, "'$1'@'%'").replace(/ {2,}/g, ' ').trim();
+const plain = (s) => String(s).replace(/'(\w*)'@'([\d.]+|localhost)'/g, "'$1'@'%'").replace(/ {2,}/g, ' ').trim();
+/** Where a server says that the client is: HERE in access.txt. */
+const seenAt = async (root) => (await root.query('SELECT USER() AS u'))[0][0].u.split('@')[1];
 
 async function run(at, lines) {
   const conns = {}, out = [];
@@ -39,10 +41,14 @@ async function run(at, lines) {
   // log in like this, with a password that is in the script anyway.)
   const open = (user, password, database, own) => mysql.createConnection({ host: at.host, port: at.port, user, password: password || '', database, dateStrings: true, allowPublicKeyRetrieval: own });
   conns.root = await open(at.user, at.password);
+  const here = await seenAt(conns.root);
+  const there = (s) => plain(plain(s).split('@`' + here).join('@`HERE').replace(/(\w)@(\S+)/g, (m, w, h) => (h === here ? w + '@HERE' : m)));
+  const more = [...new Set(lines.join('\n').match(/\bw_\w+@'[^']*'/g) || [])].map((a) => a.replace('HERE', here));
   const names = [...new Set(lines.join(' ').match(/\bw_\w+/g))].filter((n) => n !== DB);
   const clean = async () => {
     await conns.root.query(`DROP DATABASE IF EXISTS ${DB}`);
     for (const n of names) await conns.root.query(`DROP USER IF EXISTS ${n}`);
+    for (const a of more) await conns.root.query(`DROP USER IF EXISTS ${a}`);
   };
   await clean();
   for (const l of lines) {
@@ -58,11 +64,11 @@ async function run(at, lines) {
         out.push('connected');
         continue;
       }
-      const [r, f] = await conns[who].query({ sql: rest, rowsAsArray: true });
+      const [r, f] = await conns[who].query({ sql: rest.replace(/'HERE'/g, `'${here}'`), rowsAsArray: true });
       if (!Array.isArray(r)) out.push(`ok ${r.affectedRows}`);
-      else out.push([f.map((x) => plain(x.name)).join(' | '), ...r.map((x) => x.map(plain).join(' | '))].join('\n'));
+      else out.push([f.map((x) => there(x.name)).join(' | '), ...r.map((x) => x.map(there).join(' | '))].join('\n'));
     } catch (e) {
-      out.push(`ERROR ${e.errno} (${e.sqlState}): ${plain(e.sqlMessage || e.message)}`);
+      out.push(`ERROR ${e.errno} (${e.sqlState}): ${there(e.sqlMessage || e.message)}`);
     }
   }
   await clean();
@@ -87,7 +93,7 @@ function round(rnd) {
     }
     if (rnd() < 0.3) grants.push(`DELETE ON ${DB}.${on}`);
   }
-  if (rnd() < 0.1) grants.push(`${pick(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER'])} ON ${DB}.*`);
+  if (rnd() < 0.4) grants.push(`${some(['SELECT', 'INSERT', 'UPDATE', 'UPDATE', 'DELETE', 'CREATE', 'ALTER'], 0.35).join(', ') || 'DELETE'} ON ${pick([DB + '.*', DB + '.*', '*.*'])}`);
   if (rnd() < 0.5) grants.push(`CREATE TEMPORARY TABLES ON ${pick([DB + '.*', DB + '.*', '*.*'])}`);
   const statements = [];
   for (let i = 0; i < 60; i++) {
@@ -111,6 +117,17 @@ function round(rnd) {
       () => `UPDATE ${T} x JOIN ${O} y ON x.${c()} = y.${o()} SET x.${c()} = 1 WHERE 1 = 0`,
       () => `DELETE FROM ${T}${none()}`,
       () => `DELETE x FROM ${T} x JOIN ${O} y ON x.${c()} = y.${o()} WHERE 1 = 0`,
+      () => `UPDATE ${T} x JOIN (SELECT ${o()} AS q FROM ${O}) y ON y.q = 1 SET x.${c()} = 1 WHERE 1 = 0`,
+      () => `UPDATE ${T} x JOIN ${O} y ON 1 = 0 SET x.${c()} = 1 WHERE EXISTS (SELECT ${pick(['*', o()])} FROM ${O})`,
+      () => `DELETE x FROM ${T} x JOIN ${O} y USING (a) WHERE y.${o()} = -1`,
+      () => `DELETE x, y FROM ${T} x JOIN ${O} y WHERE y.${o()} = x.${c()} AND 1 = 0`,
+      () => `INSERT IGNORE INTO ${T} SET a = 1, ${pick(cols[T].slice(1))} = ${c()}`,
+      () => `INSERT INTO ${T} (a) VALUES (1) AS n ON DUPLICATE KEY UPDATE ${c()} = n.a`,
+      () => `INSERT INTO ${T} (a) VALUES (1) ON DUPLICATE KEY UPDATE ${c()} = VALUES(${c()})`,
+      () => `REPLACE INTO ${T} SET a = 1, ${pick(cols[T].slice(1))} = a`,
+      () => `UPDATE ${T} SET ${c()} = DEFAULT WHERE 1 = 0`,
+      () => `SHOW INDEX FROM ${O}`,
+      () => `DESCRIBE ${T}`,
       () => `INSERT INTO ${T} (${c()}) SELECT ${o()} FROM ${O} WHERE 1 = 0`,
       () => `INSERT INTO ${T} SELECT * FROM ${T} WHERE 1 = 0`,
       () => `INSERT INTO ${T} (${c()}) SELECT a FROM ${O} WHERE 1 = 0 ON DUPLICATE KEY UPDATE ${c()} = 3`,
@@ -144,9 +161,14 @@ async function random(nadb, my) {
   const servers = [nadb, my].map((at) => ({ at }));
   const open = (s, user, password, database, own) => mysql.createConnection({ host: s.at.host, port: s.at.port, user, password: password || '', database, dateStrings: true, allowPublicKeyRetrieval: own });
   const each = (f) => Promise.all(servers.map(f));
-  const clean = (s) => ['DROP DATABASE IF EXISTS w_rows', 'DROP USER IF EXISTS w_x', 'DROP ROLE IF EXISTS w_y'].reduce((p, q) => p.then(() => s.root.query(q)), Promise.resolve());
+  // Accounts of one name: the first of these hosts that is there counts, with
+  // all it has or has not. The last one is somewhere else, and may all.
+  const HOSTS = ['HERE', '%.%.%.%', '%', '192.0.2.%'];
+  const no = (s) => HOSTS.map((h) => `DROP USER IF EXISTS w_x@'${h.replace('HERE', s.here)}'`);
+  const clean = (s) => ['DROP DATABASE IF EXISTS w_rows', ...no(s), 'DROP ROLE IF EXISTS w_y'].reduce((p, q) => p.then(() => s.root.query(q)), Promise.resolve());
   await each(async (s) => {
     s.root = await open(s, s.at.user, s.at.password);
+    s.here = await seenAt(s.root);
     await clean(s);
     for (const q of [`CREATE DATABASE ${DB}`, `CREATE TABLE ${DB}.t (a INT PRIMARY KEY, b INT, c INT)`, `CREATE TABLE ${DB}.u (a INT PRIMARY KEY, x INT)`, `CREATE VIEW ${DB}.v AS SELECT a, b FROM ${DB}.t`, `CREATE SQL SECURITY INVOKER VIEW ${DB}.i AS SELECT a, b, c AS k FROM ${DB}.t WHERE b > 0`, `INSERT INTO ${DB}.t VALUES (1, 2, 3), (2, 3, 4)`, `INSERT INTO ${DB}.u VALUES (1, 5)`]) await s.root.query(q);
   });
@@ -154,22 +176,37 @@ async function random(nadb, my) {
   const kinds = { 'nadb allows what MySQL refuses': 0, 'nadb refuses what MySQL allows': 0, 'both refuse, another number': 0 };
   // Errors of rights; any other (what nadb or MySQL does not run) comes after those.
   const right = (r) => /^ERROR (1044|1142|1143|1227|1345|1356|1370) /.test(r);
+  // MySQL marks a view broken for everybody, for good, when an account that
+  // may not read it alters its table: made anew, that is no matter of rights.
+  const VIEW = `CREATE OR REPLACE SQL SECURITY INVOKER VIEW ${DB}.i AS SELECT a, b, c AS k FROM ${DB}.t WHERE b > 0`;
   for (let i = 0; i < Number(opt.random); i++) {
     const { grants, statements } = round(rnd);
-    const viaRole = grants.map(() => rnd() < 0.3);
+    const hosts = HOSTS.slice(0, 3).filter(() => rnd() < 0.5);
+    if (!hosts.length) hosts.push('%');
+    // Most to the one that counts, or to its role.
+    const to = grants.map(() => (rnd() < 0.3 ? 'w_y' : `w_x@'${hosts[rnd() < 0.75 ? 0 : Math.floor(rnd() * hosts.length)]}'`));
+    const roleTo = hosts[rnd() < 0.8 ? 0 : hosts.length - 1];
     await each(async (s) => {
-      for (const q of ['DROP USER IF EXISTS w_x', 'DROP ROLE IF EXISTS w_y', "CREATE USER w_x IDENTIFIED BY 'Pw_1x'", 'CREATE ROLE w_y', 'GRANT w_y TO w_x', 'SET DEFAULT ROLE w_y TO w_x', ...grants.map((g, j) => `GRANT ${g} TO ${viaRole[j] ? 'w_y' : 'w_x'}`)]) await s.root.query(q);
-      s.c = await open(s, 'w_x', 'Pw_1x', undefined, true);
+      for (const q of [...no(s), 'DROP ROLE IF EXISTS w_y', ...[...hosts, HOSTS[3]].map((h) => `CREATE USER w_x@'${h}' IDENTIFIED BY 'Pw_${HOSTS.indexOf(h)}x'`), 'CREATE ROLE w_y', `GRANT w_y TO w_x@'${roleTo}'`, `SET DEFAULT ROLE w_y TO w_x@'${roleTo}'`, `GRANT ALL ON *.* TO w_x@'${HOSTS[3]}'`, ...grants.map((g, j) => `GRANT ${g} TO ${to[j]}`)]) await s.root.query(q.replace("'HERE'", `'${s.here}'`));
+      s.in = [];
+      for (let h = 0; h < 4; h++) {
+        const c = await open(s, 'w_x', `Pw_${h}x`, undefined, true).catch(() => null);
+        if (!c) continue;
+        s.in.push(HOSTS[h]);
+        if (HOSTS[h] === hosts[0]) s.c = c; else await c.end();
+      }
+      if (String(s.in) !== hosts[0]) throw new Error(`port ${s.at.port}: of w_x at ${hosts} these got in: ${s.in}`);
       s.c.on('error', () => {});
       await s.c.query(`USE ${DB}`).catch(() => {});
     });
     const own = new Set();
     for (const q of statements) {
-      const [a, b] = await each((s) => s.c.query({ sql: q, rowsAsArray: true }).then(([r]) => (/^(SHOW (COL|TAB)|SELECT TABLE_NAME)/.test(q) ? JSON.stringify(r).toLowerCase() : 'ok'), (e) => `ERROR ${e.errno} ${plain(e.sqlMessage || e.message)}`));
+      const [a, b] = await each((s) => s.c.query({ sql: q, rowsAsArray: true }).then(([r]) => (/^(SHOW (COL|TAB)|DESC|SELECT TABLE_NAME)/.test(q) ? JSON.stringify(r).toLowerCase() : 'ok'), (e) => `ERROR ${e.errno} ${plain(e.sqlMessage || e.message)}`));
       // Whose columns SHOW lists of a temporary table: access.txt.
       const temp = q.match(/^(CREATE|DROP) TEMPORARY TABLE (?:IF EXISTS )?(\w+)/);
+      if (/^ALTER TABLE t /.test(q)) await each((s) => s.root.query(VIEW));
       if (temp && b === 'ok') own[temp[1] === 'DROP' ? 'delete' : 'add'](temp[2]);
-      if (own.has(q.replace('SHOW COLUMNS FROM ', ''))) continue;
+      if (own.has(q.replace(/^(SHOW COLUMNS FROM|DESCRIBE) /, ''))) continue;
       const short = (r) => (right(r) ? r.slice(0, 10) : /^ERROR/.test(r) ? 'ok' : r);
       n++;
       refused += right(b);
@@ -177,7 +214,7 @@ async function random(nadb, my) {
       // (Lists of what is seen that differ: more, or less.)
       const kind = Object.keys(kinds)[right(a) && right(b) ? 2 : right(a) || (!right(b) && a.length < b.length) ? 1 : 0];
       kinds[kind]++;
-      console.log(`${kind}: ${q}\n  nadb   ${a}\n  mysql  ${b}\n  with   ${grants.join('; ')}`);
+      console.log(`${kind}: ${q}\n  nadb   ${a}\n  mysql  ${b}\n  with   ${grants.map((g, j) => `${g} TO ${to[j]}`).join('; ')}; w_y to ${roleTo}; it is ${hosts[0]}`);
     }
     await each((s) => s.c.end());
   }

@@ -1595,7 +1595,7 @@ impl<'a> Parser<'a> {
         } else {
             "%".into()
         };
-        Ok(Some(format!("{}@{}", user, host)))
+        Ok(Some(format!("{}@{}", user, host.trim().to_ascii_lowercase())))
     }
 
     fn create_table(&mut self) -> R<CreateTable> {

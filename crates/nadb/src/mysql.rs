@@ -1137,6 +1137,8 @@ struct Conn {
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
+    /// Where the client is, as USER() says it.
+    from: String,
     /// Logged in while no account existed (re-checked per statement).
     open_login: bool,
     /// When an open login last confirmed there are still no accounts.
@@ -1355,6 +1357,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
+                    from: String::new(),
                     open_login: false,
                     open_checked: None,
                     closing: false,
@@ -1746,7 +1749,7 @@ impl Conn {
     }
 
     fn session(&self) -> nadb_sql::exec::Session {
-        let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
+        let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), from: self.from.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
         s.tls = self.tls().map(Arc::new);
@@ -1774,7 +1777,7 @@ impl Conn {
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{} from:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), hex(&self.from), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
             + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
     }
 
@@ -1909,6 +1912,7 @@ impl Conn {
             }
         };
         self.user = login.user;
+        self.from = crate::hosts::name(crate::link::ip_of(self.io.w.sock()));
         if let Some(db) = login.db {
             self.db = db;
         }
@@ -1926,8 +1930,9 @@ impl Conn {
             }
         };
         if let Some(accounts) = accounts {
-            let found = accounts.iter().find(|(u, h, _)| *u == self.user && h == "%").or_else(|| accounts.iter().find(|(u, _, _)| *u == self.user)).cloned();
-            if found.is_some() && plugin != "mysql_native_password" {
+            let found = crate::hosts::choose(&accounts, |a| (&a.0, &a.1), &self.user, crate::link::ip_of(self.io.w.sock())).cloned();
+            // (Also for a name that is not there: that is not to be told.)
+            if plugin != "mysql_native_password" {
                 // The client answered for another plugin (MySQL 8 clients
                 // default to caching_sha2_password): ask for native.
                 let mut sw = vec![0xfe];
@@ -1942,15 +1947,15 @@ impl Conn {
                 place = self.place()?;
                 drop(pass);
             }
-            if let Some((u, h, _)) = found.as_ref().filter(|a| a.2 == crate::auth::LOCKED) {
-                self.err(3118, "HY000", &format!("Access denied for user '{}'@'{}'. Account is locked.", u, h));
+            if found.as_ref().is_some_and(|a| a.2 == crate::auth::LOCKED) {
+                self.err(3118, "HY000", &format!("Access denied for user '{}'@'{}'. Account is locked.", self.user, self.from));
                 self.io.flush()?;
                 return Err(std::io::Error::other("account locked"));
             }
             let ok = found.as_ref().is_some_and(|(_, _, stored)| crate::auth::verify(&salt, &response, stored));
             if !ok {
                 let using = if response.is_empty() { "NO" } else { "YES" };
-                self.err(1045, "28000", &format!("Access denied for user '{}'@'%' (using password: {})", self.user, using));
+                self.err(1045, "28000", &format!("Access denied for user '{}'@'{}' (using password: {})", self.user, self.from, using));
                 self.io.flush()?;
                 return Err(std::io::Error::other("access denied"));
             }
@@ -2138,7 +2143,7 @@ impl Conn {
     /// first, as MySQL does.
     fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
         use crate::auth::UserStmt;
-        let st = match st {
+        let st = match st.map(|s| s.for_me(&(self.user.clone(), self.host.clone()))) {
             Ok(s) => s,
             Err(e) => {
                 let code = if e.starts_with("nadb does not run") { 1235 } else if e.starts_with("Illegal GRANT/REVOKE") { 1144 } else if e.starts_with("Variable '") { 1231 } else { 1064 };
@@ -2160,6 +2165,11 @@ impl Conn {
         match res {
             Ok(Some(json)) => self.answer(&json, false, more, false),
             Ok(None) => {
+                if let UserStmt::Create { host, .. } = &st {
+                    if crate::hosts::never(host) {
+                        self.warned.add(Level::Warning, 1105, format!("nobody can log in as this account: no address fits the host '{}' (nadb looks up no host names)", host));
+                    }
+                }
                 self.ok(0, 0, more, "");
                 true
             }

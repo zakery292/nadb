@@ -149,6 +149,8 @@ pub struct Session {
     pub user: String,
     /// Where it connects from, as its account says (`%`: anywhere).
     pub host: String,
+    /// Where it really is, for USER().
+    pub from: String,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
     /// SET autocommit = 0 on this connection (@@autocommit reads it).

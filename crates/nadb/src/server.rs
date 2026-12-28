@@ -2627,9 +2627,9 @@ impl Asker {
                         Some(("zone", v)) => who.time_zone = v.to_string(),
                         Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
                         Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
-                        Some((w @ ("user" | "host"), v)) => {
+                        Some((w @ ("user" | "host" | "from"), v)) => {
                             let b = unhex(v).unwrap_or_default();
-                            *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
+                            *(match w { "user" => &mut who.user, "host" => &mut who.host, _ => &mut who.from }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
                         _ => who.manual_commit |= t == "manual",

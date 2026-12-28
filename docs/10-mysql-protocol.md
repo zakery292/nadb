@@ -172,6 +172,9 @@ any table; the password is stored as MySQL stores it for
 mysql_native_password (`*` + hex SHA1(SHA1(pw))), hashed on the protocol
 thread, so the password never reaches the log.
 
+Which account a name stands for depends on where the client is (doc 06
+section 2.1).
+
 Login: the handshake scramble comes from `/dev/urandom`; the client's answer
 is checked against the stored hash (constant-time compare). A MySQL 8
 client that answers for `caching_sha2_password` is asked to switch to

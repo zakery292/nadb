@@ -48,6 +48,7 @@ mod restore;
 mod http;
 mod mysql;
 mod accounts;
+mod hosts;
 mod rowsec;
 mod tokens;
 mod auth;
