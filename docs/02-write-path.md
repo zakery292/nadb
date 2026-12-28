@@ -43,6 +43,10 @@ Rules:
 - A cut of the log is synced before anything is written in its place. Sectors reach the disk in any order, and an old entry behind a new one of the same length would read as part of the log.
 - A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
 - If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
+- A data node that crashed may have confirmed writes it held only in memory. It does not vote until it has caught up with a Peacekeeper, or f+1 healthy nodes have told it how far they are, or a majority restarted at the same time (then the logs on disk are all there is). With one data node gone for good, a crash of the other one therefore waits for the first: only that one may know the last writes.
+- A witness votes at once. It counts for a write only when the write is on its disk, so a restart takes nothing back.
+- A node that is stopped (SIGTERM, Ctrl-C) makes its log durable, leaves a mark and, at its next start, votes at once. The mark counts once, for exactly that log. Never put an older copy of a data directory back in the place of a running node's: it would vote without knowing what it had confirmed since. Start it empty, or restore a backup.
+- `scripts/restart-test.py` plays these cases with real processes, the simulator with every order and loss of messages.
 - A node whose log has entries from a dead term that never committed truncates them back to the point where its log agrees with the Peacekeeper's.
 
 ## 6. Still to design

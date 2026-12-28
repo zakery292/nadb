@@ -130,6 +130,8 @@ impl Event {
 
 struct SimNode {
     node: Option<Node>,
+    /// It is stopped, or was, by a stop that wrote everything to disk.
+    clean: bool,
     disk: SimDisk,
     inc: u64,
     /// What this node's storage engine has applied: (term, checksum) per index.
@@ -232,6 +234,7 @@ impl Sim {
                 slow_disk_until: 0,
                 stalled_until: 0,
                 rejoin_at: 0,
+                clean: false,
                 fetching: false,
             })
             .collect();
@@ -338,7 +341,9 @@ impl Sim {
         self.nodes
             .iter()
             .filter(|n| {
-                n.node.as_ref().map_or(true, |x| x.is_recovering() || x.below_vote_bar() || x.last_index() < n.rejoin_at)
+                // (A witness that voted again, and a node that was stopped
+                // cleanly, lost nothing: the next fault may come at once.)
+                n.node.as_ref().map_or(true, |x| x.is_recovering() || x.below_vote_bar() || (x.kind() == NodeKind::Data && !n.clean && x.last_index() < n.rejoin_at))
                     || self.now < n.stalled_until
             })
             .count()
@@ -740,17 +745,22 @@ impl Sim {
     // ----------------------------------------------------------------- faults
 
     fn crash(&mut self, id: NodeId) {
+        let clean = self.rng.chance(200_000);
         let n = &mut self.nodes[id as usize];
-        if n.node.take().is_none() {
-            return;
+        let Some(node) = n.node.take() else { return };
+        n.clean = clean && node.may_stop_clean();
+        if n.clean {
+            let all = n.disk.flush_mark();
+            n.disk.complete_flush(all);
         }
+        let clean = n.clean;
         n.inc += 1;
         n.stalled_until = 0;
         n.fetching = false;
         let lost = n.disk.crash(&mut self.rng).lost;
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
-        self.log(|| format!("CRASH node {} (lost {} unflushed log ops)", id, lost));
+        self.log(|| format!("{} node {} (lost {} unflushed log ops)", if clean { "STOP" } else { "CRASH" }, id, lost));
         self.snapshot(id);
         let back = self.now + self.rng.between(20_000, 800_000);
         self.schedule(back, Event::Restart { node: id });
@@ -768,7 +778,8 @@ impl Sim {
         n.rejoin_at = group_commit;
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
-        let node = Node::restore(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
+        let start = if n.clean { Node::restore_clean } else { Node::restore };
+        let node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));

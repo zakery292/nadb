@@ -26,9 +26,10 @@ case "${1:-}" in
   kill) kill -9 "$(cat "$DATA/$2.pid")" && echo "node $2 killed (SIGKILL)" ;;
   stop) for n in 0 1 2; do
           if [ -f "$DATA/$n.pid" ]; then
-            pid=$(cat "$DATA/$n.pid"); kill -9 "$pid" 2>/dev/null
+            pid=$(cat "$DATA/$n.pid"); kill "$pid" 2>/dev/null
             # wait until it is gone, so its ports are free for the next start
-            for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+            for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+            kill -9 "$pid" 2>/dev/null
             rm -f "$DATA/$n.pid"
           fi
         done; echo stopped ;;

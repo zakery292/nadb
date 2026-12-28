@@ -37,7 +37,7 @@ start_node() {
 
 stop_node() {
   local h; h=$(host_of "$1")
-  $SSH "$h" 'cd ~/nadb-run 2>/dev/null && [ -f node.pid ] && { p=$(cat node.pid); kill -9 $p 2>/dev/null; for _ in $(seq 50); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; rm -f node.pid; }; true'
+  $SSH "$h" 'cd ~/nadb-run 2>/dev/null && [ -f node.pid ] && { p=$(cat node.pid); kill $p 2>/dev/null; for _ in $(seq 100); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; kill -9 $p 2>/dev/null; rm -f node.pid; }; true'
 }
 
 # Commands over every host exit non-zero if any host failed (and say which).

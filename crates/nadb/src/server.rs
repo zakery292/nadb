@@ -79,6 +79,8 @@ enum DiskOp {
     Base(Index, Term),
     /// A snapshot replaces the log: empty it and record the base (commit point).
     Install(Index, Term),
+    /// The node stops: make all of it durable and say so.
+    Stop(mpsc::Sender<()>),
 }
 
 /// Our side of installing a snapshot.
@@ -180,15 +182,19 @@ pub fn serve(opts: ServeOpts) -> ! {
     let seed = random_seed();
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
+    let last = log.last().map_or(base, |e| (e.index, e.term));
+    let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
+    } else if clean {
+        Node::restore_clean(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
     } else {
         Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
     };
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
         me.id, me.kind, me.peer_addr(), me.client_addr(), opts.dir.display(),
-        if fresh { "fresh start".to_string() } else { format!("restored log base {} + {} entries, recovering", base.0, node.last_index() - base.0) }
+        if fresh { "fresh start".to_string() } else { format!("restored log base {} + {} entries, {}", base.0, node.last_index() - base.0, if clean { "stopped cleanly" } else { "recovering" }) }
     );
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<Ev>(65_536);
@@ -422,7 +428,23 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Time spent per loop step since start (busy turns only): where a load's
     // time goes, in STATUS as "loop".
     let mut spent: BTreeMap<&'static str, (u128, u64)> = BTreeMap::new();
+    let stop = crate::check::on_stop();
     loop {
+        if stop.load(Ordering::Relaxed) {
+            // Everything this node said is with the disk thread by now, and
+            // from here on it says nothing more.
+            if install.is_none() && node.may_stop_clean() {
+                let (done, synced) = mpsc::channel();
+                send_disk(&disk_tx, DiskOp::Stop(done));
+                if synced.recv().is_ok() {
+                    wal::mark_clean(&opts.dir, (node.last_index(), node.last_term())).unwrap_or_else(|e| die(&format!("the mark of a clean stop: {}", e)));
+                    eprintln!("nadb: stopped cleanly");
+                }
+            } else {
+                eprintln!("nadb: stopped while catching up: it recovers at the next start");
+            }
+            std::process::exit(0);
+        }
         let us = turn.elapsed().as_micros();
         if what != "idle" {
             let e = spent.entry(what).or_default();
@@ -2127,6 +2149,9 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
             }),
             DiskOp::Flush(seq) => wal.sync().map(|_| {
                 let _ = ev.send(Ev::Flushed { seq });
+            }),
+            DiskOp::Stop(done) => wal.sync().map(|_| {
+                let _ = done.send(());
             }),
         };
         if let Err(e) = r {

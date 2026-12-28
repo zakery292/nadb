@@ -32,7 +32,8 @@ struct Peer {
 
 /// State of a node that restarted and may have lost entries it had only in
 /// memory. While recovering it does not vote and does not start elections
-/// (doc 02 §5; this is what makes memory-acked writes safe).
+/// (doc 02 §5; this is what makes memory-acked writes safe). A witness votes
+/// all the same: only what is on its disk ever counted (`advance_commit`).
 #[derive(Clone, Debug)]
 struct Recovery {
     nonce: u64,
@@ -42,6 +43,9 @@ struct Recovery {
     /// Catch-up target learnt from the Peacekeeper (term, leader_last).
     target: Option<(Term, Index)>,
 }
+
+/// A nonce is the node's start (random) above these bits, a count in them.
+const NONCE_BITS: u32 = 24;
 
 #[derive(Clone, Debug)]
 struct Pending {
@@ -84,6 +88,14 @@ pub struct Node {
     verified: (Term, Index),
 
     recovery: Option<Recovery>,
+    /// Who recovered at the same time as this node, and which start of theirs
+    /// that was. They go on hearing that we recover too, until we are in step
+    /// with a Peacekeeper: the first of two to be done no longer counted for
+    /// the second, which waited for ever. (Only they: anyone else may have
+    /// confirmed writes with others since.)
+    together: BTreeMap<NodeId, u64>,
+    /// This start of ours, as the upper bits of its nonces.
+    start: u64,
     /// After recovering via probes: never vote for a log older than this.
     vote_bar: (Term, Index),
 
@@ -115,6 +127,24 @@ impl Node {
         seed: u64,
     ) -> Self {
         let mut n = Self::build(id, members, cfg, now, seed, HardState::default(), (0, 0), Vec::new());
+        n.recovery = None;
+        n
+    }
+
+    /// Restart after a stop that wrote everything to disk (`may_stop_clean`):
+    /// nothing it ever said is lost.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_clean(
+        id: NodeId,
+        members: Vec<(NodeId, NodeKind)>,
+        cfg: Config,
+        now: Micros,
+        seed: u64,
+        hard: HardState,
+        snap: (Index, Term),
+        log: Vec<Entry>,
+    ) -> Self {
+        let mut n = Self::build(id, members, cfg, now, seed, hard, snap, log);
         n.recovery = None;
         n
     }
@@ -182,6 +212,8 @@ impl Node {
                 replies: BTreeMap::new(),
                 target: None,
             }),
+            together: BTreeMap::new(),
+            start: 0,
             vote_bar: (0, 0),
             election_due: 0,
             heartbeat_due: 0,
@@ -196,6 +228,8 @@ impl Node {
             out: Vec::new(),
         };
         n.reset_election_timer();
+        n.start = n.rng.next_u64() << NONCE_BITS;
+        n.recovery.as_mut().expect("just made").nonce = n.start;
         n
     }
 
@@ -218,6 +252,11 @@ impl Node {
     }
     pub fn is_recovering(&self) -> bool {
         self.recovery.is_some()
+    }
+    /// Whether a stop that writes everything to disk loses nothing. (Not
+    /// while catching up: the bar for its votes is in memory only.)
+    pub fn may_stop_clean(&self) -> bool {
+        self.recovery.is_none() && self.fetching.is_none() && !self.below_vote_bar()
     }
     /// Our log is below what peers reported when we recovered: we cannot
     /// stand for election until a Peacekeeper catches us up. (If the only
@@ -328,7 +367,7 @@ impl Node {
         self.members.iter().find(|(m, _)| *m == id).map(|(_, k)| *k).unwrap_or(NodeKind::Data)
     }
 
-    fn last_term(&self) -> Term {
+    pub fn last_term(&self) -> Term {
         self.log.last().map(|e| e.term).unwrap_or(self.snap_term)
     }
 
@@ -492,6 +531,14 @@ impl Node {
             self.reset_election_timer();
             return;
         }
+        // A majority restarted (cold start after a site-wide outage): nobody
+        // can know more than the logs on disk, so carry on from those. (Only
+        // now that all had time to answer: one that is up knows more.)
+        let too = |r: &Recovery| r.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
+        if self.recovery.as_ref().is_some_and(|r| 1 + too(r) >= self.majority()) {
+            self.recovered();
+            return;
+        }
         let rec = self.recovery.as_mut().expect("recovering");
         rec.nonce += 1;
         rec.replies.clear();
@@ -533,7 +580,7 @@ impl Node {
     /// one place so the two can never drift apart (and so a planted bug here
     /// is not masked by a second copy).
     fn vote_rules_ok(&self, last_term: Term, last_index: Index) -> bool {
-        self.recovery.is_none()
+        (self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date(last_term, last_index)
     }
 
@@ -565,6 +612,7 @@ impl Node {
         debug_assert_eq!(self.kind, NodeKind::Data);
         self.role = Role::Leader;
         self.leader_hint = Some(self.id);
+        self.together.clear();
         self.leader_since = self.now;
         self.heartbeat_due = self.now + self.cfg.heartbeat;
         self.instant_commit = self.instant_commit.min(self.commit);
@@ -713,7 +761,9 @@ impl Node {
         let mut flushed: Vec<(Index, NodeKind)> = vec![(self.flushed, self.kind)];
         for (id, p) in &self.peers {
             let k = self.kind_of(*id);
-            received.push((p.match_received, k));
+            // (A witness counts with what is on its disk: it can then restart
+            // while a data node is down without anyone waiting for that one.)
+            received.push((if k == NodeKind::Witness { p.match_flushed } else { p.match_received }, k));
             flushed.push((p.match_flushed, k));
         }
         let count = |v: &[(Index, NodeKind)], i: Index, data_only: bool| {
@@ -862,7 +912,18 @@ impl Node {
             }
             Message::RecoveryProbe { nonce, .. } => {
                 let (t, li, lt) = (self.term, self.last_index(), self.last_term());
-                let recovering = self.recovery.is_some();
+                let start = nonce >> NONCE_BITS;
+                if self.recovery.is_some() {
+                    self.together.insert(from, start);
+                }
+                if nonce == start << NONCE_BITS {
+                    return; // it only makes itself known (below)
+                }
+                let recovering = self.together.get(&from) == Some(&start);
+                if recovering && self.recovery.is_none() {
+                    // It has to know of us too, and we ask no more.
+                    self.send(from, Message::RecoveryProbe { term: t, nonce: self.start });
+                }
                 self.send(
                     from,
                     Message::RecoveryResp { term: t, nonce, recovering, last_index: li, last_term: lt },
@@ -964,6 +1025,7 @@ impl Node {
             if self.verified.1 >= target {
                 // Caught up to a Peacekeeper that holds every committed entry.
                 self.recovery = None;
+                self.together.clear();
             }
         }
 
@@ -1104,7 +1166,6 @@ impl Node {
     }
 
     fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
-        let maj = self.majority();
         let f = (self.members.len() - 1) / 2;
         let Some(rec) = self.recovery.as_mut() else { return };
         if nonce != rec.nonce {
@@ -1112,16 +1173,19 @@ impl Node {
         }
         rec.replies.insert(from, (recovering, lt, li));
         let healthy = rec.replies.values().filter(|(r, _, _)| !r).count();
-        let recovering_total = 1 + rec.replies.values().filter(|(r, _, _)| *r).count();
         // f+1 healthy replies (VR-style): with at most f failures, one of them
         // holds every committed entry, so their best log is a safe voting bar.
-        // A majority recovering (cold start after a site-wide outage): nobody
-        // can know more than the logs on disk, so carry on from those.
-        if healthy >= f + 1 || recovering_total >= maj {
-            let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).max().unwrap_or((0, 0));
-            self.vote_bar = self.vote_bar.max(bar);
-            self.recovery = None;
-            self.reset_election_timer();
+        if healthy >= f + 1 {
+            self.recovered();
+            self.together.clear();
         }
+    }
+
+    /// Votes again, for no log older than the best one it was told of.
+    fn recovered(&mut self) {
+        let Some(rec) = self.recovery.take() else { return };
+        let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).max().unwrap_or((0, 0));
+        self.vote_bar = self.vote_bar.max(bar);
+        self.reset_election_timer();
     }
 }

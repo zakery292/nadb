@@ -472,6 +472,32 @@ fn load_slots(dir: &Path) -> io::Result<Option<(u64, HardState)>> {
     }
 }
 
+fn clean_path(dir: &Path) -> PathBuf {
+    dir.join("stopped-clean")
+}
+
+/// The node stops, and all it ever said is on the disk: its log ends at `last`.
+pub fn mark_clean(dir: &Path, last: (Index, Term)) -> io::Result<()> {
+    let mut f = fs::File::create(clean_path(dir))?;
+    writeln!(f, "{} {}", last.0, last.1)?;
+    f.sync_all()?;
+    disk::sync_dir(dir)
+}
+
+/// Whether the last stop was such a one. Asked once: the mark is gone, on the
+/// disk too, before this node says anything again.
+pub fn take_clean(dir: &Path, last: (Index, Term)) -> io::Result<bool> {
+    let p = clean_path(dir);
+    let mark = match fs::read_to_string(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    fs::remove_file(&p)?;
+    disk::sync_dir(dir)?;
+    Ok(mark == format!("{} {}\n", last.0, last.1))
+}
+
 /// At start: what it gives is on the disk.
 pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
     let found = load_slots(dir)?.map(|(_, h)| h);
@@ -807,6 +833,20 @@ mod tests {
         buf[(((newest + 1) % 2) * SLOT) as usize + 9] ^= 0xff;
         fs::write(&p, &buf).unwrap();
         assert!(load_hard_state(&d).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_clean_stop_counts_once_and_for_this_log_only() {
+        let d = tmpdir("clean");
+        fs::create_dir_all(&d).unwrap();
+        assert!(!take_clean(&d, (7, 2)).unwrap());
+        mark_clean(&d, (7, 2)).unwrap();
+        assert!(take_clean(&d, (7, 2)).unwrap());
+        assert!(!take_clean(&d, (7, 2)).unwrap());
+        mark_clean(&d, (7, 2)).unwrap();
+        assert!(!take_clean(&d, (6, 2)).unwrap());
+        assert!(!take_clean(&d, (7, 2)).unwrap());
         let _ = fs::remove_dir_all(&d);
     }
 }
