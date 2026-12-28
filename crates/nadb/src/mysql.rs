@@ -3357,7 +3357,9 @@ impl Conn {
                 // The flags MySQL gives the column (keys, NOT NULL, ...: P250);
                 // without them, its type's but NUM, which MySQL never sends.
                 match c.get("flags").map(|f| f.u64()) {
-                    Some(f) => ColType { flags: f as u16, ..t },
+                    // (Unsigned is the type's to say, of a computed column
+                    // too: a driver reads 2^63 and up as negative without.)
+                    Some(f) => ColType { flags: f as u16 | t.flags & UNSIGNED_FLAG, ..t },
                     None => ColType { flags: t.flags & !NUM_FLAG, ..t },
                 }
             })

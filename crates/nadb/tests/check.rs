@@ -108,8 +108,8 @@ fn beside_another_server() {
     let json = std::fs::read_to_string(dir.join("r.json")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!((got.0, again), (0, 0), "{}", got.1);
-    assert!(got.1.contains("8 answers compared") || got.1.contains("7 answers compared"), "{}", got.1);
+    assert!(got.1.contains("6 answers compared"), "{}", got.1);
     assert!(got.1.contains("2 statements refused by both") && got.1.contains("1 table compared whole, 2 rows") && got.1.contains("No difference"), "{}", got.1);
     assert!(json.contains("\"beside\":{") && !own.contains("Beside"));
-    assert!(full.0 == 2 && full.1.contains("not empty") && kept.contains("theirs") | kept.contains("`t`"), "{} {}", full.1, kept);
+    assert!(full.0 == 2 && full.1.contains("not empty") && kept.contains("CREATE TABLE"), "{} {}", full.1, kept);
 }

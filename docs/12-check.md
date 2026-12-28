@@ -1,16 +1,17 @@
 # 12. Can my database move? `nadb check`
 
-Status: built (roadmap M6.1). Reads files and runs them; compares no answers yet (M6.2).
+Status: built (roadmap M6.1, M6.2). Reads files, runs them and, given an empty MySQL, compares the answers.
 
 ```
 mysqldump --routines --events --triggers shop > shop.sql
 nadb check shop.sql migrations/ --queries general.log
+MYSQL_PWD=... nadb check shop.sql --queries general.log --beside mysql://root@127.0.0.1:3307
 ```
 
 It starts a nadb of its own in a temporary folder, reachable from this
 machine only, runs every statement on it over the MySQL protocol, prints a
-report and removes the folder. Nothing is sent anywhere, and neither your
-MySQL nor a running nadb is touched. `--report FILE` writes the same as JSON.
+report and removes the folder. Without `--beside` nothing is sent anywhere, and
+neither your MySQL nor a running nadb is touched. `--report FILE` writes the same as JSON.
 
 | Given | Read as |
 |---|---|
@@ -44,10 +45,37 @@ A table that is refused for a FULLTEXT or SPATIAL key, a spatial column or
 `PARTITION BY` is made without that on the node of the check, and the report
 says so, so that what comes after it is tried as well.
 
+## Beside a MySQL
+
+`--beside mysql://USER@HOST:PORT` (or `mysql://USER@/path/to/mysqld.sock`, the
+password in `MYSQL_PWD`) runs the same on a MySQL and compares:
+
+- each SELECT: the rows, their order where it has an ORDER BY, column names and
+  types; each write: how many rows it changed; each refusal: the error number;
+- after the files, and again after the log, every table whole.
+
+Give it an **empty** MySQL of the version you run, for example a container. The
+files are really run there. One that has a database or table of its own is
+refused, and what the check made is dropped at the end.
+
+| What | How it is dealt with |
+|---|---|
+| `NOW()` | both get the same time and the time zone UTC (a dump runs on each one's own clock) |
+| `UUID()`, `RAND()`, `@@version`, `information_schema` | not compared, and counted as such |
+| Refused by nadb, taken by MySQL | "must change", no longer "not known". A write is tried there and taken back |
+| Refused by both | no finding, unless the error number differs |
+| AUTO_INCREMENT | MySQL uses up numbers for an INSERT that fails or meets a row that is there, nadb does not. The two are made equal again, or every later id would differ |
+| Accounts, `SET GLOBAL`, files, `KILL`, `FLUSH` | never sent to it |
+
+A difference is told once for statements of one shape. Exit code 3 when only
+answers differ.
+
 ## What it does not do yet
 
-- Compare answers with a MySQL beside it (M6.2): a statement can run and
-  answer differently. The known differences are in doc 10.
+- Without `--beside`, compare answers: a statement can run and answer
+  differently. The known differences are in doc 10.
+- Run two connections of the log at the same moment: locks, waits and retries
+  under load are not tried.
 - Read SQL out of an application's source or a migration written in another
   language: give a query log.
 - Say anything about speed or load.
