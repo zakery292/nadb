@@ -521,7 +521,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
             if let Some((e, _)) = &c.generated {
                 let snapshot = vals.clone();
                 let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+                vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -857,7 +857,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     for (ci, c) in t.columns.iter().enumerate() {
@@ -1240,6 +1240,10 @@ mod tests {
     }
 
     fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
+        run_as(db, sql, &Session { database: "app".into(), ..Default::default() })
+    }
+
+    fn run_as(db: &Mem, sql: &str, s: &Session) -> Result<Outcome, String> {
         // Every ALTER here of more than 3 rows is copied in chunks, each
         // step from a fresh catalog, as after a stop (alter::step).
         crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(3));
@@ -1248,7 +1252,7 @@ mod tests {
         // (A seed of its own for each statement, as the server gives.)
         thread_local!(static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(42) });
         let mut ctx = Ctx::new(1_798_329_600_000_000, SEED.with(|x| x.replace(x.get() + 2)));
-        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &Session { database: "app".into(), ..Default::default() })?;
+        let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, s)?;
         let b = Batch::decode(&b.encode()).unwrap(); // through the log format
         db.apply(&b);
         if o.note.as_deref() == Some(crate::alter::COPYING) {
@@ -1385,8 +1389,9 @@ mod tests {
         run(&db, "INSERT INTO pk VALUES ('a'), ('b'), ('c'), ('d'), ('e'), ('f'), ('g')").unwrap();
         run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, k VARCHAR(5), FOREIGN KEY (k) REFERENCES pk (k))").unwrap();
         run(&db, "INSERT INTO ck VALUES (1, 'b'), (2, 'c'), (3, 'd'), (4, 'e'), (5, 'G')").unwrap();
+        // (A key's two sides of another collation: MySQL's 3780, P239.)
         let e = run(&db, "ALTER TABLE pk MODIFY k VARCHAR(5) COLLATE utf8mb4_bin").unwrap_err();
-        assert!(e.starts_with("Cannot change table 'app.pk': rows of app.ck would lose their parent"), "{}", e);
+        assert!(e.ends_with("in foreign key constraint 'ck_ibfk_1' are incompatible."), "{}", e);
         assert_eq!(r("SELECT COUNT(*) FROM ck JOIN pk USING (k)"), vec!["5"], "pk as it was");
 
         // (e) a small table: one entry, no copy.
@@ -2564,5 +2569,67 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         run(&db, "CREATE TABLE n (id INT PRIMARY KEY, a INT, d DOUBLE, KEY f ((COALESCE(a, d))), KEY h ((IF(a > 0, a, d))))").unwrap();
         run(&db, "INSERT INTO n VALUES (1, NULL, 2.5), (2, 3, NULL)").unwrap();
         assert_eq!(r("SELECT id FROM n WHERE COALESCE(a, d) = 2.5"), vec!["1"]);
+    }
+
+    /// P236, P238, P239: character sets that mean something, as MySQL
+    /// 8.0.45: a column refuses what its set cannot hold (1366), CONVERT TO
+    /// binary makes byte columns, a key's two sides must go together (3780).
+    #[test]
+    fn character_sets_hold_their_characters() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        let ddl = |t: &str| {
+            let cat = Catalog::load(&db).unwrap();
+            crate::describe::create_table(&cat, cat.get(&format!("app.{}", t)).unwrap())
+        };
+        run(&db, "CREATE TABLE a (id INT PRIMARY KEY, v VARCHAR(10) CHARACTER SET ascii, l VARCHAR(10) CHARACTER SET latin1, m VARCHAR(10) CHARACTER SET utf8mb3)").unwrap();
+        run(&db, "CREATE TABLE gx (id INT PRIMARY KEY, m VARCHAR(10), g VARCHAR(10) CHARACTER SET ascii AS (UPPER(m)))").unwrap();
+        for (sql, e) in [
+            ("INSERT INTO a (id, v) VALUES (1, 'é')", "Incorrect string value: '\\xC3\\xA9' for column 'v' at row 1"),
+            ("INSERT INTO a (id, l) VALUES (1, '中')", "Incorrect string value: '\\xE4\\xB8\\xAD' for column 'l' at row 1"),
+            ("INSERT INTO a (id, m) VALUES (1, '😀')", "Incorrect string value: '\\xF0\\x9F\\x98\\x80' for column 'm' at row 1"),
+            ("INSERT INTO a (id, v) VALUES (1, 'ab'), (2, 'cé1234567')", "Incorrect string value: '\\xC3\\xA91234...' for column 'v' at row 2"),
+            ("INSERT INTO gx (id, m) VALUES (1, 'ñ')", "Incorrect string value: '\\xC3\\x91' for column 'g' at row 1"),
+        ] {
+            assert_eq!(run(&db, sql).unwrap_err(), e, "{}", sql);
+        }
+        // latin1 is Windows-1252: é and € fit; utf8mb3 holds 中.
+        run(&db, "INSERT INTO a (id, l, m) VALUES (1, 'é€Ÿ', '中')").unwrap();
+        assert!(run(&db, "UPDATE a SET v = 'ñ' WHERE id = 1").unwrap_err().ends_with("for column 'v' at row 1"));
+        assert_eq!(r("SELECT CONVERT('aé' USING ascii), CAST('é中' AS CHAR CHARACTER SET latin1), CONVERT('😀' USING utf8mb3)"), vec!["a?,é?,?"]);
+        // ALTER into a set the rows do not fit: refused, the table as it was.
+        run(&db, "CREATE TABLE u (id INT PRIMARY KEY, v VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO u VALUES (1, 'é'), (2, 'abc')").unwrap();
+        assert_eq!(run(&db, "ALTER TABLE u CONVERT TO CHARACTER SET ascii").unwrap_err(), "Incorrect string value: '\\xC3\\xA9' for column 'v' at row 1");
+        assert!(run(&db, "ALTER TABLE u MODIFY v VARCHAR(10) CHARACTER SET ascii").unwrap_err().starts_with("Incorrect string value"));
+        run(&db, "DELETE FROM u WHERE id = 1").unwrap();
+        run(&db, "ALTER TABLE u CONVERT TO CHARACTER SET ascii").unwrap();
+        assert!(run(&db, "INSERT INTO u VALUES (3, 'é')").unwrap_err().starts_with("Incorrect string value"));
+        // To binary: byte types; latin1 text its own bytes.
+        run(&db, "CREATE TABLE b (id INT PRIMARY KEY, c CHAR(3), v VARCHAR(10) CHARACTER SET latin1, t TEXT, e ENUM('x','y'))").unwrap();
+        run(&db, "INSERT INTO b VALUES (1, 'Ab', 'é', 'Ab', 'x')").unwrap();
+        run(&db, "ALTER TABLE b CONVERT TO CHARACTER SET binary").unwrap();
+        let d = ddl("b");
+        assert!(d.contains("`c` binary(3) DEFAULT NULL") && d.contains("`v` varbinary(10) DEFAULT NULL") && d.contains("`t` blob") && d.contains("`e` enum('x','y')") && d.ends_with("DEFAULT CHARSET=binary"), "{}", d);
+        assert_eq!(r("SELECT HEX(c), HEX(v), HEX(t), e FROM b"), vec!["416200,E9,4162,x"]);
+        // A key's sides: one size and sign, one set and collation.
+        run(&db, "CREATE TABLE fp (i INT PRIMARY KEY, s VARCHAR(10) COLLATE utf8mb4_bin UNIQUE, d DECIMAL(5,2) UNIQUE)").unwrap();
+        for sql in [
+            "CREATE TABLE f1 (x BIGINT, FOREIGN KEY (x) REFERENCES fp (i))",
+            "CREATE TABLE f2 (x INT UNSIGNED, FOREIGN KEY (x) REFERENCES fp (i))",
+            "CREATE TABLE f4 (x VARCHAR(10) COLLATE utf8mb4_general_ci, FOREIGN KEY (x) REFERENCES fp (s))",
+            "CREATE TABLE f7 (x VARCHAR(10), FOREIGN KEY (x) REFERENCES fp (i))",
+        ] {
+            assert!(run(&db, sql).unwrap_err().ends_with("_ibfk_1' are incompatible."), "{}", sql);
+        }
+        for sql in ["CREATE TABLE f3 (x VARCHAR(20) COLLATE utf8mb4_bin, FOREIGN KEY (x) REFERENCES fp (s))", "CREATE TABLE f5 (x CHAR(10) COLLATE utf8mb4_bin, FOREIGN KEY (x) REFERENCES fp (s))", "CREATE TABLE f6 (x DECIMAL(6,2), FOREIGN KEY (x) REFERENCES fp (d))"] {
+            run(&db, sql).unwrap();
+        }
+        assert_eq!(run(&db, "ALTER TABLE fp CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci").unwrap_err(), "Referencing column 'x' and referenced column 's' in foreign key constraint 'f3_ibfk_1' are incompatible.");
+        assert!(run(&db, "ALTER TABLE f3 CONVERT TO CHARACTER SET latin1").unwrap_err().ends_with("are incompatible."));
+        run(&db, "ALTER TABLE fp CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").unwrap();
+        // With checks off it is taken, as MySQL.
+        let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
+        run_as(&db, "ALTER TABLE fp CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", &off).unwrap();
     }
 }

@@ -143,7 +143,6 @@ const IN_DEFAULT: &[&str] = &[
     "now", "curdate", "curtime", "utc_date", "utc_time", "utc_timestamp", "unix_timestamp", "rand", "uuid", "uuid_short", "random_bytes", "user", "current_user", "session_user", "system_user", "current_role", "database", "connection_id",
 ];
 
-/// The function an expression calls, by MySQL's name for it.
 /// Does `e` read a user or system variable?
 pub(crate) fn has_variable(e: &Expr) -> bool {
     let mut any = false;
@@ -151,6 +150,7 @@ pub(crate) fn has_variable(e: &Expr) -> bool {
     any
 }
 
+/// The function an expression calls, by MySQL's name for it.
 fn called(e: &Expr) -> Option<String> {
     let n = match e {
         Expr::Keyword(n, _) | Expr::Func(n, _) => n.to_ascii_lowercase(),

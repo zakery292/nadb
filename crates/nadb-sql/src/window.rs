@@ -673,7 +673,7 @@ impl Plan {
     fn fit(&self, vals: &mut [Value], arg: Option<Kind>) -> Option<Kind> {
         let kind = self.kind.clone().or(match arg {
             _ if self.text => None,
-            Some(Kind::Text { max_chars, max_bytes, mode, .. }) => Some(Kind::Text { max_chars, max_bytes, mode, members: None }),
+            Some(Kind::Text { max_chars, max_bytes, mode, cs, .. }) => Some(Kind::Text { max_chars, max_bytes, mode, members: None, cs }),
             k if matches!(self.name.as_str(), "min" | "max" | "lag" | "lead" | "first_value" | "last_value" | "nth_value") => k,
             _ => None,
         });

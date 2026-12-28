@@ -613,6 +613,25 @@ impl Work {
                     }
                     let old_cs = col.charset.clone().or_else(|| col.collate.as_deref().map(charset_of)).unwrap_or_else(|| table_cs.clone());
                     let mut src = strip_charsets(&c.src);
+                    // To binary: the text types become their byte types, as
+                    // MySQL (CHAR(3) is BINARY(3), TEXT a BLOB); ENUM and SET stay.
+                    if charset == "binary" {
+                        let arg = |d: u32| col.ty.args.first().copied().unwrap_or(d);
+                        let to = match col.ty.base {
+                            Base::Char => Some(format!("BINARY({})", arg(1))),
+                            Base::Varchar => Some(format!("VARBINARY({})", arg(1))),
+                            Base::TinyText => Some("TINYBLOB".into()),
+                            Base::Text => Some("BLOB".into()),
+                            Base::MediumText => Some("MEDIUMBLOB".into()),
+                            Base::LongText => Some("LONGBLOB".into()),
+                            _ => None,
+                        };
+                        if let Some(to) = to {
+                            src = format!("{}{}", to, &src[type_end(&src)..]);
+                        }
+                        c.src = src;
+                        continue;
+                    }
                     // A TEXT whose characters would no longer fit grows, as
                     // MySQL (latin1 TEXT into utf8mb4: MEDIUMTEXT).
                     let (old_len, cap) = (charset_bytes(&old_cs), match col.ty.base {
@@ -962,7 +981,21 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
     let mut vals = Vec::with_capacity(new.columns.len());
     for (j, c) in new.columns.iter().enumerate() {
         let v = match from[j] {
-            Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e))?,
+            Some(i) if c.generated.is_none() => {
+                // Text into bytes (CONVERT TO binary): the bytes of its own
+                // character set, as MySQL (latin1 'é' is E9).
+                let v = match (&ov[i], &old.columns[i].kind, &c.kind) {
+                    (Value::Text(t), Kind::Text { cs, .. }, Kind::Bytes { .. }) => cs.encode(t).map(Value::Bytes).unwrap_or_else(|| ov[i].clone()),
+                    _ => ov[i].clone(),
+                };
+                v.coerce(&c.kind).map_err(|e| {
+                    if e.starts_with("Incorrect string value") {
+                        crate::value::column_error(&c.name, e, row + 1)
+                    } else {
+                        format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e)
+                    }
+                })?
+            }
             Some(_) => Value::Null,
             None if c.generated.is_some() => Value::Null,
             // (One that has lost its primary key: each row a new id.)
@@ -982,7 +1015,7 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| new.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = crate::eval::eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+            vals[ci] = crate::eval::eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     for (ci, c) in new.columns.iter().enumerate() {

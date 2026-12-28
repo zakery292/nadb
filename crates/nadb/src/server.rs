@@ -2634,7 +2634,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, said: Opt
             )
         })
         .collect();
-    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None };
+    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None, cs: nadb_sql::value::Charset::Full };
     let mut rows = String::new();
     for (i, r) in rs.rows.iter().enumerate() {
         if i > 0 {
