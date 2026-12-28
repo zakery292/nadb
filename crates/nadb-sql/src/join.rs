@@ -1090,6 +1090,9 @@ pub(super) struct Wish<'a> {
 /// Rows looked at before an order that promised few is given up.
 const TRY: usize = if cfg!(test) { 60 } else { 10_000 };
 
+/// Rows of a derived table that are few.
+const FEW_DERIVED: usize = if cfg!(test) { 6 } else { 1000 };
+
 /// Try the orders that may have to read only little: from a table that a
 /// key narrows where the first has none, or in the order of a key up to the
 /// LIMIT (`emit` is told which). True if one did it all; else `emit` is told
@@ -1118,7 +1121,14 @@ pub(super) fn first(wish: &Wish, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn 
                 }
             }
         }
-        if let Some((most, (order, s, f))) = best.and_then(|((_, eqs), j)| Some((if eqs > 0 { TRY } else { TRY / 3 }, led_by(sources, filter, j, ctx)?))) {
+        // A derived table of few rows, whose rows lead to the first by a key
+        // (SELECT m.* FROM m JOIN (SELECT device, MAX(ts) ... GROUP BY device)).
+        let few = |j: usize| {
+            let start = prefix(sources[j].def.id, 0);
+            sources[j].db == super::DERIVED_DB && rd.scan(&start, &prefix_end(&start), FEW_DERIVED + 1).len() <= FEW_DERIVED
+        };
+        let best = best.map(|((_, eqs), j)| (if eqs > 0 { TRY } else { TRY / 3 }, j)).or_else(|| (1..movable(sources)).find(|&j| sources[0].db != super::DERIVED_DB && few(j)).map(|j| (TRY, j)));
+        if let Some((most, (order, s, f))) = best.and_then(|(most, j)| Some((most, led_by(sources, filter, j, ctx)?))) {
             // (A range may have many rows: less is staked on it.)
             let from = From0 { ordered: None, most, read: Cell::new(0) };
             if attempt(&order, &s, &f, &from, rd, ctx, &mut |r| emit(Some(r), false)) {

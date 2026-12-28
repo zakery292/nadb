@@ -3054,9 +3054,8 @@ struct Grouping<'a> {
     agg_scales: Vec<Option<u8>>,
     /// MySQL would group through a temporary table.
     temporary: bool,
-    /// With one table: the column a key or an aggregate's only argument is,
-    /// read without looking its name up on every row.
-    by_col: Vec<Option<usize>>,
+    /// With one table: the column an aggregate's only argument is, read
+    /// without looking its name up on every row.
     agg_col: Vec<Option<usize>>,
     /// The same with any number of tables: table and column.
     by_at: Vec<Option<(usize, usize)>>,
@@ -3091,7 +3090,7 @@ impl<'a> Grouping<'a> {
             _ => false,
         };
         let temporary = !by.is_empty() && !indexed;
-        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
+        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), agg_col: alone(&agg_at), by_at, agg_at }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
@@ -3210,130 +3209,296 @@ impl Groups {
     }
 }
 
-/// Loose index scan for GROUP BY g1,...,gn with MIN(v), MAX(v) or both.
-/// Key parts through v must be complete and ordered like SQL values. Seek
-/// past each group prefix instead of walking all of its readings.
-fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(Result<usize, Expr>, bool)], rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
-    let [src] = &sources[..] else { return None };
-    let t = &src.def;
-    let n = how.by.len();
-    if n == 0 || src.on.is_some() || !src.groups.is_empty() {
+/// Can the start of a key tell groups of this column apart? Of a text, equal
+/// keys are equal texts; two keys that are one group, with and without
+/// trailing spaces, meet in `Groups::feed`. Float keys normalise -0.0 to
+/// +0.0, and the first row's must be shown.
+fn heads_key(t: &TableDef, p: &Part) -> bool {
+    p.prefix.is_none() && (orders(&t.columns[p.col].kind) && !matches!(t.columns[p.col].kind, Kind::Float { .. }) || matches!(t.columns[p.col].kind, Kind::Text { .. }))
+}
+
+/// SELECT DISTINCT a, b FROM t as SELECT a, b FROM t GROUP BY a, b, where
+/// `group_extrema` may then go from one to the next.
+fn distinct_as_groups(sel: &Select, sources: &Sources) -> Option<Select> {
+    let ([src], true, true, true) = (&sources[..], sel.distinct, sel.group_by.is_empty(), sel.having.is_none()) else { return None };
+    if sel.order_by.iter().any(|(e, _)| has_agg(e) || has_outer_agg(e)) {
         return None;
     }
-    let value = how.agg_col.first().copied().flatten()?;
-    let (mut min, mut max) = (false, false);
-    for (agg, col) in how.aggs.iter().zip(&how.agg_col) {
-        if *col != Some(value) {
-            return None;
-        }
-        match agg {
-            Expr::Func(f, _) if f == "min" => min = true,
-            Expr::Func(f, _) if f == "max" => max = true,
-            _ => return None,
-        }
+    let at: Vec<usize> = sel.items.iter().map(|i| match i {
+        SelItem::Expr(Expr::Col(q, n), _) => locate(sources, q.as_deref(), n).map(|(_, c)| c),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let t = &src.def;
+    let mut one = at.clone();
+    one.sort_unstable();
+    one.dedup();
+    let starts = |parts: &[Part]| parts.len() > one.len() && one.iter().all(|c| parts[..one.len()].iter().any(|p| p.col == *c && heads_key(t, p)));
+    if !starts(&t.pk) && !t.indexes.iter().any(|ix| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
+        return None;
     }
-    // An arbitrary ungrouped column must come from the first table row,
-    // which need not be an endpoint. Accept only group keys and aggregate slots.
+    let group_by = one.iter().map(|&c| Expr::Col(Some(src.binding.clone()), t.columns[c].name.clone())).collect();
+    Some(Select { distinct: false, group_by, ..sel.clone() })
+}
+
+/// GROUP BY g1,...,gn with MIN(v), MAX(v), both or neither, or with
+/// aggregates of DISTINCT columns, over a key that starts with these columns:
+/// from one group to the next, not through all of their rows. Of a group the
+/// first and the last row that `filter` lets through are read, going inward
+/// from its ends; None if too many are refused, or groups are tiny. (Without
+/// ORDER BY the groups come in the key's order, as MySQL's.)
+#[allow(clippy::too_many_arguments)]
+fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[Expr], enough: Option<u64>, rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
+    let [src] = &sources[..] else { return None };
+    let t = &src.def;
+    if src.on.is_some() || !src.groups.is_empty() || !filter.iter().all(join::pure) {
+        return None;
+    }
     let column = |e: &Expr| match e {
         Expr::Col(q, name) => locate(sources, q.as_deref(), name).map(|(_, c)| c),
         _ => None,
     };
-    let safe = |e: &Expr| matches!(e, Expr::Col(Some(q), _) if q == "\u{1}agg")
-        || column(e).is_some_and(|c| how.by_col.contains(&Some(c)));
-    let keys: Vec<_> = order.iter().map(|(o, _)| match o { Ok(i) => &lifted[*i], Err(e) => e }).collect();
-    if !lifted.iter().all(safe) || !keys.iter().all(|e| safe(e)) {
+    let mut heads: Vec<usize> = how.by.iter().map(column).collect::<Option<_>>()?;
+    heads.sort_unstable();
+    heads.dedup();
+    // A column that is neither grouped nor aggregated comes from the first
+    // row of the table, which need not be at an end.
+    let safe = |e: &Expr| {
+        let mut ok = true;
+        walk(e, &mut |x| ok &= match x {
+            Expr::Col(Some(q), _) if q == "\u{1}agg" => true,
+            Expr::Col(_, n) if n.starts_with('@') => false,
+            Expr::Col(..) => column(x).is_some_and(|c| heads.binary_search(&c).is_ok()),
+            Expr::Subquery(_) | Expr::Exists(_) => false,
+            _ => true,
+        });
+        ok
+    };
+    if !shown.iter().all(|e| safe(e)) {
         return None;
     }
-    // Secondary indexes can discover groups in a different order. Keep
-    // first-seen order, including ties and LIMIT, unless ORDER BY resolves it.
-    let sorted = how.by_col.iter().all(|c| keys.iter().any(|e| column(e) == *c));
-    // Float keys normalise -0.0 to +0.0. A tie must retain the first
-    // row's representation, which the endpoint alone cannot tell us.
+    let (mut min, mut max) = (false, false);
+    let mut value = None;
+    let mut each: Option<Vec<usize>> = None;
+    for (agg, col) in how.aggs.iter().zip(&how.agg_col) {
+        let Expr::Func(f, args) = agg else { return None };
+        if let Some(Expr::Keyword(k, _)) = args.first() {
+            if k != "DISTINCT" || !matches!(f.as_str(), "count" | "sum" | "avg") {
+                return None;
+            }
+            let mut cols: Vec<usize> = args[1..].iter().map(column).collect::<Option<_>>()?;
+            cols.sort_unstable();
+            if each.get_or_insert_with(|| cols.clone()) != &cols {
+                return None;
+            }
+            continue;
+        }
+        if col.is_none() || *value.get_or_insert(*col) != *col {
+            return None;
+        }
+        match f.as_str() {
+            "min" => min = true,
+            "max" => max = true,
+            _ => return None,
+        }
+    }
+    let value = value.flatten();
+    if let Some(cols) = each {
+        if value.is_some() {
+            return None;
+        }
+        heads.extend(cols);
+        heads.sort_unstable();
+        heads.dedup();
+    }
+    let n = heads.len();
+    if n == 0 {
+        return None;
+    }
     let exact = |p: &Part| {
         let kind = &t.columns[p.col].kind;
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. })
     };
-    let mut indexes = std::iter::once((0, &t.pk)).chain(t.indexes.iter().map(|ix| (ix.id, &ix.parts)));
-    let (id, parts) = indexes.find(|(id, parts)| {
-        (*id == 0 || sorted) && parts.len() > n && parts[n].col == value
-            && parts.iter().zip(&how.by_col).all(|(p, c)| Some(p.col) == *c)
-            && parts[..=n].iter().all(exact)
-    })?;
-    let desc = parts[n].desc;
-    let (front, last) = if desc { (max, min) } else { (min, max) };
+    let fits = |parts: &[Part]| {
+        parts.len() >= n + value.iter().len()
+            && heads.iter().all(|c| parts[..n].iter().any(|p| p.col == *c))
+            && parts[..n].iter().all(|p| heads_key(t, p))
+            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))
+    };
+    let by_col = conditions(0, filter, sources, &vec![None], ctx);
+    let (which, mut ranges) = match plan_from(t, &by_col) {
+        Some(plan) => (Some(plan.index), plan.ranges),
+        None => (None, Vec::new()),
+    };
+    let mut keys = std::iter::once((None, &t.pk)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts)));
+    let (index, parts) = keys.find(|(i, parts)| which.is_none_or(|w| w == *i) && fits(parts))?;
+    let index = index.map(|i| &t.indexes[i]);
+    let id = index.map_or(0, |ix| ix.id);
     let mut lo = prefix(t.id, id);
     let base = lo.len();
-    let hi = prefix_end(&lo);
+    if which.is_none() {
+        let hi = prefix_end(&lo);
+        ranges.push((std::mem::take(&mut lo), hi));
+    }
+    ranges.sort();
     let mut groups = Groups::default();
-    let index = t.indexes.iter().find(|ix| ix.id == id);
-    let covering = index.is_some() && parts[..=n].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
+    let covering = index.is_some() && filter.is_empty() && parts[..n + value.iter().len()].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
     if explain::on() {
         explain::seeks(sources, id, n, index.is_some() && !covering);
         return Some(groups);
     }
-    let feed = |groups: &mut Groups, (key, bytes): (Vec<u8>, Vec<u8>), ctx: &mut Ctx| {
-        let vals = if covering {
+    // What is asked of the groups' columns alone holds for a whole group.
+    let (of_group, of_row): (Vec<&Expr>, Vec<&Expr>) = filter.iter().partition(|e| {
+        let mut own = true;
+        walk(e, &mut |x| if matches!(x, Expr::Col(..)) {
+            own &= column(x).is_some_and(|c| heads.binary_search(&c).is_ok() && exact(parts.iter().find(|p| p.col == c).unwrap()));
+        });
+        own
+    });
+    let ctx2 = std::cell::RefCell::new(ctx);
+    let passes = |row: &Row, conds: &[&Expr]| conds.iter().try_fold(true, |ok, c| Some(ok && truthy(&eval(c, &|q, n| lookup(sources, row, q, n), &mut ctx2.borrow_mut()).ok()?)));
+    let row_of = |key: &[u8], bytes: Vec<u8>| -> Option<Row> {
+        if covering {
             let mut at = base;
             let mut vals = vec![Value::Null; t.columns.len()];
-            for p in &parts[..=n] {
+            for p in &parts[..n + value.iter().len()] {
                 let unsigned = matches!(t.columns[p.col].kind, Kind::Int { unsigned: true, .. });
                 let (v, len) = key_integer(key.get(at..)?, p.desc, unsigned)?;
                 vals[p.col] = v;
                 at += len;
             }
-            vals
-        } else {
-            let b = match index {
-                Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, &key, &bytes)?))?,
-                None => bytes,
-            };
-            let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
-            crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
-            row
+            return Some(vec![Some(vals.into())]);
+        }
+        let b = match index {
+            Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, key, &bytes)?))?,
+            None => bytes,
         };
-        groups.feed(how, sources, &vec![Some(vals.into())], 0, ctx, charge).ok()
+        let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
+        crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
+        Some(vec![Some(row.into())])
     };
-    loop {
-        // Avoid a seek per row on high-cardinality keys. Occasionally
-        // sample a short page and abandon this plan if groups are tiny.
-        let sample = groups.list.len() % 64 == 32;
-        let limit = if sample { 16 } else { 1 };
-        let page = rd.scan(&lo, &hi, limit);
-        let Some((key, _)) = page.first() else { break };
-        let mut len = base;
-        for p in &parts[..n] {
-            len += key_part_len(key.get(len..)?, &t.columns[p.col].kind, p.desc)?;
+    // A range on `v` narrows inside each group: its bounds are the same in all.
+    let within = value.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
+        let mut one = TableDef::clone(t);
+        one.pk = vec![Part { ..parts[n].clone() }];
+        one.indexes.clear();
+        let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
+        let plan = plan_from(&one, &only)?;
+        let cut = prefix(t.id, 0).len();
+        let lo = plan.ranges.iter().map(|r| &r.0).min()?.get(cut..)?.to_vec();
+        let hi = plan.ranges.iter().map(|r| &r.1).max()?.get(cut..)?.to_vec();
+        Some((lo, hi))
+    });
+    let (mut walked, mut refused) = (0, 0);
+    // The first row (from the back: the last) of a range that passes.
+    // `had`: the first of the group, which was read to find it.
+    let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
+        let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
+        let mut had = Some(had).filter(|h| !back && h.0 >= lo);
+        while lo < hi {
+            let rows = match had.take() {
+                Some(h) if h.0 < hi => vec![h.clone()],
+                Some(_) => break,
+                None if back => rd.scan_rev(&lo, &hi, page),
+                None => rd.scan(&lo, &hi, page),
+            };
+            let more = rows.len() == page;
+            for (k, v) in rows {
+                let row = row_of(&k, v)?;
+                if passes(&row, &of_row)? {
+                    return Some(Some(row));
+                }
+                *refused += 1;
+                if *refused > 64 + 16 * kept {
+                    return None;
+                }
+                if back {
+                    hi = k;
+                } else {
+                    lo = k;
+                    lo.push(0);
+                }
+            }
+            if !more {
+                break;
+            }
+            page = 8;
         }
-        let group = key.get(..len)?.to_vec();
-        if sample && page.len() == limit && !page.last()?.0.starts_with(&group) {
-            return None;
-        }
-        let end = prefix_end(&group);
-        // key_encode puts a 0/1 tag before each part and complements
-        // the complete part for descending keys.
-        let mask = if desc { 0xff } else { 0 };
-        let null = *key.get(len)? == mask;
-        let first = page.into_iter().next()?;
-        // Always advance forward: the default Reader::scan_rev walks
-        // the range, so confine reverse seeks to a single group.
-        let mut nonnull = group;
-        nonnull.push(1 ^ mask);
-        let stop = prefix_end(&nonnull);
-        if last {
-            if let Some(row) = rd.scan_rev(&nonnull, &stop, 1).pop() {
-                feed(&mut groups, row, ctx)?;
-            } else {
-                // All NULL: this group must still appear exactly once.
-                feed(&mut groups, first, ctx)?;
-                lo = end;
+        Some(None)
+    };
+    for (mut lo, hi) in ranges {
+        while lo < hi {
+            // Avoid a seek per row on high-cardinality keys. Occasionally
+            // sample a short page and abandon this plan if groups are tiny.
+            let sample = walked % 64 == 32;
+            let limit = if sample { 16 } else { 1 };
+            walked += 1;
+            if enough.is_some_and(|w| groups.list.len() as u64 > w) {
+                return Some(groups);
+            }
+            let mut page = rd.scan(&lo, &hi, limit);
+            let Some((key, _)) = page.first() else { break };
+            let mut len = base;
+            for p in &parts[..n] {
+                len += key_part_len(key.get(len..)?, &t.columns[p.col].kind, p.desc)?;
+            }
+            let group = key.get(..len)?.to_vec();
+            if sample && page.len() == limit && !page.last()?.0.starts_with(&group) {
+                return None;
+            }
+            let end = prefix_end(&group);
+            let (from, to) = (std::mem::replace(&mut lo, end.clone()), hi.clone().min(end));
+            let kept = groups.list.len();
+            let had = page.swap_remove(0);
+            if !of_group.is_empty() && !passes(&row_of(&had.0, had.1.clone())?, &of_group)? {
+                refused += 1;
+                if refused > 256 + 16 * kept {
+                    return None;
+                }
                 continue;
             }
+            let from = from.max(group.clone());
+            let mut feed = |row: Row| groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
+            if value.is_none() {
+                if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
+                    feed(row)?;
+                }
+                continue;
+            }
+            // key_encode puts a 0/1 tag before each part and complements
+            // the complete part for descending keys.
+            let desc = parts[n].desc;
+            let (front, last) = if desc { (max, min) } else { (min, max) };
+            let mask = if desc { 0xff } else { 0 };
+            let join = |tail: &[u8]| [&group[..], tail].concat();
+            let nonnull = join(&[1 ^ mask]);
+            let (mut a, mut b) = (nonnull.clone(), prefix_end(&nonnull));
+            if let Some((l, h)) = &within {
+                (a, b) = (a.max(join(l)), b.min(join(h)));
+            }
+            let (a, b) = (a.max(from.clone()), b.min(to.clone()));
+            // (Of texts that are equal the first is shown.)
+            let texts = parts[..n].iter().any(|p| !exact(p));
+            let mut found = false;
+            if front || texts {
+                if let Some(row) = find(&a, &b, false, &had, &mut refused, kept)? {
+                    found = true;
+                    feed(row)?;
+                }
+            }
+            if last && (found || !(front || texts)) {
+                if let Some(row) = find(&a, &b, true, &had, &mut refused, kept)? {
+                    found = true;
+                    feed(row)?;
+                }
+            }
+            if !found {
+                // All NULL: this group must still appear exactly once.
+                let null = join(&[mask]);
+                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, &had, &mut refused, kept)? {
+                    feed(row)?;
+                }
+            }
         }
-        if front {
-            let row = if null { rd.scan(&nonnull, &stop, 1).pop().unwrap_or(first) } else { first };
-            feed(&mut groups, row, ctx)?;
-        }
-        lo = end;
     }
     Some(groups)
 }
@@ -5205,6 +5370,15 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
         None => sel,
     };
+    // DISTINCT over the columns a key starts with: groups of them.
+    let columns;
+    let sel = match distinct_as_groups(sel, &sources) {
+        Some(d) => {
+            columns = d;
+            &columns
+        }
+        None => sel,
+    };
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
@@ -5586,8 +5760,16 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
             // (SKIP LOCKED reads the rows themselves.)
-            let endpoints = if filter.is_empty() && having.is_none() && !subquery && !sel.lock.is_some_and(|l| l.skip) {
-                group_extrema(&how, &sources, &lifted, &order, rd, ctx, &part_charge)
+            let endpoints = if !subquery && !sel.lock.is_some_and(|l| l.skip) {
+                let shown: Vec<&Expr> = lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).collect();
+                // (The last group may not be whole: one more than asked for.)
+                let whole = having.is_none() && !rollup && sel.order_by.is_empty() && !aggs.iter().any(|a| matches!(a, Expr::Func(_, x) if matches!(x.first(), Some(Expr::Keyword(..)))));
+                let before = ctx.more.warned_yet();
+                let found = group_extrema(&how, &sources, &shown, &filter, want.filter(|_| whole), rd, ctx, &part_charge);
+                if found.is_none() {
+                    ctx.more.go_back(before);
+                }
+                found
             } else {
                 None
             };
@@ -7978,7 +8160,7 @@ mod tests {
                 for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)", "MAX(v), MAX(v), MIN(v)"] {
                     for tail in ["ORDER BY k", "ORDER BY 1 DESC LIMIT 2 OFFSET 1", "ORDER BY MAX(v), g"] {
                         let sql = format!("SELECT g AS k, {} FROM x GROUP BY g {}", cols, tail);
-                        assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")), "{}: {}", index, sql);
+                        assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")), "{}: {}", index, sql);
                     }
                 }
             }
@@ -7993,21 +8175,69 @@ mod tests {
         run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
         for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)"] {
             let sql = format!("SELECT g, {} FROM x GROUP BY g ORDER BY g", cols);
-            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
             assert!(reads(&db, &sql) <= 20, "ten groups need at most two index entries each");
         }
         for sql in [
-            "SELECT g, MAX(v) FROM x GROUP BY g LIMIT 1",
             "SELECT g, id, MAX(v) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v) FROM x GROUP BY g ORDER BY id, g",
             "SELECT g, MAX(v) FROM x GROUP BY g HAVING id < 5 ORDER BY g",
             "SELECT g, MAX(v), COUNT(*) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v), MIN(id) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v+1) FROM x GROUP BY g ORDER BY g",
-            "SELECT g, MAX(v) FROM x WHERE v < 20 GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) FROM x WHERE id < 2000 AND id % 97 = 5 GROUP BY g ORDER BY g",
         ] {
             assert!(reads(&db, sql) >= 1000, "must scan: {}", sql);
         }
+    }
+
+    #[test]
+    fn groups_are_walked_with_conditions_texts_and_distinct() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, s VARCHAR(20), v INT, w INT, KEY gv(g,v), KEY sv(s,v DESC), KEY gs(g,s,v))").unwrap();
+        let rows = (0..3000).map(|i| format!("({},{},'{}',{},{})", i, i % 7, ["dev", "DEV", "dev ", "b", "a c", "a"][i % 6], if i % 11 == 0 { "NULL".to_string() } else { (i * 37 % 1000).to_string() }, i % 5)).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+        let sorted = |sql: &str| {
+            let mut r = q(&db, sql);
+            r.sort();
+            r
+        };
+        for (sql, most) in [
+            ("SELECT g, MAX(v) FROM x GROUP BY g", 40),
+            ("SELECT MAX(v) m FROM x GROUP BY g HAVING m > 5 ORDER BY m DESC", 40),
+            ("SELECT g + 1, MIN(v), MAX(v) FROM x WHERE v < 500 GROUP BY g", 80),
+            ("SELECT g, MAX(v) FROM x WHERE v BETWEEN 100 AND 300 AND g IN (1, 3, 99) GROUP BY g", 40),
+            ("SELECT g, MAX(v) FROM x WHERE g > 3 AND w <> 2 GROUP BY g", 200),
+            ("SELECT g, MIN(v) FROM x WHERE v IS NULL GROUP BY g", 9999),
+            ("SELECT g, MAX(v) FROM x WHERE v <=> 37 OR v IS NULL GROUP BY g", 9999),
+            ("SELECT HEX(s), COUNT(DISTINCT s) FROM x GROUP BY s", 60),
+            ("SELECT DISTINCT s FROM x", 60),
+            ("SELECT DISTINCT g FROM x ORDER BY g DESC", 40),
+            ("SELECT DISTINCT s, g FROM x", 300),
+            ("SELECT DISTINCT g a, s g FROM x", 300),
+            ("SELECT COUNT(DISTINCT g), SUM(DISTINCT g) FROM x", 40),
+            ("SELECT g, COUNT(DISTINCT s) FROM x GROUP BY g", 300),
+            ("SELECT s, MAX(v), MIN(v) FROM x GROUP BY s", 80),
+            ("SELECT DISTINCT v FROM x", 9999),
+        ] {
+            let slow = match sql.find(" WHERE ") {
+                Some(at) => format!("{} WHERE RAND() < 2 AND ({}", &sql[..at], &sql[at + 7..]).replacen(" GROUP", ") GROUP", 1),
+                None => sql.replacen(" FROM x", " FROM x WHERE RAND() < 2", 1),
+            };
+            // (Which of equal texts is shown is not said.)
+            let fold = |r: Vec<Vec<String>>| r.into_iter().map(|r| r.into_iter().map(|c| c.to_lowercase()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>();
+            let sql_ = sql.replace("HEX(s)", "s");
+            assert_eq!(fold(sorted(&sql_)), fold(sorted(&slow.replace("HEX(s)", "s"))), "{}", sql);
+            assert_eq!(sorted(&sql_).len(), sorted(&slow).len(), "{}", sql);
+            let n = reads(&db, sql);
+            assert!(n <= most, "{} read {}", sql, n);
+        }
+        assert_eq!(q(&db, "SELECT g, MAX(v) FROM x GROUP BY g LIMIT 2 OFFSET 1").len(), 2);
+        assert!(reads(&db, "SELECT DISTINCT g FROM x LIMIT 1") < 10);
+        // The whole last row of each: the few groups lead to them.
+        let last = "SELECT x.id FROM x JOIN (SELECT g, MAX(v) m FROM x GROUP BY g HAVING g < 4) y ON y.g = x.g AND y.m = x.v ORDER BY 1";
+        assert_eq!(q(&db, last), q(&db, &last.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
+        assert!(reads(&db, last) < 150, "{}", reads(&db, last));
     }
 
     #[test]
@@ -8016,7 +8246,7 @@ mod tests {
         run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, v DECIMAL(20,2), UNIQUE KEY ix(g,v DESC))").unwrap();
         run(&db, "INSERT INTO x VALUES (1,1,9007199254740992.00),(2,1,NULL),(3,1,9007199254740992.01),(4,2,NULL),(5,NULL,-1.25)").unwrap();
         let sql = "SELECT g, MIN(v), MAX(v) FROM x GROUP BY g ORDER BY g";
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
     }
 
     #[test]
@@ -8025,10 +8255,10 @@ mod tests {
         run(&db, "CREATE TABLE x (g INT, h INT, v DATETIME, PRIMARY KEY (g DESC, h, v))").unwrap();
         run(&db, "INSERT INTO x VALUES (1,1,'2025-06-02'),(1,1,'2024-01-02'),(1,2,'2023-03-01'),(2,1,'2022-01-01')").unwrap();
         let sql = "SELECT g,h,MIN(v),MAX(v) FROM x GROUP BY g,h";
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
         let rows = (10..110).map(|i| format!("({},1,'2023-03-01')", i)).collect::<Vec<_>>();
         run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
         assert!(reads(&db, sql) < 210, "sparse groups should revert to a scan");
     }
 
