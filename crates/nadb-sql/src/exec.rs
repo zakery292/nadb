@@ -243,7 +243,7 @@ pub(crate) fn duplicate(t: &TableDef, ix: Option<&IdxDef>, vals: &[Value]) -> St
             (v, _) => v.to_text().unwrap_or_else(|| "NULL".into()),
         }
     };
-    let all = ix.map_or(&t.pk, |ix| &ix.parts).iter().map(shown).collect::<Vec<_>>().join("-");
+    let all = ix.map_or(&t.pk, |ix| &ix.parts).iter().map(shown).fold(String::new(), |s, x| if s.is_empty() { x } else { s + "-" + &x });
     let mut end = all.find('\0').unwrap_or(all.len()).min(64);
     while !all.is_char_boundary(end) {
         end -= 1;
@@ -301,7 +301,7 @@ fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) ->
 }
 
 fn omitted_required(c: &ColDef) -> Result<(), String> {
-    if c.default.is_none() && !c.nullable && !c.auto_increment {
+    if c.default.is_none() && !c.nullable && !c.auto_increment && !crate::describe::is_enum(&c.kind) {
         return Err(format!("Field '{}' doesn't have a default value", c.name));
     }
     Ok(())
@@ -326,6 +326,8 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
         }
         Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e, &Session::default()), &|_, _| None, ctx)?.coerce(&c.kind),
         Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
+        // (An ENUM's is its first member.)
+        None if !c.nullable && crate::describe::is_enum(&c.kind) => crate::adjust::implicit(c),
         None => Ok(Value::Null),
     }
 }
@@ -578,9 +580,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             vals[ci] = Some(if ins.ignore {
                 crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
             } else {
-                let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
-                crate::session::check_date(c, &v, s, false)?;
-                v
+                crate::adjust::strict(v, c, rn + 1, ctx, s)?
             });
         }
         // Defaults, auto-increment.
@@ -961,9 +961,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         vals[ci] = Some(if ins_ignore {
             crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
         } else {
-            let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
-            crate::session::check_date(c, &v, s, false)?;
-            v
+            crate::adjust::strict(v, c, rn + 1, ctx, s)?
         });
     }
     for (ci, c) in t.columns.iter().enumerate() {
@@ -1522,7 +1520,7 @@ mod tests {
         db.ok("INSERT INTO b VALUES (1,'1'),(2,_binary '21'),(3,21),(4,x'15'),(5,b'101'),(6,''),(8,b'1111111100000001')");
         db.ok("UPDATE b SET b = '7' WHERE id = 6");
         assert_eq!(db.q("SELECT id, b + 0 FROM b ORDER BY id"), "1|49, 2|12849, 3|21, 4|21, 5|5, 6|55, 8|65281");
-        assert!(db.err("INSERT INTO b VALUES (9, 'abc')").contains("out of range"));
+        assert!(db.err("INSERT INTO b VALUES (9, 'abc')").contains("Data too long for column 'b'"));
         assert!(crate::parse_script("SELECT b'12'").is_err());
     }
 

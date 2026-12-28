@@ -82,7 +82,7 @@ fn mode_of_kind(k: &Kind, table: TextMode) -> TextMode {
 /// one nadb can tell (a CAST says it).
 fn expr_kind(e: &Expr, cols: &[ColDef], table: TextMode) -> Option<Kind> {
     let of = |x: &Expr| expr_kind(x, cols, table);
-    let text = |m: TextMode| Kind::Text { max_chars: Some(768), max_bytes: None, mode: m, members: None, cs: crate::value::Charset::Full };
+    let text = |m: TextMode| Kind::Text { max_chars: Some(768), max_bytes: None, mode: m, members: None, cs: crate::value::Charset::Full, fixed: false };
     let mode_of = |x: &Expr| match of(x) {
         Some(Kind::Text { mode, .. }) => mode,
         _ => table,
@@ -371,7 +371,10 @@ impl TableDef {
         }
         let ids_listed = indexes.len() + 1;
         for (i, c) in ct.columns.iter().enumerate() {
-            if c.inline_primary && pk.is_none() {
+            if c.inline_primary {
+                if pk.is_some() {
+                    return Err("Multiple primary key defined".into());
+                }
                 pk = Some(vec![Part { col: i, prefix: None, desc: false }]);
             }
             if c.inline_unique {

@@ -1174,7 +1174,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             let mut it = a.into_iter();
             let mut best = it.next().unwrap();
             for v in it {
-                if compare(&v, &best) == Some(want) {
+                // (Of texts that are equal, GREATEST gives the last.)
+                let by = compare(&v, &best);
+                if by == Some(want) || by == Some(Ordering::Equal) && want == Ordering::Greater && matches!((&v, &best), (Value::Text(_), Value::Text(_))) {
                     best = v;
                 }
             }

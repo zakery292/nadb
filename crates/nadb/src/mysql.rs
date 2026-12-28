@@ -365,6 +365,7 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
         "float" => ColType { decimals: 31, ..num(4, 12, false) },
         "double" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(5, 22, false) },
         "varchar" => text(253, arg(0).unwrap_or(255) * 4),
+        "char" => text(254, arg(0).unwrap_or(1) * 4),
         "enum" => ColType { flags: 256, ..text(254, 1024) },
         "set" => ColType { flags: 2048, ..text(254, 1024) },
         "tinytext" => text(252, 255),
@@ -1011,7 +1012,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column count doesn't match value count") => (1136, "21S01"),
         _ if d.ends_with("' is not base table") => (1347, "HY000"),
         _ if d.starts_with("unknown algorithm '") => (1800, "HY000"),
-        _ if d.starts_with("incorrect string value: '") && d.contains("' for column '") => (1366, "HY000"),
+        _ if ["string", "integer", "decimal"].iter().any(|t| d.starts_with(&format!("incorrect {} value: '", t))) && d.contains("' for column '") => (1366, "HY000"),
         _ if d.starts_with("referencing column '") && d.ends_with("are incompatible.") => (3780, "HY000"),
         _ if d.starts_with("column '") && d.ends_with("' is not updatable") => (1348, "HY000"),
         _ if d.starts_with("check option failed '") => (1369, "HY000"),
@@ -2708,7 +2709,7 @@ impl Conn {
                 c.kind = Some(match c.name.as_str() {
                     "Id" => Kind::Int { bits: 64, unsigned: true },
                     "Time" => Kind::Int { bits: 32, unsigned: false },
-                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full },
+                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full, fixed: false },
                 });
             }
         }

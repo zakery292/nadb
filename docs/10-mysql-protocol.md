@@ -51,6 +51,8 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
 | Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Takes CREATE on the database, and no rights after that. Differences: it can be joined with itself (MySQL's 1137 refuses); ALTER reports 0 rows |
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
+| `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
+| `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
 | Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are exact (the rounding of each addition is not kept); MySQL adds one by one, so its last digits can differ: `SUM(m - CAST('4.5' AS DOUBLE))` -50.17 where MySQL gives -50.170000000000016, 0 where it gives -4.44e-16. DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
@@ -301,7 +303,7 @@ What to know when reading it:
   until the LIMIT is met, or counted) and `ALL`. A `ref` of `const` also
   stands for a value of the outer row in a `DEPENDENT SUBQUERY`.
 - `key_len` counts the bytes MySQL would, so it tells how many parts of the
-  key are used. (nadb does not keep CHAR apart from VARCHAR: 2 more.)
+  key are used.
 - `Using join buffer (hash join)`: the table is read once, from the second row
   before it on, and its rows are looked up in memory; `(Block Nested Loop)`:
   the same without a column to look up by. The first row may be looked up by
@@ -540,8 +542,35 @@ writes, row locks). Seed 1, 2026-12-27: 75,281 statements in 82 s, 1,931
 answered differently: 1,879 by the 15 open causes in `compat/known.js` (1,805
 of them only in the type of a column) and 52 by accepted ones. How to run both: `compat/README.md`.
 
+## CHAR rows of an older version
+
+Versions before CHAR(n) dropped its trailing spaces stored `'a '` as it was
+written, in the row and in its keys. Such a row stays as it is: it is read
+and compared as `'a '`, so in a `_0900_` collation `c = 'a'` does not find it
+and a unique key takes an `'a'` beside it. nadb tells of them: when a node
+first becomes the Peacekeeper with this version it looks through the tables with CHAR,
+ENUM or SET columns, beside its other work, and logs each table that has some;
+`CHECK TABLE t` warns of them at any time. (Ask it too after
+restoring a backup that an older version made: once a node has found none, it does
+not look again.) To mend a table:
+
+- `ALTER TABLE t FORCE` writes all its rows and keys again (any ALTER that
+  changes a column or key does too). Where two rows become equal in a
+  unique key it is refused, 1062, with the table unchanged: change one first.
+- An UPDATE that sets the column mends that row.
+- Tables tied by a foreign key on such a column: with `SET foreign_key_checks = 0`,
+  each in turn.
+
 ## Known gaps (open)
 
+- CHAR: a unique key on a prefix of a CHAR, `UNIQUE (c(2))`, takes 'a' and 'a b',
+  which MySQL calls equal ('a ' both). A foreign key between a CHAR and a VARCHAR
+  compares the two values; MySQL finds no parent for some that are equal, and
+  finds one for `'b'` in `'b '`. In a PAD SPACE collation a tab or another
+  control character sorts after the end of a text, not before it.
+- YEAR: a user variable, a subquery or a date beside a YEAR column: `y = @v`
+  is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
+  are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
   list): `SET` of anything but the settings above; named time zones in `CONVERT_TZ`
   give NULL, as in MySQL without zone tables.

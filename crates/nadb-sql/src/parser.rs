@@ -1824,7 +1824,7 @@ impl<'a> Parser<'a> {
                 let w = self.ident()?;
                 AlterAction::Hint((!["DEFAULT", "NONE", "SHARED", "EXCLUSIVE"].iter().any(|k| w.eq_ignore_ascii_case(k))).then(|| format!("Unknown LOCK type '{}'", w)))
             } else if self.eat_kw("FORCE") {
-                AlterAction::Hint(None)
+                AlterAction::Force
             } else if self.is_kw("CONVERT") && self.is_kw_at(1, "TO") {
                 self.bump();
                 self.bump();
@@ -2161,7 +2161,8 @@ impl<'a> Parser<'a> {
         if self.eat_sym("(") {
             if matches!(base, Base::Enum | Base::Set) {
                 loop {
-                    ty.members.push(self.string()?);
+                    // (MySQL keeps no spaces at their end.)
+                    ty.members.push(self.string()?.trim_end_matches(' ').to_string());
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -3201,7 +3202,7 @@ UNLOCK TABLES;";
         // X'..' is bytes (as 0x..), so binary data survives; a text column
         // still stores it as text.
         assert_eq!(i.rows[1][2], Expr::Lit(Lit::Num("0x41".into())));
-        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }).unwrap(), crate::value::Value::Text("A".into()));
+        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }).unwrap(), crate::value::Value::Text("A".into()));
     }
 
     #[test]

@@ -581,7 +581,7 @@ impl Work {
                 let i = self.col(column).ok_or_else(|| format!("Unknown column '{}' in '{}'", column, self.short))?;
                 self.cols[i].src = set_default(&self.cols[i].src, value.as_deref())?;
             }
-            AlterAction::Hint(None) => {}
+            AlterAction::Hint(None) | AlterAction::Force => {}
             AlterAction::Hint(Some(e)) => return Err(e.clone()),
             AlterAction::TableOption(k, v) => {
                 // A new default for the table's texts: the columns there are
@@ -988,14 +988,16 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
                     (Value::Text(t), Kind::Text { cs, .. }, Kind::Bytes { .. }) => cs.encode(t).map(Value::Bytes).unwrap_or_else(|| ov[i].clone()),
                     _ => ov[i].clone(),
                 };
+                // (Spaces too many are an error here, where a write cuts them.)
+                if matches!((&v, &c.kind), (Value::Text(t), Kind::Text { fixed: false, .. }) if crate::value::spaces_from(t, &c.kind).is_some()) {
+                    return Err(format!("Data truncated for column '{}' at row {}", c.name, row + 1));
+                }
                 v.coerce(&c.kind).map_err(|e| {
-                    if e.starts_with("Incorrect string value") {
-                        crate::value::column_error(&c.name, e, row + 1)
-                    } else if matches!(c.kind, Kind::Bytes { .. }) && matches!(old.columns[i].kind, Kind::Text { .. }) && e.contains("is longer than") {
+                    if matches!(c.kind, Kind::Bytes { .. }) && matches!(old.columns[i].kind, Kind::Text { .. }) && e.contains("is longer than") {
                         // (Text into fewer bytes, as CHAR(3) utf16 into BINARY(3).)
                         format!("Data too long for column '{}' at row {}", c.name, row + 1)
                     } else {
-                        format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e)
+                        crate::value::column_error(&c.name, e, row + 1).replacen("Data too long for", "Data truncated for", 1)
                     }
                 })?
             }

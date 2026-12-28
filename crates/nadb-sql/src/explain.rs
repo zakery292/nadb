@@ -586,7 +586,7 @@ fn part_len(t: &TableDef, p: &Part) -> u32 {
         Kind::Bit { bits } => u32::from(*bits).div_ceil(8),
         Kind::Text { members: Some(m), .. } if m.set => match m.len() { 0..=8 => 1, 9..=16 => 2, 17..=24 => 3, 25..=32 => 4, _ => 8 },
         Kind::Text { members: Some(m), .. } => if m.len() < 256 { 1 } else { 2 },
-        Kind::Text { max_chars, .. } => p.prefix.or(*max_chars).unwrap_or(768) * 4 + 2,
+        Kind::Text { max_chars, fixed, .. } => p.prefix.or(*max_chars).unwrap_or(768) * 4 + if *fixed { 0 } else { 2 },
         Kind::Bytes { max, .. } => p.prefix.or(max.map(|n| n as u32)).unwrap_or(3072) + 2,
         Kind::Json => 0,
     };
@@ -794,7 +794,7 @@ fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
 
 /// The columns of MySQL's EXPLAIN.
 fn columns() -> Vec<Column> {
-    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full };
+    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false };
     let big = Kind::Int { bits: 64, unsigned: true };
     let of = |n: &str, kind: Kind| Column { kind: Some(kind), ..Column::computed(n.into()) };
     vec![
