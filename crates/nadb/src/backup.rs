@@ -653,7 +653,8 @@ impl Loader<'_> {
                 self.progress = Instant::now();
                 return Ok(());
             }
-            if got && field(&line, "error") == Some("statement") {
+            // (Denied: a disk is nearly full, room.rs.)
+            if got && matches!(field(&line, "error"), Some("statement" | "denied")) {
                 return Err(nadb_detail(&line));
             }
             // Another Peacekeeper, an election, a lost answer.

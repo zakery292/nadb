@@ -130,7 +130,7 @@ pub fn watch(me: NodeId, dir: &Path, least: Option<u64>, others: Vec<(NodeId, St
 
 /// Why `st` cannot be taken now, if it would make the data grow.
 pub fn refuses(st: &Stmt) -> Option<String> {
-    (low() && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Load(_) | Stmt::AlterTable(_) | Stmt::CreateTable(_))).then(full)
+    (low() && matches!(st, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Load(_) | Stmt::AlterTable(_) | Stmt::CreateTable(_) | Stmt::CreateView(_))).then(full)
 }
 
 pub fn full() -> String {
