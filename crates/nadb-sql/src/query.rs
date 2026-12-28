@@ -5045,7 +5045,7 @@ fn concat_args_raw(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<Str
 }
 
 impl AggState {
-    fn with_scale(mut self, d: Option<u8>) -> AggState {
+    pub(crate) fn with_scale(mut self, d: Option<u8>) -> AggState {
         if let AggState::Sum { scale, .. } = &mut self {
             *scale = d;
         }
