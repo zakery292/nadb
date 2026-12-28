@@ -1327,7 +1327,7 @@ impl Node {
                     p.proven = Proven::New;
                     if let Some(s) = echo.filter(|s| *s <= self.now) {
                         p.echoed = p.echoed.max(s);
-                        p.bound_until = p.bound_until.max(s + (rejected & PROMISE_BITS) / 2);
+                        p.bound_until = p.bound_until.max(s + (rejected & PROMISE_BITS) * self.cfg.lease_percent / 100);
                     }
                 }
             }

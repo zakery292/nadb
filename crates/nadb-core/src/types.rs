@@ -242,6 +242,10 @@ pub struct Config {
     pub max_batch_bytes: usize,
     /// Send no new entries to a peer while this many payload bytes are unacknowledged.
     pub max_inflight_bytes: usize,
+    /// The part of a voter's echoed promise that the lease takes, in percent.
+    /// 50 is safe while no clock runs twice as fast as another's; it is a
+    /// knob only so that the simulator can show what a larger one breaks.
+    pub lease_percent: u64,
 }
 
 impl Default for Config {
@@ -249,6 +253,6 @@ impl Default for Config {
         // 300 ms: with 150 a cluster whose CPU quota ran out (all of it
         // stood still for up to 0.3 s) changed leader five times in 20 s,
         // with 300 never; a real failover takes 1 s instead of 0.6.
-        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20 }
+        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50 }
     }
 }

@@ -31,6 +31,16 @@ pub struct SimConfig {
     /// Record a JSON-lines timeline for the viewer (viewer/index.html).
     /// Recording never draws randomness, so a traced run is the same run.
     pub trace: bool,
+    /// Read lease (P428): Config::lease_percent of every node.
+    pub lease_percent: u64,
+    /// Clocks run at 1 - skew or 1 + skew, in percent, one rate per node
+    /// for the whole run (their own random numbers: the run is otherwise
+    /// the same as without).
+    pub clock_skew_pct: u64,
+    /// Some restarts come with an election timeout a quarter as long.
+    pub short_restarts: bool,
+    /// A restarted node forgets the promise it gave (no promise file).
+    pub no_promise_file: bool,
 }
 
 impl SimConfig {
@@ -44,6 +54,10 @@ impl SimConfig {
             heal_time: 5_000_000,
             verbose: false,
             trace: false,
+            lease_percent: 50,
+            clock_skew_pct: 0,
+            short_restarts: false,
+            no_promise_file: false,
         }
     }
 }
@@ -147,6 +161,8 @@ struct SimNode {
     /// A snapshot fetch is running; like the server, further offers are
     /// ignored until it ends.
     fetching: bool,
+    /// Its clock's rate, parts per million of the simulator's.
+    rate_ppm: u64,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -179,6 +195,11 @@ const MAX_QUEUE: usize = 100_000;
 const CLIENT_TIMEOUT: Micros = 500_000;
 
 pub struct Sim {
+    /// The highest index a client was told is written for good, or that a
+    /// Peacekeeper committed, by the term of the one that said so (to find
+    /// a stale read).
+    acked_by_term: BTreeMap<Term, Index>,
+    restart_rng: SmallRng,
     cfg: SimConfig,
     core_cfg: Config,
     members: Vec<(NodeId, NodeKind)>,
@@ -221,6 +242,7 @@ impl Sim {
             // Tiny limits on some seeds so flow control and split batches are exercised.
             max_batch_bytes: [16, 64, 4 << 20][rng.below(3) as usize],
             max_inflight_bytes: [8, 128, 16 << 20][rng.below(3) as usize],
+            lease_percent: cfg.lease_percent,
         };
         // Log compaction: off on some seeds, rare or frequent on others.
         let compact_ppm = [0, 2_000, 30_000][rng.below(3) as usize];
@@ -236,11 +258,20 @@ impl Sim {
                 rejoin_at: 0,
                 clean: false,
                 fetching: false,
+                rate_ppm: 1_000_000,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
         let mode = cfg.mode;
         let heal_at = cfg.fault_time;
+        let cfg_seed = cfg.seed;
+        let mut nodes: Vec<SimNode> = nodes;
+        if cfg.clock_skew_pct > 0 {
+            let mut clocks = SmallRng::new(cfg.seed ^ 0x6c65_6173_6521);
+            for n in nodes.iter_mut() {
+                n.rate_ppm = if clocks.below(2) == 0 { 1_000_000 - cfg.clock_skew_pct * 10_000 } else { 1_000_000 + cfg.clock_skew_pct * 10_000 };
+            }
+        }
         let mut sim = Sim {
             cfg,
             core_cfg,
@@ -265,6 +296,8 @@ impl Sim {
             timeline: None,
             fig8: None,
             last_snap: Vec::new(),
+            acked_by_term: BTreeMap::new(),
+            restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
         };
         if sim.cfg.trace {
             sim.timeline = Some(RefCell::new(Vec::new()));
@@ -534,8 +567,13 @@ impl Sim {
         }
     }
 
+    /// Node `id`'s own clock.
+    fn local(&self, id: NodeId) -> Micros {
+        (self.now as u128 * self.nodes[id as usize].rate_ppm as u128 / 1_000_000) as Micros
+    }
+
     fn step(&mut self, id: NodeId, input: Input) {
-        let now = self.now;
+        let now = self.local(id);
         let outs = {
             let node = self.nodes[id as usize].node.as_mut().expect("step on a crashed node");
             node.step(now, input)
@@ -545,8 +583,22 @@ impl Sim {
         if let Some(n) = self.nodes[id as usize].node.as_ref() {
             if n.is_leader() {
                 let t = n.term();
-                self.checker.on_leader(now, id, t);
+                let lease = matches!(n.read_proof(now), nadb_core::ReadProof::Lease { .. });
+                // (What it has committed counts as confirmed: a client may be told of it.)
+                let committed = n.commit_index();
+                self.checker.on_leader(self.now, id, t);
                 self.fig8_on_leader(id, t);
+                let e = self.acked_by_term.entry(t).or_default();
+                *e = (*e).max(committed);
+                // A read on its own (a lease) sees its applied state: it
+                // must hold every write a later Peacekeeper confirmed.
+                if lease {
+                    let applied = self.nodes[id as usize].applied.len() as Index;
+                    if let Some((later, idx)) = self.acked_by_term.range(t + 1..).find(|(_, i)| **i > applied).map(|(a, b)| (*a, *b)) {
+                        let msg = format!("STALE READ: node {} reads under a lease of term {} at index {}, but term {} confirmed index {}", id, t, applied, later, idx);
+                        self.checker.fail(self.now, msg);
+                    }
+                }
             }
         }
     }
@@ -716,6 +768,12 @@ impl Sim {
         let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
         self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
         self.checker.on_ack(self.now, req, index, level, degraded, &payload, entry.as_ref());
+        if self.checker.strict(level) {
+            if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
+                let e = self.acked_by_term.entry(t).or_default();
+                *e = (*e).max(index);
+            }
+        }
         self.emit(format!(
             "{{\"t\":{},\"k\":\"ack\",\"req\":{},\"n\":{},\"idx\":{},\"lvl\":\"{:?}\",\"deg\":{}}}",
             self.now, req, node, index, level, degraded as u8));
@@ -781,8 +839,15 @@ impl Sim {
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
         let start = if n.clean { Node::restore_clean } else { Node::restore };
-        let mut node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
-        node.promised_before(n.disk.promise);
+        let mut cfg = self.core_cfg.clone();
+        if self.cfg.short_restarts && self.restart_rng.below(2) == 0 {
+            cfg.election_timeout /= 4;
+            cfg.heartbeat = (cfg.heartbeat / 4).max(1);
+        }
+        let promise = if self.cfg.no_promise_file { 0 } else { n.disk.promise };
+        let local = (self.now as u128 * n.rate_ppm as u128 / 1_000_000) as Micros;
+        let mut node = start(id, self.members.clone(), cfg, local, seed, rec.hard, rec.base, rec.log);
+        node.promised_before(promise);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));

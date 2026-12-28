@@ -3,6 +3,8 @@
 //!   nadb-sim --seeds 10000 [--start 1] [--mode single|chaos] [--topology 2d1w] [--threads 12]
 //!   nadb-sim --seed 42 --verbose [--mode chaos]
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
+//!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
+//!   and to see what breaks: --lease-percent 75, --no-promise-file
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,12 +28,19 @@ fn main() {
     let heal_ms: u64 = get("--heal-ms").map(|s| s.parse().unwrap()).unwrap_or(5_000);
     let clients: usize = get("--clients").map(|s| s.parse().unwrap()).unwrap_or(3);
 
+    let lease_percent: u64 = get("--lease-percent").map(|s| s.parse().unwrap()).unwrap_or(50);
+    let clock_skew: u64 = get("--clock-skew").map(|s| s.parse().unwrap()).unwrap_or(0);
+    let (short_restarts, no_promise_file) = (flag("--short-restarts"), flag("--no-promise-file"));
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
         c.heal_time = heal_ms * 1_000;
         c.clients = clients;
         c.verbose = verbose;
+        c.lease_percent = lease_percent;
+        c.clock_skew_pct = clock_skew;
+        c.short_restarts = short_restarts;
+        c.no_promise_file = no_promise_file;
         c
     };
 

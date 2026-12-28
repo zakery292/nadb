@@ -100,6 +100,8 @@ const within = (p, ms) => Promise.race([p, wait(ms).then(() => { throw Object.as
     }
     // A new Peacekeeper, and a write that it confirms.
     let next = null;
+    // (Not by status while a node is frozen: status waits for it for 12 s.)
+    if (mode === 'freeze') next = other;
     for (let i = 0; i < 100 && next !== other; i++) { await wait(100); next = leader(other); }
     let wrote = false;
     if (next === other) {
