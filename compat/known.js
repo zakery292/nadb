@@ -67,6 +67,9 @@ module.exports = [
     // (nadb compares them as doubles: MySQL gives nadb's answer when told so.)
     confirm: (sql) => sql.replace(/\b(\w)\.([un])(\+1)?=(\w)\.f\b/g, 'CAST($1.$2$3 AS DOUBLE)=$4.f').replace(/\b(\w)\.f=(\w)\.([un])\b/g, '$1.f=CAST($2.$3 AS DOUBLE)'),
     reason: 'whole numbers above 2^53 joined with a DOUBLE (docs/10)' },
+  { id: 'title-under-ansi-quotes', part: 'fixed-spellings', kind: 'name', sql: /^SELECT "/,
+    when: (d) => d.nadb.trim().replace(/`/g, '"').replace(/x "y/, 'x ""y') === d.mysql.trim(),
+    reason: 'sql_mode ANSI_QUOTES: a computed column without AS is headed `a` + 1 where MySQL heads it "a" + 1 (docs/10)' },
   { id: 'mysql-no-pad-index-under-pad-collate', kind: 'wrong', sql: /\bWHERE \w+ ?= ?'[^']*' COLLATE utf8mb4_bin\b/,
     when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },

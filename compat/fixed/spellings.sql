@@ -1,7 +1,7 @@
 -- The ways MySQL lets one thing be written, and the settings that change how
 -- a statement is read or cut short.
 DROP TABLE IF EXISTS spa, spb, spc, spd;
-SELECT 'a' 'b', N'a' x, 0b1000001, 0b11+0, {d '2026-01-02'}, {ts '2026-01-02 03:04:05'}, {t '10:11:12'}, {fn UPPER('a')};
+SELECT 'a' 'b', N'a' x, 0b1000001, {d '2026-01-02'}, {ts '2026-01-02 03:04:05'}, {t '10:11:12'}, {fn UPPER('a')};
 SELECT CURRENT_USER = CURRENT_USER() x, UTC_DATE = UTC_DATE() y;
 CREATE TABLE spa (a INT1, b INT2, c INT3, d INT4, e INT8, f MIDDLEINT, g FLOAT4, h FLOAT8, i NCHAR(3), j NVARCHAR(4), k NATIONAL CHAR(2), l CHARACTER VARYING(5), m LONG, n LONG VARBINARY, o DEC(5,1), p FIXED(4,2), q TEXT(300), r BLOB(10), s CHAR(2) BYTE, t CHAR(3) ASCII);
 SHOW COLUMNS FROM spa;

@@ -654,7 +654,12 @@ fn extract(t: &str, paths: &[Vec<Leg>]) -> Result<Value, String> {
 
 fn contains(t: &J, c: &J) -> bool {
     match (t, c) {
-        (J::Arr(_), J::Arr(c)) => c.iter().all(|x| contains(t, x)),
+        // (An array of the list is looked for among the arrays only: [1, 2]
+        // does not hold [[1, 2]].)
+        (J::Arr(a), J::Arr(c)) => c.iter().all(|x| match x {
+            J::Arr(_) => a.iter().any(|y| matches!(y, J::Arr(_)) && contains(y, x)),
+            _ => contains(t, x),
+        }),
         (J::Arr(t), _) => t.iter().any(|x| contains(x, c)),
         (J::Obj(t), J::Obj(c)) => c.iter().all(|(k, x)| find(t, k).is_ok_and(|i| contains(&t[i].1, x))),
         _ => cmp(t, c) == Ordering::Equal,

@@ -1299,10 +1299,10 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),
         "abs" => match arg(0) {
-            Value::Int(i) => Value::Int(i.abs()),
+            Value::Int(i) => Value::Int(i.checked_abs().ok_or_else(|| format!("BIGINT value is out of range in 'abs({})'", i))?),
+            v @ (Value::UInt(_) | Value::Null) => v,
             Value::Dec(d, s) => Value::Dec(d.abs(), s),
-            Value::Null => Value::Null,
-            v => Value::Float(v.as_f64().unwrap_or(0.0).abs()),
+            v => Value::Float(as_float(&v).unwrap_or(0.0).abs()),
         },
         // (Of an exact number a whole one, of any other a double.)
         "floor" | "ceil" | "ceiling" => match number_in(arg(0)) {
@@ -1445,6 +1445,26 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured on MySQL 8.0.45.
+    #[test]
+    fn numbers_spelled_in_other_ways() {
+        let d = crate::testkit::Db::new();
+        for (sql, want) in [
+            ("SELECT HEX(1.5), HEX(2.5), HEX(-1.5), HEX(1.4), HEX(1e0), HEX(2.5e0), HEX('1.5'), HEX(-1)", "2|3|FFFFFFFFFFFFFFFE|1|1|2|312E35|FFFFFFFFFFFFFFFF"),
+            ("SELECT FORMAT(1234567.891, 2, 'de_DE'), FORMAT(1234567.891, 2, 'fr_FR'), FORMAT(1234567.891, 2, 'de_CH'), FORMAT(1234567.891, 2, 'en_IN'), FORMAT(1234567.891, 2, 'xx')", "1.234.567,89|1234567,89|1'234'567.89|12,34,567.89|1,234,567.89"),
+            ("SELECT EXTRACT(DAY_MINUTE FROM '2019-07-02 01:02:03'), EXTRACT(DAY_HOUR FROM CAST('2019-07-02 01:02:03' AS DATETIME)), EXTRACT(HOUR_MINUTE FROM '-50:30:00'), EXTRACT(DAY_SECOND FROM CAST('100:01:02' AS TIME))", "20102|1|-5030|1000102"),
+            ("SELECT FLOOR(1.5), CEIL(-1.5), FLOOR(1.5e0), CEIL('1.5x'), FLOOR(X'41'), FLOOR(12345678901234567890.5), CEIL(9223372036854775807.5), FLOOR(NULL), CEIL(-0.5), FLOOR(-0.5)", "1|-1|1|2|65|12345678901234567890|9223372036854775808|NULL|0|-1"),
+            ("SELECT X'41'+0, 0x41*2, 5-0x01, X'05'%3, -X'05'", "65|130|4|2|-5"),
+            ("SELECT JSON_SEARCH('{\"a\":\"x\",\"b\":{\"a\":\"x\",\"c\":[\"x\",{\"a\":\"x\"}]}}', 'all', 'x', NULL, '$**.c', '$**.a')", "[\"$.b.c[0]\", \"$.b.c[1].a\", \"$.a\", \"$.b.a\"]"),
+            ("SELECT JSON_CONTAINS('[1,2]', '[[1,2]]'), JSON_CONTAINS('[[1,2],3]', '[[1]]'), JSON_CONTAINS('[1,[2,[3]]]', '[[3]]'), JSON_CONTAINS('[]', '[[]]'), JSON_CONTAINS('[1]', '[]'), JSON_CONTAINS('[[1],[2]]', '[1,2]')", "0|1|1|0|1|1"),
+            ("SELECT CAST(DATE'2020-01-02' AS SIGNED), CAST(TIME'01:02:03.6' AS SIGNED), CAST(TIMESTAMP'2020-01-02 03:04:05.5' AS UNSIGNED), CAST(DATE'2020-01-02' AS DECIMAL(10,1))", "20200102|10204|20200102030406|20200102.0"),
+            ("SELECT ABS(18446744073709551615), ABS(X'41'), ABS('-3x')", "18446744073709551615|65|3"),
+            ("SELECT ABS(-9223372036854775808)", "ERR BIGINT value is out of range in 'abs(-9223372036854775808)'"),
+        ] {
+            assert_eq!(d.q(sql), want, "{}", sql);
+        }
+    }
 
     #[test]
     fn like_as_a_plain_search_finds_it() {

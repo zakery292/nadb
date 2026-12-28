@@ -1288,7 +1288,8 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             _ => None,
         },
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
-        Expr::Func(n, a) if n == crate::eval::AS_COLUMN => a.first().and_then(of),
+        // (The proposed value of a column, in ON DUPLICATE KEY UPDATE.)
+        Expr::Func(n, a) if n == crate::eval::AS_COLUMN || n == "values" => a.first().and_then(of),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             (crate::zone::MOMENT, [x]) => of(x),
@@ -1414,12 +1415,15 @@ fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
         Expr::Binary(o, ..) if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") => num_kind(e, sources).map(|_| 64),
         Expr::Unary("~", _) => num_kind(e, sources).map(|_| 64),
         Expr::Func(n, _) if crate::funcs::unsigned(n) => num_kind(e, sources).map(|_| 64),
-        Expr::Binary(o, a, b) if matches!(o.as_str(), "+" | "-" | "*") => [a, b].iter().any(|x| crate::binfn::is_hex(x) || unsigned_bits(x, sources).is_some()).then_some(64),
+        Expr::Lit(Lit::Num(n)) => (n.parse::<i64>().is_err() && n.parse::<u64>().is_ok()).then_some(64),
+        // (What is left of it has the sign of the left side.)
+        Expr::Binary(o, a, _) if matches!(o.as_str(), "%" | "mod") => (crate::binfn::is_hex(a) || unsigned_bits(a, sources).is_some()).then_some(64),
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "+" | "-" | "*" | "div") => [a, b].iter().any(|x| crate::binfn::is_hex(x) || unsigned_bits(x, sources).is_some()).then_some(64),
         Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
             ("if", [_, x, y]) => all(&[x, y]),
-            ("min" | "max" | "any_value" | "nullif" | "abs", [x, ..]) => unsigned_bits(x, sources),
+            ("min" | "max" | "any_value" | "nullif" | "abs" | "floor" | "ceil" | "ceiling" | "round" | "truncate" | "mod", [x, ..]) => unsigned_bits(x, sources),
             _ => None,
         },
         _ => None,
@@ -1460,6 +1464,18 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         },
         _ => of(e),
     };
+    // (Not in ~b and b << 1: those are bytes.)
+    let sum = |e: &Expr| match e {
+        Expr::Col(q, n) if !n.starts_with('@') && matches!(locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind), Some(Kind::Bytes { .. })) => Some(FLOAT),
+        Expr::Func(n, _) if n == "concat" => Some(FLOAT),
+        e => part(e),
+    };
+    // (A function takes X'41' and a date for a text that is a number.)
+    let of_arg = |e: &Expr| match e {
+        Expr::Func(n, _) if n == crate::dates::TIME_NUM => Some(FLOAT),
+        e if crate::binfn::is_hex(e) || date_kind(e, sources).is_some() => Some(FLOAT),
+        e => sum(e),
+    };
     match e {
         Expr::Lit(Lit::Num(n)) if !n.starts_with("0x") && !n.starts_with("0X") => Some(match n.split_once('.') {
             _ if n.contains(['e', 'E']) => FLOAT,
@@ -1479,7 +1495,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }
         }
         Expr::Unary("-", a) if crate::binfn::is_hex(a) => Some(FLOAT),
-        Expr::Unary("-", a) => part(a),
+        Expr::Unary("-", a) => sum(a),
         Expr::Unary("~", a) if part(a).is_some() || matches!(**a, Expr::Lit(_)) => Some(INT),
         Expr::Cast { ty, .. } => match crate::eval::cast_kind(ty)? {
             Kind::Int { .. } => Some(INT),
@@ -1499,7 +1515,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             if !matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "mod") {
                 return None;
             }
-            let (a, b) = (part(a)?, part(b)?);
+            let (a, b) = (sum(a)?, sum(b)?);
             if a == FLOAT || b == FLOAT {
                 return Some(FLOAT);
             }
@@ -1521,7 +1537,8 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 k if k == FLOAT => FLOAT,
                 k => dec(scale(&k) + if n == "avg" { 4 } else { 0 }),
             }),
-            ("min" | "max" | "any_value" | "abs", a) => of(a.last()?),
+            ("min" | "max" | "any_value", a) => of(a.last()?),
+            ("abs", [x]) => of_arg(x),
             (crate::eval::SCALE, [_, Expr::Lit(Lit::Num(d))]) => Some(dec(d.parse().ok()?)),
             ("coalesce" | "ifnull" | "greatest" | "least", a) => all(&a.iter().collect::<Vec<_>>()),
             ("if", [_, x, y]) => all(&[x, y]),
@@ -1536,7 +1553,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 _ => None,
             },
             // (Of a decimal with more digits than an integer has, a decimal.)
-            ("floor" | "ceil" | "ceiling", [x]) => part(x).map(|k| {
+            ("floor" | "ceil" | "ceiling", [x]) => of_arg(x).map(|k| {
                 let long = match x {
                     Expr::Lit(Lit::Num(n)) => n.split('.').next().is_some_and(|n| n.len() > 18),
                     Expr::Col(q, n) if !n.starts_with('@') => matches!(locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind), Some(Kind::Dec { precision, scale, .. }) if precision - scale > 18),
@@ -1544,14 +1561,14 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 };
                 if k == FLOAT { FLOAT } else if long && k != INT { dec(0) } else { INT }
             }),
-            ("truncate", [x]) => part(x),
-            ("truncate", [x, d]) => match (part(x)?, d) {
+            ("truncate", [x]) => of_arg(x),
+            ("truncate", [x, d]) => match (of_arg(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
                 (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
                 (k, _) => Some(k),
             },
-            ("round", [x]) => part(x).map(|k| if matches!(k, Kind::Dec { .. }) { dec(0) } else { k }),
-            ("round", [x, d]) => match (part(x)?, d) {
+            ("round", [x]) => of_arg(x).map(|k| if matches!(k, Kind::Dec { .. }) { dec(0) } else { k }),
+            ("round", [x, d]) => match (of_arg(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
                 (Kind::Dec { .. }, Expr::Unary("-", _)) => Some(dec(0)),
                 (k, _) => Some(k),
@@ -1681,9 +1698,16 @@ fn by_number(e: &Expr, sources: &Sources) -> Expr {
 }
 
 /// A value assigned to a column of this kind: an ENUM goes into a number as
-/// its number.
+/// its number, and X'41' as 65.
 fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
+    if hex_number(e, kind) {
+        return Expr::Binary("+".into(), Box::new(e.clone()), Box::new(Expr::Lit(Lit::Num("0".into()))));
+    }
     if matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Bit { .. }) { by_number(e, sources) } else { e.clone() }
+}
+
+fn hex_number(e: &Expr, kind: &Kind) -> bool {
+    crate::binfn::is_hex(e) && matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year)
 }
 
 /// `e` with its ENUMs and SETs as numbers wherever a number is wanted: next
@@ -1842,9 +1866,25 @@ fn typed_ons(sources: &mut Sources, cat: &Catalog, s: &Session) -> Result<(), St
 }
 
 /// An expression of a write to `t`, ready to be evaluated.
-pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Expr {
-    let t = one_source(t);
-    as_numbers(&as_json(&as_members(e, &t), &t), &t)
+pub(crate) fn for_table(e: &Expr, t: &Arc<TableDef>) -> Result<Expr, String> {
+    to_write(e, &one_source(t))
+}
+
+/// As `typed`, of a value that is written. (Without its dates d + 0 stored
+/// 2020 for 2020-01-02, and d = '2020-1-2' was 0.)
+pub(crate) fn to_write(e: &Expr, sources: &Sources) -> Result<Expr, String> {
+    as_dates(&as_numbers(&as_json(&as_members(e, sources), sources), sources), sources)
+}
+
+/// A generated column's expression with its dates made plain, if it has any.
+pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borrow::Cow<'a, Expr>, String> {
+    let none = Sources::default();
+    let mut any = false;
+    walk(e, &mut |x| any |= match x {
+        Expr::Col(_, n) => t.column(n).is_some_and(|c| matches!(t.columns[c].kind, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
+        x => crate::binfn::is_hex(x) || date_kind(x, &none).is_some(),
+    });
+    Ok(if any { std::borrow::Cow::Owned(as_dates(e, &one_source(&Arc::new(t.clone())))?) } else { std::borrow::Cow::Borrowed(e) })
 }
 
 /// A CHECK's condition ready to be asked of a row of `t`, and the
@@ -1854,9 +1894,14 @@ pub(crate) fn for_check(e: &Expr, t: &Arc<TableDef>) -> Result<(Expr, crate::eva
     Ok((typed(e, &sources, true)?, modes_for(&sources)))
 }
 
-/// A value of INSERT ... VALUES, ready to be evaluated.
-pub(crate) fn for_values<'a>(e: &'a Expr, s: &Session) -> std::borrow::Cow<'a, Expr> {
-    if matches!(e, Expr::Lit(_)) { std::borrow::Cow::Borrowed(e) } else { std::borrow::Cow::Owned(as_numbers(&as_json(&with_session(e, s), &Sources::default()), &Sources::default())) }
+/// A value of INSERT ... VALUES for a column of this kind, ready to be
+/// evaluated.
+pub(crate) fn for_values<'a>(e: &'a Expr, kind: &Kind, s: &Session) -> Result<std::borrow::Cow<'a, Expr>, String> {
+    if matches!(e, Expr::Lit(_)) && !hex_number(e, kind) {
+        return Ok(std::borrow::Cow::Borrowed(e));
+    }
+    let none = Sources::default();
+    to_write(&into_kind(&with_session(e, s), kind, &none), &none).map(std::borrow::Cow::Owned)
 }
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
@@ -4383,6 +4428,9 @@ pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
             f |= if unique && parts.len() == 1 { UNIQUE_KEY } else { MULTIPLE_KEY };
         }
     }
+    if crate::describe::stand_in(t).is_some_and(|ix| ix.parts.iter().any(|p| p.col == i)) {
+        f |= PRI_KEY;
+    }
     f
 }
 
@@ -5404,7 +5452,10 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             if let SelItem::Expr(e, name) = it {
                 // (Headed by what is written, not by its value.)
                 name.get_or_insert_with(|| expr_text(e));
-                *e = map_cols(e, &mut |_, n| crate::session::variable(n, s).map(|v| value_lit(&v)));
+                *e = map_cols(e, &mut |_, n| crate::session::variable(n, s).map(|v| match v {
+                    v @ Value::UInt(_) => Expr::Cast { e: Box::new(value_lit(&v)), ty: "unsigned".into() },
+                    v => value_lit(&v),
+                }));
             }
         }
         owned = b;
@@ -6751,7 +6802,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             own.list[0].binding = binding(&u.table).to_ascii_lowercase();
             check_names(e, &own, "field list")?;
         }
-        targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
+        targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)?));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
@@ -7017,10 +7068,10 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
             settable(t, ci)?;
             let e = into_kind(&with_session(e, s), &t.columns[ci].kind, &sources);
-            let e = as_json(&as_members(&e, &sources), &sources);
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
             }
+            let e = to_write(&e, &sources)?;
             sets.push((si, ci, e));
         }
         sets.sort_by_key(|x| x.0);
@@ -7238,7 +7289,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            vals[ci] = generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));
@@ -7342,6 +7393,12 @@ fn text(s: impl Into<String>) -> Value {
 
 pub(crate) fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
     ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None, flags: Vec::new() }
+}
+
+/// These columns are unsigned integers.
+fn counts(mut r: ResultSet, names: &[&str]) -> ResultSet {
+    r.columns.iter_mut().filter(|c| names.contains(&c.name.as_str())).for_each(|c| c.whole = Some(true));
+    r
 }
 
 fn like_match(pat: &Option<String>, name: &str) -> bool {
@@ -7511,8 +7568,8 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         Show::Other(w) => match w.as_str() {
             "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),
             "ENGINES" | "STORAGE" => simple(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"], vec![vec![text("nadb"), text("DEFAULT"), text("replicated LSM store"), text("YES"), text("NO"), text("NO")]]),
-            "COLLATION" => simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"], crate::names::show_collation()),
-            "CHARACTER" | "CHARSET" => simple(&["Charset", "Description", "Default collation", "Maxlen"], crate::names::character_sets()),
+            "COLLATION" => counts(simple(&["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"], crate::names::show_collation()), &["Id", "Sortlen"]),
+            "CHARACTER" | "CHARSET" => counts(simple(&["Charset", "Description", "Default collation", "Maxlen"], crate::names::character_sets()), &["Maxlen"]),
             w => match crate::names::nothing_of(w) {
                 Some(names) => simple(names, Vec::new()),
                 None => return Err(format!("SHOW {} is not supported yet", w)),

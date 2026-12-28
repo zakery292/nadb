@@ -943,7 +943,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
-    if d.starts_with("column ") && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
+    if (d.starts_with("column ") || d.contains("' for column '") || d.contains("' at row ")) && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1292, "22007");
     }
     if ["datetime", "date", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {

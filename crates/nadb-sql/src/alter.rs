@@ -1020,7 +1020,7 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| new.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = crate::eval::eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            vals[ci] = crate::query::generated_value(e, new).and_then(|e| crate::eval::eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     for (ci, c) in new.columns.iter().enumerate() {
