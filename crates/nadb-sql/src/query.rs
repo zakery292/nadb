@@ -3008,18 +3008,26 @@ const PLAIN_TEXT: &[&str] = &[
 /// before: not for an empty table) and where a write's is NULL (1/0, an
 /// error for each row in strict mode). Its warnings are said once, as
 /// MySQL's for a condition.
-fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Value> {
-    let (mut steady, mut plain) = (true, true);
+/// Does `e` read no row and give the same all through a statement?
+pub(crate) fn is_steady(e: &Expr) -> bool {
+    let mut steady = true;
     walk(e, &mut |x| match x {
         Expr::Col(..) | Expr::Subquery(_) | Expr::Exists(_) | Expr::Star => steady = false,
-        Expr::Func(n, _) => {
-            steady &= !UNSTEADY.contains(&n.as_str()) && !is_agg(x) && n != window::OVER;
-            plain &= PLAIN_TEXT.contains(&n.as_str());
-        }
+        // (Also nadb's own, whose names begin with a control character.)
+        Expr::Func(n, _) => steady &= !UNSTEADY.contains(&n.as_str()) && !is_agg(x) && !n.starts_with(|c: char| c.is_control()),
+        _ => {}
+    });
+    steady
+}
+
+fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Value> {
+    let mut plain = true;
+    walk(e, &mut |x| match x {
+        Expr::Func(n, _) => plain &= PLAIN_TEXT.contains(&n.as_str()),
         Expr::Lit(_) | Expr::Binary(..) | Expr::Unary(..) => {}
         _ => plain = false,
     });
-    if !steady || crate::binfn::is_hex(e) {
+    if !is_steady(e) || crate::binfn::is_hex(e) {
         return None;
     }
     // (A division by 0 that a write would refuse goes with it.)
@@ -8774,6 +8782,37 @@ mod tests {
             select(&sel, &cat, &db, &mut ctx, &sess()).unwrap();
             assert_eq!(ctx.more.warned().n, 1, "{}", w);
         }
+    }
+
+    #[test]
+    fn steady_parts_are_worked_out_once_and_answer_the_same() {
+        let db = Mem::default();
+        for sql in [
+            "CREATE TABLE c (id INT PRIMARY KEY, v INT, ts DATETIME, s VARCHAR(10))",
+            "INSERT INTO c VALUES (1,5,'2026-01-01 10:00:00','a'),(2,-3,'2026-03-01 00:00:00','b'),(3,NULL,NULL,NULL),(4,100,'2026-01-01 00:00:00','c')",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        let cat = Catalog::load(&db).unwrap();
+        // (A statement's own number, as a node's: what eval remembers.)
+        let run_q = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let mut ctx = Ctx::new(1_767_225_600_000_000, 7);
+            let rs = select(&sel, &cat, &db, &mut ctx, &sess()).unwrap();
+            let rows = rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(" ");
+            (rows, ctx.more.warned().n)
+        };
+        for (sql, want) in [
+            ("SELECT id, v + (2*3), CASE WHEN ts < TIMESTAMP '2026-01-01 00:00:00' + INTERVAL 1 DAY THEN 'y' ELSE 'n' END, CONCAT(s, LOWER('X')) FROM c ORDER BY id", "1,11,y,ax 2,3,n,bx 3,NULL,n,NULL 4,106,y,cx"),
+            ("SELECT id FROM c WHERE v + 0 < 1000 + 3000 AND ts + INTERVAL 0 SECOND < TIMESTAMP '2026-01-02 00:00:00' ORDER BY id", "1 4"),
+            ("SELECT SUM(v < 10 * 10), MAX(s = UPPER('b') COLLATE utf8mb4_bin) FROM c", "2,0"),
+            ("SELECT id, RAND() < 2, v + (SELECT 1) FROM c WHERE id < 3 ORDER BY id", "1,1,6 2,1,-2"),
+        ] {
+            assert_eq!(run_q(sql).0, want, "{}", sql);
+        }
+        // A part that warns says it for each row, as MySQL's select list.
+        assert_eq!(run_q("SELECT v + ('4x' + 0) FROM c"), ("9 1 NULL 104".into(), 4));
+        assert_eq!(run_q("SELECT v + 1/0 FROM c"), ("NULL NULL NULL NULL".into(), 4));
     }
 
     #[test]

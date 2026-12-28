@@ -242,7 +242,9 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
 
 impl Ctx {
     pub fn new(unix_micros: u64, seed: u64) -> Ctx {
-        Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() }
+        let mut c = Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() };
+        c.more.serial = crate::funcs::next_serial();
+        c
     }
     /// A new row's hidden id (a table without a primary key): the
     /// statement's time, a random part drawn once for the statement, the
@@ -637,7 +639,104 @@ fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<
     unsafe { (*p)(sel, row, exists, ctx) }
 }
 
+/// What a thread remembers of the expressions it worked out (`eval`):
+/// slot by the node's address, of one statement (`Extra::serial`).
+struct Seen {
+    at: usize,
+    serial: u64,
+    /// None: seen once. Some(None): not steady. Some(Some): its value.
+    steady: Option<Option<Box<(Expr, Value)>>>,
+}
+
+const SEEN_SLOTS: usize = 512;
+
+thread_local! {
+    static SEEN: std::cell::RefCell<Vec<Seen>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `e` of `row`. A part that reads no row and is the same all through the
+/// statement (query::is_steady) is worked out once a thread, the second
+/// time it is met: in a select list, CASE, UPDATE SET, a join's ON, a
+/// filter for each row. Not where working it out fails, warns or divides
+/// by 0: then each row says it, as before (MySQL warns for each row of a
+/// select list too).
+#[inline]
 pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let col = |x: &Expr| matches!(x, Expr::Col(..));
+    // (What surely reads the row, or is a value already, is not looked up.)
+    let plain = match e {
+        Expr::Lit(_) | Expr::Col(..) | Expr::Star | Expr::Subquery(_) | Expr::Exists(_) => true,
+        Expr::Binary(_, a, b) => col(a) || col(b),
+        Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } | Expr::Is { e: a, .. } => col(a),
+        Expr::In { e: a, .. } | Expr::Between { e: a, .. } | Expr::Like { e: a, .. } => col(a),
+        Expr::Func(_, args) => args.first().is_some_and(col),
+        _ => false,
+    };
+    if plain || ctx.more.serial == 0 {
+        return eval_here(e, row, ctx);
+    }
+    eval_seen(e, row, ctx)
+}
+
+#[inline(never)]
+fn eval_seen(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let serial = ctx.more.serial;
+    let at = e as *const Expr as usize;
+    let slot = (at >> 4) % SEEN_SLOTS;
+    // 0: new here, 1: seen once, 2: not steady, 3: steady (and the value).
+    let (state, value) = SEEN.with_borrow_mut(|seen| {
+        if seen.is_empty() {
+            seen.extend((0..SEEN_SLOTS).map(|_| Seen { at: 0, serial: 0, steady: None }));
+        }
+        let s = &mut seen[slot];
+        if s.at != at || s.serial != serial {
+            *s = Seen { at, serial, steady: None };
+            return (0, None);
+        }
+        match &s.steady {
+            None => (1, None),
+            Some(None) => (2, None),
+            // (The same address, and the same expression: not another one
+            // made where a dropped one was.)
+            Some(Some(b)) if b.0 == *e => (3, Some(b.1.clone())),
+            Some(Some(_)) => {
+                *s = Seen { at, serial, steady: None };
+                (0, None)
+            }
+        }
+    });
+    match state {
+        3 => return Ok(value.expect("kept")),
+        0 | 2 => return eval_here(e, row, ctx),
+        _ => {}
+    }
+    if !crate::query::is_steady(e) {
+        SEEN.with_borrow_mut(|seen| seen[slot].steady = Some(None));
+        return eval_here(e, row, ctx);
+    }
+    let before = ctx.more.warned();
+    let divided = ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed));
+    let v = eval_here(e, row, ctx);
+    let said = ctx.more.warned();
+    let clean = said.n == 0 && v.is_ok() && ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed)) == divided;
+    ctx.more.put_warned(before);
+    for w in said.list {
+        ctx.more.warn_at(w.level, w.code, w.text);
+    }
+    let keep = match (&v, clean) {
+        (Ok(v), true) => Some(Box::new((e.clone(), v.clone()))),
+        _ => None,
+    };
+    SEEN.with_borrow_mut(|seen| {
+        let s = &mut seen[slot];
+        if s.at == at && s.serial == serial {
+            s.steady = Some(keep);
+        }
+    });
+    v
+}
+
+fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     if let (true, Expr::Func(f, a)) = (crate::zone::named(), e) {
         // (Of a column it is the moment that counts, not what the clock says.)
