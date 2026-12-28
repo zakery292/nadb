@@ -1,6 +1,8 @@
 //! nadb — Not Another Database (experimental).
 //!
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
+//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run]   this machine as node N: a systemd service (docs/11-setup.md)
+//!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
@@ -19,6 +21,7 @@
 //!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
 //!   nadb key new FILE                        a new cluster key
+//!   nadb version
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
@@ -57,6 +60,7 @@ mod mysql;
 mod accounts;
 mod console;
 mod hosts;
+mod install;
 mod room;
 mod rowsec;
 mod tokens;
@@ -122,10 +126,13 @@ fn real_main() {
     if let Some(i) = args.iter().position(|a| a == "--page").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
         args.insert(i + 1, "0".into());
     }
-    conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
+    // (`install` reads the file itself, for the service.)
+    if args.first().is_none_or(|a| a != "install") {
+        conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
+    }
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run"];
     const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--port", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
@@ -137,6 +144,8 @@ fn real_main() {
             Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
+            Some("install") => &["--id", "--config", "--key-file", "--dry-run"],
+            Some("uninstall") => &["--data", "--dry-run"],
             Some("serve") => &["--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
@@ -222,8 +231,7 @@ fn real_main() {
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
-            let min_free = get("--min-free-mb").map(|n| n.parse::<u64>().ok().filter(|n| *n < 1 << 30).unwrap_or_else(|| die("--min-free-mb takes a number of MiB (0: no limit)")) << 20);
-            server::serve(server::ServeOpts { id, min_free, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, min_free: min_free(get("--min-free-mb")).unwrap_or_else(|e| die(&e)), dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")).unwrap_or_else(|e| die(&e)), durability: durability(get("--durability")).unwrap_or_else(|e| die(&e)), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("try") => {
             if !positional.is_empty() {
@@ -231,6 +239,17 @@ fn real_main() {
             }
             trial::run(trial::Ask { dir: get("--dir"), port: get("--port"), stop: flag("--stop") }).unwrap_or_else(|e| die(&e));
         }
+        Some(cmd @ ("install" | "uninstall")) => {
+            if let Some(p) = positional.first() {
+                die(&format!("{} does not take '{}'", cmd, p));
+            }
+            if args.iter().filter(|a| *a == "--key-file").count() > 1 {
+                die("--key-file given twice");
+            }
+            let done = if cmd == "install" { install::install(get("--id"), get("--config"), get("--key-file"), flag("--dry-run")) } else { install::uninstall(flag("--data"), flag("--dry-run")) };
+            done.unwrap_or_else(|e| die(&e));
+        }
+        Some("version" | "--version") => println!("nadb {} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH),
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
             ["new", file] => {
                 link::new_key(file).unwrap_or_else(|e| die(&format!("{}: {}", file, e)));
@@ -328,12 +347,18 @@ fn real_main() {
 }
 
 /// When an SQL write is confirmed (`--durability`, doc 02 §2).
-fn durability(given: Option<String>) -> nadb_core::Durability {
+fn durability(given: Option<String>) -> Result<nadb_core::Durability, String> {
     match given.as_deref() {
-        None | Some("default") => nadb_core::Durability::Default,
-        Some("instant") => nadb_core::Durability::Instant,
-        Some(_) => die("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)"),
+        None | Some("default") => Ok(nadb_core::Durability::Default),
+        Some("instant") => Ok(nadb_core::Durability::Instant),
+        Some(_) => Err("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)".into()),
     }
+}
+
+/// Bytes of the disk that stay free (`--min-free-mb`).
+fn min_free(given: Option<String>) -> Result<Option<u64>, String> {
+    let Some(g) = given else { return Ok(None) };
+    g.parse::<u64>().ok().filter(|n| *n < 1 << 30).map(|n| Some(n << 20)).ok_or_else(|| "--min-free-mb takes a number of MiB (0: no limit)".into())
 }
 
 /// The size of the block cache (`--cache-mb`), in bytes: at most three
@@ -348,9 +373,9 @@ fn cache_bytes(given: &str, memory: Option<usize>) -> Result<u64, String> {
 }
 
 /// How long the other nodes wait for a silent Peacekeeper (`--election-ms`).
-fn election_ms(given: Option<String>) -> u64 {
-    let Some(g) = given else { return nadb_core::Config::default().election_timeout / 1000 };
-    g.parse().ok().filter(|ms| (100..=30_000).contains(ms)).unwrap_or_else(|| die("--election-ms takes 100 to 30000 (milliseconds, the same on every node)"))
+fn election_ms(given: Option<String>) -> Result<u64, String> {
+    let Some(g) = given else { return Ok(nadb_core::Config::default().election_timeout / 1000) };
+    g.parse().ok().filter(|ms| (100..=30_000).contains(ms)).ok_or_else(|| "--election-ms takes 100 to 30000 (milliseconds, the same on every node)".into())
 }
 
 fn request(addr: &str, line: &str) -> std::io::Result<String> {

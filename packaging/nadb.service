@@ -1,0 +1,30 @@
+[Unit]
+Description=nadb database node
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/nadb/nadb.conf
+
+[Service]
+User=nadb
+Group=nadb
+WorkingDirectory=/var/lib/nadb
+ExecStart=/usr/bin/nadb serve --config /etc/nadb/nadb.conf
+Restart=on-failure
+RestartSec=2
+# SIGTERM is a clean stop: the node may vote at once when it is back.
+TimeoutStopSec=60
+LimitNOFILE=65536
+# (A core would hold rows and the cluster key.)
+LimitCORE=0
+# The node measures its caches and answers by this.
+MemoryMax=80%
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nadb
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

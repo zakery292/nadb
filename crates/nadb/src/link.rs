@@ -100,6 +100,11 @@ pub fn is_tool() -> bool {
 
 /// At least 32 bytes, in hex or base64. Errors never show what it holds.
 fn read_key(path: &str) -> Result<Vec<u8>, String> {
+    key_text(path).map(|t| decode_key(&t).expect("looked at"))
+}
+
+/// The same as it is written, for a copy of the file.
+pub fn key_text(path: &str) -> Result<String, String> {
     let err = |e: &str| format!("--key-file {}: {}", path, e);
     let f = std::fs::File::open(path).map_err(|e| err(&e.to_string()))?;
     // Of the file that was opened, not of whatever has the name by now.
@@ -113,7 +118,8 @@ fn read_key(path: &str) -> Result<Vec<u8>, String> {
     }
     let mut text = String::new();
     f.take(4096).read_to_string(&mut text).map_err(|_| err("not text (a key is written in hex or base64)"))?;
-    decode_key(text.trim()).map_err(|e| err(e))
+    decode_key(text.trim()).map_err(err)?;
+    Ok(text.trim().into())
 }
 
 fn decode_key(t: &str) -> Result<Vec<u8>, &'static str> {
