@@ -937,7 +937,12 @@ mod tests {
         at(&mut d, "+02:00");
         d.ok("INSERT INTO a (id) VALUES (1)");
         assert_eq!(d.q("SELECT ts FROM a"), "2026-01-01 02:00:00");
-        assert!(d.err("ALTER TABLE a ADD COLUMN x INT").contains("SET time_zone = '+00:00'"));
+        assert!(d.err("ALTER TABLE a ADD COLUMN x INT DEFAULT 3").contains("SET time_zone = '+00:00'"));
+        // (What writes no row is taken; the time and the default stay.)
+        d.ok("ALTER TABLE a ADD COLUMN x INT");
+        assert!(d.err("ALTER TABLE a RENAME COLUMN ts TO ts2").contains("SET time_zone = '+00:00'"));
+        d.ok("INSERT INTO a (id) VALUES (2)");
+        assert_eq!(d.q("SELECT * FROM a"), "1|2026-01-01 02:00:00|NULL, 2|2026-01-01 02:00:00|NULL");
         assert!(d.err("CREATE TABLE b (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT '2026-01-01 00:00:00')").contains("SET time_zone = '+00:00'"));
         d.ok("CREATE TABLE b (id INT PRIMARY KEY, dt DATETIME DEFAULT CURRENT_TIMESTAMP)");
         d.ok("INSERT INTO b (id) VALUES (1)");

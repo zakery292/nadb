@@ -472,7 +472,8 @@ mod tests {
         d.ok("INSERT INTO t VALUES (2,1)");
         assert_eq!(d.q("SELECT CONSTRAINT_NAME, ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_TYPE='CHECK' ORDER BY 1"), "odd|NO, t_chk_1|YES");
         assert!(d.err("ALTER TABLE t ADD COLUMN c INT").contains("disallowed function: rand"));
-        assert!(d.err("ALTER TABLE t ADD COLUMN c INT, DROP CHECK odd").contains("'t_chk_1' is violated"));
+        // (One that writes the rows again; without that they are not asked.)
+        assert!(d.err("ALTER TABLE t ADD COLUMN c INT DEFAULT 3, DROP CHECK odd").contains("'t_chk_1' is violated"));
         d.ok("DELETE FROM t WHERE id=1");
         d.ok("ALTER TABLE t ADD COLUMN c INT, DROP CHECK odd");
     }
