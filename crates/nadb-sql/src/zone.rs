@@ -184,6 +184,9 @@ pub(crate) fn unmark(of: &[(usize, usize)], row: &mut [Value]) {
         if is_later(&row[c]) {
             row[h] = row[c].clone();
             row[c] = clock(std::mem::replace(&mut row[c], Value::Null));
+        } else {
+            // (The row may be one that another was read into: P281.)
+            row[h] = Value::Null;
         }
     }
 }
@@ -758,6 +761,18 @@ mod tests {
         for same in ["0000-00-00 00:00:00", "9999-12-31 23:59:59", "2026-01-01", "", "2026-00-01 00:00:00"] {
             assert_eq!(shifted(same, 120), same);
         }
+    }
+
+    #[test]
+    fn a_row_read_into_again_keeps_no_mark() {
+        let later = Value::Text(put_mark("2024-10-27 01:30:00", LATER));
+        assert!(is_later(&later));
+        let mut row = vec![later, Value::Null];
+        unmark(&[(0, 1)], &mut row);
+        assert!(!row[1].is_null());
+        row[0] = Value::Text("2024-10-28 09:00:00".into());
+        unmark(&[(0, 1)], &mut row);
+        assert_eq!(row, [Value::Text("2024-10-28 09:00:00".into()), Value::Null]);
     }
 
     #[test]
