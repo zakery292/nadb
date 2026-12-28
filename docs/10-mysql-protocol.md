@@ -519,7 +519,9 @@ compared by `compat/parts/moments.js`):
 - **A time in the statement** or in a parameter, `ts = '2026-10-25 01:30:00'`,
   `IN`, `BETWEEN`, `<=`, is what the clock says too: both moments, by a key and
   without one, so an UPDATE or DELETE changes the same rows whatever the plan.
-  (MySQL finds only the first of the two by a key.) `ts` written with an offset,
+  (MySQL finds only the first of the two by a key.) A time in the hour that is
+  missing in spring is no row's time: `=` finds nothing. (MySQL finds by a key the
+  row at the end of the gap.) `ts` written with an offset,
   `'2026-10-25 01:30:00+00:00'`, is turned into the time of the zone first; to find
   one of the two, compare `UNIX_TIMESTAMP(ts)`.
 

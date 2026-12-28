@@ -113,8 +113,8 @@ module.exports = [
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'mysql-between-of-a-bin-key', part: 'ends', kind: 'wrong', sql: /\bb BETWEEN 'X' AND 'x'/, confirm: (q) => q.replace(/\bb BETWEEN/g, 'CONCAT(b) BETWEEN'),
     reason: "b BETWEEN 'X' AND 'x' on an indexed _bin column: MySQL misses the rows with 'x', and finds them without the index" },
-  { id: 'mysql-by-clock-or-by-key', part: 'moments', kind: ['wrong', 'accepted'], confirm: moments,
-    reason: 'the hour that is there twice: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
+  { id: 'mysql-by-clock-or-by-key', part: ['moments', 'zones'], kind: ['wrong', 'accepted'], confirm: moments,
+    reason: 'the hour that is there twice, or the one that is missing: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
   { id: 'mysql-min-with-null-range', part: 'ends', kind: 'wrong', sql: /\bMIN\(v\)[^]*\bv IS NULL\b/, confirm: (q) => q.replace(/\bMIN\(v\)/g, 'MIN(v + 0)'),
     reason: 'MIN(v) by an index with WHERE v IS NULL OR ...: MySQL gives NULL for groups that have values, and the least value for MIN(v + 0)' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
@@ -129,9 +129,9 @@ module.exports = [
     // many, and MySQL's the one the other SET writes: T.c=N, or T.c=T.c+N.)
     when: (d, sql) => {
       const u = sql.split(';')[0];
-      const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=\w+\.\w+(?=,| WHERE|$)/g)].map((m) => m[1]);
+      const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=(?:\w+\.\w+|COALESCE\(\w+\.\w+,-?\d+\))(?=,| WHERE|$)/g)].map((m) => m[1]);
       const writes = [...u.matchAll(/(?:SET |, ?)(\w+\.\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
-      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && c.nadb > 0 && c.mysql > 0
+      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && (c.nadb > 0 || c.nadb === -1 && u.includes(',-1)')) && c.mysql > 0
         && writes.some((w) => (w.step ? c.mysql - c.nadb === w.n : c.mysql === w.n)));
     },
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, and several rows join one: MySQL writes the first table of its plan at once (the smaller, by cost) and the later rows read the new value (12, 13, 13); nadb gives every row the values from before the statement, as standard SQL. MySQL leaves the order to its optimizer' },
