@@ -145,6 +145,22 @@ impl Mem {
         MemIter { nodes: self.nodes.clone(), n, c, i }
     }
 
+    /// Show `f` the records from `start` on, in engine order, until it says
+    /// false.
+    pub fn walk<'a>(&'a self, start: &[u8], mut f: impl FnMut(&'a Rec) -> bool) {
+        let at = self.seek(start, Version::MAX);
+        let (mut c, mut i) = (at.c, at.i);
+        for node in self.nodes.iter().skip(at.n) {
+            for chunk in &node[c..] {
+                if !chunk[i..].iter().all(|r| f(r)) {
+                    return;
+                }
+                i = 0;
+            }
+            c = 0;
+        }
+    }
+
     /// Of each key below `end` its newest record at or below `at`, last key
     /// first.
     pub fn back_visible(&self, end: &[u8], at: Version) -> impl Iterator<Item = Arc<Rec>> {

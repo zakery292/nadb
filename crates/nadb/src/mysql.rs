@@ -851,7 +851,9 @@ fn statement_due(sql: &str, session: u64) -> (Option<u64>, bool) {
     let query = matches!(first.as_str(), "SELECT" | "WITH" | "TABLE") || t.starts_with('(');
     let hint = |h: &str| -> Option<u64> {
         let h = h.to_ascii_uppercase();
-        let at = h.find("MAX_EXECUTION_TIME")?;
+        // (The hint's whole name: NO_MAX_EXECUTION_TIME is none of it.)
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let at = h.match_indices("MAX_EXECUTION_TIME").map(|(i, _)| i).find(|&i| !h[..i].ends_with(word) && !h[i + 18..].starts_with(word))?;
         let r = h[at + 18..].trim_start().strip_prefix('(')?;
         let end = r.find(')')?;
         r[..end].trim().parse().ok()
@@ -3658,6 +3660,10 @@ mod tests {
         assert_eq!(statement_due("INSERT /*+ MAX_EXECUTION_TIME(200) */ INTO t SELECT 1", 0), (None, true));
         assert_eq!(statement_due("SELECT * FROM (SELECT /*+ MAX_EXECUTION_TIME(200) */ 1) d", 0), (None, true));
         assert_eq!(statement_due("SELECT /*+ NO_ICP(t) */ 1", 0), (None, false));
+        // (P306: another hint's name that holds it is not it.)
+        assert_eq!(statement_due("SELECT /*+ NO_MAX_EXECUTION_TIME(1) */ SLEEP(0.03)", 0), (None, false));
+        assert_eq!(statement_due("SELECT /*+ MAX_EXECUTION_TIME_X(1) */ 1", 300), (Some(300), false));
+        assert_eq!(statement_due("SELECT /*+ NO_MAX_EXECUTION_TIME(1) MAX_EXECUTION_TIME(5) */ 1", 0), (Some(5), false));
     }
 
     #[test]
