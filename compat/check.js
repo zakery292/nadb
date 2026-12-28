@@ -10,7 +10,7 @@
 const mysql = require('mysql2/promise');
 const { Sequelize, DataTypes, Op } = require('sequelize');
 const { parse, address } = require('./lib/args');
-const { probe } = require('./lib/probe');
+const { probe, coverage } = require('./lib/probe');
 const { makeDatabase } = require('./lib/server');
 
 const usage = `node check.js [HOST:PORT] [options]      (default 127.0.0.1:3306)
@@ -18,10 +18,11 @@ const usage = `node check.js [HOST:PORT] [options]      (default 127.0.0.1:3306)
   --against HOST:PORT  a MySQL to compare with; --user U and MYSQL_PWD for it
   --db NAME            the database to work in, on both (default compat)
   --only drivers|features
+  --coverage           what MySQL's own help names and features.js does not
   --json FILE          write the report; ../ui/compat.json shows it in the console
 
 NADB_USER and NADB_PWD: the account on nadb (default root without a password).`;
-const { words, opt, stop } = parse(process.argv.slice(2), { values: ['db', 'json', 'against', 'user', 'only'], usage });
+const { words, opt, stop } = parse(process.argv.slice(2), { values: ['db', 'json', 'against', 'user', 'only'], flags: ['coverage'], usage });
 if (words.length > 1) stop('One address is enough; MySQL goes after --against.');
 if (opt.only && !['drivers', 'features'].includes(opt.only)) stop('--only takes drivers or features');
 const target = words[0] || '127.0.0.1:3306';
@@ -395,16 +396,24 @@ async function runDrivers() {
 }
 
 function printFeatures(list) {
-  const kinds = refAt ? ['same', 'different', 'refused', 'no mysql'] : ['answered', 'refused'];
+  const kinds = refAt ? ['same', 'different', 'refused', 'never', 'not asked', 'no mysql'] : ['answered', 'refused'];
   const row = (title, of) => console.log(title.padEnd(26) + kinds.map((k) => String(of.filter((f) => f.status === k).length).padStart(11)).join(''));
   console.log(`\n${'MySQL features'.padEnd(26)}${kinds.map((k) => k.padStart(11)).join('')}`);
   for (const g of new Set(list.map((f) => f.group))) row(g, list.filter((f) => f.group === g));
   row('all', list);
   if (!refAt) console.log('Not compared with a MySQL (--against), so "answered" does not say that the answer is right.');
-  for (const f of list) if (!['same', 'answered'].includes(f.status)) console.log(`  ${f.status.padEnd(10)} ${f.id.padEnd(5)} ${f.group}: ${f.name}\n${' '.repeat(19)}${f.sql}\n${' '.repeat(19)}${f.why}`);
+  for (const f of list) if (!['same', 'answered', 'not asked', 'never'].includes(f.status)) console.log(`  ${f.status.padEnd(10)} ${f.id.padEnd(5)} ${f.group}: ${f.name}\n${' '.repeat(19)}${f.sql}\n${' '.repeat(19)}${f.why}`);
 }
 
 (async () => {
+  if (opt.coverage) {
+    if (!refAt) stop('--coverage asks a MySQL: --against');
+    const c = await coverage(refAt);
+    console.log(`${c.topics} names in MySQL's help: ${c.lines} are in features.js`);
+    for (const [why, n] of Object.entries(c.reasons)) console.log(`${String(n).padStart(5)} not: ${why}`);
+    console.log(`${String(c.missing.length).padStart(5)} without a line or a reason${c.missing.length ? ': ' + c.missing.join(', ') : ''}`);
+    process.exit(c.missing.length ? 1 : 0);
+  }
   const results = opt.only === 'features' ? [] : await runDrivers();
   const groups = {};
   for (const r of results) {
@@ -423,7 +432,7 @@ function printFeatures(list) {
     printFeatures(report.features);
     // The console shows `results` by group. A feature is right only next to
     // MySQL's answer, so without one there is nothing to show there.
-    const g = 'MySQL features', measured = report.features.filter((f) => refAt && f.status !== 'no mysql');
+    const g = 'MySQL features', measured = report.features.filter((f) => refAt && !['no mysql', 'not asked', 'never'].includes(f.status));
     if (measured.length) {
       groups[g] = { passed: measured.filter((f) => f.status === 'same').length, total: measured.length };
       for (const f of measured) results.push({ group: g, name: `${f.group}: ${f.name}`, pass: f.status === 'same', why: f.status === 'same' ? '' : `${f.status}: ${f.why}`, ms: f.ms, mysql_agrees: f.status === 'same' });
