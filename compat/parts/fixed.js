@@ -12,7 +12,7 @@ module.exports = [
   list('clock', 'SET timestamp: what NOW() says', ['cl']),
   list('subqueries', 'subqueries that many rows ask', ['sp', 'sd']),
   list('writes', 'UPDATE and DELETE over joins, with their errors', ['ma', 'mb', 'mc']),
-  list('text', 'collations through functions, joins, groups and subqueries', ['tca', 'tcb', 'tcq', 'tcr']),
+  list('text', 'collations through functions, joins, groups and subqueries', ['tca', 'tcb', 'tcq', 'tcr', 'lv', 'lk']),
   list('order', 'constants and user variables in ORDER BY and GROUP BY', ['ov']),
   list('settings', 'what SET, READ ONLY and sql_mode change, and rows counted', ['sta', 'stb', 'stc', 'ste']),
   list('zones', 'SET time_zone: TIMESTAMP columns and functions', ['zna', 'znb']),

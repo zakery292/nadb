@@ -19,6 +19,8 @@ module.exports = {
   next(r) {
     const v = () => r.pick(names), c = () => r.pick(cols), t = () => `'${r.pick(T)}'`, op = () => r.pick(['=', '=', '=', '<', '>', '<>', '<=>', 'LIKE']);
     const e = () => r.pick([v(), v(), v(), `CONCAT(${v()}, ${t()})`, `UPPER(${v()})`, `IFNULL(${v()}, ${t()})`, `CONCAT(${v()}, ${v()})`]);
+    // (An é in a latin1 variable is in fixed-text: MySQL does not find it by a key.)
+    const ascii = (c) => (c === 'l' ? " AND l NOT IN ('é', 'É')" : '');
     const about = (n) => ({ after: [`SELECT ${n}, COLLATION(${n}), CHARSET(${n}), COERCIBILITY(${n})`] });
     const n = v();
     return r.one(
@@ -26,8 +28,8 @@ module.exports = {
       // (A number has one of its own: beside texts it is not as strong as in MySQL, docs/10.)
       () => ({ sql: `SET @n = ${r.pick(['5', '1.5', "x'61'"])}`, ...about('@n') }),
       () => ({ sql: `SELECT id FROM va WHERE ${r.pick(['i', 'id'])} ${r.pick(['=', '<', '>='])} @n ORDER BY id` }),
-      () => ({ sql: `SET ${n} = (SELECT ${c()} FROM va WHERE id = ${1 + r.below(12)})`, ...about(n) }),
-      () => ({ sql: `SELECT ${r.pick([c(), c(), 'd', `CONCAT(${r.pick(['a', 'c', 'u', 'b'])}, 'x')`])} INTO ${n} FROM va WHERE id = ${1 + r.below(12)}`, ...about(n) }),
+      () => { const x = c(); return { sql: `SET ${n} = (SELECT ${x} FROM va WHERE id = ${1 + r.below(12)}${ascii(x)})`, ...about(n) }; },
+      () => { const x = r.pick([c(), c(), 'd', `CONCAT(${r.pick(['a', 'c', 'u', 'b'])}, 'x')`]); return { sql: `SELECT ${x} INTO ${n} FROM va WHERE id = ${1 + r.below(12)}${ascii(x)}`, ...about(n) }; },
       () => ({ sql: `SELECT id FROM va WHERE ${c()} ${op()} ${e()} ORDER BY id` }),
       () => ({ sql: `SELECT id FROM va WHERE ${c()} ${op()} ${v()} ORDER BY id` }),
       () => ({ sql: `SELECT id FROM va WHERE ${r.pick(['i', 'id'])} ${r.pick(['=', '<', '>='])} ${v()} ORDER BY id` }),
