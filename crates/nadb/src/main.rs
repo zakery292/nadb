@@ -117,7 +117,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -127,7 +127,7 @@ fn real_main() {
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
             Some("zones") => &["--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -209,6 +209,9 @@ fn real_main() {
                 eprintln!("{}", said);
                 std::process::abort()
             });
+            if let Some(mb) = get("--cache-mb") {
+                nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
+            }
             server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
@@ -313,6 +316,17 @@ fn durability(given: Option<String>) -> nadb_core::Durability {
         None | Some("default") => nadb_core::Durability::Default,
         Some("instant") => nadb_core::Durability::Instant,
         Some(_) => die("--durability takes default (two data nodes have the write in memory) or instant (a majority has it on disk)"),
+    }
+}
+
+/// The size of the block cache (`--cache-mb`), in bytes: at most three
+/// quarters of what this process may use, as the rest of the node needs
+/// memory too.
+fn cache_bytes(given: &str, memory: Option<usize>) -> Result<u64, String> {
+    let most = memory.map_or(1 << 24, |m| (m as u64 >> 20) / 4 * 3);
+    match given.parse::<u64>() {
+        Ok(mb) if (16..=most).contains(&mb) => Ok(mb << 20),
+        _ => Err(format!("--cache-mb takes 16 to {} here (MiB, at most three quarters of the memory; without it a quarter, up to 4096)", most)),
     }
 }
 
@@ -932,4 +946,17 @@ pub fn simple_request(c: &[Member], line: &str) -> Option<String> {
 pub fn slow_request(c: &[Member], line: &str, wait: Duration) -> Option<String> {
     let l = find_leader(c)?;
     request_wait(&l.client_addr(), line, wait).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_cache_leaves_room_for_the_rest() {
+        let f = |g| super::cache_bytes(g, Some(8 << 30));
+        assert_eq!(f("4096"), Ok(4 << 30));
+        assert_eq!(f("6144"), Ok(6 << 30));
+        for bad in ["6145", "15", "0", "-1", "4G", ""] {
+            assert!(f(bad).unwrap_err().contains("16 to 6144"), "{bad}");
+        }
+    }
 }

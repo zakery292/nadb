@@ -93,6 +93,9 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
 
 ## 4a. Elections and shortages
 
+- `--cache-mb` sets how much memory a data node keeps table blocks in
+  (InnoDB's buffer pool). Without it: a quarter of the machine's or the
+  container's memory, at most 4096. It is no limit for the whole process.
 - The others elect a new Peacekeeper after hearing nothing for
   `--election-ms` (default 300; the real wait is between one and two times
   that). Give every node the same value. Measured on one machine, killing the
