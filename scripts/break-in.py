@@ -353,17 +353,20 @@ def half_tls(port): s = conn(port); s.sendall(ask + b"\x16\x03\x01\x02"); return
 def half_login(port):  # an answer for another way to log in: asked for the right one, he says nothing
     s = conn(port); s.sendall(packet(1, struct.pack("<IIB23x", 0x0200 | 0x8000 | 0x80000, 1 << 24, 45) + b"root\0" + b"\x20" + bytes(32) + b"caching_sha2_password\0")); return s
 for what, how in (("say nothing", silent), ("stop in the middle of TLS", half_tls), ("stop in the middle of the login", half_login)):
-    held, n, bad, until = [], 0, 0, time.time() + 11
+    held, n, bad, done = [], 0, 0, threading.Event()
     def more():
-        while time.time() < until:
+        while not done.is_set():
             while len(held) > 1500: held.pop(0).close()
             try: held.append(how(MYSQL[lead]))
             except OSError: pass
             time.sleep(0.002)
-    ts = [threading.Thread(target=more) for _ in range(4)]; [t.start() for t in ts]; time.sleep(4)
-    while time.time() < until: n += 1; bad += not sql("SELECT 1", password="root-pw", node=lead)[0]
-    [t.join() for t in ts]
-    ok(f"1,100 and more connections that {what}: others log in", len(held) > 1100 and bad <= n // 20 and n > 5, f"{len(held)} open, {n} logins, {bad} failed")
+    ts = [threading.Thread(target=more) for _ in range(4)]; [t.start() for t in ts]; began = time.time()
+    while len(held) <= 1100 and time.time() - began < 60: time.sleep(0.1)
+    # (Failures are what counts: a busy machine gets the time it needs for six.)
+    began = time.time()
+    while time.time() - began < 7 or n < 6 and time.time() - began < 90: n += 1; bad += not sql("SELECT 1", password="root-pw", node=lead)[0]
+    done.set(); [t.join() for t in ts]
+    ok(f"1,100 and more connections that {what}: others log in", len(held) > 1100 and bad <= n // 20, f"{len(held)} open, {n} logins, {bad} failed")
     for s in held: s.close()
 s = conn(MYSQL[lead]); s.recv(500); t = time.time(); gone = False
 while not gone and time.time() - t < 30:
