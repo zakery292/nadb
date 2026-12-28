@@ -40,6 +40,8 @@ mod lateral;
 mod moments;
 #[path = "years.rs"]
 mod years;
+#[path = "behind.rs"]
+mod behind;
 #[path = "about.rs"]
 pub(crate) mod about;
 pub use about::BOUND;
@@ -299,10 +301,26 @@ fn same_item(sources: &Sources, a: &Expr, b: &Expr) -> bool {
     a == b || at(a).is_some_and(|x| at(b) == Some(x))
 }
 
-/// Do two items that differ have the title `n`? (ORDER BY n is refused then.)
-fn titled_twice(sources: &Sources, cols: &[Column], exprs: &[Expr], q: Option<&str>, n: &str) -> bool {
-    let mut of = cols.iter().zip(exprs).filter(|(c, _)| c.name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&c.table, q))).map(|(_, e)| e);
-    of.next().is_some_and(|a| !of.all(|b| same_item(sources, a, b)))
+/// The item with the title `n` (with a table before it: that column), as
+/// MySQL looks for it: the first of several that are one column, or the
+/// first that is no column at all. Some(None): two columns that differ
+/// (ORDER BY n is refused then).
+fn titled(sources: &Sources, cols: &[Column], exprs: &[Expr], q: Option<&str>, n: &str) -> Option<Option<usize>> {
+    let mut found = None;
+    for (i, (c, e)) in cols.iter().zip(exprs).enumerate() {
+        let column = !c.org_name.is_empty();
+        match q {
+            Some(q) if !(column && c.org_name.eq_ignore_ascii_case(n) && called(&c.table, q)) => continue,
+            None if !c.name.eq_ignore_ascii_case(n) => continue,
+            None if !column => return Some(Some(i)),
+            _ => {}
+        }
+        match found {
+            Some(f) if !same_item(sources, &exprs[f], e) => return Some(None),
+            _ => found = found.or(Some(i)),
+        }
+    }
+    found.map(Some)
 }
 
 pub(crate) const OUTER_AGGREGATE: &str = "an aggregate in a subquery over columns of the query around it is not supported yet";
@@ -749,6 +767,12 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
             SelItem::Joined(_) => return Ok(()),
         }
     }
+    // (What an item is titled: its alias, or its column.)
+    let is_titled = |i: usize, n: &str| match (&aliases[i], &items[i]) {
+        (Some(a), _) => a.eq_ignore_ascii_case(n),
+        (None, Expr::Col(_, m)) => m.eq_ignore_ascii_case(n),
+        _ => false,
+    };
     let named = |e: &Expr| -> Option<String> {
         let Expr::Col(q, n) = e else { return None };
         let (si, ci) = locate(&sources, q.as_deref(), n)?;
@@ -761,7 +785,7 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
         match e {
             Expr::Lit(Lit::Num(_)) => true,
             // (ORDER BY reads a select alias before a column: MySQL.)
-            Expr::Col(None, n) if aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))) => true,
+            Expr::Col(None, n) if (0..items.len()).any(|i| is_titled(i, n)) => true,
             _ => items.contains(e),
         }
     };
@@ -813,7 +837,10 @@ fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String>
         .map(|g| match g {
             Expr::Lit(Lit::Num(n)) => n.parse::<usize>().ok().and_then(|i| items.get(i.wrapping_sub(1)).cloned()).unwrap_or_else(|| g.clone()),
             // (A column first, but for one that two tables have: the alias.)
-            Expr::Col(None, n) if sources.iter().filter(|x| x.def.column(n).is_some()).count() != 1 => aliases.iter().position(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))).map_or_else(|| g.clone(), |i| items[i].clone()),
+            Expr::Col(None, n) if sources.iter().filter(|x| x.def.column(n).is_some()).count() != 1 => {
+                // (As `titled`: one that is no column goes first.)
+                (0..items.len()).filter(|&i| is_titled(i, n)).min_by_key(|&i| matches!(items[i], Expr::Col(..)))
+            }.map_or_else(|| g.clone(), |i| items[i].clone()),
             _ => g.clone(),
         })
         .collect();
@@ -5946,7 +5973,10 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
 }
 
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
-    full_group_by(sel, cat, s)?;
+    // (A name that will not do is told of before what is not grouped.)
+    let renamed = behind::select(sel, cat, s).map_err(|e| behind::told_first(sel, false, cat, s).unwrap_or(e))?;
+    let sel = renamed.as_ref().unwrap_or(sel);
+    full_group_by(sel, cat, s).map_err(|e| behind::told_first(sel, true, cat, s).unwrap_or(e))?;
     // Session settings read the connection's values (review of dee7926:
     // @@autocommit was always 1).
     let owned;
@@ -6108,21 +6138,23 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let (mut unknown, mut twice) = (None, None);
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
-            let mut titled = (0..cols.len()).filter(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&cols[i].table, q)));
-            let found = titled.next();
-            if found.is_some_and(|i| !titled.all(|j| same_item(&sources, &exprs[i], &exprs[j]))) {
+            let found = titled(&sources, &cols, &exprs, q, n);
+            if found == Some(None) {
                 twice = twice.take().or(Some(format!("Column '{}' in having clause is ambiguous", told(q, n))));
             }
+            let found = found.flatten();
             // (A column selected under another name.)
             let found = found.or_else(|| locate(&sources, q, n).and_then(|_| exprs.iter().position(|e| same_item(&sources, e, &Expr::Col(q.map(str::to_string), n.to_string())))));
             if found.is_none() && !n.starts_with('@') {
                 unknown = unknown.take().or(Some(unknown_column(q, n, "having clause")));
             }
-            found.map(|i| exprs[i].clone())
+            // (With its table it is the column itself.)
+            found.filter(|_| q.is_none()).map(|i| exprs[i].clone())
         })
     });
+    let having = having.map(|h| if grouped { behind::whole(&h, &sources) } else { h });
     if let Some(e) = twice.or(unknown.filter(|_| !grouped)) {
-        return Err(e);
+        return Err(behind::told_first(sel, false, cat, s).unwrap_or(e));
     }
     if sel.having.as_ref().is_some_and(|h| outer_aggregate(h, &sources, cat, s)) {
         return Err(OUTER_AGGREGATE.into());
@@ -6163,15 +6195,15 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             Expr::Col(q, n) => match locate(&sources, q.as_deref(), n) {
                 Some((si, c)) => {
                     need[si][c] = true;
-                    if aliases && std::ptr::eq(x, e) && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                    if aliases && std::ptr::eq(x, e) && titled(&sources, &cols, &exprs, q.as_deref(), n) == Some(None) {
                         bad = bad.or(Some((q, n, true)));
                     }
-                    if q.is_none() && bad.is_none() && ambiguous(&sources, None, n) && !(aliases && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
+                    if q.is_none() && bad.is_none() && ambiguous(&sources, None, n) && !(aliases && (std::ptr::eq(x, e) || clause == "having clause") && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
                         bad = Some((q, n, true));
                     }
                 }
                 None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {
-                    if !sources.is_empty() && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                    if !sources.is_empty() && titled(&sources, &cols, &exprs, q.as_deref(), n) == Some(None) {
                         bad = bad.or(Some((q, n, true)));
                     }
                 }
@@ -6208,7 +6240,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let alias_of = |e: &Expr| -> Option<usize> {
         match e {
             Expr::Lit(Lit::Num(n)) => n.parse::<usize>().ok().filter(|&i| i >= 1 && i <= exprs.len()).map(|i| i - 1),
-            Expr::Col(None, n) => cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).filter(|&i| !matches!(&exprs[i], Expr::Col(None, m) if m.eq_ignore_ascii_case(n)) || locate(&sources, None, n).is_none()),
+            Expr::Col(None, n) => titled(&sources, &cols, &exprs, None, n).flatten().filter(|&i| !matches!(&exprs[i], Expr::Col(None, m) if m.eq_ignore_ascii_case(n)) || locate(&sources, None, n).is_none()),
             _ => None,
         }
     };
@@ -6222,7 +6254,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             // name (P186 sent back: it was 1054).
             let inside;
             let e = if alias_of(e).is_none() {
-                inside = map_cols(e, &mut |q, n| if q.is_none() && locate(&sources, None, n).is_none() { cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)).map(|i| exprs[i].clone()) } else { None });
+                inside = map_cols(e, &mut |q, n| if q.is_none() && locate(&sources, None, n).is_none() { titled(&sources, &cols, &exprs, None, n).flatten().map(|i| exprs[i].clone()) } else { None });
                 &inside
             } else {
                 e
@@ -9010,7 +9042,6 @@ mod tests {
         for sql in [
             "SELECT g, id, MAX(v) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v) FROM x GROUP BY g ORDER BY id, g",
-            "SELECT g, MAX(v) FROM x GROUP BY g HAVING id < 5 ORDER BY g",
             "SELECT g, MAX(v), COUNT(*) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v), MIN(id) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v+1) FROM x GROUP BY g ORDER BY g",
@@ -9546,6 +9577,28 @@ mod tests {
         assert_eq!(q(&db, sql), vec![vec!["Ann", "p1", "Ann"], vec!["Ann", "p2", "Ann"], vec!["Bob", "NULL", "NULL"], vec!["Cy", "NULL", "NULL"], vec!["Di", "NULL", "NULL"]]);
         assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN (posts p JOIN users w ON w.id = p.user_id) ON p.user_id = u.id WHERE w.id IS NULL ORDER BY u.id"), vec![vec!["Cy"], vec!["Di"]]);
         assert_eq!(q(&db, "SELECT u.name, p.title FROM users u JOIN (posts p LEFT JOIN users w ON w.id = 99) ON p.user_id = u.id ORDER BY p.id"), vec![vec!["Ann", "p1"], vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    /// (Measured on MySQL 8.0.45; more of them in compat/fixed/order.sql.)
+    #[test]
+    fn names_of_titles_and_columns() {
+        let db = setup();
+        run(&db, "CREATE TABLE ua (id INT PRIMARY KEY, v INT, n INT)").unwrap();
+        run(&db, "CREATE TABLE ub (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO ua VALUES (3,30,1),(4,40,2)").unwrap();
+        run(&db, "INSERT INTO ub VALUES (1,1),(2,2),(3,3),(4,0)").unwrap();
+        let r = |sql: &str| q(&db, sql).iter().map(|r| r.join(",")).collect::<Vec<_>>().join(" ");
+        let both = "ua RIGHT JOIN ub USING (id)";
+        assert_eq!(r(&format!("SELECT ua.id a, ub.v FROM {} ORDER BY id DESC, ub.v", both)), "4,0 3,3 NULL,1 NULL,2");
+        assert_eq!(r(&format!("SELECT ub.id a, ub.v FROM {} ORDER BY id DESC, ub.v", both)), "4,0 3,3 2,2 1,1");
+        assert_eq!(r(&format!("SELECT ua.id a FROM {} HAVING id > 1 ORDER BY id", both)), "3 4");
+        for (sql, clause) in [("ORDER BY id", "order clause"), ("GROUP BY id", "group statement"), ("HAVING id > 1", "having clause")] {
+            assert_eq!(q_err(&db, &format!("SELECT ua.id a, ub.id b FROM {} {}", both, sql)), format!("Column 'id' in {} is ambiguous", clause));
+        }
+        assert_eq!(q_err(&db, "SELECT v, MAX(n) FROM ua GROUP BY v HAVING id < 5"), "Unknown column 'id' in 'having clause'");
+        assert_eq!(r("SELECT v, -n v FROM ua ORDER BY v"), "40,-2 30,-1");
+        assert_eq!(r("SELECT COUNT(*) id FROM ua GROUP BY id HAVING id > 3"), "1");
+        assert_eq!(r("SELECT -id id, COUNT(*) FROM ua GROUP BY -id HAVING id > -4"), "-3,1");
     }
 
     #[test]
