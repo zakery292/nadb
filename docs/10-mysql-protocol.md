@@ -658,6 +658,10 @@ Measured against MySQL 8.0.45 with 60,000 random statements (`compat`, part
 - After a CREATE TEMPORARY TABLE ... SELECT or LIKE, or an ALTER of a temporary
   table, values go into statements over it as they are sent.
 - A user variable that holds a whole DOUBLE counts as an integer.
+- A Buffer (sent as a BLOB) is a text of the connection, but bytes as the value of a
+  variable: `SET @v = ?`, `SELECT ? INTO @v`, also as the first of `COALESCE`. MySQL
+  keeps the bytes in `@v := ?` and through `UPPER`, `LEFT` and `NULLIF` too; here
+  the variable is a text then.
 
 ### Named time zones
 

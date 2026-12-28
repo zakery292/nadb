@@ -251,7 +251,7 @@ pub fn tagged(lit: String, collation: &str) -> String {
 /// `now` as the value of a variable that was `was`: NULL leaves it the
 /// collation it had.
 pub fn after(was: Option<&String>, now: String) -> String {
-    match was.and_then(|w| parts(w).1) {
+    match was.and_then(|w| if w.starts_with("0x") { Some("binary") } else { parts(w).1 }) {
         Some(c) if now == "NULL" => tagged(now, c),
         _ => now,
     }

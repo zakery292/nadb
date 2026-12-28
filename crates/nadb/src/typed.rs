@@ -43,6 +43,7 @@ pub fn sent_variable(lit: &str) -> Sent {
     let l = lit.trim_start_matches(['(', '-']);
     match l.as_bytes().first() {
         _ if lit.eq_ignore_ascii_case("NULL") => Sent::Null,
+        _ if lit.starts_with("0x") => Sent::Bytes,
         Some(b'0'..=b'9' | b'.') if l.contains(['e', 'E']) => Sent::Double,
         Some(b'0'..=b'9' | b'.') if l.contains('.') => Sent::Dec,
         Some(b'0'..=b'9') => Sent::Int,

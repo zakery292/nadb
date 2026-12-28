@@ -22,6 +22,9 @@ module.exports = {
     const day = () => (p.push(`2024-0${1 + r.below(9)}-1${r.below(9)}`), '?');
     const time = () => (p.push(`2024-0${1 + r.below(9)}-1${r.below(9)}${r.pick(['', ' 05:30:00'])}`), '?');
     const clock = () => (p.push(r.pick(['10:20:30.5', '08:45:59', '10:20', '7', '102030', '2024-05-11 08:07:06', '2024-05-11 08:07:06.25', 'x'])), '?');
+    // (mysql2 sends a Buffer as a BLOB: a text of the connection, but bytes as the value of a variable.)
+    const buffer = (more = []) => (p.push(Buffer.from(r.pick(['61', '41', '6100', '6364', '37', 'c3a9', '', '78', ...more]), 'hex')), '?');
+    const bytes = () => buffer(['ff01']);
     const op = () => r.pick(['+', '-', '*', '/', '%']);
     const cmp = () => r.pick(['=', '<', '>=', '<>']);
     const test = () => r.one(
@@ -36,9 +39,19 @@ module.exports = {
       () => `COALESCE(s, ${any()})`, () => `COALESCE(d, ${any()})`, () => `IF(g = ${whole()}, ${any()}, s)`, () => `IF(g = 1, ${any()}, i)`, () => `CASE g WHEN 0 THEN ${any()} ELSE m END`, () => `CASE WHEN g < 2 THEN ${any()} END`, () => `NULLIF(${any()}, 'a')`,
       () => `${r.pick(['UPPER', 'LENGTH', 'QUOTE', 'REVERSE', 'MD5', 'JSON_ARRAY', 'HEX', ''])}(${any()})`, () => `UPPER((SELECT ${any()}))`,
       () => `CONCAT_WS('-', s, ${any()}, ${any()})`, () => `REPLACE(${any()}, '7', s)`, () => `${any()} LIKE CONCAT('%', ${any()})`, () => `UPPER(IF(g = 0, ${any()}, ${any()}))`, () => `ELT(g, ${any()}, s)`, () => `CAST(${any()} AS CHAR)`);
-    const k = r.below(10);
+    const k = r.below(11);
     let sql, after;
-    if (k < 4) sql = `SELECT id, ${value()} v FROM pa WHERE ${test()} ORDER BY id`;
+    if (k === 10) {
+      sql = r.one(
+        () => `SET @v = ${bytes()}`, () => `SET @w = 1, @v = (${r.pick(['', 'SELECT '])}${bytes()})`, () => `SET @v = COALESCE(${buffer()}, 'b')`, () => `SET @v = CONCAT(${buffer()}, 'x')`, () => `SET @v = ${text()}`,
+        () => `SELECT ${bytes()} INTO @v`, () => `SELECT id, ${bytes()} INTO @w, @v FROM pa WHERE id = ${whole()}`, () => `SELECT s INTO @v FROM pa WHERE s = ${buffer()} ORDER BY id LIMIT 1`,
+        () => `SELECT id FROM pa WHERE s ${r.pick(['=', '<', '>=', '<>', 'LIKE'])} ${buffer()} ORDER BY id`, () => `SELECT id FROM pa WHERE s IN (${buffer()}, ${buffer()}, 'b') ORDER BY id`,
+        () => `SELECT pa.id, pb.k FROM pa JOIN pb ON pa.g = pb.n AND pb.s ${r.pick(['=', '<>'])} ${buffer()} ORDER BY pa.id, pb.k`, () => `SELECT ${buffer()} = 'A', 'a' LIKE ${buffer()}, ${buffer()} IN ('A', 'cd'), HEX(${buffer()})`,
+        () => `UPDATE pa SET s = ${buffer()} WHERE id = ${whole()}`);
+      after = ["SELECT HEX(@v), COLLATION(@v), @v = 'A', @v LIKE 'A', @v IN ('A', 'cd'), 'a' < @v, LENGTH(@v)", 'SELECT id FROM pa WHERE s = @v ORDER BY id', "SELECT id FROM pa WHERE s IN (@v, 'b') ORDER BY id", 'SELECT id FROM pa WHERE s LIKE @v ORDER BY id',
+        'SELECT pa.id, pb.k FROM pa JOIN pb ON pa.g = pb.n AND pb.s = @v ORDER BY pa.id, pb.k', 'SELECT id, HEX(s) FROM pa ORDER BY id'];
+    }
+    else if (k < 4) sql = `SELECT id, ${value()} v FROM pa WHERE ${test()} ORDER BY id`;
     else if (k < 5) sql = `SELECT id FROM pa WHERE ${test()} AND ${test()} ORDER BY id DESC LIMIT ${whole()}`;
     else if (k < 6) sql = `SELECT g, COUNT(*) c, SUM(m ${r.pick(['+', '*'])} ${part()}) v FROM pa WHERE ${test()} GROUP BY g HAVING COUNT(*) > ${whole()} ORDER BY g`;
     else if (k < 7) sql = `SELECT q.id, q.v + ${part()} w FROM (SELECT id, m * ${part()} v FROM pa WHERE ${test()}) q ORDER BY q.id`;

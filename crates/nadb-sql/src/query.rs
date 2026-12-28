@@ -3239,6 +3239,8 @@ impl Test {
             e if crate::binfn::is_hex(e) => None,
             Expr::Lit(l) => Some(lit_value(l)),
             Expr::Unary("-", x) if matches!(**x, Expr::Lit(_)) => eval(e, &|_, _| None, ctx).ok(),
+            // (Also a NULL makes the others compare as bytes.)
+            Expr::Cast { ty, .. } if ty == "binary" => None,
             // (Worked out once for the statement.)
             e => fixed(e, &sources[si].def.columns[c].kind, sources, ctx),
         };

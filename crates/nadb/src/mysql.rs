@@ -773,6 +773,9 @@ pub enum Place {
     Item,
     /// The count of a LIMIT: a number also when bound as a text.
     Limit,
+    /// The value that SET or SELECT ... INTO gives a user variable: a Buffer
+    /// stays bytes there.
+    Kept,
 }
 
 /// Is token `i` the number of rows of NTILE, LAG, LEAD or NTH_VALUE?
@@ -794,6 +797,68 @@ fn counts_rows(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
     false
 }
 
+/// Is token `i` all that a user variable is set to: SET @v = ?, SELECT ? INTO
+/// @v, also within brackets, (SELECT ?) and COALESCE(?, ...)?
+fn sets_variable(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
+    use nadb_sql::lexer::Tok;
+    let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
+    let word = |i: usize, of: &[&str]| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
+    let variable = |i: usize| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.starts_with('@') && !w.starts_with("@@"));
+    let (mut a, mut b) = (i, i + 1);
+    loop {
+        if a > 1 && word(a - 1, &["SELECT"]) && sym(a - 2, "(") && sym(b, ")") {
+            (a, b) = (a - 2, b + 1);
+        } else if a > 1 && sym(a - 1, "(") && word(a - 2, &["COALESCE", "IFNULL"]) && sym(b, ",") {
+            let mut depth = 1;
+            while depth > 0 {
+                depth += i32::from(sym(b, "(")) - i32::from(sym(b, ")"));
+                b += 1;
+                if b >= toks.len() {
+                    return false;
+                }
+            }
+            a -= 2;
+        } else if a > 1 && sym(a - 1, "(") && (word(a - 2, &["SELECT"]) || !matches!(toks[a - 2].tok, Tok::Word(_))) && sym(b, ")") {
+            (a, b) = (a - 1, b + 1);
+        } else {
+            break;
+        }
+    }
+    if a == 0 || toks[..a].iter().fold(0, |d, t| d + i32::from(t.tok == Tok::Sym("(")) - i32::from(t.tok == Tok::Sym(")"))) != 0 {
+        return false;
+    }
+    let ends = b >= toks.len() || matches!(toks[b].tok, Tok::End | Tok::Sym("," | ";"));
+    if word(0, &["SET"]) {
+        return ends && a > 2 && (sym(a - 1, "=") || sym(a - 1, ":=")) && variable(a - 2) && (a == 3 || sym(a - 3, ","));
+    }
+    let into = |r: std::ops::Range<usize>| r.into_iter().any(|k| word(k, &["INTO"]) && variable(k + 1));
+    word(0, &["SELECT"]) && (a == 1 || sym(a - 1, ",") && !(1..a).any(|k| word(k, &["FROM", "INTO"]))) && (ends || word(b, &["INTO", "FROM", "AS"])) && into(b..toks.len())
+}
+
+/// The literals for the `places` of a statement, a Buffer as the bytes it is
+/// where a user variable keeps it (elsewhere it is a text, as in MySQL).
+fn kept(places: &[Place], sent: &[nadb_sql::query::params::Sent], mut lits: Vec<String>) -> Vec<String> {
+    use nadb_sql::lexer::Tok;
+    for (i, l) in lits.iter_mut().enumerate() {
+        if places.get(i) == Some(&Place::Kept) && sent[i] == nadb_sql::query::params::Sent::Bytes {
+            if let Some(Tok::Str(t)) = nadb_sql::lexer::tokenize(l).ok().and_then(|t| t.into_iter().next()).map(|t| t.tok) {
+                *l = format!("X'{}'", crate::server::hex(t.as_bytes()));
+            }
+        }
+    }
+    lits
+}
+
+/// The literal of a user variable as a parameter: bytes (0x61) as a Buffer
+/// arrives, as a text if they are one.
+fn as_sent(lit: &str) -> String {
+    let byte = |i: usize| lit.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+    match lit.starts_with("0x").then(|| (2..lit.len()).step_by(2).map(byte).collect::<Option<Vec<u8>>>()).flatten() {
+        Some(b) => quote(&b),
+        None => lit.to_string(),
+    }
+}
+
 /// The place of the token `i`.
 fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
     use nadb_sql::lexer::Tok;
@@ -805,6 +870,9 @@ fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
     // ROWS ? PRECEDING, NTILE(?), LAG(x, ?): a number too.
     if toks.get(i + 1).is_some_and(|t| word(&t.tok, &["PRECEDING", "FOLLOWING"])) || counts_rows(toks, i) {
         return Place::Limit;
+    }
+    if sets_variable(toks, i) {
+        return Place::Kept;
     }
     let ends = toks.get(b).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ")" | ";")) || word(&t.tok, &["ASC", "DESC", "LIMIT", "HAVING", "WITH", "ORDER", "SEPARATOR", "FOR", "OFFSET", "UNION"]));
     if a == 0 || !ends || !(toks[a - 1].tok == Tok::Sym(",") || word(&toks[a - 1].tok, &["BY", "LIMIT", "OFFSET"])) {
@@ -840,7 +908,7 @@ fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
         Place::Item => "NULL",
         // ('5' bound as a text, (5) out of a variable.)
         Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| lit.strip_prefix('(').and_then(|l| l.strip_suffix(')'))).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
-        Place::Plain => lit,
+        Place::Plain | Place::Kept => lit,
     })
 }
 
@@ -1827,7 +1895,7 @@ impl Conn {
                 }
                 let text = match t.next() {
                     Some(Tok::Str(s)) => s.clone(),
-                    v => match nadb_sql::lexer::tokenize(&var(v)?).ok().and_then(|l| l.into_iter().find(|t| !matches!(t.tok, Tok::Sym(_)))).map(|t| t.tok) {
+                    v => match nadb_sql::lexer::tokenize(&as_sent(&var(v)?)).ok().and_then(|l| l.into_iter().find(|t| !matches!(t.tok, Tok::Sym(_)))).map(|t| t.tok) {
                         Some(Tok::Str(s) | Tok::Num(s) | Tok::Word(s)) => s,
                         _ => return Err(syntax()),
                     },
@@ -1890,7 +1958,8 @@ impl Conn {
                 let places = places(text, &at);
                 if !at.is_empty() {
                     let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
-                    vals = typed.literals(text, &at, &places, &self.db, &self.temps, &sent, vals);
+                    let lits = vals.iter().map(|v| as_sent(v)).collect();
+                    vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits));
                 }
                 Ok(Some(Some(bind(text, &at, &places, &vals))))
             }
@@ -2718,7 +2787,7 @@ impl Conn {
                                 match lits {
                                     Ok(l) => {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
-                                        let l = if n == 0 { l } else { st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l) };
+                                        let l = if n == 0 { l } else { kept(&st.places, &sent, st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l)) };
                                         let sql = bind(&st.sql, &st.at, &st.places, &l);
                                         self.query(&sql, Some(()));
                                     }
@@ -3835,8 +3904,21 @@ mod tests {
 
     #[test]
     fn a_variable_keeps_its_collation() {
+        // The value of a user variable: a Buffer is bytes there (P415).
+        for (q, want) in [("SET @v = ?", true), ("SET @a = 1, @v := (?)", true), ("SET @v = (SELECT ?)", true), ("SET @v = COALESCE(?, f(1), 'b')", true), ("SELECT ? INTO @v", true), ("SELECT (?) INTO @v", true), ("SELECT s, ? AS x INTO @a, @v FROM t", true),
+            ("SET @v = ? + 1", false), ("SET @v = CONCAT(?, 'x')", false), ("SET @v = @w = ?", false), ("SET @v = COALESCE('a', ?)", false), ("SET NAMES ?", false), ("SELECT ?", false), ("SELECT @v = ?", false), ("SELECT s INTO @v FROM t WHERE s = ?", false), ("SELECT s INTO @v FROM t WHERE i = 1 AND f(i, ?)", false), ("INSERT INTO t VALUES (?)", false)] {
+            assert_eq!(places(q, &placeholders(q)) == [Place::Kept], want, "{}", q);
+        }
+        let a = J::Str("a".into());
+        assert_eq!((literal(Some(&a), "varbinary(9)"), literal(Some(&a), "blob"), literal(Some(&a), "varchar(9)")), ("0x61".into(), "0x61".into(), "'a'".into()));
+        use nadb_sql::query::params::Sent;
+        assert_eq!(kept(&[Place::Kept, Place::Kept, Place::Plain], &[Sent::Bytes, Sent::Text, Sent::Bytes], vec!["'a\\0'".into(), "'a'".into(), "'a'".into()]), ["X'6100'", "'a'", "'a'"]);
+        assert_eq!((as_sent("0x6100"), as_sent("0xff"), as_sent("(1)"), as_sent("0x")), ("'a\\0'".into(), "X'ff'".into(), "(1)".into(), "''".into()));
         let vars = HashMap::from([("@x".to_string(), "'a'".to_string()), ("@n".to_string(), "(1)".to_string())]);
         assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(CAST((1) AS BINARY)) b, (1) + 1 c");
+        let null = HashMap::from([("@b".to_string(), crate::uservars::after(Some(&"0x61".to_string()), "NULL".into()))]);
+        assert_eq!(put_vars("SELECT s IN (@b, 'b')", &null).unwrap(), "SELECT s IN (CAST(NULL AS BINARY), 'b')");
+        assert_eq!(put_vars("SELECT @b", &HashMap::from([("@b".to_string(), "0x".to_string())])).unwrap(), "SELECT CAST('' AS BINARY) AS `@b`");
         assert_eq!(put_vars("SELECT COLLATION(@none)", &vars).unwrap(), "SELECT COLLATION(CAST(NULL AS BINARY))");
         let vars = HashMap::from([("@b".to_string(), crate::uservars::tagged("'a'".into(), "utf8mb4_bin"))]);
         assert_eq!(put_vars("SELECT 'A' = @b", &vars).unwrap(), "SELECT 'A' = CAST('a' AS nadb variable utf8mb4_bin)");
@@ -4044,6 +4126,8 @@ fn literal(v: Option<&J>, kind: &str) -> String {
         Some(J::Num(n)) if (kind.starts_with("double") || kind.starts_with("float")) && !n.contains(['e', 'E']) => format!("({}e0)", n),
         Some(J::Num(n)) => format!("({})", n),
         Some(J::Str(n)) if kind.starts_with("decimal") => format!("({})", n),
+        // (Bytes also where they are a text.)
+        Some(J::Str(t)) if ["binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"].iter().any(|b| kind.split(['(', ' ']).next() == Some(b)) => format!("0x{}", crate::server::hex(t.as_bytes())),
         Some(v @ J::Obj(_)) => format!("0x{}", v.get("hex").and_then(|h| h.str()).unwrap_or("")),
         Some(v) => quote(&text_bytes(v).unwrap_or_default()),
     }
@@ -4086,10 +4170,13 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                 let value = match place(&toks, i) {
                     Place::Item => "NULL".into(),
                     // (Its own collation: not that of a constant.)
+                    // (NULL since it was bytes.)
+                    _ if coll == Some("binary") => format!("CAST({} AS BINARY)", v),
                     _ if coll.is_some() => format!("CAST({} AS {}{})", v, nadb_sql::query::VARIABLE, coll.unwrap_or_default()),
                     _ if about => format!("CAST({} AS {})", v, if v.starts_with('\'') { "CHAR" } else { "BINARY" }),
                     // (Bytes, not the number that 0x41 is in a sum.)
-                    _ if v.len() > 2 && v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
+                    _ if v == "0x" => "CAST('' AS BINARY)".into(),
+                    _ if v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
                     _ => v.to_string(),
                 };
                 out.push_str(&if titles && !(item && last) { nadb_sql::query::variable_titled(&sql[t.start..t.end], &value) } else { value });

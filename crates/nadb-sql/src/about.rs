@@ -744,6 +744,8 @@ mod tests {
         for (e, want) in [
             (format!("'A' = {}", x), "1"), (format!("'A' = {}", y), "0"), (format!("{} = {}", x, y), "1"), (format!("COLLATION(CONCAT({}, 'b'))", y), "utf8mb4_bin"), (format!("COERCIBILITY({})", y), "2"),
             (format!("(SELECT COUNT(*) FROM v WHERE u = {})", u), "2"), (format!("(SELECT COUNT(*) FROM v WHERE u = {})", y), "1"), (format!("(SELECT COUNT(*) FROM v WHERE c = {})", x), "2"),
+            // (Bytes in the list, also a NULL that was bytes: all of it byte by byte.)
+            ("(SELECT COUNT(*) FROM v WHERE c IN (CAST('x' AS BINARY), 'a'))".into(), "1"), ("(SELECT COUNT(*) FROM v WHERE c IN (CAST(NULL AS BINARY), 'a'))".into(), "1"), ("(SELECT COUNT(*) FROM v WHERE c IN (NULL, 'a'))".into(), "2"),
             (format!("(SELECT COUNT(*) FROM v WHERE d >= {})", var("2026-01-03", "latin1_swedish_ci")), "1"),
         ] {
             assert_eq!(d.q(&format!("SELECT {} q", e)), want, "{}", e);
