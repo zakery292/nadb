@@ -195,7 +195,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
 | ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
 | ⬜ P6 | Transaction reads on several threads |
-| ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range over a quarter of an index reads the table (08) |
+| ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a sixteenth of it, more with large rows) reads the table; rows found by an index are looked up in key order, many at a time, on several threads (08) |
 
 ## Later, not planned
 

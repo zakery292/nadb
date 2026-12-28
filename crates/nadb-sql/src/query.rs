@@ -2596,15 +2596,25 @@ fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound:
     plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
 }
 
-/// An index of fewer entries is read either way in no time.
-const WIDE_FROM: u64 = 20_000;
+/// An index of fewer bytes is read either way in no time (some 20,000
+/// entries on disk, 4,000 in memory).
+const WIDE_FROM: u64 = 300_000;
 
+/// Does the plan read so much of an index that the table is read sooner?
 fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
-    let start = prefix(t.id, ix.id);
-    let Some(all) = rd.about(&start, &prefix_end(&start)).filter(|&n| n >= WIDE_FROM) else { return false };
+    let all = |id| {
+        let start = prefix(t.id, id);
+        rd.about(&start, &prefix_end(&start))
+    };
+    let Some(index) = all(ix.id).filter(|&n| n >= WIDE_FROM) else { return false };
     let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
-    read * 4 > all
+    // Measured: a row by the index costs as much as some 20 on the way
+    // through the table, at 100 bytes a row as at 1,000 (MySQL turns at 10
+    // to 15 %, its scan has one thread). Larger ones, more than 100 times
+    // their index entry, take their time to read.
+    let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
+    read * (16 / large).max(2) > index
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3045,12 +3055,16 @@ impl<'a> Pick<'a> {
 
 /// Entries per page of a scan.
 const PAGE: usize = 1000;
+/// And of a long read of an index: the more rows are looked up in one go,
+/// the nearer they are to each other.
+const WIDEST: usize = 32_000;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
 fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
+    let mut ahead = size / 4;
     if lo >= hi {
         return Ok(());
     }
@@ -3058,7 +3072,7 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
     // hours may be below `lo` by its bytes, and rows were left out.)
     loop {
         let (page, more) = rd.scan_page(&lo, &hi, size, back);
-        if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
+        if !visit_page(t, plan.index, &page, pick, rd, &mut ahead, f)? || !more {
             return Ok(());
         }
         let Some((last, _)) = page.last().cloned() else { return Ok(()) };
@@ -3073,31 +3087,59 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
-fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
-    for (k, v) in page {
-        let go = match index {
-            None => match pick.row(v, t.columns.len())? {
+/// `ahead`: how many rows of an index to look up in one go, more each time
+/// (0 at the start of a read): few are for nothing when `f` stops early.
+fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, ahead: &mut usize, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
+    let Some(i) = index else {
+        for (k, v) in page {
+            let go = match pick.row(v, t.columns.len())? {
                 Some(vals) => f(&k[6..], vals)?,
                 None => {
                     rd.refused(k);
                     true
                 }
-            },
-            Some(i) => {
-                let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
-                let key = row_key(t, &pk);
-                let Some(bytes) = rd.get(&key) else { continue };
-                match pick.row(&bytes, t.columns.len())? {
-                    Some(vals) => f(&pk, vals)?,
-                    None => {
-                        rd.refused(&key);
-                        true
-                    }
-                }
+            };
+            if !go {
+                return Ok(false);
             }
-        };
-        if !go {
-            return Ok(false);
+        }
+        return Ok(true);
+    };
+    let mut left = page;
+    while !left.is_empty() {
+        *ahead = (*ahead * 4).clamp(16, WIDEST);
+        let (now, rest) = left.split_at(left.len().min(*ahead));
+        left = rest;
+        let mut keys = Vec::with_capacity(now.len());
+        for (k, v) in now {
+            let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
+            keys.push((row_key(t, &pk), pk));
+        }
+        // Looked up in the order of the rows, where one is near the last,
+        // and given in the order of the index.
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
+        let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
+        let mut found: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
+        if let Some(rows) = rd.get_sorted(&sorted) {
+            for (n, row) in order.into_iter().zip(rows) {
+                found[n] = row;
+            }
+        } else {
+            *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+        }
+        for ((key, pk), row) in keys.iter().zip(found) {
+            let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };
+            let go = match pick.row(&bytes, t.columns.len())? {
+                Some(vals) => f(pk, vals)?,
+                None => {
+                    rd.refused(key);
+                    true
+                }
+            };
+            if !go {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -3109,11 +3151,12 @@ fn scan_rows(t: &TableDef, plan: Option<&Plan>, pick: &Pick, rd: &dyn Reader, f:
         Some(p) => (p.index, merge_ranges(&p.ranges)),
         None => (None, vec![(prefix(t.id, 0), prefix(t.id, 1))]),
     };
+    let mut ahead = 0;
     for (start, end) in &ranges {
         let mut from = start.clone();
         loop {
-            let (page, more) = rd.scan_page(&from, end, PAGE, false);
-            if !visit_page(t, index, &page, pick, rd, f)? {
+            let (page, more) = rd.scan_page(&from, end, PAGE.max(ahead * 4).min(WIDEST), false);
+            if !visit_page(t, index, &page, pick, rd, &mut ahead, f)? {
                 return Ok(());
             }
             match page.last() {
@@ -4897,6 +4940,9 @@ impl Reader for Derived<'_> {
     }
     fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
         !derived_key(s) && self.base.parallel(s, e, work)
+    }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        if keys.iter().any(|k| derived_key(k)) { None } else { self.base.get_sorted(keys) }
     }
     fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
         if derived_key(s) { None } else { self.base.about(s, e) }

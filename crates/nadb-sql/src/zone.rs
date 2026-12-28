@@ -623,6 +623,20 @@ impl Reader for Local<'_> {
             work(&mut |f| rows(&mut |at, k, v| moved.show(k, v, &mut |k, v| f(at, k, v))))
         })
     }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        let at: Vec<Vec<u8>> = keys.iter().map(|k| self.of.bound(k)).collect();
+        // (A key can hold times, whose order here is not the one there.)
+        if !at.is_sorted() {
+            return None;
+        }
+        let mut found = self.rd.get_sorted(&at.iter().map(|k| &k[..]).collect::<Vec<_>>())?;
+        for (k, v) in keys.iter().zip(&mut found) {
+            if let (Some(t), Some(Some(v))) = (self.of.table(k), v) {
+                self.of.value(t, k, v, self.of.east);
+            }
+        }
+        Some(found)
+    }
     fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         match self.of.table(start) {
             None => self.rd.about(start, end),

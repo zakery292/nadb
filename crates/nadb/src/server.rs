@@ -3012,6 +3012,9 @@ impl Reader for ViewReader {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         self.0.parallel(start, end, work)
     }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        Some(self.0.get_sorted(keys, 16 * nadb_sql::catalog::PAGE_BYTES))
+    }
     fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
         Some(self.0.about(start, end))
     }
@@ -4103,6 +4106,10 @@ impl Reader for TxReader<'_> {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         // (Staged writes and the record of reads are one thread's.)
         self.batch.is_empty() && self.log.is_none() && self.base.parallel(start, end, work)
+    }
+
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        if self.batch.is_empty() && self.log.is_none() && !keys.iter().any(|k| is_counter(k)) { self.base.get_sorted(keys) } else { None }
     }
 
     fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
