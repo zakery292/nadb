@@ -632,7 +632,10 @@ impl Catalog {
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<TableDef>> {
-        self.temporary.get(name).or_else(|| self.tables.get(name))
+        match name.strip_prefix(crate::temporary::HIDDEN) {
+            Some(n) if !self.temporary.is_empty() => self.tables.get(n),
+            _ => self.temporary.get(name).or_else(|| self.tables.get(name)),
+        }
     }
 
     /// Every table, temporary ones too.

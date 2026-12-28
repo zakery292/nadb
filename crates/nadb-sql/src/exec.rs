@@ -312,6 +312,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
 fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let out = match stmt {
+        Stmt::EndTemporary { .. } => unreachable!("answered above"),
         Stmt::AlterTable(a) => {
             return match a.actions.as_slice() {
                 [ast::AlterAction::RenameTable(to)] => crate::ddl::rename(&[(a.name.clone(), to.clone())], cat, s),

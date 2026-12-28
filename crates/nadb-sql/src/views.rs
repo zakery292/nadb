@@ -166,11 +166,21 @@ impl View {
     fn query(&self, cat: &Catalog, s: &Session) -> Result<Select, String> {
         for t in tables_read(&self.select) {
             let full = full_name(t, s);
-            if !is_info(&full) && cat.get(&full).is_none() && !cat.views.contains_key(&full) {
+            if !is_info(&full) && !cat.tables.contains_key(&full) && view_of(cat, &full).is_none() {
                 return Err(self.broken());
             }
         }
-        Ok(self.select.clone())
+        if cat.temporary.is_empty() {
+            return Ok(self.select.clone());
+        }
+        // A view never reads a temporary table, whatever hides its own.
+        map_refs(&self.select, &mut |t| {
+            let full = full_name(t, s);
+            Ok(cat.temporary.contains_key(&full).then(|| {
+                let db = full.split_once('.').map_or("", |x| x.0);
+                TableRef { db: Some(crate::temporary::hidden(db)), ..t.clone() }
+            }))
+        })
     }
 }
 
@@ -239,6 +249,11 @@ fn empty() -> Select {
 
 fn full_name(t: &TableRef, s: &Session) -> String {
     format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)
+}
+
+/// The view a view names so, also when a temporary table hides it.
+fn view_of<'a>(cat: &'a Catalog, full: &str) -> Option<&'a Arc<View>> {
+    cat.views.get(full).or_else(|| cat.views.get(&crate::temporary::hidden(full)))
 }
 
 fn is_info(full: &str) -> bool {
@@ -435,7 +450,7 @@ pub struct Need {
 /// MySQL. For a view of a join, on every table it joins.
 pub fn write_needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<Need> {
     fn go(full: &str, who: Option<&str>, privilege: &str, cat: &Catalog, s: &Session, depth: usize, out: &mut Vec<Need>) {
-        let Some(v) = cat.views.get(full) else { return };
+        let Some(v) = (if depth == 0 { cat.views.get(full) } else { view_of(cat, full) }) else { return };
         let who = if v.invoker { who } else { Some(v.definer.as_str()) };
         let Some(from) = &v.select.from else { return };
         for t in std::iter::once(from).chain(v.select.joins.iter().map(|j| &j.table)) {
@@ -483,9 +498,9 @@ pub fn write_needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<Need> {
 /// The views among `reads`, and those they are made of.
 pub(crate) fn used(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut next: Vec<String> = reads.iter().map(|t| full_name(t, s)).collect();
+    let mut next: Vec<String> = reads.iter().map(|t| full_name(t, s)).filter(|n| !cat.temporary.contains_key(n)).collect();
     while let Some(name) = next.pop() {
-        if let Some(v) = cat.views.get(&name).filter(|v| !out.contains(&v.name)) {
+        if let Some(v) = view_of(cat, &name).filter(|v| !out.contains(&v.name)) {
             out.push(v.name.clone());
             next.extend(tables_read(&v.select).iter().map(|t| full_name(t, s)));
         }
@@ -504,7 +519,7 @@ pub fn needs(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<Need> {
             let need = Need { view: v.name.clone(), account: who.map(String::from), table: table.clone(), privilege: "SELECT".into() };
             if !out.contains(&need) {
                 out.push(need);
-                if let Some(inner) = cat.views.get(&table).filter(|_| depth < DEEPEST) {
+                if let Some(inner) = view_of(cat, &table).filter(|_| depth < DEEPEST) {
                     go(inner, who, cat, s, depth + 1, out);
                 }
             }

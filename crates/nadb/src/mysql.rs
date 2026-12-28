@@ -835,6 +835,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("references invalid table(s) or column(s)", 1356, "HY000"),
         ("' is not view", 1347, "HY000"),
         ("select contains a variable or parameter", 1351, "HY000"),
+        ("select refers to a temporary table '", 1352, "HY000"),
         ("of the insert is not insertable-into", 1471, "HY000"),
         ("' is not updatable", 1348, "HY000"),
         ("is not updatable", 1288, "HY000"),
@@ -1056,6 +1057,8 @@ const MAX_VARS: usize = 16 << 20;
 
 struct Conn {
     io: Io,
+    /// Its temporary tables (`db.table`): no rights are needed on them.
+    temps: std::collections::HashSet<String>,
     sql: SqlConn,
     db: String,
     user: String,
@@ -1184,7 +1187,39 @@ fn refuse(s: &mut TcpStream) {
     let _ = std::io::Write::write_all(s, &f);
 }
 
+/// Tokens of connections with temporary tables: the node (8 bits), when it
+/// started (32) and a number, so none is ever used twice, and a node that
+/// starts can drop what its last run left behind.
+struct Tokens {
+    next: std::sync::atomic::AtomicU64,
+    ended: std::sync::mpsc::Sender<(u64, u64)>,
+}
+
+static TOKENS: std::sync::OnceLock<Tokens> = std::sync::OnceLock::new();
+
+/// Tells the Peacekeeper of connections that ended, for as long as it takes.
+fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (node, first) = ((me as u64 & 0xff) << 56, ((me as u64 & 0xff) << 56) | ((secs & 0xffff_ffff) << 24));
+    let (ended, rx) = std::sync::mpsc::channel();
+    let _ = ended.send((node, first.saturating_sub(1)));
+    let _ = TOKENS.set(Tokens { next: std::sync::atomic::AtomicU64::new(first), ended });
+    let run = move || {
+        let mut sql = SqlConn { via: Some(me), ..SqlConn::new(members) };
+        for (from, to) in rx {
+            while !sql.line(&format!("TEMPS {} {}", from, to)).contains("\"ok\":true") {
+                sql.reset();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    };
+    if let Err(e) = crate::limits::thread("temp-tables", crate::STACK, run) {
+        crate::server::no_thread("temp-tables", &e);
+    }
+}
+
 pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
+    end_temporary(members.clone(), me);
     let most = crate::limits::connections(MAX_CONNECTIONS);
     for mut s in l.incoming().flatten() {
         if OPEN.fetch_add(1, Ordering::AcqRel) >= most {
@@ -1230,6 +1265,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     next_stmt: 1,
                     named: HashMap::new(),
                     process,
+                    temps: Default::default(),
                 };
                 if c.handshake().is_ok() {
                     let _ = c.serve();
@@ -1240,6 +1276,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     let db = if c.db.is_empty() { "main".to_string() } else { c.db.clone() };
                     let _ = c.sql.run(&db, "ROLLBACK");
                 }
+                c.drop_temporary();
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
@@ -1252,6 +1289,19 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
 }
 
 impl Conn {
+    /// The connection ends, or is reset: its temporary tables go.
+    fn drop_temporary(&mut self) {
+        self.temps.clear();
+        if let (Some(t), Some(all)) = (self.sql.temp.take(), TOKENS.get()) {
+            let _ = all.ended.send((t, t));
+        }
+    }
+
+    /// `db.table`, as a statement here names it.
+    fn full_name(&self, n: &str) -> String {
+        if n.contains('.') { n.to_string() } else { format!("{}.{}", self.db, n) }
+    }
+
     fn status(&self) -> u16 {
         (if self.autocommit { ST_AUTOCOMMIT } else { 0 }) | if self.in_tx { ST_IN_TRANS } else { 0 }
     }
@@ -1985,11 +2035,15 @@ impl Conn {
             }
             Stmt::CreateTable(ct) => {
                 let (d, n) = split(&ct.name);
-                needs.push(("CREATE", d.clone(), Some(n.clone())));
+                // (Temporary: CREATE on the database stands for CREATE
+                // TEMPORARY TABLES, which nadb does not grant by itself.)
+                needs.push(("CREATE", d.clone(), if ct.temporary { None } else { Some(n.clone()) }));
                 // CREATE TABLE ... SELECT: INSERT on the new table, SELECT on
                 // every table the query reads (as MySQL).
                 if let Some(sel) = &ct.select {
-                    needs.push(("INSERT", d.clone(), Some(n)));
+                    if !ct.temporary {
+                        needs.push(("INSERT", d.clone(), Some(n)));
+                    }
                     for t in nadb_sql::query::tables_read(sel) {
                         let (sd, sn) = of(t);
                         if !sd.eq_ignore_ascii_case("information_schema") {
@@ -2087,6 +2141,9 @@ impl Conn {
             _ => {}
         }
         for (p, d, t) in needs {
+            if p != "CREATE" && t.as_ref().is_some_and(|t| self.temps.contains(&format!("{}.{}", d, t))) {
+                continue;
+            }
             self.need(p, &d, t.as_deref())?;
         }
         Ok(())
@@ -2306,6 +2363,7 @@ impl Conn {
                         let _ = self.lock("all", None, None);
                     }
                     self.sql.tx = None;
+                    self.drop_temporary();
                     self.sql.nofk = false;
                     self.in_tx = false;
                     self.autocommit = true;
@@ -2936,7 +2994,25 @@ impl Conn {
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         self.sql.who = self.asks(sql);
+        if let Ok(Some(Stmt::CreateTable(ct))) = &parsed {
+            if ct.temporary && self.sql.temp.is_none() {
+                self.sql.temp = TOKENS.get().map(|t| t.next.fetch_add(1, Ordering::Relaxed));
+            }
+        }
         let ans = self.run_checked(&db, sql);
+        match &parsed {
+            Ok(Some(Stmt::CreateTable(ct))) if ct.temporary && ans.contains("\"ok\":true") => {
+                self.temps.insert(self.full_name(&ct.name));
+            }
+            // (Whatever came of it: the name may be another table's again,
+            // which takes rights.)
+            Ok(Some(Stmt::DropTable { names, .. })) if !self.temps.is_empty() => {
+                for n in names {
+                    self.temps.remove(&self.full_name(n));
+                }
+            }
+            _ => {}
+        }
         self.sql.who.clear();
         if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
             // The whole transaction is gone, as after a MySQL deadlock.

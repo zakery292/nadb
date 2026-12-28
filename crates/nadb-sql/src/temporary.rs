@@ -94,17 +94,32 @@ pub fn catalog<'a>(cat: &'a Catalog, rd: &dyn Reader, s: &Session) -> Result<std
     }
     let mut c = cat.clone();
     for (name, def, sql) in list {
+        if let Some(v) = c.views.remove(&name) {
+            c.views.insert(hidden(&name), v);
+        }
         c.create_sql.insert(name.clone(), sql);
         c.temporary.insert(name, def);
     }
     Ok(std::borrow::Cow::Owned(c))
 }
 
+/// The name of a table or view that a temporary table of its name hides:
+/// how the views that read it name it (Catalog::get).
+pub(crate) fn hidden(name: &str) -> String {
+    format!("{}{}", HIDDEN, name)
+}
+
+pub(crate) const HIDDEN: char = '\u{1}';
+
 /// What is left of `token`'s temporary tables goes: the connection ended.
 pub fn drop_all(rd: &dyn Reader, token: u64) -> Batch {
-    let start = token_prefix(token);
+    drop_range(rd, token, token)
+}
+
+/// ... and of every token from `from` to `to`.
+pub fn drop_range(rd: &dyn Reader, from: u64, to: u64) -> Batch {
     let mut batch = Batch::default();
-    rd.visit(&start.clone(), &prefix_end(&start), &mut |k, v| {
+    rd.visit(&token_prefix(from), &prefix_end(&token_prefix(to)), &mut |k, v| {
         if let Some(id) = v.first_chunk::<4>() {
             crate::ddl::leave_rows(u32::from_be_bytes(*id), &mut batch);
         }
@@ -131,6 +146,9 @@ fn refers(t: &TableRef, cat: &Catalog, s: &Session) -> Option<String> {
 /// key of one. None: the statement runs as any.
 pub(crate) fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Option<Result<(Batch, Outcome), String>> {
     let temp = |name: &str| cat.temporary.get(&qualify(s, name));
+    if let Stmt::EndTemporary { from, to } = stmt {
+        return Some(Ok((drop_range(rd, *from, *to), Outcome::default())));
+    }
     match stmt {
         Stmt::CreateTable(ct) if ct.temporary => Some(create(ct, sql, cat, rd, ctx, s)),
         Stmt::CreateTable(ct) if !cat.temporary.is_empty() => {

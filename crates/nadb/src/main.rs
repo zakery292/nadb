@@ -576,6 +576,8 @@ pub struct SqlConn {
     pub who: String,
     /// The account's rights are limited (`views:<checked>` on each frame).
     pub views: Option<String>,
+    /// Its token, once it made a temporary table (`temp:<token>` likewise).
+    pub temp: Option<u64>,
     /// The node whose MySQL port this serves (`via:<node>` on each frame).
     pub via: Option<nadb_core::NodeId>,
     /// Named locks are held over this connection: it is not replaced by
@@ -605,7 +607,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, client: None }
+        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -621,7 +623,8 @@ impl SqlConn {
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
         let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
+        let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
+        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
         let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
@@ -636,7 +639,8 @@ impl SqlConn {
         if self.conn.is_none() {
             self.connect(None);
         }
-        let opts = format!("{}{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts);
+        let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
+        let opts = format!("{}{}{}{}", temp, self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         let mut frame = format!("SQL {} {}{}\n", text.len(), wire_name(db), opts).into_bytes();
         frame.extend_from_slice(text.as_bytes());

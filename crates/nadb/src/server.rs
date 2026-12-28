@@ -320,6 +320,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Snapshots being sent, each from its own thread over a frozen view.
     let serving = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut last_compact = Instant::now();
+    let mut temps = Temps::new();
     let mut next_tick = now();
     // One committed entry into the store (after a restart the core replays
     // from the start; the store already holds everything up to its
@@ -887,6 +888,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
+                let cat = match with_temporary(&mut temps, cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                        continue;
+                    }
+                };
                 if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                     t.views.extend(nadb_sql::query::explain::views_used(&stmt, &cat, &opts.session(&db)));
                 }
@@ -1003,7 +1011,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let q = &sql_queue[i];
                         let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5.session(&q.0)));
                         let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
-                        (&q.2, q.2.is_ddl() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
+                        (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
                     }
                     (None, None) => break,
                 };
@@ -1014,12 +1022,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = at.and_then(|i| sql_queue.remove(i)) {
-                    if let Some(first) = catalog.as_ref().and_then(|cat| views_first(&stmt, cat, &opts, &db)) {
+                    let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            continue;
+                        }
+                    };
+                    let cat = mine.as_deref().or(catalog.as_ref());
+                    if let Some(first) = cat.and_then(|cat| views_first(&stmt, cat, &opts, &db)) {
                         let _ = reply.send(first);
                         continue;
                     }
                     let tx = opts.tx;
-                    if let (Some(t), Some(cat)) = (tx.and_then(|id| txs.get_mut(&id)), catalog.as_ref()) {
+                    if let (Some(t), Some(cat)) = (tx.and_then(|id| txs.get_mut(&id)), cat) {
                         t.views.extend(nadb_sql::query::explain::views_used(&stmt, cat, &opts.session(&db)));
                     }
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
@@ -1219,7 +1235,9 @@ pub fn serve(opts: ServeOpts) -> ! {
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
-                let cat = catalog.as_ref().unwrap();
+                // (Read when it began: that worked.)
+                let mine = own_catalog(&mut temps, &shared_catalog, &rd, &r.opts, &r.db).unwrap_or_default();
+                let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
                 if on_a_thread(&r.stmt, cat, &session) {
                     if let Ok(view) = store.view(store.applied()) {
@@ -1268,7 +1286,8 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             if let Some(mut r) = sql_running.take_if(|r| r.away.is_none() || r.back.is_some()) {
                 what = "executing a statement slice";
-                let cat = catalog.as_ref().unwrap();
+                let mine = own_catalog(&mut temps, &shared_catalog, &rd, &r.opts, &r.db).unwrap_or_default();
+                let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
                 let budget = Instant::now();
@@ -1354,7 +1373,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // Rows it wants that another transaction holds: it waits for
                 // that one to end, and is then run from the start.
                 let mut want = Locks::default();
-                if !matches!(step, Ok(false)) && (r.tx.is_some() || !txs.is_empty()) && !matches!(r.stmt, Stmt::Commit) && !r.stmt.is_ddl() {
+                if !matches!(step, Ok(false)) && (r.tx.is_some() || !txs.is_empty()) && !matches!(r.stmt, Stmt::Commit) && !r.stmt.is_ddl() && !r.stmt.of_temporary() {
                     want = wanted(&r, &tx_log.borrow());
                     if r.tx.is_none() {
                         want.read(&seen, locks_exclusive(&r.stmt));
@@ -1376,6 +1395,25 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if let (Stmt::AlterTable(a), Ok(true)) = (&r.stmt, &step) {
                     if let Some(t) = cat.get(&exec::qualify(&session, &a.name)) {
                         want.add(&nadb_sql::catalog::prefix(t.id, 0), &nadb_sql::catalog::prefix(t.id + 1, 0), true);
+                    }
+                }
+                // In a transaction too, a temporary table is made or dropped at
+                // once: ROLLBACK keeps it, as MySQL, and no two transactions
+                // take one id. Only its rows (AS SELECT) are the transaction's.
+                if let (Ok(true), true, Some(id)) = (&step, r.stmt.of_temporary(), r.tx) {
+                    if !tx_over_budget(&txs, id, &r.batch, tx_log.borrow().bytes) {
+                        let gone: Vec<u32> = r.batch.changes.iter().filter(|(k, v)| v.is_none() && k.starts_with(&nadb_sql::temporary::all_prefix())).filter_map(|(k, _)| rd.get(k)?.first_chunk::<4>().map(|b| u32::from_be_bytes(*b))).collect();
+                        let (own, rows) = std::mem::take(&mut r.batch.changes).into_iter().partition(|(k, _)| k.starts_with(&[0; 4]));
+                        r.batch.changes = own;
+                        if let Some(t) = txs.get_mut(&id) {
+                            let mut read = tx_log.take();
+                            read.forget(&[0]);
+                            t.log.absorb(read);
+                            t.absorb(rows);
+                            t.forget(&gone);
+                            t.used = Instant::now();
+                        }
+                        r.tx = None;
                     }
                 }
                 let nowait = matches!(&r.stmt, Stmt::Select(s) if nadb_sql::query::strongest_lock(s).is_some_and(|l| l.nowait));
@@ -2279,6 +2317,10 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
                     let tx = SqlOpts { conn, ..SqlOpts::default() };
                     (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
+                } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                    // Connections with temporary tables ended.
+                    let tx = SqlOpts { conn, ..SqlOpts::default() };
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: tx_reply, tx }), SQL_WAIT)
                 } else if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
                     let n: usize = match it.next().and_then(|n| n.parse().ok()) {
@@ -2307,6 +2349,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                                 Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
                                 Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
+                                Some(("temp", v)) => who.temp = v.parse().ok(),
                                 Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
                                 Some(("zone", v)) => who.time_zone = v.to_string(),
                                 Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
@@ -2333,7 +2376,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &shared, &tx.session(&db)),
+                        // (Not into a temporary table: the shared catalog has none.)
+                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
                     // (To copy a large table takes as long as it takes.)
@@ -2746,7 +2790,7 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    opts.tries < SEARCH_TRIES && !st.is_ddl() && cat.is_some_and(|c| on_a_thread(st, c, &opts.session(db)))
+    opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, &opts.session(db)))
 }
 
 /// Does a write look for its rows on a thread (it may take long)?
@@ -2957,6 +3001,35 @@ pub(crate) struct SqlOpts {
     tries: u8,
 }
 
+/// The catalogs of connections with temporary tables: each beside the one
+/// it was made from (which is made anew whenever any table changes).
+type Temps = HashMap<u64, (std::sync::Arc<Catalog>, std::sync::Arc<Catalog>)>;
+
+fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<std::sync::Arc<Catalog>, String> {
+    let Some(token) = opts.temp() else { return Ok(cat) };
+    if let Some((_, mine)) = temps.get(&token).filter(|(of, _)| std::sync::Arc::ptr_eq(of, &cat)) {
+        return Ok(mine.clone());
+    }
+    let mine = match nadb_sql::temporary::catalog(&cat, rd, &opts.session(db))? {
+        std::borrow::Cow::Borrowed(_) => cat.clone(),
+        std::borrow::Cow::Owned(c) => std::sync::Arc::new(c),
+    };
+    if temps.len() >= 64 {
+        temps.clear();
+    }
+    temps.insert(token, (cat, mine.clone()));
+    Ok(mine)
+}
+
+/// ... for a write: None, the catalog as it is.
+fn own_catalog(temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<Option<std::sync::Arc<Catalog>>, String> {
+    if opts.temp().is_none() {
+        return Ok(None);
+    }
+    let cat = shared.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+    cat.map(|cat| with_temporary(temps, cat, rd, opts, db)).transpose()
+}
+
 /// What must be checked first of the views `stmt` reads: the answer to send
 /// in its place, or None. (Also while a restore is unfinished: nothing runs.)
 fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<String> {
@@ -2987,6 +3060,11 @@ pub(crate) fn needs_digest(list: &[nadb_sql::views::Need]) -> String {
 }
 
 impl SqlOpts {
+    /// Its connection's temporary tables, if it made any.
+    fn temp(&self) -> Option<u64> {
+        self.who.as_ref()?.temp
+    }
+
     fn session(&self, db: &str) -> Session {
         Session { database: db.to_string(), no_fk_checks: self.nofk, ..self.who.as_deref().cloned().unwrap_or_default() }
     }
@@ -3225,6 +3303,20 @@ impl Tx {
     }
 
     /// Put back the writes as they were when the undo log was `pos` long.
+    /// These tables are gone (temporary ones): nothing of them is written or
+    /// checked at COMMIT.
+    fn forget(&mut self, tables: &[u32]) {
+        if tables.is_empty() {
+            return;
+        }
+        let of = |k: &[u8]| k.first_chunk::<4>().is_some_and(|b| tables.contains(&u32::from_be_bytes(*b)));
+        std::sync::Arc::make_mut(&mut self.batch).changes.retain(|k, _| !of(k));
+        // (Kept in place, savepoints count them: undone, they are not written.)
+        self.undo.iter_mut().filter(|(k, _)| of(k)).for_each(|(_, was)| *was = None);
+        self.log.forget(tables);
+        self.recount();
+    }
+
     fn rollback_to(&mut self, pos: usize) {
         self.moved(self.undo[pos..].iter().map(|(k, _)| k));
         let batch = std::sync::Arc::make_mut(&mut self.batch);
@@ -3291,6 +3383,13 @@ impl TxLog {
         for ((st, e, l), (h, to, bytes)) in o.scans {
             self.note_scan(st, e, l, h, to, bytes);
         }
+    }
+
+    /// Not what was read of these tables.
+    fn forget(&mut self, tables: &[u32]) {
+        let of = |k: &[u8]| k.first_chunk::<4>().is_some_and(|b| tables.contains(&u32::from_be_bytes(*b)));
+        self.gets.retain(|k, _| !of(k));
+        self.scans.retain(|(k, ..), _| !of(k));
     }
 
     fn long(&self) -> bool {

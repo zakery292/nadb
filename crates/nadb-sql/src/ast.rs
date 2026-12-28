@@ -329,6 +329,9 @@ pub struct Insert {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
+    /// The connections with these tokens are gone, their temporary tables
+    /// with them (the server's own: temporary.rs).
+    EndTemporary { from: u64, to: u64 },
     CreateTable(CreateTable),
     AlterTable(AlterTable),
     Insert(Insert),
@@ -370,6 +373,12 @@ pub enum Stmt {
 }
 
 impl Stmt {
+    /// Is it about temporary tables only? (Run alone, as DDL, but in no
+    /// transaction's way.)
+    pub fn of_temporary(&self) -> bool {
+        matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. } | Stmt::EndTemporary { .. })
+    }
+
     /// Does it change what tables or views there are?
     pub fn is_ddl(&self) -> bool {
         // (A temporary table is no DDL: of one connection, no implicit

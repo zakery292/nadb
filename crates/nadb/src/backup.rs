@@ -18,7 +18,7 @@
 //!
 //! Restoring: pieces of it go through the log as writes (nadb-sql load.rs).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -383,13 +383,14 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
         pause = (pause * 2).min(Duration::from_secs(2));
     };
     let (mut rows, mut sum) = (0u64, 0u64);
+    let mut temporary = HashSet::new();
     loop {
         let f = read_frame_max(&mut r, crate::snapshot::MAX_FRAME)?;
         match f.first() {
             Some(1) => {
                 sum = sum.wrapping_add(crate::snapshot::page_sum(&f));
                 rows += Dec::new(&f[1..]).u32()? as u64;
-                page(&f[1..])?;
+                page(&without_temporary(&f[1..], &mut temporary)?)?;
             }
             Some(2) => {
                 let mut d = Dec::new(&f[1..]);
@@ -399,6 +400,35 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
             _ => return Err(bad("unknown frame")),
         }
     }
+}
+
+/// A page without the temporary tables of connections: `ids` are the tables
+/// seen so far (the catalog comes before all rows).
+fn without_temporary<'a>(page: &'a [u8], ids: &mut HashSet<[u8; 4]>) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+    let start = nadb_sql::temporary::all_prefix();
+    let (mut kept, mut n, mut left_out) = (vec![0u8; 4], 0u32, false);
+    let first = page.get(8..12);
+    if ids.is_empty() && first.is_some_and(|k| k != [0; 4]) {
+        return Ok(page.into());
+    }
+    each_row(page, |k, v, both| {
+        let entry = k.starts_with(&start);
+        if entry {
+            ids.extend(v.first_chunk::<4>());
+        }
+        if entry || k.first_chunk::<4>().is_some_and(|id| ids.contains(id)) {
+            left_out = true;
+        } else {
+            n += 1;
+            kept.extend_from_slice(both);
+        }
+        Ok(())
+    })?;
+    if !left_out {
+        return Ok(page.into());
+    }
+    kept[..4].copy_from_slice(&n.to_le_bytes());
+    Ok(kept.into())
 }
 
 /// `YYYYMMDD-HHMMSS`, UTC.

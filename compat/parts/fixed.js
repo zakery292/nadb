@@ -3,6 +3,7 @@
 const list = (name, about, tables) => ({ name: 'fixed-' + name, about: 'fixed list: ' + about, file: name, tables, names: true });
 module.exports = [
   list('views', 'views, what they may and may not do, and what lists them', []),
+  list('temporary', 'temporary tables of one connection', []),
   list('unions', 'UNION: types, order, members', ['un1', 'un2']),
   list('windows', 'window functions and their errors', ['wf']),
   list('json', 'JSON functions one by one', ['jsa', 'jsb']),
