@@ -867,6 +867,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("as window function is not supported yet", 1235, "42000"),
         ("histogram is not supported yet", 1235, "42000"),
         ("in locking clause.", 3568, "HY000"),
+        ("from one of the selects cannot be used in global order clause", 1250, "42000"),
+        ("' in 'field list'", 1054, "42S22"),
+        ("of the form database.table.column is not supported yet", 1235, "42000"),
+        (" here and one in the query around it, is not supported yet", 1235, "42000"),
         ("to database 'information_schema'", 1044, "42000"),
         ("<window function>(distinct ..)", 1235, "42000"),
         ("groups is not supported yet", 1235, "42000"),
@@ -890,6 +894,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("unknown character set: '", 1115, "42000"),
         ("of grouping function is not in group by", 3602, "HY000"),
         ("truncated incorrect ", 1292, "22007"),
+        ("unknown or incorrect time zone: '", 1298, "HY000"),
     ] {
         if d.contains(text) {
             return (code, state);
@@ -1344,7 +1349,7 @@ impl Conn {
     /// MySQL; review of 4a7b71c: SET @a = NOW(6), @b = NOW(6) differed).
     fn value_of(&self, text: &str, ctx: &mut nadb_sql::eval::Ctx) -> Result<nadb_sql::value::Value, String> {
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
-            Ok(nadb_sql::ast::Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
+            Ok(nadb_sql::ast::Stmt::Select(sel)) if self.reads_nothing(&sel) => {
                 nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, ctx, &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
@@ -1422,7 +1427,7 @@ impl Conn {
     fn value_read(&mut self, text: &str) -> Result<String, String> {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         let sql = format!("SELECT ({})", text);
-        match nadb_sql::parse_script(&sql).map(|mut s| s.remove(0).stmt) {
+        match nadb_sql::parse_in(&sql, &self.db).map(|mut s| s.remove(0).stmt) {
             Ok(st) => self.check_stmt(&st).map_err(|(c, m)| refuse(c, &m))?,
             Err(e) => return Err(refuse(1064, &e.to_string())),
         }
@@ -1488,7 +1493,7 @@ impl Conn {
                     Some(Ok(p)) => p.text(),
                     None => filled,
                 };
-                match nadb_sql::parse_script(&filled) {
+                match nadb_sql::parse_in(&filled, &self.db) {
                     Ok(s) if s.len() == 1 && !matches!(&s[0].stmt, nadb_sql::ast::Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "SET" | "FLUSH")) => {}
                     Ok(s) if s.len() == 1 => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
                     Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
@@ -1658,10 +1663,38 @@ impl Conn {
         }
     }
 
+    /// The name of a time zone as the cluster's tables have it.
+    fn zone_named(&mut self, name: &str) -> Result<String, (u16, &'static str, String)> {
+        let unknown = || (1298, "HY000", format!("Unknown or incorrect time zone: '{}'", name));
+        // (Not in the connection's transaction, which may be of before.)
+        let tx = self.sql.tx.take();
+        let ans = self.sql.run("mysql", &format!("SELECT Name FROM time_zone_name WHERE Name = {}", crate::auth::lit(name)));
+        self.sql.tx = tx;
+        let j = parse_json(&ans);
+        if let Some(J::Arr(rows)) = j.as_ref().and_then(|j| j.get("rows")) {
+            let first = if let Some(J::Arr(r)) = rows.first() { r.first().and_then(|n| n.str()) } else { None };
+            return first.map(String::from).ok_or_else(unknown);
+        }
+        if ans.contains("does not exist") {
+            return Err(unknown());
+        }
+        Err((1105, "HY000", j.and_then(|j| j.get("detail").and_then(|d| d.str()).map(String::from)).unwrap_or(ans)))
+    }
+
+    /// Can a SELECT without a table be answered here? (Named time zones are
+    /// in tables, too.)
+    fn reads_nothing(&self, sel: &nadb_sql::ast::Select) -> bool {
+        !nadb_sql::query::uses_subquery(sel) && !nadb_sql::tz::reads(sel, self.set.time_zone.1)
+    }
+
+    /// (What is run here does not ask the time: `reads_nothing`.)
     fn session(&self) -> nadb_sql::exec::Session {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        if s.offset == nadb_sql::tz::NAMED {
+            s.offset = 0;
+        }
         s
     }
 
@@ -1959,6 +1992,18 @@ impl Conn {
     /// the node says what that takes, and runs it once that was checked.
     /// `given`: what `sql` says, if it was parsed already.
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
+        let ans = self.run_as_asked(db, sql, given);
+        // MySQL always has the tables of the time zones; here they come with
+        // the first statement that names one (mysql_tzinfo_to_sql | mysql).
+        if self.sql.tx.is_none() && ans.starts_with("{\"ok\":false") && ans.contains("mysql.time_zone") && ans.contains("exist") {
+            if nadb_sql::tz::TABLES.iter().all(|t| self.sql.run("mysql", t).contains("\"ok\":true")) {
+                return self.run_as_asked(db, sql, None);
+            }
+        }
+        ans
+    }
+
+    fn run_as_asked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         match self.my_grants() {
             Ok(None) => {
@@ -2840,13 +2885,13 @@ impl Conn {
             let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let text = format!("SELECT {}", rest);
             let mut local = None;
-            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)) {
+            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)) {
                 if let Err((code, msg)) = self.check_stmt(&st) {
                     self.err(code, "42000", &msg);
                     return false;
                 }
                 if let nadb_sql::ast::Stmt::Select(sel) = &st {
-                    if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) {
+                    if sel.from.is_none() && self.reads_nothing(sel) {
                         local = Some(self.select_here(sel));
                     }
                 }
@@ -2880,7 +2925,7 @@ impl Conn {
             }
             return self.account_stmt(st, more);
         }
-        let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)));
+        let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt)));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
         if let Ok(Some(st)) = &parsed {
@@ -3002,6 +3047,18 @@ impl Conn {
                     }
                 };
                 use crate::settings::Change;
+                let mut changes = changes;
+                for c in &mut changes {
+                    if let Change::TimeZone(n, nadb_sql::tz::NAMED) = c {
+                        match self.zone_named(n) {
+                            Ok(name) => *n = name,
+                            Err((code, state, e)) => {
+                                self.err(code, state, &e);
+                                return false;
+                            }
+                        }
+                    }
+                }
                 if self.sql.tx.is_some() && changes.iter().any(|c| matches!(c, Change::ReadOnly { next: true, .. } | Change::Isolation { next: true, .. })) {
                     self.err(1568, "25001", "Transaction characteristics can't be changed while a transaction is in progress");
                     return false;
@@ -3079,7 +3136,7 @@ impl Conn {
                 }
                 return self.answer(&ans, false, more, false);
             }
-            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) => {
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.reads_nothing(sel) => {
                 // Session-only: answer here, with this connection's session.
                 match self.select_here(sel) {
                     Ok(json) => return self.answer(&json, binary, more, false),

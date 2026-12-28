@@ -655,6 +655,21 @@ fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<
 
 pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
+    if let (true, Expr::Func(f, a)) = (crate::zone::named(), e) {
+        // (Of a column it is the moment that counts, not what the clock says.)
+        match &a[..] {
+            [Expr::Col(q, n)] if f == crate::zone::MOMENT => return Ok(crate::zone::moment_of(q.as_deref(), n, row).unwrap_or(Value::Null)),
+            [Expr::Col(q, n)] if f == "unix_timestamp" && crate::zone::is_second(q.as_deref(), n, row) => {
+                return func(crate::dates::UNIX_OF_UTC, crate::zone::moment_of(q.as_deref(), n, row).into_iter().collect(), ctx);
+            }
+            [e @ Expr::Cast { .. }] if f == "unix_timestamp" => {
+                if let Some(Value::Text(t)) = crate::zone::sought(e, row) {
+                    return func(crate::dates::UNIX_OF_UTC, vec![Value::Text(crate::zone::shifted(&t, -crate::zone::offset()))], ctx);
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(match e {
         Expr::Subquery(sel) if rows::place(sel).is_some() => rows::value_at(rows::place(sel).expect("checked"))?,
         Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &ev)?),
@@ -703,9 +718,9 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
         }
         Expr::Lit(l) => lit_value(l),
-        Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?,
+        Expr::Col(q, n) => row(q.as_deref(), n).map(crate::zone::clock).ok_or_else(|| if n.starts_with('@') { format!("unknown column {}", n) } else { crate::query::unknown_column(q.as_deref(), n, "field list") })?,
         Expr::Keyword(k, p) => match k.as_str() {
-            "UTC_TIMESTAMP" => Value::Text(crate::zone::shifted(&ctx.now_at(p.unwrap_or(0) as u8), -crate::zone::offset())),
+            "UTC_TIMESTAMP" => Value::Text(crate::zone::utc_now(&ctx.now_at(p.unwrap_or(0) as u8))),
             "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),
             "CURRENT_DATE" | "CURDATE" => Value::Text(ctx.now[..10].to_string()),
             "CURRENT_TIME" => Value::Text(ctx.now[11..19].to_string()),
@@ -950,6 +965,28 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         }
         // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
         // by no zero.
+        // Texts are compared under the collation of the columns among them.
+        Expr::Func(name, args) if matches!(name.as_str(), "greatest" | "least") && args.len() > 1 => {
+            let mut vals = args.iter().map(|x| ev(x, ctx)).collect::<Result<Vec<_>, _>>()?;
+            let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
+            if !vals.iter().all(|v| matches!(v, Value::Text(_) | Value::Bytes(_))) {
+                return func(name, vals, ctx);
+            }
+            let (want, mode) = (if name == "greatest" { Ordering::Greater } else { Ordering::Less }, mode.or(Some(TextMode::Folded { pad: false })));
+            let mut best = 0;
+            for i in 1..vals.len() {
+                // (Of equal ones GREATEST gives the last.)
+                let by = compare_in(&vals[i], &vals[best], mode);
+                if by == Some(want) || by == Some(Ordering::Equal) && want == Ordering::Greater {
+                    best = i;
+                }
+            }
+            let binary = vals.iter().any(|v| matches!(v, Value::Bytes(_)));
+            match vals.swap_remove(best) {
+                Value::Text(t) if binary => Value::Bytes(t.into_bytes()),
+                v => v,
+            }
+        }
         Expr::Func(name, args) if name == "if" && args.len() == 3 => {
             let yes = truth(&ev(&args[0], ctx)?) == Some(true);
             ev(&args[if yes { 1 } else { 2 }], ctx)?
@@ -1322,9 +1359,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         }
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
             let now = ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8);
-            Value::Text(if name == "utc_timestamp" { crate::zone::shifted(&now, -crate::zone::offset()) } else { now })
+            Value::Text(if name == "utc_timestamp" { crate::zone::utc_now(&now) } else { now })
         }
-        "utc_date" => Value::Text(crate::zone::shifted(&ctx.now, -crate::zone::offset())[..10].to_string()),
+        "utc_date" => Value::Text(crate::zone::utc_now(&ctx.now)[..10].to_string()),
         "curdate" | "current_date" => Value::Text(ctx.now[..10].to_string()),
         "mod" => {
             let divides = divides("mod", &arg(0), &arg(1));

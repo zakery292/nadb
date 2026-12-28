@@ -57,8 +57,10 @@ pub(crate) struct At {
 /// `v` as column `c` holds it, in a statement without IGNORE.
 pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     let cut = matches!(&v, Value::Text(t) if matches!(c.kind, Kind::Text { fixed: false, .. }) && crate::value::spaces_from(t, &c.kind).is_some());
+    let given = if c.stamp && crate::zone::named() { v.clone() } else { Value::Null };
     let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, row))?;
     crate::session::check_date(c, &v, s, false)?;
+    let v = if c.stamp { crate::zone::exact(&given, v) } else { v };
     if cut {
         ctx.more.note(1265, format!("Data truncated for column '{}' at row {}", c.name, row));
     }
@@ -83,6 +85,7 @@ pub(crate) fn adjusted(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session)
         Some(Told::Lost(Lost::Part)) => ctx.more.note(1265, of("Data truncated")),
         Some(Told::Lost(Lost::Text)) => ctx.more.warn(1265, of("Data truncated")),
         Some(Told::Lost(Lost::Range)) => ctx.more.warn(1264, of("Out of range value")),
+        Some(Told::Words(1299, w)) => ctx.more.warn(1299, format!("{} in column '{}' at row {}", w, c.name, at.row)),
         Some(Told::Words(code, w)) => ctx.more.warn(code, of(&w)),
     }
     Ok(v)
@@ -286,7 +289,8 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
             let fsp = if let Kind::DateTime { fsp } = kind { Some(*fsp) } else { None };
             let v = if let Value::Json(t) = v { Value::Text(crate::jsonfn::unquoted(&t)) } else { v };
             match v.clone().coerce(kind) {
-                Ok(d) if crate::session::check_date(c, &d, s, false).is_ok() => Ok((d, if fsp.is_none() && crate::dates::has_time(&v) { lost(Part) } else { None })),
+                Ok(d) if c.stamp && crate::zone::jumped(&d).is_some() => Ok((crate::zone::jumped(&d).unwrap_or(d), Some(Told::Words(1299, "Invalid TIMESTAMP value".into())))),
+                Ok(d) if crate::session::check_date(c, &d, s, false).is_ok() => Ok((if c.stamp { crate::zone::exact(&v, d) } else { d }, if fsp.is_none() && crate::dates::has_time(&v) { lost(Part) } else { None })),
                 Ok(_) => Ok((Value::Text(crate::dates::zero_date(fsp)), lost(Range))),
                 Err(_) => {
                     let (d, l) = crate::dates::nearest_date(&v, fsp);

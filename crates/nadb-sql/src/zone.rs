@@ -5,19 +5,33 @@
 //! at the end. As the offset is the same for every row, keys keep their
 //! order, so plans, unique keys, foreign keys and conditions need not know.
 //! Without an offset nothing of this is in the way.
+//!
+//! In a named zone (tz.rs) one hour a year reads the same as the one before.
+//! A time in the later one is marked (`LATER` for the space between date and
+//! time) in the rows and keys `Local` shows, so that they can go back. What
+//! reads a table's rows takes the marks off and keeps the marked text in a
+//! hidden column (`second_of`): as in MySQL a time is what the clock says,
+//! but in ORDER BY, UNIX_TIMESTAMP(column), a key and a row written again.
 
+use crate::ast::{Expr, Lit};
 use crate::catalog::{Catalog, ParWork, Reader, TableDef};
 use crate::dates::{civil, days_of};
 use crate::eval::Ctx;
 use crate::exec::{Batch, Session};
 use crate::value::{key_part_len, row_cells, Raw, Value};
+use crate::tz;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-thread_local!(static EAST: Cell<i32> = const { Cell::new(0) });
+thread_local! {
+    static EAST: Cell<i32> = const { Cell::new(0) };
+    /// NOW() is a time of the later hour.
+    static SECOND: Cell<bool> = const { Cell::new(false) };
+}
 
-/// Minutes east of UTC of the statement running on this thread.
+/// Minutes east of UTC of the statement running on this thread, or the
+/// number of its zone. (`-offset()` is the way back to UTC.)
 pub(crate) fn offset() -> i32 {
     EAST.get()
 }
@@ -35,15 +49,254 @@ impl Drop for Zone {
     }
 }
 
+/// The time of a statement, for its other threads.
+#[derive(Clone)]
+pub(crate) struct Here(i32, bool, tz::Known);
+pub(crate) fn here() -> Here {
+    Here(offset(), SECOND.get(), tz::known())
+}
+/// This thread runs a part of that statement until it is dropped.
+pub(crate) struct There(Here);
+impl Here {
+    pub(crate) fn enter(&self) -> There {
+        There(Here(EAST.replace(self.0), SECOND.replace(self.1), tz::know(self.2.clone())))
+    }
+}
+impl Drop for There {
+    fn drop(&mut self) {
+        EAST.set(self.0.0);
+        SECOND.set(self.0.1);
+        tz::know(std::mem::take(&mut self.0.2));
+    }
+}
+
+/// Between date and time of a time in the later of two equal hours.
+const LATER: u8 = 0x1f;
+
+pub(crate) fn named() -> bool {
+    tz::is_named(offset())
+}
+
+fn is_marked(t: &[u8]) -> bool {
+    t.get(10) == Some(&LATER) && t.len() >= 16 && t[4] == b'-' && t[7] == b'-' && t[13] == b':'
+}
+
+/// Is this a time of the later hour?
+pub(crate) fn is_later(v: &Value) -> bool {
+    matches!(v, Value::Text(t) if is_marked(t.as_bytes()))
+}
+
+fn put_mark(t: &str, mark: u8) -> String {
+    let mut b = t.as_bytes().to_vec();
+    if let Some(x) = b.get_mut(10) {
+        *x = mark;
+    }
+    String::from_utf8(b).unwrap_or_else(|_| t.to_string())
+}
+
+/// What the clock says.
+pub(crate) fn clock(v: Value) -> Value {
+    match v {
+        Value::Text(t) if named() && is_marked(t.as_bytes()) => Value::Text(put_mark(&t, b' ')),
+        v => v,
+    }
+}
+/// The same of a text in a row; None: as it is.
+pub(crate) fn clock_text(t: &[u8]) -> Option<Vec<u8>> {
+    (is_marked(t) && named()).then(|| {
+        let mut t = t.to_vec();
+        t[10] = b' ';
+        t
+    })
+}
+
+/// The present, for a TIMESTAMP that takes it by DEFAULT or ON UPDATE.
+pub(crate) fn present(v: Value) -> Value {
+    match v {
+        Value::Text(t) if SECOND.get() => Value::Text(put_mark(&t, LATER)),
+        v => v,
+    }
+}
+
+/// NOW() in UTC.
+pub(crate) fn utc_now(now: &str) -> String {
+    shifted(&if SECOND.get() { put_mark(now, LATER) } else { now.to_string() }, -offset())
+}
+
+/// `v`, made of `from`, a text with an offset (+01:00): that says which hour.
+pub(crate) fn exact(from: &Value, v: Value) -> Value {
+    match (from, &v) {
+        (Value::Text(f), Value::Text(t)) if named() => match crate::dates::utc_of(f) {
+            Some(us) if tz::local(us.div_euclid(1_000_000), offset()).1 => Value::Text(put_mark(t, LATER)),
+            _ => v,
+        },
+        _ => v,
+    }
+}
+
+/// Did the clock jump over this time? Then the time it jumped to.
+pub(crate) fn jumped(v: &Value) -> Option<Value> {
+    let Value::Text(t) = v else { return None };
+    let s = seconds(t.as_bytes()).filter(|_| named())?;
+    let (utc, there) = tz::utc((s, false), offset());
+    (!there).then(|| Value::Text(write_seconds(tz::local(utc, offset()).0) + &".000000"[..t.len().saturating_sub(19).min(7)]))
+}
+
+/// The hidden column that has a TIMESTAMP marked, if its time is of the
+/// later hour (NULL if not).
+const SECOND_OF: &str = "\u{0}second:";
+pub(crate) fn second_of(column: &str) -> String {
+    format!("{}{}", SECOND_OF, column)
+}
+
+/// A table as its rows are read in a named zone.
+pub(crate) fn with_seconds(t: Arc<TableDef>) -> Arc<TableDef> {
+    if !named() || !has_stamp(&t) {
+        return t;
+    }
+    let mut t = (*t).clone();
+    let more: Vec<_> = t.columns.iter().filter(|c| c.stamp).map(|c| crate::catalog::ColDef { name: second_of(&c.name), kind: c.kind.clone(), stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    t.columns.extend(more);
+    Arc::new(t)
+}
+/// The table itself.
+pub(crate) fn without_seconds(t: &Arc<TableDef>) -> Arc<TableDef> {
+    let n = seconds_from(t);
+    if n == t.columns.len() {
+        return t.clone();
+    }
+    let mut t = (**t).clone();
+    t.columns.truncate(n);
+    Arc::new(t)
+}
+fn seconds_from(t: &TableDef) -> usize {
+    let n = t.columns.iter().rev().take_while(|c| c.name.starts_with(SECOND_OF)).count();
+    t.columns.len() - n
+}
+
+/// Each TIMESTAMP and its hidden column.
+pub(crate) fn seconds_in(t: &TableDef) -> Vec<(usize, usize)> {
+    t.columns.iter().enumerate().filter(|(_, c)| c.stamp).map(|(i, _)| i).zip(seconds_from(t)..t.columns.len()).collect()
+}
+/// A row as it was read: marks go to the hidden columns.
+pub(crate) fn unmark(of: &[(usize, usize)], row: &mut [Value]) {
+    for &(c, h) in of {
+        if is_later(&row[c]) {
+            row[h] = row[c].clone();
+            row[c] = clock(std::mem::replace(&mut row[c], Value::Null));
+        }
+    }
+}
+/// A row to write: the marks back (but on the columns `set`), and no hidden
+/// columns.
+pub(crate) fn mark(t: &TableDef, mut row: Vec<Value>, set: &[usize]) -> Vec<Value> {
+    for (c, h) in seconds_in(t) {
+        if !set.contains(&c) && !row[h].is_null() {
+            row[c] = std::mem::replace(&mut row[h], Value::Null);
+        }
+    }
+    row.truncate(seconds_from(t));
+    row
+}
+
+/// A function of a column: the moment a TIMESTAMP is, in UTC, to sort by.
+pub(crate) const MOMENT: &str = "\u{1}moment";
+pub(crate) fn moment(e: &Expr, stamp: bool) -> Expr {
+    if stamp && named() { Expr::Func(MOMENT.into(), vec![e.clone()]) } else { e.clone() }
+}
+/// Is a column's time of the later hour?
+pub(crate) fn is_second(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> bool {
+    !n.starts_with('@') && (row(q, n).is_some_and(|v| is_later(&v)) || row(q, &second_of(n)).is_some_and(|h| !h.is_null()))
+}
+/// The moment of a column's value; `row` as in `eval`.
+pub(crate) fn moment_of(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Value> {
+    let v = row(q, n)?;
+    let v = if is_later(&v) { v } else { row(q, &second_of(n)).filter(|h| !h.is_null()).unwrap_or(v) };
+    Some(match v {
+        Value::Text(t) => Value::Text(shifted(&t, -offset())),
+        v => v,
+    })
+}
+/// An outer row's time of the later hour as a literal that says so.
+pub(crate) fn moment_lit(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Expr> {
+    if !named() || !is_second(q, n, row) {
+        return None;
+    }
+    moment_of(q, n, row)?.to_text().map(|t| Expr::Lit(Lit::Str(t + "+00:00")))
+}
+/// The column's value to look for in a key of a TIMESTAMP.
+pub(crate) fn sought(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Value> {
+    if !named() {
+        return None;
+    }
+    let (q, n) = match e {
+        Expr::Col(q, n) if !n.starts_with('@') => (q, n),
+        Expr::Cast { e, .. } => {
+            let Expr::Lit(Lit::Str(t)) = &**e else { return None };
+            return Some(Value::Text(shown(t.strip_suffix("+00:00")?))).filter(is_later);
+        }
+        _ => return None,
+    };
+    row(q.as_deref(), &second_of(n)).filter(|h| !h.is_null())
+}
+
+/// `YYYY-MM-DD HH:MM[:SS]...` in seconds since 1970, if it is a date.
+fn seconds(t: &[u8]) -> Option<i64> {
+    let num = |r: std::ops::Range<usize>| t[r].iter().try_fold(0i64, |n, c| c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0')));
+    if t.len() < 16 || [t[4], t[7], t[13]] != [b'-', b'-', b':'] || !matches!(t[10], b' ' | LATER) {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let s = if t.len() >= 19 { num(17..19)? } else { 0 };
+    (mo > 0 && d > 0).then_some(days_of(y, mo, d) * 86_400 + num(11..13)? * 3600 + num(14..16)? * 60 + s)
+}
+fn write_seconds(s: i64) -> String {
+    let (y, mo, d) = civil(s.div_euclid(86_400));
+    let t = s.rem_euclid(86_400);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, t / 3600, t / 60 % 60, t % 60)
+}
+
+/// `shift` in a named zone: to local time (marked), or to UTC.
+fn shift_named(t: &mut [u8], zone: i32) -> bool {
+    let Some(s) = seconds(t) else { return false };
+    let (to, later) = if zone > 0 { tz::local(s, zone) } else { (tz::utc((s, t[10] == LATER), -zone).0, false) };
+    let (y, mo, d) = civil(to.div_euclid(86_400));
+    if !(1..=9999).contains(&y) {
+        return false;
+    }
+    let r = to.rem_euclid(86_400);
+    two(t, 0, y / 100);
+    two(t, 2, y % 100);
+    two(t, 5, mo as i64);
+    two(t, 8, d as i64);
+    t[10] = if later { LATER } else { b' ' };
+    two(t, 11, r / 3600);
+    two(t, 14, r / 60 % 60);
+    if t.len() >= 19 {
+        two(t, 17, r % 60);
+    }
+    true
+}
+
+/// The bytes of a time the clock jumped over, as the end of a range: those
+/// of the jump.
+fn jump(t: &[u8], zone: i32) -> Option<Vec<u8>> {
+    let (utc, there) = tz::utc((seconds(t)?, t[10] == LATER), -zone);
+    (!there).then(|| write_seconds(utc).into_bytes())
+}
+
 fn two(t: &mut [u8], at: usize, n: i64) {
     t[at] = b'0' + (n / 10) as u8;
     t[at + 1] = b'0' + (n % 10) as u8;
 }
 
 /// Move `YYYY-MM-DD HH:MM...` by whole minutes, where it lies (its length
-/// and its seconds stay). False: it is no such text, or a zero date, or
+/// and its seconds stay), or into or out of a named zone. False: it is no such text, or a zero date, or
 /// would leave the years 1 to 9999.
 pub(crate) fn shift(t: &mut [u8], minutes: i32) -> bool {
+    if tz::is_named(minutes) {
+        return shift_named(t, minutes);
+    }
     let num = |r: std::ops::Range<usize>, t: &[u8]| t[r].iter().try_fold(0i64, |n, c| c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0')));
     if t.len() < 16 || [t[4], t[7], t[10], t[13]] != [b'-', b'-', b' ', b':'] {
         return false;
@@ -73,7 +326,16 @@ pub(crate) fn shift(t: &mut [u8], minutes: i32) -> bool {
 
 pub(crate) fn shifted(t: &str, minutes: i32) -> String {
     let mut b = t.as_bytes().to_vec();
-    shift(&mut b, minutes);
+    if shift(&mut b, minutes) && tz::is_named(minutes) {
+        b[10] = b' ';
+    }
+    String::from_utf8(b).unwrap_or_else(|_| t.to_string())
+}
+
+/// A time of UTC as `Local` shows it, marked if need be.
+pub(crate) fn shown(t: &str) -> String {
+    let mut b = t.as_bytes().to_vec();
+    shift(&mut b, offset());
     String::from_utf8(b).unwrap_or_else(|_| t.to_string())
 }
 
@@ -105,10 +367,32 @@ fn shift_parts<'a>(t: &TableDef, parts: impl Iterator<Item = &'a crate::catalog:
             let part = &mut k[pos..end];
             let turn = |b: &mut [u8]| if p.desc { b.iter_mut().for_each(|x| *x = !*x) };
             turn(part);
+            // The last digit may be one up, or down in a key that goes down:
+            // 9 + 1 is `:`, 0 - 1 is `/`. In a zone with a name that is no
+            // time to look up, so it is taken back until it is moved.
+            let up = match part.last() {
+                Some(b':') if len.is_none() && part.len() >= 20 => 1,
+                Some(b'/') if len.is_none() && part.len() >= 20 => u8::MAX,
+                _ => 0,
+            };
+            let last = part.len() - 1;
+            part[last] = part[last].wrapping_sub(up);
+            // (Only the end of a range can be such a time.)
+            if let Some(j) = if part[0] == 1 && minutes < 0 && tz::is_named(minutes) { jump(&part[1..], minutes) } else { None } {
+                k.truncate(pos + 1);
+                k[pos] = 1;
+                k.extend_from_slice(&j);
+                if p.desc {
+                    turn(&mut k[pos..]);
+                    *k = crate::catalog::prefix_end(k);
+                }
+                return;
+            }
             let mut cut = None;
             if part[0] == 1 && !shift(&mut part[1..], minutes) && !p.desc {
                 cut = day_bound(&part[1..], minutes);
             }
+            part[last] = part[last].wrapping_add(up);
             turn(part);
             if let Some(b) = cut {
                 k.truncate(pos + 1);
@@ -133,6 +417,13 @@ fn day_bound(b: &[u8], minutes: i32) -> Option<Vec<u8>> {
         later = true;
     }
     day.extend_from_slice(b" 00:00");
+    if tz::is_named(minutes) {
+        if later {
+            shift(&mut day, 1440);
+        }
+        day.extend_from_slice(b":00");
+        return shift(&mut day, minutes).then_some(day);
+    }
     shift(&mut day, minutes + if later { 1440 } else { 0 }).then_some(day)
 }
 
@@ -246,6 +537,7 @@ impl Reader for Local<'_> {
                 let of = &self.of;
                 let local = |v: &[u8]| {
                     thread_local!(static ROW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+                    // (Of its store's threads: only simple tests run there.)
                     let _zone = Zone::new(of.east);
                     let mut row = ROW.take();
                     row.clear();
@@ -327,27 +619,41 @@ fn set_clock(ctx: &mut Ctx, s: &Session) -> bool {
 }
 
 /// Run a read in the session's time.
-pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> T) -> T {
+pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> Result<T, String>) -> Result<T, String> {
     if set_clock(ctx, s) {
         let r = read(cat, rd, ctx, s, f);
         ctx.now = ctx.wall.take().expect("put there");
         return r;
     }
-    if !needed(s) {
-        return f(rd, ctx);
-    }
-    let _zone = Zone::new(s.offset);
-    let now = shifted(&ctx.now, s.offset);
-    let utc = std::mem::replace(&mut ctx.now, now);
-    let r = f(&Local { rd, of: Stamps::new(cat, s.offset) }, ctx);
-    ctx.now = utc;
-    r
+    tz::reading(cat, rd, || {
+        if !needed(s) {
+            return f(rd, ctx);
+        }
+        let _zone = enter(s, &ctx.now)?;
+        let now = shifted(&ctx.now, offset());
+        let utc = std::mem::replace(&mut ctx.now, now);
+        let r = f(&Local { rd, of: Stamps::new(cat, offset()) }, ctx);
+        ctx.now = utc;
+        // (An error may tell a value of a row.)
+        r.map_err(|e| if named() { e.replace(LATER as char, " ") } else { e })
+    })
+}
+
+/// This thread is in the session's zone until it is dropped; `now` in UTC.
+pub(crate) fn enter(s: &Session, now: &str) -> Result<There, String> {
+    let east = tz::of(s)?;
+    let later = tz::is_named(east) && seconds(now.as_bytes()).is_some_and(|n| tz::local(n, east).1);
+    Ok(Here(east, later, tz::known()).enter())
 }
 
 /// Run a write in the session's time; its batch is in UTC.
 pub(crate) fn write<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> Result<(Batch, T), String>) -> Result<(Batch, T), String> {
-    let (b, r) = read(cat, rd, ctx, s, f)?;
-    Ok((if needed(s) { Stamps::new(cat, s.offset).utc(b) } else { b }, r))
+    // (One inside another leaves it to that.)
+    let outer = needed(s);
+    read(cat, rd, ctx, s, |rd, ctx| {
+        let (b, r) = f(rd, ctx)?;
+        Ok((if outer { Stamps::new(cat, offset()).utc(b) } else { b }, r))
+    })
 }
 
 /// Run a further piece of a write, on top of `batch` (in UTC).
@@ -358,7 +664,7 @@ pub(crate) fn write_more<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         return r;
     }
     if !needed(s) {
-        return f(rd, ctx, batch);
+        return tz::reading(cat, rd, || f(rd, ctx, batch));
     }
     let (more, r) = {
         let over = Over { rd, batch };
@@ -373,21 +679,23 @@ pub(crate) fn write_more<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 
 /// A CREATE TABLE ... SELECT or an ALTER TABLE in the session's time.
 pub(crate) fn define<T>(name: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> Result<(Batch, T), String>) -> Result<(Batch, T), String> {
-    let (b, r) = read(cat, rd, ctx, s, f)?;
-    if !needed(s) {
-        return Ok((b, r));
-    }
-    let after = Catalog::load(&Over { rd, batch: &b })?;
-    let (old, new) = (cat.get(name), after.get(name));
-    if let Some(new) = new {
-        refuse_default(new, old.map(|t| &**t))?;
-    }
-    let writes = |t: &Arc<TableDef>| has_stamp(t) && b.changes.keys().any(|k| k.starts_with(&t.id.to_be_bytes()));
-    if old.is_some_and(|t| writes(t) || new.is_some_and(writes)) {
-        return Err(format!("ALTER of a table with a TIMESTAMP column is not supported yet with time_zone {}: SET time_zone = '+00:00' first", s.time_zone));
-    }
-    let of = Stamps::new(&after, s.offset);
-    Ok((of.utc(b), r))
+    let outer = needed(s);
+    read(cat, rd, ctx, s, |local, ctx| {
+        let (b, r) = f(local, ctx)?;
+        if !outer {
+            return Ok((b, r));
+        }
+        let after = Catalog::load(&Over { rd, batch: &b })?;
+        let (old, new) = (cat.get(name), after.get(name));
+        if let Some(new) = new {
+            refuse_default(new, old.map(|t| &**t))?;
+        }
+        let writes = |t: &Arc<TableDef>| has_stamp(t) && b.changes.keys().any(|k| k.starts_with(&t.id.to_be_bytes()));
+        if old.is_some_and(|t| writes(t) || new.is_some_and(writes)) {
+            return Err(format!("ALTER of a table with a TIMESTAMP column is not supported yet with time_zone {}: SET time_zone = '+00:00' first", s.time_zone));
+        }
+        Ok((Stamps::new(&after, offset()).utc(b), r))
+    })
 }
 
 /// A literal DEFAULT of a TIMESTAMP is kept as it is written, in UTC.
@@ -408,6 +716,9 @@ pub(crate) fn holds(v: &Value) -> bool {
     let Value::Text(t) = v else { return true };
     if t.starts_with("0000-00-00") {
         return true;
+    }
+    if jumped(v).is_some() {
+        return false;
     }
     let utc = if offset() == 0 { None } else { Some(shifted(t, -offset())) };
     let utc = utc.as_deref().unwrap_or(t);

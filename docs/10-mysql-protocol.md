@@ -27,6 +27,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Rows | `(a, b) = (1, 2)`, `<`, `<=>`, `ROW(a, b)`, nested; `(a, b) IN ((1, 2), (3, 4))`; a row of a subquery, `(a, b) IN (SELECT ...)`. Read as the comparisons of their columns, so types, collations and indexes are as for single values. Another number of columns: 1241 |
 | `ANY`, `ALL`, `SOME` | With every comparison, and with rows for `= ANY` and `<> ALL` (as MySQL). No rows: `ALL` is true, `ANY` false; a NULL that would decide makes the answer NULL |
 | `LIKE ... ESCAPE` | One character or none (1210 otherwise) |
+| `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]`: read and checked (1176, 1221), without effect: nadb chooses by itself |
@@ -44,7 +45,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `SLEEP`, `BENCHMARK` | In what only reads: on the connection's own thread, or on a reader's. They end when the client is gone. In a write, or a `SELECT ... FOR UPDATE`, they are refused (1235): all writes share one thread |
 | `LAST_INSERT_ID(n)` | Gives n back and keeps it for the session, also from an UPDATE or `ON DUPLICATE KEY UPDATE`; the answer to the write carries it |
 | `GROUPING`, `ANY_VALUE` | `GROUPING` in SELECT, HAVING and ORDER BY of a `WITH ROLLUP`; `ANY_VALUE` gives the first row's |
-| Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets; zone names give NULL, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
+| Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets, and names once the zones are loaded: see "Named time zones"; NULL until then, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<` ..., as in MySQL. The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
@@ -61,8 +62,8 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
-| `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected. A column that is not grouped is not refused (no 1140 / 1055) |
-| `GREATEST`, `LEAST` | Numbers, texts and dates |
+| `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected (by its title or its column). A column that is not grouped is not refused (no 1140 / 1055) |
+| `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
@@ -445,7 +446,8 @@ it is the default: nadb would forget it.
   `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
-  time is UTC); another name is 1298, as in a MySQL without zone tables. `NOW()`
+  time is UTC), or the name of a loaded zone (see "Named time zones"); another
+  is 1298, as in a MySQL without zone tables. `NOW()`
   and its like, `FROM_UNIXTIME`, `UNIX_TIMESTAMP(text)`, texts with an offset of
   their own, and TIMESTAMP columns read and written follow it
   (`crates/nadb-sql/src/zone.rs`: a TIMESTAMP is kept in UTC; the statement
@@ -463,6 +465,31 @@ A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
 bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
 elsewhere it is 1300. A BIT is answered as its bytes, `b'101'` is a value of
 bits, and a text written into a BIT is its bytes, all as in MySQL.
+
+### Named time zones
+
+`SET time_zone = 'Europe/London'` and names in `CONVERT_TZ` work once the zones
+are loaded, one time for the cluster, from any machine that has them:
+
+```
+nadb zones [--from DIR]          # this machine's /usr/share/zoneinfo
+mysql_tzinfo_to_sql /usr/share/zoneinfo | mysql -h HOST -P PORT -u root mysql
+```
+
+Both fill MySQL's five tables `mysql.time_zone*` through the log, so every node
+converts by the same rules, whatever its own zoneinfo says; no node reads its own.
+Run it again when the rules change: `nadb zones` writes the new rules beside the
+old, moves all names over in one statement and then deletes the old. Rows changed
+by hand are seen within a second. The tables hold changes until the end of 2037,
+as MySQL's (later years stay on the last). Until then a name is 1298 in `SET` and
+NULL in `CONVERT_TZ`.
+
+A TIMESTAMP is kept in UTC, so the hour that is twice in autumn keeps its two
+moments through `ORDER BY`, keys, `UNIX_TIMESTAMP(ts)` and an UPDATE of other
+columns; anything else works on the time as it reads, and a time written is the
+first of the two. A time in the hour that is missing in spring is refused (1292;
+with IGNORE the moment of the jump, warning 1299). All as in MySQL
+(`crates/nadb-sql/src/tz.rs`, `zone.rs`; compared by `compat/parts/zones.js`).
 
 `CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
 which every connection saw and which stayed.
@@ -570,12 +597,24 @@ not look again.) To mend a table:
   compares the two values; MySQL finds no parent for some that are equal, and
   finds one for `'b'` in `'b '`. In a PAD SPACE collation a tab or another
   control character sorts after the end of a text, not before it.
+- An aggregate in the list, HAVING or ORDER BY of a subquery that names only
+  columns of the query around it, `SELECT (SELECT SUM(t.a) FROM u) FROM t`, is
+  refused (1235): MySQL makes it an aggregate of that outer query. Not seen when
+  the column is one more subquery further in, `MAX((SELECT t.a))`: that is worked
+  out in the subquery.
 - YEAR: a user variable, a subquery or a date beside a YEAR column: `y = @v`
   is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
   are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
-  list): `SET` of anything but the settings above; named time zones in `CONVERT_TZ`
-  give NULL, as in MySQL without zone tables.
+  list): `SET` of anything but the settings above.
+- Named time zones, in the hour that is twice: MySQL's own answer depends on
+  whether it reads by an index (then a time is the first moment that reads so)
+  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants,
+  and as MySQL without an index for joins, subqueries and `<=>`; which index is
+  read may differ. `COUNT(DISTINCT ts)` counts what is read, MySQL the moments.
+  A parameter with an offset of its own (`+00:00`) keeps its moment (MySQL: only a
+  literal). `=` a time that is missing finds nothing (MySQL by an index: the moment of the
+  jump). Zones that count leap seconds (`right/...`) are refused.
 - In `ON DUPLICATE KEY UPDATE`, refused (1235): a column of the tables of a
   `SELECT DISTINCT` (put it in a derived table), a subquery that reads the table
   inserted into, `VALUES()` inside a subquery (name the row: `VALUES (...) AS new`),

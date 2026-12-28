@@ -24,6 +24,7 @@ use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unit
 use crate::catalog::*;
 use crate::adjust::At;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
+use crate::fullname::{called, shown};
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
@@ -267,18 +268,74 @@ fn check_names(e: &Expr, sources: &Sources, clause: &str) -> Result<(), String> 
     let mut err = None;
     walk(e, &mut |x| if let Expr::Col(q, n) = x {
         if err.is_none() && !n.starts_with('@') {
-            if locate(sources, q.as_deref(), n).is_none() {
-                err = Some(format!("unknown column {}{}", q.as_ref().map(|q| format!("{}.", q)).unwrap_or_default(), n));
-            } else if q.is_none() && ambiguous(sources, n) {
-                err = Some(format!("Column '{}' in {} is ambiguous", n, clause));
+            if ambiguous(sources, q.as_deref(), n) {
+                err = Some(format!("Column '{}' in {} is ambiguous", told(q.as_deref(), n), clause));
+            } else if locate(sources, q.as_deref(), n).is_none() {
+                err = Some(unknown_column(q.as_deref(), n, clause));
             }
         }
     });
     err.map_or(Ok(()), Err)
 }
 
-/// Do several tables have this column (other than by USING it)?
-fn ambiguous(sources: &Sources, n: &str) -> bool {
+/// (`q` as fullname.rs may have made it.)
+fn told(q: Option<&str>, n: &str) -> String {
+    upsert::told(q.map(shown), n)
+}
+
+/// Are two items of a SELECT the same, or the same column?
+fn same_item(sources: &Sources, a: &Expr, b: &Expr) -> bool {
+    let at = |e: &Expr| if let Expr::Col(q, n) = e { locate(sources, q.as_deref(), n) } else { None };
+    a == b || at(a).is_some_and(|x| at(b) == Some(x))
+}
+
+/// Do two items that differ have the title `n`? (ORDER BY n is refused then.)
+fn titled_twice(sources: &Sources, cols: &[Column], exprs: &[Expr], q: Option<&str>, n: &str) -> bool {
+    let mut of = cols.iter().zip(exprs).filter(|(c, _)| c.name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&c.table, q))).map(|(_, e)| e);
+    of.next().is_some_and(|a| !of.all(|b| same_item(sources, a, b)))
+}
+
+pub(crate) const OUTER_AGGREGATE: &str = "an aggregate in a subquery over columns of the query around it is not supported yet";
+
+/// An aggregate in a subquery's own list, HAVING or ORDER BY over columns of
+/// the query around it only: MySQL makes it an aggregate of that query.
+fn outer_aggregate(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> bool {
+    let mut subs = Vec::new();
+    walk(e, &mut |x| if let Expr::Subquery(q) | Expr::Exists(q) = x {
+        subs.push(q);
+    });
+    subs.iter().flat_map(|q| std::iter::once(&***q).chain(q.union.iter().map(|m| &m.1))).any(|q| {
+        let tables: Vec<TableRef> = q.from.iter().chain(q.joins.iter().map(|j| &j.table)).cloned().collect();
+        let items = q.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+        let (mut found, mut over) = (false, Vec::new());
+        items.chain(&q.having).chain(q.order_by.iter().map(|(e, _)| e)).for_each(|e| walk(e, &mut |x| match x {
+            Expr::Func(n, a) if n == window::OVER => over.extend(a.first().map(std::ptr::from_ref)),
+            x if is_agg(x) && !over.contains(&std::ptr::from_ref(x)) => {
+                let (mut out, mut own) = (false, false);
+                walk(x, &mut |c| if let Expr::Col(q, n) = c {
+                    let q = q.as_deref();
+                    let inside = lateral::sibling(&tables, q, n, cat, s);
+                    own |= inside;
+                    out |= !inside && locate(sources, q, n).is_some();
+                });
+                found |= out && !own;
+            }
+            _ => {}
+        }));
+        found
+    })
+}
+
+pub(crate) fn unknown_column(q: Option<&str>, n: &str, clause: &str) -> String {
+    format!("Unknown column '{}' in '{}'", told(q, n), clause)
+}
+
+/// Do several tables have this column (other than by USING it)? With a
+/// table before it: two of that name, in two databases.
+fn ambiguous(sources: &Sources, q: Option<&str>, n: &str) -> bool {
+    if let Some(q) = q {
+        return sources.len() > 1 && locate(sources, Some(q), n).is_none() && sources.iter().filter(|x| called(&x.binding, q) && x.def.column(n).is_some()).count() > 1;
+    }
     sources.len() > 1 && sources.iter().filter(|x| x.def.column(n).is_some() && !x.using.iter().any(|u| u.eq_ignore_ascii_case(n))).count() > 1
 }
 
@@ -295,9 +352,10 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
         let binding = binding(t).to_ascii_lowercase();
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
-            return Err(format!("Not unique table/alias: '{}'", self::binding(t)));
+            return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
         }
         hinted(t, &def)?;
+        let def = crate::zone::with_seconds(def);
         out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
         Ok(())
     };
@@ -415,7 +473,7 @@ fn hinted(t: &TableRef, def: &TableDef) -> Result<(), String> {
     for h in &t.hints {
         let begins = names.iter().filter(|n| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h))).count();
         if begins != 1 && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
-            return Err(format!("Key '{}' doesn't exist in table '{}'", h, binding(t)));
+            return Err(format!("Key '{}' doesn't exist in table '{}'", h, shown(binding(t))));
         }
     }
     Ok(())
@@ -455,8 +513,13 @@ fn locate_in(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usi
     match q {
         Some(q) => {
             let q = q.to_ascii_lowercase();
-            let si = sources.iter().position(|s| s.binding == q)?;
-            sources[si].def.column(n).map(|c| (si, c))
+            if let Some(si) = sources.iter().position(|s| s.binding == q) {
+                return sources[si].def.column(n).map(|c| (si, c));
+            }
+            // (One of two of that name: the one that has the column. If both
+            // have it the last one, joined with USING, else none: as MySQL.)
+            let of: Vec<_> = sources.iter().enumerate().filter(|(_, s)| called(&s.binding, &q)).filter_map(|(si, s)| s.def.column(n).map(|c| (si, c))).collect();
+            of.last().copied().filter(|x| of.len() == 1 || !sources[x.0].using.is_empty())
         }
         None => sources.iter().enumerate().find_map(|(si, s)| s.def.column(n).map(|c| (si, c))),
     }
@@ -480,7 +543,8 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
         match q {
             Some(q) => {
                 let q = q.to_ascii_lowercase();
-                t.iter().find(|(b, _)| *b == q).map(|(_, d)| d.clone())
+                let of = t.iter().find(|(b, _)| *b == q).or_else(|| t.iter().rev().find(|(b, d)| called(b, &q) && d.column(n).is_some()));
+                of.map(|(_, d)| d.clone())
             }
             None => t.iter().find(|(_, d)| d.column(n).is_some()).map(|(_, d)| d.clone()),
         }
@@ -1032,6 +1096,11 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "rand", _) => Some(FLOAT),
             ("std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp", _) => Some(FLOAT),
             ("sign" | "field" | "find_in_set" | "regexp_like" | "regexp_instr", _) => Some(INT),
+            ("unix_timestamp", [x]) => match (date_kind(x, sources), x) {
+                (Some(Kind::DateTime { fsp }), _) if fsp > 0 => Some(Kind::Dec { precision: 11 + fsp, scale: fsp, unsigned: false }),
+                (None, Expr::Lit(Lit::Str(t))) => t.rsplit_once('.').map(|(_, f)| f.len().min(6) as u8).filter(|f| *f > 0).map(|f| Kind::Dec { precision: 11 + f, scale: f, unsigned: false }),
+                _ => None,
+            },
             ("truncate", [x]) => part(x),
             ("truncate", [x, d]) => match (part(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
@@ -1846,6 +1915,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             c.name.starts_with(crate::catalog::HIDDEN_EXPR) && c.generated.as_ref().is_some_and(|(g, _)| same_expr(e, g, &|q, n, m| n.eq_ignore_ascii_case(m) && locate(sources, q, n).is_some_and(|(s, _)| s == si)))
         }),
     };
+    let look = |q: Option<&str>, n: &str| value_in(sources, bound, q, n);
     let val = |e: &Expr, ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx).ok();
     for c in conds {
         match c {
@@ -1860,7 +1930,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if exact_key(&sources[si].def.columns[col].kind) && matches!(crate::eval::expr_mode(other, ctx), Some(TextMode::Folded { .. })) {
                     continue;
                 }
-                let Some(v) = val(other, ctx) else { continue };
+                // (In a key a TIMESTAMP finds its own moment.)
+                let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -2327,12 +2399,14 @@ impl Test {
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
+                let clock = crate::zone::clock_text(a);
+                let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
                 }
             }
             if whole.is_none() {
-                whole = Some(cell.value()?);
+                whole = Some(crate::zone::clock(cell.value()?));
             }
             Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
         };
@@ -2381,6 +2455,8 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 #[derive(Default)]
 struct Pick<'a> {
     need: Option<&'a [bool]>,
+    /// zone::unmark; empty but in a named zone.
+    seconds: Vec<(usize, usize)>,
     /// By column, ascending.
     tests: Vec<Test>,
     /// Rows it may still look at (None: any number); the next is an error.
@@ -2395,7 +2471,7 @@ impl<'a> Pick<'a> {
         let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.as_deref(), tests, most: None }, n)
+        (Pick { need: sources[si].need.as_deref(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
@@ -2403,7 +2479,9 @@ impl<'a> Pick<'a> {
     }
 
     fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-        row_decode_some(b, ncols, self.need)
+        let mut row = row_decode_some(b, ncols, self.need)?;
+        crate::zone::unmark(&self.seconds, &mut row);
+        Ok(row)
     }
 
     fn passes(&self, b: &[u8]) -> Result<bool, String> {
@@ -2797,7 +2875,9 @@ fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(R
                 Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, &key, &bytes)?))?,
                 None => bytes,
             };
-            row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?
+            let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
+            crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
+            row
         };
         groups.feed(how, sources, &vec![Some(vals.into())], 0, ctx, charge).ok()
     };
@@ -2871,9 +2951,9 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     };
     let parts = std::sync::Mutex::new(Some(Vec::new()));
     let (list, base) = (&sources.list, &*ctx);
-    let zone = crate::zone::offset();
+    let zone = crate::zone::here();
     let work = |rows: &mut crate::catalog::ParRows| {
-        let _zone = crate::zone::Zone::new(zone);
+        let _zone = zone.enter();
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let src = &sources[0];
         let mut ctx = Ctx { rng: 0, ..base.clone() };
@@ -2885,6 +2965,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
                 return Ok(());
             }
             crate::value::row_decode_into(v, src.def.columns.len(), pick.need, row[0].as_mut().unwrap().own())?;
+            crate::zone::unmark(&pick.seconds, row[0].as_mut().unwrap().own());
             for c in &filter[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), &mut ctx)?) {
                     return Ok(());
@@ -3178,7 +3259,7 @@ fn nested_cols(sel: &Select, out: &mut Vec<(Option<String>, String)>) {
 }
 
 /// A SELECT's own expressions (list, joins, WHERE, GROUP BY, HAVING, ORDER BY).
-fn select_exprs(sel: &Select) -> Vec<&Expr> {
+pub(crate) fn select_exprs(sel: &Select) -> Vec<&Expr> {
     let mut v: Vec<&Expr> = sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None }).collect();
     v.extend(sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())));
     v
@@ -3300,7 +3381,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             }
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
-                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) },
+                // (A TIMESTAMP of the later of two equal hours: zone::sought.)
+                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(crate::zone::moment_lit(q, n, outer).unwrap_or(lit)), ty: format!("datetime({})", fsp) },
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -4710,7 +4792,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 let mut any = false;
                 for src in sources.iter() {
                     if let Some(q) = q {
-                        if !src.binding.eq_ignore_ascii_case(q) {
+                        if !called(&src.binding, q) {
                             continue;
                         }
                     }
@@ -4721,13 +4803,17 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                 }
                 if !any {
-                    return Err(format!("unknown table {} in {}.*", q.clone().unwrap_or_default(), q.clone().unwrap_or_default()));
+                    return Err(format!("Unknown table '{}'", q.as_ref().map(|q| q.replace(upsert::OF_DB, ".")).unwrap_or_default()));
                 }
             }
             SelItem::Expr(e, alias) => {
                 let mut col = match e {
                     Expr::Col(q, n) if !n.starts_with('@') => {
-                        let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
+                        let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| {
+                            // (An item before it may be the one that is told.)
+                            let first = sel.items.iter().find_map(|i| if let SelItem::Expr(e, _) = i { check_names(e, &sources, "field list").err() } else { None });
+                            first.unwrap_or_else(|| unknown_column(q.as_deref(), n, "field list"))
+                        })?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
                         Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
@@ -4758,18 +4844,27 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     // HAVING may name select aliases; without groups it filters rows, and
     // names nothing but what is selected.
     let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
-    let mut unknown = None;
+    let (mut unknown, mut twice) = (None, None);
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
-            let found = (0..cols.len()).find(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| cols[i].table.eq_ignore_ascii_case(q)));
+            let mut titled = (0..cols.len()).filter(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&cols[i].table, q)));
+            let found = titled.next();
+            if found.is_some_and(|i| !titled.all(|j| same_item(&sources, &exprs[i], &exprs[j]))) {
+                twice = twice.take().or(Some(format!("Column '{}' in having clause is ambiguous", told(q, n))));
+            }
+            // (A column selected under another name.)
+            let found = found.or_else(|| locate(&sources, q, n).and_then(|_| exprs.iter().position(|e| same_item(&sources, e, &Expr::Col(q.map(str::to_string), n.to_string())))));
             if found.is_none() && !n.starts_with('@') {
-                unknown = unknown.take().or(Some(n.to_string()));
+                unknown = unknown.take().or(Some(unknown_column(q, n, "having clause")));
             }
             found.map(|i| exprs[i].clone())
         })
     });
-    if let (false, Some(n)) = (grouped, unknown) {
-        return Err(format!("unknown column {} in the having clause", n));
+    if let Some(e) = twice.or(unknown.filter(|_| !grouped)) {
+        return Err(e);
+    }
+    if sel.having.as_ref().is_some_and(|h| outer_aggregate(h, &sources, cat, s)) {
+        return Err(OUTER_AGGREGATE.into());
     }
     let and = |a: Option<Expr>, b: Option<Expr>| match (a, b) {
         (Some(a), Some(b)) => Some(Expr::Binary("and".into(), Box::new(a), Box::new(b))),
@@ -4793,33 +4888,47 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
     let mut plain = true; // columns, values, operators and aggregates only
     let mut subquery = false;
-    let clauses = sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))).map(|e| (e, false, "on clause")).chain(sel.filter.iter().map(|e| (e, false, "where clause")));
-    let clauses = clauses.chain(exprs.iter().map(|e| (e, false, "field list"))).chain(sel.group_by.iter().map(|e| (e, true, "group statement")));
+    // (In the order MySQL looks: which error is told goes by it.)
+    let clauses = exprs.iter().map(|e| (e, false, "field list")).chain(sel.filter.iter().map(|e| (e, false, "where clause")));
+    let clauses = clauses.chain(sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))).map(|e| (e, false, "on clause")));
+    let clauses = clauses.chain(sel.group_by.iter().map(|e| (e, true, "group statement")));
     let clauses = clauses.chain(sel.having.iter().map(|e| (e, true, "having clause"))).chain(sel.order_by.iter().map(|(e, _)| (e, true, "order clause")));
     for (e, aliases, clause) in clauses {
-        let mut unknown = None;
-        let mut twice = None;
+        // The first name that will not do, and whether two tables have it.
+        let mut bad = None;
+        let mut summed = false;
         walk(e, &mut |x| match x {
             Expr::Col(_, n) if n.starts_with('@') => {}
             Expr::Col(q, n) => match locate(&sources, q.as_deref(), n) {
                 Some((si, c)) => {
                     need[si][c] = true;
-                    if q.is_none() && twice.is_none() && ambiguous(&sources, n) && !(aliases && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
-                        twice = Some(n);
+                    if aliases && std::ptr::eq(x, e) && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                        bad = bad.or(Some((q, n, true)));
+                    }
+                    if q.is_none() && bad.is_none() && ambiguous(&sources, None, n) && !(aliases && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
+                        bad = Some((q, n, true));
                     }
                 }
-                None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {}
-                None => unknown = unknown.or(Some(n)),
+                None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {
+                    if !sources.is_empty() && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                        bad = bad.or(Some((q, n, true)));
+                    }
+                }
+                None if ambiguous(&sources, q.as_deref(), n) => bad = bad.or(Some((q, n, true))),
+                None => bad = bad.or(Some((q, n, false))),
             },
-            Expr::Subquery(_) | Expr::Exists(_) => (plain, subquery) = (false, true),
+            Expr::Subquery(_) | Expr::Exists(_) => {
+                (plain, subquery) = (false, true);
+                summed |= !matches!(clause, "where clause" | "on clause" | "group statement") && outer_aggregate(x, &sources, cat, s);
+            }
             Expr::Func(..) if !is_agg(x) => plain = false,
             _ => {}
         });
-        if let Some(n) = unknown {
-            return Err(format!("unknown column {}", n));
+        if let Some((q, n, twice)) = bad {
+            return Err(if twice { format!("Column '{}' in {} is ambiguous", told(q.as_deref(), n), clause) } else { unknown_column(q.as_deref(), n, clause) });
         }
-        if let Some(n) = twice {
-            return Err(format!("Column '{}' in {} is ambiguous", n, clause));
+        if summed {
+            return Err(OUTER_AGGREGATE.into());
         }
     }
     if !subquery {
@@ -4828,6 +4937,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             src.need = Some(n);
         }
     }
+    select_exprs(sel).into_iter().for_each(crate::tz::prepare);
     let calm_write = !select_exprs(sel).into_iter().any(|e| join::may_fail(e, ctx));
     if sel.lock.is_none() && calm_write {
         join::tighten(&mut sources, sel.filter.as_ref(), ctx);
@@ -4929,7 +5039,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     if !grouped {
-        let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
+        // (By a TIMESTAMP: by its moment.)
+        let stamp = |e: &Expr| !sel.distinct && cell_of(e, &sources).is_some_and(|(si, c)| sources[si].def.columns[c].stamp);
+        let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| match alias_of(e) {
+            Some(i) if crate::zone::named() && stamp(&exprs[i]) => Err(crate::zone::moment(&exprs[i], true)),
+            Some(i) => Ok(i),
+            None => Err(crate::zone::moment(e, stamp(e))),
+        }).collect();
         let out_at: Vec<_> = exprs.iter().map(|e| cell_of(e, &sources)).collect();
         let key_at: Vec<_> = order_exprs.iter().map(|o| o.as_ref().err().and_then(|e| cell_of(e, &sources))).collect();
         let make = |sources: &Sources, row: &Row, ctx: &mut Ctx| -> Result<Vec<Value>, String> { exprs.iter().zip(&out_at).map(|(e, at)| value_at(e, *at, sources, row, ctx)).collect() };
@@ -5827,12 +5943,17 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        conjuncts(&typed(&with_session(f, s), &sources, true)?, &mut conds);
+        let f = with_session(f, s);
+        check_names(&f, &sources, "where clause")?;
+        conjuncts(&typed(&f, &sources, true)?, &mut conds);
     }
+    order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
+    let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
+    let def = crate::zone::without_seconds(&sources[0].def);
     if explain::on() {
         explain::written(&sources, &conds, order_by, rd, ctx)?;
-        return Ok((sources[0].def.clone(), Vec::new()));
+        return Ok((def, Vec::new()));
     }
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
@@ -5851,7 +5972,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         })();
         match r {
             Ok(Some(keys)) => {
-                out.push((pk.to_vec(), row.into_iter().next().unwrap().unwrap().into_own(), keys));
+                out.push((pk.to_vec(), crate::zone::mark(&sources[0].def, row.into_iter().next().unwrap().unwrap().into_own(), &[]), keys));
                 Ok(!(early && limit.is_some_and(|l| out.len() as u64 >= l)))
             }
             Ok(None) => Ok(true),
@@ -5878,7 +5999,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         });
     }
     let n = limit.map(|l| l as usize).unwrap_or(usize::MAX);
-    Ok((sources[0].def.clone(), out.into_iter().take(n).map(|(pk, v, _)| (pk, v)).collect()))
+    Ok((def, out.into_iter().take(n).map(|(pk, v, _)| (pk, v)).collect()))
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -5907,8 +6028,13 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let named = |q: &str| q.eq_ignore_ascii_case(binding(&u.table));
     let mut targets: Vec<(usize, Expr)> = Vec::new();
     for (q, c, e) in &u.sets {
-        let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| format!("unknown column {}{} in {}", q.as_ref().map(|q| format!("{}.", q)).unwrap_or_default(), c, t.name))?;
+        let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| unknown_column(q.as_deref(), c, "field list"))?;
         settable(&t, i)?;
+        if !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
+            let mut own = one_source(&t);
+            own.list[0].binding = binding(&u.table).to_ascii_lowercase();
+            check_names(e, &own, "field list")?;
+        }
         targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
@@ -5944,6 +6070,10 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
+        // (A TIMESTAMP set to itself stays the moment it is.)
+        Expr::Col(q, n) if t.columns[ci].stamp && crate::zone::named() && t.column(n) == Some(ci) && crate::zone::is_second(q.as_deref(), n, look) => {
+            return Ok(look(q.as_deref(), n).filter(crate::zone::is_later).or_else(|| look(q.as_deref(), &crate::zone::second_of(n))).unwrap_or(Value::Null));
+        }
         _ => eval(e, &look, ctx)?,
     };
     if at.ignore {
@@ -6026,22 +6156,32 @@ fn all_tables<'a>(table: &'a TableRef, joins: &'a [Join]) -> impl Iterator<Item 
     std::iter::once(table).chain(joins.iter().map(|j| &j.table))
 }
 
-/// The table each assignment of an UPDATE names (None: named without one).
+/// The table each assignment of an UPDATE names (None: named without one,
+/// or by a name that two have).
 fn set_table(u: &Update, q: Option<&str>) -> Result<Option<usize>, String> {
     let Some(q) = q else { return Ok(None) };
     let at = all_tables(&u.table, &u.joins).position(|t| binding(t).eq_ignore_ascii_case(q));
-    at.map(Some).ok_or_else(|| format!("unknown column {}.* in field list", q))
+    if at.is_none() && all_tables(&u.table, &u.joins).any(|t| called(binding(t), q)) {
+        return Ok(None);
+    }
+    at.map(Some).ok_or_else(|| unknown_column(Some(q), "*", "field list"))
 }
 
-/// The tables a DELETE over several takes rows from: an aliased one by its
+/// The tables a DELETE over several takes rows from (two of one name in two
+/// databases: only without aliases): an aliased one by its
 /// alias only (as MySQL).
 fn delete_tables(d: &Delete, database: &str) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
     for (db, n) in &d.targets {
+        let two = db.is_none() && all_tables(&d.table, &d.joins).filter(|t| called(binding(t), n)).count() > 1;
         let is = |t: &TableRef| match db {
-            None => binding(t).eq_ignore_ascii_case(n),
-            Some(db) => t.alias.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(&t.name)) && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database).eq_ignore_ascii_case(db),
+            // (Of two of that name the default database's.)
+            None => called(binding(t), n) && (!two || t.sub.is_none() && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database) == database),
+            Some(db) => t.alias.as_ref().is_none_or(|a| shown(a).eq_ignore_ascii_case(&t.name)) && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database).eq_ignore_ascii_case(db),
         };
+        if two && all_tables(&d.table, &d.joins).any(|t| called(binding(t), n) && !t.name.eq_ignore_ascii_case(n)) {
+            return Err(format!("Not unique table/alias: '{}'", n));
+        }
         let at = all_tables(&d.table, &d.joins).position(is).ok_or_else(|| format!("Unknown table '{}' in MULTI DELETE", n))?;
         if out.contains(&at) {
             return Err(format!("Not unique table/alias: '{}'", n));
@@ -6114,6 +6254,11 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     Ok((sources, conds))
 }
 
+/// The primary key of a row that was read.
+fn read_key(t: &TableDef, row: &[Value]) -> Vec<u8> {
+    if crate::zone::named() && crate::zone::has_stamp(t) { pk_bytes(t, &crate::zone::mark(t, row.to_vec(), &[])) } else { pk_bytes(t, row) }
+}
+
 fn updatable(src: &Source, verb: &str) -> Result<(), String> {
     if src.db == DERIVED_DB || src.db == "information_schema" {
         return Err(format!("The target table {} of the {} is not updatable", src.short, verb));
@@ -6142,14 +6287,15 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
         let (sources, conds) = open_join(table, joins, &u.filter, cat, ctx, s)?;
         let mut sets: Vec<(usize, usize, Expr)> = Vec::new();
         for (q, c, e) in &u.sets {
-            let si = match set_table(u, q.as_deref())? {
+            let q = q.as_deref();
+            let si = match set_table(u, q).map_err(|_| unknown_column(q, c, "field list"))? {
                 Some(si) => si,
-                None if ambiguous(&sources, c) => return Err(format!("Column '{}' in field list is ambiguous", c)),
-                None => locate(&sources, None, c).ok_or_else(|| format!("unknown column {}", c))?.0,
+                None if ambiguous(&sources, q, c) => return Err(format!("Column '{}' in field list is ambiguous", told(q, c))),
+                None => locate(&sources, q, c).ok_or_else(|| unknown_column(q, c, "field list"))?.0,
             };
             updatable(&sources[si], "UPDATE")?;
             let t = &sources[si].def;
-            let ci = t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, t.name))?;
+            let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
             settable(t, ci)?;
             let e = into_kind(&with_session(e, s), &t.columns[ci].kind, &sources);
             let e = as_json(&as_members(&e, &sources), &sources);
@@ -6172,7 +6318,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             for b in &found[i + 1..] {
                 let (x, y) = (&sources[a.si], &sources[b.si]);
                 if x.def.name == y.def.name && a.set.iter().chain(&b.set).any(|c| x.def.pk.iter().any(|p| p.col == *c)) {
-                    return Err(format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'", x.binding, y.binding));
+                    return Err(format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'", shown(&x.binding), shown(&y.binding)));
                 }
             }
         }
@@ -6184,7 +6330,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut fresh: Vec<Option<Vec<u8>>> = Vec::with_capacity(found.len());
             let mut work: Option<Row> = None;
             for f in &found {
-                let pk = row[f.si].as_ref().map(|r| pk_bytes(&sources[f.si].def, r));
+                let pk = row[f.si].as_ref().map(|r| read_key(&sources[f.si].def, r));
                 fresh.push(pk.filter(|pk| match f.at.get(pk) {
                     // (The first table's row is read as changed from then on,
                     // the others' as they were: what MySQL does.)
@@ -6204,7 +6350,11 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
                     let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false })?;
-                    work[*si].as_mut().unwrap().own()[*ci] = v;
+                    let r = work[*si].as_mut().unwrap().own();
+                    r[*ci] = v;
+                    if let Some((_, h)) = crate::zone::seconds_in(&sources[*si].def).iter().find(|(c, _)| c == ci) {
+                        r[*h] = Value::Null;
+                    }
                 }
             }
             for (f, pk) in found.iter_mut().zip(fresh) {
@@ -6219,8 +6369,11 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
         Ok((sources, found))
     })?;
     for f in found {
+        let read = &sources[f.si].def;
+        let def = crate::zone::without_seconds(read);
         for (pk, old, new) in f.rows {
-            w.row(&sources[f.si].def, &f.set, &pk, old, new, ctx)?;
+            let (old, new) = (crate::zone::mark(read, old, &[]), crate::zone::mark(read, new, &f.set));
+            w.row(&def, &f.set, &pk, old, new, ctx)?;
         }
     }
     Ok(())
@@ -6241,7 +6394,7 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         join_rows(&sources, &conds, true, rd, ctx, &mut |row| {
             for f in &mut found {
                 let Some(r) = &row[f.si] else { continue };
-                let pk = pk_bytes(&sources[f.si].def, r);
+                let pk = read_key(&sources[f.si].def, r);
                 if !f.at.contains_key(&pk) {
                     charge.add(row_bytes(r) + 2 * pk.len() + 96)?;
                     f.at.insert(pk.clone(), f.rows.len());
@@ -6266,8 +6419,11 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         };
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
+        let read = &sources[f.si].def;
+        let def = crate::zone::without_seconds(read);
         for (pk, vals, _) in f.rows {
-            out.affected += delete_row(cat, &sources[f.si].def, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
+            let vals = crate::zone::mark(read, vals, &[]);
+            out.affected += delete_row(cat, &def, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
         }
     }
     Ok((batch, out))
@@ -6371,6 +6527,9 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     for (ci, c) in t.columns.iter().enumerate() {
         if c.on_update_now && !set.contains(&ci) {
             vals[ci] = Value::Text(ctx.now.clone()).coerce(&c.kind)?;
+            if c.stamp {
+                vals[ci] = crate::zone::present(std::mem::replace(&mut vals[ci], Value::Null));
+            }
         }
     }
     for (ci, c) in t.columns.iter().enumerate() {
@@ -7100,7 +7259,7 @@ mod tests {
         assert!(q(&db, "SELECT id FROM users HAVING 0").is_empty());
         assert!(q(&db, "SELECT 1 AS k HAVING k = 2").is_empty());
         let Stmt::Select(sel) = crate::parse_script("SELECT id FROM users HAVING age = 30").unwrap().remove(0).stmt else { unreachable!() };
-        assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("unknown column age"));
+        assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("Unknown column 'age' in 'having clause'"));
     }
 
     #[test]
@@ -7171,9 +7330,9 @@ mod tests {
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = 1, k = 3", "Column 'k' in field list is ambiguous"),
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = k", "Column 'k' in field list is ambiguous"),
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = 1 WHERE k = 1", "Column 'k' in where clause is ambiguous"),
-            ("UPDATE a JOIN b ON a.id = b.id SET zz = 3", "unknown column zz"),
-            ("UPDATE a SET b.x = 3", "unknown column b.x"),
-            ("UPDATE a t SET a.x = 3", "unknown column a.x"),
+            ("UPDATE a JOIN b ON a.id = b.id SET zz = 3", "Unknown column 'zz' in 'field list'"),
+            ("UPDATE a SET b.x = 3", "Unknown column 'b.x' in 'field list'"),
+            ("UPDATE a t SET a.x = 3", "Unknown column 'a.x' in 'field list'"),
             ("UPDATE a JOIN a ON 1 SET a.x = 3", "Not unique table/alias: 'a'"),
             ("UPDATE a JOIN (SELECT 1 id) d ON d.id = a.id SET d.id = 1", "The target table d of the UPDATE is not updatable"),
             ("DELETE a FROM a t", "Unknown table 'a' in MULTI DELETE"),
@@ -7195,7 +7354,7 @@ mod tests {
         // An alias hides the table's own name.
         run(&db, "INSERT INTO a VALUES (1,5,0,0),(2,6,0,0)").unwrap();
         assert_eq!(q(&db, "SELECT a.x FROM a p JOIN a ON a.id = p.id + 1"), vec![vec!["6"]]);
-        assert!(q_err(&db, "SELECT a.x FROM a p").contains("unknown column"));
+        assert!(q_err(&db, "SELECT a.x FROM a p").contains("Unknown column"));
         assert!(q_err(&db, "SELECT id FROM a JOIN c ON c.aid = a.id").contains("ambiguous"));
     }
 
@@ -7479,7 +7638,8 @@ mod tests {
         );
         assert_eq!(q(&db, "SELECT body FROM m WHERE t = 1 UNION ALL SELECT body FROM n").len(), 4);
         assert_eq!(q(&db, "SELECT body FROM m WHERE t = 1 UNION SELECT body FROM n ORDER BY body"), vec![vec!["a"], vec!["b"], vec!["x"]]);
-        assert_eq!(q(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY m.body DESC LIMIT 2"), vec![vec!["x"], vec!["d"]]);
+        assert_eq!(q(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY body DESC LIMIT 2"), vec![vec!["x"], vec!["d"]]);
+        assert_eq!(q_err(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY m.body DESC LIMIT 2"), "Table 'm' from one of the SELECTs cannot be used in global ORDER clause");
         assert_eq!(q(&db, "(SELECT body FROM m ORDER BY seq DESC LIMIT 1) UNION ALL (SELECT body FROM n ORDER BY id LIMIT 1) ORDER BY 1"), vec![vec!["b"], vec!["b"]]);
         // Numbers of either sign type are the same value; mixed column types.
         assert_eq!(q(&db, "SELECT 1 UNION SELECT CAST(1 AS UNSIGNED)"), vec![vec!["1"]]);
@@ -7766,7 +7926,7 @@ mod tests {
         for sql in ["SELECT id FROM none WHERE bad = 1", "SELECT id FROM k WHERE bad = 1 LIMIT 0", "SELECT id FROM k ORDER BY bad LIMIT 0", "SELECT id FROM k GROUP BY bad LIMIT 0", "SELECT id FROM none HAVING bad = 1",
             "SELECT id FROM k WHERE EXISTS (SELECT bad FROM k) LIMIT 0", "SELECT id FROM k WHERE id = 1 AND k.bad = 1", "SELECT k.id FROM k JOIN none n ON n.bad = k.id"] {
             let r = try_q(sql);
-            assert!(r.as_ref().is_err_and(|e| e.contains("unknown column")), "{}: {:?}", sql, r);
+            assert!(r.as_ref().is_err_and(|e| e.contains("Unknown column")), "{}: {:?}", sql, r);
         }
         for sql in ["SELECT id FROM k ORDER BY SLEEP(id) LIMIT 0", "SELECT id FROM k WHERE EXISTS (SELECT 1 FROM missing) LIMIT 0"] {
             assert!(try_q(sql).is_err(), "{}", sql);
@@ -8516,7 +8676,7 @@ mod tests {
             ("SELECT ROW_NUMBER() OVER () r FROM w HAVING r = 1", "in this context"),
             ("SELECT SUM(x) OVER (RANGE 1 PRECEDING) FROM w", "exactly one ORDER BY"),
             ("SELECT NTILE(0) OVER () FROM w", "Incorrect arguments to ntile"),
-            ("SELECT ROW_NUMBER() OVER (ORDER BY nosuch) FROM w", "unknown column"),
+            ("SELECT ROW_NUMBER() OVER (ORDER BY nosuch) FROM w", "Unknown column"),
         ] {
             assert!(q_err(&db, sql).contains(why), "{}: {}", sql, q_err(&db, sql));
         }
@@ -8569,7 +8729,7 @@ mod tests {
         ] {
             assert_eq!(show(q).unwrap(), want, "{}", q);
         }
-        assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("unknown column"));
+        assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("Unknown column"));
         assert!(show("SHOW TABLES WHERE nope = 1").is_err());
         run(&db, "DROP INDEX u_name ON u").unwrap();
         assert_eq!(show("SHOW INDEX FROM u").unwrap().len(), 1);

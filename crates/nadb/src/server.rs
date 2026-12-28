@@ -2552,6 +2552,7 @@ impl Asker {
                         Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
                         Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                         Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
+                        Some(("tn", v)) => (who.time_zone, who.offset) = (String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned(), nadb_sql::tz::NAMED),
                         Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                         Some(("temp", v)) => who.temp = v.parse().ok(),
                         Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
@@ -2583,7 +2584,7 @@ impl Asker {
             }
             let stmt = match given {
                 Some(st) => Ok(Some(st)),
-                None => nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
+                None => nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
             };
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
@@ -3007,7 +3008,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
             format!(
                 "{{\"name\":\"{}\",\"table\":\"{}\",{}\"type\":{}}}",
                 esc(&c.name),
-                esc(&c.table),
+                esc(nadb_sql::fullname::shown(&c.table)),
                 // MySQL's flags (P250): both protocols' column definitions.
                 rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
                 match (&c.kind, c.sort) {

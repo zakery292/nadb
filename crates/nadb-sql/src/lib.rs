@@ -18,6 +18,7 @@ pub mod deprecated;
 pub mod describe;
 pub mod ddl;
 pub mod fsum;
+pub mod fullname;
 pub mod funcs;
 pub mod hashfn;
 mod inflate;
@@ -33,6 +34,7 @@ pub mod showstatus;
 pub mod session;
 pub mod split;
 pub mod temporary;
+pub mod tz;
 #[cfg(test)]
 mod testkit;
 pub mod upkeep;
@@ -41,4 +43,4 @@ pub mod views;
 pub mod warn;
 mod zone;
 
-pub use parser::{parse_script, ParseError, Parsed, Parser};
+pub use parser::{parse_in, parse_script, ParseError, Parsed, Parser};

@@ -9,10 +9,12 @@
 //   { name, about, tables, file }          a fixed list, fixed/<file>.sql: one
 //        statement a line, {db} is the database, `-- with [1]` its parameters
 //   { name, about, tables, run(ctx) }      anything else (row locks)
+// {db} in any statement is the database; with `second` there is another one
+// beside it, {db}_two.
 // Optional: tol (for doubles), names (compare column names too).
 const fs = require('fs');
 const path = require('path');
-const { Server } = require('./server');
+const { Server, makeDatabase, dropDatabase } = require('./server');
 const { random } = require('./random');
 const { compare, reason, text } = require('./compare');
 
@@ -87,9 +89,11 @@ const fixed = (file) => fs.readFileSync(path.join(__dirname, '..', 'fixed', file
 /** opt: { nadb, mysql, db, seed, seconds, plant, at: [round, number] or null, log } */
 async function runPart(part, opt) {
   const tally = new Tally(part, opt), t0 = Date.now();
+  if (part.second) for (const at of [opt.nadb, opt.mysql]) await makeDatabase(at, `${opt.db}_two`);
   const nadb = await new Server('nadb', opt.nadb, opt.db).open();
   const mysql = await new Server('mysql', opt.mysql, opt.db).open().catch((e) => { nadb.close(); throw e; });
-  const both = (sql, params) => Promise.all([nadb.ask(sql, params), mysql.ask(sql, params)]);
+  const named = (sql) => sql.replace(/\{db\}/g, opt.db);
+  const both = (sql, params) => Promise.all([nadb.ask(named(sql), params), mysql.ask(named(sql), params)]);
   const drop = async () => { for (const t of [...(part.tables || [])].reverse()) await both(`DROP TABLE IF EXISTS ${t}`); };
   const say = (sql, a, b) => { if (opt.at) opt.log(`${sql};${a ? `\n  -- nadb:  ${text(a)}\n  -- mysql: ${text(b)}` : ''}`); };
   try {
@@ -104,6 +108,7 @@ async function runPart(part, opt) {
       }
     } else await rounds();
     await drop();
+    if (part.second) for (const at of [opt.nadb, opt.mysql]) await dropDatabase(at, `${opt.db}_two`);
   } finally { nadb.close(); mysql.close(); }
   tally.ms = Date.now() - t0;
   return tally;
@@ -126,7 +131,7 @@ async function runPart(part, opt) {
         const [a, b] = await both(q.sql, q.params);
         say(q.sql, a, b);
         const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
-        let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, q.sql, q.params));
+        let good = await tally.judge(shown, a, b, `${round}.${i}`, r, plans(mysql, named(q.sql), q.params));
         for (const look of (good && q.after) || []) {
           const [x, y] = await both(look);
           if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); break; }

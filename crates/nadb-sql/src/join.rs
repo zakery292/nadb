@@ -230,7 +230,10 @@ impl Fast {
         let mut k = prefix(t.id, self.index.map_or(0, |i| t.indexes[i].id));
         for ((c, e, at), p) in self.parts.iter().zip(parts) {
             let made;
+            // (A TIMESTAMP finds its own moment.)
+            let own = if t.columns[*c].stamp { crate::zone::sought(e, &|q, n| lookup(sources, row, q, n)) } else { None };
             let v = match at {
+                _ if own.is_some() => own.as_ref().expect("just looked"),
                 Some(at) => cell(row, *at),
                 None => match eval(e, &|q, n| lookup(sources, row, q, n), ctx) {
                     Ok(v) => {
@@ -1468,14 +1471,14 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
         return false;
     }
     // (div0 is a shared flag, so what a thread meets is seen here.)
-    let (list, base, zone) = (&sources.list, &ctx.clone(), crate::zone::offset());
+    let (list, base, zone) = (&sources.list, &ctx.clone(), crate::zone::here());
     // Its rows that pass its own conditions, once one needs to know.
     let mut long = None;
     let mut count = || {
         *long.get_or_insert_with(|| {
             let all = AtomicUsize::new(0);
             rd.parallel(&start, &end, &|rows| {
-                let _zone = crate::zone::Zone::new(zone);
+                let _zone = zone.enter();
                 let sources = Sources { list: list.clone(), found: Vec::new().into() };
                 let mut ctx = Ctx { rng: 0, ..base.clone() };
                 let step = steps(&sources, filter, &mut ctx).swap_remove(0);
@@ -1529,7 +1532,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let moves = order.iter().enumerate().any(|(a, b)| a != *b);
     let written = || Sources { list: (0..n).map(|i| list[order.iter().position(|&o| o == i).unwrap()].clone()).collect(), found: Vec::new().into() };
     let ran = rd.parallel(&start, &end, &|rows| {
-        let _zone = crate::zone::Zone::new(zone);
+        let _zone = zone.enter();
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let written = written();
         let mut ctx = Ctx { rng: 0, ..base.clone() };

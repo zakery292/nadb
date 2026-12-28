@@ -15,6 +15,7 @@
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
+//!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
@@ -52,6 +53,7 @@ mod check;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod zones;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
 #[cfg(feature = "alloc-trace")]
@@ -92,7 +94,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--html", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -100,6 +102,7 @@ fn real_main() {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("backup") => &["--cluster", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
+            Some("zones") => &["--cluster", "--from"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
             Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
@@ -232,6 +235,12 @@ fn real_main() {
                 std::process::exit(check_page::serve(p.parse().unwrap_or_else(|_| die("--page takes a port"))));
             }
             std::process::exit(check::run(&files, &check::Ask { queries: get("--queries"), db: get("--db"), report: get("--report"), html: get("--html"), source: get("--source"), beside: get("--beside"), progress: flag("--progress") }));
+        }
+        Some("zones") => {
+            if !positional.is_empty() {
+                die("usage: nadb zones [--from DIR] (default /usr/share/zoneinfo)");
+            }
+            zones::load(cluster(), &get("--from").unwrap_or_else(|| "/usr/share/zoneinfo".into()));
         }
         Some("bench") => bench(
             &cluster(),

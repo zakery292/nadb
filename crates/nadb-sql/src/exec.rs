@@ -313,7 +313,7 @@ fn omitted_required(c: &ColDef) -> Result<(), String> {
 pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> {
     match &c.default {
         Some(Dflt::Value(l)) => match lit_value(l).into_column(&c.kind)? {
-            Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shifted(&t, crate::zone::offset()))),
+            Value::Text(t) if c.stamp => Ok(Value::Text(crate::zone::shown(&t))),
             v => Ok(v),
         },
         Some(Dflt::Keyword(k, p)) => {
@@ -324,7 +324,8 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
                     Kind::DateTime { fsp } => fsp,
                     _ => p.unwrap_or(0) as u8,
                 };
-                Value::Text(ctx.now_at(fsp)).coerce(&c.kind)
+                let v = Value::Text(ctx.now_at(fsp)).coerce(&c.kind)?;
+                Ok(if c.stamp { crate::zone::present(v) } else { v })
             }
         }
         Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e, &Session::default()), &|_, _| None, ctx)?.coerce(&c.kind),
@@ -854,7 +855,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
     }
-    if s.offset != 0 && crate::zone::has_stamp(t) {
+    if s.offset != 0 && (s.offset == crate::tz::NAMED || crate::zone::has_stamp(t)) {
         return Ok(None);
     }
     let now = &crate::zone::shifted(now, s.offset);
