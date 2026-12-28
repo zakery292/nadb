@@ -146,6 +146,15 @@ eight counters had 5,630 refusals for 1,449 done in 4 s, MySQL 4,966 for
   "transaction lost". A transaction idle for 10 minutes is rolled back; a
   client that disconnects mid-transaction has it rolled back at once.
 
+- A statement whose outcome nobody knows (the Peacekeeper died, froze or lost
+  its majority while it ran) answers 1053, SQL state 08S01: look before doing
+  it again, as after a lost connection with MySQL. 1205 and 1213 say for sure
+  that nothing was done. A SELECT outside of a transaction is asked again by
+  the node itself.
+- A connection does not depend on the node that led when it was opened: when
+  another one takes over, its next statement goes there, and one that waits is
+  answered within a second or so (`scripts/freeze-test.js`).
+
 `compat/bank.js`: 16 connections move money between 20 accounts for 20 s
 (3,103 commits, 4,745 conflicts retried) and, in a second run, with the
 Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits

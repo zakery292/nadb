@@ -46,7 +46,7 @@ const conn = (i) => { const [host, port] = eps[i % eps.length].split(':'); retur
         await c.query('UPDATE acct SET bal = ? WHERE id = ?', [rb.bal + amt, b]);
         try { await c.query('COMMIT'); stats.committed++; } catch (e) {
           if (e.errno === 1213) stats.conflicts++;
-          else if (e.errno === 1205) stats.unknown++; // may or may not have committed
+          else if (e.errno === 1053) stats.unknown++; // may or may not have committed
           else throw e;
         }
       } catch (e) {

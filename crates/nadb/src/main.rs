@@ -716,6 +716,10 @@ pub struct SqlConn {
     pub key: Option<(u64, nadb_store::cpu::Stop)>,
     /// Where `conn` goes to.
     at: String,
+    /// The statement only reads: once more, should its link break.
+    again: bool,
+    /// Who led, as this node knew it when `conn` was opened (links::moved).
+    seen: u64,
     /// The link is not for the next client: a statement is on its way, or
     /// one was given up on and may still do something.
     spoilt: bool,
@@ -742,7 +746,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), spoilt: false, looks: LOOKS }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS }
     }
 
     /// For the clients of node `me`.
@@ -754,9 +758,11 @@ impl SqlConn {
 
     /// `ask`: do not go by who this node thinks leads.
     fn connect(&mut self, addr: Option<String>, ask: bool) {
+        let seen = links::seen();
         let known = || (self.via.is_some() && !ask).then(|| links::leader(&self.members)).flatten();
         let addr = addr.or_else(known).or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
         self.at = addr.clone().unwrap_or_default();
+        self.seen = seen;
         self.spoilt = false;
         self.here = addr.as_deref().filter(|_| self.via.is_some()).and_then(direct::Direct::to);
         if self.here.is_some() {
@@ -764,7 +770,7 @@ impl SqlConn {
             return;
         }
         self.conn = addr.and_then(|a| {
-            let s = link::connect(&a, Role::Client, Duration::from_secs(3)).ok()?;
+            let s = link::connect(&a, Role::Client, Duration::from_secs(if self.via.is_some() && !ask { 1 } else { 3 })).ok()?;
             s.sock().set_read_timeout(Some(LOOK)).ok();
             Some((s.clone(), BufReader::new(s)))
         });
@@ -828,10 +834,19 @@ impl SqlConn {
                     if self.client.as_ref().is_some_and(|c| c.gone()) {
                         return Err(std::io::Error::other("the client is gone"));
                     }
+                    // (One that froze would be waited for until it thaws.)
+                    if self.via.is_some() && links::moved(&self.members, &self.at, self.seen) {
+                        return Err(std::io::Error::other("another node leads now"));
+                    }
                 }
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Does another node lead now than the one at the end of this link?
+    fn moved(&self) -> bool {
+        self.via.is_some() && self.conn.is_some() && links::moved(&self.members, &self.at, self.seen)
     }
 
     pub fn members(&self) -> &[Member] {
@@ -852,9 +867,10 @@ impl SqlConn {
     /// `given`: the statement in `text`, if it was parsed already. (It goes
     /// with this text only.)
     fn run_given(&mut self, db: &str, text: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
+        self.again = self.tx.is_none() && given.as_ref().is_some_and(server::is_read);
         self.given = given;
         let ans = self.ask(|c| c.once(db, text));
-        self.given = None;
+        (self.given, self.again) = (None, false);
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;
             if !matches!(field(&ans, "error"), Some("statement" | "syntax")) {
@@ -869,8 +885,9 @@ impl SqlConn {
     /// does no harm.
     pub fn read(&mut self, db: &str, text: &str) -> String {
         if self.via.is_some() && self.conn.is_none() && self.here.is_none() && !self.dropped {
+            let seen = links::seen();
             if let Some((at, l)) = links::take(&self.members) {
-                (self.conn, self.at, self.spoilt, self.looks) = (Some(l), at, true, 2);
+                (self.conn, self.at, self.seen, self.spoilt, self.looks) = (Some(l), at, seen, true, 2);
                 let r = self.once(db, text);
                 self.looks = LOOKS;
                 if let Ok(r) = r {
@@ -912,10 +929,21 @@ impl SqlConn {
     }
 
     fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
+        let since = std::time::Instant::now();
         for attempt in 0..40 {
             // (KILL, while there is no Peacekeeper to run it.)
             if attempt > 0 && self.key.as_ref().is_some_and(|k| k.1.load(std::sync::atomic::Ordering::Relaxed)) {
                 return format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED);
+            }
+            // Nothing was sent yet: over a new link. (A transaction that was
+            // begun went with the old one, as the new one will say.)
+            if self.moved() {
+                links::forget(&self.at);
+                self.reset();
+                if self.pinned {
+                    (self.pinned, self.dropped) = (false, true);
+                    return format!("{{\"ok\":false,\"error\":\"locks_lost\",\"detail\":\"{}\"}}", LOCKS_LOST);
+                }
             }
             if self.conn.is_none() && self.here.is_none() {
                 self.connect(None, attempt > 0);
@@ -948,6 +976,10 @@ impl SqlConn {
                 Err(_) => {
                     // It may have been received: retrying could apply it twice.
                     self.reset();
+                    let gone = self.client.as_ref().is_some_and(|c| c.gone());
+                    if std::mem::take(&mut self.again) && !gone && since.elapsed() < Duration::from_secs(30) {
+                        continue;
+                    }
                     return "{\"ok\":false,\"error\":\"connection_lost\",\"detail\":\"connection to the Peacekeeper dropped; the statement may or may not have run\"}".into();
                 }
             }

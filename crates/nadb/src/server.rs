@@ -3356,7 +3356,7 @@ fn is_small(st: &Stmt) -> bool {
     !matches!(st, Stmt::EndTemporary { .. }) && !is_bulk(st)
 }
 
-fn is_read(st: &Stmt) -> bool {
+pub(crate) fn is_read(st: &Stmt) -> bool {
     matches!(st, Stmt::Select(_) | Stmt::Show(_) | Stmt::Use(_)) && !locks_rows(st)
 }
 

@@ -1138,7 +1138,11 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         "busy" => (1040, "08004"),
         "conflict" | "transaction_lost" => (1213, "40001"),
         "locks_lost" => (1053, "08S01"),
-        "timeout" | "indeterminate" | "connection_lost" | "no_peacekeeper" | "retry" => (1205, "HY000"),
+        // Nobody knows whether it ran. (Not 1205: that says it did not, and
+        // programs then do it again. For MySQL's clients this is a server
+        // that went away in the middle.)
+        "timeout" | "indeterminate" | "connection_lost" => (1053, "08S01"),
+        "no_peacekeeper" | "retry" => (1205, "HY000"),
         _ if d == "division by 0" => (1365, "22012"),
         _ if d == "invalid argument for logarithm" => (3020, "2201E"),
         _ if d.starts_with("unknown or incorrect time zone") => (1298, "HY000"),

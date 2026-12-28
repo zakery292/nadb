@@ -34,6 +34,19 @@ pub fn leads(id: Option<NodeId>) {
     LEADER.store(id.map_or(0, |i| u64::from(i) + 1), Ordering::Relaxed);
 }
 
+/// `LEADER` as it is now, to ask `moved` with later.
+pub fn seen() -> u64 {
+    LEADER.load(Ordering::Relaxed)
+}
+
+/// Does another node lead now than `at`, where a link opened at `seen` goes?
+/// (Only once this node heard of a change since: a link can go to a
+/// Peacekeeper that this node does not know of yet.)
+pub fn moved(members: &[Member], at: &str, seen: u64) -> bool {
+    let now = LEADER.load(Ordering::Relaxed);
+    now != 0 && now != seen && members.iter().any(|m| u64::from(m.id) + 1 == now && m.client_addr() != at)
+}
+
 pub fn leader(members: &[Member]) -> Option<String> {
     let id = LEADER.load(Ordering::Relaxed);
     members.iter().find(|m| u64::from(m.id) + 1 == id).map(|m| m.client_addr())
@@ -133,6 +146,13 @@ mod tests {
         assert!(take(&m).is_none());
         leads(Some(1));
         assert!(take(&m).is_some() && take(&m).is_none());
+        let then = seen();
+        assert!(!moved(&m, &n0, then), "no news since");
+        leads(None);
+        assert!(!moved(&m, &n0, then), "nobody else yet");
+        leads(Some(0));
+        assert!(moved(&m, &m[1].client_addr(), then) && !moved(&m, &n0, then));
+        leads(Some(1));
         for _ in 0..MOST + 9 {
             put(n0.clone(), link());
         }
