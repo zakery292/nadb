@@ -27,6 +27,9 @@ pub struct Ctx {
     /// The random part of this statement's hidden row ids (hidden_row_id),
     /// drawn at the first.
     pub row_salt: Option<u64>,
+    /// Rows of the INSERT that earlier calls have written: a long one is run
+    /// in pieces, and a row's number in it makes its hidden id.
+    pub rows_before: usize,
 }
 
 /// Column (qualifier, name) to its text mode.

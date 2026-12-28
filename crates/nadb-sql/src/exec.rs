@@ -415,6 +415,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     ctx.more.cipher = crate::session::cipher(s.modes);
     let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch)))?;
+    ctx.rows_before += rows.len();
     out.said_id = ctx.more.last_id();
     Ok(out)
 }
@@ -478,7 +479,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
     };
     let mut out = Outcome::default();
     let in_place = ins.replace && replaces_in_place(cat, &t);
-    for (rn, row) in rows.iter().enumerate() {
+    let first = ctx.rows_before;
+    for (rn, row) in rows.iter().enumerate().map(|(i, r)| (first + i, r)) {
         if row.len() != targets.len() {
             return Err(format!("Column count doesn't match value count at row {}", rn + 1));
         }
@@ -2336,6 +2338,24 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     fn rows_err(db: &Mem, sql: &str) -> String {
         let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
         crate::query::select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).map(|_| String::new()).unwrap_or_else(|e| e)
+    }
+
+    /// The Peacekeeper runs a long INSERT in pieces: the rows of a table
+    /// without a primary key still get ids of their own, and an error says
+    /// the row's number in the statement.
+    #[test]
+    fn a_long_insert_in_pieces() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE np (a INT)").unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let pieces = |sql: &str, seed: u64| {
+            let Stmt::Insert(ins) = crate::parse_script(sql).unwrap().remove(0).stmt else { unreachable!() };
+            let (mut ctx, mut b) = (Ctx::new(1_798_329_600_000_000, seed), Batch::default());
+            ins.rows.chunks(2).try_for_each(|r| insert_rows(&ins, r, &cat, &db, &mut ctx, &Session { database: "app".into(), ..Default::default() }, &mut b).map(drop)).map(|_| b)
+        };
+        db.apply(&pieces("INSERT INTO np VALUES (5), (4), (3), (2), (1)", 42).unwrap());
+        assert_eq!(rows(&db, "SELECT a FROM np").concat(), vec!["5", "4", "3", "2", "1"]);
+        assert_eq!(pieces("INSERT INTO np VALUES (5), (4), (3), (1, 2)", 44).err().as_deref(), Some("Column count doesn't match value count at row 4"));
     }
 
     /// M5.3: a table without a primary key: its rows keyed by a hidden id
