@@ -403,10 +403,11 @@ log entry a piece, and the last entry swaps the tables. There is no limit on
 rows. While it runs:
 
 - Reads see the old table, and other tables are written as always.
-- Writes to the table wait, as for a lock: 1205 after 50 s. (MySQL lets many
-  ALTERs run beside writes; nadb does not yet.)
+- Writes to the table wait, as for a lock: 1205 after `lock_wait_timeout`, a
+  year unless it is set. (MySQL lets many ALTERs run beside writes; nadb does
+  not yet.)
 - The ALTER waits first for open transactions that wrote or locked rows of the
-  table, as MySQL's metadata lock does. One that wrote the table and commits
+  table, as MySQL's metadata lock does, and as long (`lock_wait_timeout`). One that wrote the table and commits
   meanwhile fails with 1213.
 - What has been copied is in the log, so a new Peacekeeper goes on with it. The
   client that sent the ALTER is told that the outcome is not known: look at the
@@ -617,6 +618,14 @@ it is the default: nadb would forget it.
   **cte_max_recursion_depth** (3636) and **insert_id** (for the next INSERT that
   makes an id) work as in MySQL, each for its connection; `SET GLOBAL` of one
   to another value than the default is 1235.
+- **innodb_lock_wait_timeout** (1 to 1,073,741,824 s, 50) is how long a statement
+  waits for a row, **lock_wait_timeout** (1 to 31,536,000 s, which is also the
+  default) how long it waits for the end of an ALTER, or an ALTER for its
+  table: then 1205, and an open transaction stays open. A number outside is
+  taken for the nearest (warning 1292). The value of the connection that waits
+  counts, on any node; one wait may be 20 ms longer. A statement that is woken and
+  finds its row taken again goes on with the same wait. `SET GLOBAL` to another
+  value than the default is 1235, and the `SET_VAR` hint has no effect.
 - `last_insert_id`, `auto_increment_increment`, `auto_increment_offset` and
   `sql_auto_is_null` are refused (1235) unless set to their default, and so is
   SET NAMES of another character set than UTF-8. Others are passed over.

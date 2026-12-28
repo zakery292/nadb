@@ -327,6 +327,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // counter key, so two transactions never take the same id.
     let mut ai_reserved: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut last_tx_sweep = Instant::now();
+    let mut last_wait_sweep = Instant::now();
     // Elections are logged with what this node had last heard, so a term
     // change can be explained afterwards (nothing recorded them before).
     let mut seen_term = 0u64;
@@ -1756,7 +1757,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         } else if waiting.len() >= QUERIES_WAITING {
                             answer(&r.reply, format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} statements are waiting for locks; try again\"}}", QUERIES_WAITING), &mut deferred);
                         } else {
-                            let since = r.opts.waits_since.unwrap_or_else(Instant::now);
+                            // (An ALTER waits for the table, as MySQL's.)
+                            let since = r.opts.waits_from(matches!(r.stmt, Stmt::AlterTable(_)));
                             waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want, altering: false });
                         }
                     }
@@ -1764,7 +1766,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
                     }
                     Err(_) if held && waiting.len() < QUERIES_WAITING => {
-                        let since = r.opts.waits_since.unwrap_or_else(Instant::now);
+                        let since = r.opts.waits_from(true);
                         waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: Vec::new(), want, altering: true });
                     }
                     Err(e) => {
@@ -1870,8 +1872,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             // A transaction idle for 10 minutes is rolled back (its client is gone).
             txs.retain(|_, t| t.used.elapsed() < Duration::from_secs(600));
             relook = true;
+        }
+        if !waiting.is_empty() && last_wait_sweep.elapsed() >= Duration::from_millis(10) {
+            last_wait_sweep = Instant::now();
             waiting.retain(|w| {
-                let on = w.opts.waits_since.is_none_or(|t| t.elapsed() < LOCK_WAIT);
+                let on = !w.opts.waited();
                 if !on {
                     let _ = w.reply.send("{\"ok\":false,\"error\":\"statement\",\"detail\":\"Lock wait timeout exceeded; try restarting transaction\"}".into());
                 }
@@ -2382,6 +2387,8 @@ const QUERY_THREADS: usize = 16;
 const QUERIES_WAITING: usize = 1000;
 /// How long a client connection waits for the answer to a statement.
 const SQL_WAIT: Duration = Duration::from_secs(120);
+/// How often it is told that its statement still runs or waits (a space).
+const SIGN: Duration = Duration::from_secs(30);
 
 /// Threads that run reads, started with the server and kept: under an
 /// address-space limit a thread per query could not always be started, and
@@ -2886,7 +2893,15 @@ impl Asker {
                 _ => None,
             };
             // (To copy a large table takes as long as it takes.)
-            let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
+            let wait = match &stmt {
+                Ok(Some(Stmt::AlterTable(_))) => Duration::from_secs(86_400),
+                // (... and one that waits for a lock as long as it may.)
+                Ok(Some(st)) if locks_rows(st) || !matches!(st, Stmt::Select(_) | Stmt::Show(_)) => {
+                    let rare = tx.who.as_ref().map_or_else(Default::default, |w| w.rare);
+                    SQL_WAIT + Duration::from_secs(rare.waits(false).max(rare.waits(true)))
+                }
+                _ => SQL_WAIT,
+            };
             (Some(Ev::Sql { db, text, stmt, prep, reply: reply.clone(), tx }), wait)
         } else {
             return Asked::Else;
@@ -3023,16 +3038,28 @@ fn client(mut stream: Stream, home: Home) {
             if writer.is_none() {
                 let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
                 let mut w = std::mem::replace(&mut w, BufWriter::new(Routed(r.get_ref().clone(), route.clone())));
-                let owed = owed.clone();
+                let (owed, route) = (owed.clone(), route.clone());
                 let h = crate::limits::joined("client-writer", SMALL_STACK, move || {
                     for (rx, wait, stop) in wrx {
                         let _settle = Owed(&owed);
-                        let resp = rx
-                            .recv_timeout(wait)
-                            .unwrap_or_else(|_| {
-                                stop.store(true, Ordering::Relaxed);
-                                NO_ANSWER.into()
-                            });
+                        let until = Instant::now() + wait;
+                        let resp = loop {
+                            match rx.recv_timeout(SIGN.min(until.saturating_duration_since(Instant::now()))) {
+                                Ok(a) => break a,
+                                // (A MySQL port hangs up on a node that says
+                                // nothing at all: main.rs, LOOKS.)
+                                Err(RecvTimeoutError::Timeout) if Instant::now() < until => {
+                                    if route.load(Ordering::Relaxed) != 0 && (w.write_all(b" ").is_err() || w.flush().is_err()) {
+                                        let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                }
+                                Err(_) => {
+                                    stop.store(true, Ordering::Relaxed);
+                                    break NO_ANSWER.into();
+                                }
+                            }
+                        };
                         // A client that stopped reading (write timeout) or went
                         // away: close the connection, which also ends the reader.
                         if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
@@ -3607,9 +3634,6 @@ impl Running {
     }
 }
 
-/// How long a statement waits for a row (InnoDB's innodb_lock_wait_timeout).
-const LOCK_WAIT: Duration = Duration::from_secs(50);
-
 /// A statement put aside until the rows it wants are free.
 struct Waiting {
     db: String,
@@ -3710,8 +3734,9 @@ pub(crate) struct SqlOpts {
     token: Option<crate::tokens::Token>,
     /// Whether that may run it, by the catalog of this generation.
     checked: Option<(u64, Result<(), Denied>)>,
-    /// It waited for a row: since when, and may it go now?
-    waits_since: Option<Instant>,
+    /// It waited for a row, or (true) for an ALTER to end or to begin: since
+    /// when, and may it go now?
+    waits_since: Option<(Instant, bool)>,
     woken: bool,
     /// It read more rows than a write may here (`tried_here`).
     long: bool,
@@ -3766,6 +3791,19 @@ fn bad_token(text: String) -> Denied {
 }
 
 impl SqlOpts {
+    /// From when on its wait counts: also the time before it was woken and
+    /// found the row taken again, but not a wait of the other kind.
+    fn waits_from(&self, table: bool) -> (Instant, bool) {
+        self.waits_since.filter(|w| w.1 == table).unwrap_or_else(|| (Instant::now(), table))
+    }
+
+    /// Has it waited as long as its connection said (innodb_lock_wait_timeout,
+    /// lock_wait_timeout)?
+    fn waited(&self) -> bool {
+        let rare = self.who.as_ref().map_or_else(Default::default, |w| w.rare);
+        self.waits_since.is_some_and(|(t, table)| t.elapsed() >= Duration::from_secs(rare.waits(table)))
+    }
+
     /// Its connection's temporary tables, if it made any.
     fn temp(&self) -> Option<u64> {
         self.who.as_ref()?.temp
@@ -5060,5 +5098,21 @@ mod count_tests {
         assert_eq!((seen, base.0.get(), log.borrow().scans.len()), (1, 401, 2));
         TxReader { log: None, ..plain }.visit(b"a", b"z", &mut |_, _| true);
         assert_eq!(base.0.get(), 501);
+    }
+
+    #[test]
+    fn each_wait_has_its_own_length() {
+        let of = |rare, since: Option<(u64, bool)>| {
+            let since = since.map(|(ago, table)| (Instant::now().checked_sub(Duration::from_secs(ago)).unwrap(), table));
+            SqlOpts { who: Some(Box::new(Session { rare, ..Session::default() })), waits_since: since, ..SqlOpts::default() }
+        };
+        let set = nadb_sql::rare::Rare { row_wait: Some(2), table_wait: Some(4), ..Default::default() };
+        let gone = |ago, table| (of(set, Some((ago, table))).waited(), of(Default::default(), Some((ago, table))).waited());
+        assert_eq!((gone(1, false), gone(3, false), gone(3, true), gone(5, true)), ((false, false), (true, false), (false, false), (true, false)));
+        assert!(!of(set, None).waited() && of(Default::default(), Some((51, false))).waited());
+        // It goes on when the row was taken again, and begins anew for a table.
+        let o = of(set, Some((3, false)));
+        assert_eq!(o.waits_from(false), o.waits_since.unwrap());
+        assert!(o.waits_from(true).1 && o.waits_from(true).0.elapsed() < Duration::from_secs(2));
     }
 }

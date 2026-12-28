@@ -20,17 +20,26 @@ pub struct Rare {
     pub names: u16,
     /// insert_id: the next AUTO_INCREMENT value; 0: the table's own.
     pub insert_id: u64,
+    /// innodb_lock_wait_timeout, in seconds; None: 50.
+    pub row_wait: Option<u32>,
+    /// lock_wait_timeout, in seconds; None: a year.
+    pub table_wait: Option<u32>,
 }
 
 impl Rare {
+    /// How many seconds a statement waits for a row, or (`table`) for the
+    /// end of an ALTER.
+    pub fn waits(&self, table: bool) -> u64 {
+        if table { self.table_wait.unwrap_or(31_536_000).into() } else { self.row_wait.unwrap_or(50).into() }
+    }
     /// The word (without its name) for a frame; None: all defaults.
     pub fn word(&self) -> Option<String> {
-        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names))
+        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names, self.row_wait.map_or(-1, i64::from), self.table_wait.map_or(-1, i64::from)))
     }
     pub fn read(w: &str) -> Option<Rare> {
         let mut p = w.split('/');
         let mut next = || p.next();
-        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()? })
+        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()?, row_wait: next().and_then(|v| v.parse().ok()), table_wait: next().and_then(|v| v.parse().ok()) })
     }
 }
 
@@ -42,6 +51,8 @@ pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
         "div_precision_increment" => Value::UInt(r.div.unwrap_or(4).into()),
         "cte_max_recursion_depth" => Value::UInt(r.depth.unwrap_or(1000).into()),
         "insert_id" => Value::UInt(r.insert_id),
+        "innodb_lock_wait_timeout" => Value::UInt(r.waits(false)),
+        "lock_wait_timeout" => Value::UInt(r.waits(true)),
         "collation_connection" => Value::Text(named(r.names).into()),
         "character_set_connection" | "character_set_client" | "character_set_results" if r.names != 0 => Value::Text(named(r.names).split('_').next().unwrap_or("").into()),
         _ => return None,
@@ -140,6 +151,10 @@ mod tests {
         for r in [Rare { locale: 4, ..Rare::default() }, Rare { week: 3, div: Some(0), depth: Some(0), insert_id: u64::MAX, ..Rare::default() }] {
             assert_eq!(Rare::read(&r.word().unwrap()), Some(r));
         }
+        let r = Rare { row_wait: Some(1), table_wait: Some(2), ..Rare::default() };
+        assert_eq!(Rare::read(&r.word().unwrap()), Some(r));
+        // (From a node of an older version, which has six.)
+        assert_eq!(Rare::read("4/0/-1/-1/0/0"), Some(Rare { locale: 4, ..Rare::default() }));
         assert!(LOCALES.lines().all(|l| l.split('|').count() == 39));
         assert_eq!((locale(&Value::Text("DE_de".into())), locale(&Value::Int(7))), (Ok(4), Ok(7)));
         assert_eq!(locale(&Value::Text("xx".into())), Err("Unknown locale: 'xx'".into()));

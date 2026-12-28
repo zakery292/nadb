@@ -24,4 +24,5 @@ module.exports = [
   list('written', "dates and X'41' in what is written: SET, VALUES, generated columns, CHECK, and as errors; JSON_CONTAINS of arrays", ['dn', 'ck', 'hx', 'q', 'jc', 'e']),
   list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
   list('keynames', 'columns that foreign keys refer to, renamed, changed and dropped; RENAME TO with other changes', []),
+  list('waits', 'innodb_lock_wait_timeout and lock_wait_timeout', []),
 ];

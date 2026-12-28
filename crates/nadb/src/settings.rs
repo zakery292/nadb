@@ -126,6 +126,8 @@ pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
         "names" => r.names = n as u16,
         "default_week_format" => r.week = n as u8,
         "div_precision_increment" => r.div = (n != 4).then_some(n as u8),
+        "innodb_lock_wait_timeout" => r.row_wait = (n != 50).then_some(n as u32),
+        "lock_wait_timeout" => r.table_wait = (n != 31_536_000).then_some(n as u32),
         "cte_max_recursion_depth" => r.depth = (n != 1000).then_some(n as u32),
         _ => r.insert_id = n,
     }
@@ -165,7 +167,7 @@ const UNCHANGING: &[(&str, &str)] = &[
 ];
 
 /// Those of `Rare` that are a number: the most, and the usual.
-const RARE: &[(&str, u64, u64)] = &[("insert_id", u64::MAX, 0), ("default_week_format", 7, 0), ("div_precision_increment", 30, 4), ("cte_max_recursion_depth", 0xffff_ffff, 1000)];
+const RARE: &[(&str, u64, u64)] = &[("innodb_lock_wait_timeout", 1 << 30, 50), ("lock_wait_timeout", 31_536_000, 31_536_000), ("insert_id", u64::MAX, 0), ("default_week_format", 7, 0), ("div_precision_increment", 30, 4), ("cte_max_recursion_depth", 0xffff_ffff, 1000)];
 
 /// An error as the port answers it.
 pub type Refused = (u16, &'static str, String);
@@ -326,7 +328,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "sql_select_limit" => Some(("sql_select_limit", 0, u64::MAX, u64::MAX)),
             "max_error_count" => Some(("max_error_count", 0, 65_535, crate::warnings::SHOWN)),
             "max_execution_time" => Some(("max_execution_time", 0, u64::MAX, 0)),
-            _ => rare.map(|(n, most, usual)| (*n, 0, *most, *usual)),
+            _ => rare.map(|(n, most, usual)| (*n, u64::from(n.ends_with("lock_wait_timeout")), *most, *usual)),
         };
         if v.is_null() && !default && counts.is_none() {
             return Err(bad("NULL"));
@@ -347,7 +349,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                     _ => return Err((1232, "42000", format!("Incorrect argument type to variable '{}'", n))),
                 };
                 // (A number past an unsigned BIGINT is no number to it.)
-                if n == "max_execution_time" && asked > u64::MAX as i128 {
+                if (n == "max_execution_time" || n.ends_with("lock_wait_timeout")) && asked > u64::MAX as i128 {
                     return Err((1232, "42000", format!("Incorrect argument type to variable '{}'", n)));
                 }
                 let taken = asked.clamp(least as i128, most as i128) as u64;
@@ -586,6 +588,12 @@ mod tests {
     fn set_reads_assignments_not_substrings() {
         use Change::*;
         // (max_execution_time: below.)
+        assert_eq!(set("SET innodb_lock_wait_timeout = 5, SESSION lock_wait_timeout = 6"), Ok(vec![Rare("innodb_lock_wait_timeout", 5), Rare("lock_wait_timeout", 6)]));
+        assert_eq!(set("SET @@innodb_lock_wait_timeout = 0"), Ok(vec![Adjusted("innodb_lock_wait_timeout", "0".into()), Rare("innodb_lock_wait_timeout", 1)]));
+        assert_eq!(set("SET lock_wait_timeout = 31536001"), Ok(vec![Adjusted("lock_wait_timeout", "31536001".into()), Rare("lock_wait_timeout", 31_536_000)]));
+        assert_eq!(set("SET innodb_lock_wait_timeout = DEFAULT"), Ok(vec![Rare("innodb_lock_wait_timeout", 50)]));
+        assert_eq!(set("SET lock_wait_timeout = 1.5"), Err(1232));
+        assert_eq!((set("SET GLOBAL lock_wait_timeout = 31536000"), set("SET GLOBAL innodb_lock_wait_timeout = 9")), (Ok(vec![]), Err(1235)));
         assert_eq!(set("SET max_execution_time = 300"), Ok(vec![ExecMax(300)]));
         assert_eq!(set("SET @@session.max_execution_time = DEFAULT"), Ok(vec![ExecMax(0)]));
         assert_eq!(set("SET max_execution_time = -1"), Ok(vec![Adjusted("max_execution_time", "-1".into()), ExecMax(0)]));

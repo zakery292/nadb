@@ -1317,7 +1317,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "max_error_count" => Some(Value::UInt(crate::warn::SHOWN as u64)),
         "identity" | "last_insert_id" => i(0),
         // (Where there is no connection to ask about.)
-        n => crate::session::tls_variable(n, None),
+        n => crate::session::tls_variable(n, None).or_else(|| crate::rare::variable(n, &crate::rare::Rare::default())),
     }
 }
 
@@ -8219,7 +8219,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
         }
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
-                "autocommit", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
+                "autocommit", "group_concat_max_len", "max_error_count", "max_execution_time", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server", "innodb_lock_wait_timeout", "lock_wait_timeout",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
             let mut names: Vec<&str> = NAMES.iter().chain(&crate::session::TLS_VARIABLES).copied().collect();
