@@ -253,10 +253,17 @@ makes the browser forget its own.
 - Accounts are read from the Peacekeeper at most once a second. While there is
   none, those last read count. A node that has not read any since it started
   shows its status, and nothing else, to a token of this cluster.
-- Which other pages may use the API (CORS): those of the cluster's members (by
-  the names in `--cluster`), of this machine, and those in `--http-origin
-  URL[,URL]`. That option is also needed if you open the console by a DNS name
-  that is not in `--cluster`: the other nodes refuse that page otherwise.
+- The answer to a login names the consoles of all members (`consoles`: scheme,
+  host and port; a node learns the others' ports from them, over connections
+  that proved the cluster key). The page sends the token to those and to where
+  it logged in, and to nobody else: not to other ports of the same machines, not
+  to addresses in a link. It follows no redirects. What an address that was not
+  named says is not shown. A node that was down at the login and has not been
+  asked since the other started is not named: log in again once it is up.
+- Which other pages may use the API (CORS): those from a member's console, host
+  and port, and those in `--http-origin URL[,URL]`. That option is also needed
+  if you open the console by a DNS name that is not in `--cluster`: the other
+  nodes refuse that page otherwise.
 
 ### 6.5 TLS
 

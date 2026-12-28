@@ -87,7 +87,7 @@ export async function getJson(url, timeoutMs, signal) {
   try {
     const t0 = performance.now();
     const token = tokenFor(url);
-    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store', headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store', redirect: 'error', headers: token ? { Authorization: `Bearer ${token}` } : {} });
     const text = await res.text();
     try {
       const body = JSON.parse(text);

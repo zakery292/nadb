@@ -16,7 +16,7 @@
 //! read counts: a console must show an election, not go dark in it.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,14 +105,20 @@ pub struct Door {
     look: Mutex<Look>,
     turn: Condvar,
     tries: Mutex<Tries>,
+    /// `--http` of this node.
+    http: String,
+    /// The console port of each other member that has one, as it said itself
+    /// over a connection that proved the cluster key, and when it was asked.
+    consoles: Mutex<HashMap<NodeId, (Instant, Option<u16>)>>,
+    asking: Mutex<()>,
     /// Compares password hashes (and is in the place of one that is not there).
     blind: hmac::Key,
 }
 
 impl Door {
-    pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>) -> Door {
+    pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String) -> Door {
         let secret = crate::link::random::<32>().unwrap_or_else(|e| crate::die(&e.to_string()));
-        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
+        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, consoles: Mutex::default(), asking: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
     }
 
     fn look(&self) -> MutexGuard<'_, Look> {
@@ -219,11 +225,56 @@ impl Door {
     }
 
     /// May a page from `origin` read this node's answers? Its own pages, the
-    /// other nodes' (one page shows them all), this machine's, and those
-    /// named with --http-origin.
+    /// other nodes' (one page shows them all), and those named with
+    /// --http-origin. Host and port both count: what else runs on a node's
+    /// machine is not a node.
     pub fn origin_ok(&self, origin: &str, host: &str) -> bool {
-        let Some(from) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")).map(name_of) else { return false };
-        self.origins.iter().any(|o| o == origin) || from == name_of(host) || self.is_us(from)
+        if self.origins.iter().any(|o| o == origin) {
+            return true;
+        }
+        let Some((scheme, at)) = origin.split_once("://") else { return false };
+        let port = match scheme {
+            "https" => 443,
+            "http" if crate::tls::mode() != crate::tls::Mode::Require => 80,
+            _ => return false,
+        };
+        let Some(from) = place(at, port) else { return false };
+        if place(host, port).as_ref() == Some(&from) {
+            return true;
+        }
+        let known = || self.consoles().iter().any(|(h, p)| *p == from.1 && one_name(h) == from.0);
+        known() || (self.is_us(&from.0) && {
+            self.ask_consoles(false);
+            known()
+        })
+    }
+
+    /// Where the members' consoles are: what a page may send a login to.
+    pub fn consoles(&self) -> Vec<(String, u16)> {
+        let c = self.consoles.lock().unwrap_or_else(|p| p.into_inner());
+        self.members.iter().filter_map(|m| Some((m.host.clone(), if m.id == self.me { console_port(&self.http, &m.host)? } else { c.get(&m.id)?.1? }))).collect()
+    }
+
+    /// Ask the members that were not asked lately. `wait`: also if somebody
+    /// else is doing that.
+    pub fn ask_consoles(&self, wait: bool) {
+        let _one = match self.asking.try_lock() {
+            Ok(g) => g,
+            Err(_) if !wait => return,
+            Err(_) => self.asking.lock().unwrap_or_else(|p| p.into_inner()),
+        };
+        let had = |id: &NodeId| self.consoles.lock().unwrap_or_else(|p| p.into_inner()).get(id).copied();
+        for m in self.members.iter().filter(|m| m.id != self.me) {
+            let last = had(&m.id);
+            if last.is_some_and(|(at, port)| at.elapsed() < Duration::from_secs(if port.is_some() { 60 } else { 5 })) {
+                continue;
+            }
+            let port = match crate::request_wait(&m.client_addr(), "STATUS", Duration::from_secs(1)) {
+                Ok(s) => crate::field(&s, "http").and_then(|h| console_port(h, &m.host)),
+                Err(_) => last.and_then(|l| l.1), // (down: it comes back where it was)
+            };
+            self.consoles.lock().unwrap_or_else(|p| p.into_inner()).insert(m.id, (Instant::now(), port));
+        }
     }
 
     /// Without logins a node answers only to its address: a page elsewhere
@@ -236,6 +287,29 @@ impl Door {
     fn is_us(&self, name: &str) -> bool {
         matches!(name, "localhost" | "127.0.0.1" | "[::1]") || self.members.iter().any(|m| m.host.eq_ignore_ascii_case(name))
     }
+}
+
+/// The port of `--http`, if the console is there at the member's address too.
+fn console_port(http: &str, host: &str) -> Option<u16> {
+    let (at, port) = http.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    let ips = |h: &str| (h.trim_matches(['[', ']']), 0).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect::<Vec<_>>()).unwrap_or_default();
+    let at = ips(at);
+    (at.iter().any(|i| i.is_unspecified()) || ips(host).iter().any(|i| at.contains(i))).then_some(port)
+}
+
+/// "host:port" as a name (one for this machine) and a port.
+fn place(host: &str, port: u16) -> Option<(String, u16)> {
+    let name = name_of(host);
+    let port = match &host[name.len()..] {
+        "" => port,
+        p => p.strip_prefix(':')?.parse().ok()?,
+    };
+    Some((one_name(name), port))
+}
+
+fn one_name(name: &str) -> String {
+    if matches!(name, "localhost" | "[::1]") { "127.0.0.1".into() } else { name.to_ascii_lowercase() }
 }
 
 /// "host:port" without the port.
@@ -483,9 +557,18 @@ mod tests {
     #[test]
     fn pages_that_may_read_answers() {
         let members = crate::cluster::parse("0=D@192.0.2.1:1:2,1=D@db2.example:1:2").unwrap();
-        let d = Door::new(members, 0, vec!["https://ops.example".into()]);
+        let d = Door::new(members, 0, vec!["https://ops.example".into()], "0.0.0.0:7300".into());
+        // What node 1 said; and just now, so it is not asked again.
+        d.consoles.lock().unwrap().insert(1, (Instant::now(), Some(7301)));
+        assert_eq!(d.consoles(), [("192.0.2.1".to_string(), 7300), ("db2.example".to_string(), 7301)]);
         let ok = |o: &str| d.origin_ok(o, "192.0.2.7:7300");
-        assert!(ok("http://192.0.2.1:7300") && ok("http://db2.example") && ok("http://localhost:8790") && ok("http://192.0.2.7:1") && ok("https://ops.example"));
+        assert!(ok("http://192.0.2.1:7300") && ok("http://DB2.example:7301") && ok("http://192.0.2.7:7300") && ok("https://ops.example"));
+        // Another port of a node's machine is not the node.
+        for no in ["http://192.0.2.1:7301", "http://192.0.2.1", "http://db2.example:7300", "http://db2.example", "http://192.0.2.7:1", "http://localhost:8790", "http://192.0.2.1:7300:7300", "http://192.0.2.1:7300x"] {
+            assert!(!ok(no), "{}", no);
+        }
+        assert!(d.origin_ok("http://localhost:7300", "127.0.0.1:7300") && d.origin_ok("https://a.example", "a.example"));
+        assert_eq!((console_port("127.0.0.1:7300", "192.0.2.1"), console_port("127.0.0.1:7300", "127.0.0.1"), console_port("[::]:80", "192.0.2.1"), console_port("null", "192.0.2.1")), (None, Some(7300), Some(80), None));
         assert!(!ok("http://evil.example") && !ok("null") && !ok("http://ops.example") && !ok("http://192.0.2.1.evil.example") && !ok("http://192.0.2.1@evil.example"));
         assert!(d.host_ok("192.0.2.9:7300") && d.host_ok("localhost:1") && d.host_ok("[::1]:1") && d.host_ok("db2.example:1") && d.host_ok("ops.example"));
         assert!(!d.host_ok("evil.example:7300"));

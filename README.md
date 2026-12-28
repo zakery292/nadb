@@ -26,6 +26,7 @@ reads everything, passwords for the console included.
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
 | `scripts/break-in.py` | Tries to get into a cluster without its key or a login. |
+| `scripts/console-test.js` | Tries to get at the console's login with a crafted link, in a real browser. |
 | `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |
 
 ## Running

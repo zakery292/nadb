@@ -1,7 +1,9 @@
 // The login: who is logged in, which nodes get to see it, and its screen.
 // The token is kept for this tab only (sessionStorage), and goes only to the
-// machine that gave it and to the members that machine names: an address in
-// a link (?nodes=) never gets it.
+// origin (scheme, host and port) that gave it and to those its answer to the
+// login named: the members' consoles. Never to an address from a link
+// (?nodes=), a saved list or a member list a node shows, nor to another port
+// of a node's machine.
 import { el, shortAddr } from './util.js';
 
 const KEY = 'nadb.console.login';
@@ -13,30 +15,23 @@ const store = {
   drop(k) { try { sessionStorage.removeItem(k); } catch { /* storage off */ } },
 };
 
-/** {token, user, until, base, hosts} or null. */
+/** {token, user, until, base, origins} or null. */
 let session = null;
 try { session = JSON.parse(store.get(KEY)); } catch { /* none */ }
+if (session && !Array.isArray(session.origins)) { session = null; store.drop(KEY); } // of an older page
 if (session) setTimeout(() => logOut('This login has expired.'), Math.max(0, session.until - Date.now()));
 
 let leaving = false;
 
 export const user = () => session && session.user;
 
-/** The token for a request to `url`, if that machine may see it. */
+/** The token for a request to `url`, if that node may see it. */
 export function tokenFor(url) {
-  return session && session.hosts.includes(new URL(url).hostname) ? session.token : null;
+  return session && session.origins.includes(new URL(url).origin) ? session.token : null;
 }
 
-const hostsOf = (members) => (members || []).map((m) => m.addr.replace(/:\d+$/, ''));
-
-/** A node we trust named the cluster's members: they may see the token too. */
-export function trust(base, members) {
-  if (!tokenFor(base)) return;
-  const more = hostsOf(members).filter((h) => !session.hosts.includes(h));
-  if (!more.length) return;
-  session.hosts.push(...more);
-  store.set(KEY, JSON.stringify(session));
-}
+/** While logged in, is this address none of those the login named? What it says is then not this cluster's. */
+export const stranger = (base) => !!session && !tokenFor(base);
 
 /** A node refused `token`: is the login over? (Not when another cluster's node just does not know it.) */
 export function refused(url, code, detail) {
@@ -57,7 +52,7 @@ const sentence = (t) => t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? ''
 
 async function ask(url, init) {
   try {
-    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(8000), ...init });
+    const res = await fetch(url, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8000), ...init });
     return await res.json();
   } catch { return { ok: false, detail: 'the node does not answer' }; }
 }
@@ -92,9 +87,8 @@ export function mountLogin(root, base, said) {
     error.textContent = '';
     const r = await ask(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user: name.value, password: password.value }) });
     if (r.ok) {
-      const st = await ask(base + '/api/status', { headers: { Authorization: `Bearer ${r.token}` } });
-      const hosts = [...new Set([new URL(base).hostname, ...hostsOf(st.members)])];
-      const kept = store.set(KEY, JSON.stringify({ token: r.token, user: r.user, until: Date.now() + r.expires_in * 1000, base, hosts }));
+      const origins = [...new Set([base, ...(r.consoles || [])].map((u) => new URL(u).origin))];
+      const kept = store.set(KEY, JSON.stringify({ token: r.token, user: r.user, until: Date.now() + r.expires_in * 1000, base, origins }));
       if (kept) { location.reload(); return; }
       r.detail = 'this browser keeps nothing for this page (session storage is off), so the login is lost';
     }

@@ -1,6 +1,6 @@
 //! Read-only HTTP JSON API for consoles and dashboards (`nadb serve --http ADDR`).
 //!
-//!   POST /api/login  {"user":..,"password":..}   a token (login.rs)
+//!   POST /api/login  {"user":..,"password":..}   a token (login.rs), and the origins that may be sent it
 //!   GET /api/status                              this node: role, term, log, store, peers
 //!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
@@ -149,7 +149,12 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
                 return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
             };
             return match door.login(ip_of(stream.sock()), &user, &password) {
-                Ok(t) => w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{}}}", t, esc(&user), TOKEN_SECS)),
+                Ok(t) => {
+                    door.ask_consoles(true);
+                    let scheme = if stream.is_tls() { "https" } else { "http" };
+                    let at = door.consoles().iter().map(|(h, p)| format!("\"{}://{}:{}\"", scheme, esc(h), p)).collect::<Vec<_>>().join(",");
+                    w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
+                }
                 Err(no) => w.no(no),
             };
         }

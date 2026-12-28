@@ -12,7 +12,10 @@ const STORE_KEY = 'nadb.console.nodes';
 
 const REFUSED = ['login', 'expired', 'ended', 'no_accounts', 'accounts', 'host'];
 const served = location.protocol.startsWith('http') && location.host ? await getJson(location.origin + '/api/status', 3000) : {};
-const fromNode = served.node != null || REFUSED.includes(served.code);
+// (A node that is slow or busy is still a node: only a page from a server that
+// has no such API takes its nodes from the link, or a link could choose who
+// gets asked for the password.)
+const fromNode = location.protocol.startsWith('http') && !!location.host && !/^HTTP (404|405|501): not JSON$/.test(served.error || '');
 
 function initialNodes() {
   // (?nodes= is for several nodes on one machine, whose console ports the
