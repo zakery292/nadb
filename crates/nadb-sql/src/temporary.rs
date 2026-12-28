@@ -100,10 +100,35 @@ pub fn catalog<'a>(cat: &'a Catalog, rd: &dyn Reader, s: &Session) -> Result<std
             let v = views.remove(&name).unwrap();
             views.insert(hidden(&name), v);
         }
-        Arc::make_mut(&mut c.create_sql).insert(name.clone(), sql);
+        let texts = Arc::make_mut(&mut c.create_sql);
+        if let Some(sql) = texts.insert(name.clone(), sql) {
+            texts.insert(hidden(&name), sql);
+        }
         c.temporary.insert(name, def);
     }
     Ok(std::borrow::Cow::Owned(c))
+}
+
+/// The catalog as everybody has it: what SHOW TABLES and information_schema
+/// list, and what a statement that is never about a temporary table changes.
+pub(crate) fn without(cat: &Catalog) -> std::borrow::Cow<'_, Catalog> {
+    if cat.temporary.is_empty() {
+        return std::borrow::Cow::Borrowed(cat);
+    }
+    let mut c = Catalog { temporary: Default::default(), ..cat.clone() };
+    let texts = Arc::make_mut(&mut c.create_sql);
+    for name in cat.temporary.keys() {
+        texts.remove(name);
+        if let Some(sql) = texts.remove(&hidden(name)) {
+            texts.insert(name.clone(), sql);
+        }
+        if let Some(v) = cat.views.get(&hidden(name)) {
+            let views = Arc::make_mut(&mut c.views);
+            views.remove(&hidden(name));
+            views.insert(name.clone(), v.clone());
+        }
+    }
+    std::borrow::Cow::Owned(c)
 }
 
 /// The name of a table or view that a temporary table of its name hides:
@@ -163,6 +188,7 @@ pub(crate) fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ct
             let (t, token) = (temp(n)?, s.temp?);
             Some(Ok(truncate(t, token, rd)))
         }
+        Stmt::RenameTable(_) | Stmt::DropView { .. } | Stmt::DropDatabase { .. } if !cat.temporary.is_empty() => Some(crate::exec::execute(stmt, sql, &without(cat), rd, ctx, s)),
         Stmt::AlterTable(a) if temp(&a.name).is_some() => Some(alter(a, sql, cat, rd, ctx, s)),
         Stmt::CreateView(v) if !cat.temporary.is_empty() => {
             let t = crate::query::tables_read(&v.select).into_iter().find_map(|t| refers(t, cat, s))?;
@@ -271,8 +297,7 @@ fn drop(names: &[String], if_exists: bool, only: bool, sql: &str, cat: &Catalog,
     let mut out = Outcome { temporary_changed: true, note: (!missing.is_empty()).then(|| unknown(&missing.join(","))), ..Default::default() };
     if !rest.is_empty() {
         // The tables of the statement (as if the temporary ones were not).
-        let mut under = cat.clone();
-        under.temporary.clear();
+        let under = without(cat);
         let (b, o) = crate::exec::execute(&Stmt::DropTable { names: rest, if_exists, temporary: false }, sql, &under, rd, ctx, s)?;
         batch.changes.extend(b.changes);
         out.note = out.note.or(o.note);

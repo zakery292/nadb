@@ -543,3 +543,107 @@ va> REPLACE INTO vi (id, n, k) VALUES (1, 7, 1)
 root> SELECT * FROM vb ORDER BY id
 # (MySQL does not ask for each column of the view here.)
 va= INSERT INTO vc VALUES (20, 1, 1, 1)
+# Temporary tables: the right to make one, and none for what is done with it.
+root> CREATE USER w_t IDENTIFIED BY 'Pw_1x'
+root> CREATE TABLE x (id INT PRIMARY KEY, s INT)
+root> INSERT INTO x VALUES (1,10),(2,20)
+root> CREATE TABLE y (id INT PRIMARY KEY)
+root> CREATE VIEW vx AS SELECT * FROM x
+root> CREATE SQL SECURITY INVOKER VIEW ix AS SELECT * FROM x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT SELECT ON w_rows.y TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE t1 (a INT)
+tt> DROP TEMPORARY TABLE x
+tt> DROP TEMPORARY TABLE nosuch
+tt> DROP TEMPORARY TABLE IF EXISTS x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE ON w_rows.* TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE t1 (a INT)
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.* TO w_t
+root> GRANT SELECT ON w_rows.y TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE x (a INT)
+tt> INSERT INTO x VALUES (5)
+tt> SELECT * FROM x
+tt> UPDATE x SET a=6
+tt> DELETE FROM x WHERE a=9
+tt> SHOW CREATE TABLE x
+# (MySQL shows no column of one, or those of the table that it hides.)
+tt= SHOW COLUMNS FROM x
+tt> SHOW INDEX FROM x
+tt> SELECT x.a, y.id FROM x JOIN y
+tt> SELECT * FROM vx
+tt> SELECT * FROM ix
+# (The rows an ALTER copied: nadb says 0.)
+tt= ALTER TABLE x ADD b INT
+tt= CREATE INDEX k ON x (b)
+tt> TRUNCATE x
+tt~ RENAME TABLE x TO z
+tt~ ALTER TABLE x RENAME TO y
+tt> SELECT * FROM y
+tt> SELECT * FROM x
+tt~ ALTER TABLE y RENAME TO x
+tt> DROP TABLE x
+tt> DROP TABLE x
+tt> SELECT * FROM x
+tt> CREATE TEMPORARY TABLE l LIKE x
+tt> CREATE TEMPORARY TABLE l AS SELECT * FROM x
+tt> CREATE TEMPORARY TABLE x LIKE y
+tt> CREATE TABLE r1 LIKE x
+tt> DROP TEMPORARY TABLE x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES, SELECT ON w_rows.* TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE x AS SELECT * FROM x
+tt> SELECT * FROM x
+tt> INSERT INTO x VALUES (3,30)
+tt> SELECT COUNT(*) FROM vx
+tt> SELECT COUNT(*) FROM ix
+tt> INSERT INTO x SELECT id+10,s FROM vx
+tt> SELECT COUNT(*) FROM x
+tt> DROP TEMPORARY TABLE x
+tt> CREATE TEMPORARY TABLE x AS SELECT * FROM vx
+tt> SELECT * FROM x
+tt> DROP TEMPORARY TABLE x
+tt> CREATE TEMPORARY TABLE x LIKE x
+tt> SELECT * FROM x
+tt> INSERT INTO ix VALUES (7,7)
+tt> INSERT INTO vx VALUES (7,7)
+tt> CREATE TEMPORARY TABLE x LIKE x
+tt> DROP TABLE x
+tt> DELETE FROM x
+tt> SELECT * FROM x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.* TO w_t
+root> GRANT SELECT (id) ON w_rows.x TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+# (nadb asks for SELECT on the whole table: LIKE shows all of its columns.)
+tt= CREATE TEMPORARY TABLE l LIKE x
+tt> CREATE TEMPORARY TABLE l2 AS SELECT id FROM x
+tt> CREATE TEMPORARY TABLE l3 AS SELECT * FROM x
+tt> SELECT * FROM l2
+tt> CREATE TEMPORARY TABLE x (id INT, s INT)
+tt> SELECT s FROM x
+tt> SELECT * FROM x
+tt= SHOW COLUMNS FROM x
+tt> DROP TABLE x
+tt> SELECT s FROM x
+tt> SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='w_rows' ORDER BY 1, 2
+root> GRANT CREATE TEMPORARY TABLES ON *.* TO w_t
+root> SHOW GRANTS FOR w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.y TO w_t
+root> SHOW GRANTS FOR w_t
+root> REVOKE CREATE TEMPORARY TABLES ON *.* FROM w_t
+root> GRANT ALL ON w_rows.* TO w_t
+root> GRANT ALL ON w_rows.y TO w_t
+root> SHOW GRANTS FOR w_t
+root> REVOKE CREATE TEMPORARY TABLES ON w_rows.* FROM w_t
+root= SHOW GRANTS FOR w_t

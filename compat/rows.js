@@ -53,7 +53,7 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     `CREATE TABLE ${DB}.open (id INT PRIMARY KEY)`, `INSERT INTO ${DB}.open VALUES (1)`,
     "CREATE USER w_rs_svc IDENTIFIED BY 'p'", "CREATE USER w_rs_plain IDENTIFIED BY 'p'", "CREATE USER w_rs_free IDENTIFIED BY 'p'",
     'CREATE ROLE w_rs_user, w_rs_admin, w_rs_no',
-    `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP ON ${DB}.* TO w_rs_svc, w_rs_plain, w_rs_free`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, CREATE TEMPORARY TABLES ON ${DB}.* TO w_rs_svc, w_rs_plain, w_rs_free`,
     'GRANT w_rs_user, w_rs_admin TO w_rs_svc',
     `ALTER TABLE ${DB}.t ENABLE ROW SECURITY`,
     `CREATE POLICY own ON ${DB}.t USING (owner = session('user_id'))`,
@@ -110,6 +110,49 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   is('policy by a service', await err(p.query('DROP POLICY own ON t')), 1227);
   is('mapping by a service', await err(p.query('SHOW TOKEN MAPPINGS')), 1227);
   is('explain', JSON.stringify((await c.query(`${hint(ann)}EXPLAIN SELECT * FROM t`))[0]).includes('Using row policy'), true);
+
+  // --- temporary tables: under no policy, and opening nothing
+  {
+    const x = await open('w_rs_plain', 'p'), y = await open('w_rs_svc', 'p'), T = `${hint(ann)}`;
+    const before = await y.prepare(`${T}SELECT id, owner FROM t WHERE id > ? ORDER BY id`);
+    const got = async (st, ...v) => (await st.execute(v))[0].map((r) => r.id);
+    is('temporary: prepared', await got(before, 0), [1, 3]);
+    await y.query(`${T}CREATE SQL SECURITY INVOKER VIEW ti AS SELECT id, owner, n FROM t`);
+    await R(`CREATE VIEW ${DB}.td AS SELECT id, owner, n FROM ${DB}.t`);
+    is('temporary: AS SELECT, no token', await err(y.query('CREATE TEMPORARY TABLE t AS SELECT * FROM t')), 1227);
+    await y.query(`${T}CREATE TEMPORARY TABLE t AS SELECT * FROM t`);
+    is('temporary: only the allowed rows', await col(y, 'SELECT id FROM t ORDER BY id'), [1, 3]);
+    await y.query("INSERT INTO t VALUES (50, 'bob', 50, 'mine')");
+    is('temporary: no policy', [await col(y, 'SELECT id FROM t ORDER BY id'), (await y.query("UPDATE t SET owner = 'eve'"))[0].affectedRows], [[1, 3, 50], 3]);
+    is('temporary: prepared before', await got(before, 0), [1, 3, 50]);
+    const after = await y.prepare('SELECT id FROM t WHERE id > ? ORDER BY id');
+    is('temporary: prepared after', await got(after, 1), [3, 50]);
+    is('temporary: an invoker view, no token', await err(y.query('SELECT * FROM ti')), 1227);
+    is('temporary: an invoker view', await col(y, `${T}SELECT id FROM ti ORDER BY id`), [1, 3]);
+    is('temporary: a definer view', await col(y, `${T}SELECT id FROM td ORDER BY id`), [1, 3]);
+    is('temporary: joined with a view', await col(y, `${T}SELECT ti.id FROM ti JOIN t ON t.id = ti.id ORDER BY 1`), [1, 3]);
+    is('temporary: INSERT SELECT from a view', (await y.query(`${T}INSERT INTO t SELECT id + 100, owner, n, '' FROM ti`))[0].affectedRows, 2);
+    is('temporary: into the table through a view', await err(y.query(`${T}INSERT INTO ti VALUES (60, 'bob', 1)`)), 1369);
+    await y.query('BEGIN'); await y.query('DELETE FROM t WHERE id > 1'); await y.query(`${T}UPDATE ti SET n = n WHERE id > 0`);
+    is('temporary: in a transaction', [await col(y, 'SELECT id FROM t'), await col(y, `${T}SELECT id FROM ti ORDER BY id`)], [[1], [1, 3]]); await y.query('COMMIT');
+    is('temporary: others see none', await ids(x), []);
+    await y.query('ALTER TABLE t DROP COLUMN owner'); await y.query('TRUNCATE TABLE t');
+    is('temporary: prepared, no token needed', await got(after, 0), []);
+    await y.query('DROP TEMPORARY TABLE t');
+    is('temporary: dropped, prepared before', await got(before, 0), [1, 3]);
+    is('temporary: dropped, prepared after, no token', await after.execute([0]).then(() => 0, (e) => e.errno), 1227);
+    is('temporary: dropped', [await ids(y, ann), await err(y.query('SELECT * FROM t'))], [[1, 3], 1227]);
+    await y.query('CREATE TEMPORARY TABLE l LIKE t'); await y.query('ALTER TABLE l RENAME TO t');
+    is('temporary: renamed onto it', [await col(y, 'SELECT id FROM t'), await ids(y, ann)], [[], []]);
+    is('temporary: the hidden name', await err(y.query('SELECT * FROM `\u0001' + DB + '`.t')), 1142);
+    await y.query("INSERT INTO t VALUES (70, 'bob', 1, '')"); await y.query('DROP TABLE t');
+    is('temporary: DROP TABLE took that one', await ids(y, ann), [1, 3]);
+    is('temporary: DROP TABLE of the table', await err(y.query('DROP TABLE t')), 1142);
+    await y.query('CREATE TEMPORARY TABLE t (z INT)'); await (await open('w_rs_svc', 'p')).query(`${hint(ann)}INSERT INTO t VALUES (3,'ann',13,'c') ON DUPLICATE KEY UPDATE n = 13`);
+    is('temporary: another connection of the account', await ids(await open('w_rs_svc', 'p'), ann), [1, 3]);
+    is('temporary: all is as it was', await col(root, `SELECT CONCAT(id, owner, n) FROM ${DB}.t ORDER BY id`), ['1ann11', '2bob2', '3ann13', '4bob4']);
+    await R(`DROP VIEW ${DB}.ti, ${DB}.td`); x.destroy(); y.destroy();
+  }
 
   // --- roles by token
   is('role', await ids(c, token({ sub: 'ann', role: 'w_rs_admin' })), [1, 2, 3, 4]);

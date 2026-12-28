@@ -61,7 +61,7 @@ SHOW GRANTS FOR 'plants_svc';
 
 Levels: global, database, table, column. Privileges: `SELECT`, `INSERT`,
 `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`,
-`CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
+`CREATE TEMPORARY TABLES` (global or database), `CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
 a change feed, doc 05) and `ACCESS_ADMIN`.
 
 A column grant counts wherever a column is named: in the select list, `*`,
@@ -131,6 +131,12 @@ Who is not held to them:
 
 Unlike PostgreSQL, the new row of an `UPDATE` need not pass the `SELECT`
 policies: only the check decides.
+
+**Temporary tables** are under no policy and need no grant: they hold what
+their connection put there. `CREATE TEMPORARY TABLE ... AS SELECT` reads the
+allowed rows only, also under the name of the protected table, which stays
+protected for the views that read it and is there again when the temporary one
+goes. None can be made in `nadb_system`.
 
 **Foreign keys** follow PostgreSQL: whether a parent exists, and what a
 cascade changes, is decided on all rows, whatever the policies say, as

@@ -718,7 +718,7 @@ fn temporary_tables() {
     // As the server runs one: asked first, then run.
     let go = |s: &Session, sql: &str| -> String {
         let (cat, st) = (d.cat_of(s), Db::stmt(sql));
-        if let Err(e) = crate::access::check(&st, &cat, &cat.acl, s, s.access.as_ref().unwrap()) {
+        if let Some(Err(e)) = s.access.as_ref().map(|a| crate::access::check(&st, &cat, &cat.acl, s, a)) {
             return e.code.to_string();
         }
         match st {
@@ -808,10 +808,14 @@ fn temporary_tables() {
         // One that hides a view.
         ("CREATE TEMPORARY TABLE dv (z INT)", "ok 0"),
         ("SELECT z FROM dv", ""),
+        ("SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_NAME = 'dv'", "dv"),
         ("DROP TABLE dv", "ok 0"),
         ("SELECT id FROM dv", "1, 3"),
     ]);
     assert_eq!(d.q("SELECT id, owner, secret FROM t"), real);
+    // What is never about a temporary table.
+    let boss = Session { temp: Some(4), access: None, ..u.clone() };
+    run(&boss, &[("CREATE TEMPORARY TABLE iv (z INT)", "ok 0"), ("DROP VIEW iv", "ok 0"), ("SELECT z FROM iv", ""), ("DROP TABLE iv", "ok 0"), ("SELECT * FROM iv", "ERR table app.iv does not exist")]);
     // The clock of the session: what went in as it came out.
     let z = Session { temp: Some(3), time_zone: "+02:00".into(), offset: 120, ..who(&d, "u", None, &[("user_id", "ann")]) };
     run(&z, &[("CREATE TEMPORARY TABLE t AS SELECT * FROM t", "ok 2"), ("SELECT at FROM t WHERE id = 1", "2026-01-01 02:00:00")]);

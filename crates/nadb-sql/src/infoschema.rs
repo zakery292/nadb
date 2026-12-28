@@ -156,6 +156,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
     let access = access.filter(|a| !a.all);
     let sees = |full: &str| access.is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let mut out = InfoSchema { cat: cat.clone(), rows: BTreeMap::new(), base };
+    let cat = &*crate::temporary::without(cat);
     let s = |x: &str| Value::Text(x.to_string());
     let n = |x: u64| Value::UInt(x);
     let null = Value::Null;

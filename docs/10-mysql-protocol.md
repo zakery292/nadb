@@ -46,7 +46,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
-| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Takes CREATE on the database, and no rights after that. Differences: it can be joined with itself (MySQL's 1137 refuses); ALTER reports 0 rows |
+| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Making one takes CREATE TEMPORARY TABLES on the database; after that it needs no right (Grants). Differences: it can be joined with itself (MySQL's 1137 refuses); ALTER reports 0 rows |
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
@@ -205,8 +205,8 @@ part is stored and shown but not matched against the client address yet
 [WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
 role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
-ALTER, INDEX, REFERENCES, CREATE USER, GRANT OPTION; `ALL [PRIVILEGES]` is all
-but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
+ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+`ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
 columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
 `column_grants`.
 
@@ -229,6 +229,17 @@ names: a refused child row says whether a parent row exists, and the key
 blocks deletes there. `ALL` below `*.*` leaves out CREATE USER, as MySQL.
 `CREATE TABLE ... LIKE` needs SELECT on the whole source (MySQL takes one
 column's, and shows the names of the others by it).
+
+**Temporary tables**: making one takes CREATE TEMPORARY TABLES on `db.*` or
+`*.*` (on a table it is refused, 1144), and what `AS SELECT` or `LIKE` reads.
+After that its connection may do anything with it: no grant, column grant or
+row policy of a table of its name counts for it. What it hides keeps them: a
+view reads and writes the table under it for whom the view is run, `DROP
+TEMPORARY TABLE` needs no right and touches nothing else, and giving it a new
+name takes CREATE and INSERT there. Grants of a version before column grants
+get CREATE TEMPORARY TABLES where they have CREATE, which stood for it. SHOW
+COLUMNS lists all of its columns (MySQL lists those the grants on the table of
+its name allow).
 
 With grants on columns, a NATURAL or USING join needs SELECT on the columns it
 compares; MySQL does not ask. A column nadb hides (the row id of a table
@@ -465,9 +476,6 @@ A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
 bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
 elsewhere it is 1300. A BIT is answered as its bytes, `b'101'` is a value of
 bits, and a text written into a BIT is its bytes, all as in MySQL.
-
-`CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
-which every connection saw and which stayed.
 
 ## CHECK constraints
 

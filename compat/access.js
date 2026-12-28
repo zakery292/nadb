@@ -88,6 +88,7 @@ function round(rnd) {
     if (rnd() < 0.3) grants.push(`DELETE ON ${DB}.${on}`);
   }
   if (rnd() < 0.1) grants.push(`${pick(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER'])} ON ${DB}.*`);
+  if (rnd() < 0.5) grants.push(`CREATE TEMPORARY TABLES ON ${pick([DB + '.*', DB + '.*', '*.*'])}`);
   const statements = [];
   for (let i = 0; i < 60; i++) {
     const T = pick(['t', 't', 'u', 'v', 'i']), O = pick(['t', 'u']);
@@ -120,6 +121,10 @@ function round(rnd) {
       () => 'SHOW TABLES',
       () => `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '${DB}' ORDER BY 1, 2`,
       () => `ALTER TABLE ${O} DROP COLUMN nosuch`,
+      () => `CREATE TEMPORARY TABLE ${T} (${cols[T].map((n) => `${n} INT`).join(', ')}, KEY (a))`,
+      () => `CREATE TEMPORARY TABLE ${T} AS SELECT ${c()} AS a FROM ${O} WHERE 1 = 0`,
+      () => `DROP TEMPORARY TABLE IF EXISTS ${T}`,
+      () => `ALTER TABLE ${T} ADD COLUMN extra INT`,
     ])());
   }
   return { grants, statements };
@@ -151,8 +156,13 @@ async function random(nadb, my) {
       s.c.on('error', () => {});
       await s.c.query(`USE ${DB}`).catch(() => {});
     });
+    const own = new Set();
     for (const q of statements) {
       const [a, b] = await each((s) => s.c.query({ sql: q, rowsAsArray: true }).then(([r]) => (/^(SHOW (COL|TAB)|SELECT TABLE_NAME)/.test(q) ? JSON.stringify(r).toLowerCase() : 'ok'), (e) => `ERROR ${e.errno} ${plain(e.sqlMessage || e.message)}`));
+      // Whose columns SHOW lists of a temporary table: access.txt.
+      const temp = q.match(/^(CREATE|DROP) TEMPORARY TABLE (?:IF EXISTS )?(\w+)/);
+      if (temp && b === 'ok') own[temp[1] === 'DROP' ? 'delete' : 'add'](temp[2]);
+      if (own.has(q.replace('SHOW COLUMNS FROM ', ''))) continue;
       const short = (r) => (right(r) ? r.slice(0, 10) : /^ERROR/.test(r) ? 'ok' : r);
       n++;
       refused += right(b);
