@@ -822,6 +822,9 @@ impl Value {
                 }
                 let n = match t {
                     Some(t) => parse_number(t).and_then(|n| n.as_i128()).ok_or_else(|| no_number(t, "integer"))?,
+                    // (A negative DECIMAL or DOUBLE is out of range, -0.4 too;
+                    // the text '-0.4' is 0.)
+                    None if matches!(self, Value::Dec(n, _) if n < 0) || matches!(self, Value::Float(f) if f < 0.0) => -1,
                     None => self.as_i128().ok_or("bytes as a YEAR are not supported yet")?,
                 };
                 year_of(n, t).map(Value::UInt).ok_or_else(|| format!("{} is out of range for year", n))

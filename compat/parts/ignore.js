@@ -8,8 +8,9 @@ const V = {
   t: ["'x'", "'999:00:00'", "'10:99:00'", "'10:11'", '99999999', '-1', 'NULL', "'2020-01-01 10:11:12'"],
   e: ["'z'", "'X'", '1', '9', 'NULL', "''"], st: ["'p,z'", "'q,p'", '9', '-1', 'NULL'],
 };
+const G = require('../generated-kinds');
 module.exports = {
-  name: 'ignore', about: 'INSERT, UPDATE and DELETE with IGNORE', perRound: 6, tables: ['ig', 'ic', 'ip'],
+  name: 'ignore', about: 'INSERT, UPDATE and DELETE with IGNORE', perRound: 6, tables: ['ig', 'ic', 'ip', 'lgi'],
   setup(r) {
     const P = [], C = [], I = [];
     for (let i = 1; i < 9; i++) {
@@ -22,12 +23,15 @@ module.exports = {
       'CREATE TABLE ic (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES ip (id))',
       "CREATE TABLE ig (id INT PRIMARY KEY, i TINYINT NOT NULL, vc VARCHAR(4) NOT NULL DEFAULT 'q', de DECIMAL(5,2), d DATE, t TIME, e ENUM('x','y'), st SET('p','q'))",
       `INSERT INTO ip VALUES ${P}`, `INSERT INTO ic VALUES ${C}`, `INSERT INTO ig (id, i, vc) VALUES ${I}`,
+      G.table('lgi'), G.rows('lgi'),
     ];
   },
   next(r) {
     const id = () => 1 + r.below(14), look = (t) => ['SHOW WARNINGS', `SELECT * FROM ${t} ORDER BY id`];
     const c = r.pick(Object.keys(V)), b = r.pick(Object.keys(V).filter((x) => x !== c));
     return r.one(
+      // Generated columns of every kind: strictly, and with IGNORE.
+      () => G.next('lgi', r, r.below(3) > 0, id),
       () => ({ sql: `INSERT IGNORE INTO ig (id,${c},${b}) VALUES (${id()},${r.pick(V[c])},${r.pick(V[b])}),(${id()},${r.pick(V[c])},${r.pick(V[b])})`, after: look('ig') }),
       () => ({ sql: `UPDATE IGNORE ig SET ${c}=${r.pick(V[c])}${r.pick(['', `, ${b}=${r.pick(V[b])}`])} WHERE id<${id()} ORDER BY id`, after: look('ig') }),
       () => ({ sql: `UPDATE IGNORE ip SET u=${r.pick(['u+10', '30', 'NULL', '1000', 'IF(id=3,2000,u+1)', 'id*20'])} ORDER BY id`, after: look('ip') }),

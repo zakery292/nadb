@@ -714,7 +714,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
         for (ci, c) in t.columns.iter().enumerate() {
             if let Some((e, _)) = &c.generated {
-                vals[ci] = crate::query::generate(e, c, &t, &vals, (rn + 1, ins.ignore || s.lax), ctx)?;
+                vals[ci] = crate::query::generate(e, c, &t, &vals, (rn + 1, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -755,6 +755,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                     // (The id of SET insert_id, for no row.)
                     counter = before.0;
                 }
+                // (MySQL works this row's generated values out again when it
+                // collides: their warnings come twice.)
+                let mut again = vals.clone();
+                for (ci, c) in t.columns.iter().enumerate() {
+                    if let Some((e, _)) = &c.generated {
+                        again[ci] = crate::query::generate(e, c, &t, &again, (rn + 1, crate::eval::Writes::inserting(s, ins.ignore, ins.select.is_none() && ins.rows.len() == 1)), ctx)?;
+                    }
+                }
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
                 met.old_row(&old)?;
@@ -762,9 +770,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true, single: ins.select.is_none() && ins.rows.len() == 1 })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
-                    let was = std::mem::replace(&mut ctx.ignore, ins.ignore || s.lax);
+                    let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes { row: rn + 1, ..crate::eval::Writes::of(s, ins.ignore) });
                     let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx);
-                    ctx.ignore = was;
+                    ctx.writes = was;
                     let written = written?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
                         crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
@@ -1097,7 +1105,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
     let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            vals[ci] = crate::query::generate(e, c, t, &vals, (rn + 1, loose), ctx)?;
+            vals[ci] = crate::query::generate(e, c, t, &vals, (rn + 1, crate::eval::Writes::inserting(s, ins_ignore, false)), ctx)?;
         }
     }
     // (A generated value clamped said so too.)
@@ -3368,6 +3376,26 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         d.s.lax = true;
         assert_eq!(said(&d.ok("INSERT INTO b VALUES (5, -1), (6, 'xy'), (7, 2.5e0)")), [1264, 1264]);
         assert_eq!(d.q("SELECT id, x+0 FROM b ORDER BY id"), "1|7, 2|0, 3|7, 4|0, 5|7, 6|7, 7|2");
+    }
+
+    /// P366: a generated value goes as a value given to its column (MySQL
+    /// 8.0's answers): too long it is cut with 1265 under IGNORE and without
+    /// STRICT, and strictly 1406, or 1265 for a VARCHAR column copied into a
+    /// VARCHAR; a date, a member, a YEAR the same; NULL into NOT NULL is
+    /// 1048 for one row of VALUES even without STRICT.
+    #[test]
+    fn a_generated_value_of_every_kind() {
+        let mut d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, s VARCHAR(30), n DOUBLE, gw VARCHAR(3) AS (s) STORED, gv VARCHAR(3) AS (CONCAT(s, s)) STORED, gd DATE AS (s) STORED, ge ENUM('a','b') AS (s) STORED, gy YEAR AS (n) STORED, gb BIT(3) AS (n) STORED, gn INT AS (IF(n > 100, NULL, 1)) STORED NOT NULL)");
+        assert_eq!(d.err("INSERT INTO g (id, s) VALUES (1, 'ab')"), "Data too long for column 'gv' at row 1");
+        assert_eq!(d.err("INSERT INTO g (id, s) VALUES (1, 'abcd')"), "Data truncated for column 'gw' at row 1");
+        assert_eq!(d.err("INSERT INTO g (id, s, n) VALUES (1, 'a', 9)"), "Incorrect date value: 'a' for column 'gd' at row 1");
+        let said = |o: &Outcome| o.warned.list.iter().map(|w| w.code).collect::<Vec<_>>();
+        assert_eq!(said(&d.ok("INSERT IGNORE INTO g (id, s, n) VALUES (1, 'abcd', -0.4)")), [1265, 1265, 1265, 1265, 1264]);
+        d.s.lax = true;
+        assert_eq!(d.err("INSERT INTO g (id, s, n) VALUES (2, 'a', 1000)"), "Column 'gn' cannot be null");
+        assert_eq!(said(&d.ok("INSERT INTO g (id, s, n) VALUES (2, 'z', 9), (3, 'a', 1000)")), [1265, 1265, 1264, 1265, 1264, 1264, 1048]);
+        assert_eq!(d.q("SELECT id, gw, gv, gd, ge, gy, gb+0, gn FROM g ORDER BY id"), "1|abc|abc|0000-00-00||0|0|1, 2|z|zz|0000-00-00||2009|7|1, 3|a|aa|0000-00-00|a|0|7|0");
     }
 
     /// P361: a generated DECIMAL or FLOAT out of range is its nearest value

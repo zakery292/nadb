@@ -475,6 +475,10 @@ fn fixed(b: Vec<u8>, t: &ColType) -> Vec<u8> {
         let n: u64 = std::str::from_utf8(&b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         return n.to_be_bytes()[8 - (t.len as usize).div_ceil(8).clamp(1, 8)..].to_vec();
     }
+    // (A YEAR is four digits: 0 is 0000.)
+    if t.code == 13 && b.len() < 4 {
+        return format!("{:0>4}", String::from_utf8_lossy(&b)).into_bytes();
+    }
     match std::str::from_utf8(&b).ok().filter(|_| t.code == 5 && t.decimals < 31).and_then(|s| s.parse::<f64>().ok()) {
         Some(f) => format!("{:.*}", t.decimals as usize, f).into_bytes(),
         None => b,

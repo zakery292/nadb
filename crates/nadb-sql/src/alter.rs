@@ -1065,7 +1065,7 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
     }
     for (ci, c) in new.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            vals[ci] = crate::query::generate(e, c, new, &vals, (1, false), ctx)?;
+            vals[ci] = crate::query::generate(e, c, new, &vals, (1, ctx.writes), ctx)?;
         }
     }
     for (ci, c) in new.columns.iter().enumerate() {

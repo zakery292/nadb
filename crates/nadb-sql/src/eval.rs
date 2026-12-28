@@ -33,10 +33,35 @@ pub struct Ctx {
     /// Rows of the INSERT that earlier calls have written: a long one is run
     /// in pieces, and a row's number in it makes its hidden id.
     pub rows_before: usize,
-    /// An UPDATE with IGNORE or without STRICT (query::update), or the ON
-    /// DUPLICATE KEY UPDATE of such an INSERT: a generated value out of
-    /// range is the nearest one, with a warning (adjust::generated).
+    /// How the UPDATE (query::update), or the ON DUPLICATE KEY UPDATE of an
+    /// INSERT, writes: its generated values go as values given to a column
+    /// in it (adjust::generated).
+    pub writes: Writes,
+}
+
+/// How a statement writes its values: with IGNORE, without STRICT, and
+/// the session's date modes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Writes {
     pub ignore: bool,
+    pub lax: bool,
+    pub modes: u8,
+    /// An INSERT, and of one row of VALUES (as adjust::At).
+    pub insert: bool,
+    pub single: bool,
+    /// The row an UPDATE is at, from 1 (0: the first).
+    pub row: usize,
+}
+
+impl Writes {
+    pub fn of(s: &crate::exec::Session, ignore: bool) -> Writes {
+        Writes { ignore, lax: s.lax, modes: s.modes, insert: false, single: false, row: 0 }
+    }
+
+    /// The writes of an INSERT (`single`: of one row of VALUES).
+    pub fn inserting(s: &crate::exec::Session, ignore: bool, single: bool) -> Writes {
+        Writes { insert: true, single, ..Writes::of(s, ignore) }
+    }
 }
 
 /// Column (qualifier, name) to its text mode.

@@ -73,8 +73,25 @@ pub(crate) fn written(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) 
 pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     let cut = matches!(&v, Value::Text(t) if matches!(c.kind, Kind::Text { fixed: false, .. }) && crate::value::spaces_from(t, &c.kind).is_some());
     let given = if c.stamp && crate::zone::named() { v.clone() } else { Value::Null };
+    // (A text cut to fit, which MySQL notes even strictly: a time dropped
+    // from a DATE, 1292, and a DECIMAL rounded, 1265.)
+    let part = match (&v, &c.kind) {
+        (Value::Text(t), Kind::Date) if t.trim().len() > 10 => Some((1292, format!("Incorrect date value: '{}'", t))),
+        (Value::Text(t), Kind::Dec { scale, .. }) if t.split_once('.').is_some_and(|(_, f)| f.trim().len() > *scale as usize) => Some((1265, "Data truncated".to_string())),
+        (Value::Float(f), Kind::Dec { scale, .. }) if (f * 10f64.powi(*scale as i32)).fract() != 0.0 => Some((1265, "Data truncated".to_string())),
+        _ => None,
+    }
+    .filter(|_| matches!(nearest(v.clone(), c, s), Ok((_, Some(Told::Lost(Lost::Part))))));
     let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, row))?;
-    crate::session::check_date(c, &v, s, false)?;
+    if let Some((code, w)) = part {
+        ctx.more.note(code, format!("{} for column '{}' at row {}", w, c.name, row));
+    }
+    // (In MySQL's words: "Incorrect date value: '0000-00-00' for column 'd'
+    // at row 1".)
+    crate::session::check_date(c, &v, s, false).map_err(|e| match e.strip_prefix(&format!("column {}: ", c.name)) {
+        Some(w) => format!("{} for column '{}' at row {}", w, c.name, row),
+        None => e,
+    })?;
     let v = if c.stamp { crate::zone::exact(&given, v) } else { v };
     if cut {
         ctx.more.note(1265, format!("Data truncated for column '{}' at row {}", c.name, row));
@@ -82,33 +99,17 @@ pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Sessio
     Ok(v)
 }
 
-/// `v`, worked out for generated column `c` of row `row`: out of range it
-/// is MySQL's 1264, and with IGNORE or without STRICT (`ignore`) the
-/// nearest integer, with a warning.
-pub(crate) fn generated(v: Value, c: &ColDef, row: usize, ignore: bool, ctx: &mut Ctx) -> Result<Value, String> {
-    let e = match v.clone().coerce(&c.kind) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-    if !e.contains(" is out of range for ") || e.contains(" is out of range for bits") {
-        return Err(crate::value::generated_error(&c.name, e));
-    }
-    let told = format!("Out of range value for column '{}' at row {}", c.name, row);
-    if !ignore {
-        return Err(told);
-    }
-    // A DECIMAL or FLOAT: its nearest value too, as for a column given one
-    // (999.99 for DECIMAL(5,2), 3.40282e38 for FLOAT; P361).
-    if matches!(c.kind, Kind::Dec { .. } | Kind::Float { .. }) {
-        let (near, _) = nearest(v, c, &Session::default())?;
-        ctx.more.warn(1264, told);
-        return Ok(near);
-    }
-    let Kind::Int { bits, unsigned } = c.kind else { return Err(told) };
-    let (lo, hi): (i128, i128) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
-    let n = v.as_i128().or_else(|| v.as_f64().map(|f| if f < 0.0 { i128::MIN } else { i128::MAX })).unwrap_or(0).clamp(lo, hi);
-    ctx.more.warn(1264, told);
-    Ok(if unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) })
+/// `v`, worked out for generated column `c` of row `row`: as a value given
+/// to the column in the same statement (`w`), so out of range or too long
+/// it is MySQL's error, or with IGNORE or without STRICT the nearest value
+/// with MySQL's warning (P361, P362, P366).
+pub(crate) fn generated(v: Value, c: &ColDef, row: usize, w: crate::eval::Writes, ctx: &mut Ctx) -> Result<Value, String> {
+    let s = Session { lax: w.lax, modes: w.modes, ..Session::default() };
+    let at = At { row, ignore: w.ignore, insert: w.insert, single: w.single };
+    written(v, c, at, ctx, &s).map_err(|e| match e.strip_prefix(&format!("column {}: ", c.name)) {
+        Some(e) => crate::value::generated_error(&c.name, e.to_string()),
+        None => e,
+    })
 }
 
 /// `v` as column `c` holds it, in a statement with IGNORE.
@@ -229,7 +230,8 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 v => v,
             };
             if matches!(kind, Kind::Year) {
-                return Ok(match year_of(v.as_i128().unwrap_or(-1), text.as_deref()) {
+                let below = text.is_none() && (matches!(v, Value::Dec(n, _) if n < 0) || matches!(v, Value::Float(f) if f < 0.0));
+                return Ok(match year_of(if below { -1 } else { v.as_i128().unwrap_or(-1) }, text.as_deref()) {
                     Some(y) => (Value::UInt(y), told),
                     None => (Value::UInt(0), lost(Range)),
                 });

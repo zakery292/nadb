@@ -351,9 +351,9 @@ mod tests {
             ("DELETE FROM t WHERE 1/0", "Division by 0"),
             ("UPDATE t SET a = LN(0)", "Invalid argument for logarithm"),
             ("INSERT INTO t (id, a) VALUES (1, 1) ON DUPLICATE KEY UPDATE a = a/0", "Division by 0"),
-            ("INSERT INTO t (d) VALUES ('0000-00-00')", "column d: Incorrect date value: '0000-00-00'"),
-            ("INSERT INTO t (d) VALUES ('2026-00-01')", "column d: Incorrect date value: '2026-00-01'"),
-            ("UPDATE t SET dt = '0000-00-00'", "column dt: Incorrect datetime value: '0000-00-00 00:00:00'"),
+            ("INSERT INTO t (d) VALUES ('0000-00-00')", "Incorrect date value: '0000-00-00' for column 'd' at row 1"),
+            ("INSERT INTO t (d) VALUES ('2026-00-01')", "Incorrect date value: '2026-00-01' for column 'd' at row 1"),
+            ("UPDATE t SET dt = '0000-00-00'", "Incorrect datetime value: '0000-00-00 00:00:00' for column 'dt' at row 1"),
         ] {
             assert_eq!(d.err(sql), want, "{}", sql);
         }

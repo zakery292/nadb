@@ -2009,7 +2009,7 @@ pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borr
 /// The value of generated column `c` of `t` in a row with the values
 /// `vals`: its texts compare as when it was made, whatever the collation of
 /// the connection. (`row` and `ignore` as in `adjust::generated`.)
-pub(crate) fn generate(e: &Expr, c: &crate::catalog::ColDef, t: &TableDef, vals: &[Value], (row, ignore): (usize, bool), ctx: &mut Ctx) -> Result<Value, String> {
+pub(crate) fn generate(e: &Expr, c: &crate::catalog::ColDef, t: &TableDef, vals: &[Value], (row, w): (usize, crate::eval::Writes), ctx: &mut Ctx) -> Result<Value, String> {
     let _usual = crate::rare::Digits::usual();
     let mut texts = false;
     walk(e, &mut |x| texts |= matches!(x, Expr::Binary(..) | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Case { .. } | Expr::Func(..)));
@@ -2019,7 +2019,33 @@ pub(crate) fn generate(e: &Expr, c: &crate::catalog::ColDef, t: &TableDef, vals:
     if let Some(m) = before {
         ctx.modes = m;
     }
-    crate::adjust::generated(v?, c, row, ignore, ctx)
+    crate::adjust::generated(v?, c, row, w, ctx).map_err(|err| match copied_varying(e_col(e).and_then(|n| t.column(n)).map(|i| &t.columns[i].kind), &c.kind) {
+        // (MySQL copies a VARCHAR column into a VARCHAR of the same set, or
+        // a VARBINARY into a VARBINARY, field to field: too long, that is
+        // 1265 and not 1406, strictly too.)
+        true => err.replacen("Data too long for column", "Data truncated for column", 1),
+        false => err,
+    })
+}
+
+/// The column `e` names, if it is no more than that, `(s)` too.
+fn e_col(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Col(_, n) => Some(n),
+        _ => None,
+    }
+}
+
+/// From a VARCHAR to a VARCHAR of the same character set, or from a
+/// VARBINARY to a VARBINARY: MySQL's field to field copy.
+fn copied_varying(from: Option<&Kind>, to: &Kind) -> bool {
+    let Some(from) = from else { return false };
+    let (a, b) = (crate::value::type_name(from), crate::value::type_name(to));
+    match (from, to) {
+        (Kind::Text { cs: x, members: None, .. }, Kind::Text { cs: y, members: None, .. }) => x == y && a.starts_with("varchar") && b.starts_with("varchar"),
+        (Kind::Bytes { .. }, Kind::Bytes { .. }) => a.starts_with("varbinary") && b.starts_with("varbinary"),
+        _ => false,
+    }
 }
 
 /// A CHECK's condition ready to be asked of a row of `t`, and the
@@ -7340,9 +7366,9 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    let was = std::mem::replace(&mut ctx.ignore, u.ignore || s.lax);
+    let was = std::mem::replace(&mut ctx.writes, crate::eval::Writes::of(s, u.ignore));
     let r = update_here(u, cat, rd, ctx, s);
-    ctx.ignore = was;
+    ctx.writes = was;
     r
 }
 
@@ -7401,6 +7427,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false, single: false })?;
             vals[*ci] = v;
         }
+        ctx.writes.row = n + 1;
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
     }
     Ok(w.finish())
@@ -7878,7 +7905,7 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
 pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], gate: &policy::Gate, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            vals[ci] = crate::query::generate(e, c, t, &vals, (1, ctx.ignore), ctx)?;
+            vals[ci] = crate::query::generate(e, c, t, &vals, (ctx.writes.row.max(1), ctx.writes), ctx)?;
         }
     }
     let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));

@@ -18,9 +18,10 @@ const V = {
   st: ["'p,z'", "'q,p'", '9', '-1', 'NULL', "''"],
 };
 const COLS = Object.keys(V);
+const G = require('../generated-kinds');
 const ID = (r) => 1 + r.below(12);
 module.exports = {
-  name: 'lax', about: "writes without STRICT (sql_mode '' and a dump's 'NO_AUTO_VALUE_ON_ZERO')", perRound: 8, tables: ['laxt', 'ly'],
+  name: 'lax', about: "writes without STRICT (sql_mode '' and a dump's 'NO_AUTO_VALUE_ON_ZERO')", perRound: 8, tables: ['laxt', 'ly', 'lgl'],
   setup(r) {
     const rows = [];
     for (let i = 1; i < 7; i++) rows.push(`(${i},${i},'${r.pick(['a', 'b'])}','2020-01-0${i}')`);
@@ -29,6 +30,7 @@ module.exports = {
       "CREATE TABLE laxt (id INT PRIMARY KEY, i TINYINT NOT NULL, u TINYINT UNSIGNED, de DECIMAL(5,2) NOT NULL DEFAULT 0, f FLOAT, vc VARCHAR(4) NOT NULL, ch CHAR(2), d DATE NOT NULL, dt DATETIME, t TIME, y YEAR, e ENUM('a','b') NOT NULL, n ENUM('a','b'), st SET('p','q') NOT NULL, KEY (e), KEY (d))",
       "CREATE TABLE ly (id INT PRIMARY KEY, e ENUM('a','b') NOT NULL, d DATE NOT NULL)",
       `INSERT INTO laxt (id, i, vc, d) VALUES ${rows}`,
+      G.table('lgl'), G.rows('lgl'),
     ];
   },
   next(r) {
@@ -36,6 +38,9 @@ module.exports = {
     const c = r.pick(COLS), b = r.pick(COLS.filter((x) => x !== c));
     const row = () => `(${ID(r)},${r.pick(V[c])},${r.pick(V[b])})`;
     return r.one(
+      // Generated columns of every kind, with IGNORE or without.
+      () => G.next('lgl', r, r.below(2) === 0, () => ID(r)),
+      () => G.next('lgl', r, false, () => ID(r)),
       // One row: a NULL into NOT NULL is still 1048 there.
       () => ({ sql: `INSERT INTO laxt (id,${c},${b}) VALUES ${row()}`, after: look }),
       () => ({ sql: `INSERT INTO laxt (id,${c},${b}) VALUES ${row()},${row()}`, after: look }),
