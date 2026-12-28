@@ -144,6 +144,7 @@ pub(crate) const OF_TEXT: &[&str] = &["concat", "concat_ws", "upper", "lower", "
 /// The collation of the columns a text is made of, a binary one before
 /// another (UPPER(name), COALESCE(name, '-')).
 fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> Option<TextMode> {
+    let e = crate::query::about::column(e);
     let of = |es: &mut dyn Iterator<Item = &Expr>| {
         let mut got = None;
         for m in es.filter_map(|e| column_mode(e, f)) {
@@ -501,7 +502,7 @@ fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Val
         // 0.333333333 to go on with ((1/3)*3 = 1.0000) and shows as 0.3333.
         "/" => {
             let words = |s: u8| s.div_ceil(9) * 9;
-            let more = 4u8.saturating_sub(words(xs) - xs + words(ys) - ys);
+            let more = crate::rare::div().saturating_sub(words(xs) - xs + words(ys) - ys);
             let s = words(words(xs) + words(ys) + more);
             // x/10^xs / (y/10^ys) at scale s
             if s > 36 { None } else { Some(Value::Dec(up(x, s + ys - xs)? / y, s)) }
@@ -1178,7 +1179,7 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
 }
 
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
-    if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
+    if let Some(r) = crate::dates::func(name, &a, &ctx.now, &ctx.more.rare).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
         return r;
     }
     if let Some(r) = crate::binfn::func(name, &a, &mut |a| func(name, a, ctx)) {
@@ -1355,6 +1356,9 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "uuid" => Value::Text(ctx.uuid()),
         // An ENUM or SET where a number is wanted (query::by_number).
+        // (query/about.rs answers these where the column is known.)
+        "default" if a.len() == 2 => arg(1),
+        "default" | "charset" | "collation" | "coercibility" => return Err(format!("{}() here is not supported yet", name.to_uppercase())),
         OF_MEMBERS | AS_COLUMN | OF_COLLATION => arg(0),
         ENUM_NUMBER | SET_NUMBER => match arg(0) {
             Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),

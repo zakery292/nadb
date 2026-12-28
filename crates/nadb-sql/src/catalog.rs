@@ -193,6 +193,16 @@ pub struct IdxDef {
     pub name: String,
     pub unique: bool,
     pub parts: Vec<Part>,
+    /// Kept up to date, but no query reads by it.
+    pub invisible: bool,
+    pub comment: Option<String>,
+}
+
+impl TableDef {
+    /// The indexes a query may read by, with their places in `indexes`.
+    pub(crate) fn seen(&self) -> impl Iterator<Item = (usize, &IdxDef)> {
+        self.indexes.iter().enumerate().filter(|(_, ix)| !ix.invisible)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -367,7 +377,7 @@ impl TableDef {
                         }
                         n
                     });
-                    indexes.push(IdxDef { id, name, unique: ix.kind == IndexKind::Unique, parts: parts(ix)? });
+                    indexes.push(IdxDef { id, name, unique: ix.kind == IndexKind::Unique, parts: parts(ix)?, invisible: ix.invisible, comment: ix.comment.clone() });
                 }
                 IndexKind::Fulltext | IndexKind::Spatial => return Err("FULLTEXT / SPATIAL indexes are not supported".into()),
             }
@@ -382,7 +392,7 @@ impl TableDef {
             }
             if c.inline_unique {
                 let id = indexes.len() as u16 + 1;
-                indexes.push(IdxDef { id, name: c.name.clone(), unique: true, parts: vec![Part { col: i, prefix: None, desc: false }] });
+                indexes.push(IdxDef { id, name: c.name.clone(), unique: true, parts: vec![Part { col: i, prefix: None, desc: false }], invisible: false, comment: None });
             }
         }
         // A table without a primary key: its rows are keyed by a hidden

@@ -783,6 +783,24 @@ fn places<'a>(j: &'a J, path: &mut String, f: &mut dyn FnMut(&'a J, &str)) {
     }
 }
 
+/// A path to one place as MySQL writes it in an answer: `last` stays.
+fn written(legs: &[Leg]) -> Option<String> {
+    let mut out = "$".to_string();
+    for l in legs {
+        match l {
+            Leg::Name(k) => {
+                out.push('.');
+                if plain_name(k) { out.push_str(k) } else { escaped(k, &mut out) }
+            }
+            Leg::Cell(At { n: 0, from_end: true }) => out.push_str("[last]"),
+            Leg::Cell(At { n, from_end: true }) => out.push_str(&format!("[last-{}]", n)),
+            Leg::Cell(At { n, .. }) => out.push_str(&format!("[{}]", n)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// 'one' or 'all'; None for NULL.
 fn one_or_all(v: &Value, f: &str) -> Result<Option<bool>, String> {
     match v.to_text().map(|t| t.to_ascii_lowercase()).as_deref() {
@@ -1167,19 +1185,20 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
             let mut roots = Vec::new();
             for p in a.iter().skip(4) {
                 let p = need!(path(p, false)?);
-                roots.extend(seek(&d, &p, false).into_iter().map(|j| j as *const J));
+                let named = written(&p);
+                roots.extend(seek(&d, &p, false).into_iter().map(|j| (j as *const J, named.clone())));
             }
             if a.len() > 4 {
-                let wanted: HashSet<*const J> = roots.iter().copied().collect();
+                let wanted: HashSet<*const J> = roots.iter().map(|r| r.0).collect();
                 let mut at = HashMap::new();
                 places(&d, &mut "$".to_string(), &mut |j, path| {
                     if wanted.contains(&(j as *const J)) {
                         at.insert(j as *const J, (j, path.to_string()));
                     }
                 });
-                for r in roots {
-                    if let Some((j, path)) = at.get_mut(&r) {
-                        s.go(j, path);
+                for (r, named) in roots {
+                    if let Some((j, path)) = at.get(&r) {
+                        s.go(j, &mut named.unwrap_or_else(|| path.clone()));
                     }
                 }
                 let mut seen = HashSet::new();
@@ -1300,4 +1319,21 @@ pub fn gathered(parts: Vec<(Option<String>, String)>) -> Value {
 /// Can a value with this text be put inside another?
 pub fn fits_inside(t: &str) -> Result<(), String> {
     if depth(t) > MAX_DEPTH { Err(TOO_DEEP.into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn search_writes_last_as_it_was_given() {
+        let d = crate::testkit::Db::new();
+        for (args, want) in [
+            ("'all','x',NULL,'$[last]'", r#"["$[last][0]", "$[last][1][0]"]"#),
+            ("'all','x',NULL,'$[last-1]','$[0]'", r#"["$[last-1][0]", "$[0][0]"]"#),
+            ("'one','x',NULL,'$[last-1]'", r#""$[last-1][0]""#),
+            ("'all','x',NULL,'$[*][last]'", r#"["$[0][0]", "$[1][1][0]"]"#),
+            ("'all','x',NULL,'$[last-5]','$[1 to 1]'", r#"["$[1][0]", "$[1][1][0]"]"#),
+        ] {
+            assert_eq!(d.q(&format!("SELECT JSON_SEARCH('[[\"x\"],[\"x\",[\"x\"]]]',{})", args)), want, "{}", args);
+        }
+    }
 }

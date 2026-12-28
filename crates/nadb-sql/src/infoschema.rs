@@ -79,29 +79,43 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     ("character_sets", &[("CHARACTER_SET_NAME", false), ("DEFAULT_COLLATE_NAME", false), ("DESCRIPTION", false), ("MAXLEN", true)]),
     ("collations", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false), ("ID", true), ("IS_DEFAULT", false), ("IS_COMPILED", false), ("SORTLEN", true), ("PAD_ATTRIBUTE", false)]),
     ("collation_character_set_applicability", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false)]),
+    ("keywords", &[("WORD", false), ("RESERVED", true)]),
+    ("plugins", &[("PLUGIN_NAME", false), ("PLUGIN_VERSION", false), ("PLUGIN_STATUS", false), ("PLUGIN_TYPE", false), ("PLUGIN_TYPE_VERSION", false), ("PLUGIN_LIBRARY", false), ("PLUGIN_LIBRARY_VERSION", false), ("PLUGIN_AUTHOR", false), ("PLUGIN_DESCRIPTION", false), ("PLUGIN_LICENSE", false), ("LOAD_OPTION", false)]),
+    ("user_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("schema_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("table_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("column_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("COLUMN_NAME", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
 
 pub const PROCESSLIST: &str = "processlist";
 
+/// Tables the node a connection is made to fills itself: its connections,
+/// and what the accounts may do.
+pub const OWN: &[&str] = &[PROCESSLIST, "user_privileges", "schema_privileges", "table_privileges", "column_privileges"];
+
+type Filled = Vec<(&'static str, Vec<Vec<Value>>)>;
+
 thread_local! {
-    static PROCESSES: std::cell::RefCell<Option<Vec<Vec<Value>>>> = const { std::cell::RefCell::new(None) };
+    static FILLED: std::cell::RefCell<Filled> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Run `body` with these rows in PROCESSLIST. It is a table only then: the
-/// connections are known to the node they are made to, not where the other
-/// tables are read.
-pub fn with_processes<R>(rows: Vec<Vec<Value>>, body: impl FnOnce() -> R) -> R {
+/// Run `body` with these rows in tables of `OWN`. They are tables only then:
+/// this is not known where the other tables are read.
+pub fn with_own<R>(rows: Filled, body: impl FnOnce() -> R) -> R {
     struct Gone;
     impl Drop for Gone {
         fn drop(&mut self) {
-            PROCESSES.with(|p| *p.borrow_mut() = None);
+            FILLED.with(|p| p.borrow_mut().clear());
         }
     }
     let _gone = Gone;
-    PROCESSES.with(|p| *p.borrow_mut() = Some(rows));
+    FILLED.with(|p| *p.borrow_mut() = rows);
     body()
 }
+
+/// MySQL's words; those with a star are reserved.
+const KEYWORDS: &str = include_str!("keywords.txt");
 
 /// Is this database name information_schema?
 pub fn is_info_schema(db: &str) -> bool {
@@ -223,13 +237,14 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             if parts.is_empty() {
                 continue;
             }
+            let ix = t.indexes.iter().find(|x| x.name == *kname);
             for (i, p) in parts.iter().enumerate() {
                 let c = &t.columns[p.col];
                 // (A key on an expression: no column, the expression.)
                 let fx = t.key_expr(p.col);
                 data.entry("statistics").or_default().push(vec![
                     s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), null.clone(),
-                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), fx.as_deref().map(s).unwrap_or(null.clone()),
+                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(ix.and_then(|x| x.comment.as_deref()).unwrap_or("")), s(if ix.is_some_and(|x| x.invisible) { "NO" } else { "YES" }), fx.as_deref().map(s).unwrap_or(null.clone()),
                 ]);
                 if *unique && fx.is_none() {
                     data.entry("key_column_usage").or_default().push(vec![
@@ -269,11 +284,15 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         data.entry("collations").or_default().push(vec![s(&c.name), s(c.charset), n(c.id), s(if c.default { "Yes" } else { "" }), s("Yes"), n(c.sort), s(c.pad)]);
         data.entry("collation_character_set_applicability").or_default().push(vec![s(&c.name), s(c.charset)]);
     }
-    if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
-        data.insert(PROCESSLIST, rows);
+    data.insert("keywords", KEYWORDS.split_ascii_whitespace().map(|w| vec![s(w.trim_end_matches('*')), n(w.ends_with('*').into())]).collect());
+    for (name, kind, about) in [("mysql_native_password", "AUTHENTICATION", "Native MySQL authentication"), ("nadb", "STORAGE ENGINE", "Replicated LSM store")] {
+        data.entry("plugins").or_default().push(vec![s(name), s("1.0"), s("ACTIVE"), s(kind), null.clone(), null.clone(), null.clone(), null.clone(), s(about), null.clone(), s("FORCE")]);
+    }
+    for (name, rows) in FILLED.with(|p| p.borrow().clone()) {
+        data.insert(name, rows);
     }
     for (ti, (tname, cols)) in TABLES.iter().enumerate() {
-        if *tname == PROCESSLIST && !data.contains_key(tname) {
+        if OWN.contains(tname) && !data.contains_key(tname) {
             continue;
         }
         let id = BASE + ti as u32;

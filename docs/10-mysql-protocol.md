@@ -50,7 +50,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
-| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Takes CREATE on the database, and no rights after that. Differences: it can be joined with itself (MySQL's 1137 refuses); ALTER reports 0 rows |
+| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Takes CREATE on the database, and no rights after that. Differences: it can be joined with itself (MySQL's 1137 refuses) |
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
@@ -67,7 +67,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
-| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
+| information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `KEYWORDS` (MySQL's 751 words), `PLUGINS` (nadb's own two rows), `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES` (what the account may see); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
 
 ## Transactions
 
@@ -257,6 +257,13 @@ duplicates (1062), NOT NULL over NULLs (1138), or a foreign key over orphans
 entry: readers see the old table or the new one. A transaction open across
 the ALTER fails at COMMIT (the catalog changed), and ALTER inside a
 transaction is refused, as CREATE and DROP are.
+
+The answer counts the rows as MySQL does (`Records: 3  Duplicates: 0
+Warnings: 0`): all of them where MySQL writes the table again (another type, a
+stored column, `ALGORITHM=COPY`, ...), 0 where it works in place. That says
+nothing about how nadb does it (`bycopy.rs`). `ALTER INDEX ... INVISIBLE`:
+the index is kept and checked, and no query reads by it (`FORCE INDEX` of it is
+1176), as in MySQL.
 
 A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one
 log entry a piece, and the last entry swaps the tables. There is no limit on
@@ -465,11 +472,18 @@ it is the default: nadb would forget it.
   of SHOW; not the SELECT of an INSERT or CREATE TABLE.
 - **sql_safe_updates**: an UPDATE or DELETE without LIMIT that finds its rows by
   no key is 1175. One of joined tables is then refused (1235).
-- `insert_id`, `last_insert_id`, `auto_increment_increment`,
-  `auto_increment_offset`, `sql_auto_is_null`, `lc_time_names`,
-  `default_week_format` and `div_precision_increment` are refused (1235) unless
-  set to their default, and so is SET NAMES of another character set than
-  UTF-8. Others are passed over.
+- **lc_time_names** (MySQL's 111 locales, by name or number; 1649),
+  **default_week_format**, **div_precision_increment** (0 to 30),
+  **cte_max_recursion_depth** (3636) and **insert_id** (for the next INSERT that
+  makes an id) work as in MySQL, each for its connection; `SET GLOBAL` of one
+  to another value than the default is 1235.
+- `last_insert_id`, `auto_increment_increment`, `auto_increment_offset` and
+  `sql_auto_is_null` are refused (1235) unless set to their default, and so is
+  SET NAMES of another character set than UTF-8. Others are passed over.
+- A parameter (`?`) as the date of `CONVERT_TZ`, `DATE_ADD`, `DATE_SUB`,
+  `ADDDATE`, `SUBDATE`, `TIMESTAMP` or `UNIX_TIMESTAMP` is a DATETIME(6), as in
+  MySQL. In the other date functions it is what the text looks like, where
+  MySQL gives `TIME(?)`, `ADDTIME(?, ...)` and `TIMEDIFF(?, ...)` six digits.
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
@@ -647,6 +661,11 @@ not look again.) To mend a table:
 - YEAR: a user variable, a subquery or a date beside a YEAR column: `y = @v`
   is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
   are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.
+- `CHARSET`, `COLLATION` and `COERCIBILITY` of what nadb can't place (a few
+  functions, a text with an introducer `_latin1'a'`, a variable that holds a
+  number) are 1235. A text of the statement always has the connection's
+  utf8mb4_0900_ai_ci. `DEFAULT(column)` of a column of a view or derived table, in a
+  window query or of a query around is 1235 too.
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
   list): `SET` of anything but the settings above.
 - Named time zones, in the hour that is twice: MySQL's own answer depends on
@@ -658,7 +677,7 @@ not look again.) To mend a table:
 - In `ON DUPLICATE KEY UPDATE`, refused (1235): a column of the tables of a
   `SELECT DISTINCT` (put it in a derived table), a subquery that reads the table
   inserted into, `VALUES()` inside a subquery (name the row: `VALUES (...) AS new`),
-  a subquery when the INSERT goes through a view, `DEFAULT(column)`.
+  a subquery when the INSERT goes through a view.
 - `ALTER TABLE ... ADD UNIQUE` may name another of two texts that are equal in the
   collation ('a' for 'A') than MySQL does. A duplicate entry longer than 64
   bytes is cut before a character, not in it. After an ALTER adds a unique key, a row
@@ -686,9 +705,8 @@ not look again.) To mend a table:
     1e15), one below 1e-4 too. (As a result column it is as in MySQL.)
   - Dates: `tm IN (SELECT text ...)` compares as times; fractions of a second of
     dates made from texts.
-- Functions that are not there say so (1235): `CHARSET`, `COLLATION`,
-  `COERCIBILITY`, `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
-  `JSON_SCHEMA_VALID` and its report, `DEFAULT(column)`, `LOAD_FILE`, `ICU_VERSION`,
+- Functions that are not there say so (1235): `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
+  `JSON_SCHEMA_VALID` and its report, `LOAD_FILE`, `ICU_VERSION`,
   `STATEMENT_DIGEST` and `_TEXT`, `VALIDATE_PASSWORD_STRENGTH`,
   `ROLES_GRAPHML`, `PS_THREAD_ID`, `PS_CURRENT_THREAD_ID`, everything about GTIDs and replication, everything
   spatial. So are `BIT_AND`, `BIT_OR` and `BIT_XOR` of a binary string that is
@@ -730,10 +748,7 @@ not look again.) To mend a table:
   account sees every table name); `USE db` needs nothing. The internal
   client port and the HTTP API take no login at all.
 - No TLS.
-- `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
-  COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
-  `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
-  renaming or dropping a column a check or generated column names; adding
+- `ALTER TABLE` forms not run yet (read as unsupported, 1235): renaming or dropping a column a check or generated column names; adding
   an AUTO_INCREMENT column to a table with rows.
 - `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and
   does nothing.
@@ -762,8 +777,7 @@ not look again.) To mend a table:
   `_OBJECTAGG`. JSON compares by JSON's types: `j->'$.a' = '1'` is false for
   the number 1; texts from JSON are case-sensitive.
   Different from MySQL: JSON next to a DATE or DATETIME column compares as
-  text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL;
-  `JSON_SEARCH` writes `$[1]` where MySQL writes `$[last]`; binary data is
+  text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL; binary data is
   refused; `JSON_TABLE` and
   indexes on array members (`MULTI-VALUED`) are missing.
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it

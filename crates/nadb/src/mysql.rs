@@ -729,12 +729,23 @@ pub enum Place {
     Item,
     /// The count of a LIMIT: a number also when bound as a text.
     Limit,
+    /// Where a date and time belongs: MySQL reads any value as DATETIME(6).
+    Moment,
 }
 
 /// The place of the token `i`.
 fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
     use nadb_sql::lexer::Tok;
     let word = |t: &Tok, of: &[&str]| matches!(t, Tok::Word(w) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
+    let (sym, next) = (|i: usize, s: &'static str| toks.get(i).is_some_and(|t| t.tok == Tok::Sym(s)), i + 1);
+    if i > 1 && sym(i - 1, "(") && (sym(next, ",") && word(&toks[i - 2].tok, &["CONVERT_TZ", "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE", "TIMESTAMP"]) || sym(next, ")") && word(&toks[i - 2].tok, &["TIMESTAMP"])) {
+        return Place::Moment;
+    }
+    // `? + INTERVAL 1 DAY` (not `a + ? + INTERVAL ...`: a sum goes from the left).
+    let first = i > 0 && (matches!(toks[i - 1].tok, Tok::Sym("(" | "," | "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>")) || word(&toks[i - 1].tok, &["SELECT", "WHERE", "AND", "OR", "ON", "BETWEEN", "NOT", "HAVING", "BY", "WHEN", "THEN", "ELSE"]));
+    if first && (sym(next, "+") || sym(next, "-")) && toks.get(next + 1).is_some_and(|t| word(&t.tok, &["INTERVAL"])) {
+        return Place::Moment;
+    }
     let (mut a, mut b) = (i, i + 1);
     while a > 0 && toks[a - 1].tok == Tok::Sym("(") && toks.get(b).is_some_and(|t| t.tok == Tok::Sym(")")) && !(a > 1 && matches!(toks[a - 2].tok, Tok::Word(_)) && !word(&toks[a - 2].tok, &["BY"])) {
         (a, b) = (a - 1, b + 1);
@@ -767,13 +778,15 @@ pub fn places(sql: &str, at: &[usize]) -> Vec<Place> {
 }
 
 /// `lit` as it is written at `place`.
-fn fit(lit: &str, place: Place) -> &str {
-    match place {
+fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    Cow::Borrowed(match place {
+        Place::Moment => return Cow::Owned(format!("CAST({} AS DATETIME(6))", lit)),
         Place::Item => "NULL",
         // ('5' bound as a text, (5) out of a variable.)
         Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| lit.strip_prefix('(').and_then(|l| l.strip_suffix(')'))).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
         Place::Plain => lit,
-    }
+    })
 }
 
 pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> String {
@@ -781,7 +794,7 @@ pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> Strin
     let mut last = 0;
     for (i, (p, l)) in at.iter().zip(lits).enumerate() {
         out.push_str(&sql[last..*p]);
-        out.push_str(fit(l, places.get(i).copied().unwrap_or(Place::Plain)));
+        out.push_str(&fit(l, places.get(i).copied().unwrap_or(Place::Plain)));
         last = p + 1;
     }
     out.push_str(&sql[last..]);
@@ -906,6 +919,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("unknown collation: '", 1273, "HY000"),
         ("value is out of range in '", 1690, "22003"),
         ("incorrect usage/placement of", 1234, "42000"),
+        ("default function cannot be used with default value", 3773, "HY000"),
+        ("a primary key index cannot be invisible", 3522, "HY000"),
+        ("'changing the stored status'", 3106, "HY000"),
         ("value found during parsing", 1367, "22007"),
         ("references invalid table(s) or column(s)", 1356, "HY000"),
         ("' is not view", 1347, "HY000"),
@@ -2814,14 +2830,30 @@ impl Conn {
         Ok(Some(ask.sql()))
     }
 
+    /// The rows of information_schema's ..._PRIVILEGES: of all accounts, or
+    /// of this one.
+    fn privileges(&mut self, all: bool) -> Result<Vec<(&'static str, Vec<Vec<nadb_sql::value::Value>>)>, String> {
+        let accounts: Vec<(String, String)> = if all { self.accounts()?.unwrap_or_default().into_iter().map(|a| (a.0, a.1)).collect() } else { vec![(self.user.clone(), self.host.clone())] };
+        let mut of = Vec::new();
+        for (user, host) in accounts {
+            let rows = self.grants_table_rows(&user, &host).map_err(|e| e.1)?;
+            of.push((user, host, rows));
+        }
+        if of.is_empty() {
+            of.push((self.user.clone(), self.host.clone(), None));
+        }
+        Ok(crate::auth::privileges(&of))
+    }
+
     /// SHOW PROCESSLIST, or a query on information_schema.PROCESSLIST: from
     /// this node's connections, here. An account sees its own; one that may
     /// manage accounts (CREATE USER on *.*: nadb has no PROCESS) sees all.
     /// None if `st` is something else.
     fn processlist(&mut self, st: &nadb_sql::ast::Stmt) -> Option<Result<nadb_sql::query::ResultSet, String>> {
         use nadb_sql::ast::{Show, Stmt};
-        use nadb_sql::infoschema::{is_info_schema, with_processes, PROCESSLIST};
+        use nadb_sql::infoschema::{is_info_schema, with_own, OWN, PROCESSLIST};
         let text;
+        let mut rights = false;
         let of = match st {
             Stmt::Show(Show::Processlist { full }) => {
                 // (Without FULL: the first 100 characters.)
@@ -2831,26 +2863,33 @@ impl Conn {
             st => {
                 let inner = if let Stmt::Show(Show::Explain { stmt, .. }) = st { &**stmt } else { st };
                 let tables = nadb_sql::query::tables_of_stmt(inner);
-                let (mine, others): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| is_info_schema(t.db.as_deref().unwrap_or(&self.db)) && t.name.eq_ignore_ascii_case(PROCESSLIST));
+                let (mine, others): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| is_info_schema(t.db.as_deref().unwrap_or(&self.db)) && OWN.iter().any(|o| t.name.eq_ignore_ascii_case(o)));
                 if mine.is_empty() {
                     return None;
                 }
                 if !others.is_empty() || !matches!(inner, Stmt::Select(_)) {
-                    return Some(Err("information_schema.PROCESSLIST together with other tables is not supported yet: it is each node's own".into()));
+                    return Some(Err(format!("information_schema.{} together with other tables is not supported yet: it is each node's own", mine[0].name.to_uppercase())));
                 }
+                rights = mine.iter().any(|t| !t.name.eq_ignore_ascii_case(PROCESSLIST));
                 st
             }
         };
         let who = (self.user.clone(), self.host.clone());
         let all = self.need("CREATE USER", "*", None).is_ok();
-        let rows = crate::processes::rows((!all).then_some((&who.0, &who.1)));
+        let mut rows = vec![(PROCESSLIST, crate::processes::rows((!all).then_some((&who.0, &who.1))))];
+        if rights {
+            match self.privileges(all) {
+                Ok(r) => rows.extend(r),
+                Err(e) => return Some(Err(e)),
+            }
+        }
         let (cat, s, mut ctx) = (nadb_sql::catalog::Catalog::default(), self.session(), local_ctx());
         let run = || match of {
             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &Empty, &mut ctx, &s),
             Stmt::Show(Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &Empty, &mut ctx, &s),
             _ => Err("not a query".into()),
         };
-        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_processes(rows, run))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
+        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_own(rows, run))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
         if let (Ok(rs), Stmt::Show(Show::Processlist { .. })) = (&mut res, st) {
             // The types drivers get from MySQL.
             use nadb_sql::value::{Kind, TextMode};
@@ -3059,7 +3098,7 @@ impl Conn {
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
         if let Ok(Some(st)) = &parsed {
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
-            match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
+            match if may && (contains_ci(sql, "PROCESSLIST") || contains_ci(sql, "_PRIVILEGES")) { self.processlist(st) } else { None } {
                 None => {}
                 Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false),
                 Some(Err(e)) => {
@@ -3216,6 +3255,7 @@ impl Conn {
                         Change::SelectLimit(n) => self.set.select_limit = (n < u64::MAX).then_some(n),
                         Change::SafeUpdates(on) => self.set.safe_updates = on,
                         Change::Stamp(n) => self.set.stamp = n,
+                        Change::Rare(name, n) => crate::settings::set_rare(&mut self.set.rare, name, n),
                         Change::ExecMax(n) => self.set.exec_max = n,
                         Change::Notes(on) => self.set.no_notes = !on,
                         Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
@@ -3464,6 +3504,14 @@ impl Conn {
         self.answer(&ans, false, more, false)
     }
 
+    /// SET insert_id is of one INSERT that makes a value.
+    fn insert_id_used(&mut self) {
+        if self.set.rare.insert_id != 0 {
+            self.set.rare.insert_id = 0;
+            self.sql.opts = self.set.frame();
+        }
+    }
+
     fn ok_after(&mut self, more: bool) -> bool {
         self.ok(0, 0, more, "");
         true
@@ -3482,6 +3530,9 @@ impl Conn {
                 Some(c) if c > 0 => (c as u16, "42000"),
                 _ => error_code(&kind, &detail),
             };
+            if matches!(code, 1062 | 1452 | 3819) {
+                self.insert_id_used();
+            }
             self.err(code, state, &detail);
             return false;
         }
@@ -3496,6 +3547,9 @@ impl Conn {
             let said = j.get("said_id").map(|v| v.u64()).filter(|_| id == 0);
             if let Some(n) = said.or(Some(id).filter(|n| *n > 0)) {
                 self.last_insert_id = n;
+            }
+            if id > 0 {
+                self.insert_id_used();
             }
             // No id generated: the packet carries the last row's own
             // AUTO_INCREMENT value, as MySQL; LAST_INSERT_ID() does not change.
@@ -3716,6 +3770,22 @@ mod tests {
         let at = placeholders(q);
         let lits: Vec<String> = ["1", "2", "3", "'4'", "5"].iter().map(|x| x.to_string()).collect();
         assert_eq!(bind(q, &at, &places(q, &at), &lits), "SELECT 1 FROM t WHERE a = 2 ORDER BY NULL, b LIMIT 4, 5");
+    }
+
+    #[test]
+    fn a_parameter_where_a_moment_belongs() {
+        for (q, want) in [
+            ("SELECT CONVERT_TZ(?, 'a', 'b')", "SELECT CONVERT_TZ(CAST('5' AS DATETIME(6)), 'a', 'b')"),
+            ("SELECT date_add( ? , INTERVAL 1 DAY)", "SELECT date_add( CAST('5' AS DATETIME(6)) , INTERVAL 1 DAY)"),
+            ("SELECT TIMESTAMP(?)", "SELECT TIMESTAMP(CAST('5' AS DATETIME(6)))"),
+            ("SELECT 1 FROM t WHERE d < ? - INTERVAL 1 DAY AND 1 + ? + INTERVAL 1 DAY", "SELECT 1 FROM t WHERE d < CAST('5' AS DATETIME(6)) - INTERVAL 1 DAY AND 1 + '5' + INTERVAL 1 DAY"),
+            ("SELECT TIMESTAMP(1, ?), DATE(?)", "SELECT TIMESTAMP(1, '5'), DATE('5')"),
+        ] {
+            let at = placeholders(q);
+            assert_eq!(bind(q, &at, &places(q, &at), &vec!["'5'".to_string(); at.len()]), want);
+        }
+        let vars = HashMap::from([("@x".to_string(), "'a'".to_string()), ("@n".to_string(), "(1)".to_string())]);
+        assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(@n) b, (1) + 1 c");
     }
 
     #[test]
@@ -3949,7 +4019,14 @@ fn put_vars(sql: &str, vars: &HashMap<String, String>) -> Option<String> {
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 out.push_str(&sql[at..t.start]);
                 // (Not a LIMIT: MySQL takes no variable there.)
-                out.push_str(if place(&toks, i) == Place::Item { "NULL" } else { v });
+                let about = i > 1 && toks[i - 1].tok == Tok::Sym("(") && ["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|f| word(&toks[i - 2].tok, f));
+                out.push_str(&match place(&toks, i) {
+                    Place::Item => "NULL".into(),
+                    // (Its own collation: not that of a constant.)
+                    _ if about && v.starts_with('\'') => format!("CAST({} AS CHAR)", v),
+                    _ if about => sql[t.start..t.end].to_string(),
+                    _ => v.clone(),
+                });
                 if item && last {
                     out.push_str(&format!(" AS `{}`", w));
                 }

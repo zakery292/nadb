@@ -458,7 +458,7 @@ pub(super) fn counts(sources: &Sources, from: &[u8]) {
 
 /// Every key of a table: its place in `indexes` (None: the primary key).
 fn keys(t: &TableDef) -> Vec<(Option<usize>, String, &[Part])> {
-    std::iter::once((None, "PRIMARY".to_string(), t.pk.as_slice())).chain(t.indexes.iter().enumerate().map(|(i, x)| (Some(i), x.name.clone(), x.parts.as_slice()))).collect()
+    std::iter::once((None, "PRIMARY".to_string(), t.pk.as_slice())).chain(t.seen().map(|(i, x)| (Some(i), x.name.clone(), x.parts.as_slice()))).collect()
 }
 
 fn table_name(sources: &Sources, j: usize) -> String {

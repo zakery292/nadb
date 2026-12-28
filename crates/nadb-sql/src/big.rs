@@ -323,7 +323,7 @@ impl Num {
     /// digits of both and four more, up to the end of a group.
     pub fn over(&self, o: &Num) -> Option<Num> {
         let (fa, fb) = (groups(self.frac as usize) * 9, groups(o.frac as usize) * 9);
-        let more = 4usize.saturating_sub(fa - self.frac as usize + fb - o.frac as usize);
+        let more = usize::from(crate::rare::div()).saturating_sub(fa - self.frac as usize + fb - o.frac as usize);
         let frac = groups(fa + fb + more);
         // a / 10^fa over b / 10^fb, in groups.
         let mut a = self.all().to_vec();

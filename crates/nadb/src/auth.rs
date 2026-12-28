@@ -505,6 +505,37 @@ pub fn show(user: &str, host: &str, rows: &[GrantRow]) -> Vec<String> {
     out
 }
 
+/// The rows of information_schema's USER_, SCHEMA_, TABLE_ and
+/// COLUMN_PRIVILEGES for these accounts (None: may do everything).
+pub fn privileges(of: &[(String, String, Option<Vec<GrantRow>>)]) -> Vec<(&'static str, Vec<Vec<nadb_sql::value::Value>>)> {
+    use nadb_sql::value::Value;
+    let (mut user, mut db, mut table) = (Vec::new(), Vec::new(), Vec::new());
+    let every = vec![("*".to_string(), "*".to_string(), PRIVS.iter().map(|p| p.to_string()).collect())];
+    for (u, h, rows) in of {
+        let rows = rows.as_ref().unwrap_or(&every);
+        let who = format!("'{}'@'{}'", u, h);
+        let none = ("*".to_string(), "*".to_string(), Vec::new());
+        let usage = (!rows.iter().any(|(d, t, _)| d == "*" && t == "*")).then_some(&none);
+        for (d, t, p) in rows.iter().chain(usage) {
+            let grantable = if p.iter().any(|x| x == "GRANT OPTION") { "YES" } else { "NO" };
+            let mut list: Vec<&str> = PRIVS.iter().copied().filter(|x| *x != "GRANT OPTION" && p.iter().any(|y| y == x)).collect();
+            if list.is_empty() {
+                list.push("USAGE");
+            }
+            for x in list {
+                let (to, mut row): (&mut Vec<Vec<Value>>, _) = match (d.as_str(), t.as_str()) {
+                    ("*", _) => (&mut user, vec![who.as_str(), "def"]),
+                    (d, "*") => (&mut db, vec![who.as_str(), "def", d]),
+                    (d, t) => (&mut table, vec![who.as_str(), "def", d, t]),
+                };
+                row.extend([x, grantable]);
+                to.push(row.into_iter().map(|v| Value::Text(v.into())).collect());
+            }
+        }
+    }
+    vec![("user_privileges", user), ("schema_privileges", db), ("table_privileges", table), ("column_privileges", Vec::new())]
+}
+
 /// A string literal for SQL sent to the cluster.
 pub fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
@@ -573,6 +604,9 @@ mod tests {
         assert!(matches!(parse_grant("GRANT SELECT ON app.t TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), ref tbl, .. })) if d == "app" && tbl == "t"));
         assert!(matches!(parse_grant("GRANT SELECT ON `my.db`.`t` TO bob"), Some(Ok(UserStmt::Grant { db: Some(ref d), .. })) if d == "my.db"));
         assert!(matches!(parse_grant("GRANT SELECT ON t TO bob"), Some(Ok(UserStmt::Grant { db: None, ref tbl, .. })) if tbl == "t"));
+        let told = |of: &[(String, String, Option<Vec<GrantRow>>)]| privileges(of).into_iter().map(|(_, r)| r.into_iter().map(|r| r.into_iter().filter_map(|v| v.to_text()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ")).collect::<Vec<_>>();
+        assert_eq!(told(&[("a".into(), "%".into(), Some(vec![("app".into(), "*".into(), vec!["SELECT".into()]), ("x".into(), "t".into(), vec!["INSERT".into(), "GRANT OPTION".into()])]))]), ["'a'@'%' def USAGE NO", "'a'@'%' def app SELECT NO", "'a'@'%' def x t INSERT YES", ""]);
+        assert_eq!(privileges(&[("r".into(), "%".into(), None)])[0].1.len(), PRIVS.len() - 1);
         let rows: Vec<GrantRow> = vec![("app".into(), "*".into(), vec!["SELECT".into()]), ("x".into(), "t".into(), vec!["INSERT".into()])];
         assert!(allows(&rows, "SELECT", "app", Some("any")) && !allows(&rows, "INSERT", "app", Some("any")));
         assert!(allows(&rows, "INSERT", "x", Some("t")) && !allows(&rows, "INSERT", "x", Some("u")) && !allows(&rows, "SELECT", "nadb_system", Some("users")));

@@ -128,6 +128,12 @@ pub fn columns(cat: &Catalog, t: &TableDef) -> (Vec<Shown>, String) {
     (list, table)
 }
 
+/// The columns of a table as `ct` declares them.
+pub(crate) fn declared_columns(ct: &CreateTable, t: &TableDef) -> Vec<Shown> {
+    let table = table_collation(ct);
+    t.shown().iter().zip(&ct.columns).map(|(c, d)| shown(c, Some(d), &table)).collect()
+}
+
 fn shown(def: &ColDef, c: Option<&Column>, table: &str) -> Shown {
     let full = c.map(|c| declared(&c.ty, &def.kind)).unwrap_or_else(|| type_name(&def.kind));
     let short = full.split(['(', ' ']).next().unwrap_or("").to_string();

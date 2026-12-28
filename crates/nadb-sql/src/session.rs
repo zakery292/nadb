@@ -162,7 +162,7 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "max_execution_time" => Value::UInt(s.exec_max),
         "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
-        _ => return None,
+        n => return crate::rare::variable(n, &s.rare),
     })
 }
 

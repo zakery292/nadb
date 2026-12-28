@@ -4,6 +4,7 @@
 
 use nadb_sql::tz::NAMED;
 use nadb_sql::lexer::{tokenize, Tok};
+use nadb_sql::rare::Rare;
 use nadb_sql::session as rules;
 use nadb_sql::session::Isolation;
 use nadb_sql::value::Value;
@@ -33,6 +34,7 @@ pub struct Settings {
     pub safe_updates: bool,
     /// max_execution_time, in milliseconds; 0: none.
     pub exec_max: u64,
+    pub rare: Rare,
 }
 
 impl Settings {
@@ -66,6 +68,9 @@ impl Settings {
         if self.exec_max != 0 {
             o += &format!(" mx:{}", self.exec_max);
         }
+        if let Some(w) = self.rare.word() {
+            o += &format!(" rare:{}", w);
+        }
         o
     }
     pub fn modes(&self) -> u8 {
@@ -82,8 +87,20 @@ impl Settings {
         s.read_only = self.read_only;
         s.isolation = self.isolation;
         s.stamp = self.stamp;
+        s.rare = self.rare;
         (s.select_limit, s.safe_updates) = (self.select_limit, self.safe_updates);
         (s.concat_max, s.no_notes, s.errors_kept, s.exec_max) = (self.concat_max, self.no_notes, self.errors_kept, self.exec_max);
+    }
+}
+
+/// Sets one of `Rare`.
+pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
+    match name {
+        "lc_time_names" => r.locale = n as u8,
+        "default_week_format" => r.week = n as u8,
+        "div_precision_increment" => r.div = (n != 4).then_some(n as u8),
+        "cte_max_recursion_depth" => r.depth = (n != 1000).then_some(n as u32),
+        _ => r.insert_id = n,
     }
 }
 
@@ -99,6 +116,8 @@ pub enum Change {
     SafeUpdates(bool),
     /// max_execution_time, in milliseconds.
     ExecMax(u64),
+    /// One of `Rare`, by its name.
+    Rare(&'static str, u64),
     Stamp(u64),
     Notes(bool),
     ErrorsKept(u64),
@@ -112,15 +131,14 @@ pub enum Change {
 /// Settings that would change answers, and do not: only their default is
 /// taken.
 const UNCHANGING: &[(&str, &str)] = &[
-    ("insert_id", "0"),
     ("last_insert_id", "0"),
     ("auto_increment_increment", "1"),
     ("auto_increment_offset", "1"),
     ("sql_auto_is_null", "0"),
-    ("lc_time_names", "en_US"),
-    ("default_week_format", "0"),
-    ("div_precision_increment", "4"),
 ];
+
+/// Those of `Rare` that are a number: the most, and the usual.
+const RARE: &[(&str, u64, u64)] = &[("insert_id", u64::MAX, 0), ("default_week_format", 7, 0), ("div_precision_increment", 30, 4), ("cte_max_recursion_depth", 0xffff_ffff, 1000)];
 
 /// An error as the port answers it.
 pub type Refused = (u16, &'static str, String);
@@ -230,7 +248,8 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        let rare = RARE.iter().find(|(n, ..)| *n == name);
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "lc_time_names" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -271,7 +290,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "sql_select_limit" => Some(("sql_select_limit", 0, u64::MAX, u64::MAX)),
             "max_error_count" => Some(("max_error_count", 0, 65_535, crate::warnings::SHOWN)),
             "max_execution_time" => Some(("max_execution_time", 0, u64::MAX, 0)),
-            _ => None,
+            _ => rare.map(|(n, most, usual)| (*n, 0, *most, *usual)),
         };
         if v.is_null() && !default && counts.is_none() {
             return Err(bad("NULL"));
@@ -306,6 +325,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                     "max_error_count" => Change::ErrorsKept(taken),
                     "sql_select_limit" => Change::SelectLimit(taken),
                     "max_execution_time" => Change::ExecMax(taken),
+                    _ if rare.is_some() => Change::Rare(n, taken),
                     _ => Change::ConcatMax(taken),
                 }
             }
@@ -325,6 +345,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 }
                 Change::Stamp((secs * 1e6).round() as u64)
             }
+            "lc_time_names" => Change::Rare("lc_time_names", if default { 0 } else { nadb_sql::rare::locale(&v).map_err(|e| (1649, "HY000", e))?.into() }),
             "sql_safe_updates" => Change::SafeUpdates(if default { false } else { on()? }),
             "sql_notes" => Change::Notes(if default { true } else { on()? }),
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
@@ -366,6 +387,8 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::ConcatMax(n) => *n == rules::CONCAT_MAX,
                 Change::ExecMax(n) => *n == 0,
                 Change::Notes(on) => *on,
+                Change::Rare("insert_id", _) => return Err((1228, "HY000", "Variable 'insert_id' is a SESSION variable and can't be used with SET GLOBAL".into())),
+                Change::Rare(n, v) => *v == RARE.iter().find(|(x, ..)| x == n).map_or(0, |x| x.2),
                 Change::SelectLimit(n) => *n == u64::MAX,
                 Change::SafeUpdates(on) => !on,
                 Change::Stamp(_) => return Err((1228, "HY000", "Variable 'timestamp' is a SESSION variable and can't be used with SET GLOBAL".into())),
@@ -498,6 +521,8 @@ mod tests {
 
     #[test]
     fn select_limit_and_safe_updates() {
+        assert_eq!(set("SET lc_time_names = 'de_DE', default_week_format = 9"), Ok(vec![Change::Rare("lc_time_names", 4), Change::Adjusted("default_week_format", "9".into()), Change::Rare("default_week_format", 7)]));
+        assert_eq!((set("SET lc_time_names = 'de'"), set("SET GLOBAL insert_id = 5"), set("SET insert_id = 'x'")), (Err(1649), Err(1228), Err(1232)));
         assert_eq!(set("SET sql_select_limit = 5, sql_safe_updates = ON"), Ok(vec![Change::SelectLimit(5), Change::SafeUpdates(true)]));
         assert_eq!(set("SET sql_select_limit = -1"), Ok(vec![Change::Adjusted("sql_select_limit", "-1".into()), Change::SelectLimit(0)]));
         assert_eq!(set("SET sql_select_limit = DEFAULT"), Ok(vec![Change::SelectLimit(u64::MAX)]));
@@ -507,10 +532,10 @@ mod tests {
 
     #[test]
     fn what_would_change_answers_is_refused() {
-        for (sql, code) in [("SET sql_select_limit = 'x'", 1232), ("SET sql_auto_is_null = 1", 1235), ("SET lc_time_names = 'de_DE'", 1235), ("SET NAMES latin1", 1235), ("SET CHARACTER SET 'gbk'", 1235), ("SET NAMES nope", 1115)] {
+        for (sql, code) in [("SET sql_select_limit = 'x'", 1232), ("SET sql_auto_is_null = 1", 1235), ("SET NAMES latin1", 1235), ("SET CHARACTER SET 'gbk'", 1235), ("SET NAMES nope", 1115)] {
             assert_eq!(set(sql), Err(code), "{}", sql);
         }
-        for sql in ["SET sql_auto_is_null = 0", "SET sql_auto_is_null = OFF", "SET lc_time_names = 'en_us'", "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci", "SET NAMES 'utf8'", "SET names DEFAULT"] {
+        for sql in ["SET sql_auto_is_null = 0", "SET sql_auto_is_null = OFF", "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci", "SET NAMES 'utf8'", "SET names DEFAULT"] {
             assert_eq!(set(sql), Ok(vec![]), "{}", sql);
         }
     }

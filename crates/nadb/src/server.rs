@@ -1689,7 +1689,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 (stepping, copying, next_step) = (None, true, Instant::now());
                             } else if let Some((table, error)) = r.out.note.as_deref().filter(|_| matches!(r.stmt, Stmt::AlterStep)).and_then(nadb_sql::alter::ended) {
                                 let text = match error {
-                                    None => outcome_json(&exec::Outcome::default(), Some(node.last_index())),
+                                    None => outcome_json(&nadb_sql::alter::altered(r.out.matched), Some(node.last_index())),
                                     Some(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(e)),
                                 };
                                 if let Some(i) = altering.iter().position(|a| a.0 == table) {
@@ -2597,6 +2597,7 @@ impl Asker {
                         Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
                         Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
                         Some(("sl", v)) => who.select_limit = v.parse().ok(),
+                        Some(("rare", v)) => who.rare = nadb_sql::rare::Rare::read(v).unwrap_or_default(),
                         Some(("mx", v)) => who.exec_max = v.parse().unwrap_or(0),
                         Some(("wc", v)) => {
                             let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();

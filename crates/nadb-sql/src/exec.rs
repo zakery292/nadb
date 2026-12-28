@@ -162,6 +162,7 @@ pub struct Session {
     pub stamp: u64,
     /// SET group_concat_max_len; 0: the default.
     pub concat_max: u64,
+    pub rare: crate::rare::Rare,
     /// SET sql_select_limit.
     pub select_limit: Option<u64>,
     /// SET sql_safe_updates = 1.
@@ -309,7 +310,7 @@ fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) ->
     Ok(Some(out))
 }
 
-fn omitted_required(c: &ColDef) -> Result<(), String> {
+pub(crate) fn omitted_required(c: &ColDef) -> Result<(), String> {
     if c.default.is_none() && !c.nullable && !c.auto_increment && !crate::describe::is_enum(&c.kind) {
         return Err(format!("Field '{}' doesn't have a default value", c.name));
     }
@@ -349,6 +350,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     }
     crate::query::refuse_lock_in_write(stmt)?;
     ctx.more.begin(s);
+    let _digits = crate::rare::Digits::of(s);
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     let (batch, mut out) = match stmt {
@@ -496,6 +498,7 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
 #[allow(clippy::too_many_arguments)]
 fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     ctx.more.session(s);
+    let _digits = crate::rare::Digits::of(s);
     let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| {
         crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| {
             if ins.subqueries {
@@ -566,7 +569,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     let upsert = if ins.on_duplicate.is_empty() {
         None
     } else {
-        Some(Upsert::new(ins, &t, &targets, side, cat, s)?)
+        Some(Upsert::new(ins, &t, &targets, side, cat, ctx, s)?)
     };
     let ai_col = t.auto_inc_column();
     let ai_key = catalog_autoinc_key(t.id);
@@ -590,6 +593,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if c.generated.is_some() {
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
+            let expr = &*crate::query::about::of_table(expr, &t, ctx)?;
             let v = match row_columns(expr, &t, &vals, ctx)? {
                 Some(own) => {
                     let e = crate::query::for_table(&crate::query::with_session(expr, s), &t)?;
@@ -633,11 +637,16 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             match given {
                 Some(i) => counter = counter.max(i as u64),
                 None => {
-                    counter += 1;
-                    vals[ai] = Some(Value::UInt(counter).coerce(&t.columns[ai].kind)?);
+                    // (insert_id: the first one of the statement.)
+                    let own = match ctx.more.insert_id() {
+                        0 => counter + 1,
+                        n => n,
+                    };
+                    counter = counter.max(own);
+                    vals[ai] = Some(Value::UInt(own).coerce(&t.columns[ai].kind)?);
                     // As MySQL: the first id this statement generated.
                     if out.last_insert_id == 0 {
-                        out.last_insert_id = counter;
+                        out.last_insert_id = own;
                     }
                 }
             }
@@ -684,6 +693,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
             };
             if let Some(old_pk) = existing {
+                if own_id.is_none() && ctx.more.rare.insert_id == counter && counter != 0 {
+                    // (The id of SET insert_id, for no row.)
+                    counter = before.0;
+                }
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
                 let mut new = old.clone();
@@ -1271,7 +1284,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let plain = Stmt::CreateTable(plain);
     let (mut batch, _) = execute(&plain, &text, cat, rd, ctx, s)?;
     if rs.rows.is_empty() {
-        return Ok((batch, Outcome::default()));
+        return Ok((batch, crate::alter::altered(0)));
     }
     // The table as the batch made it (its id is in its catalog entry).
     let Stmt::CreateTable(plain) = plain else { unreachable!() };
@@ -1282,7 +1295,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None, named: Vec::new(), subqueries: false };
     let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
     let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
-    Ok((batch, Outcome { affected: out.affected, ..Default::default() }))
+    Ok((batch, crate::alter::altered(out.affected)))
 }
 
 /// A column type as CREATE TABLE writes it, collation and SET included
