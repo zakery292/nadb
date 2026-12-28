@@ -134,7 +134,7 @@ pub(crate) fn is_violation(e: &str) -> bool {
 /// decided by the row).
 const REFUSED: &[&str] = &[
     "now", "curdate", "curtime", "utc_date", "utc_time", "utc_timestamp", "unix_timestamp", "rand", "uuid", "uuid_short", "random_bytes", "user", "current_user", "session_user", "system_user", "current_role", "database", "schema",
-    "version", "connection_id", "last_insert_id", "found_rows", "row_count", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks", "is_free_lock", "is_used_lock", "load_file", "values", "name_const", "statement_digest",
+    "sysdate", "version", "connection_id", "last_insert_id", "found_rows", "row_count", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks", "is_free_lock", "is_used_lock", "load_file", "values", "name_const", "statement_digest",
     "statement_digest_text", "roles_graphml", "icu_version", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set",
 ];
 
@@ -144,6 +144,13 @@ const IN_DEFAULT: &[&str] = &[
 ];
 
 /// The function an expression calls, by MySQL's name for it.
+/// Does `e` read a user or system variable?
+pub(crate) fn has_variable(e: &Expr) -> bool {
+    let mut any = false;
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Col(_, n) if n.starts_with('@')));
+    any
+}
+
 fn called(e: &Expr) -> Option<String> {
     let n = match e {
         Expr::Keyword(n, _) | Expr::Func(n, _) => n.to_ascii_lowercase(),

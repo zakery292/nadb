@@ -939,6 +939,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("expression of generated column") && d.contains("disallowed function: ") => (3763, "HY000"),
         _ if d.starts_with("default value expression of column") && d.contains("disallowed function: ") => (3770, "HY000"),
         _ if d.starts_with("expression of generated column") => (3102, "HY000"),
+        _ if d.starts_with("default value expression of column") && d.ends_with("cannot refer user or system variables.") => (3772, "HY000"),
         _ if d.starts_with("default value expression of column") => (3769, "HY000"),
         _ if d.starts_with("an expression of a check constraint") && d.ends_with("disallowed function.") => (3815, "HY000"),
         _ if d.starts_with("an expression of a check constraint") && d.ends_with("system variable.") => (3816, "HY000"),

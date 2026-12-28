@@ -71,15 +71,11 @@ fn expr_col(p: &ast::IndexPart) -> String {
     format!("{}\u{1}{}", HIDDEN_EXPR, p.src.clone().unwrap_or_else(|| p.expr.as_ref().map(crate::query::expr_text).unwrap_or_default()))
 }
 
-/// Is a function in it one whose value changes from call to call?
-fn volatile(e: &Expr) -> bool {
-    let mut bad = false;
-    crate::query::walk(e, &mut |x| {
-        if let Expr::Func(n, _) = x {
-            bad |= matches!(n.to_ascii_lowercase().as_str(), "rand" | "uuid" | "uuid_short" | "now" | "sysdate" | "current_timestamp" | "curdate" | "current_date" | "curtime" | "current_time" | "localtime" | "localtimestamp" | "unix_timestamp" | "utc_date" | "utc_time" | "utc_timestamp" | "connection_id" | "user" | "current_user" | "database" | "schema" | "last_insert_id" | "found_rows" | "row_count" | "sleep" | "get_lock" | "version");
-        }
-    });
-    bad
+fn mode_of_kind(k: &Kind, table: TextMode) -> TextMode {
+    match k {
+        Kind::Text { mode, .. } => *mode,
+        _ => table,
+    }
 }
 
 /// The type of a key's expression, from what it is made of; None: not
@@ -135,7 +131,18 @@ fn expr_kind(e: &Expr, cols: &[ColDef], table: TextMode) -> Option<Kind> {
                 _ => return None,
             },
             "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "dayofweek" | "dayofyear" | "weekday" | "quarter" | "week" | "yearweek" | "to_days" | "datediff" | "crc32" | "ascii" | "ord" | "sign" | "locate" | "instr" | "find_in_set" => int,
-            "abs" | "ifnull" | "coalesce" => of(a.first()?)?,
+            "abs" => of(a.first()?)?,
+            // The type all of them fit, as MySQL (IFNULL(int, varchar) is
+            // text: P243); NULL takes any.
+            "ifnull" | "coalesce" | "if" | "nullif" => {
+                let args: Vec<&Expr> = match n.to_ascii_lowercase().as_str() {
+                    "if" => a.iter().skip(1).collect(),
+                    "nullif" => a.iter().take(1).collect(),
+                    _ => a.iter().collect(),
+                };
+                let kinds: Vec<Kind> = args.iter().filter(|x| !matches!(x, Expr::Lit(Lit::Null))).map(|x| of(x)).collect::<Option<_>>()?;
+                crate::commontype::unite(&kinds).or_else(|| kinds.iter().find_map(|k| matches!(k, Kind::Text { members: None, .. }).then(|| text(mode_of_kind(k, table)))).or_else(|| kinds.iter().any(|k| matches!(k, Kind::Text { .. })).then(|| text(table))))?
+            }
             "date" => Kind::Date,
             "floor" | "ceil" | "ceiling" => match of(a.first()?)? {
                 Kind::Int { .. } => int,
@@ -308,8 +315,12 @@ impl TableDef {
                 if matches!(e, Expr::Col(..)) {
                     return Err("Functional index on a column is not supported. Consider using a regular index instead.".into());
                 }
-                if crate::query::has_subquery(e) || volatile(e) {
-                    return Err(format!("Expression of functional index '{}' contains a disallowed function.", ix.name.as_deref().unwrap_or("functional_index")));
+                let ixname = ix.name.as_deref().unwrap_or("functional_index");
+                if crate::checks::has_variable(e) {
+                    return Err(format!("Default value expression of column '{}' cannot refer user or system variables.", ixname));
+                }
+                if crate::query::has_subquery(e) || crate::checks::disallowed(e, false).is_some() {
+                    return Err(format!("Expression of functional index '{}' contains a disallowed function.", ixname));
                 }
                 let kind = expr_kind(e, &columns, TextMode::from_collation(&table_coll)).ok_or_else(|| format!("a key on {} is not supported yet: CAST it to a type", crate::query::expr_text(e)))?;
                 columns.push(ColDef { name: expr_col(p), kind, stamp: false, nullable: true, default: None, generated: Some((e.clone(), false)), on_update_now: false, auto_increment: false });
