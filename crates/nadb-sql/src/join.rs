@@ -517,29 +517,53 @@ enum Found {
 
 /// Equal values have equal keys, as long as their kinds go together.
 #[derive(PartialEq, Eq, Hash)]
-enum JoinKey {
+pub(super) enum JoinKey {
     Num(u64),
     Text(Vec<u8>),
 }
 
+impl JoinKey {
+    pub fn float(f: f64) -> JoinKey {
+        JoinKey::Num(if f == 0.0 { 0 } else { f.to_bits() })
+    }
+    pub fn bytes(&self) -> usize {
+        32 + if let JoinKey::Text(t) = self { t.len() } else { 0 }
+    }
+}
+
 /// What the values of a joined column are (all numbers, or all texts).
 #[derive(Clone, Copy, Default)]
-struct KeyKind {
-    whole: bool,
-    dec: bool,
-    float: bool,
-    text: bool,
+pub(super) struct KeyKind {
+    pub whole: bool,
+    pub dec: bool,
+    pub float: bool,
+    pub text: bool,
     /// Bytes that do not meet texts as they are.
-    bytes: bool,
+    pub bytes: bool,
 }
 
 impl KeyKind {
     /// Numbers are compared exactly, or as floats when one is a float: a
     /// decimal's key does not serve the second.
-    fn ok(&self) -> bool {
+    pub fn ok(&self) -> bool {
         !(self.dec && self.float) && !(self.bytes && (self.text || self.whole || self.dec || self.float)) && !(self.text && (self.whole || self.dec || self.float))
     }
-    fn and(self, o: KeyKind) -> KeyKind {
+    /// Of one value; None if it has no key.
+    pub fn of(v: &Value, mode: Option<TextMode>) -> Option<KeyKind> {
+        let k = KeyKind::default();
+        Some(match v {
+            Value::Int(_) | Value::UInt(_) => KeyKind { whole: true, ..k },
+            Value::Dec(..) => KeyKind { dec: true, ..k },
+            Value::Float(_) => KeyKind { float: true, ..k },
+            Value::Text(_) => KeyKind { text: true, ..k },
+            Value::Bytes(_) => {
+                let alike = mode == Some(TextMode::Exact { pad: false });
+                KeyKind { text: alike, bytes: !alike, ..k }
+            }
+            _ => return None,
+        })
+    }
+    pub fn and(self, o: KeyKind) -> KeyKind {
         KeyKind { whole: self.whole || o.whole, dec: self.dec || o.dec, float: self.float || o.float, text: self.text || o.text, bytes: self.bytes || o.bytes }
     }
 }
@@ -550,29 +574,27 @@ fn join_text_key(kind: &Kind) -> TextKey {
 }
 
 /// The key of a value; None if it has none (a document).
-fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
-    let num = |f: f64| JoinKey::Num(if f == 0.0 { 0 } else { f.to_bits() });
-    let k = KeyKind::default();
-    Some(match v {
-        Value::Int(i) => (num(*i as f64), KeyKind { whole: true, ..k }),
-        Value::UInt(i) => (num(*i as f64), KeyKind { whole: true, ..k }),
+pub(super) fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
+    let num = JoinKey::float;
+    let kind = KeyKind::of(v, mode)?;
+    let key = match v {
+        Value::Int(i) => num(*i as f64),
+        Value::UInt(i) => num(*i as f64),
         Value::Dec(m, s) => {
             let (mut m, mut s) = (*m, *s);
             while s > 0 && m % 10 == 0 {
                 (m, s) = (m / 10, s - 1);
             }
-            (num(m as f64 / 10f64.powi(i32::from(s))), KeyKind { dec: true, ..k })
+            num(m as f64 / 10f64.powi(i32::from(s)))
         }
-        Value::Float(f) => (num(*f), KeyKind { float: true, ..k }),
-        Value::Text(t) => (JoinKey::Text(crate::eval::text_key(t, mode).into_bytes()), KeyKind { text: true, ..k }),
+        Value::Float(f) => num(*f),
+        Value::Text(t) => JoinKey::Text(crate::eval::text_key(t, mode).into_bytes()),
         // (Compared byte by byte the key of a text is its bytes too. Without
         // a key 4,096 by 32,768 rows took 22 s: P205.)
-        Value::Bytes(b) => {
-            let alike = mode == Some(TextMode::Exact { pad: false });
-            (JoinKey::Text(b.clone()), KeyKind { text: alike, bytes: !alike, ..k })
-        }
+        Value::Bytes(b) => JoinKey::Text(b.clone()),
         _ => return None,
-    })
+    };
+    Some((key, kind))
 }
 
 /// No part of it differs from one row to the next by itself, or reads other
@@ -585,7 +607,7 @@ pub(super) fn pure(e: &Expr) -> bool {
 
 /// In a write a division by zero is an error: may this meet one? Then it is
 /// asked only of the rows nested loops ask it of.
-pub(super) fn may_fail(e: &Expr, ctx: &Ctx) -> bool {
+pub(crate) fn may_fail(e: &Expr, ctx: &Ctx) -> bool {
     let mut may = false;
     if ctx.div0.is_some() {
         walk(e, &mut |x| may |= matches!(x, Expr::Binary(op, ..) if matches!(op.as_str(), "/" | "%" | "div" | "mod")) || matches!(x, Expr::Func(f, _) if matches!(f.as_str(), "mod" | "ln" | "log" | "log2" | "log10")));
@@ -956,6 +978,7 @@ impl<'b> Joins<'b> {
         };
         let mut matched = false;
         'rows: while (i as usize) < b.rows.len() {
+            ctx.more.go_on()?;
             row[j] = Some(Cells::Lent(&b.rows[i as usize]));
             let this = i;
             i = if all { i + 1 } else { b.next[i as usize] };

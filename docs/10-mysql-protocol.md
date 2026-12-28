@@ -22,7 +22,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | FOUND_ROWS | honoured: UPDATE reports rows matched when the client asks |
 | Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone` and `transaction_read_only` are kept per connection, see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those five with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1`; `READ ONLY` (1792 for a write) |
-| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
+| Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement (with RAND() or the like in it, for each row; a derived table in it is made once, where MySQL may draw its RAND() again), and `IN`, `NOT IN`, rows and `op ANY / ALL` are looked up in its answer, not compared row by row. One that reads the outer row only as `column = outer column` of the same type, with no index on that column, reads its table once. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
 | Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside without LATERAL; duplicate names 1060, no alias 1064 |
 | Rows | `(a, b) = (1, 2)`, `<`, `<=>`, `ROW(a, b)`, nested; `(a, b) IN ((1, 2), (3, 4))`; a row of a subquery, `(a, b) IN (SELECT ...)`. Read as the comparisons of their columns, so types, collations and indexes are as for single values. Another number of columns: 1241 |
 | `ANY`, `ALL`, `SOME` | With every comparison, and with rows for `= ANY` and `<> ALL` (as MySQL). No rows: `ALL` is true, `ANY` false; a NULL that would decide makes the answer NULL |
@@ -532,6 +532,9 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   rows of a child table go before their parents'. A column set without its table
   in a join needs UPDATE on every joined table. While an UPDATE or DELETE looks
   for its rows, reads go on; writes wait.
+- A statement whose client is gone is stopped within about a second, also a long
+  UPDATE, DELETE or INSERT ... SELECT, and nothing of it is kept (MySQL goes on
+  with it). COMMIT, ALTER TABLE and other DDL go on.
 - JSON functions follow MySQL 8.0: `->`, `->>`, `JSON_EXTRACT` with every path
   form (`[last]`, `[1 to 3]`, `*`, `**`), `_SET`, `_INSERT`, `_REPLACE`,
   `_REMOVE`, `_ARRAY_APPEND`, `_ARRAY_INSERT`, `_CONTAINS`, `_CONTAINS_PATH`,

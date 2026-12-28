@@ -1,0 +1,507 @@
+//! The answer of a subquery, kept for the statement if no row outside
+//! changes it, and what is looked up in it: `x IN (SELECT ...)`, rows, and
+//! `x op ANY / ALL (SELECT ...)`. Equal values are found by the keys a join
+//! has (join.rs), the smallest and the largest value answer `<` and `>`.
+//! Whatever has no key is compared row by row.
+
+use super::join::{join_key, JoinKey, KeyKind};
+use super::*;
+use crate::eval::{as_float, compare_in};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+
+#[derive(Default)]
+pub struct Answer {
+    pub cols: usize,
+    pub rows: Vec<Vec<Value>>,
+    /// It stays the same for the whole statement: worth a set.
+    pub kept: bool,
+    pub charge: Option<Arc<Charge>>,
+    #[allow(clippy::type_complexity)]
+    sets: RefCell<Vec<(Vec<Expr>, Vec<Option<TextMode>>, Option<Rc<Set>>)>>,
+}
+
+/// Where a value of a row is.
+pub enum From {
+    /// A column of the subquery.
+    Column(usize),
+    /// Worked out from it, for each row.
+    Made(Vec<Value>),
+}
+
+/// The rows as values to compare with, each under its collation.
+pub struct Set {
+    from: Vec<From>,
+    modes: Vec<Option<TextMode>>,
+    like: Vec<KeyKind>,
+    /// Which values of a row are not NULL (a bit each), as they occur.
+    shapes: Vec<u64>,
+    shape: Vec<u64>,
+    #[allow(clippy::type_complexity)]
+    indexes: RefCell<HashMap<(u64, u64, u64), Rc<Index>>>,
+    /// The rows of the smallest and the largest value.
+    ends: Option<(usize, usize)>,
+    charge: Charge,
+}
+
+/// The first and last row of each key, and the row after each.
+struct Index {
+    first: HashMap<Vec<JoinKey>, (u32, u32)>,
+    next: Vec<u32>,
+}
+
+const END: u32 = u32::MAX;
+
+/// What a value is compared as.
+#[derive(PartialEq, Clone, Copy)]
+enum Class {
+    Number,
+    Text,
+    Bytes,
+    Other,
+}
+
+impl KeyKind {
+    /// The class of all values it was made of.
+    fn class(&self) -> Class {
+        match (self.number(), self.text, self.bytes) {
+            (true, false, false) => Class::Number,
+            (false, true, false) => Class::Text,
+            (false, false, true) => Class::Bytes,
+            _ => Class::Other,
+        }
+    }
+    fn number(&self) -> bool {
+        self.whole || self.dec || self.float
+    }
+}
+
+impl Answer {
+    pub fn new(cols: usize, rows: Vec<Vec<Value>>) -> Answer {
+        Answer { cols, rows, ..Answer::default() }
+    }
+
+    /// The set of `what` (one expression for each value; `from` tells where
+    /// they are), made when first asked for. None: it cannot be one.
+    pub fn set(&self, what: &[&Expr], modes: &[Option<TextMode>], from: &mut dyn FnMut(&Expr) -> Result<From, String>) -> Result<Option<Rc<Set>>, String> {
+        let mut sets = self.sets.borrow_mut();
+        if let Some(s) = sets.iter().find(|s| s.1 == modes && s.0.iter().eq(what.iter().copied())) {
+            return Ok(s.2.clone());
+        }
+        let from = what.iter().map(|e| from(e)).collect::<Result<Vec<_>, _>>()?;
+        let set = Set::new(&self.rows, from, modes).map(Rc::new);
+        sets.push((what.iter().map(|e| (*e).clone()).collect(), modes.to_vec(), set.clone()));
+        Ok(set)
+    }
+}
+
+impl Set {
+    fn new(rows: &[Vec<Value>], from: Vec<From>, modes: &[Option<TextMode>]) -> Option<Set> {
+        let n = from.len();
+        if n > 32 || rows.len() >= END as usize {
+            return None;
+        }
+        let mut s = Set { from, modes: modes.to_vec(), like: vec![KeyKind::default(); n], shapes: Vec::new(), shape: Vec::new(), indexes: RefCell::default(), ends: None, charge: Charge::default() };
+        let made: usize = s.from.iter().map(|f| if let From::Made(v) = f { row_bytes(v) } else { 0 }).sum();
+        s.charge.add(made + rows.len() * 8).ok()?;
+        for r in 0..rows.len() {
+            let mut shape = 0;
+            for c in 0..n {
+                let v = s.at(rows, r, c);
+                if !v.is_null() {
+                    let kind = KeyKind::of(v, modes[c])?;
+                    s.like[c] = s.like[c].and(kind);
+                    shape |= 1 << c;
+                }
+            }
+            if !s.shapes.contains(&shape) {
+                s.shapes.push(shape);
+            }
+            s.shape.push(shape);
+        }
+        if n == 1 && s.like[0].class() != Class::Other && !(s.like[0].float && (s.like[0].whole || s.like[0].dec)) {
+            for r in (0..rows.len()).filter(|&r| s.shape[r] != 0) {
+                let (lo, hi) = s.ends.unwrap_or((r, r));
+                let than = |o: usize| compare_in(s.at(rows, r, 0), s.at(rows, o, 0), modes[0]);
+                s.ends = Some((if than(lo) == Some(Ordering::Less) { r } else { lo }, if than(hi) == Some(Ordering::Greater) { r } else { hi }));
+            }
+        }
+        Some(s)
+    }
+
+    fn at<'a>(&'a self, rows: &'a [Vec<Value>], r: usize, c: usize) -> &'a Value {
+        match &self.from[c] {
+            From::Column(i) => &rows[r][*i],
+            From::Made(v) => &v[r],
+        }
+    }
+
+    /// Is the row `x` one of them (`x = ANY`)? Outside None: that has to be
+    /// asked row by row.
+    pub fn has(&self, rows: &[Vec<Value>], x: &[Value]) -> Option<Option<bool>> {
+        let all = (1u64 << x.len()) - 1;
+        let (mut mask, mut floats) = (0u64, 0u64);
+        for (c, v) in x.iter().enumerate().filter(|(_, v)| !v.is_null()) {
+            mask |= 1 << c;
+            let l = self.like[c];
+            if l.class() == Class::Other && self.shapes.iter().any(|s| s >> c & 1 == 1) {
+                return None;
+            }
+            let kind = KeyKind::of(v, self.modes[c])?;
+            match (kind.class(), l.class()) {
+                (_, Class::Other) => {} // only NULLs there
+                // A text and a number are compared as floats.
+                (Class::Text, Class::Number) | (Class::Number, Class::Text) => floats |= 1 << c,
+                (a, b) if a != b => return None,
+                _ if l.and(kind).ok() => {}
+                // (Decimals among themselves, and with whole numbers, are
+                // compared exactly.)
+                _ if kind.float || !l.whole && !l.dec => floats |= 1 << c,
+                _ => return None,
+            }
+        }
+        let mut unknown = false;
+        for &shape in &self.shapes {
+            let by = shape & mask;
+            let sure = by == all;
+            if (sure || !unknown) && (by == 0 || self.meets(rows, x, shape, by, floats & by)?) {
+                if sure {
+                    return Some(Some(true));
+                }
+                unknown = true;
+            }
+        }
+        Some(if unknown { None } else { Some(false) })
+    }
+
+    /// Is there a row of this shape with the values of `x` in `by`? Those
+    /// in `floats` are compared as floats.
+    fn meets(&self, rows: &[Vec<Value>], x: &[Value], shape: u64, by: u64, floats: u64) -> Option<bool> {
+        let columns = || (0..x.len()).filter(move |c| by >> c & 1 == 1);
+        let key = |v: &Value, c: usize| if floats >> c & 1 == 1 { as_float(v).map(JoinKey::float) } else { join_key(v, self.modes[c]).map(|k| k.0) };
+        let index = self.indexes.borrow().get(&(shape, by, floats)).cloned();
+        let index = match index {
+            Some(i) => i,
+            None => {
+                let mut i = Index { first: HashMap::new(), next: vec![END; rows.len()] };
+                let mut bytes = rows.len() * 4;
+                for r in (0..rows.len()).filter(|&r| self.shape[r] == shape) {
+                    let k = columns().map(|c| key(self.at(rows, r, c), c)).collect::<Option<Vec<_>>>()?;
+                    bytes += 64 + k.iter().map(JoinKey::bytes).sum::<usize>();
+                    let ends = i.first.entry(k).or_insert((r as u32, r as u32));
+                    if ends.1 != r as u32 {
+                        i.next[ends.1 as usize] = r as u32;
+                        ends.1 = r as u32;
+                    }
+                }
+                self.charge.add(bytes).ok()?;
+                let i = Rc::new(i);
+                self.indexes.borrow_mut().insert((shape, by, floats), i.clone());
+                i
+            }
+        };
+        let k = columns().map(|c| key(&x[c], c)).collect::<Option<Vec<_>>>()?;
+        let mut r = index.first.get(&k).map_or(END, |e| e.0);
+        // (Large numbers share a key.)
+        while r != END {
+            if columns().all(|c| compare_in(&x[c], self.at(rows, r as usize, c), self.modes[c]) == Some(Ordering::Equal)) {
+                return Some(true);
+            }
+            r = index.next[r as usize];
+        }
+        Some(false)
+    }
+
+    /// The rows equal to `x`, in order; None: to be asked one by one.
+    fn equal(&self, rows: &[Vec<Value>], x: &[Value]) -> Option<Vec<usize>> {
+        let all = (1u64 << x.len()) - 1;
+        if x.iter().any(Value::is_null) || !self.shapes.contains(&all) {
+            return Some(Vec::new());
+        }
+        if x.iter().enumerate().any(|(c, v)| KeyKind::of(v, self.modes[c]).is_none_or(|k| !k.and(self.like[c]).ok())) {
+            return None;
+        }
+        self.meets(rows, x, all, all, 0)?;
+        let index = self.indexes.borrow().get(&(all, all, 0)).cloned()?;
+        let k = x.iter().enumerate().map(|(c, v)| join_key(v, self.modes[c]).map(|k| k.0)).collect::<Option<Vec<_>>>()?;
+        let (mut out, mut r) = (Vec::new(), index.first.get(&k).map_or(END, |e| e.0));
+        while r != END {
+            if x.iter().enumerate().all(|(c, v)| compare_in(v, self.at(rows, r as usize, c), self.modes[c]) == Some(Ordering::Equal)) {
+                out.push(r as usize);
+            }
+            r = index.next[r as usize];
+        }
+        Some(out)
+    }
+
+    /// `x op ANY`, or `x op ALL`. Outside None: as for `has`.
+    pub fn compares(&self, rows: &[Vec<Value>], x: &Value, op: &str, all: bool) -> Option<Option<bool>> {
+        if all {
+            let other = match op {
+                "=" => "<>",
+                "<>" | "!=" => "=",
+                "<" => ">=",
+                "<=" => ">",
+                ">" => "<=",
+                ">=" => "<",
+                _ => return None,
+            };
+            return self.compares(rows, x, other, false).map(|r| r.map(|r| !r));
+        }
+        if op == "=" {
+            return self.has(rows, std::slice::from_ref(x));
+        }
+        if x.is_null() {
+            return Some(None);
+        }
+        // (Without an end there are only NULLs, if they can be compared.)
+        if self.ends.is_none() && self.shapes.iter().any(|s| *s != 0) {
+            return None;
+        }
+        if let Some((lo, hi)) = self.ends {
+            match (KeyKind::of(x, self.modes[0])?.class(), self.like[0].class()) {
+                (a, b) if a == b => {}
+                (Class::Text, Class::Number) => {}
+                _ => return None,
+            }
+            let to = |r: usize| compare_in(x, self.at(rows, r, 0), self.modes[0]);
+            let (lo, hi) = (to(lo)?, to(hi)?);
+            if match op {
+                "<" => hi == Ordering::Less,
+                "<=" => hi != Ordering::Greater,
+                ">" => lo == Ordering::Greater,
+                ">=" => lo != Ordering::Less,
+                "<>" | "!=" => lo != Ordering::Equal || hi != Ordering::Equal,
+                _ => return None,
+            } {
+                return Some(Some(true));
+            }
+        }
+        Some(if self.shapes.contains(&0) { None } else { Some(false) })
+    }
+}
+
+/// A subquery that reads the row outside only as `column = outer column`,
+/// asked often: its table is read once, without that condition, and each
+/// row outside finds its rows by key.
+pub struct Linked {
+    pub of: Select,
+    since: std::time::Instant,
+    calls: u32,
+    way: Way,
+}
+
+enum Way {
+    /// To be tried at this many calls.
+    At(u32),
+    Never,
+    /// All rows, their keys last; how many columns are the subquery's; and
+    /// the columns outside.
+    Held(Answer, usize, Vec<(Option<String>, String, Kind)>),
+}
+
+impl Linked {
+    pub fn new(of: &Select) -> Linked {
+        let plain = of.joins.is_empty() && of.group_by.is_empty() && of.having.is_none() && of.order_by.is_empty() && of.limit.is_none() && of.offset == 0 && of.union.is_empty() && of.lock.is_none() && !of.calc && !of.distinct;
+        let one = of.from.as_ref().is_some_and(|t| t.sub.is_none() && t.shared.is_none());
+        let way = if plain && one && of.filter.is_some() && !uses_subquery(of) && !window::used(of).unwrap_or(true) { Way::At(16) } else { Way::Never };
+        Linked { of: of.clone(), since: std::time::Instant::now(), calls: 0, way }
+    }
+
+    /// The answer for the row outside that `near` reads (`mode_of`: how its
+    /// columns compare, and their types); None: to be run as it is.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn answer(&mut self, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of: &dyn Fn(Option<&str>, &str) -> (Option<TextMode>, Option<Kind>), exists: bool, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Option<Answer> {
+        self.calls += 1;
+        if matches!(self.way, Way::At(n) if self.calls >= n) {
+            // As many rows as could be read in the time it took so far.
+            let most = self.since.elapsed().as_micros() as u64;
+            let saved = ctx.modes.clone();
+            self.way = hold(&self.of, near, mode_of, exists, most, cat, rd, s, ctx).unwrap_or(Way::Never);
+            ctx.modes = saved;
+            if matches!(self.way, Way::At(_)) {
+                self.way = Way::At(self.calls * 2);
+            }
+        }
+        let Way::Held(all, cols, outer) = &self.way else { return None };
+        let x = outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
+        let sets = all.sets.borrow();
+        let mut at = sets[0].2.as_ref()?.equal(&all.rows, &x)?;
+        if exists {
+            at.truncate(1);
+        }
+        Some(Answer::new(*cols, at.into_iter().map(|r| all.rows[r][..*cols].to_vec()).collect()))
+    }
+}
+
+/// Read all rows that `of` may give for any row outside. None: it cannot be
+/// done; At: more than `most` rows.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of: &dyn Fn(Option<&str>, &str) -> (Option<TextMode>, Option<Kind>), exists: bool, most: u64, cat: &Catalog, rd: &dyn Reader, s: &Session, ctx: &mut Ctx) -> Option<Way> {
+    let from = of.from.as_ref()?;
+    if crate::views::named(of, cat, s) || crate::infoschema::is_info_schema(from.db.as_deref().unwrap_or(&s.database)) {
+        return None;
+    }
+    let inner = resolve_sources(from, &[], cat, s).ok()?;
+    // Only its own columns, and nothing that may differ or fail.
+    let own = |e: &Expr| {
+        let mut ok = join::pure(e) && !has_agg(e) && !may_fail(e, ctx);
+        walk(e, &mut |x| if let Expr::Col(q, n) = x { ok &= !n.starts_with('@') && locate(&inner, q.as_deref(), n).is_some() });
+        ok
+    };
+    let mut items = if exists { Vec::new() } else { of.items.clone() };
+    if !items.iter().all(|i| match i {
+        SelItem::Expr(e, _) => own(e),
+        SelItem::Wild(_) => true,
+        SelItem::Joined(_) => false,
+    }) {
+        return None;
+    }
+    let (mut all, mut rest, mut outer, mut modes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    conjuncts(of.filter.as_ref()?, &mut all);
+    for c in all {
+        if own(&c) {
+            rest.push(c);
+            continue;
+        }
+        let Expr::Binary(op, a, b) = &c else { return None };
+        let (Expr::Col(aq, an), Expr::Col(bq, bn), "=") = (&**a, &**b, op.as_str()) else { return None };
+        let (mine, (q, name)) = match (locate(&inner, aq.as_deref(), an), locate(&inner, bq.as_deref(), bn)) {
+            (Some(at), None) => ((a, at), (bq, bn)),
+            (None, Some(at)) => ((b, at), (aq, an)),
+            _ => return None,
+        };
+        near(q.as_deref(), name)?;
+        // An index leads to it: each row's own read is short, and a
+        // transaction's COMMIT need not look at more.
+        let t = &inner[mine.1 .0].def;
+        let led = |parts: &[crate::catalog::Part]| parts.first().is_some_and(|p| p.col == mine.1 .1);
+        if led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts)) {
+            return None;
+        }
+        // Of one type and collation, so that equal is equal by the key.
+        let (kind, theirs) = (&inner[mine.1 .0].def.columns[mine.1 .1].kind, mode_of(q.as_deref(), name).1?);
+        modes.push(match (kind, &theirs) {
+            (Kind::Int { .. }, Kind::Int { .. }) => None,
+            (Kind::Text { mode: x, members: None, .. }, Kind::Text { mode: y, members: None, .. }) if x == y => Some(*x),
+            _ => return None,
+        });
+        items.push(SelItem::Expr((**mine.0).clone(), Some(format!("\0{}", outer.len()))));
+        outer.push((q.clone(), name.clone(), theirs));
+    }
+    if outer.is_empty() || outer.len() > 32 {
+        return None;
+    }
+    let filter = rest.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
+    let probe = Select { items: vec![SelItem::Expr(Expr::Lit(Lit::Num("1".into())), None)], from: of.from.clone(), filter: filter.clone(), limit: Some(most + 1), ..Select::nothing() };
+    if select(&probe, cat, rd, ctx, s).ok()?.rows.len() as u64 > most {
+        return Some(Way::At(0));
+    }
+    let rs = select(&Select { items, from: of.from.clone(), filter, ..Select::nothing() }, cat, rd, ctx, s).ok()?;
+    let cols = if exists { 0 } else { rs.columns.len() - outer.len() };
+    let all = answer_of(rs, true);
+    let what: Vec<Expr> = (0..outer.len()).map(|i| Expr::Lit(Lit::Num(i.to_string()))).collect();
+    let mut at = cols;
+    all.set(&what.iter().collect::<Vec<_>>(), &modes, &mut |_| {
+        at += 1;
+        Ok(From::Column(at - 1))
+    })
+    .ok()??;
+    Some(Way::Held(all, cols, outer))
+}
+
+/// What a SELECT gave, as the answer of a subquery.
+pub fn answer_of(mut rs: ResultSet, kept: bool) -> Answer {
+    let mut rows = std::mem::take(&mut rs.rows);
+    for (i, _) in rs.columns.iter().enumerate().filter(|(_, c)| c.kind == Some(Kind::Json)) {
+        for r in &mut rows {
+            if let Value::Text(t) = &mut r[i] {
+                r[i] = Value::Json(std::mem::take(t));
+            }
+        }
+    }
+    Answer { kept, charge: rs.charge, ..Answer::new(rs.columns.len(), rows) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every answer of a set is the one that comparing row by row gives.
+    #[test]
+    fn a_set_answers_as_its_rows_do() {
+        let mut seed = 7u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let texts = ["a", "A", "a ", "b", "é", "e", "1", "1.5", "01", "", "x1"];
+        let modes = [None, Some(TextMode::Exact { pad: true }), Some(TextMode::Exact { pad: false }), Some(TextMode::Folded { pad: false }), Some(TextMode::Folded { pad: true })];
+        let (mut told, mut asked) = (0, 0);
+        for _ in 0..6000 {
+            let n = 1 + below(3) as usize;
+            let many = 1 + below(7) as usize;
+            let by: Vec<_> = (0..n).map(|_| modes[below(5) as usize]).collect();
+            // Each column of one type, or two.
+            let mut types: Vec<[u64; 2]> = Vec::new();
+            for _ in 0..n {
+                let a = below(6);
+                types.push([a, if below(4) == 0 { below(6) } else { a }]);
+            }
+            let nulls = 2 + below(8);
+            let mut value = |c: usize| {
+                if below(nulls) == 0 {
+                    return Value::Null;
+                }
+                match types[c][below(2) as usize] {
+                    0 => Value::Int(if below(5) == 0 { (1 << 53) + below(3) as i64 } else { below(4) as i64 - 1 }),
+                    1 => Value::UInt(if below(5) == 0 { u64::MAX - below(3000) } else { below(3) }),
+                    2 => Value::Dec([0, 10, 15, 150, 9007199254740993][below(5) as usize], below(3) as u8),
+                    3 => Value::Float([0.0, -0.0, 1.0, 1.5, 0.1, 9007199254740992.0][below(6) as usize]),
+                    4 => Value::Text(texts[below(11) as usize].into()),
+                    _ => Value::Bytes(texts[below(11) as usize].as_bytes().to_vec()),
+                }
+            };
+            let rows: Vec<Vec<Value>> = (0..many).map(|_| (0..n).map(&mut value).collect()).collect();
+            let xs: Vec<Vec<Value>> = (0..4).map(|_| (0..n).map(&mut value).collect()).collect();
+            let Some(set) = Set::new(&rows, (0..n).map(From::Column).collect(), &by) else { continue };
+            for x in &xs {
+                asked += 1;
+                let test = |op: &str, r: &[Value]| {
+                    let mut out = Some(true);
+                    for c in 0..n {
+                        let is = compare_in(&x[c], &r[c], by[c]).map(|o| match op {
+                            "=" => o == Ordering::Equal,
+                            "<>" => o != Ordering::Equal,
+                            "<" => o == Ordering::Less,
+                            "<=" => o != Ordering::Greater,
+                            ">" => o == Ordering::Greater,
+                            _ => o != Ordering::Less,
+                        });
+                        out = if out == Some(false) || is == Some(false) { Some(false) } else { out.and(is) };
+                    }
+                    out
+                };
+                let each = |op: &str, decides: bool| {
+                    let all: Vec<_> = rows.iter().map(|r| test(op, r)).collect();
+                    if all.contains(&Some(decides)) { Some(decides) } else if all.contains(&None) { None } else { Some(!decides) }
+                };
+                if let Some(got) = set.has(&rows, x) {
+                    told += 1;
+                    assert_eq!(got, each("=", true), "{:?} in {:?} {:?}", x, rows, by);
+                }
+                for op in ["=", "<>", "<", "<=", ">", ">="].iter().filter(|_| n == 1) {
+                    for all in [false, true] {
+                        if let Some(got) = set.compares(&rows, &x[0], op, all) {
+                            assert_eq!(got, each(op, !all), "{:?} {} {} {:?} {:?}", x, op, all, rows, by);
+                        }
+                    }
+                }
+                if let Some(at) = set.equal(&rows, x) {
+                    assert_eq!(at, (0..rows.len()).filter(|&r| test("=", &rows[r]) == Some(true)).collect::<Vec<_>>(), "{:?} {:?} {:?}", x, rows, by);
+                }
+            }
+        }
+        assert!(told * 2 > asked, "{} of {}", told, asked);
+    }
+}

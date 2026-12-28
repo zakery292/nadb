@@ -795,10 +795,7 @@ fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
             let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
             if looked.elapsed() >= STEP {
                 *looked = Instant::now();
-                let _ = s.set_nonblocking(true);
-                let gone = matches!(s.peek(&mut [0u8]), Ok(0));
-                let _ = s.set_nonblocking(false);
-                if gone {
+                if crate::is_gone(&s) {
                     return Err("Query execution was interrupted".into());
                 }
             }
@@ -1198,9 +1195,10 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                 let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default());
+                let client = s.try_clone().ok();
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
-                    sql: SqlConn { via: Some(me), ..SqlConn::new(members) },
+                    sql: SqlConn { via: Some(me), client, ..SqlConn::new(members) },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
@@ -1571,10 +1569,7 @@ impl Conn {
                 return Ok(v);
             }
             let s = self.io.r.get_ref();
-            let _ = s.set_nonblocking(true);
-            let gone = matches!(s.peek(&mut [0u8]), Ok(0));
-            let _ = s.set_nonblocking(false);
-            if gone {
+            if crate::is_gone(s) {
                 self.closing = true;
                 return Err((1317, "70100", "Query execution was interrupted".into()));
             }

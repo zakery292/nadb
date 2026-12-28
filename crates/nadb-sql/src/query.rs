@@ -34,6 +34,10 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "members.rs"]
+pub(crate) mod members;
+use members::Answer;
+pub(crate) use join::may_fail;
 use join::{cell, cell_of, join_rows, value_at, Cells};
 
 /// One column of a result.
@@ -2889,17 +2893,35 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
 /// Runs subqueries for one statement (installed around select, update and
 /// delete). Columns the subquery's own tables do not have come from the
 /// outer row; a subquery that takes none is run once per statement.
-fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
+fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<Rc<Answer>, String> + 'a {
     subquery_runner_with(cat, rd, s, None)
 }
 
 /// `heads`: where the columns of the last one run go.
-fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session, heads: Option<&'a std::cell::RefCell<Vec<Column>>>) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
-    let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
+fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session, heads: Option<&'a std::cell::RefCell<Vec<Column>>>) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<Rc<Answer>, String> + 'a {
+    let cache: std::cell::RefCell<HashMap<String, Rc<Answer>>> = std::cell::RefCell::new(HashMap::new());
+    // The same without working out its text: by where the subquery stands,
+    // and that it is still the one there. (One that is kept reads no outer
+    // column wherever it stands: all its names are its own tables'.)
+    #[allow(clippy::type_complexity)]
+    let known: std::cell::RefCell<HashMap<(*const Select, bool), (Select, Rc<Answer>)>> = std::cell::RefCell::new(HashMap::new());
+    let linked: std::cell::RefCell<Vec<((*const Select, bool), members::Linked)>> = std::cell::RefCell::new(Vec::new());
     move |sel, near, exists, ctx| {
-        if let Some(none) = explain::evaluates() {
-            return Ok(none);
+        if let Some((cols, rows)) = explain::evaluates() {
+            return Ok(Rc::new(Answer::new(cols, rows)));
         }
+        let place: (*const Select, bool) = (sel, exists);
+        if let Some((_, hit)) = known.borrow().get(&place).filter(|k| k.0 == *sel) {
+            return Ok(hit.clone());
+        }
+        let asked = sel;
+        let keep = |a: &Rc<Answer>| {
+            let mut known = known.borrow_mut();
+            if known.len() >= 64 {
+                known.clear();
+            }
+            known.insert(place, (asked.clone(), a.clone()));
+        };
         // The row around it first, then the rows further out (a subquery
         // two levels in may name the outermost row, as MySQL).
         let far = |q: Option<&str>, n: &str| OUTER_ROWS.with(|o| o.borrow().iter().rev().find_map(|m| m.get(&(q.map(str::to_ascii_lowercase), n.to_ascii_lowercase())).cloned()));
@@ -2938,6 +2960,23 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
                 )
             }
         };
+        if heads.is_none() && !explain::on() {
+            let mut linked = linked.borrow_mut();
+            let l = match linked.iter().position(|l| l.0 == place && l.1.of == *sel) {
+                Some(i) => &mut linked[i].1,
+                None => {
+                    linked.retain(|l| l.0 != place);
+                    if linked.len() >= 64 {
+                        linked.clear();
+                    }
+                    linked.push((place, members::Linked::new(sel)));
+                    &mut linked.last_mut().expect("just put").1
+                }
+            };
+            if let Some(a) = l.answer(near, &mode_of, exists, cat, rd, s, ctx) {
+                return Ok(Rc::new(a));
+            }
+        }
         let block = explain::number();
         // (A write's subqueries still name views.)
         let expanded;
@@ -3022,10 +3061,16 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
         }
-        let key = if correlated { None } else { Some(format!("{}{:?}", exists, bound)) };
-        // (What differs from call to call is asked for each row.)
-        let key = key.filter(|k| !["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| k.contains(&format!("Func(\"{}\"", f))));
+        // (As it was asked: two derived tables of one name are not the same
+        // table, and `bound` knows only the name.)
+        // (What differs from call to call is asked for each row, as MySQL.
+        // A derived table is made once.)
+        let text = format!("{:?}", bound);
+        let varying = ["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| text.contains(&format!("Func(\"{}\"", f)));
+        let once = !correlated && !varying;
+        let key = once.then(|| format!("{}{:?}", exists, asked));
         if let Some(hit) = key.as_ref().and_then(|k| cache.borrow().get(k).cloned()) {
+            keep(&hit);
             return Ok(hit);
         }
         // The subquery's collations are its own; the outer ones come back after.
@@ -3036,17 +3081,10 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         if let Some(h) = heads {
             *h.borrow_mut() = rs.columns.clone();
         }
-        let mut rows = rs.rows.clone();
-        for (i, _) in rs.columns.iter().enumerate().filter(|(_, c)| c.kind == Some(Kind::Json)) {
-            for r in &mut rows {
-                if let Value::Text(t) = &mut r[i] {
-                    r[i] = Value::Json(std::mem::take(t));
-                }
-            }
-        }
-        let out = (rs.columns.len(), rows);
+        let out = Rc::new(members::answer_of(rs, key.is_some()));
         if let Some(k) = key {
             cache.borrow_mut().insert(k, out.clone());
+            keep(&out);
         }
         Ok(out)
     }

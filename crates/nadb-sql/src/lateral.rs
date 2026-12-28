@@ -90,7 +90,7 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
         if let Some(n) = twice.borrow().as_ref() {
             return Err(format!("Column '{}' in field list is ambiguous", n));
         }
-        let r = r?.1;
+        let r = r?.rows.clone();
         let now = heads.borrow().clone();
         if rs.columns.is_empty() {
             told = vec![false; now.len()];

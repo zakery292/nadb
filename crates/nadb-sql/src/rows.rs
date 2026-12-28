@@ -8,7 +8,10 @@
 //! tests it for each row.
 
 use super::*;
+use crate::eval::Ctx;
+use crate::query::members::{Answer, From};
 use crate::value::Value;
+use std::rc::Rc;
 
 /// (how, columns, condition, subquery): the condition for the subquery's
 /// rows. `any`: true for one, `all`: true for each, `one`: for its only row
@@ -362,37 +365,110 @@ pub(crate) fn value_at((id, col): (u64, usize)) -> Result<Value, String> {
     HERE.with(|h| h.borrow().iter().rev().find(|x| x.0 == id).and_then(|x| x.1.get(col).cloned())).ok_or_else(|| "a row of a subquery is not supported here".into())
 }
 
-/// What [`ROWS`] gives: `run` gives the subquery's columns and rows, `test`
-/// the condition for the row that [`value_at`] reads.
-#[allow(clippy::type_complexity)]
-pub(crate) fn tested<C>(args: &[Expr], ctx: &mut C, run: &dyn Fn(&Select, &mut C) -> Result<(usize, Vec<Vec<Value>>), String>, test: &dyn Fn(&Expr, &mut C) -> Result<Option<bool>, String>) -> Result<Option<bool>, String> {
-    let [Expr::Lit(Lit::Str(how)), Expr::Lit(Lit::Num(id)), Expr::Lit(Lit::Num(n)), cond, Expr::Subquery(q)] = args else { return Err("not the rows of a subquery".into()) };
-    let (id, n): (u64, usize) = (id.parse().unwrap_or(0), n.parse().unwrap_or(1));
-    let (cols, mut rows) = run(q, ctx)?;
-    if cols != n {
-        return Err(format!("Operand should contain {} column(s)", n));
+/// Does it hold a place of subquery `id`? None: with something that is not
+/// the same for every row outside.
+fn places(e: &Expr, id: u64) -> Option<bool> {
+    let (mut mine, mut other) = (false, false);
+    crate::query::walk(e, &mut |x| match x {
+        Expr::Subquery(q) if place(q).is_some_and(|p| p.0 == id) => mine = true,
+        Expr::Subquery(_) | Expr::Exists(_) | Expr::Col(..) => other = true,
+        Expr::Func(n, _) if crate::funcs::varies(n) => other = true,
+        _ => {}
+    });
+    if mine && other { None } else { Some(mine) }
+}
+
+/// The comparisons that `cond` is made of (all of them hold): each its
+/// operator, the value from outside, and the one of the subquery's row.
+fn pairs(cond: &Expr, id: u64) -> Option<Vec<(&str, &Expr, &Expr)>> {
+    let mut out = Vec::new();
+    let mut left = vec![cond];
+    while let Some(e) = left.pop() {
+        let Expr::Binary(op, a, b) = e else { return None };
+        if op == "and" {
+            left.extend([&**a, &**b]);
+            continue;
+        }
+        let turned = match op.as_str() {
+            "=" | "<>" | "!=" => op.as_str(),
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            _ => return None,
+        };
+        out.push(match (places(a, id)?, places(b, id)?) {
+            (false, true) => (op.as_str(), &**a, &**b),
+            (true, false) => (turned, &**b, &**a),
+            _ => return None,
+        });
     }
+    (out.len() == 1 || out.iter().all(|p| p.0 == "=")).then_some(out)
+}
+
+type Ev<'a> = dyn Fn(&Expr, &mut Ctx) -> Result<Value, String> + 'a;
+
+fn with_row<T>(id: u64, row: &[Value], f: impl FnOnce() -> T) -> T {
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
             HERE.with(|h| h.borrow_mut().pop());
         }
     }
-    let mut at = |row: Vec<Value>| {
-        HERE.with(|h| h.borrow_mut().push((id, row)));
-        let _leave = Leave;
-        test(cond, ctx)
-    };
+    HERE.with(|h| h.borrow_mut().push((id, row.to_vec())));
+    let _leave = Leave;
+    f()
+}
+
+/// ANY or ALL of the rows of a subquery that is kept, looked up. Outside
+/// None: to be asked row by row.
+fn looked_up(got: &Answer, id: u64, cond: &Expr, all: bool, ctx: &mut Ctx, ev: &Ev) -> Result<Option<Option<bool>>, String> {
+    let Some(pairs) = pairs(cond, id).filter(|p| got.kept && (!all || p.len() == 1) && !p.iter().any(|p| crate::query::may_fail(p.1, ctx))) else { return Ok(None) };
+    let modes = pairs.iter().map(|(op, l, r)| crate::eval::mode_of(l, r, op, ctx)).collect::<Result<Vec<_>, _>>()?;
+    let what: Vec<&Expr> = pairs.iter().map(|p| p.2).collect();
+    let set = got.set(&what, &modes, &mut |e| match e {
+        Expr::Subquery(q) => Ok(From::Column(place(q).map_or(0, |p| p.1))),
+        e => got.rows.iter().map(|r| with_row(id, r, || ev(e, ctx))).collect::<Result<_, _>>().map(From::Made),
+    })?;
+    let Some(set) = set else { return Ok(None) };
+    let mut x = Vec::with_capacity(pairs.len());
+    for p in &pairs {
+        x.push(ev(p.1, ctx)?);
+    }
+    Ok(match x.as_slice() {
+        [x] => set.compares(&got.rows, x, pairs[0].0, all),
+        x => set.has(&got.rows, x),
+    })
+}
+
+/// What [`ROWS`] gives: `run` gives the subquery's answer, `ev` the value of
+/// the condition for the row that [`value_at`] reads.
+pub(crate) fn tested(args: &[Expr], ctx: &mut Ctx, run: &dyn Fn(&Select, &mut Ctx) -> Result<Rc<Answer>, String>, ev: &Ev) -> Result<Option<bool>, String> {
+    let [Expr::Lit(Lit::Str(how)), Expr::Lit(Lit::Num(id)), Expr::Lit(Lit::Num(n)), cond, Expr::Subquery(q)] = args else { return Err("not the rows of a subquery".into()) };
+    let (id, n): (u64, usize) = (id.parse().unwrap_or(0), n.parse().unwrap_or(1));
+    let got = run(q, ctx)?;
+    if got.cols != n {
+        return Err(format!("Operand should contain {} column(s)", n));
+    }
+    let mut at = |row: &[Value]| with_row(id, row, || ev(cond, ctx)).map(|v| crate::eval::truth(&v));
     if how == "one" {
-        if rows.len() > 1 {
-            return Err("Subquery returns more than 1 row".into());
-        }
-        return at(rows.pop().unwrap_or_else(|| vec![Value::Null; n]));
+        return match got.rows.as_slice() {
+            [] => at(&vec![Value::Null; n]),
+            [r] => at(r),
+            _ => Err("Subquery returns more than 1 row".into()),
+        };
     }
     // The answer that one row decides; without one, a NULL makes it NULL.
     let decides = how == "any";
+    if got.rows.is_empty() {
+        return Ok(Some(!decides));
+    }
+    if let Some(r) = looked_up(&got, id, cond, !decides, ctx, ev)? {
+        return Ok(r);
+    }
+    let mut at = |row: &[Value]| with_row(id, row, || ev(cond, ctx)).map(|v| crate::eval::truth(&v));
     let mut unknown = false;
-    for row in rows {
+    for row in &got.rows {
         match at(row)? {
             Some(x) if x == decides => return Ok(Some(decides)),
             None => unknown = true,

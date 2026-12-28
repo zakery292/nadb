@@ -6,7 +6,7 @@
 //! and never kept while waiting for another thread. Threads that did not opt
 //! in (the event loop runs reads too) never wait here.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -91,6 +91,31 @@ thread_local! {
     static STATE: Cell<State> = const { Cell::new(State::Exempt) };
     /// Rows read since it joined.
     static ROWS: Cell<usize> = const { Cell::new(0) };
+    /// Set by another thread: nobody waits for this one's work any more.
+    static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
+}
+
+pub type Stop = Arc<AtomicBool>;
+
+/// What a stopped read unwinds with, up to whoever caught the statement.
+pub const STOPPED: &str = "Query execution was interrupted";
+
+/// While this lives, the reads of this thread end once `stop` is set.
+pub struct Stoppable(Option<Stop>);
+
+pub fn stop_by(stop: Option<Stop>) -> Stoppable {
+    Stoppable(STOP.replace(stop))
+}
+
+impl Drop for Stoppable {
+    fn drop(&mut self) {
+        STOP.set(self.0.take());
+    }
+}
+
+/// For a thread that helps this one.
+pub(crate) fn stopper() -> Option<Stop> {
+    STOP.with_borrow(Clone::clone)
 }
 
 /// While this lives the thread keeps to the shared CPU.
@@ -134,6 +159,9 @@ pub(crate) fn pause() {
 /// This thread read `n` more rows. Once it has read many, and now and then
 /// from there on: have a slot, and let the next in line go first.
 pub fn rows(n: usize) {
+    if STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Relaxed))) {
+        std::panic::resume_unwind(Box::new(STOPPED));
+    }
     if STATE.get() == State::Exempt {
         return;
     }
