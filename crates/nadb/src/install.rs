@@ -984,7 +984,10 @@ fn unrun(m: &Machine, run: &str) -> Result<(Vec<Step>, Vec<String>), String> {
             continue;
         }
         match l.split(' ').collect::<Vec<_>>()[..] {
-            ["service"] => steps.push(run_step("systemctl disable --now nadb")),
+            // (Its unit is taken away after it: without one, that is done, and
+            // systemctl would fail.)
+            ["service"] if m.at(UNIT_AT).exists() => steps.push(run_step("systemctl disable --now nadb")),
+            ["service"] => {}
             ["made", at] if MADE.contains(&at) => {
                 steps.push(Step::Remove(at.into()));
                 if at == UNIT_AT {
@@ -994,16 +997,16 @@ fn unrun(m: &Machine, run: &str) -> Result<(Vec<Step>, Vec<String>), String> {
             ["data", dir, how @ ("new" | "there")] => {
                 good_dir(dir)?;
                 m.no_link(dir)?;
-                if !is_data(m, dir) {
-                    return Err(format!("{} does not look like the data of a node any more. Nothing was changed", dir));
-                }
                 // (The line is there before the folder is: alone it does not
-                // say that the data is ours.)
+                // say that the data is ours. With the mark it is, also what an
+                // undo that broke off has left of it.)
                 if m.marked(dir, run) {
                     steps.push(Step::Empty(dir.into()));
                     if how == "new" {
                         steps.push(Step::RemoveAll(dir.into()));
                     }
+                } else if !is_data(m, dir) {
+                    return Err(format!("{} does not look like the data of a node any more. Nothing was changed", dir));
                 } else if m.used(dir)? {
                     left.push(format!("{} was left with what is in it: it has no mark of this setup ({}). Look at it, and remove it if nobody needs it", dir, MARK));
                 } else if how == "new" {
@@ -1456,6 +1459,49 @@ mod tests {
                 if !new {
                     std::fs::create_dir_all(&theirs).unwrap();
                 }
+            }
+        }
+    }
+
+    /// An undo is killed after each of its steps, and at several places while
+    /// it empties the folder: the next one ends it.
+    #[test]
+    fn an_undo_that_was_killed_goes_on() {
+        for new in [true, false] {
+            let mut b = Box_::new(if new { "kill-new" } else { "kill-there" });
+            b.m.run = Some("r".into());
+            let data = b.m.at(DATA);
+            let next = b.m.at("/var/lib/nadb-other");
+            std::fs::create_dir_all(next.join("wal")).unwrap();
+            std::fs::write(next.join("wal/x"), "theirs").unwrap();
+            const IN: [&str; 4] = ["wal", "store", "hardstate", "more"];
+            // How many steps were done, and how much of the folder was emptied then.
+            for (upto, emptied) in (0..12).map(|n| (Some(n), 0)).chain((0..=IN.len()).map(|e| (None, e))) {
+                if !new {
+                    std::fs::create_dir_all(&data).unwrap();
+                }
+                b.m.carry_out(&b.plan("0", "k").unwrap().steps).unwrap();
+                for f in IN {
+                    std::fs::create_dir_all(data.join(f)).unwrap();
+                    std::fs::write(data.join(f).join("x"), "ours").unwrap();
+                }
+                let first = unrun(&b.m, "r").unwrap().0;
+                let empty = first.iter().position(|s| matches!(s, Step::Empty(_))).unwrap();
+                let m = Machine { root: b.m.root.clone(), real: false, run: None };
+                m.carry_out(&first[..upto.unwrap_or(empty).min(first.len())]).unwrap();
+                IN[..emptied].iter().for_each(|f| std::fs::remove_dir_all(data.join(f)).unwrap());
+                let what = format!("new {} after {:?} steps, {} emptied", new, upto, emptied);
+                let (unit, recorded) = (b.m.at(UNIT_AT).exists(), b.m.at(&record("r")).exists());
+                let (undo, left) = unrun(&b.m, "r").unwrap_or_else(|e| panic!("{}: {}", what, e));
+                assert!(left.is_empty(), "{}: {:?}", what, left);
+                assert_eq!(commands(&undo).iter().any(|c| c.contains("disable")), unit, "{}", what);
+                m.carry_out(&undo).unwrap();
+                assert!(MADE.iter().all(|f| !b.m.at(f).exists()) && !b.m.at(&record("r")).exists(), "{}", what);
+                // (Killed between the record and its folder: that one stays, empty.)
+                assert!(!b.m.at(ETC).exists() || !recorded && std::fs::remove_dir(b.m.at(ETC)).is_ok(), "{}", what);
+                assert_eq!(data.exists(), !new, "{}", what);
+                assert!(new || std::fs::read_dir(&data).unwrap().next().is_none(), "{}", what);
+                assert_eq!(std::fs::read_to_string(next.join("wal/x")).unwrap(), "theirs");
             }
         }
     }
