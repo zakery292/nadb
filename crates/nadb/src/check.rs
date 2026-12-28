@@ -17,11 +17,13 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nadb_sql::lexer::{tokenize, Tok, Token};
 
 use crate::check_beside::{self as beside, Conn, Place, Reply};
+use crate::tls::Stream;
 /// SQL in an application's source (`--source`).
 #[path = "check_source.rs"]
 mod source;
@@ -224,7 +226,7 @@ enum Answer {
 
 /// Just enough of the MySQL protocol to run statements on our own node.
 struct Client {
-    io: TcpStream,
+    io: Stream,
     /// The database of names without one.
     db: String,
     /// The same connection on the MySQL beside it, and what nadb said last.
@@ -298,26 +300,34 @@ impl Client {
     }
 
     fn connect_as(user: &str, port: u16, password: Option<&str>) -> std::io::Result<Client> {
-        let io = TcpStream::connect(("127.0.0.1", port))?;
-        io.set_nodelay(true)?;
-        io.set_read_timeout(Some(Duration::from_millis(200)))?;
-        let mut c = Client { io, db: String::new(), twin: None, uneven: Vec::new(), said: Reply::default(), in_tx: false, rows: 0 };
+        let sock = Arc::new(TcpStream::connect(("127.0.0.1", port))?);
+        sock.set_nodelay(true)?;
+        sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let mut c = Client { io: Stream::Plain(sock.clone()), db: String::new(), twin: None, uneven: Vec::new(), said: Reply::default(), in_tx: false, rows: 0 };
         // Its greeting: version and a 0, id (4), salt (8), 19 bytes, salt (12).
         let hello = c.read(Duration::from_secs(10))?;
         let salt = hello.iter().position(|b| *b == 0).and_then(|i| Some([hello.get(i + 5..i + 13)?, hello.get(i + 32..i + 44)?].concat()));
         let salt = salt.ok_or_else(|| std::io::Error::other("not a nadb"))?;
-        // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
-        let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
+        let offers = hello.iter().position(|b| *b == 0).and_then(|i| hello.get(i + 14..i + 16)).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]));
+        // Protocol 4.1, plain passwords' sequel, long passwords, transactions;
+        // and TLS if there is any: the node may take nothing else.
+        let tls = offers & 0x800 != 0;
+        let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000 | if tls { 0x800 } else { 0 };
         let mut p = flags.to_le_bytes().to_vec();
         p.extend_from_slice(&(64u32 << 20).to_le_bytes());
         p.push(255);
         p.extend_from_slice(&[0; 23]);
+        if tls {
+            c.write(1, &p)?;
+            c.io = crate::tls::call(sock.clone(), &format!("127.0.0.1:{}", port), Instant::now() + Duration::from_secs(10))?;
+            sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        }
         p.extend_from_slice(user.as_bytes());
         p.push(0);
         let answer = password.map_or(Vec::new(), |w| crate::auth::scramble_response(&salt, w));
         p.push(answer.len() as u8);
         p.extend_from_slice(&answer);
-        c.write(1, &p)?;
+        c.write(if tls { 2 } else { 1 }, &p)?;
         match c.read(Duration::from_secs(10))?.first() {
             Some(0) => Ok(c),
             _ => Err(std::io::Error::other("the node did not let us in")),
