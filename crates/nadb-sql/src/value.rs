@@ -652,6 +652,11 @@ impl Value {
     pub fn into_column(self, kind: &Kind) -> Result<Value, String> {
         match (self, kind) {
             (Value::Text(t), Kind::Bit { .. }) if t.len() <= 8 => Value::Bytes(t.into_bytes()).coerce(kind),
+            // (MySQL: a negative DECIMAL, -0.4 too, is out of range of a BIT,
+            // 1264 not 1406; a DOUBLE is rounded half to even first, so
+            // -0.5e0 is 0.)
+            (Value::Dec(n, s), Kind::Bit { .. }) if n < 0 => Err(format!("{} is out of range for a BIT column", Value::Dec(n, s).to_text().unwrap_or_default())),
+            (Value::Float(f), Kind::Bit { .. }) if f.is_finite() && f.abs() < 9.2e18 => Value::Int(f.round_ties_even() as i64).coerce(kind),
             (v, _) => v.coerce(kind),
         }
     }

@@ -1244,6 +1244,9 @@ pub(crate) fn value_lit(v: &Value) -> Expr {
         Value::Bytes(b) => Lit::Num(format!("0x{}", b.iter().map(|x| format!("{:02x}", x)).collect::<String>())),
         Value::Text(t) => Lit::Str(t.clone()),
         Value::Json(t) => return Expr::Func(jsonfn::AS_JSON.into(), vec![Expr::Lit(Lit::Str(t.clone()))]),
+        // (With its exponent, so that it stays a DOUBLE: -0.5 written out is
+        // a DECIMAL, which a BIT takes otherwise.)
+        Value::Float(f) if f.is_finite() => Lit::Num(format!("{:e}", f)),
         other => match other.to_text() {
             Some(t) => Lit::Num(t),
             None => Lit::Null,

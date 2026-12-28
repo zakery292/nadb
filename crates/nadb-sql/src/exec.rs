@@ -3354,6 +3354,22 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(d.err("UPDATE g SET s = 'whole' WHERE id = 5"), "Out of range value for column 'h' at row 1");
     }
 
+    /// P362: a BIT too big says 1264 without STRICT and 1406 under IGNORE
+    /// with STRICT; a negative DECIMAL is 0 and 1264 in each; a DOUBLE is
+    /// rounded half to even first (MySQL 8.0's answers).
+    #[test]
+    fn a_bit_out_of_range() {
+        let mut d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE b (id INT PRIMARY KEY, x BIT(3))");
+        let said = |o: &Outcome| o.warned.list.iter().map(|w| w.code).collect::<Vec<_>>();
+        assert_eq!(said(&d.ok("INSERT IGNORE INTO b VALUES (1, -1), (2, -2.5), (3, 8), (4, -0.5e0)")), [1406, 1264, 1406]);
+        assert_eq!(d.err("INSERT INTO b VALUES (9, -0.4)"), "Out of range value for column 'x' at row 1");
+        assert_eq!(d.err("INSERT INTO b VALUES (9, 9)"), "Data too long for column 'x' at row 1");
+        d.s.lax = true;
+        assert_eq!(said(&d.ok("INSERT INTO b VALUES (5, -1), (6, 'xy'), (7, 2.5e0)")), [1264, 1264]);
+        assert_eq!(d.q("SELECT id, x+0 FROM b ORDER BY id"), "1|7, 2|0, 3|7, 4|0, 5|7, 6|7, 7|2");
+    }
+
     /// P361: a generated DECIMAL or FLOAT out of range is its nearest value
     /// with IGNORE or without STRICT, as MySQL 8.0 (999.99, 3.40282e38).
     #[test]

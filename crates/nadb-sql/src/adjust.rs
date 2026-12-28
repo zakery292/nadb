@@ -267,8 +267,13 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
             };
             Ok((end, lost(Range)))
         }
+        // Too big for its bits: the largest, 1406 as MySQL's STRICT error
+        // under IGNORE, 1264 without STRICT; a negative DECIMAL is 0 and
+        // 1264 either way (P362).
         Kind::Bit { bits } => Ok(match v.into_column(kind) {
             Ok(v) => (v, None),
+            Err(e) if !e.contains(" is out of range for bits") && e.contains(" is out of range for ") => (Value::UInt(0), lost(Range)),
+            Err(_) if !crate::session::is_strict(s) => (Value::UInt(u64::MAX >> (64 - *bits as u32)), lost(Range)),
             Err(_) => (Value::UInt(u64::MAX >> (64 - *bits as u32)), Some(Told::Words(1406, "Data too long".into()))),
         }),
         Kind::Text { members: Some(m), .. } => {
