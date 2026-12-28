@@ -246,6 +246,14 @@ impl Ctx {
         c.more.serial = crate::funcs::next_serial();
         c
     }
+    /// Of a look at a statement before it runs (which plan, which thread):
+    /// the clock is now, so that NOW(3) in a condition can be worked out
+    /// (P315: it was "", and the server stopped), and nothing is kept
+    /// for the statement (serial 0).
+    pub fn looking(modes: Modes) -> Ctx {
+        let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+        Ctx { now: format_utc(micros), rng: 1, modes, ..Ctx::default() }
+    }
     /// A new row's hidden id (a table without a primary key): the
     /// statement's time, a random part drawn once for the statement, the
     /// row's number in it. Rows of a statement keep the order they were

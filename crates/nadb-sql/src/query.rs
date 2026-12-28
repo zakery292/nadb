@@ -7544,7 +7544,7 @@ pub fn waits(sel: &Select) -> bool {
 fn few_keys(f: &Expr, sources: &Sources) -> bool {
     let mut conds = Vec::new();
     conjuncts(f, &mut conds);
-    let mut ctx = Ctx { modes: modes_for(sources), ..Ctx::default() };
+    let mut ctx = Ctx::looking(modes_for(sources));
     plan_for(&sources[0], 0, &conds, sources, &vec![None], &mut ctx).is_some_and(|p| p.score.2 && p.ranges.len() <= 64)
 }
 
@@ -9808,6 +9808,10 @@ mod tests {
         };
         assert!(point("SELECT * FROM users WHERE id = 1") && point("SELECT name FROM users WHERE email = 'a@x'") && point("SELECT 1"));
         assert!(!point("SELECT * FROM users") && !point("SELECT * FROM users WHERE name = 'Ann'") && !point("SELECT * FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = 1"));
+        // (P315: a key against NOW(3) stopped the server: the look had no clock.)
+        assert!(!point("SELECT * FROM users WHERE id < NOW(3)") && point("SELECT * FROM users WHERE id = 1 AND name < CURRENT_TIMESTAMP(6)"));
+        let Stmt::Update(u) = crate::parse_script("UPDATE users SET name = 'x' WHERE id < NOW(3)").unwrap().remove(0).stmt else { panic!() };
+        assert!(!is_point_write(&Stmt::Update(u), &cat, &sess()));
     }
 
     #[test]
