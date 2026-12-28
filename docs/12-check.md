@@ -32,8 +32,13 @@ Leave out `--no-data` when you can: rows that nadb would refuse are found too.
 
 There is no percentage: one trigger that keeps the stock right weighs more
 than ten thousand INSERTs. The end of the report always says what was not
-looked at. Exit code: 0 nothing stands in the way of what was given, 1
-something must change, 2 it was not checked.
+looked at. Exit code: 0 everything given ran, and as in MySQL as far as nadb
+knows; 1 something must change; 2 it was not checked; 3 nothing must change,
+but something runs differently or is not known, so the report must be read.
+
+A query log's `Prepare` without an `Execute` is "not known", as is a `?`.
+A trigger counts for the writes that would set it off: an upsert for those of
+UPDATE too, `REPLACE` for those of DELETE, each in the table's own database.
 
 A table that is refused for a FULLTEXT or SPATIAL key, a spatial column or
 `PARTITION BY` is made without that on the node of the check, and the report

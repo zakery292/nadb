@@ -3011,6 +3011,16 @@ impl Conn {
                     self.temps.remove(&self.full_name(n));
                 }
             }
+            Ok(Some(Stmt::AlterTable(a))) if self.temps.contains(&self.full_name(&a.name)) => {
+                for act in &a.actions {
+                    if let nadb_sql::ast::AlterAction::RenameTable(to) = act {
+                        self.temps.remove(&self.full_name(&a.name));
+                        if ans.contains("\"ok\":true") {
+                            self.temps.insert(self.full_name(to));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         self.sql.who.clear();

@@ -11,7 +11,7 @@
 //! never counted as good, and there is no percentage: one trigger that keeps
 //! the stock right outweighs ten thousand INSERTs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -139,6 +139,8 @@ impl<R: BufRead> Splitter<R> {
 #[derive(Debug, PartialEq)]
 enum Logged {
     Query(u64, Piece),
+    /// Prepared: its values come with an Execute, if there is one.
+    Prepared(u64, Piece),
     Uses(u64, String),
 }
 
@@ -182,6 +184,10 @@ fn read_log(from: impl BufRead) -> std::io::Result<Vec<Logged>> {
                 out.push(Logged::Query(id, Piece { line: n + 1, text: sql.as_bytes().to_vec(), marks: false }));
                 open = true;
             }
+            Some((id, "Prepare", sql)) => {
+                out.push(Logged::Prepared(id, Piece { line: n + 1, text: sql.as_bytes().to_vec(), marks: true }));
+                open = true;
+            }
             Some((id, what @ ("Init DB" | "Connect"), rest)) => {
                 open = false;
                 let db = if what == "Connect" { rest.split_once(" on ").map_or("", |(_, r)| r.split_once(" using ").map_or("", |(d, _)| d)) } else { rest };
@@ -191,7 +197,7 @@ fn read_log(from: impl BufRead) -> std::io::Result<Vec<Logged>> {
             }
             Some(_) => open = false,
             None => {
-                if let (true, Some(Logged::Query(_, p))) = (open, out.last_mut()) {
+                if let (true, Some(Logged::Query(_, p) | Logged::Prepared(_, p))) = (open, out.last_mut()) {
                     p.text.push(b'\n');
                     p.text.extend_from_slice(l.as_bytes());
                 }
@@ -213,6 +219,8 @@ enum Answer {
 /// Just enough of the MySQL protocol to run statements on our own node.
 struct Client {
     io: TcpStream,
+    /// The database of names without one.
+    db: String,
 }
 
 /// The person pressed Ctrl-C: stop, and clean up.
@@ -223,7 +231,7 @@ impl Client {
         let io = TcpStream::connect(("127.0.0.1", port))?;
         io.set_nodelay(true)?;
         io.set_read_timeout(Some(Duration::from_millis(200)))?;
-        let mut c = Client { io };
+        let mut c = Client { io, db: String::new() };
         c.read(Duration::from_secs(10))?; // its greeting
         // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
         let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
@@ -424,12 +432,21 @@ pub(crate) struct Shape {
     name: String,
     /// The table of a trigger, and when it acts.
     on: String,
+    /// The database that `name` (of a trigger: its table) is written with.
+    db: Option<String>,
 }
 
 pub(crate) fn words(sql: &[u8]) -> Vec<Token> {
     // (Of a long INSERT the start is enough.)
     let head = &sql[..sql.len().min(64 << 10)];
-    tokenize(&String::from_utf8_lossy(head)).or_else(|_| tokenize(&String::from_utf8_lossy(&sql[..sql.len().min(200)]))).unwrap_or_default()
+    let cut = |b: &[u8]| tokenize(&String::from_utf8_lossy(b)).ok();
+    // (A value to come, `?`, is as good as a number here. Never nothing: a
+    // statement must not go by unseen, P247.)
+    let marked: Vec<u8> = head.iter().map(|c| if *c == b'?' { b'0' } else { *c }).collect();
+    cut(head).or_else(|| cut(&marked)).or_else(|| cut(&marked[..head.len().min(200)])).unwrap_or_else(|| {
+        let first: Vec<u8> = head.iter().copied().skip_while(|c| !c.is_ascii_alphabetic()).take_while(|c| c.is_ascii_alphabetic()).collect();
+        cut(&first).unwrap_or_default()
+    })
 }
 
 fn word(t: Option<&Token>) -> String {
@@ -439,18 +456,18 @@ fn word(t: Option<&Token>) -> String {
     }
 }
 
-/// A name at `i`, without its database; and where it ends.
-fn name_at(toks: &[Token], mut i: usize) -> (String, usize) {
-    let mut last = String::new();
+/// A name at `i`, its database, and where it ends.
+fn name_at(toks: &[Token], mut i: usize) -> (String, Option<String>, usize) {
+    let (mut last, mut db) = (String::new(), None);
     while let Some(Tok::Word(w) | Tok::Quoted(w)) = toks.get(i).map(|t| &t.tok) {
-        last = w.to_lowercase();
+        db = Some(std::mem::replace(&mut last, w.to_lowercase())).filter(|d| !d.is_empty());
         i += 1;
         if !matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym("."))) {
             break;
         }
         i += 1;
     }
-    (last, i)
+    (last, db, i)
 }
 
 pub(crate) fn shape(toks: &[Token]) -> Shape {
@@ -466,22 +483,58 @@ pub(crate) fn shape(toks: &[Token]) -> Shape {
         while matches!(word(toks.get(i)).as_str(), "IF" | "NOT" | "EXISTS") {
             i += 1;
         }
-        let (name, end) = name_at(toks, i);
-        s.name = name;
+        let (name, db, end) = name_at(toks, i);
+        (s.name, s.db) = (name, db);
         let on = (end..toks.len().min(end + 6)).find(|&i| word(toks.get(i)) == "ON");
         if let (true, Some(on)) = (matches!(kind.as_str(), "TRIGGER" | "INDEX"), on) {
-            let (table, _) = name_at(toks, on + 1);
+            let (table, db, _) = name_at(toks, on + 1);
+            s.db = db.or(s.db);
             let when: Vec<String> = toks[end..on].iter().map(|t| word(Some(t))).collect();
             s.on = if kind == "TRIGGER" { format!("{} on {}", when.join(" "), table) } else { table };
         }
     } else if matches!(first.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "LOAD" | "CALL") {
         let i = (1..toks.len().min(12)).find(|&i| !matches!(word(toks.get(i)).as_str(), "INTO" | "IGNORE" | "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" | "QUICK" | "FROM" | "DATA" | "LOCAL" | "INFILE" | "TABLE")).unwrap_or(1);
-        s.name = name_at(toks, i).0;
+        (s.name, s.db, _) = name_at(toks, i);
     }
     s
 }
 
+/// What writes set off triggers: INSERT, UPDATE, DELETE, and the table (with
+/// its database). An upsert may update, REPLACE may delete.
+fn sets_off(sql: &[u8], s: &Shape, db: &str) -> Vec<(&'static str, String)> {
+    use nadb_sql::ast::Stmt;
+    let full = |n: &str| if n.contains('.') { n.to_lowercase() } else { format!("{}.{}", db, n.to_lowercase()) };
+    let of = |t: &nadb_sql::ast::TableRef| t.db.as_ref().map_or_else(|| full(&t.name), |d| format!("{}.{}", d, t.name).to_lowercase());
+    match nadb_sql::parse_script(&String::from_utf8_lossy(sql)).ok().and_then(|l| l.into_iter().next()).map(|p| p.stmt) {
+        Some(Stmt::Insert(i)) => {
+            let t = full(&i.table);
+            let mut out = vec![("INSERT", t.clone())];
+            if !i.on_duplicate.is_empty() {
+                out.push(("UPDATE", t.clone()));
+            }
+            if i.replace {
+                out.push(("DELETE", t));
+            }
+            out
+        }
+        // (Of a join each table that a SET may mean.)
+        Some(Stmt::Update(u)) => std::iter::once(&u.table)
+            .chain(u.joins.iter().map(|j| &j.table))
+            .filter(|t| t.sub.is_none() && u.sets.iter().any(|(q, _, _)| q.as_ref().is_none_or(|q| q.rsplit('.').next().is_some_and(|q| q.eq_ignore_ascii_case(t.alias.as_ref().unwrap_or(&t.name))))))
+            .map(|t| ("UPDATE", of(t)))
+            .collect(),
+        Some(Stmt::Delete(d)) => nadb_sql::query::tables_deleted(&d, db).into_iter().map(|t| ("DELETE", of(t))).collect(),
+        // (Not read: by its first words.)
+        _ => ["INSERT", "UPDATE", "DELETE"].into_iter().filter(|v| *v == s.verb).map(|v| (v, s.full(db))).collect(),
+    }
+}
+
 impl Shape {
+    /// `db.name`; `here` is the database in use.
+    fn full(&self, here: &str) -> String {
+        format!("{}.{}", self.db.as_deref().unwrap_or(here), self.name)
+    }
+
     fn told(&self, sql: &[u8]) -> String {
         let made = matches!(self.verb.split(' ').next(), Some("CREATE" | "ALTER" | "DROP"));
         match (made && !self.name.is_empty(), self.on.is_empty()) {
@@ -503,7 +556,6 @@ fn instead(s: &Shape, toks: &[Token], why: &str) -> &'static str {
         "CREATE TRIGGER" => "nadb runs no triggers, so what this one does would not happen. Do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK.",
         "CREATE PROCEDURE" | "CREATE FUNCTION" | "CALL" => "nadb runs no stored routines. Send the statements from the application, in one transaction.",
         "CREATE EVENT" => "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time.",
-        "CREATE TEMPORARY TABLE" => "Not built yet. Use WITH ... in the query, or an ordinary table with a column that says whose rows they are.",
         "LOAD" => "Send the rows as INSERT ... VALUES (...), (...) of about a thousand each.",
         "XA" => "nadb has no two-phase commit across servers: keep what belongs together in one database and one transaction.",
         "GRANT" | "CREATE USER" => "Make the accounts on nadb by hand.",
@@ -519,7 +571,16 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
     let at = |w: &str| toks.iter().position(|t| word(Some(t)) == w);
     match s.verb.as_str() {
         "CREATE TABLE" | "ALTER TABLE" => {
-            let e = at("ENGINE").or_else(|| at("TYPE").filter(|_| false))?;
+            // (An option, not a column of that name: P249.)
+            let mut depth = 0;
+            let e = (0..toks.len()).find(|&i| {
+                match toks[i].tok {
+                    Tok::Sym("(") => depth += 1,
+                    Tok::Sym(")") => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && word(toks.get(i)) == "ENGINE" && !matches!(word(toks.get(i.wrapping_sub(1))).as_str(), "TABLE" | "EXISTS" | "ADD" | "DROP" | "COLUMN" | "MODIFY" | "CHANGE" | "ALTER" | "RENAME" | "TO" | "AFTER" | "KEY" | "INDEX" | "BY" | "LIKE") && i > 0 && toks[i - 1].tok != Tok::Sym(".")
+            })?;
             let v = toks[e + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
             match v.as_str() {
                 "MEMORY" | "HEAP" => Some(("ENGINE=MEMORY is not kept: this is an ordinary table, on disk, and its rows are still there after a restart.", "Empty it at start if the application counts on that.")),
@@ -647,6 +708,7 @@ const OF_A_SHAPE: usize = 20;
 impl Check {
     fn open(&self, db: &str) -> Result<Client, String> {
         let mut c = Client::connect(self.node.port).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
+        c.db = db.to_lowercase();
         c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
         Ok(c)
     }
@@ -654,10 +716,11 @@ impl Check {
     /// Run one statement and judge it: its finding, if there is one to tell.
     fn judge(&mut self, conn: &mut Client, file: usize, p: &Piece, dump: bool, log: bool) -> Option<Finding> {
         let toks = words(&p.text);
-        if toks.is_empty() || matches!(toks[0].tok, Tok::End) {
+        if toks.first().is_none_or(|t| t.tok == Tok::End) && p.text.trim_ascii().is_empty() {
             return None;
         }
         let s = shape(&toks);
+        let full = s.full(&conn.db);
         self.total += 1;
         self.begins |= matches!(s.verb.as_str(), "BEGIN" | "START");
         let find = |verdict, why: &str, instead: &str| Some(Finding { file, line: p.line, verdict, what: s.told(&p.text), why: why.into(), instead: instead.into(), times: 1 });
@@ -673,8 +736,11 @@ impl Check {
         });
         match ans {
             Answer::Fine => {
+                if s.verb == "USE" {
+                    conn.db = name_at(&toks, 1).0;
+                }
                 if matches!(s.verb.as_str(), "CREATE TABLE" | "CREATE VIEW") {
-                    self.missing.remove(&s.name);
+                    self.missing.remove(&full);
                 }
                 if p.marks {
                     return find(Verdict::Unknown, "It has ? for its values: it was read, not run.", "Give a query log, which has the values.");
@@ -682,8 +748,8 @@ impl Check {
                 if let Some((why, instead)) = differs(&s, &toks, dump) {
                     return find(Verdict::Differs, why, instead);
                 }
-                let verb = if s.verb == "REPLACE" { "INSERT" } else { &s.verb };
-                if let Some((_, _, i)) = self.triggers.iter().find(|(e, t, _)| e == verb && *t == s.name) {
+                let sets_off = if self.triggers.is_empty() { Vec::new() } else { sets_off(&p.text, &s, &conn.db) };
+                if let Some((_, _, i)) = self.triggers.iter().find(|(e, t, _)| sets_off.iter().any(|(w, of)| w == e && of == t)) {
                     let f = &self.findings[*i];
                     let why = format!("It runs without {} ({}:{}).", f.what, self.files[f.file], f.line);
                     return find(Verdict::Differs, &why, "Whatever takes the trigger's place belongs here.");
@@ -700,13 +766,16 @@ impl Check {
             Answer::Error(code, msg) => {
                 // Of something that is not there because it was refused?
                 let names = names_in(&msg);
-                let cause = names.iter().chain((!s.name.is_empty() && !s.verb.starts_with("CREATE")).then_some(&s.name)).find_map(|n| self.missing.get(n)).copied();
+                let (said_full, here) = (msg.to_lowercase(), format!("{}.", conn.db));
+                // (By its full name; a bare one is of this database.)
+                let named = |m: &str| said_full.contains(m) || m.strip_prefix(&here).is_some_and(|bare| names.iter().any(|n| n == bare) && !said_full.contains(&format!(".{}", bare)));
+                let cause = self.missing.iter().filter(|(m, _)| named(m) || !s.name.is_empty() && !s.verb.starts_with("CREATE") && **m == full).map(|(_, i)| *i).min();
                 if let (Some(i), true) = (cause, matches!(code, 1005 | 1049 | 1051 | 1054 | 1072 | 1091 | 1146 | 1176 | 1215 | 1305 | 1356 | 1360 | 1822 | 1824) || s.verb == "CALL") {
                     let f = &self.findings[i];
                     let why = format!("It needs {} ({}:{}).", f.what, self.files[f.file], f.line);
                     let f = find(Verdict::Follows, &why, "");
                     if s.verb == "CREATE VIEW" {
-                        self.missing.insert(s.name.clone(), i);
+                        self.missing.insert(full, i);
                     }
                     return f;
                 }
@@ -719,7 +788,7 @@ impl Check {
                     c => {
                         let said = match without_refused(&p.text).filter(|_| s.verb == "CREATE TABLE") {
                             Some(t) if matches!(conn.ask(3, t.as_bytes(), WAIT), Ok(Answer::Fine)) => {
-                                self.made.push(s.name.clone());
+                                self.made.push(full.clone());
                                 format!("{}. Here it was made without that, to try the rest", said)
                             }
                             _ => said,
@@ -737,14 +806,16 @@ impl Check {
         }
     }
 
-    fn add(&mut self, f: Finding, s: &Shape) -> usize {
+    /// `db`: what names without a database are of.
+    fn add(&mut self, f: Finding, s: &Shape, db: &str) -> usize {
         let i = self.findings.len();
         if f.verdict == Verdict::MustChange && s.verb == "CREATE TRIGGER" {
             if let Some((when, table)) = s.on.split_once(" on ") {
-                self.triggers.push((when.rsplit(' ').next().unwrap_or("").into(), table.into(), i));
+                let table = format!("{}.{}", s.db.as_deref().unwrap_or(db), table);
+                self.triggers.push((when.rsplit(' ').next().unwrap_or("").into(), table, i));
             }
-        } else if f.verdict == Verdict::MustChange && !s.name.is_empty() && !self.made.contains(&s.name) && matches!(s.verb.split(' ').next(), Some("CREATE" | "ALTER")) {
-            self.missing.entry(s.name.clone()).or_insert(i);
+        } else if f.verdict == Verdict::MustChange && !s.name.is_empty() && !self.made.contains(&s.full(db)) && matches!(s.verb.split(' ').next(), Some("CREATE" | "ALTER")) {
+            self.missing.entry(s.full(db)).or_insert(i);
         }
         self.findings.push(f);
         i
@@ -768,7 +839,7 @@ impl Check {
                 };
             }
             if let Some(f) = self.judge(c, file, &p, dump, false) {
-                self.add(f, &shape(&toks));
+                self.add(f, &shape(&toks), &c.db.clone());
             }
         }
         Ok(())
@@ -778,12 +849,16 @@ impl Check {
         let bad = |e: std::io::Error| format!("{}: {}", path.display(), e);
         let list = read_log(BufReader::new(std::fs::File::open(path).map_err(bad)?)).map_err(bad)?;
         let (mut conns, mut n): (HashMap<u64, Client>, usize) = (HashMap::new(), 0);
+        // (The same statement is in the log again when it is executed.)
+        let prepares = list.iter().any(|l| matches!(l, Logged::Prepared(..)));
+        let executed: HashSet<String> = list.iter().filter_map(|l| if let Logged::Query(_, p) = l { prepares.then(|| alike(&p.text)) } else { None }).collect();
+        let mut told = HashSet::new();
         for entry in list {
             if STOP.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
             let id = match &entry {
-                Logged::Query(id, _) | Logged::Uses(id, _) => *id,
+                Logged::Query(id, _) | Logged::Prepared(id, _) | Logged::Uses(id, _) => *id,
             };
             if !conns.contains_key(&id) {
                 if conns.len() >= 200 {
@@ -796,7 +871,20 @@ impl Check {
                 Logged::Uses(_, db) => {
                     if own_db {
                         let _ = c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT);
+                        c.db = db.to_lowercase();
                     }
+                }
+                Logged::Prepared(_, p) => {
+                    let key = alike(&p.text);
+                    if executed.contains(&key) || !told.insert(key) {
+                        continue;
+                    }
+                    n += 1;
+                    let mut c = conns.remove(&id).unwrap();
+                    if let Some(f) = self.judge(&mut c, file, &p, false, true) {
+                        self.add(f, &Shape::default(), "");
+                    }
+                    conns.insert(id, c);
                 }
                 Logged::Query(_, p) => {
                     n += 1;
@@ -831,7 +919,7 @@ impl Check {
                         (Some(mut f), None) => {
                             let times = found.map_or(1, |(t, _)| t + 1);
                             f.times = times;
-                            let i = self.add(f, &Shape::default());
+                            let i = self.add(f, &Shape::default(), "");
                             self.seen.insert(key, (times, Some(i)));
                         }
                     }
@@ -853,6 +941,10 @@ fn alike(sql: &[u8]) -> String {
             Tok::Sym(s) => s.to_string(),
             Tok::End => break,
         };
+        // (-1 is a value as 1 is.)
+        if w == "?" && ["= -", "( -", ", -", "< -", "> -"].iter().any(|s| out.ends_with(s)) {
+            out.truncate(out.len() - 2);
+        }
         // IN (1, 2, 3), VALUES (1, 2), (3, 4): however many.
         if w == "?" && (out.ends_with("? ,") || out.ends_with("( ? ,")) {
             out.truncate(out.len() - 2);
@@ -898,7 +990,8 @@ const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--db 
   --report   write the report to a file too, as JSON
 
 It runs them on a nadb of its own, in a temporary folder on this machine, and removes it.
-Exit code: 0 nothing stands in the way of what was given, 1 something must change, 2 not checked.";
+Exit code: 0 everything given ran, and as in MySQL as far as nadb knows; 1 something must change;
+2 not checked; 3 nothing must change, but something runs differently or is not known: read the report.";
 
 /// Returns the exit code.
 pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>) -> i32 {
@@ -955,7 +1048,7 @@ fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option
     if let Some(j) = json {
         std::fs::write(j, c.json(logged)).map_err(|e| format!("{}: {}", j, e))?;
     }
-    Ok(c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) as i32)
+    Ok(if c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) { 1 } else if c.findings.is_empty() { 0 } else { 3 })
 }
 
 fn many(n: usize, one: &str, more: &str) -> String {
@@ -988,13 +1081,20 @@ impl Check {
     }
 
     fn verdict(&self) -> String {
-        let (must, unknown) = (self.of(Verdict::MustChange).len(), self.of(Verdict::Unknown).len());
+        let (must, unknown, differs) = (self.of(Verdict::MustChange).len(), self.of(Verdict::Unknown).len(), self.of(Verdict::Differs).len());
         if must > 0 {
-            format!("It cannot move as it is: {} must change.", many(must, "statement", "statements"))
-        } else if unknown > 0 {
-            format!("Nothing that was given must change, but {} not known.", many(unknown, "statement is", "statements are"))
-        } else {
-            "Nothing that was given must change.".into()
+            return format!("It cannot move as it is: {} must change.", many(must, "statement", "statements"));
+        }
+        let mut but = Vec::new();
+        if differs > 0 {
+            but.push(format!("{} not do what MySQL does", many(differs, "statement does", "statements do")));
+        }
+        if unknown > 0 {
+            but.push(format!("{} not known", many(unknown, "statement is", "statements are")));
+        }
+        match but.is_empty() {
+            true => "Nothing that was given must change.".into(),
+            false => format!("Nothing that was given is refused, but {}: read them before you move.", but.join(" and ")),
         }
     }
 
@@ -1117,7 +1217,15 @@ mod tests {
         let t = s("/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`%`*/ /*!50003 TRIGGER `Stock` AFTER INSERT ON `shop`.`orders` FOR EACH ROW SET @a=1 */");
         assert_eq!((t.verb.as_str(), t.name.as_str(), t.on.as_str()), ("CREATE TRIGGER", "stock", "AFTER INSERT on orders"));
         assert_eq!(t.told(b""), "CREATE TRIGGER stock (AFTER INSERT on orders)");
-        assert_eq!(s("CREATE TEMPORARY TABLE IF NOT EXISTS a.B (id INT)"), Shape { verb: "CREATE TEMPORARY TABLE".into(), name: "b".into(), on: String::new() });
+        assert_eq!(s("CREATE TEMPORARY TABLE IF NOT EXISTS a.B (id INT)"), Shape { verb: "CREATE TEMPORARY TABLE".into(), name: "b".into(), on: String::new(), db: Some("a".into()) });
+        assert_eq!(t.db.as_deref(), Some("shop"));
+        assert_eq!(s("UPDATE t SET v = v + ? WHERE id = ?").name, "t");
+        assert_eq!(alike(b"UPDATE t SET v = ? WHERE id = ?"), alike(b"UPDATE t SET v = -5 WHERE id = 7"));
+        let off = |sql: &str| sets_off(sql.as_bytes(), &s(sql), "d").into_iter().map(|(v, t)| format!("{} {}", v, t)).collect::<Vec<_>>().join(", ");
+        assert_eq!(off("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 2"), "INSERT d.t, UPDATE d.t");
+        assert_eq!(off("REPLACE INTO E.T VALUES (1)"), "INSERT e.t, DELETE e.t");
+        assert_eq!(off("UPDATE a JOIN x.b c ON c.id = a.id SET c.v = 1"), "UPDATE x.b");
+        assert_eq!(off("DELETE FROM a WHERE id = 1"), "DELETE d.a");
         assert_eq!(s("INSERT IGNORE INTO `t` VALUES (1)").name, "t");
         assert_eq!(alike(b"SELECT a FROM t WHERE id IN (1, 2, 3) AND b = 'x'"), alike(b"select a from t where id in (4) and b = 'y'"));
         assert_eq!(alike(b"INSERT INTO t VALUES (1,'a'),(2,'b')"), alike(b"INSERT INTO t VALUES (3,'c')"));
@@ -1126,6 +1234,7 @@ mod tests {
         assert_eq!(without_refused(b"CREATE TABLE t (id INT)"), None);
         let d = |sql: &str| differs(&s(sql), &words(sql.as_bytes()), false).is_some();
         assert!(d("SET SESSION group_concat_max_len = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
+        assert!(!d("CREATE TABLE t (id INT, engine INT) ENGINE=InnoDB") && !d("ALTER TABLE t ADD engine INT") && !d("CREATE TABLE engine (id INT)") && d("CREATE TABLE t (engine INT) ENGINE MEMORY"));
         assert!(!d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
     }
 }

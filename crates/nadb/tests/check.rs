@@ -34,13 +34,32 @@ fn a_missing_rule_blocks_and_its_equivalent_clears_it() {
     // The same rule as a generated column.
     let kept = many.replace("total INT)", "total INT AS (qty * price) STORED)");
     let (code, said) = check(&dir, &[("a.sql", &kept)], &["a.sql", "--queries", "q.log"]);
-    assert_eq!(code, 0, "{}", said);
-    assert!(said.contains("Nothing that was given must change, but 1 statement is not known.") && said.contains("somewhere_else"), "{}", said);
+    assert_eq!(code, 3, "{}", said);
+    assert!(said.contains("Nothing that was given is refused, but 1 statement is not known: read them") && said.contains("somewhere_else"), "{}", said);
 
     // Without queries it says so; a file that is not there is no all-clear.
     let (code, said) = check(&dir, &[], &["a.sql"]);
     assert!(code == 0 && said.contains("The application's own queries: none were given."), "{}", said);
     assert_eq!(check(&dir, &[], &["b.sql"]).0, 2);
     assert_eq!(check(&dir, &[], &[]).0, 2);
+
+    // Values that are not there, with or without an Execute (P247).
+    let t = "CREATE TABLE t (id INT PRIMARY KEY, v INT);\nINSERT INTO t VALUES (1, 1);\n";
+    let (code, said) = check(&dir, &[("t.sql", t), ("u.sql", "UPDATE t SET v=v+? WHERE id=?;\n")], &["t.sql", "--queries", "u.sql"]);
+    assert!(code == 3 && said.contains("u.sql:1  UPDATE t SET v=v+? WHERE id=?") && said.contains("Not known (1)"), "{}", said);
+    let at = "2026-12-28T01:02:03.123456Z\t   12 ";
+    let log = format!("{at}Prepare\tUPDATE t SET v=? WHERE id=?\n{at}Prepare\tDELETE FROM t WHERE id=?\n{at}Execute\tUPDATE t SET v=5 WHERE id=1\n");
+    let (code, said) = check(&dir, &[("p.log", &log)], &["t.sql", "--queries", "p.log"]);
+    assert!(code == 3 && said.contains("p.log:2  DELETE") && said.contains("Not known (1)") && said.contains("1 UPDATE"), "{}", said);
+
+    // A trigger acts on its own database's table, and on an upsert (P248).
+    let two = "CREATE DATABASE east; CREATE DATABASE west;\nCREATE TABLE east.o (id INT PRIMARY KEY, n INT); CREATE TABLE west.o (id INT PRIMARY KEY, n INT);\nUSE east;\nDELIMITER $$\nCREATE TRIGGER up BEFORE UPDATE ON o FOR EACH ROW BEGIN SET NEW.n = 1; END$$\nDELIMITER ;\n";
+    let asks = "INSERT INTO west.o VALUES (1,1) ON DUPLICATE KEY UPDATE n=2;\nINSERT INTO east.o VALUES (1,1) ON DUPLICATE KEY UPDATE n=2;\nINSERT INTO east.o VALUES (2,1);\n";
+    let (code, said) = check(&dir, &[("two.sql", two), ("asks.sql", asks)], &["two.sql", "--queries", "asks.sql"]);
+    assert!(code == 1 && said.contains("Runs, but not as in MySQL (1)") && said.contains("asks.sql:2  INSERT") && said.contains("2 INSERT"), "{}", said);
+
+    // Accepted without effect is no all-clear (P251).
+    let (code, said) = check(&dir, &[("l.sql", "CREATE TABLE l (id INT PRIMARY KEY, n INT);\nLOCK TABLES l WRITE;\nUPDATE l SET n=n+1 WHERE id=1;\nUNLOCK TABLES;\n")], &["l.sql"]);
+    assert!(code == 3 && said.contains("1 statement does not do what MySQL does"), "{}", said);
     std::fs::remove_dir_all(&dir).unwrap();
 }

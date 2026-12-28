@@ -10,8 +10,9 @@
 //! connection ends (or the server finds one left by a connection gone),
 //! drops what is left with `drop_all`.
 //!
-//! Not yet: ALTER TABLE of one (MySQL can), RENAME TABLE never sees them
-//! (as MySQL).
+//! ALTER TABLE of one is a table's, in one step (never in chunks), and
+//! ALTER ... RENAME TO moves its entry; RENAME TABLE never sees them (as
+//! MySQL).
 
 use std::sync::Arc;
 
@@ -160,7 +161,7 @@ pub(crate) fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ct
             let (t, token) = (temp(n)?, s.temp?);
             Some(Ok(truncate(t, token, rd)))
         }
-        Stmt::AlterTable(a) if temp(&a.name).is_some() => Some(Err(format!("ALTER TABLE of temporary table {} is not supported yet", a.name))),
+        Stmt::AlterTable(a) if temp(&a.name).is_some() => Some(alter(a, sql, cat, rd, ctx, s)),
         Stmt::CreateView(v) if !cat.temporary.is_empty() => {
             let t = crate::query::tables_read(&v.select).into_iter().find_map(|t| refers(t, cat, s))?;
             Some(Err(format!("View's SELECT refers to a temporary table '{}'", t)))
@@ -193,6 +194,43 @@ fn create(ct: &CreateTable, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         None => sql.to_string(),
     };
     let (mut batch, out) = crate::exec::execute(&plain, &text, &under, rd, ctx, s)?;
+    let table = crate::catalog::catalog_table_key(&name);
+    if let Some(Some(v)) = batch.changes.remove(&table) {
+        batch.put(key(token, &name), v);
+    }
+    Ok((batch, Outcome { temporary_changed: true, ..out }))
+}
+
+/// ALTER TABLE of a temporary table: as a table's (where it is the only
+/// one of its name), its entry moved back; RENAME TO: under the new name,
+/// where no temporary table of the connection has it (1050).
+fn alter(a: &crate::ast::AlterTable, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    use crate::ast::AlterAction;
+    let Some(token) = s.temp else { return Err(format!("table {} does not exist", a.name)) };
+    let name = qualify(s, &a.name);
+    let t = cat.temporary.get(&name).ok_or_else(|| format!("table {} does not exist", name))?;
+    if let [AlterAction::RenameTable(to)] = a.actions.as_slice() {
+        let to = qualify(s, to);
+        if cat.temporary.contains_key(&to) {
+            return Err(format!("table {} already exists", to));
+        }
+        let mut batch = Batch::default();
+        let entry = rd.get(&key(token, &name)).ok_or_else(|| format!("table {} does not exist", name))?;
+        batch.del(key(token, &name));
+        batch.put(key(token, &to), entry);
+        return Ok((batch, Outcome { temporary_changed: true, ..Default::default() }));
+    }
+    if a.actions.iter().any(|x| matches!(x, AlterAction::RenameTable(_))) {
+        return Err("RENAME of a temporary table with other changes in one ALTER is not supported yet".into());
+    }
+    if a.actions.iter().any(|x| matches!(x, AlterAction::Add(d) if !d.foreign_keys.is_empty())) {
+        return Err("Cannot add foreign key constraint".into());
+    }
+    let mut under = cat.clone();
+    under.temporary.remove(&name);
+    under.tables.insert(name.clone(), t.clone());
+    under.views.remove(&name);
+    let (mut batch, out) = crate::alter::in_one_step(|| crate::exec::execute(&Stmt::AlterTable(a.clone()), sql, &under, rd, ctx, s))?;
     let table = crate::catalog::catalog_table_key(&name);
     if let Some(Some(v)) = batch.changes.remove(&table) {
         batch.put(key(token, &name), v);

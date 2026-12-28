@@ -6048,7 +6048,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         }
         Show::Tables { db, like, full } => {
             let db = db.clone().unwrap_or_else(|| s.database.clone());
-            let head = format!("Tables_in_{}", db);
+            let head = format!("Tables_in_{}{}", db, like.as_ref().map(|l| format!(" ({})", l)).unwrap_or_default());
             let mut names: Vec<String> = cat.tables.keys().chain(cat.views.keys()).filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
             names.sort();
             if *full {

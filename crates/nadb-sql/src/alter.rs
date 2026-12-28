@@ -1094,7 +1094,25 @@ fn chunk_rows() -> usize {
 }
 
 fn chunked() -> bool {
-    TEST_CHUNK_ROWS.with(|c| c.get()) != 0 || CHUNKED.load(std::sync::atomic::Ordering::Relaxed)
+    !IN_ONE.with(|c| c.get()) && (TEST_CHUNK_ROWS.with(|c| c.get()) != 0 || CHUNKED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+thread_local! {
+    /// An ALTER of a temporary table: in one step, whatever its size (the
+    /// steps read the tables of the catalog, which it is not one of).
+    static IN_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with every ALTER in it done in one step.
+pub(crate) fn in_one_step<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            IN_ONE.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(IN_ONE.with(|c| c.replace(true)));
+    f()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

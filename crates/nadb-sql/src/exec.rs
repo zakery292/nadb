@@ -2758,6 +2758,19 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(q("SELECT COUNT(*) FROM tt", &one), ["0"]);
         run_as(&db, "INSERT INTO tt (v) VALUES (7)", &one).unwrap();
         assert_eq!(q("SELECT id FROM tt", &one), ["1"]);
+        // ALTER: as a table's, in one step however many rows (chunks are
+        // of 3 here); the table of its name untouched; RENAME TO.
+        run_as(&db, "INSERT INTO tt (v) VALUES (8), (9), (10), (11)", &one).unwrap();
+        run_as(&db, "ALTER TABLE tt ADD COLUMN z INT DEFAULT 4, ADD KEY (z)", &one).unwrap();
+        assert_eq!(q("SELECT COUNT(*), SUM(z) FROM tt WHERE z = 4", &one), ["5,20"]);
+        run_as(&db, "ALTER TABLE t ADD COLUMN extra INT", &two).unwrap();
+        assert!(Catalog::load(&db).unwrap().get("app.t").unwrap().column("extra").is_none());
+        assert!(q("SELECT extra FROM t", &two).is_empty());
+        assert_eq!(run_as(&db, "ALTER TABLE tt ADD FOREIGN KEY (v) REFERENCES t (id)", &one).unwrap_err(), "Cannot add foreign key constraint");
+        run_as(&db, "ALTER TABLE tt RENAME TO tt3", &one).unwrap();
+        assert_eq!(q("SELECT COUNT(*) FROM tt3", &one), ["5"]);
+        run_as(&db, "ALTER TABLE tt3 RENAME TO tt", &one).unwrap();
+        run_as(&db, "DELETE FROM tt WHERE id > 1", &one).unwrap();
         // No foreign keys, no views of one; AS SELECT and LIKE.
         assert_eq!(run_as(&db, "CREATE TEMPORARY TABLE tf (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES t (id))", &one).unwrap_err(), "Cannot add foreign key constraint");
         assert_eq!(run_as(&db, "CREATE TABLE fx (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES tt (id))", &one).unwrap_err(), "Failed to open the referenced table 'tt'");
