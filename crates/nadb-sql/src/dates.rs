@@ -330,7 +330,9 @@ fn week(x: &Dt, mode: i64, year: bool) -> Option<(i64, i64)> {
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
-fn format(x: &Dt, f: &str) -> Option<String> {
+fn format(x: &Dt, f: &str, locale: u8) -> Option<String> {
+    // (Months from 1, in short from 13, days from Monday at 25 and 32.)
+    let words = crate::rare::names(locale);
     let mut o = String::new();
     let mut it = f.chars();
     let (h, mi, s) = (x.t / 3_600_000_000, x.t / 60_000_000 % 60, x.t / 1_000_000 % 60);
@@ -349,8 +351,8 @@ fn format(x: &Dt, f: &str) -> Option<String> {
             'y' => o += &format!("{:02}", x.y % 100),
             'm' => o += &format!("{:02}", x.m),
             'c' => o += &x.m.to_string(),
-            'M' => o += MONTHS.get(usize::try_from(x.m - 1).ok()?)?,
-            'b' => o += &MONTHS.get(usize::try_from(x.m - 1).ok()?)?[..3],
+            'M' => o += words[usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?],
+            'b' => o += words[12 + usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?],
             'd' => o += &format!("{:02}", x.d),
             'e' => o += &x.d.to_string(),
             'D' => {
@@ -360,8 +362,8 @@ fn format(x: &Dt, f: &str) -> Option<String> {
                 };
                 o += &format!("{}{}", x.d, end);
             }
-            'W' => o += DAYS[x.weekday()? as usize],
-            'a' => o += &DAYS[x.weekday()? as usize][..3],
+            'W' => o += words[25 + x.weekday()? as usize],
+            'a' => o += words[32 + x.weekday()? as usize],
             'w' => o += &((x.weekday()? + 1) % 7).to_string(),
             'j' => o += &format!("{:03}", x.day_of_year()?),
             'H' => o += &format!("{:02}", h),
@@ -404,7 +406,7 @@ fn time_format(t: i64, f: &str) -> Option<String> {
             return None;
         }
     }
-    let text = format(&Dt { y: 0, m: 0, d: 0, t: t.abs(), timed: true, fsp: 6 }, f)?;
+    let text = format(&Dt { y: 0, m: 0, d: 0, t: t.abs(), timed: true, fsp: 6 }, f, 0)?;
     Some(if t < 0 { format!("-{}", text) } else { text })
 }
 
@@ -829,7 +831,7 @@ pub fn literal_type(word: &str, t: &str) -> Result<String, String> {
 
 /// A date or time function, None if `name` is none. `now` is the
 /// statement's time.
-pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>> {
+pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Option<Result<Value, String>> {
     let null = Value::Null;
     let arg = |i: usize| a.get(i).unwrap_or(&null);
     let text = |i: usize| arg(i).to_text();
@@ -924,9 +926,10 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         "dayofweek" => int(dt().and_then(|x| Some((x.weekday()? + 1) % 7 + 1))),
         "weekday" => int(dt().and_then(|x| x.weekday())),
         "dayofyear" => int(dt().and_then(|x| x.day_of_year())),
-        "dayname" => txt(dt().and_then(|x| Some(DAYS[x.weekday()? as usize].to_string()))),
-        "monthname" => txt(dt().and_then(|x| Some(MONTHS.get(usize::try_from(x.m - 1).ok()?)?.to_string()))),
+        "dayname" => txt(dt().and_then(|x| Some(crate::rare::names(rare.locale)[25 + x.weekday()? as usize].to_string()))),
+        "monthname" => txt(dt().and_then(|x| Some(crate::rare::names(rare.locale)[usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?].to_string()))),
         "week" | "yearweek" if a.len() == 2 && arg(1).is_null() => Value::Null,
+        "week" if a.len() == 1 => int(dt().and_then(|x| week(&x, rare.week.into(), false)).map(|w| w.0)),
         "week" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, false)).map(|w| w.0)),
         "weekofyear" => int(dt().and_then(|x| week(&x, 3, false)).map(|w| w.0)),
         "yearweek" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, true)).map(|(w, y)| y * 100 + w)),
@@ -1008,10 +1011,10 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
             let x = secs.filter(|(us, _)| (0..32_536_771_200_000_000).contains(us)).and_then(|(us, f)| Dt::at(to_local(us as i64), true, f));
             match (x, a.len()) {
                 (x, 1) => txt(x.map(|x| x.text())),
-                (x, _) => txt(x.zip(text(1)).and_then(|(x, f)| format(&x, &f))),
+                (x, _) => txt(x.zip(text(1)).and_then(|(x, f)| format(&x, &f, rare.locale))),
             }
         }
-        "date_format" => txt(dt().zip(text(1)).and_then(|(x, f)| if f.is_empty() { None } else { format(&x, &f) })),
+        "date_format" => txt(dt().zip(text(1)).and_then(|(x, f)| if f.is_empty() { None } else { format(&x, &f, rare.locale) })),
         "str_to_date" => match (text(0), text(1)) {
             (Some(s), Some(f)) => match str_to_date(&s, &f) {
                 Ok(r) => txt(r),

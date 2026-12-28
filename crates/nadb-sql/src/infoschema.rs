@@ -85,6 +85,8 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     ("character_sets", &[("CHARACTER_SET_NAME", false), ("DEFAULT_COLLATE_NAME", false), ("DESCRIPTION", false), ("MAXLEN", true)]),
     ("collations", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false), ("ID", true), ("IS_DEFAULT", false), ("IS_COMPILED", false), ("SORTLEN", true), ("PAD_ATTRIBUTE", false)]),
     ("collation_character_set_applicability", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false)]),
+    ("keywords", &[("WORD", false), ("RESERVED", true)]),
+    ("plugins", &[("PLUGIN_NAME", false), ("PLUGIN_VERSION", false), ("PLUGIN_STATUS", false), ("PLUGIN_TYPE", false), ("PLUGIN_TYPE_VERSION", false), ("PLUGIN_LIBRARY", false), ("PLUGIN_LIBRARY_VERSION", false), ("PLUGIN_AUTHOR", false), ("PLUGIN_DESCRIPTION", false), ("PLUGIN_LICENSE", false), ("LOAD_OPTION", false)]),
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
 
@@ -108,6 +110,9 @@ pub fn with_processes<R>(rows: Vec<Vec<Value>>, body: impl FnOnce() -> R) -> R {
     PROCESSES.with(|p| *p.borrow_mut() = Some(rows));
     body()
 }
+
+/// MySQL's words; those with a star are reserved.
+const KEYWORDS: &str = include_str!("keywords.txt");
 
 /// Is this database name information_schema?
 pub fn is_info_schema(db: &str) -> bool {
@@ -249,6 +254,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
             if parts.is_empty() {
                 continue;
             }
+            let ix = t.indexes.iter().find(|x| x.name == *kname);
             for (i, p) in parts.iter().enumerate() {
                 let c = &t.columns[p.col];
                 // (A key on an expression: no column, the expression.)
@@ -259,7 +265,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
                 }
                 data.entry("statistics").or_default().push(vec![
                     s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), null.clone(),
-                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), fx.as_deref().map(s).unwrap_or(null.clone()),
+                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(ix.and_then(|x| x.comment.as_deref()).unwrap_or("")), s(if ix.is_some_and(|x| x.invisible) { "NO" } else { "YES" }), fx.as_deref().map(s).unwrap_or(null.clone()),
                 ]);
                 if *unique && fx.is_none() {
                     data.entry("key_column_usage").or_default().push(vec![
@@ -301,6 +307,10 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl
     for c in crate::names::collations() {
         data.entry("collations").or_default().push(vec![s(&c.name), s(c.charset), n(c.id), s(if c.default { "Yes" } else { "" }), s("Yes"), n(c.sort), s(c.pad)]);
         data.entry("collation_character_set_applicability").or_default().push(vec![s(&c.name), s(c.charset)]);
+    }
+    data.insert("keywords", KEYWORDS.split_ascii_whitespace().map(|w| vec![s(w.trim_end_matches('*')), n(w.ends_with('*').into())]).collect());
+    for (name, kind, about) in [("mysql_native_password", "AUTHENTICATION", "Native MySQL authentication"), ("nadb", "STORAGE ENGINE", "Replicated LSM store")] {
+        data.entry("plugins").or_default().push(vec![s(name), s("1.0"), s("ACTIVE"), s(kind), null.clone(), null.clone(), null.clone(), null.clone(), s(about), null.clone(), s("FORCE")]);
     }
     if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
         data.insert(PROCESSLIST, rows);

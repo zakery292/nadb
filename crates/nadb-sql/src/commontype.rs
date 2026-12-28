@@ -244,7 +244,7 @@ fn digits_of(e: &Expr, sources: &Sources) -> Option<u8> {
             let (a, b) = (of(a)?, of(b)?);
             match o.as_str() {
                 "+" | "-" | "*" => Some(a.max(b)),
-                "/" => Some(a.max(b).saturating_add(4)),
+                "/" => Some(a.max(b).saturating_add(crate::rare::div())),
                 _ => None,
             }
         }

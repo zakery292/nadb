@@ -278,7 +278,11 @@ impl Work {
             match e {
                 Elem::Column(n) => {
                     let auto_increment = ct.columns.iter().any(|c| c.name == *n && c.auto_increment);
-                    let (src, primary, unique) = strip_inline(src)?;
+                    let (mut src, primary, unique) = strip_inline(src)?;
+                    // (Without its key it stays NOT NULL.)
+                    if !old.hidden_key() && old.pk.iter().any(|p| old.columns[p.col].name == *n) && ct.columns.iter().any(|c| c.name == *n && c.null.is_none()) {
+                        src.push_str(" NOT NULL");
+                    }
                     if primary && w.primary.is_none() {
                         w.primary = Some(single(IndexKind::Primary, n));
                     }
@@ -581,7 +585,7 @@ impl Work {
                 let i = self.col(column).ok_or_else(|| format!("Unknown column '{}' in '{}'", column, self.short))?;
                 self.cols[i].src = set_default(&self.cols[i].src, value.as_deref())?;
             }
-            AlterAction::Hint(None) | AlterAction::Force => {}
+            AlterAction::Hint(None) | AlterAction::ByCopy | AlterAction::Force => {}
             AlterAction::Hint(Some(e)) => return Err(e.clone()),
             AlterAction::TableOption(k, v) => {
                 // A new default for the table's texts: the columns there are
@@ -727,6 +731,13 @@ impl Work {
                 }
                 self.indexes[i].0 = to.clone();
             }
+            AlterAction::ShowIndex { name, visible } => {
+                if !visible && name.eq_ignore_ascii_case("PRIMARY") && self.primary.is_some() {
+                    return Err("A primary key index cannot be invisible".into());
+                }
+                let i = find(&self.indexes, name).ok_or_else(|| format!("Key '{}' doesn't exist in table '{}'", name, self.short))?;
+                self.indexes[i].1.invisible = !visible;
+            }
             AlterAction::Add(def) => match def.elements.first() {
                 Some((Elem::Primary, _)) => {
                     if self.primary.is_some() {
@@ -819,7 +830,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         checks_only &= match act {
             AlterAction::Add(def) => matches!(def.elements.first(), Some((Elem::Check(_), _))),
             AlterAction::DropConstraint(n) => find(&w.fks, n).is_none() && find(&w.checks, n).is_some(),
-            AlterAction::DropCheck(_) | AlterAction::Enforce { .. } => true,
+            AlterAction::DropCheck(_) | AlterAction::Enforce { .. } | AlterAction::ByCopy => true,
             _ => false,
         };
         w.apply(act, &exprs)?;
@@ -841,9 +852,23 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         crate::fk::check_referrers(&cat2, &new)?;
     }
 
+    // Where each new column's values come from.
+    let from: Vec<Option<usize>> = new
+        .columns
+        .iter()
+        .map(|c| match c.name == HIDDEN_ROW {
+            // A table still without a primary key keeps its rows' ids.
+            true => old.hidden_key().then(|| old.columns.len() - 1),
+            false => w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)),
+        })
+        .collect();
+    crate::bycopy::stays_virtual(&old, &new, &from)?;
+    let by_copy = crate::bycopy::copies(a, (&ct, &old), (&new_ct, &new), &from, !s.no_fk_checks);
+    let counted = || altered(if by_copy { rd.count(&prefix(old.id, 0), &prefix(old.id, 1)) as u64 } else { 0 });
+
     // Only defaults change: the rows stay as they are (as MySQL, which
     // changes no row either), so a table of any size takes it at once.
-    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::TableOption(..))) {
+    if a.actions.iter().all(|x| matches!(x, AlterAction::Default { .. } | AlterAction::Hint(_) | AlterAction::ByCopy | AlterAction::TableOption(..))) {
         // A value the column cannot hold is refused now, not at the next
         // INSERT (MySQL's 1067).
         for act in &a.actions {
@@ -865,7 +890,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             let used = rd.get(&catalog_autoinc_key(old.id)).and_then(|b| b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap()))).unwrap_or(0);
             batch.put(catalog_autoinc_key(old.id), n.saturating_sub(1).max(used).to_le_bytes().to_vec());
         }
-        return Ok((batch, Outcome::default()));
+        return Ok((batch, counted()));
     }
     // Only checks change: the rows are asked those now enforced and stay as
     // they are, whatever the size of the table.
@@ -886,23 +911,13 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
-        return Ok((batch, Outcome::default()));
+        return Ok((batch, counted()));
     }
     let new_ai = w.cols.iter().any(|c| c.auto_increment && c.origin.is_none());
     let first_row = rd.scan(&prefix(old.id, 0), &prefix(old.id, 1), 1);
     if new_ai && !first_row.is_empty() {
         return Err("adding an AUTO_INCREMENT column to a table with rows is not supported yet".into());
     }
-    // Where each new column's values come from.
-    let from: Vec<Option<usize>> = new
-        .columns
-        .iter()
-        .map(|c| match c.name == HIDDEN_ROW {
-            // A table still without a primary key keeps its rows' ids.
-            true => old.hidden_key().then(|| old.columns.len() - 1),
-            false => w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)),
-        })
-        .collect();
     // More rows than one entry should carry: copied a chunk at a time into a
     // new id, by `step`, and swapped in at the end (M3.7).
     let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), chunk_rows() + 1, false);
@@ -919,6 +934,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             now: ctx.now.clone(),
             rng: ctx.rng,
             fk_checks: !s.no_fk_checks,
+            by_copy,
             phase: Phase::Copy,
             at: prefix(old.id, 0),
             child: String::new(),
@@ -966,7 +982,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut v = old.id.to_be_bytes().to_vec();
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
-    Ok((batch, Outcome::default()))
+    Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
 }
 
 fn referrer_error(name: &str, child: &str, e: String) -> String {
@@ -1137,6 +1153,8 @@ struct Copying {
     now: String,
     rng: u64,
     fk_checks: bool,
+    /// The answer counts the rows (bycopy.rs).
+    by_copy: bool,
     phase: Phase,
     /// The next key to read.
     at: Vec<u8>,
@@ -1156,7 +1174,7 @@ impl Copying {
     const VERSION: u8 = 1;
 
     fn encode(&self) -> Vec<u8> {
-        let mut o = vec![Self::VERSION, self.phase as u8, self.fk_checks as u8];
+        let mut o = vec![Self::VERSION, self.phase as u8, self.fk_checks as u8 | (self.by_copy as u8) << 1];
         o.extend_from_slice(&self.old_id.to_be_bytes());
         o.extend_from_slice(&self.new_id.to_be_bytes());
         o.extend_from_slice(&self.rng.to_be_bytes());
@@ -1189,7 +1207,7 @@ impl Copying {
             2 => Phase::Referrers,
             _ => return None,
         };
-        let fk_checks = head[2] != 0;
+        let (fk_checks, by_copy) = (head[2] & 1 != 0, head[2] & 2 != 0);
         let u32_ = |x: &[u8]| u32::from_be_bytes(x.try_into().unwrap());
         let u64_ = |x: &[u8]| u64::from_be_bytes(x.try_into().unwrap());
         let old_id = u32_(take(4)?);
@@ -1221,13 +1239,14 @@ impl Copying {
             from,
             phase,
             fk_checks,
+            by_copy,
         })
     }
 }
 
 #[cfg(test)]
 pub(crate) fn tests_round_trip() {
-    let c = Copying { name: "app.t".into(), old_id: 7, new_id: 9, sql: "CREATE TABLE t (id INT PRIMARY KEY)".into(), from: vec![Some(0), None, Some(3)], now: "2026-12-27 00:00:00.000000".into(), rng: 42, fk_checks: true, phase: Phase::Referrers, at: vec![0, 0, 0, 9, 0, 0, 1, 0], child: "app.k".into(), rows: 12 };
+    let c = Copying { name: "app.t".into(), old_id: 7, new_id: 9, sql: "CREATE TABLE t (id INT PRIMARY KEY)".into(), from: vec![Some(0), None, Some(3)], now: "2026-12-27 00:00:00.000000".into(), rng: 42, fk_checks: true, by_copy: true, phase: Phase::Referrers, at: vec![0, 0, 0, 9, 0, 0, 1, 0], child: "app.k".into(), rows: 12 };
     assert_eq!(Copying::decode(&c.encode()), Some(c.clone()));
     let b = c.encode();
     for n in 0..b.len() {
@@ -1241,21 +1260,27 @@ pub enum Step {
     /// A chunk: rows copied or checked so far.
     Chunk { batch: Batch, table: String, rows: u64 },
     /// The swap: the ALTER is done.
-    Done { batch: Batch, table: String },
+    Done { batch: Batch, table: String, rows: u64 },
     /// The ALTER failed: the batch drops its copy; `error` is its answer.
     Failed { batch: Batch, table: String, error: String },
 }
 
 impl Step {
     /// As a statement's outcome: `affected` is 1 while there is more to do;
-    /// the note of the last step is `ended`'s to read.
+    /// the note of the last step is `ended`'s to read, and `matched` the rows
+    /// its answer counts.
     pub fn outcome(self) -> (Batch, Outcome) {
         match self {
             Step::Chunk { batch, .. } => (batch, Outcome { affected: 1, ..Outcome::default() }),
-            Step::Done { batch, table } => (batch, Outcome { affected: 1, note: Some(format!("{}\0", table)), ..Outcome::default() }),
+            Step::Done { batch, table, rows } => (batch, Outcome { affected: 1, matched: rows, note: Some(format!("{}\0", table)), ..Outcome::default() }),
             Step::Failed { batch, table, error } => (batch, Outcome { affected: 1, note: Some(format!("{}\0{}", table, error)), ..Outcome::default() }),
         }
     }
+}
+
+/// The answer of an ALTER that counts so many rows.
+pub fn altered(rows: u64) -> Outcome {
+    Outcome { affected: rows, note: Some(crate::bycopy::records(rows)), ..Outcome::default() }
 }
 
 /// Of a step's note: the table whose ALTER it ended, and why it failed.
@@ -1356,7 +1381,6 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 for (_, v) in &page {
                     let vals = row_decode(v, new.columns.len())?;
                     crate::fk::check_child(&cat2, &new, &vals, None, rd, &batch)?;
-                    c.rows += 1;
                 }
                 match page.last() {
                     Some((k, _)) if more => c.at = [k.as_slice(), &[0]].concat(),
@@ -1399,7 +1423,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         return Some(fail(c.name.clone(), c.new_id, e));
     }
     if batch.changes.contains_key(&catalog_table_key(&c.name)) {
-        return Some(Step::Done { batch, table: c.name });
+        return Some(Step::Done { batch, table: c.name, rows: if c.by_copy { c.rows } else { 0 } });
     }
     batch.put(key, c.encode());
     Some(Step::Chunk { batch, table: c.name.clone(), rows: c.rows })
@@ -1467,11 +1491,24 @@ pub(crate) fn decimal_args<N: TryInto<u64> + Copy>(args: &[N], of: &str) -> Resu
     Ok(())
 }
 
+/// The primary key, or the first unique one without NULLs in its place, may
+/// not be INVISIBLE.
+fn hidden_key(ct: &CreateTable) -> Result<(), String> {
+    let primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary);
+    if primary.is_none() && ct.columns.iter().any(|c| c.inline_primary) {
+        return Ok(());
+    }
+    let whole = |p: &IndexPart| p.prefix.is_none() && p.column.as_ref().is_some_and(|n| ct.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n) && c.null == Some(false)));
+    let key = primary.or_else(|| ct.indexes.iter().find(|i| i.kind == IndexKind::Unique && i.parts.iter().all(whole)));
+    if key.is_some_and(|i| i.invisible) { Err("A primary key index cannot be invisible".into()) } else { Ok(()) }
+}
+
 /// Every character set and collation a CREATE TABLE names must be MySQL's.
 pub(crate) fn charsets(ct: &CreateTable) -> Result<(), String> {
     ct.columns.iter().filter(|c| c.ty.base == crate::ast::Base::Decimal).try_for_each(|c| decimal_args(&c.ty.args, &c.name))?;
     let one = |keys: [&str; 2]| keys.iter().find_map(|k| ct.option(k));
     crate::value::charset_pair(one(["DEFAULT CHARSET", "CHARSET"]), one(["COLLATE", "DEFAULT COLLATE"]))?;
+    hidden_key(ct)?;
     // ("_bin": BINARY on a column, of whatever set it has.)
     ct.columns.iter().try_for_each(|c| crate::value::charset_pair(c.charset.as_deref(), c.collate.as_deref().filter(|c| *c != "_bin")))
 }

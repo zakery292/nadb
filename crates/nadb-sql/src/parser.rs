@@ -1231,7 +1231,11 @@ impl<'a> Parser<'a> {
         let keep = if self.eat_kw("LIKE") {
             Keep::Like(self.string()?)
         } else if self.eat_kw("WHERE") {
-            Keep::Where(self.expr()?)
+            let three = self.three;
+            let e = self.expr()?;
+            // (The names here are of the answer: query.rs looks at them.)
+            self.three = three;
+            Keep::Where(e)
         } else {
             return Ok(show);
         };
@@ -1897,7 +1901,16 @@ impl<'a> Parser<'a> {
                 let enforced = !self.eat_kw("NOT");
                 self.expect_kw("ENFORCED")?;
                 AlterAction::Enforce { check, name, enforced }
-            } else if self.is_kw("ALTER") && !self.is_kw_at(1, "INDEX") && !self.is_kw_at(1, "CHECK") && !self.is_kw_at(1, "CONSTRAINT") {
+            } else if self.is_kw("ALTER") && self.is_kw_at(1, "INDEX") {
+                self.bump();
+                self.bump();
+                let name = self.ident()?;
+                let visible = self.eat_kw("VISIBLE");
+                if !visible {
+                    self.expect_kw("INVISIBLE")?;
+                }
+                AlterAction::ShowIndex { name, visible }
+            } else if self.is_kw("ALTER") && !self.is_kw_at(1, "CHECK") && !self.is_kw_at(1, "CONSTRAINT") {
                 self.bump();
                 self.eat_kw("COLUMN");
                 let column = self.ident()?;
@@ -1935,7 +1948,11 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("ALGORITHM") {
                 self.eat_sym("=");
                 let w = self.ident()?;
-                AlterAction::Hint((!["DEFAULT", "INSTANT", "INPLACE", "COPY"].iter().any(|k| w.eq_ignore_ascii_case(k))).then(|| format!("Unknown ALGORITHM '{}'", w)))
+                if w.eq_ignore_ascii_case("COPY") {
+                    AlterAction::ByCopy
+                } else {
+                    AlterAction::Hint((!["DEFAULT", "INSTANT", "INPLACE"].iter().any(|k| w.eq_ignore_ascii_case(k))).then(|| format!("Unknown ALGORITHM '{}'", w)))
+                }
             } else if self.eat_kw("LOCK") {
                 self.eat_sym("=");
                 let w = self.ident()?;
@@ -2016,7 +2033,7 @@ impl<'a> Parser<'a> {
         }
         (0..2 + kind.is_some() as usize).for_each(|_| { self.bump(); });
         let index = self.ident()?;
-        let mut using = String::new();
+        let (mut using, mut copy) = (String::new(), false);
         if !drop && self.eat_kw("USING") {
             using = format!(" USING {}", self.ident()?);
         }
@@ -2027,9 +2044,10 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             // ALGORITHM and LOCK say how, not what.
             if self.is_kw("ALGORITHM") || self.is_kw("LOCK") {
+                let how = self.is_kw("ALGORITHM");
                 self.bump();
                 self.eat_sym("=");
-                self.ident()?;
+                copy |= self.ident()?.eq_ignore_ascii_case("COPY") && how;
                 continue;
             }
             self.bump();
@@ -2052,7 +2070,7 @@ impl<'a> Parser<'a> {
             }
             AlterAction::Add(Box::new(def))
         };
-        Ok(Some(AlterTable { name, index_stmt: true, actions: vec![action] }))
+        Ok(Some(AlterTable { name, index_stmt: true, actions: if copy { vec![action, AlterAction::ByCopy] } else { vec![action] } }))
     }
 
     fn place(&mut self) -> R<Place> {
@@ -3026,6 +3044,17 @@ impl<'a> Parser<'a> {
                         let ty = match crate::dates::literal_type(&u, &t) { Ok(ty) => ty, Err(e) => return self.err(&e) };
                         return Ok(Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(t))), ty });
                     }
+                    // (Of a column only, by the grammar.)
+                    "DEFAULT" if matches!(self.peek_at(1), Tok::Sym("(")) => {
+                        self.bump();
+                        self.bump();
+                        if !matches!(self.peek(), Tok::Word(_) | Tok::Quoted(_)) {
+                            return self.err("expected a column");
+                        }
+                        let c = self.column_ref()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func("default".into(), vec![c]));
+                    }
                     "CAST" | "CONVERT" if matches!(self.peek_at(1), Tok::Sym("(")) => {
                         self.bump();
                         self.bump();
@@ -3113,6 +3142,9 @@ impl<'a> Parser<'a> {
                         }
                         args.push(Expr::Lit(Lit::Str(what)));
                         self.expect_sym(",")?;
+                    }
+                    if crate::query::about::of_text(&name) && self.introduced() {
+                        return self.err(&format!("{}() of a text with its character set is not supported yet", name.to_uppercase()));
                     }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
@@ -3311,6 +3343,18 @@ impl<'a> Parser<'a> {
     }
 
     /// The type in CAST(... AS type), as written, up to the closing bracket.
+    /// Is there a _latin1'text' or N'text' before the next bracket closes?
+    fn introduced(&self) -> bool {
+        let mut n = 0;
+        while !matches!(self.peek_at(n), Tok::Sym(")") | Tok::End) {
+            if matches!((self.peek_at(n), self.peek_at(n + 1)), (Tok::Word(w), Tok::Str(_)) if (w.starts_with('_') || w.eq_ignore_ascii_case("n")) && !w.eq_ignore_ascii_case("_utf8mb4")) {
+                return true;
+            }
+            n += 1;
+        }
+        false
+    }
+
     fn cast_type(&mut self) -> R<String> {
         let start = self.pos();
         let mut depth = 0;

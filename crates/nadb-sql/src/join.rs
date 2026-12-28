@@ -199,7 +199,7 @@ impl Fast {
             return None;
         }
         let mut best: Option<Fast> = None;
-        for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
+        for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
             let mut got = Vec::new();
             let (mut spaces, mut down) = (false, false);
             for p in parts {
@@ -495,7 +495,7 @@ fn pk_order(sources: &Sources, step: &Step, j: usize, ctx: &mut Ctx) -> bool {
         }
     }
     let led = |parts: &[Part]| parts.first().is_some_and(|p| joined[p.col]);
-    !led(&t.pk) && t.indexes.iter().enumerate().filter(|(_, ix)| led(&ix.parts)).all(|(i, ix)| step.fast.as_ref().is_some_and(|f| f.index == Some(i) && f.parts.len() == ix.parts.len() && !ix.unique))
+    !led(&t.pk) && t.seen().filter(|(_, ix)| led(&ix.parts)).all(|(i, ix)| step.fast.as_ref().is_some_and(|f| f.index == Some(i) && f.parts.len() == ix.parts.len() && !ix.unique))
 }
 
 /// How the first table is read, if not as its conditions say.

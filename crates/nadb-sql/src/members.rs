@@ -538,7 +538,7 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         // times as long as without the index, P254.)
         let t = &inner[mine.1 .0].def;
         let led = |parts: &[crate::catalog::Part]| parts.first().is_some_and(|p| p.col == mine.1 .1);
-        by_key |= led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts));
+        by_key |= led(&t.pk) || t.seen().any(|(_, i)| led(&i.parts));
         // Of one type and collation, so that equal is equal by the key.
         let (kind, theirs) = (&inner[mine.1 .0].def.columns[mine.1 .1].kind, mode_of(q.as_deref(), name).1?);
         modes.push(match (kind, &theirs) {

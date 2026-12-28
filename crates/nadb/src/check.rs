@@ -675,7 +675,8 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
             let v = toks[e + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
             match v.as_str() {
                 "MEMORY" | "HEAP" => Some(("ENGINE=MEMORY is not kept: this is an ordinary table, on disk, and its rows are still there after a restart.", "Empty it at start if the application counts on that.")),
-                "INNODB" | "MYISAM" | "ARIA" => None, // (MyISAM: it gains transactions.)
+                "INNODB" | "ARIA" => None,
+                "MYISAM" => Some(("ENGINE=MyISAM is not kept: a ROLLBACK takes back the rows written to this table too, which MyISAM keeps.", "COMMIT what has to stay.")),
                 _ => Some(("The ENGINE is not kept: this is an ordinary table of nadb.", "")),
             }
         }
@@ -685,6 +686,10 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
             let v = toks[i + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
             (!matches!(v.as_str(), "UTF8MB4" | "UTF8MB4_0900_AI_CI" | "DEFAULT")).then_some(("The character set and collation of a database are not kept: a table that names none gets utf8mb4_0900_ai_ci.", "Write them on each table (mysqldump does)."))
         }
+        "SHOW" if at("CREATE").is_some() && at("TABLE").is_some() => Some(("SHOW CREATE TABLE gives the text of a CHECK, of a DEFAULT and of a generated column as it was written: MySQL writes it its own way.", "Compare what they mean, not the text.")),
+        "SHOW" if at("INDEX").or(at("INDEXES")).or(at("KEYS")).is_some() => Some(("SHOW INDEX gives no Cardinality (NULL): nadb keeps no such numbers.", "COUNT(DISTINCT column) says it.")),
+        "SHOW" if at("OPEN").is_some() && at("TABLES").is_some() => Some(("SHOW OPEN TABLES gives no row: nadb has no table cache.", "")),
+        "OPTIMIZE TABLE" | "OPTIMIZE" => Some(("OPTIMIZE TABLE does nothing, and its answer says so in another note than MySQL's: nadb gives space back by itself.", "Leave it out.")),
         "SHOW" if at("STATUS").is_some() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /status.")),
         // (A dump locks each table around its rows: nothing is lost there.)
         "LOCK" if !dump => Some(("LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK().")),
@@ -704,7 +709,8 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 }
                 let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
                 // What is done, or changes no answer.
-                const DONE: [&str; 41] = [
+                const DONE: [&str; 45] = [
+                    "lc_time_names", "default_week_format", "div_precision_increment", "cte_max_recursion_depth",
                     "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit", "max_execution_time",
                     "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
                     "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",

@@ -283,6 +283,8 @@ pub enum AlterAction {
     Enforce { check: bool, name: String, enforced: bool },
     RenameColumn { from: String, to: String },
     RenameIndex { from: String, to: String },
+    /// ALTER INDEX name VISIBLE | INVISIBLE.
+    ShowIndex { name: String, visible: bool },
     /// ALTER [COLUMN] c SET DEFAULT v (the value's text) / DROP DEFAULT (None).
     Default { column: String, value: Option<String> },
     /// RENAME [TO | AS] name: only alone in its statement.
@@ -293,6 +295,8 @@ pub enum AlterAction {
     /// way (one entry, or chunks), so nothing to do. Some: a value MySQL
     /// does not know (1800, 1801), refused when the statement runs.
     Hint(Option<String>),
+    /// ALGORITHM=COPY: the same, but the answer counts the rows.
+    ByCopy,
     /// A table option: ENGINE, COMMENT, AUTO_INCREMENT, [DEFAULT] CHARSET
     /// ("DEFAULT CHARSET") or COLLATE ("COLLATE"), ROW_FORMAT, ...
     TableOption(String, OptVal),

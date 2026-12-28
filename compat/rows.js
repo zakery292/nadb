@@ -112,6 +112,14 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   is('mapping by a service', await err(p.query('SHOW TOKEN MAPPINGS')), 1227);
   is('explain', JSON.stringify((await c.query(`${hint(ann)}EXPLAIN SELECT * FROM t`))[0]).includes('Using row policy'), true);
 
+  // --- what is asked of a column, not of a row: one answer a row that is seen
+  for (const [e, v] of [['DEFAULT(n)', null], ['COLLATION(owner)', 'utf8mb4_bin'], ["CHARSET(CONCAT(owner, 'x'))", 'utf8mb4'], ['COERCIBILITY(id)', 5]]) {
+    is(`${e} with ann`, await col(c, `${hint(ann)}SELECT ${e} FROM t`), [v, v]);
+    is(`${e} without`, [await col(p, `SELECT ${e} FROM t`), await err(c.query(`SELECT ${e} FROM t`))], [[], 1227]);
+  }
+  is('DEFAULT() in WHERE', await col(c, `${hint(ann)}SELECT id FROM t WHERE DEFAULT(n) IS NULL ORDER BY id`), [1, 3]);
+  is('SHOW INDEX WHERE', (await p.query("SHOW INDEX FROM t WHERE Key_name = 'ko'"))[0].map((r) => [r.Column_name, r.Cardinality]), [['owner', null]]);
+
   // --- temporary tables: under no policy, and opening nothing
   {
     const x = await open('w_rs_plain', 'p'), y = await open('w_rs_svc', 'p'), T = `${hint(ann)}`;

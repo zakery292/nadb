@@ -287,6 +287,20 @@ c> SELECT * FROM information_schema.COLUMN_PRIVILEGES ORDER BY TABLE_NAME, COLUM
 c> SELECT * FROM information_schema.TABLE_PRIVILEGES
 c> SELECT * FROM information_schema.SCHEMA_PRIVILEGES
 c> SELECT * FROM information_schema.USER_PRIVILEGES
+# What a condition of SHOW and a question about a column may tell
+c> SHOW TABLES WHERE `Tables_in_w_rows` <> 't'
+c> SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'
+c> SHOW DATABASES WHERE `Database` = 'mysql'
+c> SHOW COLUMNS FROM t WHERE Field <> 'a'
+c> SHOW COLUMNS FROM t WHERE COLUMNS.Field = 'd'
+c> SHOW COLUMNS FROM z WHERE Field = 'id'
+c> SHOW INDEX FROM z WHERE Key_name = 'PRIMARY'
+c> SELECT DEFAULT(d) FROM t
+c> SELECT COLLATION(c) FROM t
+c> SELECT CHARSET(a) FROM t LIMIT 1
+c> SELECT COERCIBILITY(id) FROM z
+c> SELECT RESERVED, COUNT(*) > 100 FROM information_schema.KEYWORDS GROUP BY RESERVED ORDER BY RESERVED
+c> SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password'
 c> SELECT CURRENT_ROLE(), CURRENT_USER()
 c> TRUNCATE t
 c> ALTER TABLE t ADD e INT

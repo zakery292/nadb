@@ -40,6 +40,8 @@ mod lateral;
 mod moments;
 #[path = "years.rs"]
 mod years;
+#[path = "about.rs"]
+pub(crate) mod about;
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]
@@ -493,7 +495,7 @@ fn shared_columns(list: &mut [Source]) -> Result<(), String> {
 
 /// Does an index of the table go by this name, or by one that begins so?
 fn hinted(t: &TableRef, def: &TableDef) -> Result<(), String> {
-    let names: Vec<&str> = def.indexes.iter().map(|i| i.name.as_str()).chain((!def.pk.is_empty() && !def.hidden_key()).then_some("PRIMARY")).collect();
+    let names: Vec<&str> = def.seen().map(|(_, i)| i.name.as_str()).chain((!def.pk.is_empty() && !def.hidden_key()).then_some("PRIMARY")).collect();
     for h in &t.hints {
         let begins = names.iter().filter(|n| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h))).count();
         if begins != 1 && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
@@ -1145,6 +1147,10 @@ fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
 
 pub(crate) fn with_session(e: &Expr, s: &Session) -> Expr {
     map_funcs(e, &|n, args| {
+        // (COLLATION(USER()) is asked of the function.)
+        if about::of_text(n) {
+            return Some(Expr::Func(n.into(), args.to_vec()));
+        }
         session_value(n, args, s).map(|v| match v {
             // (So that its type is still known.)
             Value::UInt(_) if n != "found_rows" => Expr::Cast { e: Box::new(value_lit(&v)), ty: "unsigned".into() },
@@ -1243,7 +1249,6 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
         "max_execution_time" => Some(Value::UInt(0)),
         "block_encryption_mode" => t(crate::aes::MODES[0]),
-        "div_precision_increment" => u(4),
         "port" => u(3306),
         "hostname" => t("nadb"),
         "server_id" => u(1),
@@ -1289,6 +1294,7 @@ pub fn expr_text(e: &Expr) -> String {
 /// The date type of a computed value, None for any other: a client turns
 /// a DATETIME into its own dates, and must not get a text for one.
 pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    let e = about::column(e);
     let of = |e: &Expr| date_kind(e, sources);
     let digits = |e: Option<&Expr>| match e {
         Some(Expr::Lit(Lit::Num(n))) => n.parse().unwrap_or(0u8).min(6),
@@ -1409,6 +1415,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
 /// The type of a computed column where its values do not tell: dates, and
 /// what CAST names.
 fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    let e = about::column(e);
     if is_json(e, sources) {
         return Some(Kind::Json);
     }
@@ -1440,6 +1447,7 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
 
 /// The size of an integer that is unsigned.
 fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
+    let e = about::column(e);
     let all = |es: &[&Expr]| es.iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| unsigned_bits(e, sources)).collect::<Option<Vec<_>>>()?.into_iter().max();
     match e {
         Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
@@ -1471,6 +1479,7 @@ fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
 /// digits a decimal has does not depend on the values. None for what is not
 /// known to be a number.
 pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
+    let e = about::column(e);
     const INT: Kind = Kind::Int { bits: 64, unsigned: false };
     const FLOAT: Kind = Kind::Float { single: false, unsigned: false };
     let of = |e: &Expr| num_kind(e, sources);
@@ -1562,7 +1571,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }
             let (x, y) = (scale(&a), scale(&b));
             match o.as_str() {
-                "/" => Some(dec(x + 4)),
+                "/" => Some(dec(x + crate::rare::div())),
                 _ if a == INT && b == INT => Some(INT),
                 "*" => Some(dec(x + y)),
                 _ => Some(dec(x.max(y))),
@@ -1576,7 +1585,7 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("count", _) => Some(INT),
             ("sum" | "avg", a) => Some(match part(a.last()?)? {
                 k if k == FLOAT => FLOAT,
-                k => dec(scale(&k) + if n == "avg" { 4 } else { 0 }),
+                k => dec(scale(&k) + if n == "avg" { crate::rare::div() } else { 0 }),
             }),
             ("min" | "max" | "any_value", a) => of(a.last()?),
             ("abs", [x]) => of_arg(x),
@@ -1630,6 +1639,7 @@ fn or_text(e: &Expr, sources: &Sources) -> bool {
 
 /// Is it certainly a text (or a date, which is shown as one)?
 pub(crate) fn is_text(e: &Expr, sources: &Sources) -> bool {
+    let e = about::column(e);
     match e {
         Expr::Lit(Lit::Str(_)) => true,
         Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { .. } | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. })),
@@ -1665,6 +1675,7 @@ pub(crate) fn fit_scale(v: &mut Value, k: &Kind, e: &Expr) {
 
 /// Is the value JSON (MySQL's type of it)?
 pub(crate) fn is_json(e: &Expr, sources: &Sources) -> bool {
+    let e = about::column(e);
     let of = |e: &Expr| is_json(e, sources);
     // All of them, NULLs aside.
     let all = |es: &[&Expr]| es.iter().any(|e| of(e)) && es.iter().all(|e| of(e) || matches!(e, Expr::Lit(Lit::Null)));
@@ -1715,7 +1726,7 @@ fn members_of(e: &Expr, sources: &Sources) -> Option<crate::value::Members> {
             return Some(crate::value::Members { set, names: a.iter().skip(2).filter_map(|x| if let Expr::Lit(Lit::Str(m)) = x { Some(m.clone()) } else { None }).collect() });
         }
     }
-    let Expr::Col(q, n) = e else { return None };
+    let Expr::Col(q, n) = about::column(e) else { return None };
     match &sources[locate(sources, q.as_deref(), n)?.0].def.columns[locate(sources, q.as_deref(), n)?.1].kind {
         Kind::Text { members, .. } => members.clone(),
         _ => None,
@@ -2616,7 +2627,7 @@ fn orders(kind: &Kind) -> bool {
 /// backwards if true.
 fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usize, bool)], filtered: bool, usual: Option<&Plan>, rd: &dyn Reader) -> Option<(Plan, bool)> {
     let mut best: Option<(Plan, bool)> = None;
-    'keys: for which in std::iter::once(None).chain((0..t.indexes.len()).map(Some)) {
+    'keys: for which in std::iter::once(None).chain(t.seen().map(|(i, _)| Some(i))) {
         let (mut pre, mut parts) = match which {
             None => (prefix(t.id, 0), t.pk.clone()),
             Some(i) => (prefix(t.id, t.indexes[i].id), t.indexes[i].parts.clone()),
@@ -2756,7 +2767,7 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
     }
     // Candidate keys: primary key (None), then each index.
     let mut best: Option<(usize, bool, bool, Plan)> = None; // (eq parts, range, unique full, plan)
-    let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
+    let keys: Vec<(Option<usize>, &[Part], bool)> = std::iter::once((None, t.pk.as_slice(), true)).chain(t.seen().map(|(i, ix)| (Some(i), ix.parts.as_slice(), ix.unique))).collect();
     'keys: for (which, parts, unique) in keys {
         let base = match which {
             None => prefix(t.id, 0),
@@ -3512,7 +3523,7 @@ impl<'a> Grouping<'a> {
         let indexed = match (&cells, sources.first()) {
             (Some(c), Some(src)) if sources.len() == 1 && !c.is_empty() => {
                 let want: std::collections::HashSet<usize> = c.iter().map(|(_, col)| *col).collect();
-                std::iter::once(&src.def.pk).chain(src.def.indexes.iter().map(|ix| &ix.parts)).any(|parts| parts.len() >= want.len() && parts[..want.len()].iter().all(|p| want.contains(&p.col) && p.prefix.is_none()))
+                std::iter::once(&src.def.pk).chain(src.def.seen().map(|(_, ix)| &ix.parts)).any(|parts| parts.len() >= want.len() && parts[..want.len()].iter().all(|p| want.contains(&p.col) && p.prefix.is_none()))
             }
             _ => false,
         };
@@ -3660,7 +3671,7 @@ fn distinct_as_groups(sel: &Select, sources: &Sources) -> Option<Select> {
     one.sort_unstable();
     one.dedup();
     let starts = |parts: &[Part]| parts.len() > one.len() && one.iter().all(|c| parts[..one.len()].iter().any(|p| p.col == *c && heads_key(t, p)));
-    if !starts(&t.pk) && !t.indexes.iter().any(|ix| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
+    if !starts(&t.pk) && !t.seen().any(|(_, ix)| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
         return None;
     }
     let group_by = one.iter().map(|&c| Expr::Col(Some(src.binding.clone()), t.columns[c].name.clone())).collect();
@@ -3756,7 +3767,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some(plan) => (Some(plan.index), plan.ranges),
         None => (None, Vec::new()),
     };
-    let mut keys = std::iter::once((None, &t.pk)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts)));
+    let mut keys = std::iter::once((None, &t.pk)).chain(t.seen().map(|(i, ix)| (Some(i), &ix.parts)));
     let (index, parts) = keys.find(|(i, parts)| which.is_none_or(|w| w == *i) && fits(parts))?;
     let index = index.map(|i| &t.indexes[i]);
     let id = index.map_or(0, |ix| ix.id);
@@ -4648,6 +4659,7 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sourc
 /// arithmetic of values that cannot, COUNT, NOW() and the like cannot; a
 /// division can (by zero), and so can any function not known here.
 pub(crate) fn maybe_null(e: &Expr, sources: &Sources) -> bool {
+    let e = about::column(e);
     let on = |x: &Expr| maybe_null(x, sources);
     match e {
         Expr::Lit(Lit::Null) => true,
@@ -4777,6 +4789,7 @@ pub fn select_limited(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     ctx.more.session(s);
+    let _digits = crate::rare::Digits::of(s);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
     let top = CTES.with(|c| c.borrow().0 == 1);
@@ -5391,10 +5404,6 @@ fn recursive_self(sel: &Select) -> Option<String> {
     std::iter::once(sel).chain(sel.union.iter().map(|(_, m)| m)).find_map(own)
 }
 
-/// How many rounds a recursive WITH query may take (MySQL's
-/// cte_max_recursion_depth, at its default).
-const CTE_MAX_DEPTH: usize = 1000;
-
 /// The width MySQL gives a text made of constants, CASTs and the text
 /// functions over them (CONCAT adds, REPEAT multiplies, LPAD is its length,
 /// UPPER keeps its argument's); None when it is not known here (a column).
@@ -5499,7 +5508,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     let mut round = 0;
     while last < rows.len() {
         round += 1;
-        if round > CTE_MAX_DEPTH {
+        if round > s.rare.depth.unwrap_or(1000) {
             return Err(format!("Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value.", round));
         }
         let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
@@ -5793,7 +5802,7 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             if let SelItem::Expr(e, name) = it {
                 // (Headed by what is written, not by its value.)
                 name.get_or_insert_with(|| expr_text(e));
-                *e = map_cols(e, &mut |_, n| crate::session::variable(n, s).map(|v| match v {
+                *e = map_cols(&about::of_settings(e, s), &mut |_, n| crate::session::variable(n, s).map(|v| match v {
                     v @ Value::UInt(_) => Expr::Cast { e: Box::new(value_lit(&v)), ty: "unsigned".into() },
                     v => value_lit(&v),
                 }));
@@ -5848,6 +5857,15 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     if sel.from.is_some() {
         ctx.modes = modes_for(&sources);
     }
+    about::ons(&mut sources, cat, ctx, s)?;
+    let plain;
+    let sel = match about::select(sel, &sources, cat, ctx, s)? {
+        Some(x) => {
+            plain = x;
+            &plain
+        }
+        None => sel,
+    };
     // An aggregate in a subquery of the select list, HAVING or ORDER BY
     // that names only this query's columns is this query's (MySQL: SELECT
     // (SELECT SUM(c.g) FROM d LIMIT 1) FROM c is one row, the sum of c.g).
@@ -7059,7 +7077,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = with_session(f, s);
+        let f = about::answered(&with_session(f, s), &sources, cat, ctx, s)?;
         check_names(&f, &sources, "where clause")?;
         conjuncts(&typed(&moments::condition(&f, &sources, cat, s), &sources, true)?, &mut conds);
     }
@@ -7156,7 +7174,8 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
             own.list[0].binding = binding(&u.table).to_ascii_lowercase();
             check_names(e, &own, "field list")?;
         }
-        targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)?));
+        let e = &about::answered(&with_session(e, s), &one_source(&t), cat, ctx, s)?;
+        targets.push((i, for_table(&into_kind(e, &t.columns[i].kind, &one_source(&t)), &t)?));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
     for (n, (old_pk, old)) in rows.into_iter().enumerate() {
@@ -7190,7 +7209,12 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 /// The value `SET column = e` gives.
 fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
-        Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
+        Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => {
+            if !at.ignore {
+                crate::exec::omitted_required(&t.columns[ci])?;
+            }
+            default_value(&t.columns[ci], ctx)?
+        }
         // (A TIMESTAMP set to itself stays the moment it is.)
         Expr::Col(q, n) if t.columns[ci].stamp && crate::zone::named() && t.column(n) == Some(ci) && crate::zone::is_second(q.as_deref(), n, look) => {
             return Ok(look(q.as_deref(), n).filter(crate::zone::is_later).or_else(|| look(q.as_deref(), &crate::zone::second_of(n))).unwrap_or(Value::Null));
@@ -7363,13 +7387,14 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
 fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<(Sources, Vec<Expr>), String> {
     let mut sources = resolve_sources(table, joins, cat, s)?;
     ctx.modes = modes_for(&sources);
+    about::ons(&mut sources, cat, ctx, s)?;
     typed_ons(&mut sources, cat, s)?;
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;
     }
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = typed(&moments::condition(&with_session(f, s), &sources, cat, s), &sources, true)?;
+        let f = typed(&moments::condition(&about::answered(&with_session(f, s), &sources, cat, ctx, s)?, &sources, cat, s), &sources, true)?;
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }
@@ -7422,7 +7447,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let t = &sources[si].def;
             let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
             settable(t, ci)?;
-            let e = into_kind(&with_session(e, s), &t.columns[ci].kind, &sources);
+            let e = into_kind(&about::answered(&with_session(e, s), &sources, w.cat, ctx, s)?, &t.columns[ci].kind, &sources);
             if !matches!(&e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
                 check_names(&e, &sources, "field list")?;
             }
@@ -7772,6 +7797,19 @@ fn like_match(pat: &Option<String>, name: &str) -> bool {
     eval(&e, &|_, _| None, &mut Ctx::default()).map(|v| truthy(&v)).unwrap_or(false)
 }
 
+/// The table that a SHOW ... WHERE names as the one it reads.
+fn answers(show: &Show) -> Option<&'static str> {
+    Some(match show {
+        Show::Databases => "SCHEMATA",
+        Show::Tables { .. } => "TABLES",
+        Show::Columns { .. } => "COLUMNS",
+        Show::Index(_) => "SHOW_STATISTICS",
+        Show::Variables { global: true, .. } => "global_variables",
+        Show::Variables { .. } => "session_variables",
+        _ => return None,
+    })
+}
+
 pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
     // (That it may ask was checked: access.rs. What is listed is what it may see.)
     let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
@@ -7861,7 +7899,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             let t = table_of(tr)?;
             let mut rows = Vec::new();
             let short = tr.name.clone();
-            let mut push = |name: &str, unique: bool, parts: &[Part]| {
+            let mut push = |name: &str, unique: bool, parts: &[Part], comment: Option<&str>, seen: bool| {
                 for (i, p) in parts.iter().enumerate() {
                     let c = &t.columns[p.col];
                     let fx = t.key_expr(p.col);
@@ -7878,18 +7916,18 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
                         text(if c.nullable { "YES" } else { "" }),
                         text("BTREE"),
                         text(""),
-                        text(""),
-                        text("YES"),
+                        text(comment.unwrap_or("")),
+                        text(if seen { "YES" } else { "NO" }),
                         fx.map(text).unwrap_or(Value::Null),
                     ]);
                 }
             };
             // (A hidden row id is no key to show.)
             if !t.hidden_key() {
-                push("PRIMARY", true, &t.pk);
+                push("PRIMARY", true, &t.pk, None, true);
             }
             for ix in &t.indexes {
-                push(&ix.name, ix.unique, &ix.parts);
+                push(&ix.name, ix.unique, &ix.parts, ix.comment.as_deref(), !ix.invisible);
             }
             // As MySQL: the primary key, the unique ones (those that hold no
             // NULL first), the others.
@@ -7922,6 +7960,17 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             // With no row, the condition is still looked at: an unknown column
             // is an error then too.
             let none = vec![Value::Null; names.len()];
+            if let Keep::Where(e) = keep {
+                let mut bad = None;
+                walk(e, &mut |x| if let Expr::Col(q, n) = x {
+                    // (MySQL doesn't look at the database.)
+                    let of = q.as_deref().map(|q| q.rsplit(upsert::OF_DB).next().unwrap_or(q));
+                    if !n.starts_with('@') && (!names.iter().any(|c| c.eq_ignore_ascii_case(n)) || of.is_some_and(|t| answers(show).is_some_and(|a| a != t))) {
+                        bad.get_or_insert_with(|| unknown_column(q.as_deref(), n, "where clause"));
+                    }
+                });
+                bad.map_or(Ok(()), Err)?;
+            }
             let test = |r: &[Value]| -> Result<bool, String> {
                 match keep {
                     Keep::Like(p) => Ok(r[0].to_text().is_some_and(|n| like_match(&Some(p.clone()), &n))),
@@ -10204,6 +10253,10 @@ mod tests {
             assert_eq!(show(q).unwrap(), want, "{}", q);
         }
         assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("Unknown column"));
+        assert_eq!(show("SHOW COLUMNS FROM u WHERE information_schema.COLUMNS.Field = 'nope'"), Ok(vec![]));
+        for (of, name) in [("COLUMNS", "x.Field"), ("COLUMNS", "information_schema.columns.Field"), ("INDEX", "STATISTICS.Key_name")] {
+            assert_eq!(show(&format!("SHOW {} FROM u WHERE {} = 1", of, name)), Err(format!("Unknown column '{}' in 'where clause'", name)));
+        }
         assert!(show("SHOW TABLES WHERE nope = 1").is_err());
         run(&db, "DROP INDEX u_name ON u").unwrap();
         assert_eq!(show("SHOW INDEX FROM u").unwrap().len(), 1);

@@ -114,6 +114,7 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
     }
     let into = cat.get(&crate::exec::qualify(s, &ins.table)).cloned();
     ctx.more.session(s);
+    let _digits = crate::rare::Digits::of(s);
     let _scope = CteScope::enter();
     policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         let runner = subquery_runner(cat, rd, s);
@@ -227,7 +228,7 @@ pub(crate) struct Upsert {
 }
 
 impl Upsert {
-    pub fn new(ins: &Insert, t: &Arc<TableDef>, targets: &[usize], side: &mut Side, cat: &Catalog, s: &Session) -> Result<Upsert, String> {
+    pub fn new(ins: &Insert, t: &Arc<TableDef>, targets: &[usize], side: &mut Side, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<Upsert, String> {
         let mut tables = vec![target(t)];
         if let Some((alias, cols)) = &ins.row_alias {
             let mut def = TableDef { indexes: Vec::new(), foreign_keys: Vec::new(), pk: Vec::new(), checks: Vec::new(), ..(**t).clone() };
@@ -302,7 +303,8 @@ impl Upsert {
             if let Some(x) = err {
                 return Err(x);
             }
-            let e = into_kind(&with_session(&mark_subqueries(&e, cat, s), s), &t.columns[ci].kind, &sources);
+            let e = super::about::answered(&with_session(&mark_subqueries(&e, cat, s), s), &sources, cat, ctx, s)?;
+            let e = into_kind(&e, &t.columns[ci].kind, &sources);
             out.push((ci, super::to_write(&e, &sources)?));
         }
         Ok(Upsert { t: t.clone(), scope, cols, row: ins.row_alias.as_ref().map(|_| targets.to_vec()), sets: out, modes })

@@ -27,6 +27,7 @@ pub struct Extra {
     pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// group_concat_max_len; 0: its default.
     pub concat_max: u64,
+    pub rare: crate::rare::Rare,
     /// When a SELECT must end (max_execution_time).
     pub due: Option<std::time::Instant>,
     /// sql_mode without ERROR_FOR_DIVISION_BY_ZERO: 1/0 is NULL and says
@@ -42,6 +43,8 @@ pub struct Extra {
 struct Kept {
     /// The generator of each RAND(constant) of the statement.
     seeded: HashMap<u64, Seeded>,
+    /// SET insert_id was used.
+    id_used: bool,
     /// What LAST_INSERT_ID(n) said last.
     last_id: Option<u64>,
     warned: crate::warn::Warned,
@@ -66,6 +69,10 @@ impl Extra {
     pub fn last_id(&self) -> Option<u64> {
         self.kept().last_id
     }
+    /// The id SET insert_id gives, once a statement; 0: none.
+    pub(crate) fn insert_id(&self) -> u64 {
+        if self.rare.insert_id == 0 || std::mem::replace(&mut self.kept().id_used, true) { 0 } else { self.rare.insert_id }
+    }
     /// An error once nobody waits for the answer any more.
     pub fn go_on(&self) -> Result<(), String> {
         if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -80,6 +87,7 @@ impl Extra {
     pub fn session(&mut self, s: &crate::exec::Session) {
         self.cipher = crate::session::cipher(s.modes);
         self.concat_max = s.concat_max;
+        self.rare = s.rare;
         self.quiet_division = s.modes & crate::session::DIVIDE_BY_ZERO != 0;
     }
     pub fn warn(&self, code: u16, text: impl Into<String>) {
@@ -185,9 +193,9 @@ const ANY: u8 = u8::MAX;
 const NATIVE: &[(&str, u8, u8)] = &[
     ("abs", 1, 1), ("acos", 1, 1), ("adddate", 2, 3), ("addtime", 2, 2), ("aes_decrypt", 2, 6), ("aes_encrypt", 2, 6), ("any_value", 1, 1), ("ascii", 1, 1), ("asin", 1, 1), ("atan", 1, 2), ("atan2", 1, 2), ("avg", 1, ANY),
     ("benchmark", 2, 2), ("bin", 1, 1), ("bin_to_uuid", 1, 2), ("bit_and", 1, 1), ("bit_count", 1, 1), ("bit_length", 1, 1), ("bit_or", 1, 1), ("bit_xor", 1, 1),
-    ("ceil", 1, 1), ("ceiling", 1, 1), ("char", 1, ANY), ("char_length", 1, 1), ("character_length", 1, 1), ("coalesce", 1, ANY), ("concat", 1, ANY), ("concat_ws", 2, ANY), ("connection_id", 0, 0), ("conv", 3, 3), ("convert_tz", 3, 3), ("cos", 1, 1), ("cot", 1, 1),
+    ("ceil", 1, 1), ("ceiling", 1, 1), ("char", 1, ANY), ("char_length", 1, 1), ("charset", 1, 1), ("coercibility", 1, 1), ("collation", 1, 1), ("character_length", 1, 1), ("coalesce", 1, ANY), ("concat", 1, ANY), ("concat_ws", 2, ANY), ("connection_id", 0, 0), ("conv", 3, 3), ("convert_tz", 3, 3), ("cos", 1, 1), ("cot", 1, 1),
     ("count", 1, ANY), ("crc32", 1, 1), ("cume_dist", 0, 0), ("curdate", 0, 0), ("current_date", 0, 0), ("current_role", 0, 0), ("current_time", 0, 1), ("current_timestamp", 0, 1), ("current_user", 0, 0), ("curtime", 0, 1),
-    ("database", 0, 0), ("date", 1, 1), ("date_add", 2, 3), ("date_format", 2, 2), ("date_sub", 2, 3), ("datediff", 2, 2), ("day", 1, 1), ("dayname", 1, 1), ("dayofmonth", 1, 1), ("dayofweek", 1, 1), ("dayofyear", 1, 1), ("degrees", 1, 1), ("dense_rank", 0, 0),
+    ("database", 0, 0), ("date", 1, 1), ("date_add", 2, 3), ("date_format", 2, 2), ("date_sub", 2, 3), ("datediff", 2, 2), ("day", 1, 1), ("default", 1, 2), ("dayname", 1, 1), ("dayofmonth", 1, 1), ("dayofweek", 1, 1), ("dayofyear", 1, 1), ("degrees", 1, 1), ("dense_rank", 0, 0),
     ("elt", 2, ANY), ("exp", 1, 1), ("export_set", 3, 5), ("extract", 1, 2), ("field", 2, ANY), ("find_in_set", 2, 2), ("first_value", 1, 1), ("floor", 1, 1), ("format", 2, 3), ("format_bytes", 1, 1), ("format_pico_time", 1, 1), ("found_rows", 0, 0),
     ("from_base64", 1, 1), ("from_days", 1, 1), ("from_unixtime", 1, 2), ("get_format", 2, 2), ("get_lock", 2, 2), ("greatest", 2, ANY), ("group_concat", 1, ANY), ("grouping", 1, ANY), ("hex", 1, 1), ("hour", 1, 1),
     ("if", 3, 3), ("ifnull", 2, 2), ("inet_aton", 1, 1), ("inet_ntoa", 1, 1), ("inet6_aton", 1, 1), ("inet6_ntoa", 1, 1), ("insert", 4, 4), ("instr", 2, 2), ("interval", 2, ANY), ("is_free_lock", 1, 1), ("is_ipv4", 1, 1), ("is_ipv4_compat", 1, 1),
@@ -219,8 +227,8 @@ const GRAMMAR: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "
 /// Functions MySQL has and nadb has not (all of ST_... and MBR... too).
 #[rustfmt::skip]
 const MISSING: &[&str] = &[
-    "asymmetric_decrypt", "asymmetric_derive", "asymmetric_encrypt", "asymmetric_sign", "asymmetric_verify", "can_access_column", "can_access_database", "can_access_table", "can_access_user", "can_access_view", "charset", "coercibility", "collation", "compress",
-    "create_asymmetric_priv_key", "create_asymmetric_pub_key", "create_dh_parameters", "create_digest", "default", "extractvalue", "geomcollection", "geometrycollection", "get_dd_column_privileges", "get_dd_create_options", "get_dd_index_sub_part_length",
+    "asymmetric_decrypt", "asymmetric_derive", "asymmetric_encrypt", "asymmetric_sign", "asymmetric_verify", "can_access_column", "can_access_database", "can_access_table", "can_access_user", "can_access_view", "compress",
+    "create_asymmetric_priv_key", "create_asymmetric_pub_key", "create_dh_parameters", "create_digest", "extractvalue", "geomcollection", "geometrycollection", "get_dd_column_privileges", "get_dd_create_options", "get_dd_index_sub_part_length",
     "gtid_subset", "gtid_subtract", "icu_version", "json_schema_valid", "json_schema_validation_report", "json_table", "linestring", "load_file", "master_pos_wait", "match", "multilinestring", "multipoint", "multipolygon", "point", "polygon",
     "ps_current_thread_id", "ps_thread_id", "roles_graphml", "source_pos_wait", "statement_digest", "statement_digest_text", "updatexml", "validate_password_strength", "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "weight_string",
 ];
