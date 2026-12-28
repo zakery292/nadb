@@ -274,6 +274,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
     // reply channel), oldest first; and their batches, kept until applied so
     // the next INSERT's duplicate checks see them (pipelining, doc 08 §4b).
+    // ALTERs being copied: the clients to answer, the step that is out, and
+    // whether there may be any (not known on becoming the Peacekeeper).
+    let mut altering: Vec<(String, crate::answer::Reply)> = Vec::new();
+    let mut stepping: Option<std::sync::mpsc::Receiver<crate::answer::Answer>> = None;
+    let (mut copying, mut next_step) = (true, Instant::now());
+    nadb_sql::alter::CHUNKED.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
     let mut overlay = Overlay::default();
     // The last entry a client was told of: a read sees at least that
@@ -742,7 +748,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             relook = false;
             let mut go: Vec<Waiting> = Vec::new();
             for w in std::mem::take(&mut waiting) {
-                if w.behind.iter().any(|b| txs.contains_key(b)) {
+                if w.altering || w.behind.iter().any(|b| txs.contains_key(b)) {
                     waiting.push(w);
                     continue;
                 }
@@ -777,6 +783,11 @@ pub fn serve(opts: ServeOpts) -> ! {
             overlay.clear();
             acked = u64::MAX;
             fail_deferred(&mut deferred);
+            // (The next Peacekeeper goes on with them.)
+            for (_, reply) in altering.drain(..) {
+                let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed while the table was altered; the ALTER goes on, look at the table before you run it again\"}".into());
+            }
+            (stepping, copying) = (None, true);
         } else if !store.backlogged() && !node.is_recovering() {
             if acked == u64::MAX {
                 acked = node.last_index();
@@ -796,6 +807,32 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let (reply, back) = crate::answer::channel();
                 sql_queue.push_back(("main".into(), String::new(), Stmt::Sweep, None, reply, SqlOpts { conn: u64::MAX, ..Default::default() }));
                 sweeping = Some(back);
+            }
+            // ALTERs that copy their tables go on, a piece at a time, beside
+            // the other writes (nadb_sql::alter; also those another
+            // Peacekeeper began). Writes to such a table wait.
+            if let Some(ans) = stepping.as_ref().map(|s| s.try_recv()) {
+                match ans {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    ans => {
+                        stepping = None;
+                        let ans = ans.ok().filter(|a| a.as_str().starts_with("{\"ok\":true"));
+                        let more = ans.as_ref().is_some_and(|a| crate::field(a.as_str(), "affected").is_some_and(|n| n != "0"));
+                        next_step = Instant::now() + Duration::from_millis(if more { 0 } else { 1_000 });
+                        if ans.is_some() && !more {
+                            copying = false;
+                        }
+                        if !more || ans.is_some_and(|a| crate::field(a.as_str(), "note").is_some()) {
+                            // One has ended.
+                            waiting.iter_mut().for_each(|w| w.altering = false);
+                            relook = true;
+                        }
+                    }
+                }
+            } else if copying && Instant::now() >= next_step && sql_queue.len() < 1024 {
+                let (reply, back) = crate::answer::channel();
+                sql_queue.push_back(("main".into(), String::new(), Stmt::AlterStep, None, reply, SqlOpts { conn: u64::MAX - 1, ..Default::default() }));
+                stepping = Some(back);
             }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {
@@ -1280,6 +1317,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                         want.read(&seen, locks_exclusive(&r.stmt));
                     }
                 }
+                // A table being copied takes no writes: a row written now would
+                // be missing in the copy. (Here for all of them, INSERT and
+                // the statements of transactions too.)
+                let step = match step {
+                    Ok(true) if copying && !matches!(r.stmt, Stmt::AlterStep) => nadb_sql::alter::refuse_while_copying(&r.batch, &rd).map(|_| true),
+                    s => s,
+                };
+                let held = matches!(&step, Err(e) if nadb_sql::alter::is_copying(e));
+                if held || matches!(r.stmt, Stmt::AlterStep) {
+                    want = Locks::default();
+                }
+                // As MySQL's metadata lock: an ALTER waits for the open
+                // transactions that wrote or locked rows of its table.
+                if let (Stmt::AlterTable(a), Ok(true)) = (&r.stmt, &step) {
+                    if let Some(t) = cat.get(&exec::qualify(&session, &a.name)) {
+                        want.add(&nadb_sql::catalog::prefix(t.id, 0), &nadb_sql::catalog::prefix(t.id + 1, 0), true);
+                    }
+                }
                 let nowait = matches!(&r.stmt, Stmt::Select(s) if nadb_sql::query::strongest_lock(s).is_some_and(|l| l.nowait));
                 match step {
                     // (Also what it failed for: the row it is a duplicate of
@@ -1296,8 +1351,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                             answer(&r.reply, format!("{{\"ok\":false,\"error\":\"busy\",\"detail\":\"{} statements are waiting for locks; try again\"}}", QUERIES_WAITING), &mut deferred);
                         } else {
                             let since = r.opts.waits_since.unwrap_or_else(Instant::now);
-                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want });
+                            waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: blockers(&txs, &want, r.tx), want, altering: false });
                         }
+                    }
+                    Err(e) if held && matches!(r.stmt, Stmt::Commit) => {
+                        answer(&r.reply, format!("{{\"ok\":false,\"error\":\"conflict\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
+                    }
+                    Err(_) if held && waiting.len() < QUERIES_WAITING => {
+                        let since = r.opts.waits_since.unwrap_or_else(Instant::now);
+                        waiting.push(Waiting { db: r.db, text: r.text, stmt: r.stmt, reply: r.reply, opts: SqlOpts { woken: false, tries: 0, waits_since: Some(since), ..r.opts }, behind: Vec::new(), want, altering: true });
                     }
                     Err(e) => {
                         answer(&r.reply, format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)), &mut deferred);
@@ -1353,7 +1415,25 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let req = next_req;
                             next_req += 1;
                             outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
-                            sql_inflight.push_back((req, outcome_json(&r.out, Some(node.last_index())), r.reply));
+                            let mut ok = outcome_json(&r.out, Some(node.last_index()));
+                            if r.out.note.as_deref() == Some(nadb_sql::alter::COPYING) {
+                                // The step that ends it answers the client.
+                                if let Some(table) = nadb_sql::alter::starts(&r.batch) {
+                                    altering.push((table, std::mem::replace(&mut r.reply, crate::answer::channel().0)));
+                                }
+                                // (An answer still on its way knows nothing of this one.)
+                                (stepping, copying, next_step) = (None, true, Instant::now());
+                            } else if let Some((table, error)) = r.out.note.as_deref().filter(|_| matches!(r.stmt, Stmt::AlterStep)).and_then(nadb_sql::alter::ended) {
+                                let text = match error {
+                                    None => outcome_json(&exec::Outcome::default(), Some(node.last_index())),
+                                    Some(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(e)),
+                                };
+                                if let Some(i) = altering.iter().position(|a| a.0 == table) {
+                                    deferred.push_back((req, altering.remove(i).1, text));
+                                }
+                                ok = "{\"ok\":true,\"affected\":1,\"note\":\"ended\"}".into();
+                            }
+                            sql_inflight.push_back((req, ok, r.reply));
                             overlay.push(node.last_index(), r.opts.conn, std::mem::take(&mut r.batch));
                             if !searching.is_empty() {
                                 overlay.since(node.last_index() - 1).for_each(|(i, keys)| recent.note(i, keys));
@@ -2201,7 +2281,9 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
-                    (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), SQL_WAIT)
+                    // (To copy a large table takes as long as it takes.)
+                    let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
+                    (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), wait)
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -2607,6 +2689,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) => i.select.is_some(),
         Stmt::CreateTable(c) => c.select.is_some(),
+        Stmt::AlterStep => true,
         _ => false,
     };
     looks && !nadb_sql::query::is_point_write(st, cat, session)
@@ -2739,6 +2822,8 @@ struct Waiting {
     want: Locks,
     /// The transactions in its way: it waits while one of them is open.
     behind: Vec<u64>,
+    /// An ALTER copies the table it writes: it waits until one has ended.
+    altering: bool,
 }
 
 fn locks_exclusive(st: &Stmt) -> bool {

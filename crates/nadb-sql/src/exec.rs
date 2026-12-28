@@ -146,7 +146,7 @@ pub struct Session {
     pub read_only: bool,
 }
 
-pub(crate) fn qualify(s: &Session, name: &str) -> String {
+pub fn qualify(s: &Session, name: &str) -> String {
     if name.contains('.') {
         name.to_string()
     } else {
@@ -244,8 +244,11 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         _ => run(rd, ctx),
     }?;
     // A table an ALTER is copying takes no write and no other DDL until it
-    // ends (the server holds them back; this is the last word).
-    crate::alter::refuse_while_copying(&done.0, rd)?;
+    // ends (the server holds them back; this is the last word). Its own
+    // steps are what writes there.
+    if !matches!(stmt, Stmt::AlterStep) {
+        crate::alter::refuse_while_copying(&done.0, rd)?;
+    }
     Ok(done)
 }
 
@@ -260,6 +263,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         }
         Stmt::Truncate(n) => return crate::ddl::truncate(n, cat, rd, s),
         Stmt::Sweep => return Ok(crate::ddl::sweep(rd)),
+        Stmt::AlterStep => return Ok(crate::alter::step(cat, rd).map_or((batch, Outcome::default()), crate::alter::Step::outcome)),
         Stmt::Load(l) => return crate::load::run(l, rd),
         Stmt::RenameTable(pairs) => return crate::ddl::rename(pairs, cat, s),
         Stmt::DropDatabase { name, .. } => return crate::ddl::drop_database(name, cat, s),
@@ -2001,6 +2005,9 @@ assert!(e.contains("Data too long for column 'n' at row 1"), "{}", e);
         run(&db, "ALTER TABLE bx DROP COLUMN b2").unwrap();
         assert_eq!(r("SELECT HEX(b) FROM bx WHERE b = CAST('A' AS BINARY(3)) OR b = x'410000'"), vec!["410000"]);
         assert_eq!(r("SELECT id FROM bx WHERE vb = 'a'"), vec!["2"]);
+        // P211: numbers of a recursive query stay numbers; P212.
+        assert_eq!(r("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<12) SELECT n FROM r WHERE n>'8' ORDER BY n"), vec!["9", "10", "11", "12"]);
+        assert_eq!(r("SELECT LOCATE(x'ff', x'ff', -9223372036854775808), LOCATE('a', 'a', -9223372036854775808)"), vec!["0,0"]);
         // Bytes that are no UTF-8 were all the same value (0xFF = 0xFE), in
         // comparisons, sorts, joins and writes. As measured on MySQL 8.0.45.
         run(&db, "CREATE TABLE rb (id INT PRIMARY KEY, b VARBINARY(20), i INT)").unwrap();

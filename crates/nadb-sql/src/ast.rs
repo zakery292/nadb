@@ -339,6 +339,9 @@ pub enum Stmt {
     /// Clear some rows of dropped tables (ddl.rs): from the Peacekeeper to
     /// itself, never read from a text.
     Sweep,
+    /// The next piece of an ALTER TABLE that copies its table (alter::step):
+    /// likewise.
+    AlterStep,
     /// A piece of a backup being restored (load.rs): never read from a text.
     Load(crate::load::Load),
     /// A statement nadb reads but does not act on yet (SET, LOCK TABLES, ...):

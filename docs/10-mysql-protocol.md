@@ -207,8 +207,21 @@ entry: readers see the old table or the new one. A transaction open across
 the ALTER fails at COMMIT (the catalog changed), and ALTER inside a
 transaction is refused, as CREATE and DROP are.
 
-The rewrite is the whole table in one batch, so ALTER is refused above
-1 M rows for now; an online, chunked rebuild is the next step for big tables.
+A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one
+log entry a piece, and the last entry swaps the tables. There is no limit on
+rows. While it runs:
+
+- Reads see the old table, and other tables are written as always.
+- Writes to the table wait, as for a lock: 1205 after 50 s. (MySQL lets many
+  ALTERs run beside writes; nadb does not yet.)
+- The ALTER waits first for open transactions that wrote or locked rows of the
+  table, as MySQL's metadata lock does. One that wrote the table and commits
+  meanwhile fails with 1213.
+- What has been copied is in the log, so a new Peacekeeper goes on with it. The
+  client that sent the ALTER is told that the outcome is not known: look at the
+  table before you send it again.
+- A row that does not fit (1062, 1265, ...) ends it with that error, and the
+  table is as it was.
 `SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 
@@ -460,7 +473,7 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;
   renaming or dropping a column a check or generated column names; adding
-  an AUTO_INCREMENT column to a table with rows; tables over 1 M rows.
+  an AUTO_INCREMENT column to a table with rows.
 - `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and
   does nothing.
 - JSON columns are checked (3140; 3157 past 100 levels) and kept in MySQL's

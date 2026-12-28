@@ -1041,6 +1041,34 @@ pub enum Step {
     Failed { batch: Batch, table: String, error: String },
 }
 
+impl Step {
+    /// As a statement's outcome: `affected` is 1 while there is more to do;
+    /// the note of the last step is `ended`'s to read.
+    pub fn outcome(self) -> (Batch, Outcome) {
+        match self {
+            Step::Chunk { batch, .. } => (batch, Outcome { affected: 1, ..Outcome::default() }),
+            Step::Done { batch, table } => (batch, Outcome { affected: 1, note: Some(format!("{}\0", table)), ..Outcome::default() }),
+            Step::Failed { batch, table, error } => (batch, Outcome { affected: 1, note: Some(format!("{}\0{}", table, error)), ..Outcome::default() }),
+        }
+    }
+}
+
+/// Of a step's note: the table whose ALTER it ended, and why it failed.
+pub fn ended(note: &str) -> Option<(&str, Option<&str>)> {
+    note.split_once('\0').map(|(t, e)| (t, Some(e).filter(|e| !e.is_empty())))
+}
+
+/// The table whose copy a batch starts.
+pub fn starts(batch: &Batch) -> Option<String> {
+    let p = catalog_altering_prefix();
+    batch.changes.range(p.clone()..prefix_end(&p)).find_map(|(_, v)| v.as_deref().and_then(Copying::decode)).map(|c| c.name)
+}
+
+/// What a write is told whose table is being copied.
+pub fn is_copying(error: &str) -> bool {
+    error.starts_with("Lock wait timeout exceeded") && error.ends_with("is being altered)")
+}
+
 /// The tables ALTERs are copying, by full name.
 pub fn copying(rd: &dyn Reader) -> Vec<String> {
     let p = catalog_altering_prefix();
