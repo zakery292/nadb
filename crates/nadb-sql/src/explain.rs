@@ -681,10 +681,14 @@ impl Reader for NoRows<'_> {
 /// to be told what they read: an EXPLAIN takes the asker's own rights on it
 /// (and names no view).
 pub fn needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<crate::views::Need> {
-    let Stmt::Show(Show::Explain { stmt, .. }) = st else { return crate::views::needs(&tables_of_stmt(st), cat, s) };
+    let Stmt::Show(Show::Explain { stmt, .. }) = st else {
+        let mut out = crate::views::needs(&tables_of_stmt(st), cat, s);
+        out.extend(crate::views::write_needs(st, cat, s).into_iter().filter(|n| !out.contains(n)).collect::<Vec<_>>());
+        return out;
+    };
     let mut out = Vec::new();
     for n in crate::views::needs(&tables_of_stmt(stmt), cat, s) {
-        let n = crate::views::Need { view: String::new(), account: None, table: n.table };
+        let n = crate::views::Need { view: String::new(), account: None, table: n.table, privilege: n.privilege };
         if !out.contains(&n) {
             out.push(n);
         }
@@ -1040,7 +1044,7 @@ mod tests {
         let run_it = needs(&st("SELECT * FROM v"), &cat, &sess());
         assert!(run_it[0].account.is_some() && run_it[0].view == "app.v");
         let told = needs(&st("/* x */ EXPLAIN SELECT * FROM v"), &cat, &sess());
-        assert_eq!(told, [crate::views::Need { view: String::new(), account: None, table: "app.a".into() }]);
+        assert_eq!(told, [crate::views::Need { view: String::new(), account: None, table: "app.a".into(), privilege: "SELECT".into() }]);
     }
 
     #[test]

@@ -7,12 +7,15 @@
 //! merged into the query, so its table's indexes serve the query's WHERE;
 //! any other is read as a derived table.
 //!
-//! Views are read-only here.
+//! A view that reads one table (or, for an UPDATE, a join) can be written
+//! through (M5.3): the write becomes one on that table, the view's columns
+//! its expressions, its WHERE added to the statement's; WITH CHECK OPTION
+//! makes every row written meet the WHERE (checks::with_view_checks).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::ast::{CreateView, Expr, Lit, SelItem, Select, Stmt, TableRef};
+use crate::ast::{CheckOption, CreateView, Delete, Expr, Insert, Join, Lit, SelItem, Select, Stmt, TableRef, Update};
 use crate::catalog::{prefix, Catalog, Reader, TableDef};
 use crate::eval::Ctx;
 use crate::exec::{Batch, Outcome, Session};
@@ -41,6 +44,9 @@ pub struct View {
     shape: String,
     /// The SELECT, its tables with their database.
     select: Select,
+    /// WITH ... CHECK OPTION, and ALGORITHM= (0 UNDEFINED, 1 MERGE, 2 TEMPTABLE).
+    pub check: CheckOption,
+    pub algorithm: u8,
 }
 
 pub fn view_key(name: &str) -> Vec<u8> {
@@ -59,7 +65,7 @@ fn parse_select(text: &str, db: &str) -> Result<Select, String> {
 
 impl View {
     #[allow(clippy::too_many_arguments)]
-    fn new(name: &str, definer: &str, invoker: bool, named: bool, text: &str, shape: &str, stars: Vec<Vec<(String, String)>>) -> Result<View, String> {
+    fn new(name: &str, definer: &str, invoker: bool, named: bool, text: &str, shape: &str, stars: Vec<Vec<(String, String)>>, check: CheckOption, algorithm: u8) -> Result<View, String> {
         let db = name.split_once('.').map_or("", |x| x.0);
         let mut left = stars.iter();
         let select = unstar(&parse_select(text, db)?, &mut |_, _| left.next().cloned().ok_or_else(|| "its columns cannot be read".to_string()))?;
@@ -73,13 +79,19 @@ impl View {
         if def.columns.len() != select.items.len() {
             return Err("its columns cannot be read".into());
         }
-        Ok(View { name: name.into(), definer: definer.into(), invoker, text: text.into(), named, stars, def: Arc::new(def), shape: shape.into(), select })
+        Ok(View { name: name.into(), definer: definer.into(), invoker, text: text.into(), named, stars, def: Arc::new(def), shape: shape.into(), select, check, algorithm })
     }
 
     /// Version, two flags, then texts by length: definer, SELECT, columns,
     /// and for each `*` how many columns and (table, column) of each.
     fn encode(&self) -> Vec<u8> {
-        let mut o = vec![2, u8::from(self.invoker), u8::from(self.named)];
+        // (Version 3: and the check option, the algorithm.)
+        let check = match self.check {
+            CheckOption::None => 0,
+            CheckOption::Local => 1,
+            CheckOption::Cascaded => 2,
+        };
+        let mut o = vec![3, u8::from(self.invoker), u8::from(self.named), check, self.algorithm];
         let mut put = |s: &str| {
             o.extend_from_slice(&(s.len() as u32).to_be_bytes());
             o.extend_from_slice(s.as_bytes());
@@ -97,7 +109,16 @@ impl View {
 
     pub fn decode(name: &str, b: &[u8]) -> Result<View, String> {
         let bad = |e: &str| format!("catalog entry for view {}: {}", name, e);
-        let [2, invoker, named, rest @ ..] = b else { return Err(bad("of another version")) };
+        let (invoker, named, check, algorithm, rest) = match b {
+            [2, invoker, named, rest @ ..] => (invoker, named, 0, 0, rest),
+            [3, invoker, named, check, algorithm, rest @ ..] => (invoker, named, *check, *algorithm, rest),
+            _ => return Err(bad("of another version")),
+        };
+        let check = match check {
+            1 => CheckOption::Local,
+            2 => CheckOption::Cascaded,
+            _ => CheckOption::None,
+        };
         let (mut rest, mut parts) = (rest, Vec::new());
         while !rest.is_empty() {
             let (n, r) = rest.split_first_chunk::<4>().ok_or_else(|| bad("cut short"))?;
@@ -116,7 +137,7 @@ impl View {
             let n: usize = n.parse().map_err(|_| bad("cut short"))?;
             stars.push((0..n).map(|_| Ok((next()?, next()?))).collect::<Result<Vec<_>, String>>()?);
         }
-        View::new(name, &definer, *invoker == 1, *named == 1, &text, &shape, stars).map_err(|e| bad(&e))
+        View::new(name, &definer, *invoker == 1, *named == 1, &text, &shape, stars, check, algorithm).map_err(|e| bad(&e))
     }
 
     fn short(&self) -> &str {
@@ -128,7 +149,13 @@ impl View {
         let q = |s: &str| format!("`{}`", s.replace('`', "``"));
         let (user, host) = self.definer.rsplit_once('@').unwrap_or((&self.definer, "%"));
         let cols = if self.named { format!(" ({})", self.def.columns.iter().map(|c| q(&c.name)).collect::<Vec<_>>().join(",")) } else { String::new() };
-        format!("CREATE ALGORITHM=UNDEFINED DEFINER={}@{} SQL SECURITY {} VIEW {}{} AS {}", q(user), q(host), if self.invoker { "INVOKER" } else { "DEFINER" }, q(self.short()), cols, self.text)
+        let algorithm = ["UNDEFINED", "MERGE", "TEMPTABLE"][self.algorithm.min(2) as usize];
+        let check = match self.check {
+            CheckOption::None => "",
+            CheckOption::Local => " WITH LOCAL CHECK OPTION",
+            CheckOption::Cascaded => " WITH CASCADED CHECK OPTION",
+        };
+        format!("CREATE ALGORITHM={} DEFINER={}@{} SQL SECURITY {} VIEW {}{} AS {}{}", algorithm, q(user), q(host), if self.invoker { "INVOKER" } else { "DEFINER" }, q(self.short()), cols, self.text, check)
     }
 
     fn broken(&self) -> String {
@@ -392,12 +419,65 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
 }
 
 /// What reading the views of a statement takes: `account` (None: who asks)
-/// needs SELECT on `table`, for `view`.
+/// needs `privilege` (SELECT; a write through the view: UPDATE, INSERT or
+/// DELETE) on `table`, for `view`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Need {
     pub view: String,
     pub account: Option<String>,
     pub table: String,
+    pub privilege: String,
+}
+
+/// What writing through the views of a statement takes, beside what
+/// reading them does: the write's right on the table (or view) under each
+/// view, held by its definer (SQL SECURITY INVOKER: by who asks), as
+/// MySQL. For a view of a join, on every table it joins.
+pub fn write_needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<Need> {
+    fn go(full: &str, who: Option<&str>, privilege: &str, cat: &Catalog, s: &Session, depth: usize, out: &mut Vec<Need>) {
+        let Some(v) = cat.views.get(full) else { return };
+        let who = if v.invoker { who } else { Some(v.definer.as_str()) };
+        let Some(from) = &v.select.from else { return };
+        for t in std::iter::once(from).chain(v.select.joins.iter().map(|j| &j.table)) {
+            let table = full_name(t, s);
+            let need = Need { view: v.name.clone(), account: who.map(String::from), table: table.clone(), privilege: privilege.into() };
+            if !out.contains(&need) {
+                out.push(need);
+                if depth < DEEPEST {
+                    go(&table, who, privilege, cat, s, depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if cat.views.is_empty() {
+        return out;
+    }
+    let (privilege, targets): (&str, Vec<TableRef>) = match st {
+        Stmt::Update(u) => ("UPDATE", std::iter::once(u.table.clone()).chain(u.joins.iter().map(|j| j.table.clone())).collect()),
+        Stmt::Delete(d) => ("DELETE", std::iter::once(d.table.clone()).chain(d.joins.iter().map(|j| j.table.clone())).collect()),
+        Stmt::Insert(i) => {
+            let (db, name) = match i.table.split_once('.') {
+                Some((d, n)) => (Some(d.to_string()), n.to_string()),
+                None => (None, i.table.clone()),
+            };
+            ("INSERT", vec![TableRef { db, name, alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }])
+        }
+        _ => return out,
+    };
+    for t in &targets {
+        go(&full_name(t, s), None, privilege, cat, s, 0, &mut out);
+        // (INSERT ... ON DUPLICATE KEY UPDATE, REPLACE: those rights too.)
+        if let Stmt::Insert(i) = st {
+            if !i.on_duplicate.is_empty() {
+                go(&full_name(t, s), None, "UPDATE", cat, s, 0, &mut out);
+            }
+            if i.replace {
+                go(&full_name(t, s), None, "DELETE", cat, s, 0, &mut out);
+            }
+        }
+    }
+    out
 }
 
 pub fn needs(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<Need> {
@@ -408,7 +488,7 @@ pub fn needs(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<Need> {
             if is_info(&table) {
                 continue;
             }
-            let need = Need { view: v.name.clone(), account: who.map(String::from), table: table.clone() };
+            let need = Need { view: v.name.clone(), account: who.map(String::from), table: table.clone(), privilege: "SELECT".into() };
             if !out.contains(&need) {
                 out.push(need);
                 if let Some(inner) = cat.views.get(&table).filter(|_| depth < DEEPEST) {
@@ -480,7 +560,11 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let cols: Vec<String> = rs.columns.iter().zip(&names).map(|(c, n)| format!("{} {}{}", q(n), crate::exec::ddl_type(&c.shown_kind()), if c.nullable { "" } else { " NOT NULL" })).collect();
     let shape = format!("CREATE TABLE v ({}, `\u{1}k` INT NOT NULL PRIMARY KEY)", cols.join(", "));
     let definer = cv.definer.clone().unwrap_or_else(|| format!("{}@{}", if s.user.is_empty() { "root" } else { &s.user }, if s.host.is_empty() { "%" } else { &s.host }));
-    let v = View::new(&name, &definer, cv.invoker, cv.columns.is_some(), &cv.text, &shape, stars)?;
+    let v = View::new(&name, &definer, cv.invoker, cv.columns.is_some(), &cv.text, &shape, stars, cv.check, cv.algorithm)?;
+    // A check on a view no row can be written through: MySQL's 1368.
+    if cv.check != CheckOption::None && !updatable(&v, &without, s) {
+        return Err(format!("CHECK OPTION on non-updatable view '{}'", name));
+    }
     // (Its own depth is checked now, not when it is read.)
     let mut with = without;
     with.views.insert(name.clone(), Arc::new(v.clone()));
@@ -557,4 +641,406 @@ pub fn refuse_write<'a>(tables: impl IntoIterator<Item = &'a TableRef>, what: &s
         Some(t) => Err(format!("The target table {} of the {} is not updatable", t.name, what)),
         None => Ok(()),
     }
+}
+
+// ---------- writing through a view ----------
+
+/// What a write through a view writes: the table under it (`from`, its
+/// alias the name the view gave it), or for a view of a join all of them.
+#[derive(Clone, Debug)]
+pub(crate) struct Through {
+    pub from: TableRef,
+    pub joins: Vec<Join>,
+    /// The view's columns, as expressions over those tables (qualified).
+    pub cols: Vec<(String, Expr)>,
+    /// The WHERE of the view and of every view under it.
+    pub filter: Option<Expr>,
+    /// What every row written must meet (CHECK OPTION), over `from`.
+    pub checks: Vec<Expr>,
+    /// The view named, `db.name`.
+    pub view: String,
+}
+
+impl Through {
+    fn col(&self, n: &str) -> Option<&Expr> {
+        self.cols.iter().find(|(c, _)| c.eq_ignore_ascii_case(n)).map(|(_, e)| e)
+    }
+}
+
+fn binding(t: &TableRef) -> String {
+    t.alias.clone().unwrap_or_else(|| t.name.clone())
+}
+
+fn and(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Expr::Binary("and".into(), Box::new(a), Box::new(b))),
+        (a, b) => a.or(b),
+    }
+}
+
+fn refuse(shown: &str, verb: &str) -> String {
+    if verb == "INSERT" {
+        format!("The target table {} of the INSERT is not insertable-into", shown)
+    } else {
+        format!("The target table {} of the {} is not updatable", shown, verb)
+    }
+}
+
+/// Can rows be written through the view (information_schema.VIEWS'
+/// IS_UPDATABLE; CHECK OPTION needs it)?
+pub fn updatable(v: &View, cat: &Catalog, s: &Session) -> bool {
+    let mut cat = cat.clone();
+    cat.views.insert(v.name.clone(), Arc::new(v.clone()));
+    let (db, name) = v.name.split_once('.').unwrap_or(("", &v.name));
+    let t = TableRef { db: Some(db.into()), name: name.into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
+    through(&t, "UPDATE", &cat, s).is_ok()
+}
+
+/// The view `t` names, ready to be written through by `verb` (INSERT,
+/// UPDATE, DELETE); None: `t` is no view. MySQL's rules: one SELECT of
+/// tables, no DISTINCT, GROUP BY, HAVING, aggregate, window, LIMIT, UNION,
+/// derived table, TEMPTABLE, or subquery in WHERE that reads a table of it.
+pub(crate) fn through(t: &TableRef, verb: &str, cat: &Catalog, s: &Session) -> Result<Option<Through>, String> {
+    if t.sub.is_some() || cat.views.is_empty() {
+        return Ok(None);
+    }
+    let full = full_name(t, s);
+    if !cat.views.contains_key(&full) {
+        return Ok(None);
+    }
+    through_at(&full, &t.name, verb, false, cat, s, 0).map(Some)
+}
+
+fn through_at(full: &str, shown: &str, verb: &str, forced: bool, cat: &Catalog, s: &Session, depth: usize) -> Result<Through, String> {
+    let no = || refuse(shown, verb);
+    let v = cat.views.get(full).ok_or_else(no)?.clone();
+    if depth > DEEPEST || v.algorithm == 2 {
+        return Err(no());
+    }
+    let q = v.query(cat, s)?;
+    let special = |e: &Expr| {
+        let mut any = has_agg(e);
+        walk(e, &mut |x| any |= matches!(x, Expr::Func(n, _) if n == window::OVER));
+        any
+    };
+    if q.distinct || !q.group_by.is_empty() || q.having.is_some() || q.limit.is_some() || q.offset != 0 || !q.union.is_empty() {
+        return Err(no());
+    }
+    let from = q.from.clone().ok_or_else(no)?;
+    let tables: Vec<&TableRef> = std::iter::once(&from).chain(q.joins.iter().map(|j| &j.table)).collect();
+    if tables.iter().any(|t| t.sub.is_some() || is_info(&full_name(t, s))) {
+        return Err(no());
+    }
+    // A subquery in the WHERE that reads a table the view reads.
+    let names: Vec<String> = tables.iter().map(|t| full_name(t, s).to_lowercase()).collect();
+    let mut reads_own = false;
+    if let Some(f) = &q.filter {
+        walk(f, &mut |x| {
+            if let Expr::Subquery(sq) | Expr::Exists(sq) = x {
+                reads_own |= tables_read(sq).iter().any(|t| names.contains(&full_name(t, s).to_lowercase()));
+            }
+        });
+    }
+    if reads_own {
+        return Err(no());
+    }
+    let mut parts = Vec::new();
+    for i in &q.items {
+        match i {
+            SelItem::Expr(e, _) if !special(e) => parts.push(e.clone()),
+            _ => return Err(no()),
+        }
+    }
+    let names: Vec<String> = v.def.columns.iter().map(|c| c.name.clone()).collect();
+    let eff = if forced { CheckOption::Cascaded } else { v.check };
+    if q.joins.is_empty() {
+        let bb = binding(&from);
+        let inner = full_name(&from, s);
+        if cat.views.contains_key(&inner) {
+            let under = through_at(&inner, shown, verb, eff == CheckOption::Cascaded, cat, s, depth + 1)?;
+            let mut unknown = false;
+            let sub = |e: &Expr, unknown: &mut bool| {
+                map_cols(e, &mut |tq, n| {
+                    if n.starts_with('@') || tq.is_some_and(|x| !x.eq_ignore_ascii_case(&bb)) {
+                        return None;
+                    }
+                    let found = under.col(n).cloned();
+                    *unknown |= found.is_none();
+                    found
+                })
+            };
+            let cols: Vec<(String, Expr)> = names.into_iter().zip(parts.iter().map(|e| sub(e, &mut unknown))).collect();
+            let own = q.filter.as_ref().map(|e| sub(e, &mut unknown));
+            if unknown {
+                return Err(v.broken());
+            }
+            let mut checks = under.checks.clone();
+            if eff != CheckOption::None {
+                checks.extend(own.clone());
+            }
+            return Ok(Through { from: under.from, joins: under.joins, cols, filter: and(under.filter, own), checks, view: full.into() });
+        }
+        let qual = |e: &Expr| map_cols(e, &mut |tq, n| (tq.is_none() && !n.starts_with('@')).then(|| Expr::Col(Some(bb.clone()), n.to_string())));
+        let filter = q.filter.as_ref().map(qual);
+        let checks = if eff != CheckOption::None { filter.clone().into_iter().collect() } else { Vec::new() };
+        return Ok(Through { from: TableRef { alias: Some(bb.clone()), ..from.clone() }, joins: Vec::new(), cols: names.into_iter().zip(parts.iter().map(qual)).collect(), filter, checks, view: full.into() });
+    }
+    // A view of a join: of tables only.
+    let mut defs = Vec::new();
+    for t in &tables {
+        let n = full_name(t, s);
+        if cat.views.contains_key(&n) {
+            return Err(format!("a write through a view that joins views ({}) is not supported yet", v.name));
+        }
+        defs.push((binding(t), cat.get(&n).cloned().ok_or_else(|| v.broken())?));
+    }
+    if eff != CheckOption::None {
+        return Err(format!("a write through a view of a join WITH CHECK OPTION ({}) is not supported yet", v.name));
+    }
+    let qual = |e: &Expr| map_cols(e, &mut |tq, n| if tq.is_none() && !n.starts_with('@') { defs.iter().find(|(_, d)| d.column(n).is_some()).map(|(b, _)| Expr::Col(Some(b.clone()), n.to_string())) } else { None });
+    let mut joins = q.joins.clone();
+    for j in &mut joins {
+        j.table.alias = Some(binding(&j.table));
+        j.ons_mut().for_each(|e| *e = qual(e));
+    }
+    Ok(Through {
+        from: TableRef { alias: Some(binding(&from)), ..from.clone() },
+        joins,
+        cols: names.into_iter().zip(parts.iter().map(qual)).collect(),
+        filter: q.filter.as_ref().map(qual),
+        checks: Vec::new(),
+        view: full.into(),
+    })
+}
+
+/// A check of the rows a write through a view leaves: (table, view, what
+/// each row must meet, its columns unqualified).
+pub(crate) type ViewCheck = (String, String, Expr);
+
+fn checks_of(t: &Through, s: &Session) -> Vec<ViewCheck> {
+    let table = full_name(&t.from, s);
+    t.checks.iter().map(|e| (table.clone(), t.view.clone(), crate::query::unqualify(e))).collect()
+}
+
+/// The statement's other tables: their bindings and definitions.
+fn others<'a>(tables: impl Iterator<Item = &'a TableRef>, cat: &Catalog, s: &Session) -> Vec<(String, Option<Arc<TableDef>>)> {
+    tables.map(|t| (binding(t).to_lowercase(), cat.get(&full_name(t, s)).cloned())).collect()
+}
+
+/// `e` of the statement, the views' columns put as what they are.
+fn put_views(e: &Expr, targets: &[(String, Through)], real: &[(String, Option<Arc<TableDef>>)]) -> Expr {
+    map_cols(e, &mut |tq, n| {
+        if n.starts_with('@') {
+            return None;
+        }
+        match tq {
+            Some(q) => targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(q)).and_then(|(_, t)| t.col(n).cloned()),
+            None if real.iter().any(|(_, d)| d.as_ref().is_some_and(|d| d.column(n).is_some())) => None,
+            None => targets.iter().find_map(|(_, t)| t.col(n).cloned()),
+        }
+    })
+}
+
+/// The column of the table a view's column is; MySQL's 1348 if it is an
+/// expression.
+fn base_column(t: &Through, n: &str) -> Result<(String, String), String> {
+    match t.col(n) {
+        Some(Expr::Col(Some(b), c)) => Ok((b.clone(), c.clone())),
+        Some(_) => Err(format!("Column '{}' is not updatable", n)),
+        None => Err(format!("Unknown column '{}' in 'field list'", n)),
+    }
+}
+
+/// The view's table under the name the statement gave the view (UPDATE b
+/// JOIN v ON ...: v's table is b too). A subquery of the view could name
+/// the old one: not supported yet.
+fn renamed(t: &Through, to: &str) -> Result<Through, String> {
+    let from = binding(&t.from);
+    let mut sub = false;
+    for e in t.cols.iter().map(|(_, e)| e).chain(&t.filter).chain(&t.checks) {
+        walk(e, &mut |x| sub |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
+    }
+    if sub {
+        return Err(format!("a write through view {} next to a table named {} is not supported yet: give one of them another alias", t.view, from));
+    }
+    let re = |e: &Expr| map_cols(e, &mut |q, n| q.is_some_and(|q| q.eq_ignore_ascii_case(&from)).then(|| Expr::Col(Some(to.to_string()), n.to_string())));
+    Ok(Through {
+        from: TableRef { alias: Some(to.to_string()), ..t.from.clone() },
+        joins: t.joins.clone(),
+        cols: t.cols.iter().map(|(n, e)| (n.clone(), re(e))).collect(),
+        filter: t.filter.as_ref().map(re),
+        checks: t.checks.iter().map(re).collect(),
+        view: t.view.clone(),
+    })
+}
+
+/// Is a name in the statement taken by another table than this view?
+fn clash(bb: &str, ua: &str, all: &[String]) -> bool {
+    !bb.eq_ignore_ascii_case(ua) && all.iter().any(|b| b.eq_ignore_ascii_case(bb))
+}
+
+/// UPDATE through views: the same UPDATE of their tables, and the checks
+/// its rows must meet; None: it names no view.
+pub(crate) fn update_through(u: &Update, cat: &Catalog, s: &Session) -> Result<Option<(Update, Vec<ViewCheck>)>, String> {
+    if cat.views.is_empty() {
+        return Ok(None);
+    }
+    let all: Vec<&TableRef> = std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)).collect();
+    let mut targets: Vec<(String, Through)> = Vec::new();
+    let mut real = Vec::new();
+    for t in &all {
+        match through(t, "UPDATE", cat, s)? {
+            Some(th) => targets.push((binding(t), th)),
+            None => real.push(*t),
+        }
+    }
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let bindings: Vec<String> = all.iter().map(|t| binding(t)).collect();
+    for (ua, t) in targets.iter_mut() {
+        if !t.joins.is_empty() && all.len() > 1 {
+            return Err(format!("an UPDATE of a view of a join ({}) with other tables is not supported yet", t.view));
+        }
+        if clash(&binding(&t.from), ua, &bindings) {
+            *t = renamed(t, ua)?;
+        }
+    }
+    let real = others(real.into_iter(), cat, s);
+    let put = |e: &Expr| put_views(e, &targets, &real);
+    let mut sets = Vec::new();
+    let mut written: Vec<(String, String)> = Vec::new();
+    for (q, c, e) in &u.sets {
+        let target = match q {
+            Some(q) => targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(q)),
+            None if real.iter().any(|(_, d)| d.as_ref().is_some_and(|d| d.column(c).is_some())) => None,
+            None => targets.iter().find(|(_, t)| t.col(c).is_some()),
+        };
+        match target {
+            Some((_, t)) => {
+                let (b, col) = base_column(t, c)?;
+                if !t.joins.is_empty() {
+                    written.push((t.view.clone(), b.clone()));
+                }
+                sets.push((Some(b), col, put(e)));
+            }
+            None => sets.push((q.clone(), c.clone(), put(e))),
+        }
+    }
+    written.sort();
+    written.dedup();
+    if let [(v, _), _, ..] = written.as_slice() {
+        return Err(format!("Can not modify more than one base table through a join view '{}'", v));
+    }
+    let swap = |t: &TableRef| targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(&binding(t))).map(|(_, th)| th.from.clone()).unwrap_or_else(|| t.clone());
+    let mut joins: Vec<Join> = targets.iter().filter(|(ua, _)| ua.eq_ignore_ascii_case(&binding(&u.table))).flat_map(|(_, t)| t.joins.clone()).collect();
+    for j in &u.joins {
+        let mut j = j.clone();
+        j.table = swap(&j.table);
+        j.ons_mut().for_each(|e| *e = put(e));
+        joins.push(j);
+    }
+    let filter = targets.iter().fold(u.filter.as_ref().map(put), |f, (_, t)| and(t.filter.clone(), f));
+    let new = Update { table: swap(&u.table), joins, sets, filter, order_by: u.order_by.iter().map(|(e, d)| (put(e), *d)).collect(), limit: u.limit };
+    Ok(Some((new, targets.iter().flat_map(|(_, t)| checks_of(t, s)).collect())))
+}
+
+/// DELETE through views, as `update_through`.
+pub(crate) fn delete_through(d: &Delete, cat: &Catalog, s: &Session) -> Result<Option<Delete>, String> {
+    if cat.views.is_empty() {
+        return Ok(None);
+    }
+    let all: Vec<&TableRef> = std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)).collect();
+    let mut targets: Vec<(String, Through)> = Vec::new();
+    let mut real = Vec::new();
+    for t in &all {
+        match through(t, "DELETE", cat, s)? {
+            Some(th) if !th.joins.is_empty() => return Err(format!("Can not delete from join view '{}'", th.view)),
+            Some(th) => targets.push((binding(t), th)),
+            None => real.push(*t),
+        }
+    }
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let bindings: Vec<String> = all.iter().map(|t| binding(t)).collect();
+    for (ua, t) in targets.iter_mut() {
+        if clash(&binding(&t.from), ua, &bindings) {
+            *t = renamed(t, ua)?;
+        }
+    }
+    let real = others(real.into_iter(), cat, s);
+    let put = |e: &Expr| put_views(e, &targets, &real);
+    let swap = |t: &TableRef| targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(&binding(t))).map(|(_, th)| th.from.clone()).unwrap_or_else(|| t.clone());
+    let joins = d
+        .joins
+        .iter()
+        .map(|j| {
+            let mut j = j.clone();
+            j.table = swap(&j.table);
+            j.ons_mut().for_each(|e| *e = put(e));
+            j
+        })
+        .collect();
+    let targets_named = d
+        .targets
+        .iter()
+        .map(|(db, n)| match targets.iter().find(|(ua, _)| ua.eq_ignore_ascii_case(n)) {
+            Some((_, t)) => (None, binding(&t.from)),
+            None => (db.clone(), n.clone()),
+        })
+        .collect();
+    let filter = targets.iter().fold(d.filter.as_ref().map(put), |f, (_, t)| and(t.filter.clone(), f));
+    Ok(Some(Delete { table: swap(&d.table), targets: targets_named, joins, filter, order_by: d.order_by.iter().map(|(e, x)| (put(e), *x)).collect(), limit: d.limit }))
+}
+
+/// INSERT through a view: into its table, the view's columns its columns
+/// (all plain columns, MySQL's 1471 otherwise); for a view of a join, the
+/// columns named must be of one table (1393, 1394 without a list).
+pub(crate) fn insert_through(ins: &Insert, cat: &Catalog, s: &Session) -> Result<Option<(Insert, Vec<ViewCheck>)>, String> {
+    if cat.views.is_empty() {
+        return Ok(None);
+    }
+    let (db, name) = match ins.table.split_once('.') {
+        Some((d, n)) => (Some(d.to_string()), n.to_string()),
+        None => (None, ins.table.clone()),
+    };
+    let tr = TableRef { db, name: name.clone(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
+    let Some(t) = through(&tr, "INSERT", cat, s)? else { return Ok(None) };
+    if ins.row_alias.is_some() {
+        return Err(format!("INSERT ... AS alias through view {} is not supported yet", t.view));
+    }
+    let no = || refuse(&name, "INSERT");
+    let named: Vec<String> = match &ins.columns {
+        Some(c) => c.clone(),
+        None if !t.joins.is_empty() => return Err(format!("Can not insert into join view '{}' without fields list", t.view)),
+        None => t.cols.iter().map(|(n, _)| n.clone()).collect(),
+    };
+    // (A column named that is an expression: 1348; one not named: 1471.)
+    let mut cols = Vec::new();
+    let mut of = None::<String>;
+    for n in &named {
+        let (b, c) = base_column(&t, n).map_err(|e| if ins.columns.is_none() && e.starts_with("Column '") { no() } else { e })?;
+        if of.as_ref().is_some_and(|o| *o != b) {
+            return Err(format!("Can not modify more than one base table through a join view '{}'", t.view));
+        }
+        of = Some(b);
+        cols.push(c);
+    }
+    if t.joins.is_empty() && t.cols.iter().any(|(_, e)| !matches!(e, Expr::Col(Some(_), _))) {
+        return Err(no());
+    }
+    let table = match &of {
+        Some(b) => std::iter::once(&t.from).chain(t.joins.iter().map(|j| &j.table)).find(|x| binding(x).eq_ignore_ascii_case(b)).map(|x| full_name(x, s)).ok_or_else(no)?,
+        None => full_name(&t.from, s),
+    };
+    // ON DUPLICATE KEY UPDATE: the view's columns as the table's.
+    let plain = |e: &Expr| map_cols(e, &mut |_, n| t.col(n).map(crate::query::unqualify));
+    let mut on_duplicate = Vec::new();
+    for (c, e) in &ins.on_duplicate {
+        on_duplicate.push((base_column(&t, c)?.1, plain(e)));
+    }
+    let new = Insert { table, columns: Some(cols), rows: ins.rows.clone(), replace: ins.replace, ignore: ins.ignore, on_duplicate, select: ins.select.clone(), row_alias: None };
+    let checks = if t.joins.is_empty() { checks_of(&t, s) } else { Vec::new() };
+    Ok(Some((new, checks)))
 }

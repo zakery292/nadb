@@ -839,6 +839,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("' is not view", 1347, "HY000"),
         ("select contains a variable or parameter", 1351, "HY000"),
         ("of the insert is not insertable-into", 1471, "HY000"),
+        ("' is not updatable", 1348, "HY000"),
         ("is not updatable", 1288, "HY000"),
         ("unknown explain format name", 1791, "HY000"),
         ("lacking privileges for underlying table", 1345, "HY000"),
@@ -984,6 +985,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("index out of bounds in regular expression search") => (3686, "HY000"),
         _ if d.starts_with("a capture group has an invalid name") => (3887, "HY000"),
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
+        _ if d.starts_with("field of view '") && d.ends_with("underlying table doesn't have a default value") => (1423, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
         _ if d.starts_with("key '") && d.contains("doesn't exist in table '") => (1176, "42000"),
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
@@ -1004,6 +1006,12 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("unknown algorithm '") => (1800, "HY000"),
         _ if d.starts_with("incorrect string value: '") && d.contains("' for column '") => (1366, "HY000"),
         _ if d.starts_with("referencing column '") && d.ends_with("are incompatible.") => (3780, "HY000"),
+        _ if d.starts_with("column '") && d.ends_with("' is not updatable") => (1348, "HY000"),
+        _ if d.starts_with("check option failed '") => (1369, "HY000"),
+        _ if d.starts_with("check option on non-updatable view '") => (1368, "HY000"),
+        _ if d.starts_with("can not modify more than one base table through a join view '") => (1393, "HY000"),
+        _ if d.starts_with("can not insert into join view '") => (1394, "HY000"),
+        _ if d.starts_with("can not delete from join view '") => (1395, "HY000"),
         _ if d.starts_with("functional index on a column is not supported") => (3762, "HY000"),
         _ if d.starts_with("expression of functional index '") => (3758, "HY000"),
         _ if d == "the primary key cannot be a functional index" => (3756, "HY000"),
@@ -1858,7 +1866,7 @@ impl Conn {
                 for r in rows {
                     if let J::Arr(c) = r {
                         let t = |k: usize| c.get(k).and_then(|v| v.str()).map(String::from);
-                        list.push(nadb_sql::views::Need { view: t(0).unwrap_or_default(), account: t(1), table: t(2).unwrap_or_default() });
+                        list.push(nadb_sql::views::Need { view: t(0).unwrap_or_default(), account: t(1), table: t(2).unwrap_or_default(), privilege: t(3).unwrap_or_else(|| "SELECT".into()) });
                     }
                 }
             }
@@ -1887,7 +1895,7 @@ impl Conn {
                 rows.insert(n.account.clone(), of);
             }
             let (db, t) = n.table.split_once('.').unwrap_or(("", &n.table));
-            if rows[&n.account].as_ref().is_some_and(|r| !crate::auth::allows(r, "SELECT", db, Some(t))) {
+            if rows[&n.account].as_ref().is_some_and(|r| !crate::auth::allows(r, &n.privilege, db, Some(t))) {
                 if n.view.is_empty() {
                     // (An EXPLAIN: explain::needs.)
                     return Err((1345, "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table".into()));

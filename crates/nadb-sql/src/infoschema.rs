@@ -159,7 +159,11 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         let Some((db, name)) = full.split_once('.') else { continue };
         let view = cat.views.get(full);
         if let Some(v) = view {
-            data.entry("views").or_default().push(vec![s("def"), s(db), s(name), s(&v.text), s("NONE"), s("NO"), s(&v.definer), s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]);
+            data.entry("views").or_default().push(vec![s("def"), s(db), s(name), s(&v.text), s(match v.check {
+                crate::ast::CheckOption::None => "NONE",
+                crate::ast::CheckOption::Local => "LOCAL",
+                crate::ast::CheckOption::Cascaded => "CASCADED",
+            }), s(if crate::views::updatable(v, cat, &crate::exec::Session { database: db.to_string(), ..Default::default() }) { "YES" } else { "NO" }), s(&v.definer), s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]);
             data.entry("tables").or_default().push([s("def"), s(db), s(name), s("VIEW")].into_iter().chain(std::iter::repeat_n(null.clone(), 16)).chain([s("VIEW")]).collect());
         }
         if t.id >= BASE {

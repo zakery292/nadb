@@ -386,6 +386,20 @@ pub struct CreateView {
     /// The SELECT as written, and parsed.
     pub text: String,
     pub select: Box<Select>,
+    /// WITH [CASCADED | LOCAL] CHECK OPTION.
+    pub check: CheckOption,
+    /// ALGORITHM=: 0 UNDEFINED, 1 MERGE, 2 TEMPTABLE (never written through).
+    pub algorithm: u8,
+}
+
+/// What rows a write through a view must stay within: its own WHERE
+/// (LOCAL), and those of the views under it (CASCADED).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckOption {
+    #[default]
+    None,
+    Local,
+    Cascaded,
 }
 
 /// A table named in a query: optional database, name, optional alias.

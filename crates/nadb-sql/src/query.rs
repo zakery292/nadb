@@ -5433,6 +5433,10 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    // Through a view: the same UPDATE of its table, its rows checked.
+    if let Some((u, checks)) = crate::views::update_through(u, cat, s)? {
+        return crate::checks::with_view_checks(cat, checks, || update(&u, cat, rd, ctx, s));
+    }
     crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
     let marked;
@@ -5919,6 +5923,9 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
 }
 
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    if let Some(d) = crate::views::delete_through(d, cat, s)? {
+        return delete(&d, cat, rd, ctx, s);
+    }
     crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
     let runner = subquery_runner(cat, rd, s);
     let marked;
@@ -7968,6 +7975,7 @@ mod tests {
         let needs = crate::views::needs(&tables_read(&sel), &cat, &sess());
         let short: Vec<String> = needs.iter().map(|n| format!("{} {} {}", n.view, n.account.as_deref().unwrap_or("-"), n.table)).collect();
         assert_eq!(short, ["app.w - app.v", "app.v root@% app.t"]);
+        run(&mut db, "CREATE VIEW g AS SELECT COUNT(*) c FROM t").unwrap();
         for (sql, why) in [
             ("CREATE VIEW v AS SELECT 1", "already exists"),
             ("CREATE TABLE v (id INT PRIMARY KEY)", "already exists"),
@@ -7977,9 +7985,10 @@ mod tests {
             ("CREATE VIEW z AS SELECT id, id FROM t", "Duplicate column name"),
             ("CREATE VIEW z AS SELECT @x", "variable"),
             ("CREATE VIEW z (a) AS SELECT id, g FROM t", "different column counts"),
-            ("INSERT INTO v VALUES (1)", "not insertable-into"),
-            ("UPDATE v SET n = 'x'", "not updatable"),
-            ("DELETE FROM v", "not updatable"),
+            // (v is written through since M5.3; a grouped view is not.)
+            ("INSERT INTO g VALUES (1)", "not insertable-into"),
+            ("UPDATE g SET c = 1", "not updatable"),
+            ("DELETE FROM g", "not updatable"),
             ("DROP VIEW t", "is not VIEW"),
             ("DROP VIEW nosuch", "Unknown table"),
         ] {
@@ -7988,7 +7997,7 @@ mod tests {
         }
         run(&mut db, "DROP TABLE t").unwrap();
         assert!(q_err(&db, "SELECT * FROM w").contains("references invalid table"), "{}", q_err(&db, "SELECT * FROM w"));
-        run(&mut db, "DROP VIEW IF EXISTS v, c, w, nosuch, j1, j2").unwrap();
+        run(&mut db, "DROP VIEW IF EXISTS v, c, w, g, nosuch, j1, j2").unwrap();
         assert!(Catalog::load(&db).unwrap().views.is_empty());
     }
 

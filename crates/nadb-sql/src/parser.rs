@@ -970,7 +970,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            if self.eat_kw("WITH") {
+            // (Not a view's WITH CHECK OPTION.)
+            if self.is_kw("WITH") && !self.is_kw_at(1, "CHECK") && !self.is_kw_at(1, "LOCAL") && !self.is_kw_at(1, "CASCADED") {
+                self.eat_kw("WITH");
                 self.expect_kw("ROLLUP")?;
                 sel.group_by.push(Expr::Func(ROLLUP.into(), Vec::new()));
             }
@@ -1458,11 +1460,18 @@ impl<'a> Parser<'a> {
             self.expect_kw("REPLACE")?;
             replace = true;
         }
+        let mut algorithm = 0;
         if self.eat_kw("ALGORITHM") {
             self.expect_sym("=")?;
-            if !(self.eat_kw("UNDEFINED") || self.eat_kw("MERGE") || self.eat_kw("TEMPTABLE")) {
+            algorithm = if self.eat_kw("UNDEFINED") {
+                0
+            } else if self.eat_kw("MERGE") {
+                1
+            } else if self.eat_kw("TEMPTABLE") {
+                2
+            } else {
                 return self.err("expected UNDEFINED, MERGE or TEMPTABLE");
-            }
+            };
         }
         let mut definer = None;
         if self.eat_kw("DEFINER") {
@@ -1492,13 +1501,18 @@ impl<'a> Parser<'a> {
         let from = self.toks[self.p].start;
         let select = Box::new(self.select_paren()?);
         let text = self.src[from..self.toks[self.p - 1].end].to_string();
-        // (Views are not written through: there is nothing to check.)
+        let mut check = CheckOption::None;
         if self.eat_kw("WITH") {
-            let _ = self.eat_kw("CASCADED") || self.eat_kw("LOCAL");
+            check = if self.eat_kw("LOCAL") {
+                CheckOption::Local
+            } else {
+                self.eat_kw("CASCADED");
+                CheckOption::Cascaded
+            };
             self.expect_kw("CHECK")?;
             self.expect_kw("OPTION")?;
         }
-        Ok(CreateView { name, columns, replace, alter, definer, invoker, text, select })
+        Ok(CreateView { name, columns, replace, alter, definer, invoker, text, select, check, algorithm })
     }
 
     /// `user@host`, or None for CURRENT_USER.
