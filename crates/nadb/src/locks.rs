@@ -124,20 +124,33 @@ impl Locks {
     }
 }
 
+/// Give a connection up when what was sent on it stays unacknowledged for so
+/// long. (Else the kernel sends it again for a quarter of an hour, at longer
+/// and longer intervals, also after the network is back.)
+pub fn give_up_after(s: &std::net::TcpStream, wait: std::time::Duration) {
+    #[cfg(target_os = "linux")]
+    set(s, 6, 18, wait.as_millis() as i32); // TCP_USER_TIMEOUT
+    #[cfg(not(target_os = "linux"))]
+    let _ = (s, wait);
+}
+
+#[cfg(target_os = "linux")]
+fn set(s: &std::net::TcpStream, level: i32, name: i32, value: i32) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    }
+    // Safety: a plain call with a valid pointer to an i32.
+    unsafe { setsockopt(s.as_raw_fd(), level, name, &value, 4) };
+}
+
 /// Notice within half a minute that the machine at the other end is gone (a
 /// closed connection is noticed at once): its locks would stay for ever.
 pub fn keepalive(s: &std::net::TcpStream) {
     #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        extern "C" {
-            fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
-        }
-        // SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
-        for (level, name, value) in [(1, 9, 1), (6, 4, 10), (6, 5, 5), (6, 6, 3)] {
-            // Safety: plain calls with a valid pointer to an i32.
-            unsafe { setsockopt(s.as_raw_fd(), level, name, &value, 4) };
-        }
+    // SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT.
+    for (level, name, value) in [(1, 9, 1), (6, 4, 10), (6, 5, 5), (6, 6, 3)] {
+        set(s, level, name, value);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = s;

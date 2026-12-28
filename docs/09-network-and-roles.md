@@ -150,3 +150,20 @@ vault or witness, not a readable copy, where compliance needs that).
 4. Vault role: encryption on the Peacekeeper, commit-rule changes,
    simulator scenarios (lose both local nodes; restore from the vault).
 5. Membership changes and `nadb join`.
+
+## A node that says nothing
+
+A data node passes the statements of its clients on to the Peacekeeper, which
+holds their open transactions, row locks and named locks. If the node dies, its
+connections close and all of it is given back at once. If it is cut off, or its
+process stands still, nothing closes. So the Peacekeeper closes the links of a
+node it has not heard of for 5 s (nodes talk many times a second, also when idle).
+The transactions are rolled back, and their clients get 1053 or a lost
+connection when the node is back. This needs a cluster key: without one a caller
+does not prove which node it is, and only TCP's own limits help (25 s for an idle
+connection, 60 s for one with an answer under way).
+
+A link for replication that acknowledges nothing for 2 s is made anew. TCP by
+itself would wait ever longer between its attempts, also after the network is back.
+
+Test: `node scripts/silent-node-test.js BINARY`.

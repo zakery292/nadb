@@ -227,6 +227,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         voters: opts.cluster.len(),
         ..Keepalive::default()
     });
+    crate::links::watch(me.id, { let k = keep.clone(); move || k.since.elapsed().as_millis() as u64 }, { let k = keep.clone(); move || k.heard.iter().map(|(id, at)| (*id, at.load(Ordering::Relaxed))).collect() });
     let mut peers: BTreeMap<NodeId, SyncSender<Outgoing>> = BTreeMap::new();
     for m in opts.cluster.iter().filter(|m| m.id != me.id) {
         let (tx, rx) = mpsc::sync_channel::<Outgoing>(8_192);
@@ -2232,6 +2233,10 @@ impl StartInstant {
     }
 }
 
+/// A link between nodes that acknowledges nothing for so long is made anew: a
+/// new one works as soon as the network does, the old one only when TCP next
+/// tries, which it does ever more seldom (6 s after a cut of 9).
+const PEER_GONE: Duration = Duration::from_secs(2);
 const KEEPALIVE_EVERY: Duration = Duration::from_millis(30);
 const KEEPALIVE_FOR: u64 = 1_000;
 const KEEPALIVE_QUORUM: u64 = 300;
@@ -2262,6 +2267,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
             }
         };
         let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
+        crate::locks::give_up_after(stream.sock(), PEER_GONE);
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
         if write_frame(&mut w, &crate::order::greeting(my_id)).is_err() {
             continue;
@@ -2454,6 +2460,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
     let started = nadb_store::threads::detached(thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK), move || {
         let _ = stream.sock().set_nodelay(true);
+        crate::locks::give_up_after(stream.sock(), PEER_GONE);
         if crate::link::wants_handshake(&stream) {
             return;
         }
@@ -2856,7 +2863,12 @@ fn client_listener(l: TcpListener, home: Home) {
     let gate = crate::link::Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
         let home = home.clone();
-        crate::link::admit(&gate, stream, crate::link::Role::Client, move |stream, _| client(stream, home));
+        crate::link::admit(&gate, stream, crate::link::Role::Client, move |stream, from| {
+            if let Some(from) = from {
+                crate::links::came_from(from, stream.tcp());
+            }
+            client(stream, home)
+        });
     }
 }
 
@@ -2870,6 +2882,7 @@ fn client(mut stream: Stream, home: Home) {
     let ev = home.ev.clone();
     let mut asker = Asker::new(home);
     crate::locks::keepalive(stream.sock());
+    crate::locks::give_up_after(stream.sock(), crate::mysql::WRITE_TIMEOUT);
     let slot = ClientSlot;
     let mut spare = stream.clone();
     let started = crate::limits::thread("client", crate::STACK, move || {

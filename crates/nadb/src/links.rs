@@ -9,9 +9,11 @@
 //! statement brings them: whose it is, roles, tokens and what they say, the
 //! token of temporary tables, settings, and what KILL names it by.)
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use nadb_core::NodeId;
@@ -71,6 +73,76 @@ fn keep_only(good: impl Fn(Instant, &str) -> bool) {
     drop(i);
 }
 
+// ---------- the other end: links that other nodes have to this one ----------
+
+/// By the node that proved to be there (only with a cluster key).
+static FROM: Mutex<BTreeMap<NodeId, Vec<Weak<TcpStream>>>> = Mutex::new(BTreeMap::new());
+
+/// Silent for so long, a node has lost what its clients left open here.
+const SILENT: u64 = 5_000;
+
+pub fn came_from(id: NodeId, s: &Arc<TcpStream>) {
+    let mut f = FROM.lock().unwrap_or_else(|p| p.into_inner());
+    let of = f.entry(id).or_default();
+    if of.len() == of.capacity() {
+        of.retain(|s| s.strong_count() > 0);
+    }
+    of.push(Arc::downgrade(s));
+}
+
+/// Close the links of node `id`: as if it had died, its clients' open
+/// transactions are rolled back and their locks given back.
+fn cut(id: NodeId) -> usize {
+    let of = FROM.lock().unwrap_or_else(|p| p.into_inner()).remove(&id).unwrap_or_default();
+    of.iter().filter_map(Weak::upgrade).filter(|s| s.shutdown(std::net::Shutdown::Both).is_ok()).count()
+}
+
+/// Which nodes have just been silent for `SILENT`: each once until it is
+/// heard again (a link made after that works, whatever its peer port does).
+#[derive(Default)]
+struct Silence {
+    looked: u64,
+    /// From when on silence counts: since it leads (only a Peacekeeper is
+    /// answered all the time), and since it last stood still itself.
+    since: u64,
+    told: BTreeSet<NodeId>,
+}
+
+impl Silence {
+    fn look(&mut self, now: u64, leads: bool, heard: &[(NodeId, u64)]) -> Vec<NodeId> {
+        if !leads || now > self.looked + 2_000 {
+            self.since = now;
+        }
+        self.looked = now;
+        heard.iter().filter(|&&(id, at)| {
+            let silent = now > at.max(self.since) + SILENT;
+            if !silent {
+                self.told.remove(&id);
+            }
+            silent && self.told.insert(id)
+        }).map(|h| h.0).collect()
+    }
+}
+
+/// A node that is cut off, or whose process stands still, closes nothing:
+/// rows that its clients had locked stayed locked for a minute and more
+/// (TCP's keepalive does not count while an answer is unacknowledged, and a
+/// frozen process has a kernel that answers it).
+pub fn watch(me: NodeId, now: impl Fn() -> u64 + Send + 'static, heard: impl Fn() -> Vec<(NodeId, u64)> + Send + 'static) {
+    let _ = nadb_store::threads::detached(std::thread::Builder::new().name("silence".into()).stack_size(256 << 10), move || {
+        let mut s = Silence::default();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            for id in s.look(now(), seen() == u64::from(me) + 1, &heard()) {
+                let n = cut(id);
+                if n > 0 {
+                    eprintln!("nadb: nothing heard of node {} for {} s: closing its {} links; what its clients left open here is rolled back", id, SILENT / 1000, n);
+                }
+            }
+        }
+    });
+}
+
 /// A link to the Peacekeeper of now, if one is left over.
 pub fn take(members: &[Member]) -> Option<(String, Link)> {
     let to = leader(members)?;
@@ -115,6 +187,48 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
+
+    #[test]
+    fn a_silent_node_is_told_once() {
+        let mut s = Silence::default();
+        let mut at = |now, leads, heard: u64| s.look(now, leads, &[(1, heard), (2, now)]);
+        for now in (500..9_000).step_by(500) {
+            assert!(at(now, false, 100).is_empty(), "followers do not talk to each other");
+        }
+        for now in (9_000..13_600).step_by(500) {
+            assert!(at(now, true, 100).is_empty(), "it leads only since 8.5 s");
+        }
+        assert_eq!(at(14_000, true, 100), [1]);
+        assert!(at(14_500, true, 100).is_empty(), "once");
+        assert!(at(15_000, true, 14_900).is_empty());
+        for now in (15_500..20_000).step_by(500) {
+            assert!(at(now, true, 14_900).is_empty());
+        }
+        assert_eq!(at(20_000, true, 14_900), [1], "again after it was heard");
+        assert!(at(20_500, true, 20_400).is_empty());
+        // This node itself stood still for a minute.
+        assert!(at(80_000, true, 20_400).is_empty());
+        assert!(at(80_500, true, 80_100).is_empty());
+    }
+
+    #[test]
+    fn its_links_are_closed_and_no_others() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = |id| {
+            let there = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let here = Arc::new(l.accept().unwrap().0);
+            came_from(id, &here);
+            (there, here)
+        };
+        let (mut a, b, gone) = (link(901), link(902), link(901));
+        drop(gone);
+        assert_eq!(cut(901), 1);
+        assert_eq!(a.0.read(&mut [0; 9]).unwrap(), 0);
+        b.0.set_nonblocking(true).unwrap();
+        assert!((&b.0).read(&mut [0; 9]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+        assert_eq!(cut(901), 0);
+    }
 
     #[test]
     fn links_are_used_again_while_they_are_good() {
