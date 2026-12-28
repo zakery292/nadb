@@ -2537,8 +2537,10 @@ struct Grouping<'a> {
     aggs: &'a [Expr],
     /// The collation MIN and MAX compare under.
     agg_modes: Vec<Option<TextMode>>,
-    /// The scale of an AVG's argument (AggState::Sum).
+    /// The scale of a SUM's or AVG's argument (AggState::Sum).
     agg_scales: Vec<Option<u8>>,
+    /// MySQL would group through a temporary table.
+    temporary: bool,
     /// With one table: the column a key or an aggregate's only argument is,
     /// read without looking its name up on every row.
     by_col: Vec<Option<usize>>,
@@ -2559,17 +2561,28 @@ impl<'a> Grouping<'a> {
         let alone = |at: &Vec<Option<(usize, usize)>>| at.iter().map(|a| a.filter(|_| sources.len() == 1).map(|(_, c)| c)).collect();
         let mode = |e: &Expr| if matches!(e, Expr::Func(f, _) if f == "min" || f == "max") { crate::eval::expr_mode(e, ctx) } else { None };
         let scale = |e: &Expr| match e {
-            Expr::Func(f, args) if f == "avg" => match args.last().and_then(|x| num_kind(x, sources)) {
+            Expr::Func(f, args) if f == "avg" || f == "sum" => match args.last().and_then(|x| num_kind(x, sources)) {
                 Some(Kind::Dec { scale, .. }) => Some(scale),
                 _ => None,
             },
             _ => None,
         };
-        Grouping { by, modes, aggs, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
+        // MySQL groups through a temporary table unless an index of the one
+        // table starts with the GROUP BY's columns (EXPLAIN: Using temporary).
+        let cells: Option<Vec<(usize, usize)>> = by_at.iter().copied().collect();
+        let indexed = match (&cells, sources.first()) {
+            (Some(c), Some(src)) if sources.len() == 1 && !c.is_empty() => {
+                let want: std::collections::HashSet<usize> = c.iter().map(|(_, col)| *col).collect();
+                std::iter::once(&src.def.pk).chain(src.def.indexes.iter().map(|ix| &ix.parts)).any(|parts| parts.len() >= want.len() && parts[..want.len()].iter().all(|p| want.contains(&p.col) && p.prefix.is_none()))
+            }
+            _ => false,
+        };
+        let temporary = !by.is_empty() && !indexed;
+        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
-        self.aggs.iter().zip(&self.agg_modes).zip(&self.agg_scales).map(|((e, m), d)| AggState::new(e, *m).map(|a| a.with_scale(*d))).collect()
+        self.aggs.iter().zip(&self.agg_modes).zip(&self.agg_scales).map(|((e, m), d)| AggState::new(e, *m).map(|a| a.with_scale(*d).held(self.temporary))).collect()
     }
 
     /// Its parts can be computed apart and put together: no value depends on
@@ -4976,7 +4989,9 @@ enum AggState {
     /// part's can be put in (ROLLUP subtotals, threads).
     /// `scale`: the digits after the point the argument's type has (AVG
     /// divides with 4 more of them, as MySQL, whatever the values have).
-    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)>, scale: Option<u8> },
+    /// `held`: the running sum is rounded to these digits after each row,
+    /// as MySQL's in the field of its temporary table (Grouping::new).
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)>, scale: Option<u8>, held: Option<u8> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
@@ -5052,6 +5067,14 @@ impl AggState {
         self
     }
 
+    /// The running sum held at the argument's digits (a temporary table's).
+    fn held(mut self, on: bool) -> AggState {
+        if let AggState::Sum { scale, held, distinct: None, .. } = &mut self {
+            *held = scale.filter(|_| on);
+        }
+        self
+    }
+
     /// `mode`: the collation MIN and MAX compare under.
     fn new(e: &Expr, mode: Option<TextMode>) -> Result<AggState, String> {
         let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
@@ -5059,8 +5082,8 @@ impl AggState {
         let set = || distinct.then(std::collections::HashSet::new);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
-            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new(), scale: None },
-            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new(), scale: None },
+            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new(), scale: None, held: None },
+            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new(), scale: None, held: None },
             "min" => AggState::MinMax { best: None, at: 0, max: false, mode },
             "max" => AggState::MinMax { best: None, at: 0, max: true, mode },
             "json_arrayagg" | "json_objectagg" => {
@@ -5188,7 +5211,14 @@ impl AggState {
     fn take(&mut self, v: &Value, at: u64, charge: &Charge) -> Result<(), String> {
         match self {
             AggState::Count { n, .. } => *n += 1,
-            AggState::Sum { acc, float, n, .. } => add_to(acc, float, n, v, charge)?,
+            AggState::Sum { acc, float, n, held, .. } => {
+                add_to(acc, float, n, v, charge)?;
+                if let (Some(d), Some(Value::Dec(m, s))) = (*held, acc.as_mut()) {
+                    if *s > d {
+                        (*m, *s) = (crate::value::rescale(*m, *s, d), d);
+                    }
+                }
+            }
             AggState::MinMax { best, at: from, max, mode } => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 let o = best.as_ref().map(|b| crate::eval::compare_in(v, b, *mode));
