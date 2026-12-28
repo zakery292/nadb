@@ -288,14 +288,6 @@ pub(crate) fn range_end(v: &Value) -> Option<Value> {
 pub(crate) fn twice(v: &Value) -> bool {
     is_later(v) || later(v).is_some()
 }
-/// Does it differ from row to row, or is it of a row further out? (What a
-/// statement says itself finds by a key only the earlier of two equal
-/// hours, as in MySQL.)
-pub(crate) fn by_row(e: &Expr) -> bool {
-    let mut any = false;
-    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(f, _) if f == crate::eval::AS_COLUMN));
-    any
-}
 
 /// `YYYY-MM-DD HH:MM[:SS]...` in seconds since 1970, if it is a date.
 fn seconds(t: &[u8]) -> Option<i64> {
@@ -809,6 +801,9 @@ impl Reader for Over<'_> {
         crate::exec::Layered { base: self.rd, batch: self.batch }.get(key)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if start >= end {
+            return Vec::new();
+        }
         let mut r = crate::fk::merged_scan(self.rd, self.batch, start, end);
         r.truncate(limit);
         r

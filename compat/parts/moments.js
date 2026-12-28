@@ -2,7 +2,7 @@
 // named time zone, in the hour that is there twice (P286). MySQL has another
 // answer there for each plan it may choose; nadb has one: two TIMESTAMPs are
 // the same if they are the same moment, all else is what the clock says
-// (docs/10). Its differences are named in known.js only where MySQL gives
+// (docs/10), also next to a time written in the statement (P302). Its differences are named in known.js only where MySQL gives
 // nadb's answer when it is asked for moments, or without its keys.
 const START = { 'Europe/London': 1792886400, 'America/New_York': 1793505600, 'Australia/Lord_Howe': 1775309400 };
 module.exports = {
@@ -20,6 +20,16 @@ module.exports = {
     if (i === 0) return { sql: `SET time_zone='${this.zone}'`, after: [] };
     const t = () => r.pick(this.tables), c = () => r.pick(['ts', 'ts', 't3']), few = (a) => `${a}.id%${2 + r.below(3)}=0`;
     const [A, B] = [t(), t()], op = () => r.pick(['<', '<=', '>', '>=', '<>']);
+    // A time as it is written, near the hour that is twice.
+    const D = { 'Europe/London': '2026-10-25', 'America/New_York': '2026-11-01', 'Australia/Lord_Howe': '2026-04-05' }[this.zone];
+    const at = () => `'${D} 0${r.below(4)}:${r.pick(['00', '15', '30', '45'])}:00'`, C = c();
+    const said = () => r.pick([`${C}=${at()}`, `${C}=${at()}`, `${C} IN (${at()}, ${at()})`, `${C} BETWEEN ${at()} AND ${at()}`, `${C}${op()}${at()}`, `${C}>=${at()} AND ${C}<${at()}`]);
+    const cond = () => r.pick(['', 'g=1 AND ', 'g IN (0, 2) AND ']) + said();
+    if (r.below(3) === 0) return r.one(
+      () => ({ sql: `SELECT id, ${C} FROM ${A} WHERE ${cond()} ORDER BY id` }),
+      () => ({ sql: `SELECT ${C} FROM ${A} WHERE ${cond()} ORDER BY ${C} LIMIT ${1 + r.below(5)}` }),
+      () => ({ sql: `SELECT COUNT(*) n, MAX(${C}) x, MIN(${C}) y, COUNT(DISTINCT ${C}) d FROM ${A} WHERE ${cond()}` }),
+      () => ({ sql: `SELECT g, COUNT(*) n, MAX(${C}) x, MIN(${C}) y FROM ${A} WHERE ${cond()} GROUP BY g ORDER BY g` }));
     return r.one(
       () => ({ sql: `SELECT a.id, b.id j FROM ${A} a JOIN ${B} b ON a.${c()}=b.${c()} ORDER BY 1, 2` }),
       () => ({ sql: `SELECT a.id, b.id j FROM ${A} a JOIN ${B} b ON a.g=b.g AND a.ts${r.pick(['=', '<=>'])}b.ts ORDER BY 1, 2` }),
