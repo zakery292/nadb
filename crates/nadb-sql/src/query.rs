@@ -6195,7 +6195,7 @@ fn like_match(pat: &Option<String>, name: &str) -> bool {
     eval(&e, &|_, _| None, &mut Ctx::default()).map(|v| truthy(&v)).unwrap_or(false)
 }
 
-pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, String> {
+pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
@@ -6267,7 +6267,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             if matches!(sh, Show::CreateView(_)) {
                 return Err(format!("'{}' is not VIEW", t.name));
             }
-            let sql = crate::describe::create_table(cat, &t);
+            let sql = crate::describe::create_table_now(cat, &t, rd);
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Index(tr) => {
@@ -6315,7 +6315,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
-            let mut rs = show_stmt(show, cat, s)?;
+            let mut rs = show_stmt(show, cat, rd, s)?;
             let names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
             // With no row, the condition is still looked at: an unknown column
             // is an error then too.
@@ -6425,7 +6425,7 @@ mod tests {
         let cat = Catalog::load(db).unwrap();
         let rs = match crate::parse_script(sql).unwrap().remove(0).stmt {
             Stmt::Select(sel) => select(&sel, &cat, db, &mut Ctx::default(), &sess()),
-            Stmt::Show(sh) => show_stmt(&sh, &cat, &sess()),
+            Stmt::Show(sh) => show_stmt(&sh, &cat, db, &sess()),
             _ => panic!("not a select: {}", sql),
         }
         .unwrap_or_else(|e| panic!("{}: {}", sql, e));
@@ -7992,20 +7992,20 @@ mod tests {
     fn show_and_describe() {
         let db = setup();
         let cat = Catalog::load(&db).unwrap();
-        let rs = show_stmt(&Show::Tables { db: None, like: None, full: false }, &cat, &sess()).unwrap();
+        let rs = show_stmt(&Show::Tables { db: None, like: None, full: false }, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.columns[0].name, "Tables_in_app");
         assert_eq!(rs.rows.len(), 2);
         let Stmt::Show(sh) = crate::parse_script("SHOW FULL COLUMNS FROM users").unwrap().remove(0).stmt else { panic!() };
-        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        let rs = show_stmt(&sh, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.rows[0][0].to_text().unwrap(), "id");
         assert_eq!(rs.rows[0][1].to_text().unwrap(), "int");
         assert_eq!(rs.rows[0][4].to_text().unwrap(), "PRI");
         assert_eq!(rs.rows[0][6].to_text().unwrap(), "auto_increment");
         let Stmt::Show(sh) = crate::parse_script("SHOW INDEX FROM users").unwrap().remove(0).stmt else { panic!() };
-        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        let rs = show_stmt(&sh, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.rows.iter().map(|r| r[2].to_text().unwrap()).collect::<Vec<_>>(), vec!["PRIMARY", "ue", "ka"]);
         let Stmt::Show(sh) = crate::parse_script("SHOW CREATE TABLE users").unwrap().remove(0).stmt else { panic!() };
-        assert!(show_stmt(&sh, &cat, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
+        assert!(show_stmt(&sh, &cat, &db, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
     }
 
     /// ROADMAP M3.4: the math, string and hash functions and the variance
@@ -8281,7 +8281,7 @@ mod tests {
         run(&db, "CREATE UNIQUE INDEX u_name ON u (name(4), age DESC) ALGORITHM=INPLACE").unwrap();
         let show = |q: &str| -> Result<Vec<String>, String> {
             let Stmt::Show(sh) = crate::parse_script(q).unwrap().remove(0).stmt else { panic!() };
-            Ok(show_stmt(&sh, &Catalog::load(&db).unwrap(), &sess())?.rows.into_iter().map(|r| r[0].to_text().unwrap()).collect())
+            Ok(show_stmt(&sh, &Catalog::load(&db).unwrap(), &db, &sess())?.rows.into_iter().map(|r| r[0].to_text().unwrap()).collect())
         };
         for (q, want) in [
             ("SHOW COLUMNS FROM u LIKE 'nope'", vec![]),

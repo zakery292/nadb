@@ -178,7 +178,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         data.entry("partitions").or_default().push(vec![s("def"), s(db), s(name), null.clone(), null.clone()]);
         data.entry("tables").or_default().push(vec![
             s("def"), s(db), s(name), s("BASE TABLE"), s("nadb"), n(10), s("Dynamic"), n(0), n(0), n(0), n(0), n(0), n(0),
-            t.auto_increment_start.map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s(&table_collation), null.clone(), s(""),
+            crate::describe::next_auto_increment(t, base).map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s(&table_collation), null.clone(), s(""),
             s(t.comment.as_deref().unwrap_or("")),
         ]);
         }

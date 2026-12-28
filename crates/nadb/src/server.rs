@@ -968,7 +968,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
+                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session),
                             _ => unreachable!(),
                         }))
                         .unwrap_or_else(|p| Err(panic_detail(p)));

@@ -63,3 +63,53 @@ fn a_missing_rule_blocks_and_its_equivalent_clears_it() {
     assert!(code == 3 && said.contains("1 statement does not do what MySQL does"), "{}", said);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--beside`: with a nadb in MySQL's place there is no difference, whatever
+/// is run; one that has a table is not touched.
+#[test]
+fn beside_another_server() {
+    let dir = std::env::temp_dir().join(format!("nadb-check-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ports: Vec<u16> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect::<Vec<_>>().iter().map(|l| l.local_addr().unwrap().port()).collect();
+    let mut node = Command::new(env!("CARGO_BIN_EXE_nadb"))
+        .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", ports[0], ports[1]), "--mysql", &format!("127.0.0.1:{}", ports[2]), "--dir"])
+        .arg(dir.join("data"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let files = [
+        ("a.sql", "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n VARCHAR(9) UNIQUE, at DATETIME DEFAULT CURRENT_TIMESTAMP, f DOUBLE);\nINSERT INTO t (n, f) VALUES ('a', 0.1), ('b', 0.2);\nCREATE VIEW v AS SELECT n FROM t;\n"),
+        ("q.sql", "SELECT *, NOW() FROM t;\nINSERT INTO t (n) VALUES ('A');\nINSERT INTO t (n) VALUES ('c');\nBEGIN;\nUPDATE t SET f = f * 3;\nROLLBACK;\nDELETE FROM t WHERE n = 'b';\nSELECT * FROM v ORDER BY n;\nSELECT UUID();\nSELECT nope FROM t;\n"),
+    ];
+    let to = format!("mysql://root@127.0.0.1:{}", ports[2]);
+    let run = || check(&dir, &files, &["a.sql", "--queries", "q.sql", "--beside", &to, "--report", "r.json"]);
+    let mut got = run();
+    for _ in 0..100 {
+        if got.0 != 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        got = run();
+    }
+    let again = run().0; // what it made there is gone
+    let (_, own) = check(&dir, &[("keep.sql", "CREATE TABLE k (id INT PRIMARY KEY);")], &["keep.sql"]);
+    // Now it has a table of somebody's.
+    let text = |s: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nadb")).args(["sql", "--cluster", &format!("0=D@127.0.0.1:{}:{}", ports[0], ports[1]), s]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    text("CREATE TABLE theirs.t (id INT PRIMARY KEY)");
+    let full = run();
+    let kept = text("SHOW CREATE TABLE theirs.t");
+    let _ = node.kill();
+    let _ = node.wait();
+    let json = std::fs::read_to_string(dir.join("r.json")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((got.0, again), (0, 0), "{}", got.1);
+    assert!(got.1.contains("8 answers compared") || got.1.contains("7 answers compared"), "{}", got.1);
+    assert!(got.1.contains("2 statements refused by both") && got.1.contains("1 table compared whole, 2 rows") && got.1.contains("No difference"), "{}", got.1);
+    assert!(json.contains("\"beside\":{") && !own.contains("Beside"));
+    assert!(full.0 == 2 && full.1.contains("not empty") && kept.contains("theirs") | kept.contains("`t`"), "{} {}", full.1, kept);
+}

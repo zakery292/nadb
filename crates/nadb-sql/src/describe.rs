@@ -218,6 +218,25 @@ pub fn create_table(cat: &Catalog, t: &TableDef) -> String {
     }
 }
 
+/// The next AUTO_INCREMENT value of a table that has such a column.
+pub fn next_auto_increment(t: &TableDef, rd: &dyn crate::catalog::Reader) -> Option<u64> {
+    t.auto_inc_column()?;
+    let used = rd.get(&crate::catalog::catalog_autoinc_key(t.id)).and_then(|b| Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)));
+    Some(used.unwrap_or(0).saturating_add(1))
+}
+
+/// `create_table` with the AUTO_INCREMENT the table is at now: a dump that is
+/// loaded goes on from there.
+pub fn create_table_now(cat: &Catalog, t: &TableDef, rd: &dyn crate::catalog::Reader) -> String {
+    let o = create_table(cat, t);
+    const END: &str = "\n) ENGINE=InnoDB";
+    let (Some(next), Some(i)) = (next_auto_increment(t, rd), o.rfind(END)) else { return o };
+    let (head, tail) = o.split_at(i + END.len());
+    let tail = tail.strip_prefix(" AUTO_INCREMENT=").map_or(tail, |x| x.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let now = if next > 1 { format!(" AUTO_INCREMENT={}", next) } else { String::new() };
+    format!("{}{}{}", head, now, tail)
+}
+
 fn create_table_of(cat: &Catalog, t: &TableDef) -> String {
     let kept = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
     let text = declaration(cat, t).and_then(|ct| written(t, &ct));
@@ -252,7 +271,7 @@ fn plain(t: &TableDef) -> String {
     t.indexes.iter_mut().for_each(|i| i.id = 0);
     t.indexes.sort_by(|a, b| a.name.cmp(&b.name));
     t.comment = t.comment.take().filter(|c| !c.is_empty());
-    t.auto_increment_start = t.auto_increment_start.filter(|n| *n > 1);
+    t.auto_increment_start = None; // (told apart from the text)
     t.shape()
 }
 

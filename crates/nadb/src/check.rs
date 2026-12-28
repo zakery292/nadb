@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use nadb_sql::lexer::{tokenize, Tok, Token};
 
+use crate::check_beside::{self as beside, Conn, Place, Reply};
+
 /// One statement of a file.
 #[derive(Clone, Debug, PartialEq)]
 struct Piece {
@@ -221,6 +223,63 @@ struct Client {
     io: TcpStream,
     /// The database of names without one.
     db: String,
+    /// The same connection on the MySQL beside it, and what nadb said last.
+    twin: Option<Box<Conn>>,
+    /// Tables whose AUTO_INCREMENT the two may not agree on any more.
+    uneven: Vec<String>,
+    said: Reply,
+    in_tx: bool,
+}
+
+/// Send `p` as MySQL's packets.
+pub(crate) fn packets(io: &mut (impl Write + ?Sized), mut seq: u8, p: &[u8]) -> std::io::Result<()> {
+    let mut parts = p.chunks(0xFF_FFFF).collect::<Vec<_>>();
+    if p.len() % 0xFF_FFFF == 0 {
+        parts.push(&[]);
+    }
+    for part in parts {
+        let n = part.len() as u32;
+        io.write_all(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, seq])?;
+        io.write_all(part)?;
+        seq = seq.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// The next packet and its number (reads give up now and then, to look
+/// whether the check was stopped).
+pub(crate) fn packet(io: &mut (impl Read + ?Sized), until: Instant) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut fill = |b: &mut [u8]| {
+        let mut n = 0;
+        while n < b.len() {
+            if STOP.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("stopped"));
+            }
+            match io.read(&mut b[n..]) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(k) => n += k,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                    if Instant::now() > until {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    };
+    let mut out = Vec::new();
+    loop {
+        let mut head = [0; 4];
+        fill(&mut head)?;
+        let n = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+        let from = out.len();
+        out.resize(from + n, 0);
+        fill(&mut out[from..])?;
+        if n < 0xFF_FFFF {
+            return Ok((head[3], out));
+        }
+    }
 }
 
 /// The person pressed Ctrl-C: stop, and clean up.
@@ -231,7 +290,7 @@ impl Client {
         let io = TcpStream::connect(("127.0.0.1", port))?;
         io.set_nodelay(true)?;
         io.set_read_timeout(Some(Duration::from_millis(200)))?;
-        let mut c = Client { io, db: String::new() };
+        let mut c = Client { io, db: String::new(), twin: None, uneven: Vec::new(), said: Reply::default(), in_tx: false };
         c.read(Duration::from_secs(10))?; // its greeting
         // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
         let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
@@ -247,60 +306,27 @@ impl Client {
         }
     }
 
-    fn write(&mut self, mut seq: u8, p: &[u8]) -> std::io::Result<()> {
-        let mut parts = p.chunks(0xFF_FFFF).collect::<Vec<_>>();
-        if p.len() % 0xFF_FFFF == 0 {
-            parts.push(&[]);
-        }
-        for part in parts {
-            let n = part.len() as u32;
-            self.io.write_all(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, seq])?;
-            self.io.write_all(part)?;
-            seq = seq.wrapping_add(1);
-        }
-        Ok(())
-    }
-
-    fn fill(&mut self, b: &mut [u8], until: Instant) -> std::io::Result<()> {
-        let mut n = 0;
-        while n < b.len() {
-            if STOP.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("stopped"));
-            }
-            match self.io.read(&mut b[n..]) {
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(k) => n += k,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
-                    if Instant::now() > until {
-                        return Err(std::io::ErrorKind::TimedOut.into());
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+    fn write(&mut self, seq: u8, p: &[u8]) -> std::io::Result<()> {
+        packets(&mut self.io, seq, p)
     }
 
     fn read(&mut self, wait: Duration) -> std::io::Result<Vec<u8>> {
-        let until = Instant::now() + wait;
-        let mut out = Vec::new();
-        loop {
-            let mut head = [0; 4];
-            self.fill(&mut head, until)?;
-            let n = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
-            let from = out.len();
-            out.resize(from + n, 0);
-            self.fill(&mut out[from..], until)?;
-            if n < 0xFF_FFFF {
-                return Ok(out);
-            }
-        }
+        packet(&mut self.io, Instant::now() + wait).map(|p| p.1)
     }
 
     fn ask(&mut self, command: u8, sql: &[u8], wait: Duration) -> std::io::Result<Answer> {
         let mut p = vec![command];
         p.extend_from_slice(sql);
         self.write(0, &p)?;
+        if self.twin.is_some() && command == 3 {
+            let until = Instant::now() + wait;
+            let io = &mut self.io;
+            self.said = beside::answer(&mut || packet(io, until).map(|p| p.1), &mut self.in_tx)?;
+            return Ok(match &self.said.error {
+                Some((code, e)) => Answer::Error(*code, e.clone()),
+                None => Answer::Fine,
+            });
+        }
         let first = self.read(wait)?;
         let error = |p: &[u8]| Answer::Error(u16::from_le_bytes([p[1], p[2]]), String::from_utf8_lossy(p.get(9..).unwrap_or(&[])).into_owned());
         let is_eof = |p: &[u8]| p.first() == Some(&0xFE) && p.len() < 9;
@@ -699,6 +725,48 @@ struct Check {
     total: usize,
     db: String,
     begins: bool,
+    beside: Option<Beside>,
+}
+
+/// The MySQL beside it, and what came of comparing.
+struct Beside {
+    at: Place,
+    version: String,
+    /// What both take for NOW(), so that it is one answer.
+    clock: u64,
+    compared: usize,
+    /// Refused by both.
+    refused: usize,
+    /// Not compared: the answer is the server's own (UUID(), @@version).
+    own: usize,
+    tables: usize,
+    rows: u64,
+    differs: Vec<Other>,
+    /// Differences told already, by shape.
+    told: HashMap<(String, &'static str), usize>,
+}
+
+struct Other {
+    file: usize,
+    line: usize,
+    what: String,
+    of: beside::Differs,
+    times: usize,
+}
+
+impl Beside {
+    fn note(&mut self, file: usize, line: usize, sql: &[u8], of: beside::Differs) {
+        let i = self.differs.len();
+        let i = *self.told.entry((alike(sql), of.kind)).or_insert(i);
+        if let Some(d) = self.differs.get_mut(i) {
+            d.times += 1;
+            return;
+        }
+        let text = String::from_utf8_lossy(sql).split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = text.chars().take(300).collect();
+        let what = if cut.len() < text.len() { cut + " ..." } else { cut };
+        self.differs.push(Other { file, line, what, of, times: 1 });
+    }
 }
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -710,7 +778,139 @@ impl Check {
         let mut c = Client::connect(self.node.port).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
         c.db = db.to_lowercase();
         c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
+        if let Some(b) = &self.beside {
+            let mut twin = b.at.open()?;
+            let name = db.replace('`', "``");
+            for sql in [format!("CREATE DATABASE IF NOT EXISTS `{}`", name), format!("USE `{}`", name), "SET time_zone = '+00:00'".into(), "SET innodb_lock_wait_timeout = 10".into(), "SET lock_wait_timeout = 10".into()] {
+                twin.run(3, sql.as_bytes(), WAIT).map_err(|e| format!("the MySQL beside it: {}", e))?;
+                if let Some((code, e)) = twin.reply.error.as_ref().filter(|_| !sql.contains("_timeout")) {
+                    return Err(format!("the MySQL beside it refused {}: {} ({})", sql, e, code));
+                }
+            }
+            c.twin = Some(Box::new(twin));
+            c.ask(3, b"SET time_zone = '+00:00'", WAIT).map_err(|e| e.to_string())?;
+        }
         Ok(c)
+    }
+
+    /// Give both the same time (`on`), or each its own: then a long INSERT
+    /// of a dump is read on several threads.
+    fn clock(&self, c: &mut Client, on: bool) {
+        if let (Some(b), Some(_)) = (&self.beside, &c.twin) {
+            let sql = if on { format!("SET timestamp = {}", b.clock) } else { "SET timestamp = DEFAULT".into() };
+            let _ = c.ask(3, sql.as_bytes(), WAIT);
+            let _ = c.twin.as_mut().map(|t| t.run(3, sql.as_bytes(), WAIT));
+        }
+    }
+
+    /// The same statement on the MySQL beside it, after nadb answered:
+    /// whether it was asked, and refused. Differences are noted.
+    fn ask_beside(&mut self, c: &mut Client, file: usize, p: &Piece, s: &Shape, toks: &[Token], ans: &Answer) -> Option<bool> {
+        let b = self.beside.as_mut()?;
+        let twin = c.twin.as_mut()?;
+        let reads = matches!(s.verb.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES" | "(");
+        let writes = matches!(s.verb.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE");
+        let has = |w: &str| toks.iter().any(|t| word(Some(t)) == w);
+        let makes = s.verb.split_once(' ').is_some_and(|(v, k)| matches!(v, "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") && matches!(k.trim_start_matches("TEMPORARY "), "TABLE" | "VIEW" | "INDEX" | "DATABASE" | "SCHEMA"));
+        let turns = matches!(s.verb.as_str(), "USE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE") || s.verb == "SET" && !["GLOBAL", "PERSIST", "PERSIST_ONLY"].iter().any(|w| has(w)) && !p.text.windows(8).any(|w| w.eq_ignore_ascii_case(b"@@global"));
+        if !(reads || writes || makes || turns) || ["OUTFILE", "DUMPFILE", "INFILE"].iter().any(|w| has(w)) {
+            return None;
+        }
+        let refused = match ans {
+            Answer::Lost(_) => return None,
+            Answer::Fine => false,
+            // (What nadb cannot do yet: an INSERT taken back would still use
+            // up an AUTO_INCREMENT number there.)
+            Answer::Error(code, _) if !(reads || matches!(s.verb.as_str(), "UPDATE" | "DELETE") || writes && !matches!(code, 1235 | 1064)) => return None,
+            Answer::Error(..) => true,
+        };
+        // Refused here: only to see whether MySQL takes it. Then it is
+        // taken back, or the two would have different rows from here on.
+        let (before, after): (&[u8], &[u8]) = if !(refused && writes) {
+            (b"", b"")
+        } else if twin.in_tx {
+            (b"SAVEPOINT nadb_check", b"ROLLBACK TO nadb_check")
+        } else {
+            (b"BEGIN", b"ROLLBACK")
+        };
+        let mut run = |command: u8, sql: &[u8]| if sql.is_empty() { Ok(()) } else { twin.run(command, sql, WAIT * 2) };
+        let prepare = if p.marks { 0x16 } else { 3 };
+        if let Err(e) = run(3, before).and_then(|_| run(prepare, &p.text)) {
+            b.note(file, p.line, &p.text, beside::Differs { kind: "no answer", nadb: if refused { "refused it".into() } else { "answered".into() }, mysql: format!("no answer ({})", e) });
+            c.twin = b.at.open().ok().map(Box::new);
+            return None;
+        }
+        let theirs = std::mem::take(&mut twin.reply);
+        let _ = if after.is_empty() { Ok(()) } else { twin.run(3, after, WAIT) };
+        let took = theirs.error.is_none();
+        if p.marks {
+            return Some(!took);
+        }
+        if refused {
+            b.refused += !took as usize;
+        } else if (reads || writes) && beside::is_its_own(&p.text) && took {
+            b.own += 1;
+            return Some(false);
+        } else {
+            b.compared += (reads || writes) as usize;
+        }
+        // (That nadb refuses what MySQL takes is told as what must change; a
+        // "not supported" beside another refusal says nothing.)
+        let ours_only = refused && (took || matches!(ans, Answer::Error(1235 | 1064, _)));
+        if !ours_only && (reads || writes || !took) {
+            if let Some(d) = beside::compare(&c.said, &theirs) {
+                b.note(file, p.line, &p.text, d);
+            }
+        }
+        if matches!(s.verb.as_str(), "INSERT" | "REPLACE") && (!took || refused || s.verb == "REPLACE" || has("IGNORE") || has("DUPLICATE") || has("SELECT")) {
+            c.uneven.push(format!("`{}`.`{}`", s.db.as_deref().unwrap_or(&c.db), s.name));
+        }
+        if !c.uneven.is_empty() && !c.in_tx {
+            c.uneven.sort();
+            c.uneven.dedup();
+            for t in std::mem::take(&mut c.uneven) {
+                let said = std::mem::take(&mut c.said);
+                let asked = c.ask(3, format!("SHOW CREATE TABLE {}", t).as_bytes(), WAIT).is_ok();
+                let ddl = c.said.text(1);
+                let next = ddl.rsplit_once("\n) ENGINE=InnoDB").map(|(_, e)| e.strip_prefix(" AUTO_INCREMENT=").map_or("1", |n| n.split(' ').next().unwrap_or("1")).parse().unwrap_or(1));
+                if let (true, Some(twin)) = (asked && ddl.contains(" AUTO_INCREMENT"), c.twin.as_mut()) {
+                    beside::same_counter(twin, &t, next);
+                }
+                c.said = said;
+            }
+        }
+        Some(!took)
+    }
+
+    /// Compare what the tables hold on both.
+    fn tables_beside(&mut self, when: &str, file: usize) -> Result<(), String> {
+        let Some(at) = self.beside.as_ref().map(|b| b.at.clone()) else { return Ok(()) };
+        let mut c = self.open(&self.db.clone())?;
+        let mut other = at.open()?;
+        let all = beside::tables(&mut other)?;
+        let b = self.beside.as_mut().expect("asked above");
+        (b.tables, b.rows) = (0, 0);
+        for (db, t) in all {
+            let sql = format!("SELECT * FROM `{}`.`{}`", db.replace('`', "``"), t.replace('`', "``"));
+            let long = Duration::from_secs(1800);
+            c.ask(3, sql.as_bytes(), long).map_err(|e| format!("{}.{}: {}", db, t, e))?;
+            if self.missing.contains_key(&format!("{}.{}", db, t).to_lowercase()) && c.said.error.is_some() {
+                continue;
+            }
+            let twin = c.twin.as_mut().ok_or("the MySQL beside it is gone")?;
+            twin.run(3, sql.as_bytes(), long).map_err(|e| format!("the MySQL beside it, {}.{}: {}", db, t, e))?;
+            b.tables += 1;
+            b.rows += twin.reply.count;
+            // (Without ORDER BY either may give them in any order.)
+            if let Some(mut d) = beside::compare(&c.said, &twin.reply).filter(|d| d.kind != "order") {
+                d.kind = match d.kind {
+                    "values" | "rows" => "table",
+                    k => k,
+                };
+                b.note(file, 0, format!("{} {}", sql, when).as_bytes(), d);
+            }
+        }
+        Ok(())
     }
 
     /// Run one statement and judge it: its finding, if there is one to tell.
@@ -734,7 +934,10 @@ impl Check {
                 _ => format!("the connection was lost ({})", e),
             })
         });
+        let other = self.ask_beside(conn, file, p, &s, &toks, &ans);
+        let mysql_takes = other == Some(false);
         match ans {
+            Answer::Error(code, _) if other == Some(true) && !matches!(code, 1235 | 1064) => None, // as MySQL
             Answer::Fine => {
                 if s.verb == "USE" {
                     conn.db = name_at(&toks, 1).0;
@@ -781,20 +984,24 @@ impl Check {
                 }
                 let said = format!("{} ({})", msg.trim_end_matches('.'), code);
                 match code {
-                    1046 | 1049 | 1051 | 1054 | 1109 | 1146 | 1176 | 1305 | 1824 if log || matches!(code, 1046 | 1051 | 1109 | 1146 | 1824) => find(Verdict::Unknown, &said, "MySQL refuses this too, unless what it names was made somewhere that was not given."),
-                    1007 | 1050 | 1060 | 1061 | 1068 | 1091 | 3822 => find(Verdict::Unknown, &said, "MySQL refuses this too, if the files were run in this order."),
+                    1046 | 1049 | 1051 | 1054 | 1109 | 1146 | 1176 | 1305 | 1824 if !mysql_takes && (log || matches!(code, 1046 | 1051 | 1109 | 1146 | 1824)) => find(Verdict::Unknown, &said, "MySQL refuses this too, unless what it names was made somewhere that was not given."),
+                    1007 | 1050 | 1060 | 1061 | 1068 | 1091 | 3822 if !mysql_takes => find(Verdict::Unknown, &said, "MySQL refuses this too, if the files were run in this order."),
                     1213 | 1205 => find(Verdict::Unknown, &said, "It met another connection of the log; alone it may run."),
-                    c if about_rows(c) && log => find(Verdict::Unknown, &said, "It depends on the rows, and these are not the ones it met in MySQL."),
+                    c if about_rows(c) && log && !mysql_takes => find(Verdict::Unknown, &said, "It depends on the rows, and these are not the ones it met in MySQL."),
                     c => {
                         let said = match without_refused(&p.text).filter(|_| s.verb == "CREATE TABLE") {
                             Some(t) if matches!(conn.ask(3, t.as_bytes(), WAIT), Ok(Answer::Fine)) => {
                                 self.made.push(full.clone());
+                                if let Some(twin) = &mut conn.twin {
+                                    let _ = twin.run(3, t.as_bytes(), WAIT);
+                                }
                                 format!("{}. Here it was made without that, to try the rest", said)
                             }
                             _ => said,
                         };
                         let hint = instead(&s, &toks, &msg);
                         let hint = match (hint, c) {
+                            ("", _) if mysql_takes => "The MySQL beside it takes this, with the same rows.",
                             ("", c) if about_rows(c) => "nadb refuses this row. If MySQL took it, look at its sql_mode and at the row.",
                             ("", 1064) => "nadb does not read this. If MySQL does, write it another way, or tell us.",
                             (h, _) => h,
@@ -827,6 +1034,7 @@ impl Check {
         let head = String::from_utf8_lossy(&from.fill_buf().map_err(bad)?[..]).chars().take(200).collect::<String>();
         let dump = head.contains("MySQL dump") || head.contains("MariaDB dump");
         let mut s = Splitter::new(from);
+        self.clock(c, !dump);
         while let Some(p) = s.next().map_err(bad)? {
             if STOP.load(Ordering::Relaxed) {
                 return Err("stopped".into());
@@ -864,13 +1072,17 @@ impl Check {
                 if conns.len() >= 200 {
                     conns.clear();
                 }
-                conns.insert(id, self.open(&self.db.clone())?);
+                let mut c = self.open(&self.db.clone())?;
+                self.clock(&mut c, true);
+                conns.insert(id, c);
             }
             let c = conns.get_mut(&id).unwrap();
             match entry {
                 Logged::Uses(_, db) => {
                     if own_db {
-                        let _ = c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT);
+                        let sql = format!("USE `{}`", db.replace('`', "``"));
+                        let _ = c.ask(3, sql.as_bytes(), WAIT);
+                        let _ = c.twin.as_mut().map(|t| t.run(3, sql.as_bytes(), WAIT));
                         c.db = db.to_lowercase();
                     }
                 }
@@ -982,20 +1194,44 @@ fn files_of(path: &str) -> Result<Vec<PathBuf>, String> {
     if out.is_empty() { Err(format!("{}: no .sql file in it", path)) } else { Ok(out) }
 }
 
-const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--db NAME] [--report FILE.json]
+const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--db NAME] [--report FILE.json] [--beside mysql://USER@HOST:PORT]
 
   FILE.sql   a mysqldump and migrations, in the order they are run; of a folder all .sql by name
   --queries  what the application asks: MySQL's general log or slow log, or a file of SQL
   --db       the database of statements that name none (default: app)
   --report   write the report to a file too, as JSON
+  --beside   an EMPTY MySQL (a container, say), where the same is run and the answers are compared;
+             or mysql://USER@/path/of/mysqld.sock. The password in MYSQL_PWD
 
 It runs them on a nadb of its own, in a temporary folder on this machine, and removes it.
 Exit code: 0 everything given ran, and as in MySQL as far as nadb knows; 1 something must change;
 2 not checked; 3 nothing must change, but something runs differently or is not known: read the report.";
 
+/// The files, then the queries: how many of those there were.
+fn run_all(c: &mut Check, files: &[PathBuf], start: &str, queries: Option<&str>, db: Option<&str>) -> Result<Option<usize>, String> {
+    let mut conn = c.open(start)?;
+    for (i, f) in files.iter().enumerate() {
+        c.script(&mut conn, i, f)?;
+    }
+    drop(conn);
+    if !files.is_empty() {
+        c.tables_beside("(after the files)", files.len() - 1)?;
+    }
+    Ok(match queries {
+        Some(q) => {
+            // (Databases by the names of the log only if the files made them.)
+            let own = db.is_none() && (files.is_empty() || c.db != start);
+            let n = c.log(files.len(), Path::new(q), own)?;
+            c.tables_beside("(after the queries)", files.len())?;
+            Some(n)
+        }
+        None => None,
+    })
+}
+
 /// Returns the exit code.
-pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>) -> i32 {
-    match check(paths, queries, db, json) {
+pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>, beside: Option<&str>) -> i32 {
+    match check(paths, queries, db, json, beside) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("nadb check: {}", e);
@@ -1004,7 +1240,7 @@ pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Opti
     }
 }
 
-fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>) -> Result<i32, String> {
+fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>, beside: Option<&str>) -> Result<i32, String> {
     if paths.is_empty() && queries.is_none() {
         return Err(USAGE.into());
     }
@@ -1029,29 +1265,32 @@ fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option
     let t0 = Instant::now();
     let names: Vec<String> = files.iter().map(|f| f.display().to_string()).chain(queries.map(String::from)).collect();
     let start = db.unwrap_or("app").to_string();
-    let mut c = Check { node: Scratch::start()?, files: names, findings: Vec::new(), ran: HashMap::new(), made: Vec::new(), missing: HashMap::new(), triggers: Vec::new(), seen: HashMap::new(), total: 0, db: start.clone(), begins: false };
-    let mut conn = c.open(&start)?;
-    for (i, f) in files.iter().enumerate() {
-        c.script(&mut conn, i, f)?;
+    let mut c = Check { node: Scratch::start()?, files: names, findings: Vec::new(), ran: HashMap::new(), made: Vec::new(), missing: HashMap::new(), triggers: Vec::new(), seen: HashMap::new(), total: 0, db: start.clone(), begins: false, beside: None };
+    if let Some(b) = beside {
+        let at = Place::read(b)?;
+        let version = beside::empty(&mut at.open()?)?;
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        c.beside = Some(Beside { at, version, clock, compared: 0, refused: 0, own: 0, tables: 0, rows: 0, differs: Vec::new(), told: HashMap::new() });
     }
-    drop(conn);
-    let logged = match queries {
-        Some(q) => {
-            // (Databases by the names of the log only if the files made them.)
-            let own = db.is_none() && (files.is_empty() || c.db != start);
-            Some(c.log(files.len(), Path::new(q), own)?)
+    let done = run_all(&mut c, &files, &start, queries, db);
+    if let Some(b) = &c.beside {
+        // What was made there goes, also when the check was stopped.
+        let stopped = STOP.swap(false, Ordering::Relaxed);
+        if let Err(e) = b.at.open().and_then(|mut m| beside::clean(&mut m)) {
+            eprintln!("nadb check: the databases made on the MySQL beside it are still there: {}", e);
         }
-        None => None,
-    };
+        STOP.store(stopped, Ordering::Relaxed);
+    }
+    let logged = done?;
     let text = c.report(logged, t0.elapsed());
     print!("{}", text);
     if let Some(j) = json {
         std::fs::write(j, c.json(logged)).map_err(|e| format!("{}: {}", j, e))?;
     }
-    Ok(if c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) { 1 } else if c.findings.is_empty() { 0 } else { 3 })
+    Ok(if c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) { 1 } else if c.findings.is_empty() && c.beside.as_ref().is_none_or(|b| b.differs.is_empty()) { 0 } else { 3 })
 }
 
-fn many(n: usize, one: &str, more: &str) -> String {
+pub(crate) fn many(n: usize, one: &str, more: &str) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -1075,7 +1314,13 @@ impl Check {
             None => out.push("The application's own queries: none were given. Give a query log with --queries.".into()),
             Some(_) => out.push("Queries that are not in the log: a yearly report, an error path, a job that did not run while it was written.".into()),
         }
-        out.push("Whether the answers are the same as MySQL's: a statement that runs is a statement that was not refused.".into());
+        out.push(match &self.beside {
+            None => "Whether the answers are the same as MySQL's: a statement that runs is a statement that was not refused. Give an empty MySQL with --beside to compare them.".into(),
+            Some(b) => format!("Two connections at the same moment: the log was run one statement after the other. {} not compared, as the answer is each server's own (UUID(), RAND(), @@version, information_schema).", many(b.own, "answer was", "answers were")),
+        });
+        if self.beside.is_some() {
+            out.push("AUTO_INCREMENT numbers left out: after an INSERT that is refused or meets a row that is there, MySQL skips numbers and nadb does not. The two were made equal again, or every later id would differ.".into());
+        }
         out.push("SQL written in the application's source, its driver, its load, and accounts and rights.".into());
         out
     }
@@ -1088,6 +1333,9 @@ impl Check {
         let mut but = Vec::new();
         if differs > 0 {
             but.push(format!("{} not do what MySQL does", many(differs, "statement does", "statements do")));
+        }
+        if let Some(n) = self.beside.as_ref().map(|b| b.differs.len()).filter(|n| *n > 0) {
+            but.push(format!("{} differently from the MySQL beside it", many(n, "statement answers", "statements answer")));
         }
         if unknown > 0 {
             but.push(format!("{} not known", many(unknown, "statement is", "statements are")));
@@ -1131,6 +1379,23 @@ impl Check {
                 o += &format!("  ... and {} more reasons; --report FILE.json has them all\n", told.len() - SHOWN);
             }
         }
+        if let Some(b) = &self.beside {
+            o += &format!("\nBeside MySQL {}\n  {} compared, {} refused by both\n  {} compared whole, {}\n", b.version, many(b.compared, "answer", "answers"), many(b.refused, "statement", "statements"), many(b.tables, "table", "tables"), many(b.rows as usize, "row", "rows"));
+            if b.differs.is_empty() {
+                o += "  No difference\n";
+            } else {
+                o += &format!("\nAnswers that differ ({})\n", b.differs.len());
+                for d in b.differs.iter().take(SHOWN) {
+                    o += &format!("  {}  {}{}\n      {}: nadb {}\n      {}  MySQL {}\n", self.place(d), d.what, if d.times > 1 { format!("  ({} times)", d.times) } else { String::new() }, d.of.kind, d.of.nadb, " ".repeat(d.of.kind.len()), d.of.mysql);
+                    if d.of.kind == "order" {
+                        o += "      -> Rows that ORDER BY does not tell apart come in any order, in MySQL too: name a unique column last.\n";
+                    }
+                }
+                if b.differs.len() > SHOWN {
+                    o += &format!("  ... and {} more; --report FILE.json has them all\n", b.differs.len() - SHOWN);
+                }
+            }
+        }
         let mut ran: Vec<(&String, &usize)> = self.ran.iter().collect();
         ran.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         let n: usize = ran.iter().map(|(_, n)| **n).sum();
@@ -1148,6 +1413,10 @@ impl Check {
         o
     }
 
+    fn place(&self, d: &Other) -> String {
+        if d.line == 0 { "A table:".into() } else { format!("{}:{}", self.files[d.file], d.line) }
+    }
+
     fn json(&self, logged: Option<usize>) -> String {
         let q = |s: &str| format!("\"{}\"", crate::server::esc(s));
         let count = |v| self.of(v).len();
@@ -1156,11 +1425,16 @@ impl Check {
             .iter()
             .map(|f| format!("{{\"file\":{},\"line\":{},\"verdict\":\"{}\",\"what\":{},\"why\":{},\"instead\":{},\"times\":{}}}", q(&self.files[f.file]), f.line, f.verdict.word(), q(&f.what), q(&f.why), q(&f.instead), f.times))
             .collect();
+        let beside = self.beside.as_ref().map_or(String::new(), |b| {
+            let list: Vec<String> = b.differs.iter().map(|d| format!("{{\"file\":{},\"line\":{},\"sql\":{},\"kind\":{},\"nadb\":{},\"mysql\":{},\"times\":{}}}", q(&self.files[d.file]), d.line, q(&d.what), q(d.of.kind), q(&d.of.nadb), q(&d.of.mysql), d.times)).collect();
+            format!("\"beside\":{{\"version\":{},\"compared\":{},\"refused_by_both\":{},\"not_compared\":{},\"tables\":{},\"rows\":{},\"differs\":[{}]}},", q(&b.version), b.compared, b.refused, b.own, b.tables, b.rows, list.join(","))
+        });
         let mut ran: Vec<String> = self.ran.iter().map(|(v, n)| format!("{}:{}", q(v), n)).collect();
         ran.sort();
         format!(
-            "{{\"nadb\":{},\"statements\":{},\"verdict\":{},\"must_change\":{},\"needs_a_change\":{},\"differs\":{},\"unknown\":{},\"ran\":{{{}}},\"findings\":[{}],\"not_looked_at\":[{}]}}\n",
+            "{{\"nadb\":{},{}\"statements\":{},\"verdict\":{},\"must_change\":{},\"needs_a_change\":{},\"differs\":{},\"unknown\":{},\"ran\":{{{}}},\"findings\":[{}],\"not_looked_at\":[{}]}}\n",
             q(env!("CARGO_PKG_VERSION")),
+            beside,
             self.total,
             q(&self.verdict()),
             count(Verdict::MustChange),

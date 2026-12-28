@@ -8,6 +8,7 @@ module.exports = [
   list('windows', 'window functions and their errors', ['wf']),
   list('json', 'JSON functions one by one', ['jsa', 'jsb']),
   list('times', 'dates and TIME compared with texts, numbers and each other', ['tme', 'tmw']),
+  list('counter', 'the next AUTO_INCREMENT value in SHOW CREATE TABLE', []),
   list('clock', 'SET timestamp: what NOW() says', ['cl']),
   list('subqueries', 'subqueries that many rows ask', ['sp', 'sd']),
   list('writes', 'UPDATE and DELETE over joins, with their errors', ['ma', 'mb', 'mc']),
