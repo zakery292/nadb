@@ -719,7 +719,7 @@ mod tests {
         }
         assert!(matches!(parse_grant("GRANT CREATE TEMPORARY TABLES ON app.t TO a"), Some(Err(e)) if e.starts_with("Illegal GRANT/REVOKE")));
         assert!(matches!(parse_grant("GRANT ALL ON app.t TO a"), Some(Ok(UserStmt::Grant { ref privs, .. })) if privs.len() == PRIVS.len() - 3));
-        for sql in ["GRANT ALL PRIVILEGES ON d.* TO x", "GRANT ALL ON d.t TO x", "REVOKE ALL ON d.* FROM x"] {
+        for sql in ["GRANT ALL PRIVILEGES ON d.* TO x", "REVOKE ALL ON d.* FROM x"] {
             let Some(Ok(UserStmt::Grant { privs, .. } | UserStmt::Revoke { privs, .. })) = parse_grant(sql) else { panic!("{}", sql) };
             assert!(!privs.iter().any(|x| x == "CREATE USER") && privs.len() == PRIVS.len() - 2, "{}", sql);
         }
