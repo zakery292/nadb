@@ -377,11 +377,22 @@ pub fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 
 /// The node that reports itself as Peacekeeper. Other nodes' hints can name a
 /// Peacekeeper that just died (until their election timeout), so they are not trusted.
+///
+/// All are asked at once: one that hangs held up every write by 12 s (P364).
+/// With one found, the others have a moment to name a later term.
 pub fn find_leader(c: &[Member]) -> Option<Member> {
     let mut best: Option<(u64, Member)> = None;
     let (mut talks, mut wrong) = (false, None);
-    for m in c {
-        let r = request(&m.client_addr(), "STATUS");
+    let (tx, rx) = std::sync::mpsc::channel();
+    for m in c.iter().cloned() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let r = request(&m.client_addr(), "STATUS");
+            let _ = tx.send((m, r));
+        });
+    }
+    drop(tx);
+    while let Ok((m, r)) = rx.recv_timeout(if best.is_some() { Duration::from_millis(100) } else { Duration::from_secs(15) }) {
         talks |= r.is_ok();
         wrong = r.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| format!("node {}: {}", m.id, e)).or(wrong);
         if let Ok(r) = r {
@@ -430,7 +441,10 @@ fn write_to_leader(c: &[Member], line: &str) -> String {
 fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
-    let rows: Vec<(Member, std::io::Result<String>)> = c.iter().map(|m| (m.clone(), request(&m.client_addr(), "STATUS"))).collect();
+    let rows: Vec<(Member, std::io::Result<String>)> = std::thread::scope(|s| {
+        let asked: Vec<_> = c.iter().map(|m| (m.clone(), s.spawn(|| request(&m.client_addr(), "STATUS")))).collect();
+        asked.into_iter().map(|(m, t)| (m, t.join().expect("asking a node"))).collect()
+    });
     for (_, r) in &rows {
         if let Ok(r) = r {
             if field(r, "role") == Some("peacekeeper") {
