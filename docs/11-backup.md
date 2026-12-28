@@ -144,6 +144,8 @@ MySQL too when it is given one.
   and nadb has none.
 - Accounts are not in it (they are not where MySQL keeps them): make them anew.
 - A view keeps its definer: that account must exist where it is loaded.
+- A backup taken while an ALTER copies a big table holds the table as it was and
+  the part copied. After the restore the ALTER goes on by itself.
 - The next AUTO_INCREMENT number is not in it: it goes on after the largest id
   that is there. `nadb backup` keeps the counter itself.
 - `FLOAT` as from MySQL: mysqldump writes the digits shown.

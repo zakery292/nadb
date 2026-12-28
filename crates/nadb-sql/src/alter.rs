@@ -1208,6 +1208,10 @@ pub fn copying(rd: &dyn Reader) -> Vec<String> {
 
 /// The next step of the oldest-started copy, None when there is none.
 pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
+    // (While a backup is being restored its tables are not all there yet.)
+    if cat.unfinished.is_some() {
+        return None;
+    }
     let p = catalog_altering_prefix();
     let (key, v) = rd.scan(&p, &prefix_end(&p), 1).pop()?;
     let fail = |table: String, new_id: u32, error: String| {

@@ -248,8 +248,9 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     }?;
     // A table an ALTER is copying takes no write and no other DDL until it
     // ends (the server holds them back; this is the last word). Its own
-    // steps are what writes there.
-    if !matches!(stmt, Stmt::AlterStep) {
+    // steps are what writes there, and a restore of a backup taken
+    // meanwhile (P221).
+    if !matches!(stmt, Stmt::AlterStep | Stmt::Load(_)) {
         crate::alter::refuse_while_copying(&batch, rd)?;
     }
     out.said_id = ctx.more.last_id();
@@ -1253,6 +1254,25 @@ mod tests {
         assert_eq!(r("SELECT * FROM c WHERE id = 1"), vec!["1,1,8,x1"]);
         for w in ["INSERT INTO c (p, v) VALUES (1, 'y')", "UPDATE c SET v = 'z' WHERE id = 2", "UPDATE c SET up = NULL WHERE id = 1", "ALTER TABLE c ADD COLUMN q INT", "DROP TABLE c", "TRUNCATE c", "RENAME TABLE c TO c2"] {
             assert!(run(&db, w).unwrap_err().starts_with("Lock wait timeout exceeded"), "{}", w);
+        }
+        // P221: a backup taken now is restored whole, also piece by piece,
+        // and only then does the ALTER go on.
+        {
+            use crate::load::{Load, Step, LAST_KEY};
+            let to = Mem::default();
+            let load = |step: Step| {
+                let (b, _) = execute(&Stmt::Load(Load { id: "one".into(), step }), "", &Catalog::load(&to).unwrap(), &to, &mut Ctx::new(1_798_329_600_000_000, 42), &Session::default()).unwrap();
+                to.apply(&b);
+            };
+            load(Step::Begin);
+            for piece in db.scan(&[], &LAST_KEY, usize::MAX).chunks(5) {
+                load(Step::Rows(std::sync::Arc::new(piece.to_vec())));
+                assert!(crate::alter::step(&Catalog::load(&to).unwrap(), &to).is_none());
+            }
+            load(Step::End);
+            assert_eq!(self::rows(&to, "SELECT COUNT(*) FROM c"), vec![vec!["8"]]);
+            assert!(steps(&to).unwrap() > 1);
+            assert_eq!(self::rows(&to, "SELECT COUNT(*), COUNT(at) FROM c"), vec![vec!["8", "8"]]);
         }
         // A cascade from another table into it is a write to it too.
         assert!(run(&db, "DELETE FROM p WHERE id = 7").unwrap_err().contains("Lock wait timeout exceeded") || r("SELECT COUNT(*) FROM p") == vec!["7"]);

@@ -1331,7 +1331,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // be missing in the copy. (Here for all of them, INSERT and
                 // the statements of transactions too.)
                 let step = match step {
-                    Ok(true) if copying && !matches!(r.stmt, Stmt::AlterStep) => nadb_sql::alter::refuse_while_copying(&r.batch, &rd).map(|_| true),
+                    Ok(true) if copying && !matches!(r.stmt, Stmt::AlterStep | Stmt::Load(_)) => nadb_sql::alter::refuse_while_copying(&r.batch, &rd).map(|_| true),
                     s => s,
                 };
                 let held = matches!(&step, Err(e) if nadb_sql::alter::is_copying(e));
@@ -1426,6 +1426,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                             next_req += 1;
                             outs.extend(node.step(now(), Input::Write { req, payload, level: opts.durability }));
                             let mut ok = outcome_json(&r.out, Some(node.last_index()));
+                            // (The backup may have been taken during an ALTER: it goes on.)
+                            if matches!(&r.stmt, Stmt::Load(l) if l.step == nadb_sql::load::Step::End) {
+                                (stepping, copying, next_step) = (None, true, Instant::now());
+                            }
                             if r.out.note.as_deref() == Some(nadb_sql::alter::COPYING) {
                                 // The step that ends it answers the client.
                                 if let Some(table) = nadb_sql::alter::starts(&r.batch) {
