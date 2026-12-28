@@ -555,6 +555,20 @@ pub(crate) fn rescale(v: i128, from: u8, to: u8) -> i128 {
     }
 }
 
+/// A DOUBLE as MySQL writes it into a text: with an exponent when it is large
+/// or its digits begin far behind the point (measured on 8.0.45; the text of
+/// a negative one may be shorter. MySQL also cuts its 17th digit: not here).
+fn double_text(v: f64) -> String {
+    let short = format!("{:e}", v.abs());
+    let Some((digits, exp)) = short.split_once('e').and_then(|(m, e)| Some((m.len() - usize::from(m.contains('.')), e.parse::<i32>().ok()? + 1))) else { return format!("{}", v) };
+    let plain = match exp {
+        -14..=0 => digits + 2 + exp.unsigned_abs() as usize <= if v < 0.0 { 21 } else { 24 },
+        16 => digits == 17,
+        e => (1..=15).contains(&e),
+    };
+    if plain { format!("{}", v) } else { format!("{:e}", v) }
+}
+
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
@@ -639,7 +653,7 @@ impl Value {
                 if v.fract() == 0.0 && v.abs() < 1e15 {
                     format!("{}", *v as i64)
                 } else {
-                    format!("{}", v)
+                    double_text(*v)
                 }
             }
             Value::Text(t) | Value::Json(t) => t.clone(),

@@ -973,7 +973,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "maketime" => txt((|| {
             let (h, m) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);
             let (s, f) = time_of(&Value::Text(format!("0:0:{}", text(2)?)))?;
-            ((0..60).contains(&m)).then(|| time_text(((h.abs().min(900) * 60 + m) * 60_000_000 + s).min(MAX_TIME) * if h < 0 { -1 } else { 1 }, f))
+            ((0..60).contains(&m) && arg(2).as_f64()? >= 0.0).then(|| time_text(((h.abs().min(900) * 60 + m) * 60_000_000 + s).min(MAX_TIME) * if h < 0 { -1 } else { 1 }, f))
         })()),
         "datediff" => int(dt().and_then(|x| Some(x.days()? - Dt::parse(arg(1))?.days()?))),
         "timediff" | "addtime" | "subtime" => {

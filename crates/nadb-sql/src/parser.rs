@@ -5,6 +5,7 @@
 use crate::ast::*;
 use crate::fullname;
 use crate::lexer::{tokenize, Tok, Token};
+use crate::query::params::{title, CLOSE, OPEN};
 
 #[path = "rows.rs"]
 pub(crate) mod rows;
@@ -965,12 +966,16 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                let raw = (self.windows || matches!(self.toks[self.p - 1].tok, Tok::Num(_)) && self.src[from..].starts_with("0b") || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| {
+                // (A parameter's literal: `?`, params.rs.)
+                let of_param = self.src[..from].ends_with(OPEN);
+                let raw = (self.windows || of_param || matches!(self.toks[self.p - 1].tok, Tok::Num(_)) && self.src[from..].starts_with("0b") || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| {
                     // (MySQL looks one word ahead after a name: the blanks there are in the title.)
                     let (end, next) = (self.toks[self.p - 1].end, &self.toks[self.p]);
                     let name = matches!(&self.toks[self.p - 1].tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";"));
                     let blanks = self.src.get(end..next.start).filter(|t| name && t.bytes().all(|c| c.is_ascii_whitespace())).map_or(0, str::len);
-                    crate::query::about::as_written(self.src[crate::query::about::title_from(self.src, from)..end + blanks].replace("|\u{1}", "||"))
+                    let from = if of_param { from - OPEN.len() } else { from };
+                    let end = if self.src[end..].starts_with(CLOSE) { end + CLOSE.len() } else { end + blanks };
+                    title(&crate::query::about::as_written(self.src[crate::query::about::title_from(self.src, from)..end].replace("|\u{1}", "||")))
                 }).or_else(|| self.first_text(from));
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {

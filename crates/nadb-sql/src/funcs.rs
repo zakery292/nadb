@@ -56,14 +56,14 @@ struct Kept {
     /// Warnings of values worked out ahead (query::fixed), said once
     /// though each thread of a scan works them out.
     said_ahead: std::collections::HashSet<(u16, String)>,
-    /// The first 1292 (a value that is no number or date) since it was
+    /// The first 1292 or 1411 (a value that is no number or date) since it was
     /// last asked: a strict write fails with it (session::no_zero_divisor).
     truncated: Option<String>,
 }
 
 impl Kept {
     fn add(&mut self, level: crate::warn::Level, code: u16, text: String) {
-        if code == 1292 && level == crate::warn::Level::Warning && self.truncated.is_none() {
+        if matches!(code, 1292 | 1411) && level == crate::warn::Level::Warning && self.truncated.is_none() {
             self.truncated = Some(text.clone());
         }
         self.warned.add(level, code, text);

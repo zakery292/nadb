@@ -18,7 +18,7 @@ class Server {
   constructor(name, at, database) { this.name = name; this.at = at; this.database = database; }
 
   async open() {
-    this.conn = await mysql.createConnection({ ...asText, typeCast, ...this.at, database: this.database });
+    this.conn = await mysql.createConnection({ ...asText, typeCast, maxPreparedStatements: 500, ...this.at, database: this.database });
     this.conn.on('error', () => {}); // the statement under way gets the error
     await this.conn.query("SET time_zone = '+00:00'");
     // What is asked here would fill the disk of a small MySQL with its log.

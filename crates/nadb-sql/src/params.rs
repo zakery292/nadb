@@ -1,0 +1,1187 @@
+//! The parameters of a prepared statement have types, as in MySQL 8: each
+//! gets one from where it stands (`price + ?` beside a DECIMAL is a DECIMAL),
+//! and the value sent is made one of that type. A value of another kind (a
+//! DOUBLE for that DECIMAL) has the statement prepared again: then every
+//! parameter has the type of its value, and keeps it. (Drivers send what
+//! they like: mysql2 a number as DOUBLE, a text as it is.)
+//!
+//! `infer` runs on a connection's node, once for a statement (and again
+//! when the tables change); `write` gives the literal of a value, so the
+//! Peacekeeper runs plain SQL.
+
+use super::*;
+use crate::adjust::leading_number;
+use crate::ast::Insert;
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ty {
+    Int,
+    Dec,
+    Double,
+    Text,
+    /// What bits are taken of.
+    Bytes,
+    Date,
+    DateTime,
+    Time,
+    Json,
+}
+
+/// Where a parameter stands, as far as its literal goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum At {
+    Value,
+    /// In arithmetic.
+    Sum,
+    /// ... that is a division: also with a date, with its fraction.
+    Ratio,
+    /// Compared: a bare literal, so that an index is found.
+    Compare,
+    /// One of COALESCE's or GREATEST's: of their common type.
+    Among,
+    /// A result of CASE or IF: with its own digits.
+    Branch,
+    /// Of an INTERVAL.
+    Seconds,
+    /// The time of day is taken of it (HOUR): of a text that is no date
+    /// the time that it is.
+    Clock,
+    /// What ADDTIME adds to: of a date and time the time.
+    Start,
+    /// A time that is added, or one of TIMEDIFF: with a date it is none.
+    Apart,
+    /// The seconds of SEC_TO_TIME.
+    Elapsed,
+    /// Into a column as it is.
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Param {
+    pub ty: Ty,
+    pub at: At,
+    /// Beside an unsigned one.
+    pub unsigned: bool,
+    /// Of the type of what stands beside it or of a function's argument, and
+    /// stays one: a number sent for a text is not what the next value is.
+    pub beside: bool,
+    /// In a select item that is titled as written.
+    pub titled: bool,
+}
+
+/// What a value was sent as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sent {
+    Null,
+    Int,
+    Dec,
+    Double,
+    Text,
+    Bytes,
+    Date,
+    DateTime,
+    Time,
+}
+
+/// In place of the parameter `i` in the text that `infer` reads: a text
+/// nobody writes.
+pub fn mark(i: usize) -> String {
+    format!("'\u{1}?{}'", i)
+}
+
+fn marked(e: &Expr) -> Option<usize> {
+    if let Expr::Lit(Lit::Str(t)) = e { t.strip_prefix("\u{1}?")?.parse().ok() } else { None }
+}
+
+/// Around the literal of a parameter whose select item is titled as
+/// written: the title says `?` (`title`).
+pub const OPEN: &str = "/*?*/";
+pub const CLOSE: &str = "/*;*/";
+
+/// The title of a select item, from its text.
+pub fn title(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((before, more)) = rest.split_once(OPEN) {
+        out.push_str(before);
+        out.push('?');
+        rest = more.split_once(CLOSE).map_or("", |x| x.1);
+    }
+    out + rest
+}
+
+const ANY_TEXT: Kind = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded(crate::collate::Coll::Ai), members: None, cs: crate::value::Charset::Full, fixed: false };
+
+/// The connection's temporary tables (`db.table`). None: its columns are
+/// not known here (made from a SELECT or another table, or altered).
+pub type Temps = HashMap<String, Option<Arc<TableDef>>>;
+
+struct Infer<'a> {
+    cat: Cow<'a, Catalog>,
+    s: &'a Session,
+    temps: &'a Temps,
+    ctx: Ctx,
+    out: Vec<Param>,
+    told: Vec<bool>,
+    titled: bool,
+    unsigned: bool,
+    beside: bool,
+}
+
+/// The parameters of `st`, which has `n` of them, written as `mark`s.
+/// None: they cannot be told (a table that is not there).
+pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false, titled: false }; n], told: vec![false; n], titled: false, unsigned: false, beside: false };
+    // (A view is a table of its columns here.)
+    for (name, v) in cat.views.iter() {
+        Arc::make_mut(&mut i.cat.to_mut().tables).entry(name.clone()).or_insert_with(|| v.def.clone());
+    }
+    for (name, def) in temps {
+        if let Some(def) = def {
+            i.cat.to_mut().temporary.insert(name.clone(), def.clone());
+        }
+    }
+    i.stmt(st)?;
+    Some(i.out)
+}
+
+fn column_ty(k: &Kind) -> Ty {
+    match k {
+        Kind::Int { .. } | Kind::Year | Kind::Bit { .. } => Ty::Int,
+        Kind::Dec { .. } => Ty::Dec,
+        Kind::Float { .. } => Ty::Double,
+        Kind::Date => Ty::Date,
+        Kind::DateTime { .. } => Ty::DateTime,
+        Kind::Time { .. } => Ty::Time,
+        Kind::Json => Ty::Json,
+        _ => Ty::Text,
+    }
+}
+
+/// ... of what goes into it. (A BIT takes the bytes of a text.)
+fn into_ty(k: &Kind) -> Ty {
+    if matches!(k, Kind::Bit { .. }) { Ty::Bytes } else { column_ty(k) }
+}
+
+/// A NULL of the type: what follows from a parameter's type follows from it.
+fn null_of(ty: Ty) -> Expr {
+    Expr::Cast { e: Box::new(Expr::Lit(Lit::Null)), ty: type_name(ty).into() }
+}
+
+fn type_name(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Int => "signed",
+        Ty::Dec => "decimal(65,30)",
+        Ty::Double => "double",
+        Ty::Text => "char",
+        Ty::Bytes => "binary",
+        Ty::Date => "date",
+        Ty::DateTime => "datetime(6)",
+        Ty::Time => "time(6)",
+        Ty::Json => "json",
+    }
+}
+
+fn sums(o: &str) -> bool {
+    matches!(o, "+" | "-" | "*" | "/" | "%" | "mod" | "div")
+}
+
+/// Those whose parameters take the type of the first other argument (from
+/// the argument given on).
+fn alike(name: &str) -> Option<usize> {
+    match name {
+        "coalesce" | "ifnull" | "nullif" | "greatest" | "least" | "field" | "timediff" | "json_overlaps" | "mod" => Some(0),
+        "if" => Some(1),
+        _ => None,
+    }
+}
+
+/// ... and what is done with it.
+fn argument_at(name: &str, i: usize, a: &[Expr]) -> At {
+    match (name, i) {
+        ("hour" | "minute" | "second" | "microsecond" | "time" | "time_format", 0) => At::Clock,
+        ("extract", _) if a.iter().any(|u| matches!(u, Expr::Lit(Lit::Str(u)) if ["hour", "minute", "second", "microsecond"].iter().any(|w| u.to_ascii_lowercase().starts_with(w)))) => At::Clock,
+        ("addtime" | "subtime", 0) => At::Start,
+        ("addtime" | "subtime" | "timestamp", 1) => At::Apart,
+        ("sec_to_time", 0) => At::Elapsed,
+        _ => At::Value,
+    }
+}
+
+/// The type of a parameter that is argument `i` of `n` (measured: MySQL
+/// 8.0.45 says it of each function at PREPARE).
+fn argument(name: &str, i: usize, n: usize) -> Ty {
+    use Ty::*;
+    let first = |a: Ty, b: Ty| if i == 0 { a } else { b };
+    match name {
+        "abs" | "acos" | "asin" | "atan" | "atan2" | "avg" | "ceil" | "ceiling" | "cos" | "cot" | "degrees" | "exp" | "floor" | "ln" | "log" | "log10" | "log2" | "point" | "pow" | "power" | "radians" | "rand" | "sign" | "sin" | "sqrt" | "sum" | "tan" | "mod" => Double,
+        "round" | "truncate" => first(Dec, Int),
+        "format" => [Dec, Int, Text][i.min(2)],
+        "maketime" => [Int, Int, Dec][i.min(2)],
+        "from_unixtime" => first(Dec, Text),
+        "sec_to_time" | "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => Dec,
+        "bin" | "oct" | "char" | "conv" | "inet_ntoa" | "interval" | "makedate" | "period_add" | "period_diff" | "random_bytes" | "space" | "from_days" | "last_insert_id" | "ntile" | "sleep" => Int,
+        "elt" | "export_set" | "make_set" => first(Int, Text),
+        "left" | "right" | "repeat" | "substr" | "substring" | "mid" | "bin_to_uuid" | "uuid_to_bin" | "sha2" | "nth_value" => first(Text, Int),
+        "lpad" | "rpad" => [Text, Int, Text][i.min(2)],
+        "insert" => [Text, Int, Int, Text][i.min(3)],
+        "locate" | "substring_index" | "regexp_instr" | "regexp_substr" if i >= 2 && i < 5 => Int,
+        "regexp_replace" if i == 3 || i == 4 => Int,
+        "datediff" | "day" | "dayname" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "last_day" | "microsecond" | "minute" | "month" | "monthname" | "quarter" | "second" | "time" | "to_days" | "to_seconds" | "unix_timestamp" | "weekday" | "weekofyear" | "year" | "timestampdiff" | "extract" => DateTime,
+        "week" | "yearweek" => first(DateTime, Int),
+        "date_format" | "time_format" | "convert_tz" => first(DateTime, Text),
+        "timestamp" => first(DateTime, Time),
+        "date" => Date,
+        "addtime" | "subtime" | "time_to_sec" => Time,
+        "json_array_append" | "json_array_insert" | "json_insert" | "json_replace" | "json_set" if i.is_multiple_of(2) => Json,
+        "json_contains" | "json_contains_path" | "json_extract" | "json_keys" | "json_length" | "json_remove" | "json_search" => first(Json, Text),
+        "json_depth" | "json_merge" | "json_merge_patch" | "json_merge_preserve" | "json_pretty" | "json_storage_free" | "json_storage_size" | "json_type" | "json_valid" => Json,
+        "bit_count" | "bit_and" | "bit_or" | "bit_xor" => Bytes,
+        crate::funcs::CHAR_USING if i > 0 && n > 1 => Int,
+        _ => Text,
+    }
+}
+
+/// Those that answer an integer.
+fn counts(name: &str) -> bool {
+    matches!(
+        name,
+        "strcmp" | "field" | "locate" | "instr" | "position" | "ascii" | "ord" | "length" | "octet_length" | "char_length" | "character_length" | "bit_length" | "bit_count" | "find_in_set" | "interval" | "json_length" | "json_depth" | "json_storage_size" | "json_storage_free"
+            | "year" | "quarter" | "month" | "week" | "weekofyear" | "weekday" | "yearweek" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute" | "second" | "microsecond" | "extract" | "datediff" | "to_days" | "to_seconds" | "time_to_sec" | "timestampdiff" | "unix_timestamp" | "period_add" | "period_diff"
+            | "regexp_instr" | "regexp_like" | "crc32" | "inet_aton" | "uncompressed_length" | "sign" | "count" | "row_number" | "rank" | "dense_rank" | "ntile" | "bit_and" | "bit_or" | "bit_xor" | "is_uuid" | "is_ipv4" | "is_ipv6" | "json_contains" | "json_overlaps" | "last_insert_id" | "row_count" | "found_rows" | "connection_id" | "uuid_short"
+    )
+}
+
+/// The type of several values of which one is taken.
+fn one_of(of: &[Ty]) -> Ty {
+    match of {
+        [] => Ty::Bytes,
+        [first, rest @ ..] if rest.iter().all(|t| t == first) => *first,
+        _ if of.iter().all(|t| matches!(t, Ty::Date | Ty::DateTime | Ty::Time)) => Ty::DateTime,
+        _ if of.iter().all(|t| matches!(t, Ty::Int | Ty::Dec)) => Ty::Dec,
+        _ if of.iter().all(|t| matches!(t, Ty::Int | Ty::Dec | Ty::Double)) => Ty::Double,
+        _ => Ty::Text,
+    }
+}
+
+impl Infer<'_> {
+    fn stmt(&mut self, st: &Stmt) -> Option<()> {
+        let table = |t: &TableRef| Select { from: Some(t.clone()), ..Select::nothing() };
+        match st {
+            Stmt::Select(sel) => self.select(sel, &[], &[], None).map(|_| ()),
+            Stmt::Show(Show::Explain { stmt, .. }) => self.stmt(stmt),
+            Stmt::Insert(i) => self.insert(i),
+            Stmt::Update(u) => {
+                let sel = Select { joins: u.joins.clone(), ..table(&u.table) };
+                let of = self.sources(&sel, &[])?.0;
+                for (t, c, e) in &u.sets {
+                    let ty = locate(&of, t.as_deref(), c).map(|(si, ci)| into_ty(&of[si].def.columns[ci].kind));
+                    self.settle(e, ty, At::Column, &of);
+                }
+                self.clauses(&u.filter, &u.order_by, &u.joins, &of)
+            }
+            Stmt::Delete(d) => {
+                let sel = Select { joins: d.joins.clone(), ..table(&d.table) };
+                let of = self.sources(&sel, &[])?.0;
+                self.clauses(&d.filter, &d.order_by, &d.joins, &of)
+            }
+            _ => None,
+        }
+    }
+
+    fn clauses(&mut self, filter: &Option<Expr>, order: &[(Expr, bool)], joins: &[Join], of: &Sources) -> Option<()> {
+        for e in filter.iter().chain(joins.iter().flat_map(|j| j.ons())) {
+            self.settle(e, Some(Ty::Int), At::Value, of);
+        }
+        for (e, _) in order {
+            self.settle(e, None, At::Value, of);
+        }
+        Some(())
+    }
+
+    fn insert(&mut self, i: &Insert) -> Option<()> {
+        let name = if i.table.contains('.') { i.table.clone() } else { format!("{}.{}", self.s.database, i.table) };
+        if self.temps.get(&name).is_some_and(Option::is_none) {
+            return None;
+        }
+        let def = self.cat.get(&name)?.clone();
+        let mut of = one_source(&def);
+        if let Some((a, None)) = &i.row_alias {
+            let new = Source { binding: a.to_ascii_lowercase(), ..of.list[0].clone() };
+            of.list.push(new);
+        }
+        let ty = |k: usize| match &i.columns {
+            Some(c) => c.get(k).and_then(|c| def.column(c)).map(|c| into_ty(&def.columns[c].kind)),
+            None => def.columns.iter().filter(|c| !hidden(&c.name)).nth(k).map(|c| into_ty(&c.kind)),
+        };
+        for row in &i.rows {
+            for (k, e) in row.iter().enumerate() {
+                self.settle(e, ty(k), At::Column, &of);
+            }
+        }
+        if let Some(sel) = &i.select {
+            let exact = sel.items.iter().all(|i| matches!(i, SelItem::Expr(..)));
+            let want: Vec<Option<Ty>> = (0..sel.items.len()).map(|k| ty(k).filter(|_| exact)).collect();
+            self.select(sel, &[], &want, None)?;
+        }
+        for (c, e) in &i.on_duplicate {
+            let ty = def.column(c).map(|c| into_ty(&def.columns[c].kind));
+            self.settle(e, ty, At::Column, &of);
+        }
+        Some(())
+    }
+
+    /// The tables of `sel`, after them those around it, and `sel` with its
+    /// derived tables settled. (Those are not run: only their columns count.)
+    fn sources(&mut self, sel: &Select, around: &[&Sources]) -> Option<(Sources, Select)> {
+        let mut out = sel.clone();
+        // (As they are read: a derived table by its name.)
+        let mut read = Select { from: sel.from.clone(), joins: sel.joins.clone(), ..Select::nothing() };
+        for at in 0..out.from.iter().count() + out.joins.len() {
+            let t = if at == 0 { out.from.as_mut()? } else { &mut out.joins[at - 1].table };
+            let Some(sub) = t.sub.take() else {
+                let full = format!("{}.{}", t.db.as_ref().unwrap_or(&self.s.database), t.name);
+                if self.temps.get(&full).is_some_and(Option::is_none) {
+                    return None;
+                }
+                continue;
+            };
+            let before = if t.lateral { Some(resolve_sources(read.from.as_ref()?, &read.joins[..at.checked_sub(1)?], &self.cat, self.s).ok()?) } else { None };
+            let seen: Vec<&Sources> = before.iter().chain(around.iter().copied()).collect();
+            let (sub, columns) = self.select(&sub, &seen, &[], t.cols.as_deref())?;
+            t.sub = Some(Box::new(sub));
+            self.hold(&t.name, columns);
+            let r = if at == 0 { read.from.as_mut()? } else { &mut read.joins[at - 1].table };
+            (r.sub, r.cols, r.lateral, r.db) = (None, None, false, Some(DERIVED_DB.to_string()));
+        }
+        let mut of = match &read.from {
+            None => Sources::default(),
+            Some(f) => resolve_sources(f, &read.joins, &self.cat, self.s).ok()?,
+        };
+        for a in around {
+            of.list.extend(a.list.iter().cloned());
+        }
+        Some((of, out))
+    }
+
+    fn hold(&mut self, name: &str, columns: Vec<ColDef>) {
+        let name = format!("{}.{}", DERIVED_DB, name);
+        let def = TableDef { id: DERIVED_BASE, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, checks: Vec::new(), comment: None, auto_increment_start: None };
+        Arc::make_mut(&mut self.cat.to_mut().tables).insert(name, Arc::new(def));
+    }
+
+    /// `sel` with typed NULLs for its parameters, and its columns (called
+    /// `names`). `want`: the types its items go into.
+    fn select(&mut self, sel: &Select, around: &[&Sources], want: &[Option<Ty>], names: Option<&[String]>) -> Option<(Select, Vec<ColDef>)> {
+        let (of, mut out) = self.sources(sel, around)?;
+        let mut columns = Vec::new();
+        let made = |name: String, kind: Kind| ColDef { stamp: false, name, kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false };
+        for (k, it) in out.items.iter_mut().enumerate() {
+            match it {
+                SelItem::Expr(e, alias) => {
+                    let before = std::mem::replace(&mut self.titled, alias.as_ref().is_none_or(|a| a.contains('\u{1}')));
+                    *e = self.settle(e, want.get(k).copied().flatten(), if want.is_empty() { At::Value } else { At::Column }, &of);
+                    self.titled = before;
+                    let name = alias.clone().unwrap_or_else(|| if let Expr::Col(_, n) = &*e { n.clone() } else { expr_text(e) });
+                    let kind = match &*e {
+                        Expr::Col(q, n) if !n.starts_with('@') => locate(&of, q.as_deref(), n).map(|(s, c)| of[s].def.columns[c].kind.clone()),
+                        e => computed_column(e, &of, &self.ctx, String::new()).kind.or_else(|| crate::eval::cast_kind(type_name(self.ty(e, &of)))).or(Some(ANY_TEXT)),
+                    };
+                    columns.push(made(name, kind?));
+                }
+                SelItem::Wild(t) => {
+                    let own = of.list.len() - around.iter().map(|a| a.list.len()).sum::<usize>();
+                    let of_it = of.iter().take(own).filter(|s| t.as_ref().is_none_or(|t| called(&s.binding, &t.to_ascii_lowercase())));
+                    columns.extend(of_it.flat_map(|s| s.def.columns.iter().filter(|c| !hidden(&c.name)).cloned()));
+                }
+                // (`*` over USING: each name once is enough here.)
+                SelItem::Joined(_) => columns.extend(of.iter().flat_map(|s| s.def.columns.iter().filter(|c| !hidden(&c.name)).cloned())),
+            }
+        }
+        for (c, n) in columns.iter_mut().zip(names.into_iter().flatten()) {
+            c.name = n.clone();
+        }
+        for j in &mut out.joins {
+            for e in j.ons_mut() {
+                *e = self.settle(e, Some(Ty::Int), At::Value, &of);
+            }
+        }
+        for e in out.filter.iter_mut().chain(out.having.iter_mut()) {
+            *e = self.settle(e, Some(Ty::Int), At::Value, &of);
+        }
+        for e in out.group_by.iter_mut().chain(out.order_by.iter_mut().map(|x| &mut x.0)) {
+            *e = self.settle(e, None, At::Value, &of);
+        }
+        // (A recursive member reads the first ones' columns by this name.)
+        if let Some(own) = recursive_self(sel) {
+            self.hold(&own, columns.clone());
+        }
+        for (_, m) in &mut out.union {
+            let (member, more) = self.select(m, around, want, None)?;
+            for (c, m) in columns.iter_mut().zip(more) {
+                let ty = one_of(&[column_ty(&c.kind), column_ty(&m.kind)]);
+                c.kind = crate::commontype::unite(&[c.kind.clone(), m.kind]).or_else(|| crate::eval::cast_kind(type_name(ty))).unwrap_or(ANY_TEXT);
+            }
+            *m = member;
+        }
+        Some((out, columns))
+    }
+
+    /// Does its type hang on parameters only?
+    fn open(e: &Expr) -> bool {
+        match e {
+            Expr::Unary("-", a) => Self::open(a),
+            Expr::Binary(o, a, b) if sums(o) || matches!(o.as_str(), "|" | "&" | "^") => Self::open(a) && Self::open(b),
+            Expr::Func(n, a) if n == "nullif" => a.first().is_some_and(Self::open) && a.iter().all(Self::open),
+            Expr::Func(n, a) if !matches!(n.as_str(), "field" | "timediff" | "json_overlaps") => alike(n).is_some_and(|k| a.len() > k && a[k..].iter().all(Self::open)),
+            Expr::Case { arms, otherwise, .. } => arms.iter().map(|x| &x.1).chain(otherwise.as_deref()).all(Self::open),
+            e => marked(e).is_some(),
+        }
+    }
+
+    fn ty(&self, e: &Expr, of: &Sources) -> Ty {
+        if let Expr::Subquery(sub) = e {
+            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), titled: false, unsigned: false, beside: false };
+            return i.select(sub, &[of], &[], None).and_then(|(_, c)| Some(column_ty(&c.first()?.kind))).unwrap_or(Ty::Text);
+        }
+        if let Expr::Lit(Lit::Null) = e {
+            return Ty::Bytes;
+        }
+        if let Some(k) = date_kind(e, of) {
+            return column_ty(&k);
+        }
+        if is_json(e, of) {
+            return Ty::Json;
+        }
+        if let Some(k) = num_kind(e, of) {
+            return column_ty(&k);
+        }
+        // What `num_kind` leaves open, since it says how a value is shown.
+        let parts = |es: &mut dyn Iterator<Item = &Expr>| es.filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| self.ty(e, of)).collect::<Vec<_>>();
+        match e {
+            _ if is_bool(e) => Ty::Int,
+            Expr::Unary("~", _) => Ty::Int,
+            Expr::Unary("-", a) => self.sum(&[self.ty(a, of)], ""),
+            Expr::Binary(o, a, b) if sums(o) => self.sum(&[self.ty(a, of), self.ty(b, of)], o),
+            Expr::Binary(..) => Ty::Int,
+            Expr::Func(n, a) if n == "mod" && a.len() == 2 => self.sum(&[self.ty(&a[0], of), self.ty(&a[1], of)], "%"),
+            Expr::Func(n, a) if n == "sum" || n == "avg" => match a.last().map(|a| self.ty(a, of)) {
+                Some(Ty::Text | Ty::Double | Ty::Bytes | Ty::Json) => Ty::Double,
+                _ => Ty::Dec,
+            },
+            // (As MySQL: NULLIF of a date is a text.)
+            Expr::Func(n, a) if n == "nullif" => match a.first().map(|a| self.ty(a, of)) {
+                Some(t @ (Ty::Int | Ty::Dec | Ty::Double)) => t,
+                _ => Ty::Text,
+            },
+            Expr::Func(n, a) if n == "values" || n == window::OVER || n == "lag" || n == "lead" || n == "first_value" || n == "last_value" || n == "nth_value" => a.first().map_or(Ty::Text, |a| self.ty(a, of)),
+            Expr::Func(n, _) if counts(n) => Ty::Int,
+            Expr::Func(n, a) if alike(n).is_some_and(|k| a.len() > k) => one_of(&parts(&mut a[alike(n).unwrap_or(0)..].iter())),
+            Expr::Func(n, a) => match n.as_str() {
+                "floor" | "ceil" | "ceiling" | "percent_rank" | "cume_dist" => Ty::Double,
+                "str_to_date" | "timestamp" => Ty::DateTime,
+                "date_add" | "date_sub" | "adddate" | "subdate" if a.first().is_some_and(|a| self.ty(a, of) == Ty::Time) => Ty::Time,
+                _ => Ty::Text,
+            },
+            Expr::Case { arms, otherwise, .. } => one_of(&parts(&mut arms.iter().map(|x| &x.1).chain(otherwise.as_deref()))),
+            _ => Ty::Text,
+        }
+    }
+
+    /// The type of arithmetic. (A date or a time counts as an integer.)
+    fn sum(&self, of: &[Ty], o: &str) -> Ty {
+        if of.iter().any(|t| matches!(t, Ty::Text | Ty::Bytes | Ty::Double | Ty::Json)) {
+            if o == "div" { Ty::Int } else { Ty::Double }
+        } else if o == "/" || o != "div" && of.contains(&Ty::Dec) {
+            Ty::Dec
+        } else {
+            Ty::Int
+        }
+    }
+
+    /// Several that take the type of the first that has one; else `none`.
+    fn together(&mut self, es: &[&Expr], none: Ty, at: At, of: &Sources) -> Vec<Expr> {
+        let mut ty = None;
+        let mut unsigned = false;
+        let mut out: Vec<Option<Expr>> = es
+            .iter()
+            .map(|e| {
+                if Self::open(e) {
+                    return None;
+                }
+                let x = self.settle(e, None, at, of);
+                // (A NULL says nothing.)
+                if ty.is_none() && x != Expr::Lit(Lit::Null) {
+                    ty = Some(self.ty(&x, of));
+                    unsigned = unsigned_bits(&x, of).is_some();
+                }
+                Some(x)
+            })
+            .collect();
+        // (A text among texts is shown as it is.)
+        let at = if at == At::Among && ty == Some(Ty::Text) { At::Branch } else { at };
+        let before = (std::mem::replace(&mut self.unsigned, unsigned), (self.beside, self.beside = ty.is_some() || self.beside && none == Ty::Text).0);
+        for (e, x) in es.iter().zip(&mut out) {
+            if x.is_none() {
+                *x = Some(self.settle(e, Some(ty.unwrap_or(none)), at, of));
+            }
+        }
+        (self.unsigned, self.beside) = before;
+        out.into_iter().flatten().collect()
+    }
+
+    /// `e` where a function takes a `ty`, whatever has been sent.
+    fn stays(&mut self, e: &Expr, ty: Ty, at: At, of: &Sources) -> Expr {
+        let before = std::mem::replace(&mut self.beside, true);
+        let e = self.settle(e, Some(ty), at, of);
+        self.beside = before;
+        e
+    }
+
+    /// `e` with its parameters typed: `want` is the type it goes into, for
+    /// one that has none of its own.
+    fn settle(&mut self, e: &Expr, want: Option<Ty>, at: At, of: &Sources) -> Expr {
+        if let Some(i) = marked(e) {
+            let ty = want.unwrap_or(Ty::Text);
+            // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
+            // comparisons here. The first says it.)
+            if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside, titled: self.titled };
+            }
+            return null_of(ty);
+        }
+        // (Nothing in it: as it is.)
+        let mut any = false;
+        walk(e, &mut |x| any |= marked(x).is_some() || matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
+        if !any {
+            return e.clone();
+        }
+        let bx = Box::new;
+        let row = |e: &Expr| if let Expr::Func(n, a) = e { (n == "row").then(|| a.clone()) } else { None };
+        match e {
+            Expr::Unary("-", a) => Expr::Unary("-", bx(self.settle(a, Some(want.filter(|_| Self::open(a)).unwrap_or(Ty::Double)), At::Sum, of))),
+            Expr::Unary("~", a) => Expr::Unary("~", bx(self.settle(a, Some(Ty::Bytes), At::Value, of))),
+            Expr::Unary(o, a) => Expr::Unary(o, bx(self.settle(a, Some(Ty::Int), At::Value, of))),
+            Expr::Binary(o, a, b) => {
+                let (none, at) = match o.as_str() {
+                    "and" | "or" | "xor" | "&&" | "||" => {
+                        return Expr::Binary(o.clone(), bx(self.settle(a, Some(Ty::Int), At::Value, of)), bx(self.settle(b, Some(Ty::Int), At::Value, of)));
+                    }
+                    "<<" | ">>" => {
+                        return Expr::Binary(o.clone(), bx(self.settle(a, Some(Ty::Bytes), At::Value, of)), bx(self.settle(b, Some(Ty::Int), At::Value, of)));
+                    }
+                    "div" => (want.unwrap_or(Ty::Int), At::Sum),
+                    "/" => (want.unwrap_or(Ty::Double), At::Ratio),
+                    "|" | "&" | "^" => (want.unwrap_or(Ty::Bytes), At::Value),
+                    o if sums(o) => (want.unwrap_or(Ty::Double), At::Sum),
+                    _ => (Ty::Text, At::Compare),
+                };
+                if let (At::Compare, Some(x), Some(y)) = (at, row(a), row(b)) {
+                    let both: Vec<Vec<Expr>> = x.iter().zip(&y).map(|(a, b)| self.together(&[a, b], Ty::Text, at, of)).collect();
+                    let side = |k: usize| bx(Expr::Func("row".into(), both.iter().map(|p| p[k].clone()).collect()));
+                    return Expr::Binary(o.clone(), side(0), side(1));
+                }
+                let mut x = self.together(&[a, b], none, at, of);
+                let b = x.pop().unwrap_or(Expr::Lit(Lit::Null));
+                Expr::Binary(o.clone(), bx(x.pop().unwrap_or(Expr::Lit(Lit::Null))), bx(b))
+            }
+            Expr::In { e, list, not } => {
+                if let [Expr::Subquery(_)] = list.as_slice() {
+                    return Expr::In { e: bx(self.settle(e, Some(Ty::Text), At::Compare, of)), list: vec![self.settle(&list[0], None, At::Value, of)], not: *not };
+                }
+                if let Some(x) = row(e) {
+                    for (k, x) in x.iter().enumerate() {
+                        let rows: Vec<Vec<Expr>> = list.iter().filter_map(row).collect();
+                        let all: Vec<&Expr> = std::iter::once(x).chain(rows.iter().filter_map(|r| r.get(k))).collect();
+                        self.together(&all, Ty::Text, At::Compare, of);
+                    }
+                    return Expr::In { e: e.clone(), list: Vec::new(), not: *not };
+                }
+                let mut x = self.together(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), Ty::Text, At::Compare, of);
+                let list = x.split_off(1);
+                Expr::In { e: bx(x.remove(0)), list, not: *not }
+            }
+            Expr::Between { e, lo, hi, not } => {
+                let x = self.together(&[e, lo, hi], Ty::Text, At::Compare, of);
+                Expr::Between { e: bx(x[0].clone()), lo: bx(x[1].clone()), hi: bx(x[2].clone()), not: *not }
+            }
+            Expr::Like { e, pat, not } => Expr::Like { e: bx(self.stays(e, Ty::Text, At::Value, of)), pat: bx(self.stays(pat, Ty::Text, At::Value, of)), not: *not },
+            Expr::Is { e, what, not } => Expr::Is { e: bx(self.settle(e, Some(if *what == Lit::Null { Ty::Text } else { Ty::Int }), At::Value, of)), what: what.clone(), not: *not },
+            Expr::Case { operand, arms, otherwise } => {
+                let whens: Vec<Expr> = match operand {
+                    Some(o) => self.together(&std::iter::once(&**o).chain(arms.iter().map(|x| &x.0)).collect::<Vec<_>>(), Ty::Text, At::Compare, of),
+                    None => arms.iter().map(|x| self.settle(&x.0, Some(Ty::Text), At::Value, of)).collect(),
+                };
+                let mut vals = self.together(&arms.iter().map(|x| &x.1).chain(otherwise.as_deref()).collect::<Vec<_>>(), want.unwrap_or(Ty::Text), At::Branch, of);
+                let last = otherwise.as_ref().and_then(|_| vals.pop());
+                let skip = usize::from(operand.is_some());
+                Expr::Case { operand: operand.as_ref().map(|_| bx(whens[0].clone())), arms: whens.iter().skip(skip).cloned().zip(vals).collect(), otherwise: last.map(bx) }
+            }
+            Expr::Cast { e, ty } => {
+                let to = match crate::eval::cast_kind(ty) {
+                    Some(Kind::Time { .. }) => Ty::DateTime,
+                    Some(Kind::Text { .. }) | None if ty.starts_with("binary") => Ty::Bytes,
+                    Some(k) => column_ty(&k),
+                    None => Ty::Text,
+                };
+                Expr::Cast { e: bx(self.stays(e, to, At::Value, of)), ty: ty.clone() }
+            }
+            Expr::Json { e, path, unquote } => Expr::Json { e: bx(self.settle(e, Some(Ty::Json), At::Value, of)), path: path.clone(), unquote: *unquote },
+            Expr::Subquery(sub) => self.select(sub, &[of], &[], None).map_or(Expr::Lit(Lit::Null), |s| Expr::Subquery(Box::new(s.0))),
+            Expr::Exists(sub) => self.select(sub, &[of], &[], None).map_or(Expr::Lit(Lit::Null), |s| Expr::Exists(Box::new(s.0))),
+            Expr::Func(n, a) => Expr::Func(n.clone(), self.arguments(n, a, want, at, of)),
+            e => e.clone(),
+        }
+    }
+
+    fn arguments(&mut self, n: &str, a: &[Expr], want: Option<Ty>, at: At, of: &Sources) -> Vec<Expr> {
+        let settle = |me: &mut Self, e: &Expr, ty: Ty| me.stays(e, ty, At::Value, of);
+        if let Some(k) = alike(n).filter(|k| a.len() > *k) {
+            let (none, at) = match n {
+                "mod" => (want.unwrap_or(Ty::Double), At::Sum),
+                "if" => (want.unwrap_or(Ty::Text), At::Branch),
+                "timediff" => (Ty::Text, At::Apart),
+                "field" | "json_overlaps" => (Ty::Text, At::Compare),
+                "nullif" => (want.unwrap_or(Ty::Text), At::Branch),
+                _ => (want.unwrap_or(Ty::Text), At::Among),
+            };
+            let mut out: Vec<Expr> = a[..k].iter().map(|e| settle(self, e, Ty::Int)).collect();
+            out.extend(self.together(&a[k..].iter().collect::<Vec<_>>(), none, at, of));
+            // (Its answer is the first one, whatever the other is.)
+            if let Some(p) = marked(&a[0]).filter(|_| n == "nullif").and_then(|i| self.out.get_mut(i)) {
+                p.beside = false;
+            }
+            return out;
+        }
+        match (n, a) {
+            // (date, number, unit), however it was written.
+            ("date_add" | "date_sub" | "adddate" | "subdate", [d, x, Expr::Lit(Lit::Str(u))]) => {
+                let (d, x) = (settle(self, d, of_date(u)), self.settle(x, Some(of_count(u)), count_at(u), of));
+                vec![d, x, a[2].clone()]
+            }
+            ("adddate" | "subdate", [d, x]) => vec![settle(self, d, Ty::Date), settle(self, x, Ty::Int)],
+            ("timestampadd", [Expr::Lit(Lit::Str(u)), x, d]) => {
+                let (x, d) = (self.settle(x, Some(of_count(u)), count_at(u), of), settle(self, d, of_date(u)));
+                vec![a[0].clone(), x, d]
+            }
+            ("lag" | "lead", [x, rest @ ..]) => {
+                let x = self.settle(x, None, at, of);
+                let ty = self.ty(&x, of);
+                std::iter::once(x).chain(rest.iter().enumerate().map(|(i, e)| settle(self, e, if i == 0 { Ty::Int } else { ty }))).collect()
+            }
+            // (What the parser puts round another keeps its type.)
+            ("max" | "min", _) if at == At::Value => a.iter().map(|e| self.settle(e, want, At::Among, of)).collect(),
+            (window::OVER | crate::eval::SCALE | "any_value" | "max" | "min", _) => a.iter().map(|e| self.settle(e, want, at, of)).collect(),
+            ("collate", [e, rest @ ..]) => std::iter::once(self.stays(e, Ty::Text, At::Value, of)).chain(rest.iter().cloned()).collect(),
+            // (These look at what the value is.)
+            ("hex" | "json_quote" | "json_array" | "json_object", _) => a.iter().map(|e| self.settle(e, Some(Ty::Text), At::Among, of)).collect(),
+            _ => a.iter().enumerate().map(|(i, e)| self.stays(e, argument(n, i, a.len()), argument_at(n, i, a), of)).collect(),
+        }
+    }
+}
+
+fn of_date(unit: &str) -> Ty {
+    if crate::dates::whole_days(unit) { Ty::Date } else { Ty::DateTime }
+}
+
+fn count_at(unit: &str) -> At {
+    if unit == "second" { At::Seconds } else { At::Value }
+}
+
+fn of_count(unit: &str) -> Ty {
+    match unit {
+        "second" => Ty::Dec,
+        u if u.contains('_') => Ty::Text,
+        _ => Ty::Int,
+    }
+}
+
+/// What a value of the type would be sent as.
+fn natural(sent: Sent, was: Ty) -> Ty {
+    match sent {
+        Sent::Null => was,
+        Sent::Int => Ty::Int,
+        Sent::Dec => Ty::Dec,
+        Sent::Double => Ty::Double,
+        Sent::Text | Sent::Bytes => Ty::Text,
+        Sent::Date => Ty::Date,
+        Sent::DateTime => Ty::DateTime,
+        Sent::Time => Ty::Time,
+    }
+}
+
+/// The type a value has once it is made one of `ty`: another than `ty` if it
+/// cannot be.
+fn becomes(ty: Ty, sent: Sent, v: &str) -> Ty {
+    let text = matches!(sent, Sent::Text | Sent::Bytes);
+    match (ty, sent) {
+        (_, Sent::Null) => ty,
+        (Ty::Int, Sent::Double) => {
+            if v.parse::<f64>().is_ok_and(|f| f.fract() == 0.0 && f.abs() < 9.2e18) { Ty::Int } else { Ty::Double }
+        }
+        (Ty::Int, _) if text => match leading_number(v).0 {
+            Some(n) if n.starts_with('-') || n.contains(['.', 'e', 'E']) || n.trim_start_matches('+').parse::<u64>().is_err() => Ty::Dec,
+            _ => Ty::Int,
+        },
+        (Ty::Int, _) => natural(sent, ty),
+        (Ty::Dec, Sent::Int | Sent::Dec) => Ty::Dec,
+        (Ty::Dec, _) if !text => natural(sent, ty),
+        (Ty::Text | Ty::Bytes, _) if !text => natural(sent, ty),
+        (Ty::Date, _) if text => {
+            let v = crate::dates::cast_date(&Value::Text(v.into()), Some(6));
+            if v.to_text().is_some_and(|t| !t.ends_with(" 00:00:00.000000")) { Ty::DateTime } else { Ty::Date }
+        }
+        (Ty::Date, Sent::Time) => Ty::Time,
+        (Ty::Date, Sent::DateTime | Sent::Int | Sent::Dec | Sent::Double) => Ty::DateTime,
+        _ => ty,
+    }
+}
+
+/// The value without its quotes.
+fn bare(sent: Sent, lit: &str) -> std::borrow::Cow<'_, str> {
+    if !matches!(sent, Sent::Text | Sent::Bytes | Sent::Date | Sent::DateTime | Sent::Time) {
+        return lit.trim_start_matches('(').trim_end_matches(')').into();
+    }
+    if let Some(h) = lit.strip_prefix("X'").and_then(|h| h.strip_suffix('\'')) {
+        return String::from_utf8_lossy(&unhex(h).unwrap_or_default()).into_owned().into();
+    }
+    match crate::lexer::tokenize(lit).ok().and_then(|t| t.into_iter().next()).map(|t| t.tok) {
+        Some(crate::lexer::Tok::Str(s)) => s.into(),
+        _ => lit.into(),
+    }
+}
+
+/// The literals of the values (`lits`, sent as `sent`) of one execution.
+/// `held`: the types the parameters have since a value was of another kind;
+/// `again`: a table has changed since, too.
+pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: &[String], again: bool) -> Vec<String> {
+    let types: Vec<Ty> = params.iter().enumerate().map(|(i, p)| held.as_ref().and_then(|h| h.get(i).copied()).unwrap_or(p.ty)).collect();
+    // (A long text that stays one is not looked at.)
+    let vals: Vec<std::borrow::Cow<str>> = lits.iter().enumerate().map(|(i, l)| if params[i].at == At::Column && matches!(sent[i], Sent::Text | Sent::Int | Sent::Bytes) || !matches!(params[i].at, At::Column | At::Sum | At::Ratio | At::Apart) && matches!((types[i], sent[i]), (Ty::Text | Ty::Bytes | Ty::Json, Sent::Text | Sent::Bytes)) { "".into() } else { bare(sent[i], l) }).collect();
+    let mut now: Vec<Ty> = (0..lits.len()).map(|i| if params[i].at == At::Column { types[i] } else { match (types[i], sent[i], params[i].at) {
+                // (A date in place of a DOUBLE result is a text.)
+                (Ty::Double, Sent::Date | Sent::DateTime | Sent::Time, At::Among | At::Branch) => natural(sent[i], types[i]),
+                // (Where a text or a date is taken, that is what the next one is.)
+                (Ty::Text | Ty::Date, Sent::Int | Sent::Dec | Sent::Double, At::Among | At::Branch | At::Value) if params[i].beside && types[i] == params[i].ty => types[i],
+                // (COALESCE(date, ?): a number before does not make the text after it one.)
+                (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => params[i].ty,
+                // (A number with a point has been one of an INT's kind before.)
+                (Ty::Dec, Sent::Double, _) if params[i].ty == Ty::Int && becomes(Ty::Int, sent[i], &vals[i]) == Ty::Int => Ty::Dec,
+                _ => becomes(types[i], sent[i], &vals[i]),
+            } }).collect();
+    let kept = !again && now == types;
+    if !kept {
+        // (Prepared again, a text is what it looks like: a number, a date, or a text.)
+        for (i, ty) in now.iter_mut().enumerate() {
+            if sent[i] == Sent::Null && matches!(params[i].at, At::Among | At::Branch) {
+                *ty = params[i].ty;
+            }
+            if sent[i] != Sent::Text {
+                // (COALESCE(date, 8) is a text.)
+                if matches!((params[i].at, params[i].ty, sent[i]), (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time, Sent::Int | Sent::Dec | Sent::Double)) {
+                    *ty = natural(sent[i], *ty);
+                }
+                continue;
+            }
+            let v = &*vals[i];
+            let day = v.len() >= 10 && v.as_bytes()[4] == b'-';
+            match (params[i].at, params[i].ty) {
+                (At::Start | At::Apart, Ty::Time) => {
+                    let time = !day && crate::dates::cast_time(&Value::Text(v.into()), 6) != Value::Null;
+                    *ty = if day && v.len() > 10 { Ty::DateTime } else if time { Ty::Time } else { Ty::Text };
+                }
+                (At::Branch | At::Value, Ty::Text) if !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
+                (At::Among | At::Branch | At::Clock, Ty::DateTime) if day && v.len() == 10 => *ty = Ty::Date,
+                (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time) if match params[i].ty {
+                    Ty::Time => day && v.len() == 10 || crate::dates::cast_time(&Value::Text(v.into()), 6) == Value::Null,
+                    _ => !day || crate::dates::cast_date(&Value::Text(v.into()), Some(6)) == Value::Null,
+                } => *ty = Ty::Text,
+                (At::Among | At::Branch | At::Sum | At::Ratio, Ty::Int | Ty::Dec | Ty::Double) if !matches!(leading_number(v), (Some(_), false)) => {
+                    *ty = if matches!(params[i].at, At::Sum | At::Ratio) { Ty::Double } else { Ty::Text };
+                }
+                _ => {}
+            }
+        }
+    }
+    let types = if kept { types } else { held.insert(now).clone() };
+    (0..lits.len())
+        .map(|i| {
+            let l = literal(types[i], &params[i], sent[i], &lits[i], &vals[i]);
+            if !params[i].titled {
+                return l;
+            }
+            // (A text that has the end mark in it.)
+            let l = if l.contains(CLOSE) { l.replace(CLOSE, "/\\*;*/") } else { l };
+            format!("{}{}{}", OPEN, l, CLOSE)
+        })
+        .collect()
+}
+
+fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
+    let at = p.at;
+    let text = matches!(sent, Sent::Text | Sent::Bytes);
+    let temporal = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
+    let cast = |n: &str, digits: u8| format!("CAST({} AS DECIMAL(65,{}))", n, digits);
+    if at == At::Column {
+        // As it is sent. (A date in a number is its digits, a Buffer its text.)
+        if matches!(ty, Ty::Int | Ty::Dec | Ty::Double) && matches!(sent, Sent::Date | Sent::DateTime | Sent::Time) {
+            return digits_of(v);
+        }
+        if sent == Sent::Bytes && !matches!(ty, Ty::Text | Ty::Bytes | Ty::Json) {
+            // (Bytes that are no text are no number.)
+            return if lit.starts_with("X'") { "'\u{fffd}'".into() } else { lit.into() };
+        }
+        // (A DOUBLE is rounded another way than a decimal, and has its own text.)
+        if sent == Sent::Double && matches!(ty, Ty::Text | Ty::Bytes) {
+            return v.parse().ok().and_then(|f| Value::Float(f).to_text()).map_or(lit.into(), |t| format!("'{}'", t));
+        }
+        return if sent == Sent::Double && lit.contains('.') && !lit.contains(['e', 'E']) { format!("{}e0", lit) } else { lit.into() };
+    }
+    if sent == Sent::Null {
+        return match (at, ty) {
+            (At::Value, Ty::Text) if p.beside => "IF(0,'',NULL)".into(),
+            // (Alone in the list of a SELECT it is what the last one was.)
+            (At::Value, Ty::Int | Ty::Dec | Ty::Double) if p.ty == Ty::Text && !p.beside => format!("CAST(NULL AS {})", type_name(ty)),
+            (_, Ty::Text | Ty::Bytes) | (At::Value | At::Compare, _) => lit.into(),
+            (_, Ty::Int) if p.unsigned => "CAST(NULL AS UNSIGNED)".into(),
+            _ => format!("CAST(NULL AS {})", type_name(ty)),
+        };
+    }
+    // With a date and a time, as ADDTIME and TIMEDIFF look at it.
+    let dated = sent == Sent::DateTime || text && v.len() > 10 && v.as_bytes()[4] == b'-';
+    let time = |v: &str| crate::dates::cast_time(&Value::Text(v.into()), 6).to_text().map_or("CAST(NULL AS TIME(6))".to_string(), |t| format!("TIME'{}'", t));
+    match (at, ty) {
+        // (A date and time since the statement was prepared again.)
+        (At::Apart, Ty::DateTime) if p.ty == Ty::Time => return if dated || !text { "CAST(NULL AS TIME(6))".into() } else { time(v) },
+        (At::Apart, Ty::Time) if dated => return "CAST(NULL AS TIME(6))".into(),
+        (At::Apart, Ty::DateTime) if text && !dated => return "CAST(NULL AS DATETIME(6))".into(),
+        (At::Apart, Ty::Text) if text && !dated => return time(v),
+        (At::Start, Ty::Time) if dated => return time(v.get(11..).unwrap_or("")),
+        (At::Clock, Ty::DateTime) if !matches!(sent, Sent::Date | Sent::DateTime | Sent::Time) => {
+            let as_date = crate::dates::cast_date(&if text { Value::Text(v.into()) } else { crate::value::parse_number(v).unwrap_or(Value::Null) }, Some(6));
+            if as_date == Value::Null {
+                return time(clock(v));
+            }
+        }
+        _ => {}
+    }
+    if temporal(ty) || at == At::Apart && dated {
+        let ty = if temporal(ty) { ty } else { Ty::DateTime };
+        // (MySQL reads no time from '1e1', and all of a date and time.)
+        let odd = text && ty == Ty::Time && v.contains(['e', 'E']);
+        let whole = text && ty == Ty::Time && v.contains(':') && v.get(1..).is_some_and(|v| v.contains('-'));
+        let given = if odd { Value::Null } else if text || matches!(sent, Sent::Date | Sent::DateTime | Sent::Time) { Value::Text(v.into()) } else { crate::value::parse_number(v).unwrap_or(Value::Null) };
+        let made = match ty {
+            Ty::Date => crate::dates::cast_date(&given, None),
+            Ty::DateTime => crate::dates::cast_date(&given, Some(6)),
+            _ if sent == Sent::DateTime && at == At::Compare => Value::Text(v.get(11..).unwrap_or("").into()),
+            // (The day counts as one of an interval.)
+            _ if sent == Sent::DateTime => crate::dates::cast_time(&Value::Text(v.get(8..).unwrap_or("").into()), 6),
+            _ => crate::dates::cast_time(&given, 6),
+        }
+        .to_text();
+        if matches!(at, At::Sum | At::Ratio) || at == At::Value && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double) {
+            // As the number it is, or begins with.
+            let n = match made {
+                Some(_) if sent == Sent::Date || sent == Sent::DateTime || whole => digits_of(v),
+                // (A date alone is 20240301.)
+                Some(t) if text && ty == Ty::DateTime && !v.contains(':') && v.contains('-') => digits_of(t.get(..10).unwrap_or(&t)),
+                Some(t) if text || sent == Sent::Time => digits_of(&t),
+                _ => plain_decimal(leading_number(v).0.unwrap_or("0")),
+            };
+            return if ty == Ty::Date && at == At::Sum { n.split('.').next().unwrap_or("0").into() } else { cast(&n, 6) };
+        }
+        let word = match ty {
+            Ty::Date => "DATE",
+            Ty::DateTime => "TIMESTAMP",
+            _ => "TIME",
+        };
+        return match made {
+            // (Of this type by an earlier value: a text is a text here.)
+            _ if text && !temporal(p.ty) && at != At::Apart => as_text(lit),
+            Some(t) if t.contains("-00") && ty != Ty::Time => format!("CAST({} AS {})", lit, type_name(ty)),
+            Some(t) => format!("{}'{}'", word, t),
+            // (Its type still counts.)
+            None if odd => format!("CAST(NULL AS {})", type_name(ty)),
+            // (... and a write is refused for it.)
+            None => format!("CAST({} AS {})", if text { as_text(lit) } else { format!("'{}'", v) }, type_name(ty)),
+        };
+    }
+    if at == At::Value && p.beside && ty == Ty::Text && matches!(sent, Sent::Int | Sent::Dec | Sent::Double) {
+        let float = (sent == Sent::Double).then(|| v.parse().ok().and_then(|f| Value::Float(f).to_text())).flatten();
+        return format!("'{}'", float.unwrap_or(v.into()));
+    }
+    // (Compared as it is, so that an index is found.)
+    if at == At::Compare && sent == Sent::Double {
+        return lit.into();
+    }
+    // A text that is no number, or goes on after one: the statement warns of
+    // it, and a write is refused.
+    if text && matches!(ty, Ty::Int | Ty::Dec | Ty::Double | Ty::Text | Ty::Bytes) && (matches!(ty, Ty::Int | Ty::Dec | Ty::Double) || matches!(at, At::Sum | At::Ratio)) {
+        let (n, more) = leading_number(v);
+        if n.is_none() || more {
+            let lit = as_text(lit);
+            return match ty {
+                // (CASE and IF show it, as MySQL: 'n/a' in place of a price.)
+                Ty::Dec if at == At::Branch || at == At::Value && p.ty == Ty::Text => lit,
+                Ty::Int if p.unsigned => format!("CAST({} AS UNSIGNED)", lit),
+                Ty::Int => format!("CAST({} AS SIGNED)", lit),
+                Ty::Dec => format!("CAST({} AS DECIMAL(65,30))", lit),
+                _ => format!("CAST({} AS DOUBLE)", lit),
+            };
+        }
+    }
+    let number = || plain_decimal(leading_number(v).0.unwrap_or("0"));
+    let double = || match sent {
+        Sent::Date | Sent::DateTime | Sent::Time => format!("{}e0", digits_of(v)),
+        _ => {
+            let n = leading_number(v).0.unwrap_or("0").trim_start_matches('+');
+            let n = if n.contains(['e', 'E']) { n.to_string() } else { format!("{}e0", n) };
+            if n.starts_with('-') { format!("({})", n) } else { n }
+        }
+    };
+    match ty {
+        Ty::Int => {
+            let n = if text { number() } else if sent == Sent::Double { v.parse::<f64>().map_or("0".into(), |f| format!("{}", f as i64)) } else { lit.into() };
+            if p.unsigned && matches!(at, At::Among | At::Branch) && !n.starts_with(['(', '-']) { format!("CAST({} AS UNSIGNED)", n) } else { n }
+        }
+        // (Where a text is wanted it is written with its own digits.)
+        Ty::Dec if matches!(at, At::Compare | At::Branch) || at != At::Among && matches!(p.ty, Ty::Text | Ty::Bytes) => number(),
+        Ty::Dec | Ty::Double if at == At::Seconds => match number() {
+            n if n.contains('.') => cast(&n, 6),
+            n => n,
+        },
+        Ty::Double if at == At::Elapsed => cast(&number(), 30),
+        Ty::Dec => cast(&number(), 30),
+        Ty::Double => double(),
+        _ if matches!(at, At::Sum | At::Ratio) => double(),
+        // A Buffer of text is a text. (Compared with bytes it is bytes.)
+        _ if sent == Sent::Bytes && at != At::Compare => as_text(lit),
+        _ => lit.into(),
+    }
+}
+
+/// The part of `v`, which is no date, that MySQL reads a time from. (In
+/// '12:05:00' it sees a date first, with no day: its time is 0.)
+fn clock(v: &str) -> &str {
+    let (mut rest, mut zero) = (v, false);
+    for most in [u32::MAX, 12, 31] {
+        let (group, after) = rest.split_at(rest.bytes().take_while(u8::is_ascii_digit).count());
+        let Some(n) = group.parse::<u32>().ok().filter(|n| *n <= most) else { return v };
+        zero |= n == 0 && most != u32::MAX;
+        if most == 31 {
+            return match after.trim_start_matches([' ', 'T']) {
+                "" if zero => "0",
+                t if zero && t.len() < after.len() => t,
+                _ => v,
+            };
+        }
+        match after.as_bytes().first() {
+            Some(c) if c.is_ascii_punctuation() => rest = &after[1..],
+            _ => return v,
+        }
+    }
+    v
+}
+
+/// The literal of bytes as that of a text, if they are one.
+fn as_text(lit: &str) -> String {
+    match lit.strip_prefix("X'").and_then(|h| unhex(h.strip_suffix('\'')?)).and_then(|b| String::from_utf8(b).ok()) {
+        Some(t) => format!("'{}'", t.replace('\\', "\\\\").replace('\'', "\\'").replace('\0', "\\0")),
+        None => lit.into(),
+    }
+}
+
+fn unhex(h: &str) -> Option<Vec<u8>> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
+}
+
+/// A date or time as the number of its digits.
+fn digits_of(v: &str) -> String {
+    let n: String = v.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    if v.starts_with('-') { format!("(-{})", n) } else { n }
+}
+
+/// A number written out, without an exponent; a negative one in brackets.
+fn plain_decimal(n: &str) -> String {
+    let n = n.trim_start_matches('+');
+    let (minus, n) = n.strip_prefix('-').map_or((false, n), |n| (true, n));
+    let made = match n.split_once(['e', 'E']) {
+        None => n.to_string(),
+        Some((m, e)) => {
+            let (whole, frac) = m.split_once('.').unwrap_or((m, ""));
+            let digits = format!("{}{}", whole, frac);
+            let point = whole.len() as i64 + e.parse::<i64>().unwrap_or(if e.starts_with('-') { -200 } else { 200 }).clamp(-200, 200);
+            if digits.bytes().all(|c| c == b'0') {
+                "0".into()
+            } else if point <= 0 {
+                format!("0.{}{}", "0".repeat(-point as usize), digits)
+            } else if point as usize >= digits.len() {
+                format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+            }
+        }
+    };
+    if minus { format!("(-{})", made) } else { made }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Db;
+
+    fn db() -> Db {
+        let db = Db::new();
+        db.ok("CREATE TABLE pt (id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, d DECIMAL(10,2), f DOUBLE, dt DATE, ts DATETIME, tm TIME, s VARCHAR(30), j JSON)");
+        db
+    }
+
+    fn marked_text(sql: &str) -> (String, usize) {
+        let mut parts = sql.split('?');
+        let first = parts.next().unwrap().to_string();
+        parts.enumerate().fold((first, 0), |(t, _), (i, p)| (t + &mark(i) + p, i + 1))
+    }
+
+    /// Measured: what comes after a number where a text is taken is a text
+    /// again; where nothing else says what it is, it is a number still.
+    #[test]
+    fn a_text_after_a_number() {
+        let db = db();
+        db.ok("INSERT INTO pt (id, i, d) VALUES (1, 5, 2.5)");
+        let of = [
+            ("SELECT COALESCE(s, ?) FROM pt", "2026-03-04"),
+            ("SELECT IF(i > 0, ?, s) FROM pt", "2026-03-04"),
+            ("SELECT COALESCE(dt, ?) FROM pt", "2026-03-04"),
+            ("SELECT UPPER(?)", "2026-03-04"),
+            ("SELECT CONCAT(?, '')", "2026-03-04"),
+            ("SELECT UPPER(IF(1, ?, NULL))", "2026-03-04"),
+            ("SELECT UPPER((SELECT ?))", "2026-03-04"),
+            ("SELECT LEFT(?, 99)", "2026-03-04"),
+            ("SELECT CAST(? AS CHAR)", "2026-03-04"),
+            ("SELECT ?", "2026"),
+            ("SELECT CASE WHEN i > 0 THEN ? END FROM pt", "2026"),
+            ("SELECT NULLIF(?, 'x')", "2026"),
+            ("SELECT HEX(?)", "7EA"),
+        ];
+        for (sql, want) in of {
+            let mut held = None;
+            for (kind, lit) in [(Sent::Int, "5"), (Sent::Null, "NULL")] {
+                run(&db, sql, &mut held, &[(kind, lit)]);
+            }
+            assert_eq!(run(&db, sql, &mut held, &[(Sent::Text, "'2026-03-04'")]), want, "{}", sql);
+        }
+        // (The other one, a DOUBLE for an INT, has the statement prepared again.)
+        let mut held = None;
+        let sql = "SELECT COALESCE(dt, ?) FROM pt WHERE i <> ?";
+        run(&db, sql, &mut held, &[(Sent::Double, "8"), (Sent::Double, "1.5")]);
+        assert_eq!(run(&db, sql, &mut held, &[(Sent::Text, "'2026-03-04'"), (Sent::Double, "1.5")]), "2026-03-04");
+    }
+
+    fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
+        let (text, n) = marked_text(sql);
+        let st = crate::parse_script(&text).unwrap().pop().unwrap().stmt;
+        infer(&st, n, cat, &Db::new().s, temps)
+    }
+
+    /// Measured: the types MySQL 8.0.45 gives them at PREPARE.
+    #[test]
+    fn a_parameter_has_the_type_of_its_place() {
+        use Ty::*;
+        let db = db();
+        let cat = Catalog::load(&db).unwrap();
+        let of: &[(&str, &[Ty])] = &[
+            ("SELECT d + ? FROM pt", &[Dec]),
+            ("SELECT i * ?, f / ?, s - ? FROM pt", &[Int, Double, Text]),
+            ("SELECT ?, ? + 1, ? + ?", &[Text, Int, Double, Double]),
+            ("SELECT 1 FROM pt WHERE d > ? AND i IN (?, 3) AND ts BETWEEN ? AND ? AND s = ?", &[Dec, Int, DateTime, DateTime, Text]),
+            ("SELECT 1 FROM pt WHERE ? AND ? = ? OR (i, d) = (?, ?)", &[Int, Text, Text, Int, Dec]),
+            ("SELECT 1 FROM pt WHERE (i, dt) IN ((?, ?), (?, ?))", &[Int, Date, Int, Date]),
+            ("SELECT COALESCE(d, ?), IF(?, ?, i), NULLIF(?, f), CASE i WHEN ? THEN ? ELSE d END FROM pt", &[Dec, Int, Int, Double, Int, Dec]),
+            ("SELECT ROUND(?, ?), LEFT(?, ?), YEAR(?), CONCAT(?, 1), SQRT(?)", &[Dec, Int, Text, Int, DateTime, Text, Double]),
+            ("SELECT DATE_ADD(?, INTERVAL ? DAY), ? + INTERVAL ? SECOND", &[Date, Int, DateTime, Dec]),
+            ("SELECT CAST(? AS SIGNED), CAST(? AS CHAR), JSON_EXTRACT(?, ?)", &[Int, Text, Json, Text]),
+            ("SELECT q.t + ? FROM (SELECT SUM(d) t, ? z FROM pt WHERE i > ?) q", &[Dec, Text, Int]),
+            ("WITH w AS (SELECT d + ? p FROM pt) SELECT p FROM w WHERE p > ?", &[Dec, Dec]),
+            ("SELECT 1 FROM pt WHERE d > (SELECT MAX(x.d) * ? FROM pt x WHERE x.id = pt.id AND x.ts < ?)", &[Dec, DateTime]),
+            ("SELECT i FROM pt UNION SELECT ? HAVING ? > 1", &[Text, Int]),
+            ("INSERT INTO pt (d, ts, s) VALUES (?, ?, ?), (? + 1, NOW(), ?)", &[Dec, DateTime, Text, Int, Text]),
+            ("INSERT INTO pt (id, d) SELECT ?, d * ? FROM pt WHERE s = ? ON DUPLICATE KEY UPDATE d = VALUES(d) + ?", &[Int, Dec, Text, Dec]),
+            ("UPDATE pt SET d = d * ?, dt = ? WHERE i > ? LIMIT 3", &[Dec, Date, Int]),
+            ("DELETE FROM pt WHERE tm < ?", &[Time]),
+        ];
+        for (sql, want) in of {
+            let got: Vec<Ty> = told(&cat, sql, &Temps::new()).unwrap_or_default().iter().map(|p| p.ty).collect();
+            assert_eq!(got, *want, "{}", sql);
+        }
+        assert!(told(&cat, "SELECT x + ? FROM nope", &Temps::new()).is_none());
+        // A temporary table hides the table, also one whose columns are not known.
+        let Stmt::CreateTable(ct) = crate::parse_script("CREATE TEMPORARY TABLE pt (d DATE)").unwrap().pop().unwrap().stmt else { panic!() };
+        let name = format!("{}.pt", Db::new().s.database);
+        let def = TableDef { temporary: true, ..TableDef::new(&ct, 9, &name).unwrap() };
+        let with = |d| told(&cat, "SELECT 1 FROM pt WHERE d = ?", &Temps::from([(name.clone(), d)])).map(|p| p[0].ty);
+        assert_eq!(with(Some(Arc::new(def))), Some(Date));
+        assert_eq!(with(None), None);
+    }
+
+    fn run(db: &Db, sql: &str, held: &mut Option<Vec<Ty>>, vals: &[(Sent, &str)]) -> String {
+        let cat = Catalog::load(db).unwrap();
+        let params = told(&cat, sql, &Temps::new()).unwrap();
+        let (sent, lits): (Vec<Sent>, Vec<String>) = vals.iter().map(|(s, l)| (*s, l.to_string())).unzip();
+        let mut lits = write(&params, held, &sent, &lits, false).into_iter();
+        let text: String = sql.split('?').enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { lits.next().unwrap() + p }).collect();
+        db.q(&text)
+    }
+
+    #[test]
+    fn a_text_beside_a_decimal_is_one() {
+        use Sent::{Double, Text};
+        let db = db();
+        db.ok("INSERT INTO pt (id, i, d, s, dt) VALUES (1, 3, 0.10, 'a', '2024-03-01')");
+        let q = |sql: &str, vals: &[(Sent, &str)]| run(&db, sql, &mut None, vals);
+        assert_eq!(q("SELECT d + ? = 0.3 FROM pt", &[(Text, "'0.2'")]), "1");
+        assert_eq!(q("SELECT i * ? FROM pt", &[(Text, "'2'")]), "6");
+        assert_eq!(q("SELECT id FROM pt WHERE d = ? AND i IN (?, ?)", &[(Text, "'0.1'"), (Text, "'9'"), (Text, "'3'")]), "1");
+        assert_eq!(q("SELECT IF(i > ?, ?, d) FROM pt", &[(Text, "'1'"), (Text, "'n/a'")]), "n/a");
+        assert_eq!(q("SELECT DATE_ADD(?, INTERVAL ? DAY)", &[(Text, "'2024-02-28'"), (Text, "'2'")]), "2024-03-01");
+        assert_eq!(q("SELECT i + ? FROM pt", &[(Double, "0.5")]), "3.5");
+        assert_eq!(q("SELECT i + ? FROM pt", &[(Sent::Null, "NULL")]), "NULL");
+        // The value is never read as SQL.
+        assert_eq!(q("SELECT CONCAT(s, ?) FROM pt", &[(Text, "'/*;*/ b\\'c'")]), "a/*;*/ b'c");
+    }
+
+    /// MySQL prepares again for a value of another kind, and that stays.
+    #[test]
+    fn a_value_of_another_kind_changes_the_type() {
+        let db = db();
+        let mut held = None;
+        run(&db, "SELECT 1 FROM pt WHERE i = ?", &mut held, &[(Sent::Text, "'7'")]);
+        assert_eq!(held, None);
+        run(&db, "SELECT 1 FROM pt WHERE i = ?", &mut held, &[(Sent::Text, "'1.5'")]);
+        assert_eq!(held, Some(vec![Ty::Dec]));
+        run(&db, "SELECT 1 FROM pt WHERE i = ?", &mut held, &[(Sent::Text, "'7'")]);
+        assert_eq!(held, Some(vec![Ty::Dec]));
+    }
+
+    #[test]
+    fn a_select_item_is_titled_as_written() {
+        assert_eq!(title(&format!("{o}'a'{c} + {o}2{c}", o = OPEN, c = CLOSE)), "? + ?");
+        assert_eq!(title("a + 1"), "a + 1");
+    }
+
+    #[test]
+    fn a_time_is_read_from_what_is_no_date() {
+        for (v, want) in [("10:20:30.5", "10:20:30.5"), ("12:05:00", "0"), ("08:00:00", "0"), ("100:00:00", "0"), ("2026-00-00 05:06:07", "05:06:07"), ("1 10:00:00", "1 10:00:00"), ("-01:00:00", "-01:00:00"), ("10:20", "10:20"), ("", ""), ("é:0:0", "é:0:0")] {
+            assert_eq!(clock(v), want, "{}", v);
+        }
+    }
+
+    #[test]
+    fn numbers_without_an_exponent() {
+        for (n, want) in [("1e3", "1000"), ("1.25e1", "12.5"), ("-5e-3", "(-0.005)"), ("+7", "7"), ("0e99", "0")] {
+            assert_eq!(plain_decimal(n), want);
+        }
+    }
+}

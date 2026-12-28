@@ -1142,7 +1142,8 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 return Ok(Value::Null);
             }
             let was = (matches!(v, Value::Text(_) | Value::Bytes(_)) || ty.ends_with(')')).then(|| v.clone());
-            let r = cast(v, ty)?;
+            // (A refused DECIMAL names what is cast.)
+            let r = cast(v, ty).map_err(|m| if m.contains(" specified for ") { m.replacen("''", &if let Expr::Lit(Lit::Str(t)) = &**e { format!("''{}''", t) } else { format!("'{}'", crate::query::expr_text(e)) }, 1) } else { m })?;
             for (code, text) in was.map_or(Vec::new(), |v| crate::warn::of_cast(&v, ty, &r)) {
                 ctx.more.warn(code, text);
             }
@@ -1390,7 +1391,7 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
         let args: Vec<u64> = ty.split(['(', ',', ')']).skip(1).filter_map(|n| n.trim().parse().ok()).collect();
         crate::alter::decimal_args(&args, "")?;
     }
-    if ty == crate::query::about::BOUND || ty.starts_with(crate::query::about::VARIABLE) {
+    if ty.starts_with(crate::query::about::VARIABLE) {
         return Ok(v);
     }
     let Some(kind) = cast_kind(ty) else {
@@ -1571,7 +1572,11 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             v => Value::Text(v.to_text().unwrap_or_default().bytes().map(|x| format!("{:02X}", x)).collect()),
         },
         "unhex" => match arg(0).to_text() {
-            Some(h) if h.len() % 2 == 0 && h.bytes().all(|c| c.is_ascii_hexdigit()) => Value::Bytes((0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()),
+            // ('5' is '05'.)
+            Some(h) if h.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                let h = if h.len() % 2 == 1 { format!("0{}", h) } else { h };
+                Value::Bytes((0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect())
+            }
             _ => Value::Null,
         },
         "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),

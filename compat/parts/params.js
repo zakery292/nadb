@@ -1,0 +1,56 @@
+// Prepared statements with parameters: mysql2 sends a number as DOUBLE and a
+// text as it is, and MySQL takes each for what stands beside it (`price + ?`
+// given '1.5' is a DECIMAL). Values here are what an application sends for a
+// column of the type.
+module.exports = {
+  name: 'params', about: 'parameters beside columns of each type, in reads and writes', perRound: 60,
+  tables: ['pa', 'pb'],
+  setup: (r) => [
+    'CREATE TABLE pa (id INT PRIMARY KEY, i INT, m DECIMAL(10,2), f DOUBLE, s VARCHAR(20), d DATE, t DATETIME, g INT, c TIME, KEY ki (i), KEY km (m), KEY kt (t), KEY ks (s))',
+    `INSERT INTO pa VALUES ${r.times(20, (n) => `(${n},${[r.pick(['NULL', r.below(9)]), r.pick(['NULL', (r.below(900) / 100).toFixed(2)]), r.pick(['NULL', r.below(40) / 8]), r.pick(['NULL', "'a'", "'B'", "'cd'", "'7'"]),
+      r.pick(['NULL', `'2024-0${1 + r.below(9)}-1${r.below(9)}'`]), r.pick(['NULL', `'2024-0${1 + r.below(9)}-1${r.below(9)} 0${r.below(9)}:30:00'`]), r.below(3), r.pick(['NULL', `'0${r.below(9)}:15:00'`])]})`)}`,
+    'CREATE TABLE pb (k INT PRIMARY KEY, m DECIMAL(12,4), n INT, s VARCHAR(20), t DATETIME)',
+    `INSERT INTO pb VALUES ${r.times(8, (n) => `(${n},${(r.below(99999) / 1000).toFixed(3)},${r.below(9)},'${r.pick(['x', 'Y'])}','2024-02-0${1 + r.below(9)} 12:00:00')`)}`,
+  ],
+  next(r) {
+    const p = [];
+    const whole = () => (p.push(r.pick([String(r.below(9)), r.below(9)])), '?');
+    const part = () => (p.push(r.pick([(r.below(900) / 100).toFixed(2), String(r.below(9)), r.below(9)])), '?');
+    const text = () => (p.push(r.pick(['a', 'b', 'cd', '7', "it's", '?'])), '?');
+    // (Of a text one execution sends a number, the next one a text again.)
+    const any = () => (p.push(r.pick(['a', 'b-7', '7.5', '2024-05-11', 1 + r.below(8), 1.5, null])), '?');
+    const day = () => (p.push(`2024-0${1 + r.below(9)}-1${r.below(9)}`), '?');
+    const time = () => (p.push(`2024-0${1 + r.below(9)}-1${r.below(9)}${r.pick(['', ' 05:30:00'])}`), '?');
+    const clock = () => (p.push(r.pick(['10:20:30.5', '08:45:59', '10:20', '7', '102030', '2024-05-11 08:07:06', '2024-05-11 08:07:06.25', 'x'])), '?');
+    const op = () => r.pick(['+', '-', '*', '/', '%']);
+    const cmp = () => r.pick(['=', '<', '>=', '<>']);
+    const test = () => r.one(
+      () => `i ${cmp()} ${whole()}`, () => `m ${cmp()} ${part()}`, () => `s ${cmp()} ${text()}`, () => `d ${cmp()} ${day()}`, () => `t ${cmp()} ${time()}`,
+      () => `i IN (${whole()}, ${whole()})`, () => `m BETWEEN ${part()} AND ${part()}`, () => `t >= ${day()} AND t < DATE_ADD(${day()}, INTERVAL ${whole()} DAY)`,
+      () => `s LIKE CONCAT(${text()}, '%')`, () => `(${whole()} = 3 OR g = ${whole()})`, () => `m ${op()} ${part()} > 2`, () => `(i, g) = (${whole()}, ${whole()})`);
+    const value = () => r.one(
+      () => `m ${op()} ${part()}`, () => `i ${r.pick(['+', '-', '*'])} ${whole()}`, () => `f ${r.pick(['+', '*'])} ${whole()}`, () => `COALESCE(m, ${part()})`, () => `IF(g = ${whole()}, ${text()}, s)`,
+      () => `CASE WHEN m > ${part()} THEN ${text()} ELSE ${text()} END`, () => `CONCAT(s, ${text()})`, () => `ROUND(m * ${part()}, 2)`, () => `COALESCE(i, ${whole()})`, () => `DATEDIFF(d, ${day()})`, () => `d + INTERVAL ${whole()} DAY`,
+      () => `${r.pick(['HOUR', 'MINUTE', 'SECOND', 'TIME', 'TIME_TO_SEC'])}(${clock()})`, () => `TIMEDIFF(${r.pick(['c', 't', '?'])}, ${clock()})`.replace('?,', () => (p.push('2024-05-10 01:00:00'), p.push(p.splice(-2, 1)[0]), '?,')), () => `TIMEDIFF(${clock()}, ${r.pick(['c', 't'])})`,
+      () => `ADDTIME(${r.pick(['c', 't'])}, ${clock()})`, () => `SUBTIME(${(p.push(r.pick(['10:20:30.5', '08:45:59', '10:20', '7'])), '?')}, '00:00:01')`, () => `SEC_TO_TIME(${whole()})`, () => `GREATEST(i, ${whole()})`, () => `LEAST(t, ${time()})`,
+      () => `COALESCE(s, ${any()})`, () => `COALESCE(d, ${any()})`, () => `IF(g = ${whole()}, ${any()}, s)`, () => `IF(g = 1, ${any()}, i)`, () => `CASE g WHEN 0 THEN ${any()} ELSE m END`, () => `CASE WHEN g < 2 THEN ${any()} END`, () => `NULLIF(${any()}, 'a')`,
+      () => `${r.pick(['UPPER', 'LENGTH', 'QUOTE', 'REVERSE', 'MD5', 'JSON_ARRAY', 'HEX', ''])}(${any()})`, () => `UPPER((SELECT ${any()}))`,
+      () => `CONCAT_WS('-', s, ${any()}, ${any()})`, () => `REPLACE(${any()}, '7', s)`, () => `${any()} LIKE CONCAT('%', ${any()})`, () => `UPPER(IF(g = 0, ${any()}, ${any()}))`, () => `ELT(g, ${any()}, s)`, () => `CAST(${any()} AS CHAR)`);
+    const k = r.below(10);
+    let sql, after;
+    if (k < 4) sql = `SELECT id, ${value()} v FROM pa WHERE ${test()} ORDER BY id`;
+    else if (k < 5) sql = `SELECT id FROM pa WHERE ${test()} AND ${test()} ORDER BY id DESC LIMIT ${whole()}`;
+    else if (k < 6) sql = `SELECT g, COUNT(*) c, SUM(m ${r.pick(['+', '*'])} ${part()}) v FROM pa WHERE ${test()} GROUP BY g HAVING COUNT(*) > ${whole()} ORDER BY g`;
+    else if (k < 7) sql = `SELECT q.id, q.v + ${part()} w FROM (SELECT id, m * ${part()} v FROM pa WHERE ${test()}) q ORDER BY q.id`;
+    else {
+      sql = r.one(
+        () => `UPDATE pa SET m = m + ${part()}, s = ${text()} WHERE ${test()}`,
+        () => `UPDATE pa SET t = ${time()}, i = ${whole()} WHERE id = ${whole()}`,
+        () => `INSERT INTO pb (k, m, n, s, t) VALUES (${whole()}, ${part()}, ${whole()}, ${text()}, ${time()}) ON DUPLICATE KEY UPDATE m = VALUES(m) + ${part()}, n = n + ${whole()}`,
+        () => `INSERT INTO pb (k, m) SELECT id + 100 + ${whole()} * 100, m * ${part()} FROM pa WHERE ${test()} ON DUPLICATE KEY UPDATE m = ${part()}`,
+        () => `DELETE FROM pa WHERE ${test()} AND id > ${whole()} + 10`);
+      after = ['SELECT * FROM pa ORDER BY id', 'SELECT * FROM pb ORDER BY k'];
+    }
+    return { sql, params: p, after };
+  },
+};

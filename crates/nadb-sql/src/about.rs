@@ -44,13 +44,9 @@ fn meets(e: &Expr, sources: &Sources) -> bool {
 
 fn asks(e: &Expr) -> bool {
     let mut any = false;
-    walk(e, &mut |x| any |= matches!(x, Expr::Func(n, a) if n == DEFAULT && a.len() == 1 || of_text(n)) || is_bound(x));
+    walk(e, &mut |x| any |= matches!(x, Expr::Func(n, a) if n == DEFAULT && a.len() == 1 || of_text(n)));
     any
 }
-
-/// The type that marks a bound parameter where `given` looks at it: MySQL gives
-/// it the type of the others there, which only they tell.
-pub const BOUND: &str = "nadb bound";
 
 /// The type that marks a user variable's text, its collation after it: MySQL
 /// compares a variable as strongly as a column. Read here, then taken off.
@@ -106,59 +102,6 @@ fn has_variable(e: &Expr) -> bool {
     let mut any = false;
     walk(e, &mut |x| any |= variable(x).is_some());
     any
-}
-
-fn is_bound(e: &Expr) -> bool {
-    matches!(e, Expr::Cast { ty, .. } if ty == BOUND)
-}
-
-/// GREATEST(a, ?) and ADDTIME(?, t) with their parameters as MySQL 8.0 takes
-/// them: of the others' type, a TIME(6). (A text of digits among numbers is a number: '10' is above 9.)
-fn given(n: &str, a: &[Expr], sources: &Sources) -> Option<Expr> {
-    if !a.iter().any(is_bound) {
-        return None;
-    }
-    // (A TIME(6); of a date with a time the sum is made first.)
-    if let ("addtime" | "subtime", [Expr::Cast { e, .. }, y]) = (n, a) {
-        let time = |e: Box<Expr>| Expr::Cast { e, ty: "time(6)".into() };
-        let sum = |x: Expr| Expr::Func(n.into(), vec![x, y.clone()]);
-        let dated = matches!(&**e, Expr::Lit(Lit::Str(t)) if t.len() > 10 && t.as_bytes()[4] == b'-');
-        return Some(if dated { time(Box::new(sum((**e).clone()))) } else { sum(time(e.clone())) });
-    }
-    let others: Vec<&Expr> = a.iter().filter(|x| !is_bound(x) && !matches!(x, Expr::Lit(Lit::Null))).collect();
-    let dates: Vec<_> = others.iter().filter_map(|x| date_kind(x, sources)).collect();
-    let numbers: Vec<_> = others.iter().filter_map(|x| super::num_kind(x, sources)).collect();
-    let to = |e: &Expr, ty: &str| Expr::Cast { e: Box::new(e.clone()), ty: ty.into() };
-    let scale = numbers.iter().filter_map(|k| if let Kind::Dec { scale, .. } = k { Some(*scale) } else { None }).max();
-    let float = numbers.iter().any(|k| matches!(k, Kind::Float { .. }));
-    let one = |x: &Expr| -> Expr {
-        if matches!(x, Expr::Lit(Lit::Null)) || others.is_empty() {
-            return x.clone();
-        }
-        if dates.len() == others.len() {
-            return to(x, if dates.iter().all(|k| matches!(k, Kind::Time { .. })) { "time(6)" } else { "datetime(6)" });
-        }
-        if numbers.len() != others.len() {
-            return x.clone();
-        }
-        let double = float || scale.is_some() && others.len() == 1;
-        match x {
-            Expr::Lit(Lit::Str(t)) if t.trim().parse::<i64>().is_ok() && !double => to(x, "signed"),
-            Expr::Lit(Lit::Str(t)) if t.trim().parse::<u64>().is_ok() && !double => to(x, "unsigned"),
-            Expr::Lit(Lit::Str(t)) if float || crate::value::float_text(t.trim()).is_some() => to(x, "double"),
-            Expr::Lit(Lit::Str(_)) => match scale {
-                Some(s) => to(x, &format!("decimal(65,{})", if others.len() == 1 { 30 } else { s })),
-                None => to(x, "signed"),
-            },
-            Expr::Lit(Lit::Num(n)) if double || n.contains(['.', 'e', 'E']) => to(x, "double"),
-            Expr::Unary(_, y) if matches!(&**y, Expr::Lit(Lit::Num(n)) if double || n.contains(['.', 'e', 'E'])) => to(x, "double"),
-            _ => x.clone(),
-        }
-    };
-    Some(Expr::Func(n.into(), a.iter().map(|x| match x {
-        Expr::Cast { e, .. } if is_bound(x) => one(e),
-        x => x.clone(),
-    }).collect()))
 }
 
 /// CHARSET(@@x) and the like: a setting's text is of MySQL's own kind, as
@@ -224,7 +167,7 @@ pub(crate) fn answered(e: &Expr, sources: &Sources, cat: &Catalog, ctx: &mut Ctx
                 }
             }
         }
-        (n, a) => given(n, a, sources),
+        _ => None,
     });
     if wrong.is_none() && meets(&done, sources) {
         return mixes(&done, &Around { sources, cat, s });
@@ -279,9 +222,7 @@ pub(crate) fn of_table<'a>(e: &'a Expr, t: &crate::catalog::TableDef, ctx: &mut 
     let (mut wrong, ctx) = (None, std::cell::RefCell::new(ctx));
     let failed = std::cell::RefCell::new(&mut wrong);
     let done = map_funcs(e, &|n, a| {
-        let (DEFAULT, [Expr::Col(q, c)]) = (n, a) else {
-            return if a.iter().any(is_bound) { given(n, a, &super::one_source(&std::sync::Arc::new(t.clone()))) } else { None };
-        };
+        let (DEFAULT, [Expr::Col(q, c)]) = (n, a) else { return None };
         let v = match t.column(c).filter(|_| q.as_ref().is_none_or(|q| q.eq_ignore_ascii_case(short))) {
             Some(i) => default_of(&t.columns[i], &mut ctx.borrow_mut()).map(|v| (v, &t.columns[i].kind)),
             None => Err(super::unknown_column(q.as_deref(), c, "field list")),
@@ -757,30 +698,19 @@ mod tests {
 
     // (Answers of MySQL 8.0.45.)
     #[test]
-    fn parameters_among_values() {
+    fn dates_where_times_belong() {
         let d = Db::new();
         d.ok("CREATE TABLE p (id INT PRIMARY KEY, i INT, d DECIMAL(8,2), dt DATETIME, da DATE, t TIME, s VARCHAR(9))");
         d.ok("INSERT INTO p VALUES (1, 9, 9.25, '2026-01-01 05:00:00', '2026-01-01', '05:00:00', 'm')");
         for (e, want) in [
-            ("GREATEST(i, ?'10')", "10"), ("GREATEST(i, ?'nope')", "9"), ("GREATEST(?'3661.5', i)", "3661.5"), ("GREATEST(d, ?'10:20')", "10.000000000000000000000000000000"),
-            ("GREATEST(dt, ?'2026-01-01')", "2026-01-01 05:00:00.000000"), ("GREATEST(dt, ?'nope')", "NULL"), ("LEAST(da, ?'2026-02-01')", "2026-01-01 00:00:00.000000"),
-            ("GREATEST(t, ?'10:20:30.5')", "10:20:30.500000"), ("GREATEST(s, ?'10')", "m"), ("GREATEST(s, i, ?'nope')", "nope"), ("GREATEST(i, ?NULL)", "NULL"), ("GREATEST(?'a', ?'b')", "b"),
-            ("ADDTIME(?'2026-01-01 23:30:00', '01:00:00')", "00:30:00.000000"), ("SUBTIME(?'10:20:30.5', '01:00:00')", "09:20:30.500000"), ("ADDTIME(?3661, '01:00:00')", "NULL"),
             ("ADDTIME(da, '01:00:00')", "2026-01-01 01:00:00"), ("ADDTIME('10:00:00', '2026-01-01')", "10:20:26"), ("TIMEDIFF(da, dt)", "NULL"), ("TIMEDIFF('2026-01-02', '2026-01-01')", "00:00:00"),
             ("SEC_TO_TIME(t)", "13:53:20"), ("SEC_TO_TIME('10:20')", "00:00:10.000000"), ("SEC_TO_TIME(da)", "838:59:59"), ("TIMESTAMP('2026-01-01', '2026-01-01 02:00:00')", "NULL"),
             ("CHARSET(COALESCE(da, NULL))", "utf8mb4"), ("COERCIBILITY(IF(1, dt, 5))", "4"), ("COLLATION(IFNULL(t, NULL))", "utf8mb4_0900_ai_ci"), ("CHARSET(da)", "binary"), ("CHARSET(COALESCE(i, NULL))", "binary"),
             ("TIMESTAMP(da, dt)", "NULL"), ("TIMESTAMP(da, TIMESTAMP'2026-01-01 05:00:00')", "2026-01-01 05:00:00"), ("ADDTIME(t, dt)", "NULL"), ("ADDTIME(t, CAST(dt AS DATETIME))", "10:00:00"),
             ("STRCMP(x'ff', x'fe')", "1"),
         ] {
-            // (?'x' as the port writes it.)
-            let mut sql = e.to_string();
-            while let Some(i) = sql.find('?') {
-                let end = sql[i..].find([',', ')']).unwrap() + i;
-                sql = format!("{}CAST({} AS {}){}", &sql[..i], &sql[i + 1..end], super::BOUND, &sql[end..]);
-            }
-            assert_eq!(d.q(&format!("SELECT {} FROM p", sql)), want, "{}", e);
+            assert_eq!(d.q(&format!("SELECT {} FROM p", e)), want, "{}", e);
         }
-        assert!(d.run("INSERT INTO p (id, i) VALUES (2, GREATEST(9, CAST('10' AS nadb bound)))").is_ok());
         assert!(crate::parser::parse_script("SELECT CAST(1 AS foo)").is_err());
         // An alias that two tables have a column of is the alias.
         d.ok("CREATE TABLE q (id INT PRIMARY KEY, s VARCHAR(9))");

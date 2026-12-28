@@ -27,6 +27,8 @@ use crate::cluster::Member;
 use crate::tokens::Token;
 use crate::link::{Gate, Pass, Timed};
 use crate::tls::{self, Stream};
+#[path = "typed.rs"]
+mod typed;
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -762,7 +764,6 @@ fn fmt_float(f: f64) -> String {
     }
 }
 
-/// The SQL with each `?` replaced by its literal.
 /// Where a value that takes the place of a variable or a parameter stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Place {
@@ -772,49 +773,38 @@ pub enum Place {
     Item,
     /// The count of a LIMIT: a number also when bound as a text.
     Limit,
-    /// Where a date and time belongs: MySQL reads any value as DATETIME(6).
-    Moment,
-    /// The number of seconds of SEC_TO_TIME: a DECIMAL(65,30).
-    Number,
-    /// One of the values of GREATEST or LEAST: of the type of the others. Or
-    /// what ADDTIME and SUBTIME add to (query::about::given).
-    Among,
+}
+
+/// Is token `i` the number of rows of NTILE, LAG, LEAD or NTH_VALUE?
+fn counts_rows(toks: &[nadb_sql::lexer::Token], i: usize) -> bool {
+    use nadb_sql::lexer::Tok;
+    let (mut depth, mut commas) = (0, 0);
+    for k in (1..i).rev() {
+        match &toks[k].tok {
+            Tok::Sym(")") => depth += 1,
+            Tok::Sym("(") if depth > 0 => depth -= 1,
+            Tok::Sym("(") => {
+                let is = |w: &str| matches!(&toks[k - 1].tok, Tok::Word(x) if x.eq_ignore_ascii_case(w));
+                return commas == 0 && is("NTILE") || commas == 1 && (is("LAG") || is("LEAD") || is("NTH_VALUE"));
+            }
+            Tok::Sym(",") if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The place of the token `i`.
 fn place(toks: &[nadb_sql::lexer::Token], i: usize) -> Place {
     use nadb_sql::lexer::Tok;
     let word = |t: &Tok, of: &[&str]| matches!(t, Tok::Word(w) if of.iter().any(|x| w.eq_ignore_ascii_case(x)));
-    let (sym, next) = (|i: usize, s: &'static str| toks.get(i).is_some_and(|t| t.tok == Tok::Sym(s)), i + 1);
-    if i > 1 && sym(i - 1, "(") && (sym(next, ",") && word(&toks[i - 2].tok, &["CONVERT_TZ", "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE", "TIMESTAMP"]) || sym(next, ")") && word(&toks[i - 2].tok, &["TIMESTAMP"])) {
-        return Place::Moment;
-    }
-    // `? + INTERVAL 1 DAY` (not `a + ? + INTERVAL ...`: a sum goes from the left).
-    let first = i > 0 && (matches!(toks[i - 1].tok, Tok::Sym("(" | "," | "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>")) || word(&toks[i - 1].tok, &["SELECT", "WHERE", "AND", "OR", "ON", "BETWEEN", "NOT", "HAVING", "BY", "WHEN", "THEN", "ELSE"]));
-    if first && (sym(next, "+") || sym(next, "-")) && toks.get(next + 1).is_some_and(|t| word(&t.tok, &["INTERVAL"])) {
-        return Place::Moment;
-    }
-    if i > 1 && sym(i - 1, "(") && sym(next, ")") && word(&toks[i - 2].tok, &["SEC_TO_TIME"]) {
-        return Place::Number;
-    }
-    if i > 1 && sym(i - 1, "(") && sym(next, ",") && word(&toks[i - 2].tok, &["ADDTIME", "SUBTIME"]) {
-        return Place::Among;
-    }
-    if i > 1 && (sym(i - 1, "(") || sym(i - 1, ",")) && (sym(next, ")") || sym(next, ",")) {
-        let mut depth = 0;
-        for (j, t) in toks[..i].iter().enumerate().rev() {
-            match t.tok {
-                Tok::Sym(")") => depth += 1,
-                Tok::Sym("(") if depth > 0 => depth -= 1,
-                Tok::Sym("(") if j > 0 && word(&toks[j - 1].tok, &["GREATEST", "LEAST"]) => return Place::Among,
-                Tok::Sym("(") => break,
-                _ => {}
-            }
-        }
-    }
     let (mut a, mut b) = (i, i + 1);
     while a > 0 && toks[a - 1].tok == Tok::Sym("(") && toks.get(b).is_some_and(|t| t.tok == Tok::Sym(")")) && !(a > 1 && matches!(toks[a - 2].tok, Tok::Word(_)) && !word(&toks[a - 2].tok, &["BY"])) {
         (a, b) = (a - 1, b + 1);
+    }
+    // ROWS ? PRECEDING, NTILE(?), LAG(x, ?): a number too.
+    if toks.get(i + 1).is_some_and(|t| word(&t.tok, &["PRECEDING", "FOLLOWING"])) || counts_rows(toks, i) {
+        return Place::Limit;
     }
     let ends = toks.get(b).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ")" | ";")) || word(&t.tok, &["ASC", "DESC", "LIMIT", "HAVING", "WITH", "ORDER", "SEPARATOR", "FOR", "OFFSET", "UNION"]));
     if a == 0 || !ends || !(toks[a - 1].tok == Tok::Sym(",") || word(&toks[a - 1].tok, &["BY", "LIMIT", "OFFSET"])) {
@@ -847,9 +837,6 @@ pub fn places(sql: &str, at: &[usize]) -> Vec<Place> {
 fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     Cow::Borrowed(match place {
-        Place::Moment => return Cow::Owned(format!("CAST({} AS DATETIME(6))", lit)),
-        Place::Number => return Cow::Owned(format!("CAST({} AS DECIMAL(65,30))", lit)),
-        Place::Among => return Cow::Owned(format!("CAST({} AS {})", lit, nadb_sql::query::BOUND)),
         Place::Item => "NULL",
         // ('5' bound as a text, (5) out of a variable.)
         Place::Limit => lit.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| lit.strip_prefix('(').and_then(|l| l.strip_suffix(')'))).filter(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit())).unwrap_or(lit),
@@ -857,6 +844,7 @@ fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
     })
 }
 
+/// The SQL with each `?` replaced by its literal.
 pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> String {
     let mut out = String::with_capacity(sql.len() + lits.iter().map(|l| l.len()).sum::<usize>());
     let mut last = 0;
@@ -1121,6 +1109,13 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if (d.starts_with("column ") || d.contains("' for column '") || d.contains("' at row ")) && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1292, "22007");
     }
+    if d.starts_with("incorrect ") && (d.contains("' for function str_to_date") || d.contains("'' for function ")) {
+        return (1411, "HY000");
+    }
+    // (Of a column, or cut short in a write; 1525 is a literal's.)
+    if ["datetime", "date", "time"].iter().any(|t| d.starts_with(&format!("incorrect {} value: '", t)) && (d.contains("' for column '") || !detail.starts_with(&format!("Incorrect {} ", t.to_uppercase())))) {
+        return (1292, "22007");
+    }
     if ["datetime", "date", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1525, "HY000");
     }
@@ -1190,7 +1185,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("cannot drop index") && d.contains("needed in a foreign key constraint") => (1553, "HY000"),
         _ if d.contains("needed in a foreign key constraint") => (1828, "HY000"),
         _ if d.contains("is not a floating-point number") => (1265, "01000"),
-        _ if d.starts_with("column ") && d.ends_with("is not a number") => (1366, "HY000"),
+        _ if d.starts_with("column ") && (d.ends_with("is not a number") || d.ends_with(": not a number")) => (1366, "HY000"),
         _ if d.contains("data truncated for column") || d.contains("is not one of the allowed values") => (1265, "01000"),
         _ if d.contains("referenced by a foreign key constraint") => (3730, "HY000"),
         _ if d.contains("cannot delete or update a parent row") => (1451, "23000"),
@@ -1271,6 +1266,7 @@ fn said_by_words(sql: &str) -> Warned {
 
 struct Prepared {
     sql: String,
+    typed: typed::Typed,
     at: Vec<usize>,
     places: Vec<Place>,
     types: Vec<(u8, bool)>,
@@ -1321,6 +1317,7 @@ fn access(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, roles: 
 
 struct Conn {
     io: Io,
+    temps: typed::Own,
     sql: SqlConn,
     db: String,
     user: String,
@@ -1370,7 +1367,7 @@ struct Conn {
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
-    named: HashMap<String, String>,
+    named: HashMap<String, (String, typed::Typed)>,
     process: crate::processes::Entry,
     /// Tokens (tokens.rs): of the statement that runs, of the open
     /// transaction (its id with it: it never outlives that), of the session.
@@ -1580,6 +1577,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                 let client = Some(s.clone());
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
+                    temps: Default::default(),
                     sql: {
                         let mut sql = SqlConn::of_node(members, me);
                         (sql.client, sql.key) = (client, key);
@@ -1641,6 +1639,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
 impl Conn {
     /// The connection ends, or is reset: its temporary tables go.
     fn drop_temporary(&mut self) {
+        self.temps.clear();
         if let (Some(t), Some(all)) = (self.sql.temp.take(), TOKENS.get()) {
             let _ = all.ended.send((t, t));
         }
@@ -1866,7 +1865,7 @@ impl Conn {
                 if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
                     return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
                 }
-                self.named.insert(key, text);
+                self.named.insert(key, (text, Default::default()));
                 Ok(Some(None))
             }
             "EXECUTE" => {
@@ -1883,12 +1882,17 @@ impl Conn {
                     },
                     _ => return Err(syntax()),
                 }
-                let text = self.named.get(&key).ok_or_else(|| unknown("EXECUTE"))?;
+                let (text, typed) = self.named.get_mut(&key).ok_or_else(|| unknown("EXECUTE"))?;
                 let at = placeholders(text);
                 if at.len() != vals.len() {
                     return Err((1210, "HY000", "Incorrect arguments to EXECUTE".into()));
                 }
-                Ok(Some(Some(bind(text, &at, &places(text, &at), &vals))))
+                let places = places(text, &at);
+                if !at.is_empty() {
+                    let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
+                    vals = typed.literals(text, &at, &places, &self.db, &self.temps, &sent, vals);
+                }
+                Ok(Some(Some(bind(text, &at, &places, &vals))))
             }
             _ => {
                 if t.next().is_some() {
@@ -2671,7 +2675,7 @@ impl Conn {
                     let id = self.next_stmt;
                     self.next_stmt += 1;
                     let n = at.len();
-                    self.stmts.insert(id, Prepared { places: places(&sql, &at), sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { typed: Default::default(), places: places(&sql, &at), sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -2713,6 +2717,8 @@ impl Conn {
                                 st.long.clear();
                                 match lits {
                                     Ok(l) => {
+                                        let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
+                                        let l = if n == 0 { l } else { st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l) };
                                         let sql = bind(&st.sql, &st.at, &st.places, &l);
                                         self.query(&sql, Some(()));
                                     }
@@ -2852,7 +2858,7 @@ impl Conn {
 
     /// Bytes this connection holds in prepared statements (text and long data).
     fn prepared_bytes(&self) -> (usize, usize) {
-        let text = self.stmts.values().map(|p| p.sql.len()).chain(self.named.values().map(|t| t.len())).sum();
+        let text = self.stmts.values().map(|p| p.sql.len()).chain(self.named.values().map(|t| t.0.len())).sum();
         let long = self.stmts.values().flat_map(|p| p.long.values()).map(|v| v.len()).sum();
         (text, long)
     }
@@ -3417,6 +3423,22 @@ impl Conn {
         let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
         let ans = self.run_checked(&db, sql, given);
         self.sql.who.clear();
+        let ok = || ans.contains("\"ok\":true");
+        if ddl {
+            let at = ans.split_once("\"index\":").and_then(|(_, r)| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+            crate::server::DEFINED.fetch_max(at.unwrap_or(0), Ordering::AcqRel);
+        }
+        let full = |t: &str| if t.contains('.') { t.to_string() } else { format!("{}.{}", db, t) };
+        match &parsed {
+            Ok(Some(Stmt::CreateTable(ct))) if ct.temporary && ok() => self.temps.made(full(&ct.name), ct),
+            Ok(Some(Stmt::DropTable { names, .. })) if !self.temps.is_empty() => {
+                for n in names {
+                    self.temps.gone(&full(n), ok());
+                }
+            }
+            Ok(Some(Stmt::AlterTable(a))) if !self.temps.is_empty() => self.temps.altered(&full(&a.name), a, full),
+            _ => {}
+        }
         // (The whole transaction may be gone, as after a MySQL deadlock.)
         self.lost_tx(&ans);
         let done = self.answer(&ans, binary, more, is_write);
@@ -3812,17 +3834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parameter_where_a_moment_belongs() {
-        for (q, want) in [
-            ("SELECT CONVERT_TZ(?, 'a', 'b')", "SELECT CONVERT_TZ(CAST('5' AS DATETIME(6)), 'a', 'b')"),
-            ("SELECT date_add( ? , INTERVAL 1 DAY)", "SELECT date_add( CAST('5' AS DATETIME(6)) , INTERVAL 1 DAY)"),
-            ("SELECT TIMESTAMP(?)", "SELECT TIMESTAMP(CAST('5' AS DATETIME(6)))"),
-            ("SELECT 1 FROM t WHERE d < ? - INTERVAL 1 DAY AND 1 + ? + INTERVAL 1 DAY", "SELECT 1 FROM t WHERE d < CAST('5' AS DATETIME(6)) - INTERVAL 1 DAY AND 1 + '5' + INTERVAL 1 DAY"),
-            ("SELECT TIMESTAMP(1, ?), DATE(?)", "SELECT TIMESTAMP(1, '5'), DATE('5')"),
-        ] {
-            let at = placeholders(q);
-            assert_eq!(bind(q, &at, &places(q, &at), &vec!["'5'".to_string(); at.len()]), want);
-        }
+    fn a_variable_keeps_its_collation() {
         let vars = HashMap::from([("@x".to_string(), "'a'".to_string()), ("@n".to_string(), "(1)".to_string())]);
         assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(CAST((1) AS BINARY)) b, (1) + 1 c");
         assert_eq!(put_vars("SELECT COLLATION(@none)", &vars).unwrap(), "SELECT COLLATION(CAST(NULL AS BINARY))");

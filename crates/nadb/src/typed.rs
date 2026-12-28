@@ -1,0 +1,128 @@
+//! The parameters of a connection's prepared statements, typed as MySQL
+//! types them (nadb_sql::query::params): worked out here, once for a
+//! statement while the tables stay as they are, so each execution only
+//! writes its values as literals of their types.
+
+use nadb_sql::query::params::{infer, mark, write, Param, Sent, Temps, Ty};
+use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
+use nadb_sql::catalog::TableDef;
+use std::sync::Arc;
+
+/// Of one prepared statement.
+#[derive(Default)]
+pub struct Typed {
+    /// For the catalog of this number, the connection's temporary tables
+    /// (`Own::changes`) and this database. None inside: they cannot be told,
+    /// values go in as they are sent.
+    of: Option<(u64, u64, String, Option<Vec<Param>>)>,
+    /// Their types since a value was of another kind, or a table changed
+    /// (MySQL prepares again).
+    held: Option<Vec<Ty>>,
+}
+
+/// What a parameter of the protocol's type `t` was sent as, by its literal.
+pub fn sent(t: u8, lit: &str) -> Sent {
+    if lit == "NULL" {
+        return Sent::Null;
+    }
+    match t {
+        1..=3 | 8 | 9 | 13 => Sent::Int,
+        // (One that is not finite is written as a text.)
+        4 | 5 if !lit.starts_with('\'') => Sent::Double,
+        0 | 246 if !lit.starts_with('\'') => Sent::Dec,
+        10 => Sent::Date,
+        7 | 12 => Sent::DateTime,
+        11 => Sent::Time,
+        249..=252 => Sent::Bytes,
+        _ => Sent::Text,
+    }
+}
+
+/// ... and a user variable, which is kept as a literal.
+pub fn sent_variable(lit: &str) -> Sent {
+    let l = lit.trim_start_matches(['(', '-']);
+    match l.as_bytes().first() {
+        _ if lit.eq_ignore_ascii_case("NULL") => Sent::Null,
+        Some(b'0'..=b'9' | b'.') if l.contains(['e', 'E']) => Sent::Double,
+        Some(b'0'..=b'9' | b'.') if l.contains('.') => Sent::Dec,
+        Some(b'0'..=b'9') => Sent::Int,
+        Some(b'X' | b'x') => Sent::Bytes,
+        _ => Sent::Text,
+    }
+}
+
+/// The connection's temporary tables, as far as their columns go.
+#[derive(Default)]
+pub struct Own {
+    tables: Temps,
+    changes: u64,
+}
+
+impl Own {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.tables.clear();
+        self.changes += 1;
+    }
+
+    pub fn made(&mut self, name: String, ct: &CreateTable) {
+        let plain = ct.select.is_none() && ct.like.is_none() && !ct.if_not_exists;
+        let def = plain.then(|| TableDef::new(ct, 1, &name).ok()).flatten().map(|d| Arc::new(TableDef { temporary: true, ..d }));
+        self.tables.insert(name, def);
+        self.changes += 1;
+    }
+
+    /// (Whatever came of the DROP: a table that is still there is only not
+    /// known.)
+    pub fn gone(&mut self, name: &str, ok: bool) {
+        if ok {
+            self.tables.remove(name);
+        } else if let Some(t) = self.tables.get_mut(name) {
+            *t = None;
+        }
+        self.changes += 1;
+    }
+
+    pub fn altered(&mut self, name: &str, a: &AlterTable, full: impl Fn(&str) -> String) {
+        if self.tables.contains_key(name) {
+            self.tables.insert(name.into(), None);
+            for act in &a.actions {
+                if let AlterAction::RenameTable(to) = act {
+                    self.tables.insert(full(to), None);
+                }
+            }
+            self.changes += 1;
+        }
+    }
+}
+
+impl Typed {
+    /// `lits` as they are written for `sql`, whose parameters stand at `at`.
+    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>) -> Vec<String> {
+        let Some((_, home)) = crate::direct::HOME.get() else { return lits };
+        let mut again = false;
+        if self.of.as_ref().is_none_or(|(n, t, d, _)| Some(*n) != home.catalog_number() || *t != own.changes || d != db) {
+            let Some((number, cat)) = home.catalog() else { return lits };
+            let marks: Vec<String> = (0..at.len()).map(|i| if places.get(i) == Some(&super::Place::Limit) { "1".into() } else { mark(i) }).collect();
+            let s = nadb_sql::exec::Session { database: db.to_string(), ..Default::default() };
+            let types = nadb_sql::parse_in(&super::bind(sql, at, places, &marks), db).ok().and_then(|p| match p.as_slice() {
+                [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
+                _ => None,
+            });
+            // (Tables changed since: the parameters keep the types they have,
+            // as in MySQL.)
+            if let Some((_, _, _, Some(p))) = &self.of {
+                again = true;
+                self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
+            }
+            self.of = Some((number, own.changes, db.to_string(), types));
+        }
+        match &self.of {
+            Some((_, _, _, Some(p))) if p.len() == lits.len() => write(p, &mut self.held, sent, &lits, again),
+            _ => lits,
+        }
+    }
+}

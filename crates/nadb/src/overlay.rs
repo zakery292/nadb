@@ -3,6 +3,7 @@
 //! decided on them is answered once they are confirmed (server.rs).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nadb_sql::catalog::{ParWork, Reader};
 use nadb_sql::exec::Batch;
@@ -37,9 +38,16 @@ struct Entry {
 
 const LARGE: usize = 10_000;
 
+/// A change of the catalog is in the server's overlay: the catalog that
+/// connections share is not the newest (typed.rs).
+pub static CATALOG_AHEAD: AtomicBool = AtomicBool::new(false);
+
 impl Overlay {
     pub fn push(&mut self, index: u64, term: u64, conn: u64, b: Batch) {
         let (catalog, accounts) = (b.touches_catalog(), b.touches_accounts());
+        if catalog {
+            CATALOG_AHEAD.store(true, Ordering::Release);
+        }
         if b.changes.len() > LARGE {
             self.closed += 1;
             self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes: 0, catalog, accounts, large: true });
@@ -83,6 +91,9 @@ impl Overlay {
             }
             self.bytes -= e.bytes;
             self.closed -= usize::from(e.catalog || e.large);
+            if e.catalog {
+                CATALOG_AHEAD.store(self.touches_catalog(), Ordering::Release);
+            }
         }
     }
 
@@ -99,6 +110,7 @@ impl Overlay {
 
     pub fn clear(&mut self) {
         *self = Overlay::default();
+        CATALOG_AHEAD.store(false, Ordering::Release);
     }
 
     pub fn is_empty(&self) -> bool {

@@ -956,6 +956,18 @@ mod tests {
         }
     }
 
+    /// A number written as a text finds the key that the number finds.
+    #[test]
+    fn number_texts_find_keys() {
+        let db = setup();
+        for (text, number) in [("id = '5'", "id = 5"), ("id IN ('5', '6')", "id IN (5, 6)"), ("'5' = id", "5 = id"), ("id BETWEEN '2' AND '3'", "id BETWEEN 2 AND 3"), ("x = '5'", "x = 5")] {
+            let plan = |c: &str| tell(&db, &format!("SELECT * FROM a WHERE {}", c)).unwrap().into_iter().map(|l| (l[4].clone(), l[6].clone())).collect::<Vec<_>>();
+            assert_eq!(plan(text), plan(number), "{}", text);
+            assert_ne!(plan(text)[0].0, "ALL", "{}", text);
+        }
+        assert_eq!(tell(&db, "SELECT * FROM a WHERE id = 'x5'").unwrap()[0][4], "ALL");
+    }
+
     /// What random queries walk is what EXPLAIN said they would, and
     /// EXPLAIN itself walks nothing.
     #[test]

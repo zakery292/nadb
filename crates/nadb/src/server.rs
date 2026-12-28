@@ -65,6 +65,9 @@ pub(crate) enum Ev {
     TxReads { tx: u64, log: TxLog },
     /// A connection that had a transaction has ended.
     Closed { conn: u64 },
+    /// A connection types its parameters (typed.rs) and the catalog is not
+    /// shared yet: this node loads it.
+    Catalog,
     /// Statements were told to stop: those that wait for a row do not look.
     Stopped,
     /// An UPDATE or DELETE found its rows (`Running::away`).
@@ -427,6 +430,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     None => {}
                 }
                 store.set_applied(entry.index);
+                APPLIED.store(entry.index, Ordering::Release);
             }
         }};
     }
@@ -520,6 +524,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::TxReads { .. }) => "transaction reads",
             Some(Ev::Closed { .. }) => "ending a connection",
             Some(Ev::Stopped) => "ending statements that wait",
+            Some(Ev::Catalog) => "loading the catalog",
             Some(Ev::Wrote { .. }) => "rows of a write found",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
@@ -623,6 +628,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         tx_dropped.clear();
                     }
                     tx_dropped.insert(tx, tx_too_large());
+                }
+            }
+            Some(Ev::Catalog) => {
+                // (What is not applied yet and changes it is waited for.)
+                if !overlay.touches_catalog() {
+                    if catalog.is_none() {
+                        let base = StoreReader { store: &store, at: store.applied() };
+                        catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+                    }
+                    publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
                 }
             }
             Some(Ev::Stopped) => waiting.retain(|w| {
@@ -1924,6 +1939,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, _, reply) = sql_inflight.remove(i).unwrap();
                     overlay.clear();
+                    DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
                     let _ = reply.send("{\"ok\":false,\"error\":\"indeterminate\",\"detail\":\"leadership changed before the statement was confirmed; it may or may not have committed\"}".into());
                 }
@@ -1968,6 +1984,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     overlay.clear();
+                    DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
@@ -2111,6 +2128,12 @@ fn forget_catalog(shared: &SharedCatalog) {
     g.0 += 1;
     g.1 = None;
 }
+
+/// The last log entry whose writes this node holds, and the last one that a
+/// connection of this node changed a table with: until it is held too (a
+/// follower gets it a moment later) the catalog here is an old one.
+static APPLIED: AtomicU64 = AtomicU64::new(0);
+pub static DEFINED: AtomicU64 = AtomicU64::new(0);
 
 /// Has any table row security, as far as this node knows?
 pub static ROW_SECURITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2641,6 +2664,30 @@ pub(crate) struct Home {
 }
 
 impl Home {
+    /// The number of this node's catalog: another one after each change.
+    /// None while one is not applied yet.
+    pub(crate) fn catalog_number(&self) -> Option<u64> {
+        let n = self.shared.lock().unwrap_or_else(|p| p.into_inner()).0;
+        (!crate::overlay::CATALOG_AHEAD.load(Ordering::Acquire) && APPLIED.load(Ordering::Acquire) >= DEFINED.load(Ordering::Acquire)).then_some(n)
+    }
+
+    /// ... and the catalog. None: it cannot be read now.
+    pub(crate) fn catalog(&self) -> Option<(u64, Arc<Catalog>)> {
+        for _ in 0..100 {
+            if self.catalog_number().is_some() {
+                let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(c) = &g.1 {
+                    return Some((g.0, c.clone()));
+                }
+            }
+            self.ev.try_send(Ev::Catalog).ok();
+            nadb_store::cpu::blocking(|| std::thread::sleep(Duration::from_millis(2)));
+        }
+        // (Not waited for at every statement.)
+        DEFINED.store(0, Ordering::Release);
+        None
+    }
+
     /// The term this node leads in, 0 when it does not.
     fn term(&self) -> u64 {
         self.keep.leader_term.load(Ordering::Relaxed)

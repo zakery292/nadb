@@ -38,13 +38,15 @@ mod join;
 mod lateral;
 #[path = "moments.rs"]
 mod moments;
+#[path = "params.rs"]
+pub mod params;
 #[path = "years.rs"]
 mod years;
 #[path = "behind.rs"]
 mod behind;
 #[path = "about.rs"]
 pub(crate) mod about;
-pub use about::{named, titled as variable_titled, BOUND, VARIABLE};
+pub use about::{named, titled as variable_titled, VARIABLE};
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]
@@ -1575,16 +1577,21 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         let signs: Vec<_> = es.iter().filter(|e| !matches!(e, Expr::Lit(Lit::Null))).map(|e| unsigned_bits(e, sources)).collect();
         Some(if signs.contains(&Some(64)) && signs.contains(&None) { dec(0) } else { INT })
     };
-    // In arithmetic a text is a float.
+    // In arithmetic a text is a float, and a date or time the number of its digits.
+    let moment = |e: &Expr| match date_kind(e, sources)? {
+        Kind::Date | Kind::DateTime { fsp: 0 } | Kind::Time { fsp: 0 } => Some(INT),
+        Kind::DateTime { fsp } | Kind::Time { fsp } => Some(dec(fsp)),
+        _ => None,
+    };
     let part = |e: &Expr| match e {
         Expr::Lit(Lit::Str(_)) => Some(FLOAT),
         e if crate::binfn::is_hex(e) => Some(INT),
         e if is_json(e, sources) => Some(FLOAT),
         Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
             Some(Kind::Text { .. }) => Some(FLOAT),
-            _ => of(e),
+            _ => of(e).or_else(|| moment(e)),
         },
-        _ => of(e),
+        _ => of(e).or_else(|| moment(e)),
     };
     // (Not in ~b and b << 1: those are bytes.)
     let sum = |e: &Expr| match e {
@@ -2083,6 +2090,14 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     Ok(texts_compared(&as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)?, sources))
 }
 
+/// Digits, perhaps with a point. (Beside an INT or DECIMAL column MySQL makes
+/// such a constant one of the column's type, however long it is.)
+fn plain_number(t: &str) -> bool {
+    let (whole, part) = t.split_once('.').unwrap_or((t, "0"));
+    let digits = |d: &str| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit());
+    t.len() <= 60 && digits(whole) && digits(part)
+}
+
 /// A text compared with a number is read as a DOUBLE, and a text column
 /// compared with a date as a date: MySQL says 1292 of one that is none
 /// (WHERE s = 0, s IN (1, 2), s < NOW()), and a strict write fails with it.
@@ -2100,7 +2115,14 @@ fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
     let dated = |x: &Expr| date_kind(x, sources).is_some_and(|k| matches!(k, Kind::Date | Kind::DateTime { .. }));
     let on = |x: &Expr| texts_compared(x, sources);
     // (The side that is a text, against what it is compared with.)
+    let numeric = |x: &Expr| matches!(x, Expr::Col(q, n) if !n.starts_with('@') && locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Int { .. } | Kind::Dec { .. })));
     let read = |x: &Expr, others: &[&Expr]| {
+        // (id = '5' is id = 5: with the number a key of id is found.)
+        if let Expr::Lit(Lit::Str(t)) = x {
+            if others.iter().all(|o| numeric(o)) && plain_number(t) {
+                return Expr::Lit(Lit::Num(t.clone()));
+            }
+        }
         let x2 = on(x);
         if text(x) && others.iter().any(|o| number(o)) {
             // (A constant says it once for the statement, not once a row.)
@@ -7167,6 +7189,12 @@ impl AggState {
                 if parts.is_empty() {
                     Value::Null
                 } else {
+                    // (Among numbers a NULL is a 0 here, as MySQL.)
+                    for i in 0..desc.len() {
+                        if parts.iter().any(|p| matches!(p.0[i], Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_))) {
+                            parts.iter_mut().filter(|p| p.0[i].is_null()).for_each(|p| p.0[i] = Value::Int(0));
+                        }
+                    }
                     if !desc.is_empty() {
                         parts.sort_by(|a, b| {
                             for (i, d) in desc.iter().enumerate() {

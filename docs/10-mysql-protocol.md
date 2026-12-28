@@ -15,7 +15,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
 | TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
 | COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
-| Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters are bound into the text as literals, rows answer in the binary format |
+| Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters have types as in MySQL ("Parameters" below) and are bound into the text as literals of them, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
 | COM_CHANGE_USER | refused |
 | Errors | MySQL codes and SQLSTATEs for the cases drivers branch on: 1062 duplicate key, 1146 no table, 1054 no column, 1048 NOT NULL, 1064 syntax, 1235 not supported |
@@ -603,16 +603,6 @@ it is the default: nadb would forget it.
 - `last_insert_id`, `auto_increment_increment`, `auto_increment_offset` and
   `sql_auto_is_null` are refused (1235) unless set to their default, and so is
   SET NAMES of another character set than UTF-8. Others are passed over.
-- A parameter (`?`) as the date of `CONVERT_TZ`, `DATE_ADD`, `DATE_SUB`,
-  `ADDDATE`, `SUBDATE`, `TIMESTAMP` or `UNIX_TIMESTAMP` is a DATETIME(6), as in
-  MySQL; that of `SEC_TO_TIME` is a number, the first of `ADDTIME` and `SUBTIME`
-  a TIME(6), and one in `GREATEST` or `LEAST` is of the type of the other values
-  (`GREATEST(n, ?)` with '10' compares numbers). In the other date functions it
-  is what the text looks like, where MySQL gives `TIME(?)` and
-  `TIMEDIFF(?, ...)` six digits. In `COALESCE`, `IFNULL` and `IF` it keeps its own type, where
-  MySQL gives it that of the others: `COALESCE(?, n)` with 'x' is 'x' (MySQL: 0).
-  A date object in `SEC_TO_TIME` or among numbers in `GREATEST` is read as a
-  text (MySQL: as a date).
 - `TIMEDIFF` of a DATETIME and the number 0 is NULL (MySQL: 838:59:59), and
   `ADDTIME(t, (SELECT d))` reads the date as a text (MySQL: its day of the month
   in days, as for a column).
@@ -622,6 +612,52 @@ A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
 bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
 elsewhere it is 1300. A BIT is answered as its bytes, `b'101'` is a value of
 bits, and a text written into a BIT is its bytes, all as in MySQL.
+
+### Parameters
+
+A parameter gets its type from where it stands, as MySQL 8 does at PREPARE:
+`price + ?` beside a DECIMAL is a DECIMAL, `d >= ?` beside a DATE a DATE. The
+value sent is made one of that type, so '1.5' as a text (mysql2 sends texts as
+they are, numbers as DOUBLE) adds to a price without a rounding error, and
+an index on the column is found. A value of another kind (1.5 for an INT, a
+DOUBLE for a DECIMAL) has the statement prepared again: from then on each
+parameter has the type of its values, for this statement of this connection, also
+after an ALTER of the table. (Where a text is taken, as in `CONCAT(?, 'a')` or beside
+a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given the number 2 and then the text
+'2' answers a DOUBLE both times, as in MySQL. `EXECUTE ... USING` does
+the same with user variables, and a parameter may count the rows of `LIMIT`,
+`ROWS ? PRECEDING`, `NTILE` and `LAG`.
+
+The node of the connection works the types out, once for a statement and again when
+tables change (`params.rs`, `typed.rs`); the Peacekeeper runs plain SQL. A
+statement without parameters does none of it. A change of a table made through
+another node is seen here a moment later: a parameter may have the type from before
+until then. `query()` of mysql2 writes values into the text itself, and
+`price + '1.5'` is a DOUBLE, in MySQL too.
+
+Measured against MySQL 8.0.45 with 60,000 random statements (`compat`, part
+`params`). Not the same:
+
+- `? / 3` shows more true digits (MySQL cuts at the 9th), `ROUND(x, ?)` no zeros at the
+  end. `CASE`, `IF`, `NULLIF` with a parameter beside a DECIMAL: the column has the digits of the
+  values, or is a text if one is; MySQL says DECIMAL with 30 digits. The values are the same.
+- `STRCMP(number, text)` compares with the text's collation, MySQL byte for byte.
+- A text that is no date, compared with a DATE after the statement was prepared again,
+  is NULL; MySQL compares the texts. `JSON_EXTRACT(x, number)` is 3143, not 3144.
+- Once a Date was sent for a parameter beside a number or a text, later texts for
+  the same one stay texts; MySQL reads them as dates, NULL if they are none.
+- After a change of a table, or a value of another kind, a text for a time is
+  typed by what it looks like. MySQL also looks at how it was typed before, so there
+  `ADDTIME` and `TIMEDIFF` of a date alone can differ, and in digits.
+- A time alone where a date belongs is NULL (`TIMESTAMP(?)` with '10:00:00';
+  MySQL: 2010-00-00). `HOUR(?)`, `TIME(?)` and the like read it as MySQL does,
+  which sees a date first: `HOUR(?)` with '10:00:00' is 0, with '10:20:30' 10.
+- `ADDTIME(?, x)` and `SUBTIME(?, x)` given a date and time add to its time and
+  go on past 24:00:00 or below 0, where MySQL starts the day again.
+- A Date among numbers in `GREATEST` or `LEAST` is read as a text.
+- After a CREATE TEMPORARY TABLE ... SELECT or LIKE, or an ALTER of a temporary
+  table, values go into statements over it as they are sent.
+- A user variable that holds a whole DOUBLE counts as an integer.
 
 ### Named time zones
 
@@ -863,9 +899,7 @@ Other than MySQL:
 - Digits after the 30th decimal of a literal are rounded away where MySQL shows
   them, and one of more than 81 digits becomes 65 nines without MySQL's warning.
   A `CAST` to a DECIMAL that cannot be is refused by the same numbers (1425 to
-  1427), with an empty name for what is cast. A text parameter next to a decimal
-  (`price + ?` given '1.5') is a DOUBLE, as `price + '1.5'` is; MySQL makes a
-  prepared one DECIMAL. Decimals past an i128 (39 digits)
+  1427), not for a NULL. Decimals past an i128 (39 digits)
   are kept in a form of their own in rows and indexes; all others, and columns
   of any width that hold only such, stay as earlier versions wrote them. A node
   of an earlier version cannot read a row with a longer one: upgrade every node
@@ -878,8 +912,8 @@ Other than MySQL:
     `UNION` of a `TIME` and a date gives the time as it is (MySQL puts today's
     date before it).
   - Numbers: the last digits of `SUM` and `AVG` of a division; in a text
-    (`CONCAT`), a `DOUBLE` of 1e15 or more is written with all its digits (MySQL:
-    1e15), one below 1e-4 too. (As a result column it is as in MySQL.)
+    (`CONCAT`), a `DOUBLE` of minus zero is 0, and a negative one keeps its 17th
+    digit.
   - Dates: `tm IN (SELECT text ...)` compares as times; fractions of a second of
     dates made from texts.
 - Functions that are not there say so (1235): `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
