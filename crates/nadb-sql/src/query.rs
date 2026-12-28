@@ -3661,9 +3661,6 @@ fn recursive_self(sel: &Select) -> Option<String> {
 /// cte_max_recursion_depth, at its default).
 const CTE_MAX_DEPTH: usize = 1000;
 
-/// WITH RECURSIVE: the members that do not read the query itself first
-/// (they give the first rows), then the ones that do, run again on the
-/// rows the last round gave until a round gives none.
 /// The width MySQL gives a text made of constants, CASTs and the text
 /// functions over them (CONCAT adds, REPEAT multiplies, LPAD is its length,
 /// UPPER keeps its argument's); None when it is not known here (a column).
@@ -3701,6 +3698,9 @@ fn text_width(e: &Expr) -> Option<usize> {
     }
 }
 
+/// WITH RECURSIVE: the members that do not read the query itself first
+/// (they give the first rows), then the ones that do, run again on the
+/// rows the last round gave until a round gives none.
 fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let shown = own.trim_start_matches(crate::parser::CTE_SELF).to_string();
     let reads = |m: &Select| recursive_self(&Select { union: Vec::new(), ..m.clone() }).is_some();
@@ -3738,6 +3738,15 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     // The widest of the first members (review of 06912ca: 'a' UNION ALL
     // 'long' is 4 wide); one of unknown width leaves it unknown.
     let mut width: Vec<Option<usize>> = std::iter::once(&head).chain(head.union.iter().map(|(_, m)| m)).map(width_of).reduce(|a, b| a.into_iter().zip(b).map(|(x, y)| x.zip(y).map(|(x, y)| x.max(y))).collect()).unwrap_or_else(|| vec![None; n]);
+    // (Numbers have a width among texts, not by themselves: SELECT 1 made a
+    // text column, so 10 came before 2: P211.)
+    let empty = first.rows.is_empty();
+    for (i, w) in width.iter_mut().enumerate() {
+        let number = |m: &Select| matches!(m.items.get(i), Some(SelItem::Expr(Expr::Lit(Lit::Num(_)), _)));
+        if first.rows.iter().any(|r| !matches!(r[i], Value::Text(_) | Value::Null)) || empty && number(&head) && head.union.iter().all(|(_, m)| number(m)) {
+            *w = None;
+        }
+    }
     // A text column of known width is a VARCHAR of it (P170: it was sent
     // as a BLOB); its rows are checked against it below.
     for (c, w) in first.columns.iter_mut().zip(width.iter_mut()) {

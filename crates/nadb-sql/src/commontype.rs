@@ -93,8 +93,27 @@ fn numbers_in(e: &Expr, sources: &Sources) -> Expr {
         }
         // MySQL cuts CAST(... AS DOUBLE) where it rounds any other DOUBLE.
         Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && is_double_cast(e) => Expr::Cast { e: Box::new(Expr::Func("truncate".into(), vec![on(e), Expr::Lit(Lit::Num("0".into()))])), ty: ty.clone() },
+        // The integer of an IF or CASE is that of the value taken, as it is: a
+        // DECIMAL 0.5 beside a DOUBLE is 1, where the DOUBLE 0.5 is 0.
+        Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && num_kind(e, sources) == Some(DOUBLE) && matches!(&**e, Expr::Func(n, a) if n == "if" && a.len() == 3) => {
+            let Expr::Func(n, a) = &**e else { unreachable!() };
+            Expr::Func(n.clone(), vec![on(&a[0]), whole_of(&a[1], ty, &on), whole_of(&a[2], ty, &on)])
+        }
+        Expr::Cast { e, ty } if (ty.starts_with("signed") || ty.starts_with("unsigned")) && num_kind(e, sources) == Some(DOUBLE) && matches!(&**e, Expr::Case { .. }) => {
+            let Expr::Case { operand, arms, otherwise } = &**e else { unreachable!() };
+            Expr::Case {
+                operand: operand.as_ref().map(|o| bx(o)),
+                arms: arms.iter().map(|(w, v)| (on(w), whole_of(v, ty, &on))).collect(),
+                otherwise: otherwise.as_ref().map(|v| Box::new(whole_of(v, ty, &on))),
+            }
+        }
         other => children(other, &on),
     }
+}
+
+/// `x` as an integer.
+fn whole_of(x: &Expr, ty: &str, on: &dyn Fn(&Expr) -> Expr) -> Expr {
+    on(&Expr::Cast { e: Box::new(x.clone()), ty: ty.into() })
 }
 
 /// `e` with each expression directly in it replaced.

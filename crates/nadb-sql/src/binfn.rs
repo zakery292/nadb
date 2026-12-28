@@ -101,7 +101,7 @@ pub fn func(name: &str, a: &[Value], text: &mut dyn FnMut(Vec<Value>) -> Result<
                 None => 1,
             };
             let (Some(sub), Some(s)) = (sub, s) else { return Some(Ok(Value::Null)) };
-            let at = (from - 1) as usize;
+            let at = from.saturating_sub(1) as usize;
             Value::Int(match () {
                 _ if from < 1 || at > s.len() => 0,
                 _ if sub.is_empty() => from,
