@@ -85,32 +85,17 @@ pub enum Sent {
     Time,
 }
 
-/// In place of the parameter `i` in the text that `infer` reads: a text
-/// nobody writes.
-pub fn mark(i: usize) -> String {
-    format!("'\u{1}?{}'", i)
-}
-
 fn marked(e: &Expr) -> Option<usize> {
-    if let Expr::Lit(Lit::Str(t)) = e { t.strip_prefix("\u{1}?")?.parse().ok() } else { None }
+    if let Expr::Lit(Lit::Param(i)) = e { Some(*i) } else { None }
 }
 
 /// Around the literal of a parameter whose select item is titled as
-/// written: the title says `?` (`title`).
+/// written: the title says `?` (`parser::Parser::written`).
 pub const OPEN: &str = "/*?*/";
 pub const CLOSE: &str = "/*;*/";
 
-/// The title of a select item, from its text.
-pub fn title(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((before, more)) = rest.split_once(OPEN) {
-        out.push_str(before);
-        out.push('?');
-        rest = more.split_once(CLOSE).map_or("", |x| x.1);
-    }
-    out + rest
-}
+/// Written where a parameter stands, for `parse_marked`.
+pub const MARK: &str = "'?'";
 
 const ANY_TEXT: Kind = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded(crate::collate::Coll::Ai), members: None, cs: crate::value::Charset::Full, fixed: false };
 
@@ -130,7 +115,7 @@ struct Infer<'a> {
     beside: bool,
 }
 
-/// The parameters of `st`, which has `n` of them, written as `mark`s.
+/// The parameters of `st`, which has `n` of them, read by `parse_marked`.
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
     let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false, titled: false }; n], told: vec![false; n], titled: false, unsigned: false, beside: false };
@@ -381,7 +366,7 @@ impl Infer<'_> {
         for (k, it) in out.items.iter_mut().enumerate() {
             match it {
                 SelItem::Expr(e, alias) => {
-                    let before = std::mem::replace(&mut self.titled, alias.as_ref().is_none_or(|a| a.contains('\u{1}')));
+                    let before = std::mem::replace(&mut self.titled, alias.is_none());
                     *e = self.settle(e, want.get(k).copied().flatten(), if want.is_empty() { At::Value } else { At::Column }, &of);
                     self.titled = before;
                     let name = alias.clone().unwrap_or_else(|| if let Expr::Col(_, n) = &*e { n.clone() } else { expr_text(e) });
@@ -812,8 +797,6 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             if !params[i].titled {
                 return l;
             }
-            // (A text that has the end mark in it.)
-            let l = if l.contains(CLOSE) { l.replace(CLOSE, "/\\*;*/") } else { l };
             format!("{}{}{}", OPEN, l, CLOSE)
         })
         .collect()
@@ -1039,10 +1022,38 @@ mod tests {
         db
     }
 
-    fn marked_text(sql: &str) -> (String, usize) {
+    fn marked_text(sql: &str) -> (String, Vec<usize>) {
+        let mut at = Vec::new();
         let mut parts = sql.split('?');
-        let first = parts.next().unwrap().to_string();
-        parts.enumerate().fold((first, 0), |(t, _), (i, p)| (t + &mark(i) + p, i + 1))
+        let mut text = parts.next().unwrap().to_string();
+        for p in parts {
+            at.push(text.len());
+            text += MARK;
+            text += p;
+        }
+        (text, at)
+    }
+
+    /// P443: a text of the user's was taken for the mark of a parameter,
+    /// which then had the type of the text's place (`OR v = '...'`: an INT,
+    /// so 'a' was 0 and every row was found and written).
+    #[test]
+    fn a_text_is_no_parameter() {
+        let db = db();
+        let cat = Catalog::load(&db).unwrap();
+        for t in ["\u{1}?0", "?0", "?", "\u{1}?1", "\u{1}0"] {
+            for (sql, want) in [("SELECT 1 FROM pt WHERE (1 = 1 OR i = '~') AND s = ?", vec![Ty::Text]), ("SELECT '~', i + '~' FROM pt WHERE d = ? OR s = '~' OR dt = ?", vec![Ty::Dec, Ty::Date]), ("UPDATE pt SET i = 1 WHERE (1 = 1 OR i = '~') AND s = ?", vec![Ty::Text])] {
+                // (`marked_text` cuts at each `?`.)
+                let (mut text, mut at) = marked_text(&sql.replace('~', "\u{7}"));
+                while let Some(p) = text.find('\u{7}') {
+                    text.replace_range(p..p + 1, t);
+                    at.iter_mut().filter(|a| **a > p).for_each(|a| *a += t.len() - 1);
+                }
+                let st = crate::parser::parse_marked(&text, "", &at).unwrap().pop().unwrap().stmt;
+                let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().iter().map(|p| p.ty).collect();
+                assert_eq!(got, want, "{:?}", text);
+            }
+        }
     }
 
     /// Measured: what comes after a number where a text is taken is a text
@@ -1081,9 +1092,9 @@ mod tests {
     }
 
     fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
-        let (text, n) = marked_text(sql);
-        let st = crate::parse_script(&text).unwrap().pop().unwrap().stmt;
-        infer(&st, n, cat, &Db::new().s, temps)
+        let (text, at) = marked_text(sql);
+        let st = crate::parser::parse_marked(&text, "", &at).unwrap().pop().unwrap().stmt;
+        infer(&st, at.len(), cat, &Db::new().s, temps)
     }
 
     /// Measured: the types MySQL 8.0.45 gives them at PREPARE.
@@ -1167,8 +1178,34 @@ mod tests {
 
     #[test]
     fn a_select_item_is_titled_as_written() {
-        assert_eq!(title(&format!("{o}'a'{c} + {o}2{c}", o = OPEN, c = CLOSE)), "? + ?");
-        assert_eq!(title("a + 1"), "a + 1");
+        let title = |item: &str| {
+            let Stmt::Select(s) = crate::parse_script(&format!("SELECT {} FROM pt", item)).unwrap().pop().unwrap().stmt else { panic!() };
+            let SelItem::Expr(_, t) = s.items[0].clone() else { panic!() };
+            t.unwrap_or_default()
+        };
+        let p = |v: &str| format!("{}{}{}", OPEN, v, CLOSE);
+        let var = |v: &str| crate::query::variable_titled("@n", v);
+        for (item, want) in [
+            (format!("{} + {}", p("'a'"), p("2")), "? + ?"),
+            (p("5"), "?"),
+            (format!("CONCAT({}, 'b')", p("'a/*;*/ /*?*/'")), "CONCAT(?, 'b')"),
+            (format!("CONCAT({}, 'b')", var("CAST('a/*nadb*/b' AS CHAR)")), "CONCAT(@n, 'b')"),
+            (format!("{} + 1", var("(5)")), "@n + 1"),
+            // A text that says the same is a text.
+            ("CONCAT('/*?*/x/*;*/', 'b')".into(), "CONCAT('/*?*/x/*;*/', 'b')"),
+            ("CONCAT('/*nadb @x*/y/*nadb*/', 'b')".into(), "CONCAT('/*nadb @x*/y/*nadb*/', 'b')"),
+            ("CONCAT('/*nadb ', '*/')".into(), "CONCAT('/*nadb ', '*/')"),
+            ("CONCAT('|\u{1}', a |\u{1} b)".into(), "CONCAT('|\u{1}', a || b)"),
+            ("1 /* c */ + /* /*?*/ 2".into(), "1 /* c */ + /* /*?*/ 2"),
+            ("a + 1".into(), "a + 1"),
+            // The front of what is not printed is not in a name (as MySQL).
+            ("'\u{1} \n a\u{1}b '".into(), "a\u{1}b "),
+            ("1 AS '\\0row'".into(), "row"),
+            ("1 '\u{1}'".into(), ""),
+            ("1 ` a`".into(), "a"),
+        ] {
+            assert_eq!(title(&item), want, "{}", item);
+        }
     }
 
     #[test]

@@ -83,6 +83,15 @@ pub const EXPLICIT_COLUMNS: &str = "\u{0}explicit:";
 #[derive(Clone, Default)]
 pub struct Modes(pub Option<ModeFn>, pub Option<KindFn>, pub Option<ExplicitFn>);
 
+impl Modes {
+    /// Is the column known to hold texts or bytes? (Then what looks like a
+    /// marked time in it, zone.rs, is its user's.)
+    fn is_text(&self, q: Option<&str>, n: &str) -> bool {
+        // (An aggregate's argument was read without its mark.)
+        q == Some("\u{1}agg") || self.1.as_ref().and_then(|f| f(q, n)).is_some_and(|k| matches!(k, Kind::Text { .. } | Kind::Bytes { .. } | Kind::Json))
+    }
+}
+
 impl std::fmt::Debug for Modes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.is_some() { "Modes(set)" } else { "Modes(none)" })
@@ -399,6 +408,8 @@ pub fn lit_value(l: &Lit) -> Value {
     match l {
         Lit::Null => Value::Null,
         Lit::Bool(b) => Value::Int(*b as i64),
+        // (Read only for its type: `params::infer`.)
+        Lit::Param(_) => Value::Null,
         Lit::Num(n) if n.starts_with("0x") || n.starts_with("0X") => {
             // mysqldump --hex-blob: binary data as 0x... literals.
             let h = &n[2..];
@@ -882,7 +893,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         // (Of a column it is the moment that counts, not what the clock says.)
         match &a[..] {
             [Expr::Col(q, n)] if f == crate::zone::MOMENT => return Ok(crate::zone::moment_of(q.as_deref(), n, row).unwrap_or(Value::Null)),
-            [Expr::Col(q, n)] if f == "unix_timestamp" && crate::zone::is_second(q.as_deref(), n, row) => {
+            [Expr::Col(q, n)] if f == "unix_timestamp" && crate::zone::is_second(q.as_deref(), n, row) && !ctx.modes.is_text(q.as_deref(), n) => {
                 return func(crate::dates::UNIX_OF_UTC, crate::zone::moment_of(q.as_deref(), n, row).into_iter().collect(), ctx);
             }
             [x] if f == crate::zone::MOMENT => return ev(x, ctx).map(|v| crate::zone::moment_as(x, v)),
@@ -942,7 +953,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
         }
         Expr::Lit(l) => lit_value(l),
-        Expr::Col(q, n) => row(q.as_deref(), n).map(crate::zone::clock).ok_or_else(|| if n.starts_with('@') { format!("unknown column {}", n) } else { crate::query::unknown_column(q.as_deref(), n, "field list") })?,
+        Expr::Col(q, n) => row(q.as_deref(), n).map(|v| if crate::zone::is_later(&v) && ctx.modes.is_text(q.as_deref(), n) { v } else { crate::zone::clock(v) }).ok_or_else(|| if n.starts_with('@') { format!("unknown column {}", n) } else { crate::query::unknown_column(q.as_deref(), n, "field list") })?,
         Expr::Keyword(k, p) => match k.as_str() {
             "UTC_TIMESTAMP" => Value::Text(crate::zone::utc_now(&ctx.now_at(p.unwrap_or(0) as u8))),
             "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),

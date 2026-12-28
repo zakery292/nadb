@@ -661,6 +661,11 @@ another node is seen here a moment later: a parameter may have the type from bef
 until then. `query()` of mysql2 writes values into the text itself, and
 `price + '1.5'` is a DOUBLE, in MySQL too.
 
+A parameter is known by where its `?` stands, never by what a text says
+(`parser::parse_marked`; part `marks` of `compat` writes such texts). For the same reason
+a name in backticks cannot hold the characters 1 to 3 (1064; MySQL takes
+them): names of nadb's own have them.
+
 Measured against MySQL 8.0.45 with 60,000 random statements (`compat`, part
 `params`). Not the same:
 

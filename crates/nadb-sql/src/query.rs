@@ -613,13 +613,13 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
         }
     };
     let t3 = t2.clone();
-    let any_explicit = t2.iter().any(|(_, d)| d.comment.as_deref().is_some_and(|c| c.starts_with(crate::eval::EXPLICIT_COLUMNS)));
+    let any_explicit = t2.iter().any(|(_, d)| explicit(d).is_some());
     crate::eval::Modes(
         Some(Arc::new(move |q: Option<&str>, n: &str| find(&t, q, n).and_then(|d| mode(&d, n)))),
         Some(Arc::new(move |q: Option<&str>, n: &str| find(&t2, q, n).and_then(|d| d.column(n).map(|c| d.columns[c].kind.clone())))),
         any_explicit.then(|| -> crate::eval::ExplicitFn {
             Arc::new(move |q: Option<&str>, n: &str| {
-                find(&t3, q, n).is_some_and(|d| d.comment.as_deref().and_then(|c| c.strip_prefix(crate::eval::EXPLICIT_COLUMNS)).is_some_and(|l| l.split(',').any(|x| x.eq_ignore_ascii_case(n))))
+                find(&t3, q, n).is_some_and(|d| explicit(&d).is_some_and(|l| l.split(',').any(|x| x.eq_ignore_ascii_case(n))))
             })
         }),
     )
@@ -2382,6 +2382,16 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 if let (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), true) = (whole, args.len() == 2) {
                     args.push(Expr::Lit(if by_value { Lit::Null } else { Lit::Num(fsp.to_string()) }));
                 }
+                // (Said by a fourth argument, which nobody can write: a mark in
+                // the text was one that a text can have.)
+                if let Some(Expr::Func(_, x)) = args.get_mut(1).filter(|x| matches!(x, Expr::Func(f, _) if f == crate::dates::DAYS_ADDED)) {
+                    let x = std::mem::take(x);
+                    args.splice(1..2, x);
+                    if args.len() == 2 {
+                        args.push(Expr::Lit(Lit::Str(String::new())));
+                    }
+                    args.push(Expr::Lit(Lit::Null));
+                }
             }
             // (Of a DATETIME, not of a text, DAY_MINUTE has no day.)
             // (But of a column, and of what reckons with dates.)
@@ -3306,14 +3316,16 @@ impl Test {
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
-                let clock = crate::zone::clock_text(a);
+                // (A text or bytes: never a time with a mark, zone.rs.)
+                let clock = if self.mode.is_none() { crate::zone::clock_text(a) } else { None };
                 let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
                 }
             }
             if whole.is_none() {
-                whole = Some(crate::zone::clock(cell.value()?));
+                let v = cell.value()?;
+                whole = Some(if self.mode.is_none() { crate::zone::clock(v) } else { v });
             }
             Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
         };
@@ -5380,6 +5392,12 @@ struct Derived<'a> {
     base: &'a dyn Reader,
     /// The results' bytes stay charged to the node's pool while held.
     _charges: Vec<Arc<Charge>>,
+}
+
+/// The columns that `Derived::mark_explicit` named. (Of a held table: another
+/// one's comment is its user's.)
+fn explicit(d: &TableDef) -> Option<&str> {
+    d.comment.as_deref()?.strip_prefix(crate::eval::EXPLICIT_COLUMNS).filter(|_| d.name.strip_prefix(DERIVED_DB).is_some_and(|n| n.starts_with('.')))
 }
 
 impl Derived<'_> {

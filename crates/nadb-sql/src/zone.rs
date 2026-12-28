@@ -847,6 +847,27 @@ mod tests {
         }
     }
 
+    /// P443: a text with the byte that marks a TIMESTAMP of the later hour
+    /// was changed, and found as another. (As MySQL 8.0.45.)
+    #[test]
+    fn a_text_that_looks_marked_is_a_text() {
+        let mut d = crate::testkit::Db::new();
+        crate::tz::tests::zones(&mut d);
+        d.ok("CREATE TABLE mk (id INT PRIMARY KEY, a VARCHAR(40), b VARBINARY(40), KEY (a))");
+        crate::tz::tests::at(&mut d, "Europe/London");
+        let t = "2026-10-25\u{1f}01:30:00";
+        d.ok(&format!("INSERT INTO mk VALUES (1, '{}', '{}'), (2, '2026-10-25 01:30:00', '2026-10-25 01:30:00')", t, t));
+        for c in ["a", "b"] {
+            assert_eq!(d.q(&format!("SELECT id, HEX(SUBSTR({}, 11, 1)) FROM mk ORDER BY id", c)), "1|1F, 2|20");
+            assert_eq!(d.q(&format!("SELECT id FROM mk WHERE {} = '{}'", c, t)), "1");
+            assert_eq!(d.q(&format!("SELECT id FROM mk WHERE CONCAT({}, '') = '2026-10-25 01:30:00'", c)), "2");
+            assert_eq!(d.q(&format!("SELECT COUNT(DISTINCT {}) FROM mk", c)), "2");
+            assert_eq!(d.q(&format!("SELECT HEX(SUBSTR(MAX({}), 11, 1)), HEX(SUBSTR(MIN({}), 11, 1)) FROM mk", c, c)), if c == "a" { "1F|20" } else { "20|1F" });
+        }
+        d.ok("UPDATE mk SET a = CONCAT(a, 'x') WHERE id = 1");
+        assert_eq!(d.q("SELECT HEX(SUBSTR(a, 11, 1)) FROM mk WHERE id = 1"), "1F");
+    }
+
     #[test]
     fn a_row_read_into_again_keeps_no_mark() {
         let later = Value::Text(put_mark("2024-10-27 01:30:00", LATER));

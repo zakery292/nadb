@@ -2912,6 +2912,27 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     /// P228: a hidden column (a keyless table's row id, a key's expression)
     /// cannot be named: a NUL in a name is a syntax error, as MySQL (1064),
     /// and name look-up passes hidden columns by.
+    /// P443: marks of nadb's own in what a user writes: the name of a column
+    /// out of a text, a table's COMMENT, a time, a key's COMMENT. (As MySQL
+    /// 8.0.45.)
+    #[test]
+    fn what_looks_like_a_mark_of_nadbs_is_the_users() {
+        let db = crate::testkit::Db::new();
+        assert_eq!(db.q("SELECT * FROM (SELECT '\\0row', 2) q"), "\0row|2");
+        assert_eq!(db.q("SELECT * FROM (SELECT 1 AS '\\0row', 2 b) q"), "1|2");
+        assert_eq!(db.q("SELECT q.`fx` FROM (SELECT 1 AS '\\0fx') q"), "1");
+        assert_eq!(db.q("SELECT ADDTIME('10:00:00', '\u{1}2024-01-01')"), "NULL");
+        db.ok("CREATE TABLE ex (s VARCHAR(20), d DATE) COMMENT '\\0explicit:s'");
+        db.ok("INSERT INTO ex VALUES ('a', '2024-01-02'), ('A', NULL)");
+        assert_eq!(db.q("SELECT COUNT(*) FROM ex JOIN (SELECT 'A' COLLATE utf8mb4_bin v) x ON ex.s = x.v"), "1");
+        assert_eq!(db.q("SELECT ADDTIME('10:00:00', d) FROM ex WHERE d IS NOT NULL"), "58:00:00");
+        // (The key goes when another takes its place only if nadb made it.)
+        db.ok("CREATE TABLE pa (id INT PRIMARY KEY)");
+        db.ok("CREATE TABLE ch (id INT PRIMARY KEY, p INT, q INT, KEY kp (p) COMMENT '/*nadb:fk*/', FOREIGN KEY (p) REFERENCES pa (id))");
+        db.ok("ALTER TABLE ch ADD KEY kpq (p, q)");
+        assert!(db.q("SHOW CREATE TABLE ch").contains("KEY `kp` "));
+    }
+
     #[test]
     fn hidden_columns_cannot_be_named() {
         let db = Mem::default();

@@ -3,7 +3,7 @@
 //! statement while the tables stay as they are, so each execution only
 //! writes its values as literals of their types.
 
-use nadb_sql::query::params::{infer, mark, write, Param, Sent, Temps, Ty};
+use nadb_sql::query::params::{infer, write, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
 use std::sync::Arc;
@@ -107,9 +107,22 @@ impl Typed {
         let mut again = false;
         if self.of.as_ref().is_none_or(|(n, t, d, _)| Some(*n) != home.catalog_number() || *t != own.changes || d != db) {
             let Some((number, cat)) = home.catalog() else { return lits };
-            let marks: Vec<String> = (0..at.len()).map(|i| if places.get(i) == Some(&super::Place::Limit) { "1".into() } else { mark(i) }).collect();
+            // (Known by where it stands: never by its text, which can also be
+            // the user's, P443.)
+            let (mut text, mut marks, mut last) = (String::with_capacity(sql.len() + 2 * at.len()), Vec::with_capacity(at.len()), 0);
+            for (i, p) in at.iter().enumerate() {
+                text.push_str(&sql[last..*p]);
+                marks.push(text.len());
+                text.push_str(match places.get(i) {
+                    Some(super::Place::Limit) => "1",
+                    Some(super::Place::Item) => "NULL",
+                    _ => MARK,
+                });
+                last = p + 1;
+            }
+            text.push_str(&sql[last..]);
             let s = nadb_sql::exec::Session { database: db.to_string(), ..Default::default() };
-            let types = nadb_sql::parse_in(&super::bind(sql, at, places, &marks), db).ok().and_then(|p| match p.as_slice() {
+            let types = nadb_sql::parser::parse_marked(&text, db, &marks).ok().and_then(|p| match p.as_slice() {
                 [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
                 _ => None,
             });

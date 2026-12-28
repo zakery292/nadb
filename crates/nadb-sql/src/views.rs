@@ -76,7 +76,9 @@ impl View {
         let db = name.split_once('.').map_or("", |x| x.0);
         let mut left = stars.iter();
         let select = unstar(&parse_select(text, db)?, &mut |_, _| left.next().cloned().ok_or_else(|| "its columns cannot be read".to_string()))?;
-        let Some(Stmt::CreateTable(ct)) = crate::parse_script(shape).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
+        // (Its key's name is one that no text can say: lexer.rs.)
+        let own = shape.rfind("`\u{1}k`").map_or(shape.to_string(), |i| format!("{}`\u{4}{}", &shape[..i], &shape[i + 2..]));
+        let Some(Stmt::CreateTable(ct)) = crate::parse_script(&own).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
             return Err("its columns cannot be read".into());
         };
         // (Every table has a primary key: the last column is only that.)

@@ -8,6 +8,9 @@ pub enum Lit {
     /// Number exactly as written.
     Num(String),
     Str(String),
+    /// The parameter of this number: only where `parser::parse_marked` was
+    /// told that one stands (a text cannot say so).
+    Param(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]

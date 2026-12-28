@@ -298,7 +298,7 @@ impl Work {
                     let ix = ct.indexes[*i].clone();
                     let name = old.indexes.iter().find(|d| usize::from(d.id) == k + 1).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
                     k += 1;
-                    if src.contains(FK_MADE) {
+                    if src.starts_with(&format!("KEY {}", FK_MADE)) {
                         w.made.push(name.clone());
                     }
                     w.indexes.push((name, ix));

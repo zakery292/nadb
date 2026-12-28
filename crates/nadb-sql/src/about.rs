@@ -75,28 +75,8 @@ pub fn titled(name: &str, value: &str) -> String {
     if name.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_$.".contains(&b)) { format!("{}{}*/{}{}", OPENS, name, value, CLOSES) } else { value.to_string() }
 }
 
-const OPENS: &str = "/*nadb ";
-const CLOSES: &str = "/*nadb*/";
-
-/// Where the title begins of what begins at `from`: with the name of a
-/// variable, if one stands first.
-pub(crate) fn title_from(src: &str, from: usize) -> usize {
-    let name = |i: &usize| src[*i..from].strip_suffix("*/").is_some_and(|t| !t.contains("*/"));
-    src[..from].rfind(OPENS).filter(name).unwrap_or(from)
-}
-
-/// A title as it was written: with the names of its variables.
-pub(crate) fn as_written(t: String) -> String {
-    let (mut out, mut rest) = (String::new(), t.as_str());
-    while let Some((head, tail)) = rest.split_once(OPENS) {
-        let Some((name, more)) = tail.split_once("*/") else { break };
-        out.push_str(head);
-        out.push_str(name);
-        // (The last one's end is after the last word of the title.)
-        rest = more.split_once(CLOSES).map_or("", |x| x.1);
-    }
-    out + rest
-}
+pub(crate) const OPENS: &str = "/*nadb ";
+pub(crate) const CLOSES: &str = "/*nadb*/";
 
 fn has_variable(e: &Expr) -> bool {
     let mut any = false;
@@ -723,13 +703,14 @@ mod tests {
     #[test]
     fn titles_name_the_variables() {
         let v = super::titled;
-        assert_eq!(super::as_written(format!("UPPER({}) + {}", v("@x", "'a*/b'"), v("@n", "(5)"))), "UPPER(@x) + @n");
-        let sql = format!("SELECT {} = 1, 2", v("@x", "'a'"));
-        let from = super::title_from(&sql, sql.find("'a'").unwrap());
-        assert_eq!((&sql[..from], super::as_written(sql[from..sql.find(", 2").unwrap()].into())), ("SELECT ", "@x = 1".to_string()));
-        assert_eq!(super::as_written("1 + /*nadb @n*/(5)".into()), "1 + @n");
-        assert_eq!(super::title_from("SELECT /* a */ b", 15), 15);
-        assert_eq!(super::as_written("a /*nadb b".into()), "a /*nadb b");
+        let title = |item: String| match crate::parse_script(&format!("SELECT {}, 2", item)).unwrap().pop().unwrap().stmt {
+            crate::ast::Stmt::Select(s) => crate::views::title(&s.items[0]),
+            _ => unreachable!(),
+        };
+        assert_eq!(title(format!("UPPER({}) + {}", v("@x", "'a*/b'"), v("@n", "(5)"))), "UPPER(@x) + @n");
+        assert_eq!(title(format!("{} = 1", v("@x", "'a'"))), "@x = 1");
+        assert_eq!(title(format!("1 + {}", v("@n", "(5)"))), "1 + @n");
+        assert_eq!(title("/* a */ UPPER(b)".into()), "UPPER(b)");
         assert_eq!(v("@a*/b", "1"), "1");
     }
 

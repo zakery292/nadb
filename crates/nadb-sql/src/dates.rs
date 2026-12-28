@@ -804,9 +804,9 @@ pub fn zero_date(fsp: Option<u8>) -> String {
 
 /// Around a text or number that TIMEDIFF takes from a DATE: it as a date.
 pub const A_DAY: &str = "as a day";
-/// Around a DATE column that ADDTIME adds: marked, for its days are added.
+/// Around a DATE column that ADDTIME adds, until `ADDTIME` has its fourth
+/// argument: its days are added.
 pub const DAYS_ADDED: &str = "as days added";
-const MARKED: char = '\u{1}';
 
 /// A date alone as the days since 1970, also with a month or day of 0 (as
 /// MySQL counts them: 2001-00-00 is 2000-11-30). None: no date, or with a time.
@@ -911,9 +911,6 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
     if name == A_DAY {
         return Some(Ok(txt(a_day(arg(0)).and_then(|d| Dt::at(d * DAY, true, 0)).map(|d| d.text()))));
     }
-    if name == DAYS_ADDED {
-        return Some(Ok(txt(text(0).map(|d| format!("{}{}", MARKED, d)))));
-    }
     if name == FIT {
         // (What is no date compares as the zero date.)
         let fsp = arg(1).as_i128().map(|f| f as u8);
@@ -936,7 +933,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "unix_timestamp" | UNIX_OF_UTC | "curtime" | "current_time" | "utc_time" => 0..=1,
         "datediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "time_format" => 2..=2,
         // (The third: the digits of the answer, query::typed.)
-        "timediff" | "addtime" | "subtime" => 2..=3,
+        "timediff" | "addtime" | "subtime" => 2..=4,
         "timestampdiff" | "timestampadd" | "convert_tz" | "maketime" => 3..=3,
         "date_add" | "date_sub" | "adddate" | "subdate" => 2..=3,
         _ => return None,
@@ -984,7 +981,8 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             // (NULL: as the values have them. None: a text plus a time has
             // six, or none.)
             let given = |v: &Value| if v.to_text().is_some_and(|t| dated(&t)) { Dt::parse(v).map_or(0, |x| x.fsp) } else { time_of(v).map_or(0, |x| x.1) };
-            let digits = |us: i64| match a.get(2) {
+            // (An empty text: not said.)
+            let digits = |us: i64| match a.get(2).filter(|d| !matches!(d, Value::Text(_))) {
                 None => if us % 1_000_000 == 0 { 0 } else { 6 },
                 Some(d) => d.as_i128().map_or_else(|| given(arg(0)).max(given(arg(1))), |d| d as usize),
             };
@@ -995,7 +993,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
                 let of = |v: &Value| if dated(&x) { Dt::parse(v).and_then(|x| x.micros()) } else { time_of(v).map(|x| x.0) };
                 txt(of(arg(0)).zip(of(arg(1))).map(|(p, q)| time_text((p - q).clamp(-MAX_TIME, MAX_TIME), digits(p - q))))
             } else {
-                let t = match y.strip_prefix(MARKED) {
+                let t = match Some(&y).filter(|_| a.len() == 4) {
                     // (To a date and time all its days are added, since year 0.)
                     Some(_) if dated(&x) && name == "subtime" => None,
                     Some(d) => Dt::parse_all(d).and_then(|(d, _)| Some(if dated(&x) { d.days()? + 719_528 } else { d.d } * DAY)),

@@ -96,6 +96,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     // No name holds a NUL, as MySQL (1064): the hidden
                     // columns' names start with one (P228).
                     Some(0) => return Err(LexError { pos: i, msg: "a name cannot hold a NUL character".into() }),
+                    // (These are in the names that nadb gives inside.)
+                    Some(1..=3) => return Err(LexError { pos: i, msg: "a name cannot hold the characters 1 to 3".into() }),
                     Some(&x) => {
                         s.push(x);
                         i += 1;
@@ -262,6 +264,16 @@ mod tests {
                 Tok::End
             ]
         );
+    }
+
+    /// P443: names of nadb's own (an aggregate, a window's column, a table of
+    /// a database) could be written.
+    #[test]
+    fn a_name_of_nadbs_own_cannot_be_written() {
+        for c in 0..4u8 {
+            assert!(tokenize(&format!("SELECT `{}agg`.`0`", c as char)).is_err());
+        }
+        assert!(tokenize("SELECT `\u{4}a`, '\u{1}a'").is_ok());
     }
 
     #[test]

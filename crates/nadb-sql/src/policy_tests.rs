@@ -881,7 +881,6 @@ fn temporary_tables() {
         ("INSERT INTO kid SELECT id, id FROM t", "1142"),
         ("INSERT INTO t SELECT id + 1, tid, 0 FROM kid", "1142"),
         ("UPDATE t SET x = (SELECT max(tid) FROM kid)", "1142"),
-        ("SELECT * FROM `\u{1}app`.t", "1142"),
         ("CREATE TABLE r LIKE t", "1142"),
         ("CREATE VIEW w AS SELECT * FROM t", "1142"),
         ("RENAME TABLE t TO z", "1142"),
@@ -901,6 +900,8 @@ fn temporary_tables() {
         ("SELECT id FROM dv", "1, 3"),
     ]);
     assert_eq!(d.q("SELECT id, owner, secret FROM t"), real);
+    // (The table behind it has a name that cannot be written.)
+    assert!(crate::parse_script("SELECT * FROM `\u{1}app`.t").is_err());
     // What is never about a temporary table.
     let boss = Session { temp: Some(4), access: None, ..u.clone() };
     run(&boss, &[("CREATE TEMPORARY TABLE iv (z INT)", "ok 0"), ("DROP VIEW iv", "ok 0"), ("SELECT z FROM iv", ""), ("DROP TABLE iv", "ok 0"), ("SELECT * FROM iv", "ERR table app.iv does not exist")]);
