@@ -74,6 +74,9 @@ struct Machine {
     run: Option<String>,
 }
 
+/// The files that an install makes, in this order.
+const MADE: [&str; 4] = [PROGRAM, CONF, KEY, UNIT_AT];
+
 /// What a run has made here.
 #[derive(Debug, PartialEq)]
 enum Run {
@@ -85,6 +88,30 @@ enum Run {
 
 fn record(run: &str) -> String {
     format!("{}/run-{}", ETC, run)
+}
+
+/// At the end of a line of the record that was broken off, once another
+/// comes after it. (No folder for data has it in its name.)
+const BROKEN: char = '~';
+
+/// The lines of a record, and whether each is only the beginning of one.
+fn lines(text: &str) -> Vec<(&str, bool)> {
+    let whole = |l: &str| match l.split(' ').collect::<Vec<_>>()[..] {
+        ["user" | "service" | "finished"] | ["folder", ETC] => true,
+        ["made", at] => MADE.contains(&at),
+        ["data", dir, "new" | "there"] => good_dir(dir).is_ok(),
+        _ => false,
+    };
+    let one = |l| match str::strip_suffix(l, '\n') {
+        Some(l) => l.strip_suffix(BROKEN).map_or((l, false), |l| (l, true)),
+        None => l.strip_suffix(BROKEN).map_or((l, !whole(l)), |l| (l, true)),
+    };
+    text.split_inclusive('\n').map(one).collect()
+}
+
+/// What a line is about, without how it was.
+fn about(l: &str) -> Vec<&str> {
+    l.split(' ').take(2).collect()
 }
 
 /// (It is part of a file's name.)
@@ -149,7 +176,9 @@ impl Machine {
     fn run(&self, run: &str) -> Run {
         match self.read(&record(run)) {
             None => Run::None,
-            Some(t) if t.lines().any(|l| l == "finished") => Run::Finished,
+            // (The beginning of that word is enough: then the cluster ran. As
+            // the first line it would be that of the folder.)
+            Some(t) if lines(&t).iter().enumerate().any(|(i, (l, broken))| *l == "finished" || *broken && i > 0 && !l.is_empty() && "finished".starts_with(l)) => Run::Finished,
             Some(_) => Run::Started,
         }
     }
@@ -164,16 +193,29 @@ impl Machine {
         if new {
             std::fs::create_dir_all(self.at(ETC)).and_then(|_| std::fs::set_permissions(self.at(ETC), std::fs::Permissions::from_mode(0o750))).map_err(err)?;
         }
+        let first = !self.at(&at).exists();
         let mut f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(self.at(&at)).map_err(err)?;
+        let mut add = |l: String| f.write_all(l.as_bytes()).and_then(|_| f.sync_all()).map_err(err);
+        if first {
+            // The names too: of the record, and of the folder.
+            for d in [Some(ETC), Path::new(ETC).parent().and_then(|p| p.to_str()).filter(|_| new)].into_iter().flatten() {
+                std::fs::File::open(self.at(d)).and_then(|d| d.sync_all()).map_err(err)?;
+            }
+        }
         if new {
-            writeln!(f, "folder {}", ETC).map_err(err)?;
+            add(format!("folder {}\n", ETC))?;
+        }
+        let had = std::fs::read_to_string(self.at(&at)).map_err(err)?;
+        let all = lines(&had);
+        // The power went in the middle of a line: this one is not joined to it.
+        if let Some((_, broken)) = all.last().filter(|_| !had.ends_with('\n')) {
+            add(if *broken && !had.ends_with(BROKEN) { format!("{}\n", BROKEN) } else { "\n".into() })?;
         }
         // (Once: after a second start it would say that it was there before.)
-        let what = |l: &str| l.split(' ').take(2).collect::<Vec<_>>().join(" ");
-        if !self.read(&at).is_some_and(|t| t.lines().any(|l| what(l) == what(line))) {
-            writeln!(f, "{}", line).map_err(err)?;
+        if !all.iter().any(|(l, broken)| !broken && about(l) == about(line)) {
+            add(format!("{}\n", line))?;
         }
-        f.sync_all().map_err(err)
+        Ok(())
     }
 
     /// The line for what this step is about to make.
@@ -546,10 +588,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
     let m = here(ask.run.clone());
     if ask.finish {
         able("install")?;
-        if m.run(ask.run.as_deref().ok_or("--finish needs --run NAME")?) == Run::None {
-            return Err("there is no such run here".into());
-        }
-        m.note("finished")?;
+        finish(&m, LOCK, WAIT)?;
         return Ok((String::new(), obj([("ok", true.into())])));
     }
     let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
@@ -564,7 +603,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         (true, true) => KeyFrom::Later,
         (true, false) => KeyFrom::Given(crate::link::key_from(std::io::stdin().lock()).map_err(|e| format!("--key-stdin: {}", e))?),
     };
-    let one = if ask.dry { None } else { Some(alone(LOCK, Duration::from_secs(90))?) };
+    let one = if ask.dry { None } else { Some(alone(LOCK, WAIT)?) };
     let p = plan(&m, ask.id.as_deref(), file, key, &program()?)?;
     if let Some(at) = busy(&p).filter(|_| !p.again) {
         return Err(format!("{} is in use on this machine: choose another for {} in {}, or stop what uses it. Nothing was changed", at.1, at.0, file));
@@ -610,6 +649,17 @@ fn alone(at: &str, wait: Duration) -> Result<std::fs::File, String> {
 }
 
 const LOCK: &str = "/run/nadb-install.lock";
+const WAIT: Duration = Duration::from_secs(90);
+
+/// The run's cluster is in use. (An undo is before this or after it, and then
+/// it finds nothing or refuses.)
+fn finish(m: &Machine, lock: &str, wait: Duration) -> Result<(), String> {
+    let _one = alone(lock, wait)?;
+    if m.run(m.run.as_deref().ok_or("--finish needs --run NAME")?) == Run::None {
+        return Err("there is no such run here".into());
+    }
+    m.note("finished")
+}
 
 fn program() -> Result<PathBuf, String> {
     std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())
@@ -841,6 +891,43 @@ fn unplan(m: &Machine, data: bool) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// What a line that was broken off was to say: what it names may have been
+/// made. None: that is not there, or a line after it says so.
+fn meant(m: &Machine, all: &[(&str, bool)], i: usize) -> Result<Option<String>, String> {
+    let l = all[i].0;
+    let there = |at: &str| m.at(at).exists();
+    let data = m.node().map(|(_, dir)| ["there", "new"].map(|how| format!("data {} {}", dir, how)));
+    let files: Vec<&str> = MADE.into_iter().filter(|at| format!("made {}", at).starts_with(l)).collect();
+    let w = if l.is_empty() {
+        None
+    } else if i == 0 && format!("folder {}", ETC).starts_with(l) {
+        Some(format!("folder {}", ETC))
+    } else if "user".starts_with(l) {
+        m.user().filter(|u| u.ends_with(NOLOGIN)).map(|_| "user".into())
+    } else if "service".starts_with(l) {
+        there(UNIT_AT).then(|| "service".into())
+    } else if !files.is_empty() {
+        // (What has a line of its own is not meant.)
+        let open: Vec<&str> = files.into_iter().filter(|at| !all.contains(&(&format!("made {}", at), false))).collect();
+        let found: Vec<&str> = open.iter().copied().filter(|at| there(at)).collect();
+        match found[..] {
+            [] => None,
+            // (With settings that were there before, no run begins.)
+            [at, ..] if open.len() == 1 || at == CONF => Some(format!("made {}", at)),
+            _ => return Err(format!("the line '{}' was broken off, and may mean {}. Nothing was changed. Remove what this setup made of it, and the line", l, found.join(" or "))),
+        }
+    } else if let Some(d) = data.iter().flatten().find(|d| d.starts_with(l)) {
+        // (New or not is not known: then the folder itself stays.)
+        Some(d.clone())
+    } else if data.is_none() && (l.starts_with("data /") || "data /".starts_with(l)) {
+        // The settings are made before the data.
+        None
+    } else {
+        return Err(format!("the line '{}' was broken off and is not understood. Nothing was changed", l));
+    };
+    Ok(w.filter(|w| !all[i + 1..].iter().any(|(a, broken)| !broken && about(a) == about(w))))
+}
+
 /// Back to before the run: what it wrote down, in reverse.
 fn unrun(m: &Machine, run: &str) -> Result<Vec<Step>, String> {
     let Some(text) = m.read(&record(run)) else { return Ok(Vec::new()) };
@@ -848,10 +935,16 @@ fn unrun(m: &Machine, run: &str) -> Result<Vec<Step>, String> {
         return Err("this setup is finished, and there may be data in its cluster. Nothing was changed. nadb uninstall --data deletes the node with its data".into());
     }
     let mut steps = Vec::new();
-    for l in text.lines().rev() {
+    let all = lines(&text);
+    let mut said = Vec::new();
+    for (i, (l, broken)) in all.iter().enumerate() {
+        let l = if *broken { meant(m, &all, i).map_err(|e| format!("{}: {}", record(run), e))? } else { Some(l.to_string()) };
+        said.extend(l);
+    }
+    for l in said.iter().rev() {
         match l.split(' ').collect::<Vec<_>>()[..] {
             ["service"] => steps.push(run_step("systemctl disable --now nadb")),
-            ["made", at] if [PROGRAM, CONF, KEY, UNIT_AT].contains(&at) => {
+            ["made", at] if MADE.contains(&at) => {
                 steps.push(Step::Remove(at.into()));
                 if at == UNIT_AT {
                     steps.push(run_step("systemctl daemon-reload"));
@@ -869,13 +962,11 @@ fn unrun(m: &Machine, run: &str) -> Result<Vec<Step>, String> {
             }
             ["user"] if m.user().is_some() => steps.push(run_step("userdel nadb")),
             ["user"] | ["folder", ETC] => {}
-            // (Broken off within the line: nothing was made after it.)
-            _ if !text.ends_with(&format!("{}\n", l)) && text.ends_with(l) => {}
             _ => return Err(format!("{}: '{}' is not understood. Nothing was changed", record(run), l)),
         }
     }
     steps.push(Step::Remove(record(run)));
-    if text.lines().any(|l| l == format!("folder {}", ETC)) {
+    if said.iter().any(|l| *l == format!("folder {}", ETC)) {
         steps.push(Step::RemoveFolder(ETC.into()));
     }
     Ok(steps)
@@ -885,7 +976,7 @@ pub fn uninstall(data: bool, undo: Option<&str>, dry: bool, sure: bool) -> Resul
     if !dry {
         able("uninstall")?;
     }
-    let _one = if dry { None } else { Some(alone(LOCK, Duration::from_secs(90))?) };
+    let _one = if dry { None } else { Some(alone(LOCK, WAIT)?) };
     let m = here(None);
     let steps = match undo {
         Some(run) => {
@@ -1143,6 +1234,121 @@ mod tests {
         for bad in ["", "../x", "a b", "a/b"] {
             assert!(good_run(bad).is_err());
         }
+    }
+
+    /// The line of a step cut at every place, with the step done and not, and
+    /// then undone at once or after the same command has gone on.
+    #[test]
+    fn a_line_that_was_broken_off_is_not_forgotten() {
+        const USER: &str = "nadb:x:990:990::/var/lib/nadb:/usr/sbin/nologin\n";
+        let mut b = Box_::new("cut");
+        b.m.run = Some("r".into());
+        let steps = b.plan("0", "k").unwrap().steps;
+        let at = b.m.at(&record("r"));
+        let made = |b: &Box_, s: &[Step]| {
+            b.m.carry_out(s).unwrap();
+            if !s.is_empty() {
+                std::fs::write(b.m.at("/etc/passwd"), USER).unwrap();
+            }
+            if b.m.at(DATA).exists() {
+                std::fs::create_dir_all(b.m.at("/var/lib/nadb/wal")).unwrap();
+            }
+        };
+        let (mut cuts, mut unsure) = (0, 0);
+        for n in 1..=steps.len() {
+            let fresh = |upto: usize| {
+                let _ = std::fs::remove_dir_all(b.m.at("/"));
+                std::fs::create_dir_all(b.m.at("/etc")).unwrap();
+                std::fs::write(b.m.at("/etc/passwd"), "").unwrap();
+                made(&b, &steps[..upto]);
+                b.m.read(&record("r")).unwrap_or_default()
+            };
+            let before = fresh(n - 1);
+            let whole = fresh(n);
+            for cut in before.len() + 1..whole.len() {
+                if whole.as_bytes()[cut - 1] == b'\n' {
+                    continue;
+                }
+                for (done, on) in [(false, false), (false, true), (true, false), (true, true)] {
+                    // (In the folder's line: the step has none yet, so it is not done.)
+                    if done && !whole[..cut].contains('\n') {
+                        continue;
+                    }
+                    if fresh(if done { n } else { n - 1 }).is_empty() {
+                        std::fs::create_dir_all(b.m.at(ETC)).unwrap();
+                    }
+                    std::fs::write(&at, &whole[..cut]).unwrap();
+                    if on {
+                        made(&b, &steps);
+                    }
+                    let what = format!("{:?} step {} done {} went on {}", &whole[..cut], n, done, on);
+                    cuts += 1;
+                    let undo = match unrun(&b.m, "r") {
+                        Ok(u) => u,
+                        // Only what could be somebody else's file.
+                        Err(e) => {
+                            assert!(done && e.contains("may mean"), "{}: {}", what, e);
+                            unsure += 1;
+                            continue;
+                        }
+                    };
+                    b.m.carry_out(&undo).unwrap();
+                    for f in MADE {
+                        assert!(!b.m.at(f).exists(), "{}: {}", what, f);
+                    }
+                    assert!(!b.m.used(DATA).unwrap() && !at.exists(), "{}", what);
+                    let c = commands(&undo);
+                    let count = |w: &str| c.iter().filter(|c| c.contains(w)).count();
+                    assert_eq!(count("userdel"), (on || done || n > 1) as usize, "{}", what);
+                    assert!(!on || count("disable") == 1, "{}: {:?}", what, c);
+                }
+            }
+        }
+        assert!(cuts > 600 && unsure < 40, "{} {}", cuts, unsure);
+        // The beginning of "finished": its cluster ran.
+        let whole = {
+            std::fs::create_dir_all(b.m.at(ETC)).unwrap();
+            let _ = std::fs::remove_file(&at);
+            b.m.note("user").unwrap();
+            b.m.read(&record("r")).unwrap()
+        };
+        for word in ["f", "finis", "finished"] {
+            std::fs::write(&at, format!("{}{}", whole, word)).unwrap();
+            assert_eq!(b.m.run("r"), Run::Finished);
+            b.m.note("finished").unwrap();
+            assert_eq!(b.m.read(&record("r")).unwrap(), format!("{}{}finished\n", whole, if word == "finished" { String::new() } else { format!("{}~\n", word) }));
+            assert!(unrun(&b.m, "r").is_err());
+        }
+        std::fs::write(&at, "user\nwhat").unwrap();
+        assert!(unrun(&b.m, "r").err().unwrap().contains("not understood"));
+    }
+
+    #[test]
+    fn the_mark_waits_for_its_turn() {
+        let mut b = Box_::new("mark");
+        let lock = b.p("lock");
+        assert!(finish(&b.m, &lock, Duration::ZERO).is_err());
+        b.m.run = Some("r".into());
+        b.m.note("user").unwrap();
+        // An undo is at work: not marked, and said.
+        let one = alone(&lock, Duration::ZERO).unwrap();
+        assert!(finish(&b.m, &lock, Duration::from_millis(60)).unwrap_err().contains("still at work"));
+        assert_eq!(b.m.run("r"), Run::Started);
+        // It ends in time, and has taken the run away.
+        let undo = std::thread::spawn({
+            let at = b.m.at(&record("r"));
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_file(at).unwrap();
+                drop(one);
+            }
+        });
+        assert!(finish(&b.m, &lock, Duration::from_secs(20)).unwrap_err().contains("no such run"));
+        undo.join().unwrap();
+        assert!(!b.m.at(&record("r")).exists());
+        b.m.note("user").unwrap();
+        finish(&b.m, &lock, Duration::ZERO).unwrap();
+        assert_eq!(b.m.run("r"), Run::Finished);
     }
 
     #[test]

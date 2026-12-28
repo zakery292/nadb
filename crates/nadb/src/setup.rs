@@ -482,7 +482,7 @@ pub fn carry_out(w: &Wanted, l: &Look, account: Option<(&str, &str)>, tell: Tell
         let j = first.nadb(true, &format!("account new --user {} --password-stdin --config {}", q(user), CONF), password, SOON)?;
         doing(tell, None, "done", if j.yes("made") { format!("the account {} is made", user) } else { format!("the account {} was there already", user) });
     }
-    for r in each(found, |r| r.nadb(true, &format!("install --finish --run {}", w.run), "", SOON)) {
+    for r in each(found, |r| r.nadb(true, &format!("install --finish --run {}", w.run), "", Duration::from_secs(120))) {
         r?;
     }
     Ok(())
@@ -513,7 +513,7 @@ fn mark(w: &Wanted, found: &[Reached], tell: Tell) -> Result<(), String> {
     doing(tell, None, "doing", "this setup broke off at its last step: looking whether the cluster runs");
     let j = found[w.first()].nadb(true, &format!("wait --config {} --secs 30 --write", CONF), "", SOON).map_err(|e| format!("part of this setup is finished, and its cluster does not run as it should: {}. Nothing was changed", e))?;
     let left: Vec<&Reached> = found.iter().filter(|r| r.facts.text("run") != "finished").collect();
-    for (r, j) in left.iter().zip(each(&left, |r| r.nadb(true, &format!("install --finish --run {}", w.run), "", SOON))) {
+    for (r, j) in left.iter().zip(each(&left, |r| r.nadb(true, &format!("install --finish --run {}", w.run), "", Duration::from_secs(120)))) {
         j.map_err(|e| format!("node {}: {}", r.id(), e))?;
     }
     doing(tell, None, "done", format!("node {} leads; the setup is finished on all machines", j.num("leader").unwrap_or(-1.0)));
