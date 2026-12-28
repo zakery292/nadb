@@ -428,6 +428,25 @@ fn record<'a>(data: &'a [u8], p: &mut usize) -> io::Result<(&'a [u8], Version, O
     Ok((key, ver, val))
 }
 
+static STOP: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// What to do when a table cannot be read any more, before the panic: a
+/// server stops at once. (The panic alone was caught with those of queries:
+/// the statement failed, and the node went on as a healthy one. P342.)
+pub fn stop_with(f: fn(&str)) {
+    let _ = STOP.set(f);
+}
+
+/// Fail-stop: a block that changed under us must never become a wrong answer.
+#[cold]
+fn broken(table: u64, block: usize, e: &io::Error) -> ! {
+    let said = format!("nadb-store: table {:06} block {}: {}; refusing to continue", table, block, e);
+    if let Some(f) = STOP.get() {
+        f(&said);
+    }
+    panic!("{}", said)
+}
+
 /// A block unpacked: its bytes as they are in the file, and where each record
 /// begins. (One piece of memory: a key looked for is compared with some of
 /// its records, and each of those on its own was a wait for memory.)
@@ -577,13 +596,13 @@ impl<'a> Keys<'a> {
             };
             let len = t.index[self.block].len as usize + 8;
             read.and_then(|()| unpack(&self.ahead[self.ahead_pos..self.ahead_pos + len], &mut self.data))
-                .unwrap_or_else(|e| panic!("nadb-store: table {} block {}: {e}", t.id, self.block));
+                .unwrap_or_else(|e| broken(t.id, self.block, &e));
             self.ahead_pos += len;
             self.block += 1;
             self.pos = 0;
         }
         let (k, ver, val) = record(&self.data, &mut self.pos).unwrap_or_else(|e| {
-            panic!("nadb-store: table {} block {}: {e}", self.tables[0].id, self.block - 1)
+            broken(self.tables[0].id, self.block - 1, &e)
         });
         key.clear();
         key.extend_from_slice(k);
@@ -756,8 +775,7 @@ impl Table {
         if let Some(b) = cache.get(self.uid, i as u32) {
             return b;
         }
-        // Fail-stop: a block that changed under us must never become a wrong answer.
-        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| panic!("nadb-store: table {:06} block {}: {}; refusing to continue", self.id, i, e)));
+        let b = Arc::new(self.read_block(i).unwrap_or_else(|e| broken(self.id, i, &e)));
         if fill == Fill::Yes {
             cache.insert(self.uid, i as u32, b.clone());
         }

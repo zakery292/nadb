@@ -203,6 +203,11 @@ fn real_main() {
                 let sync = std::env::var("NADB_POWER_SYNC_MS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
                 nadb_power::trace::Tracer::start(dir.as_ref(), to.as_ref(), fault.as_deref(), Duration::from_millis(sync)).unwrap_or_else(|e| die(&format!("{to}: {e}")));
             }
+            // A node whose tables cannot be read stops: another one has them.
+            nadb_store::stop_with(|said| {
+                eprintln!("{}", said);
+                std::process::abort()
+            });
             server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {

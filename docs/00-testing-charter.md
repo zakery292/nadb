@@ -37,6 +37,12 @@ Retrofitting this later is close to impossible, which is why it is rule zero.
 | T10 | **Regression** | The same bug twice | Every bug found gets a permanent test: the seed for T1 bugs, the input for T6 bugs. | Always. |
 | T11 | **Performance regression** | Slow creep | A fixed benchmark (commit latency p50/p99, throughput, failover time, catch-up time) on a separate build box, compared against the last release. | Nightly; a drop of more than 10% fails. |
 
+A block that cannot be read any more stops the node, whoever meets it: a query,
+a compaction or a snapshot (`scripts/damaged-block.py` does it to a running
+Peacekeeper; the other data node leads with every row). Started again, such a
+node follows, and stops again when it meets the block: it wants its directory
+emptied, to be filled from the others.
+
 ## Rules
 
 1. Nothing merges in consensus, log or storage without T1 coverage of the new paths.

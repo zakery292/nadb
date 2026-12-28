@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtOrd};
 use std::sync::{Arc, Mutex};
 
 pub use mem::Mem;
-pub use table::{order, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
+pub use table::{order, stop_with, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
 use table::{fnv64, open_table, table_path, write_table, write_tables, LevelIter};
 
 #[derive(Clone, Debug)]
