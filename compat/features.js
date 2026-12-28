@@ -52,10 +52,15 @@ const FEATURES = {
     ['SELECT * over USING', '', 'SELECT * FROM (SELECT id, g FROM fp) a JOIN (SELECT id, t FROM fq) b USING (id) ORDER BY id'],
     ['NATURAL JOIN', '', 'SELECT COUNT(*) x FROM fp NATURAL JOIN (SELECT id, g FROM fq) z'],
     ['Joins in brackets', '', 'SELECT p.id a, q.id b, r.id c FROM fp p LEFT JOIN (fq q JOIN fq r ON r.id = q.id) ON q.g = p.g ORDER BY 1, 2, 3'],
+    ['NATURAL LEFT and RIGHT JOIN', '', 'SELECT * FROM fp NATURAL LEFT JOIN (SELECT id, 5 z FROM fq WHERE id = 1) y ORDER BY id', 'SELECT * FROM (SELECT id, 5 z FROM fq WHERE id = 1) y NATURAL RIGHT JOIN fp ORDER BY id'],
+    ['LEFT JOIN LATERAL', '', 'SELECT p.id, z.m FROM fp p LEFT JOIN LATERAL (SELECT q.id m FROM fq q WHERE q.g = p.g ORDER BY q.id DESC LIMIT 1) z ON TRUE ORDER BY 1'],
     ['LATERAL', '', 'SELECT p.id, z.m FROM fp p, LATERAL (SELECT MAX(q.id) m FROM fq q WHERE q.g = p.g) z ORDER BY 1'],
   ],
   'Subqueries and sets': [
     ['A value, IN, EXISTS', '', 'SELECT id, (SELECT MAX(q.id) FROM fq q WHERE q.g = fp.g) m FROM fp WHERE id IN (SELECT id FROM fq) OR EXISTS (SELECT 1 FROM fq q WHERE q.g = fp.g) ORDER BY id'],
+    ['ANY, ALL with NULL and with no rows', '', 'SELECT 1 = ANY (SELECT NULL) a, 1 <> ALL (SELECT NULL) b, 1 > ALL (SELECT 1 WHERE 0) c, 1 > ANY (SELECT 1 WHERE 0) d'],
+    ['Rows compared: a row of a subquery', '', 'SELECT id FROM fp WHERE (id, g) = (SELECT id, g FROM fp WHERE id = 1)', 'SELECT id FROM fp WHERE (id, g) IN (SELECT id, g FROM fp) ORDER BY id'],
+    ['Rows compared with < and >', '', 'SELECT (1, 2) < (1, 3) a, (1, NULL) < (2, 0) b, (1, NULL) = (1, 2) c'],
     ['ANY, ALL', '', 'SELECT id FROM fp WHERE id > ALL (SELECT g FROM fq WHERE g < 3) ORDER BY id', 'SELECT id FROM fp WHERE id = ANY (SELECT g FROM fq) ORDER BY id'],
     ['A row of a subquery', '', 'SELECT id FROM fp WHERE (id, g) IN (SELECT id, g FROM fq) ORDER BY id'],
     ['A column from two levels out', '', 'SELECT id, (SELECT COUNT(*) FROM fq q WHERE EXISTS (SELECT 1 FROM fq r WHERE r.id = q.id AND r.g = fp.g)) x FROM fp ORDER BY id'],
@@ -200,6 +205,7 @@ const FEATURES = {
   'Session and information': [
     ['User variables', 'M1.6', 'SET @x = 5', 'SELECT @x y, @x + 1 z'],
     ['@v := ... in a query', '', 'SELECT @n := 7 x', 'SELECT @n y'],
+    ['@v := ... counting rows', '', 'SELECT @n := @n + 1 x FROM fp, (SELECT @n := 0) z'],
     ['PREPARE, EXECUTE, DEALLOCATE as SQL', '', "PREPARE s FROM 'SELECT id FROM fp WHERE id = ?'", 'SET @a = 2', 'EXECUTE s USING @a', 'DEALLOCATE PREPARE s'],
     ['SHOW TABLES, SHOW COLUMNS, SHOW INDEX', '', "SHOW TABLES LIKE 'fq'", 'SHOW COLUMNS FROM fq', columns('SHOW INDEX FROM fp')],
     ['SHOW CREATE TABLE', '', 'SHOW CREATE TABLE fq'],

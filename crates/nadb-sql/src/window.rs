@@ -123,12 +123,13 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     };
     // What is selected, with its titles.
     let mut items: Vec<(Expr, String)> = Vec::new();
-    for item in &sel.items {
+    for item in &unjoined(&sel.items, &sources) {
         match item {
+            SelItem::Joined(_) => {}
             SelItem::Wild(q) => {
                 let before = items.len();
                 for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| x.binding.eq_ignore_ascii_case(q))) {
-                    items.extend(src.def.columns.iter().map(|c| (Expr::Col(Some(src.binding.clone()), c.name.clone()), c.name.clone())));
+                    items.extend(src.def.columns.iter().filter(|c| !hidden(&c.name)).map(|c| (Expr::Col(Some(src.binding.clone()), c.name.clone()), c.name.clone())));
                 }
                 if items.len() == before {
                     return Err(q.as_ref().map_or("SELECT * needs a FROM".into(), |q| format!("unknown table {} in {}.*", q, q)));
@@ -248,7 +249,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let second_step = Select {
         distinct: sel.distinct,
         items: out_items.iter().zip(&items).map(|(e, (_, t))| SelItem::Expr(e.clone(), Some(t.clone()))).collect(),
-        from: Some(TableRef { db: Some(DERIVED_DB.into()), name: TABLE.into(), alias: Some(TABLE.into()), sub: None, cols: None, shared: None }),
+        from: Some(TableRef { db: Some(DERIVED_DB.into()), name: TABLE.into(), alias: Some(TABLE.into()), sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }),
         joins: Vec::new(),
         filter: None,
         group_by: Vec::new(),

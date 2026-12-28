@@ -153,18 +153,23 @@ fn title(i: &SelItem) -> String {
         SelItem::Expr(_, Some(a)) => a.clone(),
         SelItem::Expr(Expr::Col(_, n), None) => n.clone(),
         SelItem::Expr(e, None) => expr_text(e),
-        SelItem::Wild(_) => "*".into(),
+        SelItem::Wild(_) | SelItem::Joined(_) => "*".into(),
     }
 }
 
 /// `sel` with each `*`, wherever, written out as the columns `f` gives it.
 fn unstar(sel: &Select, f: &mut dyn FnMut(&Select, Option<&str>) -> Result<Vec<(String, String)>, String>) -> Result<Select, String> {
     each_select(sel, &mut |q| {
-        if q.items.iter().any(|i| matches!(i, SelItem::Wild(_))) {
+        if q.items.iter().any(|i| !matches!(i, SelItem::Expr(..))) {
             let mut items = Vec::new();
             for i in &q.items {
                 match i {
                     SelItem::Wild(w) => items.extend(f(q, w.as_deref())?.into_iter().map(|(t, c)| SelItem::Expr(Expr::Col(Some(t), c), None))),
+                    SelItem::Joined(j) => {
+                        let all = f(q, None)?;
+                        let of = |t: &str| all.iter().filter(|(b, _)| b.eq_ignore_ascii_case(t)).map(|(_, c)| c.clone()).collect();
+                        items.extend(j.columns(&of).into_iter().map(|(t, c)| SelItem::Expr(Expr::Col(Some(t), c), None)));
+                    }
                     other => items.push(other.clone()),
                 }
             }
@@ -289,9 +294,12 @@ fn expand_at(sel: &Select, cat: &Catalog, s: &Session, depth: usize) -> Result<S
     }
     let out = map_refs(sel, &mut |t| {
         let Some(v) = cat.views.get(&full_name(t, s)) else { return Ok(None) };
+        if let Some(h) = t.hints.first() {
+            return Err(format!("Key '{}' doesn't exist in table '{}'", h, t.alias.as_deref().unwrap_or(&t.name)));
+        }
         let q = expand_at(&v.query(cat, s)?, cat, s, depth + 1)?;
         let binding = t.alias.clone().unwrap_or_else(|| t.name.clone());
-        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None }))
+        Ok(Some(TableRef { db: None, name: binding.clone(), alias: Some(binding), sub: Some(Box::new(q)), cols: Some(v.def.columns.iter().map(|c| c.name.clone()).collect()), shared: None, lateral: false, hints: Vec::new() }))
     })?;
     let view = sel.from.as_ref().and_then(|t| cat.views.get(&full_name(t, s)).filter(|_| t.sub.is_none()));
     Ok(match view {
@@ -350,6 +358,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
                 }
                 items.extend(v.def.columns.iter().zip(&parts).map(|(c, e)| SelItem::Expr((*e).clone(), Some(c.name.clone()))));
             }
+            SelItem::Joined(_) => return None,
             SelItem::Expr(e, a) => {
                 let title = a.clone().unwrap_or_else(|| match e {
                     Expr::Col(_, n) => n.clone(),
@@ -454,7 +463,14 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     let names = match &cv.columns {
         Some(n) if n.len() != titles.len() => return Err("In definition of view, derived table or common table expression, SELECT list and column names list have different column counts".into()),
         Some(n) => n.clone(),
-        None => titles.clone(),
+        // (A title no column may have: as MySQL names them.)
+        None => {
+            let own = |i: usize| sel.items.get(i).is_some_and(|x| matches!(x, SelItem::Expr(Expr::Col(..), Some(_))));
+            if let Some((_, n)) = titles.iter().enumerate().find(|(i, n)| n.ends_with(' ') && own(*i)) {
+                return Err(format!("Incorrect column name '{}'", n));
+            }
+            titles.iter().enumerate().map(|(i, n)| if n.ends_with(' ') { format!("Name_exp_{}", i + 1) } else { n.clone() }).collect()
+        }
     };
     let mut seen = std::collections::BTreeSet::new();
     if let Some(n) = names.iter().find(|n| !seen.insert(n.to_lowercase())) {
@@ -468,7 +484,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     // (Its own depth is checked now, not when it is read.)
     let mut with = without;
     with.views.insert(name.clone(), Arc::new(v.clone()));
-    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None, shared: None }), ..empty() };
+    let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }), ..empty() };
     expand(&one, &with, s)?;
     let mut batch = Batch::default();
     batch.put(view_key(&name), v.encode());

@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 
 use super::join::{at_levels, steps, Buffer, From0, Step};
 use super::*;
+use crate::parser::rows;
 
 /// One line of the answer.
 #[derive(Clone, Default)]
@@ -621,8 +622,19 @@ fn sample_row(sources: &Sources, upto: usize, round: usize) -> Row<'static> {
 /// once, or once for each row of the outer query).
 fn subqueries(all: &[&Expr], sources: &Sources, ctx: &mut Ctx) -> Result<(), String> {
     let mut list: Vec<&Expr> = Vec::new();
+    // (Those compared with a row: as many columns as it has are right.)
+    let mut wide: Vec<(&Select, String)> = Vec::new();
     for e in all {
-        walk(e, &mut |x| if matches!(x, Expr::Subquery(_) | Expr::Exists(_)) { list.push(x) });
+        walk(e, &mut |x| match x {
+            Expr::Subquery(q) if rows::place(q).is_some() => {}
+            Expr::Subquery(_) | Expr::Exists(_) => list.push(x),
+            Expr::Func(n, a) if n == rows::ROWS => {
+                if let [_, _, Expr::Lit(Lit::Num(n)), _, Expr::Subquery(q)] = a.as_slice() {
+                    wide.push((q, format!("Operand should contain 1 column(s), the subquery has {}", n)));
+                }
+            }
+            _ => {}
+        });
     }
     let row = sample_row(sources, sources.len(), 0);
     for x in list {
@@ -638,7 +650,10 @@ fn subqueries(all: &[&Expr], sources: &Sources, ctx: &mut Ctx) -> Result<(), Str
             TOLD.set(true);
             let r = eval(x, &|q, n| lookup(sources, &row, q, n), ctx);
             TOLD.set(false);
-            r?;
+            match r {
+                Err(e) if wide.iter().any(|(w, text)| **w == **q && *text == e) => {}
+                r => drop(r?),
+            }
         }
     }
     Ok(())
@@ -739,7 +754,7 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
 fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(), String> {
     let full = crate::exec::qualify(s, &i.table);
     let (db, short) = full.split_once('.').unwrap_or(("", &full));
-    let target = TableRef { db: Some(db.into()), name: short.into(), alias: None, sub: None, cols: None, shared: None };
+    let target = TableRef { db: Some(db.into()), name: short.into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
     crate::views::refuse_write([&target], "INSERT", cat, s)?;
     let t = cat.get(&full).ok_or_else(|| format!("table {} does not exist", full))?;
     if let Some(c) = i.columns.iter().flatten().chain(i.on_duplicate.iter().map(|x| &x.0)).find(|c| t.column(c).is_none()) {

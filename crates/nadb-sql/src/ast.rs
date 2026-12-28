@@ -401,6 +401,10 @@ pub struct TableRef {
     /// A WITH name's query: the same number wherever it is named, so a
     /// statement runs it once (RAND() is one value in both).
     pub shared: Option<u64>,
+    /// LATERAL: `sub` may name columns of the tables before it.
+    pub lateral: bool,
+    /// The indexes its USE, FORCE and IGNORE INDEX name.
+    pub hints: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -444,6 +448,62 @@ pub enum SelItem {
     Expr(Expr, Option<String>),
     /// `*` or `t.*`.
     Wild(Option<String>),
+    /// `*` over a join with USING or NATURAL.
+    Joined(Box<Joined>),
+}
+
+/// How the tables of a FROM were joined, as written: what `*` gives over
+/// USING and NATURAL depends on it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Joined {
+    Table(String),
+    Pair { left: Box<Joined>, right: Box<Joined>, shared: Shared, turned: bool },
+}
+
+/// The columns two sides of a join have in common.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shared {
+    Nothing,
+    Using(Vec<String>),
+    Natural,
+}
+
+impl Joined {
+    pub fn pair(left: Joined, right: Joined, shared: Shared, turned: bool) -> Joined {
+        Joined::Pair { left: Box::new(left), right: Box::new(right), shared, turned }
+    }
+    /// The tables, in written order.
+    pub fn tables(&self) -> Vec<String> {
+        match self {
+            Joined::Table(t) => vec![t.clone()],
+            Joined::Pair { left, right, .. } => left.tables().into_iter().chain(right.tables()).collect(),
+        }
+    }
+    pub fn shares(&self) -> bool {
+        matches!(self, Joined::Pair { left, right, shared, .. } if *shared != Shared::Nothing || left.shares() || right.shares())
+    }
+    /// (table, column) of `*`: what a join shares once and first, as the
+    /// left side has it (of a RIGHT JOIN the right one), then the rest of
+    /// that side, then the rest of the other. `of`: a table's columns.
+    pub fn columns(&self, of: &dyn Fn(&str) -> Vec<String>) -> Vec<(String, String)> {
+        let Joined::Pair { left, right, shared, turned } = self else {
+            let Joined::Table(t) = self else { return Vec::new() };
+            return of(t).into_iter().map(|c| (t.clone(), c)).collect();
+        };
+        let (mut a, mut b) = (left.columns(of), right.columns(of));
+        if *turned {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let has = |l: &[(String, String)], n: &str| l.iter().any(|x| x.1.eq_ignore_ascii_case(n));
+        let common = |n: &str| match shared {
+            Shared::Nothing => false,
+            Shared::Using(l) => l.iter().any(|x| x.eq_ignore_ascii_case(n)),
+            Shared::Natural => has(&a, n) && has(&b, n),
+        };
+        let (first, rest): (Vec<_>, Vec<_>) = a.iter().cloned().partition(|x| common(&x.1));
+        let other: Vec<_> = b.iter().filter(|x| !common(&x.1)).cloned().collect();
+        first.into_iter().chain(rest).chain(other).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -468,6 +528,13 @@ pub struct Select {
     pub lock: Option<RowLock>,
     /// SQL_CALC_FOUND_ROWS (of a statement's own SELECT only).
     pub calc: bool,
+}
+
+impl Select {
+    /// One that says nothing yet.
+    pub fn nothing() -> Select {
+        Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false }
+    }
 }
 
 /// The last GROUP BY entry of `GROUP BY ... WITH ROLLUP`: a function of

@@ -43,6 +43,7 @@ mod rawtext;
 mod processes;
 mod answer;
 mod backup;
+mod uservars;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
 #[cfg(feature = "alloc-trace")]

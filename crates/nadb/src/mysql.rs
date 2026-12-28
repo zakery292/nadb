@@ -863,6 +863,14 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("groups is not supported yet", 1235, "42000"),
         ("can't group on '", 1056, "42000"),
         ("incorrect arguments to ", 1210, "HY000"),
+        ("operand should contain ", 1241, "21000"),
+        ("' in 'order clause'", 1054, "42S22"),
+        ("doesn't yet support 'limit & in/all/any/some subquery'", 1235, "42000"),
+        ("is not supported yet in such a comparison", 1235, "42000"),
+        ("incorrect usage of use index and force index", 1221, "HY000"),
+        ("doesn't match value count at row", 1136, "21S01"),
+        ("each row of a values clause must have", 3942, "HY000"),
+        ("a values clause cannot use default values", 3943, "HY000"),
         ("maximum statement execution time exceeded", 3024, "HY000"),
         ("query execution was interrupted", 1317, "70100"),
         ("the initialization vector supplied to ", 1882, "HY000"),
@@ -949,11 +957,11 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("duplicate check constraint name") => (3822, "HY000"),
         _ if d.starts_with("column '") && d.contains("cannot be used in a check constraint") => (3823, "HY000"),
         _ if d.starts_with("invalid use of group function") => (1111, "HY000"),
-        _ if d.contains("operand should contain 1 column") => (1241, "21000"),
         _ if d.starts_with("variable '") && d.contains("can't be set to the value") => (1231, "42000"),
         _ if d.contains("cannot add or update a child row") => (1452, "23000"),
         _ if d.contains("failed to open the referenced table") => (1824, "HY000"),
         _ if d.contains("duplicate column name") => (1060, "42S21"),
+        _ if d.starts_with("incorrect column name '") => (1166, "42000"),
         _ if d.contains("illegal mix of collations") => (1267, "HY000"),
         _ if d.contains("duplicate key name") => (1061, "42000"),
         _ if d.contains("check that column/key exists") => (1091, "42000"),
@@ -976,6 +984,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("a capture group has an invalid name") => (3887, "HY000"),
         _ if d.starts_with("incorrect arguments to regexp") => (1210, "HY000"),
         _ if d.contains("doesn't have a default value") => (1364, "HY000"),
+        _ if d.starts_with("key '") && d.contains("doesn't exist in table '") => (1176, "42000"),
+        _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
@@ -1049,6 +1059,9 @@ struct Conn {
     open_checked: Option<std::time::Instant>,
     /// Close after answering (the login no longer holds).
     closing: bool,
+    /// The user variables that the next answer's last row sets: column,
+    /// counted from the last one?, name; and whether that row is certain.
+    assigns: Option<(Vec<(usize, bool, String)>, bool)>,
     /// This account's grant rows and when they were read (None inside:
     /// no grants table yet, so every account may do everything).
     grants: Option<(std::time::Instant, Option<Vec<crate::auth::GrantRow>>)>,
@@ -1191,6 +1204,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     open_login: false,
                     open_checked: None,
                     closing: false,
+                    assigns: None,
                     grants: None,
                     id,
                     last_insert_id: 0,
@@ -1255,6 +1269,54 @@ impl Conn {
         }
     }
 
+    /// `SELECT @a := 1, @a + 1`: each item in order, the variables set as it
+    /// goes; what is left to select.
+    fn assigned(&mut self, items: Vec<crate::uservars::Item>) -> Result<String, String> {
+        let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
+        let mut ctx = local_ctx();
+        let mut out = Vec::new();
+        // What a later item reads, and what it cannot.
+        let (start, mut view, mut odd) = (self.vars.clone(), self.vars.clone(), std::collections::HashSet::new());
+        for i in items {
+            if crate::uservars::reads(&i.text, &odd) {
+                return Err(refuse(1235, crate::uservars::REFUSED));
+            }
+            // (A variable's own text would be titled by put_vars.)
+            let put = put_vars(&format!("({})", i.text), &view);
+            let text = put.clone().unwrap_or_else(|| i.text.clone());
+            let Some(name) = i.set else {
+                let title = i.alias.or(put.map(|_| i.title));
+                out.push(title.map_or(text.clone(), |t| format!("{} AS {}", text, crate::uservars::quoted(&t))));
+                continue;
+            };
+            let v = match self.value_of(&text, &mut ctx) {
+                Ok(v) => nadb_sql::query::literal_text(&v),
+                Err(e) if e.starts_with("only an expression") => self.value_read(&text)?,
+                Err(e) => return Err(refuse(error_code("statement", &e).0, &e)),
+            };
+            out.push(format!("{} AS {}", v, crate::uservars::quoted(&i.alias.unwrap_or(i.title))));
+            match crate::uservars::seen(start.get(&name), &v) {
+                Some(t) => {
+                    odd.remove(&name);
+                    view.insert(name.clone(), t);
+                }
+                None => {
+                    odd.insert(name.clone());
+                }
+            }
+            let was = self.vars.insert(name.clone(), v);
+            if let Err(e) = self.hold_vars() {
+                match was {
+                    Some(w) => self.vars.insert(name, w),
+                    None => self.vars.remove(&name),
+                };
+                let _ = self.hold_vars();
+                return Err(refuse(1038, &e));
+            }
+        }
+        Ok(format!("SELECT {}", out.join(", ")))
+    }
+
     /// A SELECT that reads no table, on this thread.
     fn select_here(&self, sel: &nadb_sql::ast::Select) -> Result<String, String> {
         // This node's clock and a fresh seed: Ctx::default() had no
@@ -1289,14 +1351,7 @@ impl Conn {
         let row = j.as_ref().and_then(|j| if let Some(J::Arr(r)) = j.get("rows") { r.first() } else { None });
         let Some(J::Arr(row)) = row else { return Err(ans) };
         let kind = j.as_ref().and_then(|j| if let Some(J::Arr(c)) = j.get("columns") { c.first()?.get("type")?.str().map(String::from) } else { None }).unwrap_or_default();
-        Ok(match row.first() {
-            None | Some(J::Null) => "NULL".into(),
-            Some(J::Bool(b)) => (*b as u8).to_string(),
-            Some(J::Num(n)) => format!("({})", n),
-            Some(J::Str(n)) if kind.starts_with("decimal") => format!("({})", n),
-            Some(v @ J::Obj(_)) => format!("0x{}", v.get("hex").and_then(|h| h.str()).unwrap_or("")),
-            Some(v) => quote(&text_bytes(v).unwrap_or_default()),
-        })
+        Ok(literal(row.first(), &kind))
     }
 
     /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
@@ -1345,6 +1400,11 @@ impl Conn {
                 if matches!(first.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE" | "USE" | "BEGIN" | "START" | "LOCK" | "UNLOCK") {
                     return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
                 }
+                let filled = match crate::uservars::plan(&filled) {
+                    Some(Err(())) => return Err((1235, "42000", crate::uservars::REFUSED.into())),
+                    Some(Ok(p)) => p.text(),
+                    None => filled,
+                };
                 match nadb_sql::parse_script(&filled) {
                     Ok(s) if s.len() == 1 && !matches!(&s[0].stmt, nadb_sql::ast::Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "SET" | "FLUSH")) => {}
                     Ok(s) if s.len() == 1 => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
@@ -1400,6 +1460,10 @@ impl Conn {
         let Ok(toks) = nadb_sql::lexer::tokenize(sql) else { return Ok(None) };
         let word = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case(x));
         let sym = |i: usize, x: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym(s)) if *s == x);
+        // (A definition holds the call, not what it gives now: refused there.)
+        if (word(0, "CREATE") && !word(1, "TEMPORARY")) || word(0, "ALTER") {
+            return Ok(None);
+        }
         let once = CALLS.iter().take(3).map(|c| c.0).collect::<Vec<_>>();
         if (0..toks.len()).any(|i| once.iter().any(|c| word(i, c)) && sym(i + 1, "(")) {
             if !runs_once(&toks, &once) {
@@ -2547,6 +2611,27 @@ impl Conn {
                 }
             }
         }
+        if acct.is_none() {
+            match crate::uservars::plan(sql) {
+                None => {}
+                Some(Err(())) => {
+                    self.err(1235, "42000", crate::uservars::REFUSED);
+                    return false;
+                }
+                Some(Ok(crate::uservars::Plan::Items(items))) => {
+                    return match self.assigned(items) {
+                        Ok(text) => self.one(&text, binary, more),
+                        Err(ans) => self.answer(&ans, false, more, false),
+                    };
+                }
+                Some(Ok(crate::uservars::Plan::Reads { sql, sets, many })) => {
+                    self.assigns = Some((sets, many));
+                    let done = self.one(&sql, binary, more);
+                    self.assigns = None;
+                    return done;
+                }
+            }
+        }
         let with_vars = if acct.is_some() { None } else { put_vars(sql, &self.vars) };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
@@ -2932,12 +3017,34 @@ impl Conn {
             _ => Vec::new(),
         };
         (self.row_count, self.rows_found) = (-1, j.get("found").map_or(rows.len() as u64, |n| n.u64()));
+        let assigned: Vec<usize> = self.assigns.iter().flat_map(|a| &a.0).map(|(i, back, _)| if *back { cols.len().saturating_sub(i + 1) } else { *i }).collect();
+        if let Some((sets, many)) = self.assigns.take() {
+            if !many && rows.len() > 1 {
+                self.err(1235, "42000", crate::uservars::REFUSED);
+                return false;
+            }
+            if let Some(last) = rows.last() {
+                let before = self.vars.clone();
+                for ((_, _, name), &i) in sets.into_iter().zip(&assigned) {
+                    let kind = cols.get(i).and_then(|c| c.get("type")?.str().map(String::from)).unwrap_or_default();
+                    self.vars.insert(name, literal(last.get(i), &kind));
+                }
+                if let Err(e) = self.hold_vars() {
+                    self.vars = before;
+                    let _ = self.hold_vars();
+                    self.err(1038, "HY001", &e);
+                    return false;
+                }
+            }
+        }
         let types: Vec<ColType> = cols
             .iter()
             .enumerate()
             .map(|(ci, c)| {
                 let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
-                let t = col_type(c.get("type").and_then(|t| t.str()), &sample);
+                // (An assigned date or JSON is a text, as every variable.)
+                let kind = c.get("type").and_then(|t| t.str()).map(|t| if assigned.contains(&ci) && (t.starts_with("date") || t.starts_with("time") || t.starts_with("json")) { "text" } else { t });
+                let t = col_type(kind, &sample);
                 computed_long(t, c.get("table").and_then(|v| v.str()).unwrap_or(""))
             })
             .collect();
@@ -3241,6 +3348,20 @@ fn fill(sql: &str, toks: &[nadb_sql::lexer::Token], names: &[&str]) -> String {
         i += 1;
     }
     out + &sql[at..]
+}
+
+/// A value of an answer as an SQL literal.
+fn literal(v: Option<&J>, kind: &str) -> String {
+    match v {
+        None | Some(J::Null) => "NULL".into(),
+        Some(J::Bool(b)) => (*b as u8).to_string(),
+        // (With an exponent, so that it stays a float.)
+        Some(J::Num(n)) if (kind.starts_with("double") || kind.starts_with("float")) && !n.contains(['e', 'E']) => format!("({}e0)", n),
+        Some(J::Num(n)) => format!("({})", n),
+        Some(J::Str(n)) if kind.starts_with("decimal") => format!("({})", n),
+        Some(v @ J::Obj(_)) => format!("0x{}", v.get("hex").and_then(|h| h.str()).unwrap_or("")),
+        Some(v) => quote(&text_bytes(v).unwrap_or_default()),
+    }
 }
 
 /// `sql` with the user variables that are set put in as literals. One that

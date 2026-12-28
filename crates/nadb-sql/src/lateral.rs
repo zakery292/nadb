@@ -1,0 +1,176 @@
+//! LATERAL: a derived table that names columns of the tables before it. It
+//! is run once for each different set of values they have, and held with
+//! those values as a key ([`KEY`]) that the join then asks for.
+
+use super::*;
+
+/// The held table's column that says for which values a row is.
+pub(super) const KEY: &str = "\0lateral";
+
+pub(super) struct Runs {
+    pub rs: ResultSet,
+    /// Each row's key.
+    pub keys: Vec<Value>,
+    /// What the join asks: the key of the tables before it is the row's.
+    pub on: Expr,
+}
+
+/// Run `sub`, the table number `at` of `sel`; None if it names nothing of
+/// the tables before it (then it is as any derived table).
+pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut Ctx, s: &Session) -> Result<Option<Runs>, String> {
+    let (Some(from), Some(own)) = (&sel.from, at.checked_sub(1)) else { return Ok(None) };
+    // The tables before it, without the brackets that it is in itself.
+    let mut joins = sel.joins[..own].to_vec();
+    let mut first = 0;
+    for (i, j) in sel.joins[..=own].iter().enumerate() {
+        let open = |g: &JoinGroup| i + 1 + g.len > at && !(i == own && g.len == 1);
+        if j.groups.iter().any(open) {
+            first = i + 1;
+        }
+        if let Some(b) = joins.get_mut(i) {
+            b.groups.retain(|g| !open(g));
+        }
+    }
+    let before = resolve_sources(from, &joins, &ov.cat, s)?;
+    let mut names = Vec::new();
+    nested_cols(&Select { from: Some(TableRef { db: None, name: String::new(), alias: None, sub: Some(Box::new(sub.clone())), cols: None, shared: None, lateral: true, hints: Vec::new() }), ..Select::nothing() }, &mut names);
+    let mut reads: Vec<(usize, usize)> = names.iter().filter_map(|(q, n)| locate(&before, q.as_deref(), n)).collect();
+    reads.sort_unstable();
+    reads.dedup();
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    if explain::on() {
+        return Err("EXPLAIN of LATERAL is not supported yet".into());
+    }
+    let cols: Vec<Expr> = reads.iter().map(|&(t, c)| Expr::Col(Some(before[t].binding.clone()), before[t].def.columns[c].name.clone())).collect();
+    let key = key_of(&reads, &cols, &before);
+    // Of the rows before it, those that WHERE leaves.
+    let mut filter = Vec::new();
+    sel.filter.iter().for_each(|f| conjuncts(f, &mut filter));
+    filter.retain(|f| {
+        let mut ok = true;
+        walk(f, &mut |x| match x {
+            Expr::Col(q, n) => ok &= !n.starts_with('@') && locate(&before, q.as_deref(), n).is_some(),
+            Expr::Subquery(_) | Expr::Exists(_) => ok = false,
+            Expr::Func(n, _) => ok &= !crate::funcs::varies(n),
+            _ => {}
+        });
+        ok
+    });
+    let filter = filter.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
+    let items = cols.iter().chain([&key]).enumerate().map(|(i, e)| SelItem::Expr(e.clone(), Some(format!("\0{}", i)))).collect();
+    let saved = ctx.modes.clone();
+    let rows = select(&Select { items, from: Some(from.clone()), joins, filter, ..Select::nothing() }, &ov.cat, ov, ctx, s);
+    ctx.modes = saved.clone();
+    let mut rows = rows?;
+
+    let heads = std::cell::RefCell::new(Vec::<Column>::new());
+    let runner = subquery_runner_with(&ov.cat, ov, s, Some(&heads));
+    let mut rs = ResultSet { columns: Vec::new(), rows: Vec::new(), charge: Some(Arc::new(Charge::default())), found: None };
+    let (mut keys, mut done) = (Vec::new(), std::collections::HashSet::new());
+    let twice = std::cell::RefCell::new(None::<String>);
+    // The columns of `rs` that some run gave a value.
+    let mut told: Vec<bool> = Vec::new();
+    let mut one = |row: &[Value], ctx: &mut Ctx| -> Result<Vec<Vec<Value>>, String> {
+        let near = |q: Option<&str>, n: &str| {
+            let at = locate(&before, q, n)?;
+            if q.is_none() && ambiguous(&before, n) {
+                twice.borrow_mut().get_or_insert_with(|| n.to_string());
+            }
+            let i = reads.iter().position(|r| *r == at)?;
+            Some(match (&row[i], &before[at.0].def.columns[at.1].kind) {
+                (Value::Text(t), Kind::Json) => Value::Json(t.clone()),
+                (v, _) => v.clone(),
+            })
+        };
+        ctx.modes = modes_for(&before);
+        let r = runner(sub, &near, false, ctx);
+        ctx.modes = saved.clone();
+        if let Some(n) = twice.borrow().as_ref() {
+            return Err(format!("Column '{}' in field list is ambiguous", n));
+        }
+        let r = r?.1;
+        let now = heads.borrow().clone();
+        if rs.columns.is_empty() {
+            told = vec![false; now.len()];
+            rs.columns = now.clone();
+        }
+        // (A run that gives only NULLs says nothing of a column's type; what
+        // differs from run to run is told by all the rows.)
+        for (i, n) in now.into_iter().enumerate().filter(|(i, _)| r.iter().any(|r| !r[*i].is_null())) {
+            let c = &mut rs.columns[i];
+            if !std::mem::replace(&mut told[i], true) {
+                *c = n;
+            } else if c.kind != n.kind {
+                c.kind = None;
+            }
+        }
+        Ok(r)
+    };
+    for row in rows.rows.iter_mut() {
+        let k = row.pop().unwrap_or(Value::Null);
+        if done.insert(k.to_text().map(|t| t.to_string())) {
+            for r in one(row, ctx)? {
+                if let Some(c) = &rs.charge {
+                    c.add(row_bytes(&r))?;
+                }
+                rs.rows.push(r);
+                keys.push(k.clone());
+            }
+        }
+    }
+    if done.is_empty() {
+        // (For its columns.)
+        one(&vec![Value::Null; reads.len()], ctx)?;
+        rs.rows.clear();
+    }
+    // A column of a table before it keeps its name and type.
+    let own_tables: Vec<&str> = sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).map(binding).collect();
+    if sub.items.len() == rs.columns.len() {
+        for (i, c) in sub.items.iter().zip(rs.columns.iter_mut()) {
+            let SelItem::Expr(Expr::Col(q, n), alias) = i else { continue };
+            if alias.is_none() {
+                c.name = n.clone();
+            }
+            if sub.union.is_empty() && q.as_ref().is_some_and(|q| !own_tables.iter().any(|t| t.eq_ignore_ascii_case(q))) {
+                if let Some((t, at)) = locate(&before, q.as_deref(), n) {
+                    c.kind = Some(before[t].def.columns[at].kind.clone());
+                }
+            }
+        }
+    }
+    if reads.iter().any(|r| r.0 < first) {
+        return Err("LATERAL in brackets that names a table outside them is not supported yet".into());
+    }
+    let held = Expr::Col(Some(binding(&sel.joins[own].table).to_string()), KEY.into());
+    Ok(Some(Runs { rs, keys, on: Expr::Binary("=".into(), Box::new(key), Box::new(held)) }))
+}
+
+/// One value for all of them: an integer as it is, others as their bytes
+/// (no two that differ may be one, whatever their collation).
+fn key_of(reads: &[(usize, usize)], cols: &[Expr], before: &Sources) -> Expr {
+    let str = |t: &str| Expr::Lit(Lit::Str(t.into()));
+    if let [(t, c)] = reads {
+        let def = &before[*t].def.columns[*c];
+        if matches!(def.kind, Kind::Int { .. }) && !def.nullable && !before[*t].outer {
+            return cols[0].clone();
+        }
+    }
+    let f = |n: &str, a: Vec<Expr>| Expr::Func(n.into(), a);
+    let parts = cols.iter().map(|c| f("ifnull", vec![f("hex", vec![f("concat", vec![c.clone()])]), str("N")]));
+    f("concat_ws", std::iter::once(str("-")).chain(parts).collect())
+}
+
+/// Does `name` belong to a table before the LATERAL one? (Then it is not
+/// the outer query's.) A derived table's columns may not be known: a name
+/// alone is taken for its, and is an error there if it is not.
+pub(super) fn sibling(before: &[TableRef], q: Option<&str>, n: &str, cat: &Catalog, s: &Session) -> bool {
+    before.iter().any(|t| match q {
+        Some(q) => binding(t).eq_ignore_ascii_case(q),
+        None => match &t.sub {
+            Some(_) => true,
+            None => cat.get(&format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)).is_none_or(|d| d.column(n).is_some()),
+        },
+    })
+}

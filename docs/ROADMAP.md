@@ -82,7 +82,7 @@ by counting what the reference application's code uses.
 | Id | What |
 |---|---|
 | ✅ M4.1 | `node compat/compare.js NADB MYSQL`: random and fixed comparisons (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, grouping, writes, row locks), about a minute and a half; differences are new, open (26 causes today, see doc 10) or accepted |
-| ✅ M4.2 | `compat/check.js` also measures 153 features next to MySQL: 103 the same, 4 different, 46 refused (doc 10) |
+| ✅ M4.2 | `compat/check.js` also measures 181 features next to MySQL: 154 the same, 3 different, 23 refused, 1 that the reference cannot be asked (doc 10) |
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
 
@@ -94,13 +94,13 @@ by counting what the reference application's code uses.
 | When a real database needs it, in the order the checker finds | Triggers; stored procedures and functions; events; following a running MySQL (S3); partitions; full-text search; `JSON_TABLE`; `EXPLAIN FORMAT=JSON` and `ANALYZE`; decimals over 38 digits |
 | Never | Spatial types, XA (transactions over several databases), standing in as a MySQL replication source |
 
-`compat/check.js` on 153 features: 105 the same, 8 different, 40 refused.
-Every one of the 48 is here; the list itself grows with what it misses (M5.9).
+`compat/check.js` on 181 features: 154 the same, 3 different, 23 refused.
+What is missing is here or under Known gaps in docs/10; the list itself grows with what it misses (M5.9).
 
 | Id | What |
 |---|---|
 | ✅ M5.1 | Functions: `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ANY_VALUE`, trigonometry, `BIT_COUNT`, `RAND(seed)`, `ORD`, `CHAR(... USING ...)`, `AES_ENCRYPT`/`AES_DECRYPT`, `UUID_TO_BIN`/`BIN_TO_UUID`/`IS_UUID`, `INET_ATON` and its family, `SOUNDEX`, `QUOTE`, `SLEEP`, `BENCHMARK`, `JSON_VALUE ... DEFAULT ... ON EMPTY`, `JSON_STORAGE_SIZE`. Built with every other scalar and aggregate function but those listed under Known gaps in docs/10 |
-| ⬜ M5.2 | Query syntax: `LIKE ... ESCAPE`, row values, `ANY`/`ALL`, a row of a subquery, `NATURAL JOIN`, `SELECT *` over `USING`, `LATERAL`, index hints, `TABLE` and `VALUES`, `INSERT ... SET`, `@v := ...` in a query |
+| ✅ M5.2 | Query syntax: `LIKE ... ESCAPE`, row values, `ANY`/`ALL`, a row of a subquery, `NATURAL JOIN`, `SELECT *` over `USING`, `LATERAL`, index hints, `TABLE` and `VALUES`, `INSERT ... SET`, `@v := ...` in a query where MySQL's answer is certain (counters over rows are refused, see docs/10) |
 | ⬜ M5.3 | Done: tables without a primary key (rows keyed by a hidden id of the statement's time, seed and row number: written order kept; no listing shows it; ALTER keeps it, makes it when a key goes, drops it when one comes; INSERT into such a table takes the serial path), `BIT`, `CREATE TABLE t LIKE u` / `(LIKE u)` (columns, keys and checks as MySQL: checks renamed t_chk_n, no foreign keys, no rows, no counter), ALTER's `ALGORITHM=` / `LOCK=` / `FORCE` (checked, then nadb's own way), table options (ENGINE, COMMENT, ROW_FORMAT, AUTO_INCREMENT moving the counter, a new default CHARSET / COLLATE that leaves the columns there are as they were), `CONVERT TO CHARACTER SET` (every text column, TEXT grown where characters widen). keys on expressions (`KEY ((LOWER(v)))`, also by CREATE INDEX / ALTER: a hidden generated column of the expression that a WHERE naming the expression reads; MySQL's 3756 / 3758 / 3762 / 3837 refusals; the expression shown as written, not in MySQL's form). To do: `CREATE TEMPORARY TABLE`, multi-valued (`CAST(... AS ... ARRAY)`) keys, indexes on an expression and over the members of a JSON array, writing through a view, `PARTITION BY` |
 | ⬜ M5.4 | Triggers, stored procedures, stored functions, events |
 | ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |

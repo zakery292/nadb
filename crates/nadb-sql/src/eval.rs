@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::ast::{Expr, Lit};
+use crate::parser::rows;
 use crate::value::{Kind, fold, fold_cmp, parse_number, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
@@ -157,7 +158,7 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
             _ => None,
         },
-        Expr::Func(n, a) if n == "nullif" => of(&mut a.iter().take(1)),
+        Expr::Func(n, a) if n == "nullif" || n == rows::ESCAPED => of(&mut a.iter().take(1)),
         Expr::Func(n, a) if n == "if" => of(&mut a.iter().skip(1)),
         Expr::Func(n, a) if OF_ARGS.contains(&n.as_str()) => of(&mut a.iter()),
         Expr::Case { arms, otherwise, .. } => of(&mut arms.iter().map(|(_, v)| v).chain(otherwise.as_deref())),
@@ -642,6 +643,8 @@ fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<
 pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     Ok(match e {
+        Expr::Subquery(sel) if rows::place(sel).is_some() => rows::value_at(rows::place(sel).expect("checked"))?,
+        Expr::Func(n, args) if n == rows::ROWS => boolv(rows::tested(args, ctx, &|q, ctx| run_sub(q, row, false, ctx), &|e, ctx| Ok(truth(&ev(e, ctx)?)))?),
         Expr::Subquery(sel) => {
             let (cols, rows) = run_sub(sel, row, false, ctx)?;
             if cols != 1 {
@@ -1220,6 +1223,16 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
         }
         "collate" => arg(0),
+        rows::ESCAPED => match (arg(0).to_text(), arg(1).to_text()) {
+            // (Byte by byte.)
+            (_, Some(e)) if matches!(a.first(), Some(Value::Bytes(_))) && e.is_ascii() => {
+                let Some(Value::Bytes(b)) = a.first() else { return Ok(Value::Null) };
+                let p: String = b.iter().map(|&x| x as char).collect();
+                Value::Bytes(rows::escaped(&p, e.chars().next()).chars().map(|c| c as u8).collect())
+            }
+            (Some(p), Some(e)) => Value::Text(rows::escaped(&p, e.chars().next())),
+            _ => Value::Null,
+        },
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
         SCALE => match (arg(0), arg(1).as_i128()) {
