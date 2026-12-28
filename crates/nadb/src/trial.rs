@@ -22,9 +22,10 @@ pub struct Ask {
 
 pub fn run(ask: Ask) -> Result<(), String> {
     let dir = match ask.dir {
-        Some(d) => std::path::absolute(d).map_err(|e| e.to_string())?,
+        Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var("HOME").ok().filter(|h| !h.is_empty()).ok_or("there is no $HOME: say where with --dir DIR")?).join("nadb-try"),
     };
+    let dir = resolved(&dir)?;
     if ask.stop {
         return stop(&dir);
     }
@@ -103,6 +104,23 @@ Ctrl-C stops it. The data stays in {}; the same command goes on with it.", base,
         std::thread::sleep(Duration::from_millis(100));
     }
     nodes.end()
+}
+
+/// Where a folder really is: from here on no link on the way to it matters,
+/// whoever changes it (P423). What is not there yet comes after what is.
+fn resolved(dir: &Path) -> Result<PathBuf, String> {
+    let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
+    let whole = std::path::absolute(dir).map_err(err)?;
+    let mut there = whole.as_path();
+    while let Err(e) = std::fs::symlink_metadata(there) {
+        there = there.parent().filter(|_| e.kind() == std::io::ErrorKind::NotFound).ok_or_else(|| err(e))?;
+    }
+    let rest = whole.strip_prefix(there).expect("a part of it");
+    if rest.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err(format!("{}: .. after a folder that is not there; write the folder without it", dir.display()));
+    }
+    let real = there.canonicalize().map_err(|e| format!("{}: {} is a link that leads nowhere, or cannot be read ({})", dir.display(), there.display(), e))?;
+    Ok(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
 }
 
 /// The folder and what is in it is for its owner only (key, password, data).
@@ -297,6 +315,24 @@ mod tests {
         assert!(!free(p));
         assert_ne!(free_from(p), Some(p));
         assert!(!free(u16::MAX));
+    }
+
+    #[test]
+    fn the_folder_is_resolved_once() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("nadb-try-way-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("real/in")).unwrap();
+        symlink(d.join("real"), d.join("link")).unwrap();
+        symlink(d.join("nowhere"), d.join("dead")).unwrap();
+        for (given, want) in [("real", "real"), ("link", "real"), ("link/in", "real/in"), ("link/new", "real/new"), ("link/new/er", "real/new/er"), ("link/in/..", "real"), ("new", "new")] {
+            assert_eq!(resolved(&d.join(given)).unwrap(), d.join(want), "{}", given);
+        }
+        assert!(resolved(&d.join("dead")).unwrap_err().contains("leads nowhere"));
+        assert!(resolved(&d.join("new/../link")).unwrap_err().contains(".."));
+        // What it says is where it is.
+        let e = run(Ask { dir: Some(d.join("link").to_str().unwrap().into()), port: None, stop: true }).unwrap_err();
+        assert!(e.contains(d.join("real").to_str().unwrap()) && !e.contains("link"), "{}", e);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
