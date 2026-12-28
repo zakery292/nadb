@@ -3383,8 +3383,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
         Some(vec![Some(row.into())])
     };
-    // A range on `v` narrows inside each group: its bounds are the same in all.
-    let within = value.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
+    // A range on the column after the groups' (`v`, if there is one) narrows
+    // inside each group: its bounds are the same in all.
+    let after = value.or_else(|| parts.get(n).filter(|p| exact(p)).map(|p| p.col));
+    let within = after.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
         let mut one = TableDef::clone(t);
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
@@ -3467,6 +3469,13 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let from = from.max(group.clone());
             let mut feed = |row: Row| groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
             if value.is_none() {
+                let (mut from, mut to) = (from, to);
+                if let Some((l, h)) = &within {
+                    from = from.max([&group[..], l].concat());
+                    if let Some(h) = h {
+                        to = to.min([&group[..], h].concat());
+                    }
+                }
                 if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
                     feed(row)?;
                 }
@@ -8235,6 +8244,9 @@ mod tests {
             ("SELECT s, MIN(v), MAX(v) FROM x WHERE v > 500 GROUP BY s", 80),
             ("SELECT s, MIN(v), MAX(v) FROM x WHERE v < 500 GROUP BY s", 80),
             ("SELECT g, MAX(v) FROM x WHERE v > 5000 GROUP BY g", 80),
+            ("SELECT DISTINCT g FROM x WHERE v >= 500 AND v < 900", 80),
+            ("SELECT COUNT(DISTINCT g) FROM x WHERE v > 500", 80),
+            ("SELECT s FROM x WHERE v BETWEEN 500 AND 600 GROUP BY s", 80),
             ("SELECT g, MAX(v) FROM x WHERE v BETWEEN 100 AND 300 AND g IN (1, 3, 99) GROUP BY g", 40),
             ("SELECT g, MAX(v) FROM x WHERE g > 3 AND w <> 2 GROUP BY g", 200),
             ("SELECT g, MIN(v) FROM x WHERE v IS NULL GROUP BY g", 9999),
@@ -8250,7 +8262,7 @@ mod tests {
             ("SELECT DISTINCT v FROM x", 9999),
         ] {
             let slow = match sql.find(" WHERE ") {
-                Some(at) => format!("{} WHERE RAND() < 2 AND ({}", &sql[..at], &sql[at + 7..]).replacen(" GROUP", ") GROUP", 1),
+                Some(at) => format!("{} WHERE RAND() < 2 AND {}", &sql[..at], &sql[at + 7..]),
                 None => sql.replacen(" FROM x", " FROM x WHERE RAND() < 2", 1),
             };
             // (Which of equal texts is shown is not said.)
