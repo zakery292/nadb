@@ -335,7 +335,7 @@ mod tests {
             ("SELECT id a, v a FROM s ORDER BY a", "Column 'a' in order clause is ambiguous"),
             ("SELECT id a, v a FROM s HAVING a > 1", "Column 'a' in having clause is ambiguous"),
             // (MySQL: an aggregate of the outer query.)
-            ("SELECT (SELECT SUM(s.id) FROM u) q FROM s", crate::query::OUTER_AGGREGATE),
+            ("SELECT EXISTS(SELECT SUM(s.id) FROM u) q FROM s", crate::query::OUTER_AGGREGATE),
         ] {
             assert_eq!(db.q(sql).strip_prefix("ERR "), Some(want), "{}", sql);
         }

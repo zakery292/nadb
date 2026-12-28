@@ -3013,7 +3013,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         run(&db, "CREATE TABLE h (a INT, b INT)").unwrap();
         let flags = |sql: &str| -> Vec<u16> {
             let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
-            crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().flags
+            crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), modes: crate::session::LOOSE_GROUP_BY, ..Default::default() }).unwrap().flags
         };
         assert_eq!(flags("SELECT * FROM t"), [16899, 20489, 16416, 1, 16388, 16392, 4113, 4353, 128, 9345, 96]);
         assert_eq!(flags("SELECT * FROM p"), [20483, 20483]);
@@ -3046,5 +3046,50 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
         assert_eq!(r("SELECT SUM(COALESCE(k / 3, 1)), SUM(IFNULL(k / 3, 1)), SUM(GREATEST(k / 3, 0)) FROM t"), ["1.33333333,1.33333333,1.33333333"]);
         assert_eq!(r("SELECT COALESCE(k / 3, 1) * 3, COALESCE(k / 3, 1) + 0 FROM t WHERE id = 6"), ["1.00000000,0.33333333"]);
+    }
+
+    /// ONLY_FULL_GROUP_BY as MySQL 8.0 (measured): 1140 without GROUP BY,
+    /// 1055 with it, 1054 in HAVING, 3065 for DISTINCT; what keys, WHERE
+    /// and joins fix passes; an aggregate of this query in a subquery.
+    #[test]
+    fn only_full_group_by_as_mysql() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(9), g INT, u INT, w INT NOT NULL, UNIQUE KEY (u), UNIQUE KEY (w))").unwrap();
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, cid INT, v INT)").unwrap();
+        run(&db, "INSERT INTO c VALUES (1,'a',1,10,1),(2,'b',1,20,2),(3,'c',2,NULL,3)").unwrap();
+        run(&db, "INSERT INTO d VALUES (1,1,5),(2,1,6),(3,2,7)").unwrap();
+        let ask = |sql: &str, loose: bool| -> Result<Vec<String>, String> {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let s = Session { database: "app".into(), modes: if loose { crate::session::LOOSE_GROUP_BY } else { 0 }, ..Default::default() };
+            crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &s).map(|r| r.rows.iter().map(|r| r.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(",")).collect())
+        };
+        let refused = |sql: &str, start: &str| {
+            let e = ask(sql, false).unwrap_err();
+            assert!(e.starts_with(start), "{}: {}", sql, e);
+        };
+        refused("SELECT name, COUNT(*) FROM c", "In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'app.c.name'");
+        refused("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", "In aggregated query without GROUP BY, expression #1");
+        refused("SELECT (SELECT COUNT(*) FROM d WHERE d.cid = c.id), COUNT(*) FROM c", "In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'app.c.id'");
+        refused("SELECT name, g FROM c GROUP BY g", "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'app.c.name'");
+        refused("SELECT d.v, c.name FROM c JOIN d ON d.cid = c.id GROUP BY c.id", "Expression #1 of SELECT list");
+        refused("SELECT name, u FROM c GROUP BY u", "Expression #1 of SELECT list");
+        refused("SELECT c.name FROM c LEFT JOIN d ON d.id = c.id GROUP BY d.id", "Expression #1 of SELECT list");
+        refused("SELECT g FROM c GROUP BY g ORDER BY COUNT(*), name", "Expression #2 of ORDER BY clause");
+        refused("SELECT g, ROW_NUMBER() OVER (ORDER BY name) FROM c GROUP BY g", "Expression #1 of PARTITION BY or ORDER BY clause of window '<unnamed window>'");
+        refused("SELECT g, SUM(id) OVER () FROM c GROUP BY g", "Expression #2 of SELECT list");
+        refused("SELECT g FROM c GROUP BY g HAVING u > 1", "Unknown column 'u' in 'having clause'");
+        refused("SELECT DISTINCT g FROM c ORDER BY name", "Expression #1 of ORDER BY clause is not in SELECT list, references column 'app.c.name'");
+        for ok in ["SELECT COUNT(*), name FROM c WHERE id = 1", "SELECT name, COUNT(*) FROM c WHERE name = 'a'", "SELECT 1, COUNT(*) FROM c", "SELECT name, id FROM c GROUP BY id",
+            "SELECT d.v, c.name FROM c JOIN d ON d.id = c.id GROUP BY c.id", "SELECT d.v, c.name FROM c LEFT JOIN d ON d.id = c.id GROUP BY c.id", "SELECT name FROM c GROUP BY w",
+            "SELECT name FROM c WHERE u = 10 GROUP BY g", "SELECT g + 1 FROM c GROUP BY g", "SELECT COUNT(*) FROM c ORDER BY name", "SELECT g, COUNT(*) FROM c GROUP BY g HAVING g > 1",
+            "SELECT UPPER(name) FROM c GROUP BY name", "SELECT name, COUNT(*) OVER () FROM c", "SELECT g, SUM(g) OVER () FROM c GROUP BY g", "SELECT v.name FROM (SELECT id, name FROM c) v GROUP BY v.id",
+            "SELECT g, (SELECT MAX(d.v) FROM d WHERE d.cid = c.g) FROM c GROUP BY g", "SELECT DISTINCT g FROM c ORDER BY g + 1"] {
+            assert!(ask(ok, false).is_ok(), "{}: {:?}", ok, ask(ok, false));
+        }
+        // An aggregate of this query in a subquery: one row; without the mode, as MySQL.
+        assert_eq!(ask("SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", false).unwrap(), ["4"]);
+        assert_eq!(ask("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", true).unwrap(), ["a,4"]);
+        assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
+        assert_eq!(ask("SELECT (SELECT SUM(c.id) OVER () FROM d LIMIT 1) FROM c ORDER BY 1", false).unwrap().len(), 3);
     }
 }
