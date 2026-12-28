@@ -4043,6 +4043,31 @@ impl Reader for TxReader<'_> {
         v
     }
 
+    fn get_many(&self, keys: &[&[u8]], most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+        if keys.iter().any(|k| is_counter(k)) {
+            return None;
+        }
+        let (lo, hi) = (*keys.iter().min()?, *keys.iter().max()?);
+        // (Through the reader below, which records nothing: each key is
+        // recorded here as a point, hit or miss, as `get` does.)
+        let found = self.base.scan(lo, &[hi, &[0]].concat(), most.saturating_add(1));
+        if found.len() > most {
+            return None;
+        }
+        let mut log = self.log.map(|l| l.borrow_mut());
+        Some(keys.iter().map(|&k| {
+            if let Some(v) = self.batch.changes.get(k) {
+                return v.clone();
+            }
+            let v = found.binary_search_by(|(f, _)| f.as_slice().cmp(k)).ok().map(|i| found[i].1.clone());
+            if let Some(l) = log.as_mut() {
+                l.read += v.as_ref().map_or(0, |v| v.len());
+                l.note_get(k.to_vec(), v.as_deref().map(value_hash));
+            }
+            v
+        }).collect())
+    }
+
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         if self.batch.is_empty() && self.log.is_none() {
             return self.base.count(start, end);
@@ -4335,6 +4360,54 @@ mod count_tests {
         let ans = slot.answer(|| panic!("block checksum mismatch"));
         assert!(ans.contains("\"ok\":false") && ans.contains("block checksum mismatch"), "{}", ans);
         assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Keys looked up together give what a get of each gives, and record
+    /// the same: a point for each, hit or miss, no range; or nothing at all
+    /// when the range holds too many rows.
+    #[test]
+    fn keys_looked_up_together_read_and_record_as_gets() {
+        struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
+        impl Reader for Map {
+            fn get(&self, k: &[u8]) -> Option<Vec<u8>> { self.0.get(k).cloned() }
+            fn scan(&self, s: &[u8], e: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+                if s >= e { return vec![]; }
+                self.0.range(s.to_vec()..e.to_vec()).take(n).map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+        let reserved = HashMap::new();
+        let mut x = 11u64;
+        let mut r = |n: u64| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) % n };
+        let (mut answered, mut refused) = (0, 0);
+        for round in 0..400 {
+            let base = Map((0..r(30)).map(|_| (vec![b'k', r(60) as u8], vec![r(9) as u8])).collect());
+            let mut batch = Batch::default();
+            for _ in 0..r(8) {
+                batch.changes.insert(vec![b'k', r(60) as u8], (r(2) == 0).then(|| vec![99]));
+            }
+            let keys: Vec<Vec<u8>> = (0..1 + r(10)).map(|_| vec![b'k', r(60) as u8]).collect();
+            let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let (one, many) = (std::cell::RefCell::new(TxLog::default()), std::cell::RefCell::new(TxLog::default()));
+            let rd = |log| TxReader { base: &base, batch: &batch, reserved: &reserved, log: Some(log) };
+            let want: Vec<_> = keys.iter().map(|k| rd(&one).get(k)).collect();
+            match rd(&many).get_many(&keys, keys.len()) {
+                Some(got) => {
+                    answered += 1;
+                    assert_eq!(got, want, "round {}", round);
+                    let (one, many) = (one.borrow(), many.borrow());
+                    assert_eq!(many.gets, one.gets, "round {}", round);
+                    assert!(many.scans.is_empty() && many.read == one.read && many.bytes == one.bytes && !many.stale);
+                }
+                None => {
+                    refused += 1;
+                    let lo = *keys.iter().min().unwrap();
+                    let hi = [*keys.iter().max().unwrap(), &[0][..]].concat();
+                    assert!(base.scan(lo, &hi, usize::MAX).len() > keys.len(), "round {}: refused with few rows between", round);
+                    assert!(many.borrow().gets.is_empty() && many.borrow().scans.is_empty());
+                }
+            }
+        }
+        assert!(answered > 50 && refused > 50, "{} answered, {} refused", answered, refused);
     }
 
     /// A backward read under staged writes gives the end of what a forward

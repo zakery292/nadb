@@ -480,6 +480,12 @@ pub trait Reader {
         false
     }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
+    /// `get` of each of `keys` at once, when the range they span holds at
+    /// most `most` rows (one descent for a run of near keys); recorded as
+    /// a `get` of each would be, no range. None: ask them one by one.
+    fn get_many(&self, _keys: &[&[u8]], _most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+        None
+    }
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
     /// The last `limit` keys in [start, end), last first. Readers over a
