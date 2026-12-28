@@ -2008,7 +2008,7 @@ impl Conn {
         // (All of them in one pass: a bulk INSERT is long.)
         let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
-        if sql.len() > 1 << 20 || !(show || named()) {
+        if !(show || named()) {
             return String::new();
         }
         let hex = |s: &str| crate::server::hex(s.as_bytes());
@@ -3042,7 +3042,6 @@ impl Conn {
                 return false;
             }
         }
-        // (Not in a bulk INSERT: it is long, and searched for nothing.)
         if let Ok(Some(st)) = &parsed {
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
             match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {

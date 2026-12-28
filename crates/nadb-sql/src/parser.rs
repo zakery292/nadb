@@ -2621,7 +2621,9 @@ impl<'a> Parser<'a> {
             self.expect_sym("(")?;
             let mut row = Vec::new();
             if !matches!(self.peek(), Tok::Sym(")")) {
-                row.reserve(columns.as_ref().map_or(0, |c: &Vec<String>| c.len()));
+                // (As the row before, not as many as there are columns: short
+                // rows under a long list of names took all the memory.)
+                row.reserve(rows.last().map_or(0, |r: &Vec<Expr>| r.len()));
                 loop {
                     row.push(match self.plain_value() {
                         Some(v) => v,
