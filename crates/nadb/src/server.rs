@@ -178,7 +178,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
-    crate::room::watch(&opts.dir, opts.min_free);
+    crate::room::watch(me.id, &opts.dir, opts.min_free, opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, m.client_addr())).collect());
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));

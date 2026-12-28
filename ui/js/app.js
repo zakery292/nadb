@@ -1,7 +1,7 @@
 // Entry point: which nodes to watch, header health line, and the screens.
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
-import { SCHEME, baseUrl, el, getJson, num } from './util.js';
+import { SCHEME, baseUrl, bytes, el, getJson, num } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
@@ -100,6 +100,20 @@ function watch() {
   };
   const openNote = document.getElementById('open-note');
   const pageNote = document.getElementById('page-note');
+  const diskNote = document.getElementById('disk-note');
+  /** Which disks are nearly full; a node that went down with one probably stopped for that. */
+  function noteDisks(low) {
+    const text = low.map((n) => {
+      const sys = n.status.sys, free = `${bytes(sys.fs_free_bytes)} free of ${bytes(sys.fs_total_bytes)}`;
+      return n.up ? `Node ${n.status.node}: ${free}, and ${bytes(sys.disk_least_bytes)} must stay free.`
+        : `Node ${n.status.node} is down. When it last answered its disk was nearly full (${free}), so it may have stopped for that.`;
+    }).join(' ');
+    const now = !text ? '' : (low.some((n) => n.up) ? 'New data is refused (error 1021) until there is room; reading, DELETE and DROP go on. ' : '') + text;
+    diskNote.hidden = !now;
+    if (diskNote.dataset.text === now) return;
+    diskNote.dataset.text = now;
+    diskNote.replaceChildren(...(now ? [el('strong', { text: low.length > 1 ? 'Disks nearly full. ' : 'Disk nearly full. ' }), now] : []));
+  }
   let noted = '';
   /** No node can be read, and that may be due to this page or browser and not to them. */
   function notePage(why) {
@@ -131,6 +145,7 @@ function watch() {
       line = parts.join(', ');
     }
     notePage(s.why);
+    noteDisks(s.low);
     const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
     health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;

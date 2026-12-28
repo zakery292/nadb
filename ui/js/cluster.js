@@ -1,6 +1,6 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
-import { SCHEME, getJson, reachable, shortAddr } from './util.js';
+import { SCHEME, bytes, getJson, reachable, shortAddr } from './util.js';
 import { logOut, stranger } from './login.js';
 
 const POLL_MS = 1000;
@@ -128,6 +128,9 @@ export class Cluster {
       n.up = true; n.error = null; n.lastSeen = now;
       if (n.status && n.status.node !== r.node) n.samples = []; // a different node at this address
       n.status = r;
+      const sys = r.sys || {}, low = !!sys.disk_low;
+      if (low !== !!n.low) this.log(now, low ? 'bad' : 'good', low ? `${this.name(n)}: its disk is nearly full (${bytes(sys.fs_free_bytes)} free). New data is refused.` : `${this.name(n)}: its disk has room again (${bytes(sys.fs_free_bytes)} free).`);
+      n.low = low;
       this.sample(n, r, now);
       if (wasUp === false) this.log(now, 'good', `${this.name(n)} is answering again (${r.role}).`);
       else if (prevRole && prevRole !== r.role) this.log(now, r.role === 'recovering' || r.role === 'candidate' ? 'warn' : 'info', `${this.name(n)}: ${prevRole} → ${r.role}.`);
@@ -252,10 +255,11 @@ export class Cluster {
     if (!asked) state = 'wait';
     else if (up === 0) state = 'bad';
     else if (!pkNode && !unread) state = 'bad';
-    else if (up < total || this.nodes.some((n) => n.up && n.status.role === 'recovering')) state = 'warn';
+    else if (up < total || this.nodes.some((n) => n.up && (n.status.role === 'recovering' || n.low))) state = 'warn';
     else state = 'good';
     const why = up ? null : ['refused', 'unsure'].find((w) => this.nodes.some((n) => n.why === w)) || null;
-    return { total, up, why, unread, pk: pkNode ? pkNode.status : null, state, asked };
+    const low = this.nodes.filter((n) => n.low);
+    return { low, total, up, why, unread, pk: pkNode ? pkNode.status : null, state, asked };
   }
 
   /** A reachable data node to read tables from: a follower if there is one, so the Peacekeeper is spared. */

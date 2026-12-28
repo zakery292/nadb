@@ -129,8 +129,9 @@ pub fn snapshot(data_dir: &Path) -> String {
         (d.dir_bytes, d.fs_free, d.fs_total)
     };
 
+    let room = crate::room::here();
     format!(
-        "{{\"cpu_pct\":{},\"rss_bytes\":{},\"threads\":{},\"sys_mem_total_bytes\":{},\"sys_mem_available_bytes\":{},\"swap_used_bytes\":{},\"load1\":{},\"cores\":{},\"disk_read_bytes_per_s\":{},\"disk_write_bytes_per_s\":{},\"fs_free_bytes\":{},\"fs_total_bytes\":{},\"data_dir_bytes\":{},\"cpu_seconds\":{},\"up_seconds\":{},\"disk_written_bytes\":{},\"sent_peers_bytes\":{},\"sent_clients_bytes\":{}}}",
+        "{{\"cpu_pct\":{},\"rss_bytes\":{},\"threads\":{},\"sys_mem_total_bytes\":{},\"sys_mem_available_bytes\":{},\"swap_used_bytes\":{},\"load1\":{},\"cores\":{},\"disk_read_bytes_per_s\":{},\"disk_write_bytes_per_s\":{},\"fs_free_bytes\":{},\"fs_total_bytes\":{},\"disk_least_bytes\":{},\"disk_low\":{},\"data_dir_bytes\":{},\"cpu_seconds\":{},\"up_seconds\":{},\"disk_written_bytes\":{},\"sent_peers_bytes\":{},\"sent_clients_bytes\":{}}}",
         f1(cpu),
         u(rss),
         u(threads),
@@ -141,8 +142,10 @@ pub fn snapshot(data_dir: &Path) -> String {
         u(cores),
         f0(rd),
         f0(wr),
-        u(fs_free),
+        u(room.map(|r| r.0).or(fs_free)),
         u(fs_total),
+        u(room.map(|r| r.1)),
+        room.is_some_and(|r| r.2),
         u(dir_bytes),
         // Totals since the process started, for costing.
         stat.map(|s| format!("{:.2}", s.cpu_ticks as f64 / TICKS_PER_S)).unwrap_or("null".into()),

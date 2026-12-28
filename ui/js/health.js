@@ -34,7 +34,7 @@ function card(n, pk) {
     el('span', { class: 'addr', text: n.label }));
   if (!n.up) {
     return el('article', { class: 'health-card ' + (n.up === null ? 'pending' : n.why === 'down' ? 'down' : 'unread') }, title,
-      el('p', { class: n.up === null ? 'muted' : n.why === 'down' ? 'error' : 'lagging' }, n.up === null ? 'Asking\u2026' : [`${WHY[n.why] || 'Down'}: ${n.error}.`, openIt(n)]));
+      el('p', { class: n.up === null ? 'muted' : n.why === 'down' ? 'error' : 'lagging' }, n.up === null ? 'Asking\u2026' : [`${WHY[n.why] || 'Down'}: ${n.error}.`, n.low ? ' Its disk was nearly full when it last answered.' : '', openIt(n)]));
   }
   const sys = s.sys || {};
   const h = n.samples || [];
@@ -69,6 +69,12 @@ function card(n, pk) {
   rows.push(metric('Disk writes by nadb', sys.disk_write_bytes_per_s == null ? 'not measured' : `${bytes(sys.disk_write_bytes_per_s)}/s`,
     sys.disk_read_bytes_per_s == null ? null : `reads from disk: ${bytes(sys.disk_read_bytes_per_s)}/s (cache hits not counted)`,
     spark(h, 'write', { unit: 'B/s', label: 'Disk writes by nadb' })));
+
+  // Room on the disk, for a witness too: its log needs some.
+  if (sys.fs_free_bytes != null) {
+    rows.push(metric('Free on its disk', bytes(sys.fs_free_bytes),
+      `of ${bytes(sys.fs_total_bytes)}${sys.disk_low ? `. Nearly full: ${bytes(sys.disk_least_bytes)} must stay free, so new data is refused` : sys.disk_least_bytes ? `; new data is refused below ${bytes(sys.disk_least_bytes)}` : ''}`, null, sys.disk_low));
+  }
 
   // Log throughput and backlog.
   rows.push(metric('Log entries received', cur.recvRate == null ? '\u2013' : `${fmtRate(cur.recvRate)} /s`,
@@ -105,8 +111,7 @@ function card(n, pk) {
     const levels = (s.reads && s.reads.levels) || [];
     const lv = levels.map((c, i) => `L${i} ${c}`).join(' \u00b7 ');
     rows.push(metric('Data on disk', sys.data_dir_bytes == null ? 'not measured yet' : bytes(sys.data_dir_bytes),
-      [`table files ${bytes(s.table_bytes)} in ${num(s.tables)} files`, `in memory ${bytes(s.mem_bytes)}`,
-        sys.fs_free_bytes != null ? `${bytes(sys.fs_free_bytes)} free of ${bytes(sys.fs_total_bytes)} on its disk` : null].filter(Boolean).join('; '), null));
+      [`table files ${bytes(s.table_bytes)} in ${num(s.tables)} files`, `in memory ${bytes(s.mem_bytes)}`].join('; '), null));
     rows.push(metric('Table files per level', lv || '\u2013',
       cur.blockRate == null ? 'L0 is the newest; files move down as they are merged' : `blocks read from table files: ${fmtRate(cur.blockRate)} /s`, null));
   } else if (sys.data_dir_bytes != null) {

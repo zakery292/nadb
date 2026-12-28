@@ -108,6 +108,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("sys.sys_mem_available_bytes", "nadb_machine_memory_available_bytes", "gauge", "Memory still to be had."),
         ("sys.fs_total_bytes", "nadb_filesystem_bytes", "gauge", "Size of the file system with the data."),
         ("sys.fs_free_bytes", "nadb_filesystem_free_bytes", "gauge", "Free room there."),
+        ("sys.disk_least_bytes", "nadb_filesystem_least_free_bytes", "gauge", "With less free there, no node takes statements that make the data grow."),
     ] {
         p.one(name, kind, help, text(path));
     }
