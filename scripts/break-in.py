@@ -9,7 +9,9 @@ somebody on the path, hundreds of half-open connections on every port under load
 outdated tokens, accounts without grants, a change of keys without a stop, a
 killed Peacekeeper. Needs the mysql client and openssl.
 NADB_BIN: the binary; DRILL_PORT: first of the ports it uses (default 18150);
-DRILL_DIR: where (default: a new directory, removed at the end).
+DRILL_DIR: where (default: a new directory, removed at the end); DRILL_OTHER:
+another address of this machine, to be somebody who is not local (default: one
+of a container bridge, else any; for a few seconds a node listens there).
 """
 import atexit, hashlib, hmac, json, os, re, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -39,11 +41,11 @@ def key_file(name):
     return f
 
 TLS = "off"  # until the step that turns it on
-def start(i, keys, more=[]):
+def start(i, keys, more=[], at="127.0.0.1"):
     a = [BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
     for k in keys: a += ["--key-file", k]
     a += [*more, "--tls", TLS] if TLS != "on" else more
-    if i < 2: a += ["--mysql", f"127.0.0.1:{MYSQL[i]}", "--http", f"127.0.0.1:{HTTP[i]}", "--ui", HERE + "/../ui"]
+    if i < 2: a += ["--mysql", f"{at}:{MYSQL[i]}", "--http", f"{at}:{HTTP[i]}", "--ui", HERE + "/../ui"]
     procs[i] = subprocess.Popen(a, env=env, stderr=open(f"{DIR}/{i}.log", "a"))
 
 def kill(i):
@@ -72,8 +74,8 @@ def up(key, nodes=3):
         time.sleep(0.2)
     ok("the cluster is up", False, tool("status", key=key)[1]); sys.exit(1)
 
-def sql(text, user="root", password="", node=0, db=None, tls=("--ssl-mode=DISABLED",)):
-    r = subprocess.run(["mysql", "--no-defaults", *tls, "-h127.0.0.1", f"-P{MYSQL[node]}", f"-u{user}", "-N", "-B", *([db] if db else [])], input=text, env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
+def sql(text, user="root", password="", node=0, db=None, tls=("--ssl-mode=DISABLED",), host="127.0.0.1"):
+    r = subprocess.run(["mysql", "--no-defaults", *tls, f"-h{host}", f"-P{MYSQL[node]}", f"-u{user}", "-N", "-B", *([db] if db else [])], input=text, env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -124,11 +126,11 @@ def token(file, user, password_hash, created, expires, host="%"):
 def cert(node): return f"{DIR}/{node}/tls-cert.pem"
 class Stay(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a): return None
-def web(path, tok=None, node=0, body=None, headers={}, plain=False):
+def web(path, tok=None, node=0, body=None, headers={}, plain=False, host="127.0.0.1"):
     """(status, JSON, headers); over HTTPS, trusting that node's certificate only, once TLS is on"""
     s = TLS != "off" and not plain
     h = dict(headers) | ({"Authorization": "Bearer " + tok} if tok else {}) | ({"Content-Type": "application/json"} if body is not None else {})
-    q = urllib.request.Request(f"http{'s' if s else ''}://127.0.0.1:{HTTP[node]}{path}", data=None if body is None else json.dumps(body).encode(), headers=h)
+    q = urllib.request.Request(f"http{'s' if s else ''}://{host}:{HTTP[node]}{path}", data=None if body is None else json.dumps(body).encode(), headers=h)
     o = urllib.request.build_opener(Stay, *([urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cert(node)))] if s else []))
     try: r = o.open(q, timeout=15)
     except urllib.error.HTTPError as e: r = e
@@ -141,6 +143,11 @@ def login(user, password, node=0):
 
 
 step("without a key")
+def other_address():
+    a = [l.split() for l in subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout.splitlines()]
+    a = sorted((not re.match(r"docker|br-|cni|virbr", w[1]), w[3].split("/")[0]) for w in a if not w[3].startswith("127."))
+    return os.environ.get("DRILL_OTHER") or (a[0][1] if a else None)
+OTHER = other_address()
 def refused(what, words, *a, e=env):
     r = subprocess.run([BIN, "serve", "--id", "0", "--dir", f"{DIR}/none", *a], env=e, capture_output=True, text=True, timeout=10)
     ok(what, r.returncode == 1 and words in r.stderr, r.stderr.strip()[-110:])
@@ -154,11 +161,35 @@ for i in range(3): start(i, [A])
 lead, term = up(A)
 s, j, _ = web("/api/status"); ok("the console works from this machine and says the cluster is open", s == 200 and j["open"] == "no_accounts")
 s, _, _ = web("/api/status", headers={"Host": "evil.example"}); ok("but not under another name (DNS rebinding)", s == 403)
+def from_outside(what, more, want):
+    """Node 1 at OTHER, asked from there: a caller who is not local, as far as it can tell."""
+    kill(1); start(1, [A], more, at=OTHER); up(A)
+    for name, tls in (("", "--ssl-mode=DISABLED"), (" with TLS", "--ssl-mode=REQUIRED")):
+        if TLS == "off" and name: continue
+        good, out = sql("CREATE USER thief IDENTIFIED BY 'x'" if not want else "SELECT 1", node=1, host=OTHER, tls=(tls,)); ok(f"{what}: MySQL{name}", good == want and (want or "there are no accounts yet" in out), out[:90])
+    s, j, _ = web("/api/tables", node=1, host=OTHER, plain=True); ok(f"{what}: the API", (s == 200) == want, s)
+if OTHER:
+    TLS = "on"
+    for i in range(3): kill(i)
+    for i in range(3): start(i, [A])
+    up(A)
+    from_outside("before the first account, somebody not on this machine", [], False)
+    ok("meanwhile this machine gets in", sql("SELECT 1")[0])
+    from_outside("with --insecure-lan", ["--insecure-lan"], True)
+    TLS = "off"
+    for i in range(3): kill(i)
+    for i in range(3): start(i, [A])
+    lead, term = up(A)
+else: print("   (this machine has no other address: not tried from outside)")
 good, out = sql("CREATE DATABASE shop; CREATE TABLE shop.items (id INT PRIMARY KEY, n VARCHAR(20)); INSERT INTO shop.items VALUES (1,'a'),(2,'b'); CREATE TABLE shop.wages (id INT PRIMARY KEY, n INT); INSERT INTO shop.wages VALUES (1, 5000);")
 ok("tables", good, out)
 sql("CREATE USER root IDENTIFIED BY 'root-pw'")
 good, out = sql("CREATE USER app IDENTIFIED BY 'app-pw'; CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON shop.items TO reader", password="root-pw")
 ok("accounts", good, out); time.sleep(1.2)
+if OTHER:
+    kill(1); start(1, [A], at=OTHER); up(A)
+    ok("with an account it opens to others", sql("SELECT 1", password="root-pw", node=1, host=OTHER)[0] and not sql("SELECT 1", password="x", node=1, host=OTHER)[0])
+    kill(1); start(1, [A]); lead, term = up(A)
 
 step("the nodes' own ports")
 for name, port in (("client", CLIENT[lead]), ("peer", PEER[lead])):
