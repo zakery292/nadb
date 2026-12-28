@@ -565,13 +565,6 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                // Its transaction begins with it.
-                                if let (Some(id), Some(level)) = (tx.tx, tx.begin) {
-                                    if !txs.contains_key(&id) {
-                                        let (gen, cat) = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                                        txs.insert(id, Tx::new(gen, cat, tx.conn, level));
-                                    }
-                                }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
                             }
                         }
@@ -881,6 +874,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 });
                 let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, opts) = sql_queue.remove(i).unwrap();
+                begin_with(&mut txs, &opts, &shared_catalog);
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
                 let tx_batch = match tx {
@@ -1057,6 +1051,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = at.and_then(|i| sql_queue.remove(i)) {
+                    begin_with(&mut txs, &opts, &shared_catalog);
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
@@ -3305,6 +3300,17 @@ struct Tx {
     level: Isolation,
     /// REPEATABLE READ: its writes since `snap`, seen from there.
     later: std::sync::Arc<std::sync::Mutex<Later>>,
+}
+
+/// A statement that its transaction begins with. (When it is taken up: a table
+/// made just before must be in the catalog the transaction starts from.)
+fn begin_with(txs: &mut HashMap<u64, Tx>, opts: &SqlOpts, shared: &SharedCatalog) {
+    if let (Some(id), Some(level)) = (opts.tx, opts.begin) {
+        txs.entry(id).or_insert_with(|| {
+            let (gen, cat) = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            Tx::new(gen, cat, opts.conn, level)
+        });
+    }
 }
 
 impl Tx {

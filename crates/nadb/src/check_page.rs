@@ -323,6 +323,8 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    /// Files on their way: until they are all here nothing is checked.
+    coming: usize,
     /// What the page that came with the ticket says with every request.
     key: Option<String>,
     /// The check that runs.
@@ -559,9 +561,10 @@ fn answer_one(s: &Arc<Shared>, mut c: TcpStream) -> std::io::Result<()> {
         }
         ("POST", "/new") => {
             let mut st = s.state();
-            if st.child.is_some() {
+            if st.child.is_some() || st.coming > 0 {
+                let why = if st.coming > 0 { "a file is still on its way" } else { "a check is running" };
                 drop(st);
-                return error(&mut c, "409 Conflict", "a check is running");
+                return error(&mut c, "409 Conflict", why);
             }
             let done = s.clear();
             *st = State { key: st.key.take(), ..State::default() };
@@ -610,9 +613,20 @@ fn decoded(s: &str) -> Option<String> {
 /// A dropped file goes to our folder as it comes: it may be larger than memory.
 fn keep(s: &Shared, query: &str, from: &mut impl Read, length: u64) -> Result<(), String> {
     let p = query.strip_prefix("path=").and_then(decoded).and_then(|p| within(&p)).ok_or("not a name for a file")?;
-    if s.state().child.is_some() {
-        return Err("a check is running".into());
+    {
+        let mut st = s.state();
+        if st.child.is_some() {
+            return Err("a check is running".into());
+        }
+        st.coming += 1;
     }
+    struct Came<'a>(&'a Shared);
+    impl Drop for Came<'_> {
+        fn drop(&mut self) {
+            self.0.state().coming -= 1;
+        }
+    }
+    let _came = Came(s);
     let to = s.files().join(&p);
     let bad = |e: std::io::Error| format!("{}: {}", p.display(), if e.kind() == std::io::ErrorKind::AlreadyExists { "there are two files of this name".into() } else { e.to_string() });
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(to.parent().unwrap()).map_err(bad)?;
@@ -631,6 +645,9 @@ fn start(s: &Arc<Shared>, ask: &str) -> Result<(), String> {
     let mut st = s.state();
     if st.child.is_some() {
         return Err("a check is running".into());
+    }
+    if st.coming > 0 {
+        return Err("a file is still on its way".into());
     }
     let mut c = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     c.arg("check");

@@ -258,7 +258,8 @@ and tables alike. A put into a stretch cuts it before the row can be seen; a
 read that began before a put notes nothing about that key; a rollback forgets
 all. What is noted holds from the version it was seen at, so an older
 snapshot does not use it. Until a read meets such a stretch a write pays for
-one look at a flag.
+one look at a flag. The first read after a large delete still walks it once
+(about 0.1 s for 900,000 rows), and the first after a restart.
 
 A key written many times is not walked through either: after 8 versions of no
 use a read jumps to the one it wants, by the index of blocks in a table.
