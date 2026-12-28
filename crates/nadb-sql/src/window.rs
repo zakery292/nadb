@@ -415,6 +415,8 @@ struct Plan {
     text: bool,
     /// The collation of its values.
     mode: Option<TextMode>,
+    /// AVG: the scale of its argument's type (AggState::with_scale).
+    scale: Option<u8>,
 }
 
 impl Plan {
@@ -465,6 +467,10 @@ impl Plan {
 
         let mut text = false;
         let mode = taken.first().and_then(|e| crate::eval::expr_mode(e, ctx));
+        let scale = match (name.as_str(), taken.first().and_then(|e| crate::query::num_kind(e, sources))) {
+            ("avg", Some(Kind::Dec { scale, .. })) => Some(scale),
+            _ => None,
+        };
         let kind = match name.as_str() {
             "row_number" | "rank" | "dense_rank" | "ntile" => Some(Kind::Int { bits: 64, unsigned: true }),
             "count" => Some(Kind::Int { bits: 64, unsigned: false }),
@@ -532,7 +538,7 @@ impl Plan {
             }
             _ => (true, Bound::First, if order.is_empty() { Bound::Last } else { Bound::Current }),
         };
-        Ok(Plan { name: name.clone(), call, args: at, n, parts: part.len(), keys: part.into_iter().chain(order).collect(), range, start, end, kind, least, text, mode })
+        Ok(Plan { name: name.clone(), call, args: at, n, parts: part.len(), keys: part.into_iter().chain(order).collect(), range, start, end, kind, least, text, mode, scale })
     }
 
     /// The window's value for every row, and the rows as it sorts them.
@@ -694,7 +700,7 @@ impl Plan {
         if let Some(k) = &self.least {
             return Ok(Part::Best((!rows[r][k.at].is_null()).then_some(r)));
         }
-        let mut st = AggState::new(&self.call, None)?;
+        let mut st = AggState::new(&self.call, None)?.with_scale(self.scale);
         self.add(&mut st, rows, r, ctx, charge)?;
         Ok(Part::Agg(st))
     }
@@ -780,7 +786,7 @@ impl Sliding {
             (Some(x), None) | (None, Some(x)) => x.clone(),
             (None, None) => match &p.least {
                 Some(_) => Part::Best(None),
-                None => Part::Agg(AggState::new(&p.call, None)?),
+                None => Part::Agg(AggState::new(&p.call, None)?.with_scale(p.scale)),
             },
         };
         match all {

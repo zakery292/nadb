@@ -2813,5 +2813,8 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(r("SELECT AVG(CASE WHEN g = 1 THEN k ELSE id END) FROM nf WHERE g = 2"), ["2.00000000"]);
         assert_eq!(r("SELECT AVG(id) FROM nf WHERE g = 2"), ["2.0000"]);
         assert_eq!(r("SELECT AVG(k) FROM nf WHERE id < 3"), ["0.75000000"]);
+        // And as a window, over every frame.
+        assert_eq!(r("SELECT AVG(k * 2.33) OVER () FROM nf WHERE g = 2 LIMIT 1"), ["2.7183333333"]);
+        assert_eq!(r("SELECT AVG(k * 2.33) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM nf WHERE g = 2 ORDER BY id"), ["3.4950000000", "1.7475000000", "2.3300000000"]);
     }
 }
