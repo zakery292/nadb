@@ -111,6 +111,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ⬜ | `database.table.column` in every statement |
 | ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); `SHOW COLLATION`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
 | ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL 8.0, or a reason why not (`check.js --coverage`): 767, of which 620 the same, 10 different, 117 refused; `nadb check` is right about every refused one |
+| ◐ M5.10 | Less common: `DEFAULT(c)`, `CHARSET`/`COLLATION`/`COERCIBILITY`, six settings, invisible indexes, `KEYWORDS`/`PLUGINS`/`*_PRIVILEGES`, `SELECT ... INTO @v`, the rows of an ALTER by copy. Open: `SET GLOBAL time_zone`; a bound `?` in `SEC_TO_TIME`, `ADDTIME`, `GREATEST` | 10 |
 
 **M6. Can my database move?**
 
