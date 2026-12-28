@@ -114,6 +114,8 @@ thread_local! {
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
     /// Rows this thread may still read (`within`).
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// When the statement's reads must end (max_execution_time).
+    static DUE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 pub type Stop = Arc<AtomicBool>;
@@ -137,6 +139,27 @@ impl Drop for Stoppable {
 /// For a thread that helps this one.
 pub(crate) fn stopper() -> Option<Stop> {
     STOP.with_borrow(Clone::clone)
+}
+
+/// What a read past its statement's time unwinds with (MySQL's 3024).
+pub const TIMED_OUT: &str = "Query execution was interrupted, maximum statement execution time exceeded";
+
+/// While this lives, the reads of this thread end at `due`.
+pub struct Due(Option<std::time::Instant>);
+
+pub fn due_by(due: Option<std::time::Instant>) -> Due {
+    Due(DUE.replace(due))
+}
+
+impl Drop for Due {
+    fn drop(&mut self) {
+        DUE.set(self.0.take());
+    }
+}
+
+/// For a thread that helps this one.
+pub(crate) fn due() -> Option<std::time::Instant> {
+    DUE.get()
 }
 
 /// While this lives the thread keeps to the shared CPU.
@@ -189,6 +212,11 @@ pub fn rows(n: usize) {
     }
     if STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Relaxed))) {
         std::panic::resume_unwind(Box::new(STOPPED));
+    }
+    // (Only a statement with a limit looks at the clock.)
+    if DUE.get().is_some_and(|d| std::time::Instant::now() >= d) {
+        DUE.set(None);
+        std::panic::resume_unwind(Box::new(TIMED_OUT));
     }
     if STATE.get() == State::Exempt {
         return;

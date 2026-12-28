@@ -520,7 +520,9 @@ pub(crate) fn words(sql: &[u8]) -> Vec<Token> {
     // (A value to come, `?`, is as good as a number here. Never nothing: a
     // statement must not go by unseen, P247.)
     let marked: Vec<u8> = head.iter().map(|c| if *c == b'?' { b'0' } else { *c }).collect();
-    cut(head).or_else(|| cut(&marked)).or_else(|| cut(&marked[..head.len().min(200)])).unwrap_or_else(|| {
+    // (As far as it can be read: a label's `:` in a procedure is no word.)
+    let as_far = |b: &[u8]| tokenize(&String::from_utf8_lossy(b)).err().and_then(|e| cut(b.get(..e.pos)?));
+    cut(head).or_else(|| cut(&marked)).or_else(|| as_far(&marked)).or_else(|| cut(&marked[..head.len().min(200)])).unwrap_or_else(|| {
         let first: Vec<u8> = head.iter().copied().skip_while(|c| !c.is_ascii_alphabetic()).take_while(|c| c.is_ascii_alphabetic()).collect();
         cut(&first).unwrap_or_default()
     })
@@ -551,7 +553,7 @@ pub(crate) fn shape(toks: &[Token]) -> Shape {
     let first = word(toks.first());
     let mut s = Shape { verb: first.clone(), ..Default::default() };
     if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") {
-        const KINDS: [&str; 16] = ["TABLE", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "UNDO", "INSTANCE"];
+        const KINDS: [&str; 17] = ["TABLE", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "UNDO", "INSTANCE", "RESOURCE"];
         // (DEFINER=`a`@`b` SQL SECURITY ..., OR REPLACE, UNIQUE, TEMPORARY.)
         let Some(k) = (1..toks.len().min(24)).find(|&i| KINDS.contains(&word(toks.get(i)).as_str())) else { return s };
         let kind = word(toks.get(k));
@@ -652,29 +654,14 @@ impl Shape {
     }
 }
 
-/// What to do in place of what nadb does not run.
-fn instead(s: &Shape, toks: &[Token], why: &str) -> &'static str {
-    let has = |w: &str| toks.iter().any(|t| word(Some(t)) == w);
-    let why = why.to_ascii_lowercase();
-    match s.verb.as_str() {
-        "CREATE TRIGGER" => "nadb runs no triggers, so what this one does would not happen. Do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK.",
-        "CREATE PROCEDURE" | "CREATE FUNCTION" | "CALL" => "nadb runs no stored routines. Send the statements from the application, in one transaction.",
-        "CREATE EVENT" => "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time.",
-        "LOAD" => "Send the rows as INSERT ... VALUES (...), (...) of about a thousand each.",
-        "XA" => "nadb has no two-phase commit across servers: keep what belongs together in one database and one transaction.",
-        "GRANT" | "CREATE USER" => "Make the accounts on nadb by hand.",
-        _ if has("PARTITION") && why.contains("partition") || s.verb.ends_with("TABLE") && has("PARTITION") && has("BY") => "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.",
-        _ if has("FULLTEXT") || has("MATCH") && has("AGAINST") => "nadb has no full-text search: LIKE for small tables, else a search engine beside it.",
-        _ if has("SPATIAL") || ["point", "geometry", "polygon", "linestring", "st_"].iter().any(|w| why.contains(w)) => "nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
-        _ => "",
-    }
-}
-
 /// What a statement that ran did not do as MySQL does.
 fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'static str)> {
     let at = |w: &str| toks.iter().position(|t| word(Some(t)) == w);
     match s.verb.as_str() {
         "CREATE TABLE" | "ALTER TABLE" => {
+            if toks.windows(4).any(|w| matches!(word(Some(&w[0])).as_str(), "FLOAT" | "DOUBLE" | "REAL" | "PRECISION") && matches!(&[&w[1].tok, &w[2].tok, &w[3].tok], [Tok::Sym("("), Tok::Num(_), Tok::Sym(",")])) {
+                return Some(("FLOAT(M,D) and DOUBLE(M,D) keep the value as it is given: MySQL rounds it to D digits.", "Use DECIMAL(M,D) where the digits count, or ROUND() what is written."));
+            }
             // (An option, not a column of that name: P249.)
             let mut depth = 0;
             let e = (0..toks.len()).find(|&i| {
@@ -692,6 +679,13 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 _ => Some(("The ENGINE is not kept: this is an ordinary table of nadb.", "")),
             }
         }
+        // (A dump names them on each table too.)
+        "CREATE DATABASE" | "CREATE SCHEMA" if !dump => {
+            let i = at("COLLATE").or(at("SET")).or(at("CHARSET"))?;
+            let v = toks[i + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
+            (!matches!(v.as_str(), "UTF8MB4" | "UTF8MB4_0900_AI_CI" | "DEFAULT")).then_some(("The character set and collation of a database are not kept: a table that names none gets utf8mb4_0900_ai_ci.", "Write them on each table (mysqldump does)."))
+        }
+        "SHOW" if at("STATUS").is_some() && at("TABLE").is_none() && at("FUNCTION").is_none() && at("PROCEDURE").is_none() => Some(("SHOW STATUS gives no row: MySQL's counters are not nadb's.", "nadb has its own page of numbers: open its console, or ask GET /status.")),
         // (A dump locks each table around its rows: nothing is lost there.)
         "LOCK" if !dump => Some(("LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK().")),
         "FLUSH" if !dump && at("LOCK").is_some() => Some(("FLUSH TABLES WITH READ LOCK is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT.")),
@@ -710,11 +704,15 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 }
                 let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
                 // What is done, or changes no answer.
-                const DONE: [&str; 40] = [
-                    "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit",
+                const DONE: [&str; 41] = [
+                    "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit", "max_execution_time",
                     "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
                     "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
                 ];
+                let value = toks.get(i + 2).map(|t| if let Tok::Word(w) | Tok::Str(w) | Tok::Quoted(w) = &t.tok { w.to_ascii_lowercase() } else { String::new() }).unwrap_or_default();
+                if !dump && (n.starts_with("character_set_") && !value.is_empty() && !value.starts_with(['@', 'u']) && !matches!(value.as_str(), "binary" | "null" | "default") || n == "collation_connection" && value.contains("_") && !value.starts_with('@') && value != "utf8mb4_0900_ai_ci") {
+                    return Some(("Accepted, and texts still come and go as utf8mb4 and compare as utf8mb4_0900_ai_ci where no column says otherwise.", "Connect with utf8mb4."));
+                }
                 if !name.is_empty() && !name.starts_with('@') | name.starts_with("@@") && !DONE.contains(&n) {
                     return Some(("This setting is accepted and has no effect.", ""));
                 }
@@ -1089,6 +1087,15 @@ impl Check {
                 if s.verb == "USE" {
                     conn.db = name_at(&toks, 1).0;
                 }
+                // (How long a statement takes here says nothing of the real
+                // place: the limit is read, and does not end what comes after.)
+                if s.verb == "SET" && toks.iter().any(|t| matches!(&t.tok, Tok::Word(w) if w.to_ascii_lowercase().ends_with("max_execution_time"))) {
+                    let off = b"SET SESSION max_execution_time = 0";
+                    let _ = conn.ask(3, off, WAIT);
+                    if let Some(twin) = &mut conn.twin {
+                        let _ = twin.run(3, off, WAIT);
+                    }
+                }
                 if matches!(s.verb.as_str(), "CREATE TABLE" | "CREATE VIEW") {
                     self.missing.remove(&full);
                 }
@@ -1135,10 +1142,14 @@ impl Check {
                     }
                     return f;
                 }
+                // (The advice that comes with it is told by itself.)
+                let msg = msg.split_once(" not supported yet by nadb. ").map_or(msg.clone(), |(w, _)| format!("{} not supported yet", w));
                 let said = format!("{} ({})", msg.trim_end_matches('.'), code);
                 match code {
                     1046 | 1049 | 1051 | 1054 | 1109 | 1146 | 1176 | 1305 | 1824 if !mysql_takes && (log || matches!(code, 1046 | 1051 | 1109 | 1146 | 1824)) => find(Verdict::Unknown, &said, "MySQL refuses this too, unless what it names was made somewhere that was not given."),
                     1007 | 1050 | 1060 | 1061 | 1068 | 1091 | 3822 if !mysql_takes => find(Verdict::Unknown, &said, "MySQL refuses this too, if the files were run in this order."),
+                    1298 => find(Verdict::Unknown, &said, "Load the names of the time zones into nadb first: nadb zones."),
+                    3024 => find(Verdict::Unknown, &said, "It has a time limit of its own, and this place may be slower than the real one."),
                     1213 | 1205 => find(Verdict::Unknown, &said, "It met another connection of the log; alone it may run."),
                     c if about_rows(c) && log && !mysql_takes => find(Verdict::Unknown, &said, "It depends on the rows, and these are not the ones it met in MySQL."),
                     c => {
@@ -1153,7 +1164,7 @@ impl Check {
                             }
                             _ => said,
                         };
-                        let hint = instead(&s, &toks, &msg);
+                        let hint = if about_rows(c) { "" } else { crate::refusal::of(&toks).map_or("", |m| m.instead) };
                         let hint = match (hint, c) {
                             ("", _) if mysql_takes => "The MySQL beside it takes this, with the same rows.",
                             ("", c) if about_rows(c) => "nadb refuses this row. If MySQL took it, look at its sql_mode and at the row.",
@@ -1731,6 +1742,6 @@ mod tests {
         let d = |sql: &str| differs(&s(sql), &words(sql.as_bytes()), false).is_some();
         assert!(d("SET SESSION tmp_table_size = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
         assert!(!d("CREATE TABLE t (id INT, engine INT) ENGINE=InnoDB") && !d("ALTER TABLE t ADD engine INT") && !d("CREATE TABLE engine (id INT)") && d("CREATE TABLE t (engine INT) ENGINE MEMORY"));
-        assert!(!d("SET SESSION group_concat_max_len = 9") && !d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
+        assert!(!d("SET max_execution_time = 9") && !d("SET SESSION group_concat_max_len = 9") && !d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
     }
 }

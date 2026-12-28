@@ -288,14 +288,6 @@ pub(crate) fn range_end(v: &Value) -> Option<Value> {
 pub(crate) fn twice(v: &Value) -> bool {
     is_later(v) || later(v).is_some()
 }
-/// Does it differ from row to row, or is it of a row further out? (What a
-/// statement says itself finds by a key only the earlier of two equal
-/// hours, as in MySQL.)
-pub(crate) fn by_row(e: &Expr) -> bool {
-    let mut any = false;
-    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(f, _) if f == crate::eval::AS_COLUMN));
-    any
-}
 
 /// `YYYY-MM-DD HH:MM[:SS]...` in seconds since 1970, if it is a date.
 fn seconds(t: &[u8]) -> Option<i64> {
@@ -632,6 +624,26 @@ impl Reader for Local<'_> {
             work(&mut |f| rows(&mut |at, k, v| moved.show(k, v, &mut |k, v| f(at, k, v))))
         })
     }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        let at: Vec<Vec<u8>> = keys.iter().map(|k| self.of.bound(k)).collect();
+        // (A key can hold times, whose order here is not the one there.)
+        if !at.is_sorted() {
+            return None;
+        }
+        let mut found = self.rd.get_sorted(&at.iter().map(|k| &k[..]).collect::<Vec<_>>())?;
+        for (k, v) in keys.iter().zip(&mut found) {
+            if let (Some(t), Some(Some(v))) = (self.of.table(k), v) {
+                self.of.value(t, k, v, self.of.east);
+            }
+        }
+        Some(found)
+    }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        match self.of.table(start) {
+            None => self.rd.about(start, end),
+            Some(_) => self.rd.about(&self.of.bound(start), &self.of.bound(end)),
+        }
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.count(&self.of.bound(start), &self.of.bound(end))
     }
@@ -812,6 +824,9 @@ impl Reader for Over<'_> {
         crate::exec::Layered { base: self.rd, batch: self.batch }.get(key)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if start >= end {
+            return Vec::new();
+        }
         let mut r = crate::fk::merged_scan(self.rd, self.batch, start, end);
         r.truncate(limit);
         r

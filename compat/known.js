@@ -36,7 +36,7 @@ const moments = (sql) => {
   return sql.replace(new RegExp(`\\b(${col})(=|<=>)(${col})\\b`, 'g'), (_, a, o, b) => `${u(a)}${o}${u(b)}`)
     .replace(new RegExp(`\\b(${col}) (NOT )?IN \\(SELECT (${col}) `), (_, a, n, b) => `${u(a)} ${n || ''}IN (SELECT ${u(b)} `)
     .replace('(g, ts) IN (SELECT g, ts ', '(g, UNIX_TIMESTAMP(ts)) IN (SELECT g, UNIX_TIMESTAMP(ts) ')
-    .replace(/(?<![(\w.])((?:\w\.)?ts)(?=<|>|=)|(?<=[<>=])(\w\.ts)\b/g, (x) => `CAST(${x} AS DATETIME)`)
+    .replace(/(?<![(\w.])((?:\w\.)?(?:ts|t3))(?=<|>|=| IN \('| BETWEEN )|(?<=[<>=])(\w\.ts)\b/g, (x) => `CAST(${x} AS DATETIME)`)
     .replace('PARTITION BY ts', 'PARTITION BY CONCAT(ts)').replace(/\bm[ig]\b/g, 'mn'); // (`mn`: the same rows, no key)
 };
 
@@ -61,12 +61,15 @@ module.exports = [
     when: (d) => every(d, (c) => c.mysql === null && c.nadb !== null),
     reason: 'MySQL matches the LEFT JOIN on p.k where q.k is written (equal to it but for trailing spaces) and misses the row; nadb follows q.k' },
   { id: 'mysql-reads-p-key-for-q-key-inner', part: 'jointypes', kind: 'wrong', sql: /JOIN \w+ q ON (q\.k=p\.k|p\.k=q\.k) JOIN \w+ r ON (q\.k=r\.j|r\.j=q\.k)\b/,
-    when: (d) => d.lengths && d.lengths[0] < d.lengths[1],
-    reason: 'the same in an inner join: MySQL finds rows whose q.k ("a ") is not r.j ("a"), because p.k is' },
+    confirm: (sql) => sql.replace(/ON (q\.k=p\.k|p\.k=q\.k)/, 'ON CONCAT(q.k)=p.k'),
+    reason: 'the same in an inner join: MySQL finds rows whose q.k ("a ") is not r.j ("a") because p.k is, or misses them the other way round' },
   { id: 'big-numbers-as-doubles', part: 'jointypes', kind: 'wrong', sql: /\w\.[un](\+1)?=\w\.f\b|\w\.f=\w\.[un]\b/,
     // (nadb compares them as doubles: MySQL gives nadb's answer when told so.)
     confirm: (sql) => sql.replace(/\b(\w)\.([un])(\+1)?=(\w)\.f\b/g, 'CAST($1.$2$3 AS DOUBLE)=$4.f').replace(/\b(\w)\.f=(\w)\.([un])\b/g, '$1.f=CAST($2.$3 AS DOUBLE)'),
     reason: 'whole numbers above 2^53 joined with a DOUBLE (docs/10)' },
+  { id: 'title-under-ansi-quotes', part: 'fixed-spellings', kind: 'name', sql: /^SELECT "/,
+    when: (d) => d.nadb.trim().replace(/`/g, '"').replace(/x "y/, 'x ""y') === d.mysql.trim(),
+    reason: 'sql_mode ANSI_QUOTES: a computed column without AS is headed `a` + 1 where MySQL heads it "a" + 1 (docs/10)' },
   { id: 'mysql-no-pad-index-under-pad-collate', kind: 'wrong', sql: /\bWHERE \w+ ?= ?'[^']*' COLLATE utf8mb4_bin\b/,
     when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },
@@ -110,8 +113,8 @@ module.exports = [
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'mysql-between-of-a-bin-key', part: 'ends', kind: 'wrong', sql: /\bb BETWEEN 'X' AND 'x'/, confirm: (q) => q.replace(/\bb BETWEEN/g, 'CONCAT(b) BETWEEN'),
     reason: "b BETWEEN 'X' AND 'x' on an indexed _bin column: MySQL misses the rows with 'x', and finds them without the index" },
-  { id: 'mysql-by-clock-or-by-key', part: 'moments', kind: ['wrong', 'accepted'], confirm: moments,
-    reason: 'the hour that is there twice: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
+  { id: 'mysql-by-clock-or-by-key', part: ['moments', 'zones'], kind: ['wrong', 'accepted'], confirm: moments,
+    reason: 'the hour that is there twice, or the one that is missing: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
   { id: 'mysql-min-with-null-range', part: 'ends', kind: 'wrong', sql: /\bMIN\(v\)[^]*\bv IS NULL\b/, confirm: (q) => q.replace(/\bMIN\(v\)/g, 'MIN(v + 0)'),
     reason: 'MIN(v) by an index with WHERE v IS NULL OR ...: MySQL gives NULL for groups that have values, and the least value for MIN(v + 0)' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
@@ -126,9 +129,9 @@ module.exports = [
     // many, and MySQL's the one the other SET writes: T.c=N, or T.c=T.c+N.)
     when: (d, sql) => {
       const u = sql.split(';')[0];
-      const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=\w+\.\w+(?=,| WHERE|$)/g)].map((m) => m[1]);
+      const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=(?:\w+\.\w+|COALESCE\(\w+\.\w+,-?\d+\))(?=,| WHERE|$)/g)].map((m) => m[1]);
       const writes = [...u.matchAll(/(?:SET |, ?)(\w+\.\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
-      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && c.nadb > 0 && c.mysql > 0
+      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && (c.nadb > 0 || c.nadb === -1 && u.includes(',-1)')) && c.mysql > 0
         && writes.some((w) => (w.step ? c.mysql - c.nadb === w.n : c.mysql === w.n)));
     },
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, and several rows join one: MySQL writes the first table of its plan at once (the smaller, by cost) and the later rows read the new value (12, 13, 13); nadb gives every row the values from before the statement, as standard SQL. MySQL leaves the order to its optimizer' },
@@ -141,7 +144,7 @@ module.exports = [
     reason: 'MAX of the primary key below the AVG of a subquery: MySQL cuts 1.14 to 1 and misses id 1; MAX(id + 0), and 1.14 written out, give 1' },
   { id: 'unique-value-of-two-rows', part: 'locks', kind: 'wrong', sql: /REPEATABLE READ: a unique value .*(SELECT id(, u)? FROM ru WHERE u(=10| IN \(10,20,30\)) ORDER BY (u, )?id|JOIN ru y ON y\.u=x\.u ORDER BY 1, 2)$/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1] && d.lengths[0] <= d.lengths[1] + 2,
     reason: 'one transaction sees a value of a unique key in two rows: MySQL finds both in a scan or a range, and only the older one by u=10 (docs/10)' },
-  { id: 'key-equals-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.id\) FROM \w+ \1 WHERE \1\.x = \(SELECT AVG\(/, when: (d) => every(d, (c) => c.nadb === null && c.mysql !== null),
+  { id: 'key-equals-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.(id|x)\) FROM \w+ \1 WHERE [^]*\b\1\.x = \(SELECT AVG\(/, confirm: (q) => q.replace(/(\w+\.x) = \(SELECT AVG\(/g, '$1 + 0 = (SELECT AVG('),
     reason: 'an indexed INT compared with the AVG of a subquery: MySQL rounds 2.6667 to 3 and finds that; with 2.6667 written out, or without the index, it finds nothing' },
   { id: 'alter-temporary-rows', part: 'fixed-temporary', kind: 'wrong', sql: /^ALTER TABLE tl/, nadb: /^ok 0 /, mysql: /^ok 1 /,
     reason: 'ALTER of a temporary table reports no rows; MySQL copies it and reports how many' },

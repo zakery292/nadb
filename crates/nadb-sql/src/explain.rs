@@ -359,7 +359,7 @@ pub(super) fn joins(sources: &Sources, filter: &[Expr], steps: &[Step], tried: O
         let rounds = if j == 0 { 1 } else { SAMPLES.len() };
         let rows: Vec<Row> = (0..rounds).map(|r| sample_row(sources, j, r)).collect();
         // (A sample that gives NULL says nothing of the others.)
-        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, conds, sources, r, ctx))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
+        let plans: Vec<(&Row, Option<super::Plan>)> = rows.iter().map(|r| (r, super::plan_for(src, j, conds, sources, r, ctx).filter(|p| j > 0 || targets.is_some() || !super::too_wide(&src.def, p, rd)))).filter(|(_, p)| p.as_ref().is_none_or(|p| p.score.0 != usize::MAX)).collect();
         let same = |a: &Option<super::Plan>, b: &Option<super::Plan>| a.as_ref().map(|p| (p.index, p.score, p.ranges.len())) == b.as_ref().map(|p| (p.index, p.score, p.ranges.len()));
         let mut unique = false;
         let mut l;
@@ -673,6 +673,9 @@ impl Reader for NoRows<'_> {
     }
     fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         if limit == 1 { self.0.scan(s, e, 1) } else { Vec::new() }
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        self.0.about(s, e)
     }
     fn scan_rev(&self, _: &[u8], _: &[u8], _: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         Vec::new()

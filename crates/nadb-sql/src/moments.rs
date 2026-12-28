@@ -134,14 +134,14 @@ mod tests {
     use crate::tz::tests::{at, zones};
 
     /// The same rows in tables with other keys.
-    fn tables(d: &mut Db) -> [&'static str; 4] {
+    fn tables(d: &mut Db) -> [&'static str; 5] {
         zones(d);
-        for (t, key) in [("n", ""), ("i", ", KEY (ts)"), ("g", ", KEY (g, ts), KEY (t3)"), ("w", ", KEY (ts, g), KEY (dt)")] {
+        for (t, key) in [("n", ""), ("i", ", KEY (ts)"), ("g", ", KEY (g, ts), KEY (t3)"), ("w", ", KEY (ts, g), KEY (dt)"), ("v", ", KEY (ts DESC), KEY (g DESC, ts DESC), KEY (t3)")] {
             d.ok(&format!("CREATE TABLE {} (id INT PRIMARY KEY, g INT, ts TIMESTAMP NULL, t3 TIMESTAMP(3) NULL, dt DATETIME{})", t, key));
             d.ok(&format!("INSERT INTO {} VALUES (1,1,'2026-10-25 00:30:00','2026-10-25 01:30:00','2026-10-25 01:30:00'),(2,1,'2026-10-25 01:30:00','2026-10-25 00:30:00','2026-10-25 01:30:00'),(3,2,'2026-10-25 02:30:00','2026-10-25 02:30:00','2026-10-25 02:30:00'),(4,2,NULL,NULL,NULL),(5,2,'2026-10-25 01:10:00','2026-10-25 01:10:00','2026-10-25 01:10:00'),(6,2,'2026-10-25 00:50:00','2026-10-25 00:50:00','2026-10-25 01:50:00')", t));
         }
         at(d, "Europe/London");
-        ["n", "i", "g", "w"]
+        ["n", "i", "g", "w", "v"]
     }
 
     /// P286: (1,1), (2,2) by MySQL's key, all four without; nadb gave (1,1),
@@ -200,6 +200,39 @@ mod tests {
                 let sql = sql.replace(" T ", &format!(" {} ", t));
                 assert_eq!(d.q(&sql), want, "{}", sql);
             }
+        }
+        // A time in the statement is what the clock says, by a key too (P302).
+        for t in all {
+            for (cond, want) in [
+                ("ts = '2026-10-25 01:30:00'", "1, 2"),
+                ("ts = '2026-10-25 01:30:00' AND g = 1", "1, 2"),
+                ("ts = '2026-10-25 01:30:00+00:00'", "1, 2"),
+                ("ts = '2026-10-25 01:30:00+01:00'", "1, 2"),
+                ("t3 = '2026-10-25 01:30:00'", "1, 2"),
+                ("ts IN ('2026-10-25 01:30:00', '2026-10-25 02:30:00')", "1, 2, 3"),
+                ("ts <= '2026-10-25 01:30:00'", "1, 2, 5"),
+                ("ts < '2026-10-25 01:30:00'", "5"),
+                ("ts > '2026-10-25 01:30:00'", "3, 6"),
+                ("ts >= '2026-10-25 01:30:00' AND g = 2", "3, 6"),
+                ("g = 2 AND ts < '2026-10-25 01:30:00'", "5"),
+                ("ts BETWEEN '2026-10-25 01:10:00' AND '2026-10-25 01:30:00'", "1, 2, 5"),
+                ("ts BETWEEN '2026-10-25 01:30:00' AND '2026-10-25 01:50:00'", "1, 2, 6"),
+                ("ts BETWEEN '2026-10-25 01:50:00' AND '2026-10-25 01:10:00'", ""),
+                ("ts = '2026-10-25 01:30:00' OR ts = '2026-10-25 01:10:00'", "1, 2, 5"),
+                ("(g, ts) = (1, '2026-10-25 01:30:00')", "1, 2"),
+                ("(g, ts) IN ((1, '2026-10-25 01:30:00'), (2, '2026-10-25 01:10:00'))", "1, 2, 5"),
+                ("ts > '2026-03-29 01:30:00' AND ts < '2026-10-25 01:20:00'", "5"),
+                ("ts = '2026-03-29 01:30:00'", ""),
+            ] {
+                assert_eq!(d.q(&format!("SELECT id FROM {} WHERE {} ORDER BY id", t, cond)), want, "{} {}", t, cond);
+            }
+            assert_eq!(d.q(&format!("SELECT MIN(ts), MAX(ts), COUNT(*) FROM {} WHERE ts <= '2026-10-25 01:30:00'", t)), "2026-10-25 01:10:00|2026-10-25 01:30:00|3");
+            assert_eq!(d.q(&format!("SELECT ts FROM {} WHERE ts = '2026-10-25 01:30:00' ORDER BY ts DESC LIMIT 2", t)), "2026-10-25 01:30:00, 2026-10-25 01:30:00");
+            assert_eq!(d.ok(&format!("UPDATE {} SET dt = dt + INTERVAL 1 YEAR WHERE ts = '2026-10-25 01:30:00'", t)).affected, 2);
+            assert_eq!(d.ok(&format!("UPDATE {} SET dt = dt - INTERVAL 1 YEAR WHERE ts IN ('2026-10-25 01:30:00') AND g = 1", t)).affected, 2);
+            d.ok(&format!("CREATE TABLE {0}2 LIKE {0}", t));
+            d.ok(&format!("INSERT INTO {0}2 (id, g, ts, t3) SELECT id, g, ts, t3 FROM {0}", t));
+            assert_eq!(d.ok(&format!("DELETE FROM {}2 WHERE ts <= '2026-10-25 01:30:00'", t)).affected, 3, "{}", t);
         }
         d.ok("UPDATE n JOIN i ON n.ts = i.ts SET n.g = 10 + i.id");
         assert_eq!(d.q("SELECT id, g FROM n ORDER BY id"), "1|11, 2|12, 3|13, 4|2, 5|15, 6|16");

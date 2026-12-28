@@ -122,6 +122,8 @@ pub struct Column {
     /// Inline PRIMARY KEY / UNIQUE (not used by mysqldump, which lists keys separately).
     pub inline_primary: bool,
     pub inline_unique: bool,
+    /// Something of it that nadb does not have: a new table is refused.
+    pub not_yet: Option<&'static str>,
 }
 
 impl Column {

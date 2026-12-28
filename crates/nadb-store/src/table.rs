@@ -512,6 +512,14 @@ impl Table {
         self.index[from..].iter().map(|e| (e.key.as_slice(), e.len as usize)).take_while(move |(k, _)| *k < end)
     }
 
+    /// About how many bytes of the file are in [start, end): whole blocks.
+    /// (Not records: a block holds a few rows or hundreds of index entries.)
+    pub(super) fn about(&self, start: &[u8], end: &[u8]) -> u64 {
+        let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
+        let blocks = at(end).saturating_sub(at(start)) as u64;
+        (blocks as u128 * self.size as u128 / self.index.len().max(1) as u128) as u64
+    }
+
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
         let h = fnv64(key);
@@ -607,6 +615,56 @@ impl Table {
         }
     }
 
+    /// Show `f` the records from `start` on, by block and place, until it
+    /// says false; true: the table ended first.
+    pub(super) fn walk(&self, start: &[u8], f: &mut impl FnMut(&crate::cache::Block, usize) -> bool) -> bool {
+        let first = self.block_at(start, Version::MAX);
+        for i in first..self.index.len() {
+            let blk = self.load(i, if i == first { Fill::Yes } else { Fill::No });
+            let from = if i == first { blk.partition_point(|r| r.key.as_slice() < start) } else { 0 };
+            if !(from..blk.len()).all(|n| f(&blk, n)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `get` for keys asked in rising order: `spot` is where the last one
+    /// was, and keys close together find their block there, without the
+    /// filter, the block index and the cache. Some: the version visible at
+    /// `at`, itself None if that one is a delete.
+    pub fn get_on(self: &Arc<Self>, key: &[u8], at: Version, spot: &mut Option<Spot>) -> Option<Option<Vec<u8>>> {
+        if self.min_ver > at || key < self.first_key.as_slice() || key > self.last_key.as_slice() {
+            return None;
+        }
+        let before = |r: &Rec| order(&r.key, r.ver, key, at) == Ordering::Less;
+        let mut last = spot.take().filter(|s| s.uid == self.uid);
+        let here = last.as_ref().is_some_and(|s| s.blk.last().is_some_and(|r| r.key.as_slice() >= key));
+        if !here {
+            if !self.may_contain(key) {
+                *spot = last;
+                return None;
+            }
+            let from = last.as_ref().map_or(0, |s| s.i);
+            let i = from + first_not(&self.index[from..], |e| order(&e.key, e.ver, key, at) != Ordering::Greater).saturating_sub(1);
+            last = Some(Spot { uid: self.uid, i, blk: self.load(i, Fill::Yes), pos: 0 });
+        }
+        let mut s = last?;
+        loop {
+            s.pos += first_not(&s.blk[s.pos..], before);
+            if let Some(r) = s.blk.get(s.pos) {
+                let found = (r.key == key).then(|| r.val.clone());
+                *spot = Some(s);
+                return found;
+            }
+            // (As in `get`: it may be the first record of the next block.)
+            if s.i + 1 >= self.index.len() {
+                return None;
+            }
+            s = Spot { uid: self.uid, i: s.i + 1, blk: self.load(s.i + 1, Fill::Yes), pos: 0 };
+        }
+    }
+
     fn load(&self, i: usize, fill: Fill) -> crate::cache::Block {
         if i >= self.index.len() {
             return Arc::new(Vec::new());
@@ -622,6 +680,25 @@ impl Table {
         }
         b
     }
+}
+
+/// Where `Table::get_on` found its last key: the block, and the place in it.
+pub struct Spot {
+    uid: u64,
+    i: usize,
+    blk: crate::cache::Block,
+    pos: usize,
+}
+
+/// `partition_point`, quick when the answer is near the start.
+fn first_not<T>(v: &[T], mut is: impl FnMut(&T) -> bool) -> usize {
+    let (mut lo, mut step) = (0, 1);
+    while lo + step <= v.len() && is(&v[lo + step - 1]) {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step - 1).min(v.len());
+    lo + v[lo..hi].partition_point(is)
 }
 
 /// Records of keys below `end` in one run of disjoint tables, last first.

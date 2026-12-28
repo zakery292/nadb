@@ -34,6 +34,9 @@ impl Reader for Db {
         }
         self.par
     }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        self.par.then(|| keys.iter().map(|k| Some(self.get(k))).collect())
+    }
 }
 
 /// 2026-12-27 00:00:00 UTC.

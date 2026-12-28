@@ -256,7 +256,8 @@ impl Fast {
             let kind = &t.columns[*c].kind;
             let fraction = match v {
                 Value::Float(f) => f.is_finite() && f.fract() != 0.0,
-                Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).is_some_and(|p| m % p != 0),
+                Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).is_none_or(|p| m % p != 0) && *m != 0,
+                Value::Big(n) => n.short().places() > 0,
                 _ => false,
             };
             if fraction && matches!(kind, Kind::Int { .. }) {
@@ -349,13 +350,13 @@ const MANY_FOUND: usize = if cfg!(test) { 40 } else { 2000 };
 const FEW: usize = 64;
 
 /// What is known of a joined table before any row is read.
-pub(super) struct Step<'a> {
+pub(super) struct Step {
     /// All that can narrow its read, and what is checked once it is bound.
     pub conds: Vec<Expr>,
     pub here: Vec<Expr>,
     checks: Vec<Check>,
     /// The leading ones of `here` that are tested on the stored bytes.
-    pick: Pick<'a>,
+    pick: Pick,
     tested: usize,
     fast: Option<Fast>,
     /// The planner agreed with `fast` (or did not) for some row.
@@ -389,7 +390,7 @@ pub(super) fn at_levels(sources: &Sources, filter: &[Expr]) -> Vec<Option<usize>
         .collect()
 }
 
-pub(super) fn steps<'a>(sources: &'a Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<Step<'a>> {
+pub(super) fn steps(sources: &Sources, filter: &[Expr], ctx: &mut Ctx) -> Vec<Step> {
     let at = at_levels(sources, filter);
     (0..sources.len())
         .map(|j| {
@@ -421,7 +422,7 @@ pub(super) fn join_rows(sources: &Sources, filter: &[Expr], stable: bool, rd: &d
     run_steps(sources, filter, &steps, stable, rd, None, ctx, &mut |row| emit(row)).map(|_| ())
 }
 
-fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step<'b>], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
+fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step], stable: bool, rd: &'b dyn Reader, from: Option<&'b From0>, ctx: &mut Ctx, emit: &mut dyn FnMut(&mut Row<'b>) -> Result<bool, String>) -> Result<bool, String> {
     let at = at_levels(sources, filter);
     // Last, the conditions not checked on the way (on LEFT JOINed tables).
     let last: Vec<Check> = filter.iter().zip(&at).filter(|(_, l)| l.is_none()).map(|(c, _)| Check::new(c, sources, ctx)).collect();
@@ -435,6 +436,31 @@ fn run_steps<'b>(sources: &'b Sources, filter: &[Expr], steps: &'b [Step<'b>], s
         }
         emit(row)
     })
+}
+
+/// Steps for a table and one row before it, kept for one such row after
+/// another: a subquery that reads the row outside as `column = its column`.
+pub(super) struct Again {
+    sources: Sources,
+    filter: Vec<Expr>,
+    steps: Vec<Step>,
+}
+
+impl Again {
+    /// None: no key finds the rows.
+    pub fn new(sources: Sources, filter: Vec<Expr>, ctx: &mut Ctx) -> Option<Again> {
+        let steps = steps(&sources, &filter, ctx);
+        steps[1].fast.as_ref()?;
+        Some(Again { sources, filter, steps })
+    }
+
+    /// Give `emit` each row that goes with `first`, until it says false.
+    pub fn rows(&self, first: Vec<Value>, stable: bool, rd: &dyn Reader, ctx: &mut Ctx, emit: &mut dyn FnMut(&[Value], &mut Ctx) -> Result<bool, String>) -> Result<(), String> {
+        debug_assert!(at_levels(&self.sources, &self.filter).iter().all(Option::is_some));
+        let mut row: Row = vec![Some(first.into()), None];
+        let jn = Joins { sources: &self.sources, steps: &self.steps, stable, rd, from: None, nth: Cell::new(0) };
+        jn.run(1, 0, 2, &mut row, ctx, &mut |row, ctx| emit(row[1].as_deref().expect("bound"), ctx)).map(|_| ())
+    }
 }
 
 /// The index that the conditions on table `j` alone read it by.
@@ -486,7 +512,7 @@ const GAVE_UP: &str = "too many rows for this order";
 /// Nested loops over the tables of a FROM.
 struct Joins<'a> {
     sources: &'a Sources,
-    steps: &'a [Step<'a>],
+    steps: &'a [Step],
     stable: bool,
     rd: &'a dyn Reader,
     from: Option<&'a From0>,
@@ -498,7 +524,7 @@ struct Joins<'a> {
 /// next table's rows look theirs up by the columns they are joined on (a
 /// hash join) instead of reading the table again for each.
 pub(super) struct Buffer {
-    rows: Vec<Vec<Value>>,
+    rows: Held,
     /// The other side of each `column = value` it is joined on.
     pub probe: Vec<(Expr, Option<(usize, usize)>)>,
     modes: Vec<Option<TextMode>>,
@@ -512,6 +538,56 @@ pub(super) struct Buffer {
 }
 
 const END: u32 = u32::MAX;
+
+/// Rows as values, or once they are many, as they are stored: a value takes
+/// 32 bytes also in the columns that the statement does not read.
+struct Held {
+    plain: Vec<Vec<Value>>,
+    packed: Vec<u8>,
+    /// Where each packed row ends.
+    ends: Vec<usize>,
+    ncols: usize,
+}
+
+impl Held {
+    fn len(&self) -> usize {
+        self.plain.len() + self.ends.len()
+    }
+    /// Gives what the row takes.
+    fn push(&mut self, vals: Vec<Value>) -> usize {
+        if self.ends.is_empty() {
+            let n = row_bytes(&vals);
+            self.plain.push(vals);
+            return n;
+        }
+        let from = self.packed.len();
+        self.packed.extend(crate::value::row_encode(&vals));
+        self.ends.push(self.packed.len());
+        self.packed.len() - from + 8
+    }
+    /// Pack them, those to come too; gives what they take then.
+    fn pack(&mut self) -> usize {
+        for vals in std::mem::take(&mut self.plain) {
+            self.packed.extend(crate::value::row_encode(&vals));
+            self.ends.push(self.packed.len());
+        }
+        self.packed.len() + 8 * self.ends.len()
+    }
+    /// Row `i` into `at`, over the row that is there.
+    fn show<'b>(&'b self, i: usize, at: &mut Option<Cells<'b>>) {
+        if let Some(r) = self.plain.get(i) {
+            *at = Some(Cells::Lent(r));
+            return;
+        }
+        let from = i.checked_sub(1).map_or(0, |i| self.ends[i]);
+        let mut vals = match at.take() {
+            Some(Cells::Own(v)) => v,
+            _ => Vec::new(),
+        };
+        crate::value::row_decode_into(&self.packed[from..self.ends[i]], self.ncols, None, &mut vals).expect("a row packed here");
+        *at = Some(Cells::Own(vals));
+    }
+}
 
 enum Index {
     One(HashMap<JoinKey, (u32, u32)>),
@@ -563,7 +639,7 @@ impl KeyKind {
         let k = KeyKind::default();
         Some(match v {
             Value::Int(_) | Value::UInt(_) => KeyKind { whole: true, ..k },
-            Value::Dec(..) => KeyKind { dec: true, ..k },
+            Value::Dec(..) | Value::Big(_) => KeyKind { dec: true, ..k },
             Value::Float(_) => KeyKind { float: true, ..k },
             Value::Text(_) => KeyKind { text: true, ..k },
             Value::Bytes(_) => {
@@ -597,6 +673,11 @@ pub(super) fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, Ke
             }
             num(m as f64 / 10f64.powi(i32::from(s)))
         }
+        // (Equal to a smaller form with fewer zeros behind the point.)
+        Value::Big(n) => match n.short().value() {
+            Value::Big(n) => num(n.to_f64()),
+            v => return Some((join_key(&v, mode)?.0, kind)),
+        },
         Value::Float(f) => num(*f),
         Value::Text(t) => JoinKey::Text(crate::eval::text_key(t, mode).into_bytes()),
         // (Compared byte by byte the key of a text is its bytes too. Without
@@ -642,6 +723,7 @@ impl Buffer {
         if by_index.is_some_and(|p| plan.as_ref().is_none_or(|q| p.score > q.score)) {
             return None;
         }
+        let plan = plan.filter(|p| !super::too_wide(&sources[j].def, p, rd));
         let (mut probe, mut mine, mut modes) = (Vec::new(), Vec::new(), Vec::new());
         for c in conds {
             let Expr::Binary(op, a, b) = c else { continue };
@@ -664,7 +746,8 @@ impl Buffer {
         let charge = Charge::default();
         let by_key = if mine.len() == 1 { Index::One(HashMap::new()) } else { Index::Many(HashMap::new()) };
         let done = step.here.iter().map(|h| own.contains(h)).collect();
-        let mut b = Buffer { rows: Vec::new(), like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
+        let rows = Held { plain: Vec::new(), packed: Vec::new(), ends: Vec::new(), ncols: sources[j].def.columns.len() };
+        let mut b = Buffer { rows, like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
         if explain::on() {
             explain::held(plan);
             return Some(b);
@@ -672,7 +755,8 @@ impl Buffer {
         let (mut pick, tested) = Pick::new(j, own.iter(), sources, ctx);
         pick.most = most.map(AtomicUsize::new);
         let mut row = alone;
-        let mut held = 0;
+        // (What the rows take, and their keys.)
+        let (mut held, mut keys) = (0, 0);
         let mut fits = true;
         scan_rows(&sources[j].def, plan.as_ref(), &pick, rd, &mut |_, vals| {
             row[j] = Some(vals.into());
@@ -706,9 +790,8 @@ impl Buffer {
                 key.push(k);
             }
             let vals = row[j].take().unwrap().into_own();
-            let n = row_bytes(&vals) + if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
-            held += n;
-            if held > limit || b.rows.len() >= END as usize || b._charge.add(n).is_err() || !b.like.iter().all(|k| k.ok()) {
+            let k = if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
+            if b.rows.len() >= END as usize || !b.like.iter().all(|k| k.ok()) {
                 fits = false;
                 return Ok(false);
             }
@@ -724,8 +807,18 @@ impl Buffer {
                 }
             }
             b.next.push(END);
-            b.rows.push(vals);
-            Ok(true)
+            let n = b.rows.push(vals);
+            (held, keys) = (held + n, keys + k);
+            fits = b._charge.add(n + k).is_ok();
+            // (A second of two equal hours is marked by the read only.)
+            if fits && held + keys > if cfg!(test) { 3000 } else { limit / 4 } && !b.rows.plain.is_empty() && pick.seconds.is_empty() {
+                let n = b.rows.pack();
+                b._charge.sub(held);
+                held = n;
+                fits = b._charge.add(n).is_ok();
+            }
+            fits &= held + keys <= if b.rows.plain.is_empty() { limit * 2 } else { limit };
+            Ok(fits)
         })
         .ok()?;
         fits.then_some(b)
@@ -810,7 +903,7 @@ impl<'b> Joins<'b> {
                 if step.spare.get().is_none() {
                     let most = step.found.get().saturating_mul(6);
                     // (Counted first, which is cheaper than to give up.)
-                    let ranges = match plan_for(src, j, &own(j, &step.conds, sources), sources, &vec![None; sources.len()], ctx) {
+                    let ranges = match plan_worth(src, j, &own(j, &step.conds, sources), sources, &vec![None; sources.len()], self.rd, ctx) {
                         Some(p) => merge_ranges(&p.ranges),
                         None => vec![(prefix(id, 0), prefix(id, 1))],
                     };
@@ -869,7 +962,7 @@ impl<'b> Joins<'b> {
             step.probed.set(step.probed.get() + 1);
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
-        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else { plan_for(src, j, &step.conds, sources, row, ctx) };
+        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for(src, j, &step.conds, sources, row, ctx) };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }
@@ -989,7 +1082,7 @@ impl<'b> Joins<'b> {
         let mut matched = false;
         'rows: while (i as usize) < b.rows.len() {
             ctx.more.go_on()?;
-            row[j] = Some(Cells::Lent(&b.rows[i as usize]));
+            b.rows.show(i as usize, &mut row[j]);
             let this = i;
             i = if all { i + 1 } else { b.next[i as usize] };
             for (c, done) in self.steps[j].checks.iter().zip(&b.done) {
@@ -1431,7 +1524,7 @@ struct Lead<'a> {
     /// first's.
     paired: bool,
     /// How the first table would be read for the rows of the others.
-    instead: Option<(&'a Step<'a>, &'a Sources, usize)>,
+    instead: Option<(&'a Step, &'a Sources, usize)>,
     /// The first of two tables is LEFT JOINed to the second: the second's
     /// rows without a match come last, with NULLs. What all rows must meet.
     outer: Option<&'a [Expr]>,
@@ -1444,7 +1537,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let t = &sources[0].def;
     let n = sources.len();
     let none: Row = vec![None; n];
-    let (start, end) = match plan_for(&sources[0], 0, &own(0, filter, sources), sources, &none, ctx) {
+    let (start, end) = match plan_worth(&sources[0], 0, &own(0, filter, sources), sources, &none, rd, ctx) {
         None => (prefix(t.id, 0), prefix(t.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),
@@ -1468,7 +1561,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     if let &[x] = &x[..] {
         let j = order.iter().position(|&o| o == x).unwrap();
         let few = BY_INDEX / MANY;
-        let ranges = match plan_for(&sources[j], j, &own(j, filter, sources), sources, &none, ctx) {
+        let ranges = match plan_worth(&sources[j], j, &own(j, filter, sources), sources, &none, rd, ctx) {
             Some(p) => merge_ranges(&p.ranges),
             None => vec![(prefix(sources[j].def.id, 0), prefix(sources[j].def.id, 1))],
         };
@@ -1529,8 +1622,8 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
         let rows = &held[order.iter().position(|&o| o == x).unwrap() - 1].rows;
         let (mut asked, mut got) = (0, 0);
         let mut row: Row = vec![None; n];
-        for r in rows.iter().step_by(rows.len().div_ceil(16).max(1)) {
-            row[x] = Some(Cells::Lent(r));
+        for r in (0..rows.len()).step_by(rows.len().div_ceil(16).max(1)) {
+            rows.show(r, &mut row[x]);
             asked += 1;
             if let Key::Bytes(k) = f.key(&written[d].def, written, &row, ctx) {
                 let (from, to) = f.range(k);
@@ -1621,8 +1714,9 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let ctx = RefCell::new(ctx.clone());
     work(&mut |each| {
         let ctx = &mut *ctx.borrow_mut();
-        let mut one = |i: usize, r: &[Value]| -> Result<(), String> {
-            let row: Row = vec![Some(Cells::Lent(r)), None];
+        let mut one = |i: usize| -> Result<(), String> {
+            let mut row: Row = vec![None, None];
+            held[0].rows.show(i, &mut row[0]);
             for c in &checks {
                 if !c.passes(&written, &row, ctx)? {
                     return Ok(());
@@ -1630,7 +1724,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
             }
             each(&written, &row, if paired { pair(i as u32, 0).ok_or(GAVE_UP)? } else { 1 << 63 | i as u64 }, ctx)
         };
-        ok.set(held[0].rows.iter().enumerate().filter(|(i, _)| !matched[*i].load(Ordering::Relaxed)).all(|(i, r)| one(i, r).is_ok()));
+        ok.set((0..held[0].rows.len()).filter(|&i| !matched[i].load(Ordering::Relaxed)).all(|i| one(i).is_ok()));
         ok.get()
     });
     ok.get()

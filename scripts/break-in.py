@@ -474,6 +474,12 @@ for node in (0, 1):
     n = Open("127.0.0.1", "dan-3", "dan", node); ok("... and a new one has the new account's rights", "ERROR" not in n.ask("SELECT COUNT(*) FROM wages"))
     sql("DROP USER dan", password="root-pw", node=node); ok("dropped: the same", refused(n) == [])
     for x in (c, t, n): x.p.stdin.close(); x.p.wait()
+    r = Open("127.0.0.1", "root-pw", "root", node); r.ask("BEGIN"); r.ask("INSERT INTO items VALUES (200, 'first')")
+    sql("CREATE USER passer IDENTIFIED BY 'x'; INSERT INTO shop.items VALUES (201, 'meanwhile')", password="root-pw", node=node); time.sleep(0.2)
+    seen = r.ask("SELECT COUNT(*) FROM items WHERE id IN (200, 201)"); r.ask("ROLLBACK")
+    ok(f"a look at the accounts is not in a client's transaction: that sees what is there at its first SELECT (node {node})", seen == "2", seen)
+    r.ask("SET max_execution_time = 1"); r.ask("SELECT 1"); sql("DROP USER passer; DELETE FROM shop.items WHERE id = 201", password="root-pw", node=node); time.sleep(0.2)
+    seen = r.ask("SET @x = 1"); ok("... nor within the time its SELECTs may take", seen == "", seen); r.p.stdin.close(); r.p.wait()
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):

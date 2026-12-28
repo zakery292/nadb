@@ -33,6 +33,21 @@ fn rec_bytes(r: &Rec) -> usize {
 }
 
 impl Mem {
+    /// About how many bytes are in [start, end): by whole chunks, so a few
+    /// steps however many there are.
+    pub fn about(&self, start: &[u8], end: &[u8]) -> u64 {
+        let at = |key: &[u8]| {
+            let n = self.nodes.partition_point(|n| n[0][0].key.as_slice() < key).saturating_sub(1);
+            let c = self.nodes.get(n).map_or(0, |x| x.partition_point(|c| c[0].key.as_slice() < key).saturating_sub(1));
+            (n, c)
+        };
+        let ((n, c), (m, d)) = (at(start), at(end));
+        let chunks = self.nodes.iter().take(m).skip(n).map(|x| x.len()).sum::<usize>() + d;
+        let chunks = chunks.saturating_sub(c);
+        let all = self.nodes.iter().map(|x| x.len()).sum::<usize>().max(1);
+        (chunks as u128 * self.bytes as u128 / all as u128) as u64
+    }
+
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
@@ -128,6 +143,22 @@ impl Mem {
         let c = self.nodes.get(n).map_or(0, |n| n.partition_point(|c| before(&c[0])).saturating_sub(1));
         let i = self.nodes.get(n).map_or(0, |n| n[c].partition_point(before));
         MemIter { nodes: self.nodes.clone(), n, c, i }
+    }
+
+    /// Show `f` the records from `start` on, in engine order, until it says
+    /// false.
+    pub fn walk<'a>(&'a self, start: &[u8], mut f: impl FnMut(&'a Rec) -> bool) {
+        let at = self.seek(start, Version::MAX);
+        let (mut c, mut i) = (at.c, at.i);
+        for node in self.nodes.iter().skip(at.n) {
+            for chunk in &node[c..] {
+                if !chunk[i..].iter().all(|r| f(r)) {
+                    return;
+                }
+                i = 0;
+            }
+            c = 0;
+        }
     }
 
     /// Of each key below `end` its newest record at or below `at`, last key

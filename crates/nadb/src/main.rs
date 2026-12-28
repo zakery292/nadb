@@ -42,6 +42,7 @@ mod tls;
 mod login;
 mod server;
 mod direct;
+mod ansi;
 mod settings;
 mod skip;
 mod top;
@@ -72,6 +73,7 @@ mod check;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod refusal;
 mod zones;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
@@ -651,6 +653,8 @@ pub struct SqlConn {
     pub nofk: bool,
     /// Other settings of the connection, on each frame (`settings.rs`).
     pub opts: String,
+    /// A SELECT of the client's: the milliseconds it may run.
+    pub due: Option<u64>,
     /// What the statement asks of its connection (LAST_INSERT_ID() ...).
     pub who: String,
     /// Its token, once it made a temporary table (`temp:<token>` likewise).
@@ -699,7 +703,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), spoilt: false, looks: LOOKS }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), spoilt: false, looks: LOOKS }
     }
 
     /// For the clients of node `me`.
@@ -730,7 +734,8 @@ impl SqlConn {
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
         let via = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), self.key.as_ref().map(|k| format!(" k:{:x}", k.0)).unwrap_or_default());
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, self.who, self.access);
+        let due = self.due.map(|ms| format!(" due:{}", ms)).unwrap_or_default();
+        let tx = format!("{}{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, due, self.who, self.access);
         // (`r` before the length: with an account's rights. A Peacekeeper of
         // an older version cannot read that and hangs up, rather than run
         // the statement without asking for them. `p`: and row policies count,

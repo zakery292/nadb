@@ -1,0 +1,117 @@
+//! Statements of a connection whose sql_mode reads them in another way
+//! (ANSI, ANSI_QUOTES, PIPES_AS_CONCAT, REAL_AS_FLOAT): written here as
+//! nadb reads them, before anything else looks at them.
+
+use std::borrow::Cow;
+
+/// `||` that joins texts, to the lexer. (As long as `||`: places stay.)
+const JOINS: &[u8] = b"|\x01";
+
+/// `sql` under `mode`; or what of it is not supported.
+pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String> {
+    let has = |n: &str| mode.is_some_and(|m| m.split(',').any(|w| w == n));
+    let (quotes, pipes, real) = (has("ANSI_QUOTES"), has("PIPES_AS_CONCAT"), has("REAL_AS_FLOAT"));
+    if !(quotes || pipes || real) {
+        return Ok(sql.into());
+    }
+    let b = sql.as_bytes();
+    let (mut out, mut i, mut joined) = (Vec::with_capacity(b.len()), 0, false);
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'@' | b'.') || c >= 0x80;
+    let mut words: Vec<String> = Vec::new(); // the first two
+    while i < b.len() {
+        let from = i;
+        match b[i] {
+            b'"' if quotes => {
+                // A name: "" in it is one, and a backslash is itself.
+                out.push(b'`');
+                i += 1;
+                loop {
+                    match b.get(i) {
+                        None => return Err("unterminated name".into()),
+                        Some(b'"') if b.get(i + 1) == Some(&b'"') => {
+                            out.push(b'"');
+                            i += 2;
+                        }
+                        Some(b'"') => break,
+                        Some(b'`') => {
+                            out.extend(b"``");
+                            i += 1;
+                        }
+                        Some(&c) => {
+                            out.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+                out.push(b'`');
+                i += 1;
+            }
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' && q != b'`' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.extend(&b[from..i]);
+            }
+            b'#' | b'-' if b[i] == b'#' || b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) => {
+                i += b[i..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - i);
+                out.extend(&b[from..i]);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') && b.get(i + 2) != Some(&b'!') => {
+                i += 2 + b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len() - i - 2, |n| n + 2);
+                out.extend(&b[from..i]);
+            }
+            b'|' if pipes && b.get(i + 1) == Some(&b'|') => {
+                out.extend(JOINS);
+                (i, joined) = (i + 2, true);
+            }
+            c if word(c) => {
+                while i < b.len() && word(b[i]) {
+                    i += 1;
+                }
+                let w = &b[from..i];
+                if words.len() < 2 {
+                    words.push(String::from_utf8_lossy(w).to_ascii_uppercase());
+                }
+                out.extend(if real && w.eq_ignore_ascii_case(b"REAL") { b"FLOAT" } else { w });
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    let first = words.first().map_or("", |w| w.as_str());
+    if joined && matches!(first, "CREATE" | "ALTER") {
+        return Err(format!("|| for CONCAT() in {} is not supported yet: write CONCAT()", first));
+    }
+    if quotes && first == "SHOW" && words.get(1).is_some_and(|w| w == "CREATE") {
+        return Err("SHOW CREATE with sql_mode ANSI_QUOTES is not supported yet: set another mode first".into());
+    }
+    String::from_utf8(out).map(Cow::Owned).map_err(|_| "a statement that is not UTF-8".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statements_are_read_as_their_mode_says() {
+        let ansi = Some("REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI");
+        let r = |sql: &str| read(sql, ansi).map(|s| s.replace('\x01', "+"));
+        for (sql, want) in [
+            (r#"SELECT "a""b", 'it''s "q"' || '\'"' FROM "x`y""#, r#"SELECT `a"b`, 'it''s "q"' |+ '\'"' FROM `x``y`"#),
+            ("SELECT 1 -- \"a\" ||\n || 2 /* || \" */ # \"", "SELECT 1 -- \"a\" ||\n |+ 2 /* || \" */ # \""),
+            ("CREATE TABLE \"t\" (a REAL, `real` INT)", "CREATE TABLE `t` (a FLOAT, `real` INT)"),
+            (r#"SELECT "\" "#, r#"SELECT `\` "#),
+        ] {
+            assert_eq!(r(sql).as_deref(), Ok(want), "{}", sql);
+        }
+        for sql in ["CREATE VIEW v AS SELECT 'a' || 'b'", "SHOW CREATE TABLE t", "SELECT \"a"] {
+            assert!(r(sql).is_err(), "{}", sql);
+        }
+        assert_eq!(read("SELECT \"a\" || 1", Some("ONLY_FULL_GROUP_BY")).unwrap(), "SELECT \"a\" || 1");
+        assert_eq!(read("SELECT \"a\" || 1", Some("ANSI_QUOTES")).unwrap(), "SELECT `a` || 1");
+    }
+}

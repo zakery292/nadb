@@ -10,7 +10,7 @@
 const mysql = require('mysql2/promise');
 const { Sequelize, DataTypes, Op } = require('sequelize');
 const { parse, address } = require('./lib/args');
-const { probe } = require('./lib/probe');
+const { probe, coverage } = require('./lib/probe');
 const { makeDatabase } = require('./lib/server');
 
 const usage = `node check.js [HOST:PORT] [options]      (default 127.0.0.1:3306)
@@ -18,10 +18,11 @@ const usage = `node check.js [HOST:PORT] [options]      (default 127.0.0.1:3306)
   --against HOST:PORT  a MySQL to compare with; --user U and MYSQL_PWD for it
   --db NAME            the database to work in, on both (default compat)
   --only drivers|features
+  --coverage           what MySQL's own help names and features.js does not
   --json FILE          write the report; ../ui/compat.json shows it in the console
 
 NADB_USER and NADB_PWD: the account on nadb (default root without a password).`;
-const { words, opt, stop } = parse(process.argv.slice(2), { values: ['db', 'json', 'against', 'user', 'only'], usage });
+const { words, opt, stop } = parse(process.argv.slice(2), { values: ['db', 'json', 'against', 'user', 'only'], flags: ['coverage'], usage });
 if (words.length > 1) stop('One address is enough; MySQL goes after --against.');
 if (opt.only && !['drivers', 'features'].includes(opt.only)) stop('--only takes drivers or features');
 const target = words[0] || '127.0.0.1:3306';
@@ -92,10 +93,10 @@ check('mysql2', 'binary data round trip (Buffer)', async ({ c }) => {
   const [rows] = await c.query("SELECT raw FROM m_items WHERE sku = 'a'");
   return Buffer.isBuffer(rows[0].raw) && rows[0].raw.equals(buf);
 }, eq(true));
-check('mysql2', 'binary parameter echoed by SELECT stays a Buffer', async ({ c }) => {
-  const [[r]] = await c.execute('SELECT ? AS a, ? AS b', [Buffer.from([0, 1, 255]), Buffer.from('abc')]);
-  return [Buffer.isBuffer(r.a) && r.a.equals(Buffer.from([0, 1, 255])), Buffer.isBuffer(r.b) && r.b.toString() === 'abc'];
-}, eq([true, true]));
+check('mysql2', 'a Buffer as a parameter outside a binary column is a text', async ({ c }) => {
+  const [[r]] = await c.execute('SELECT ? AS a, ? = ? AS b, HEX(?) AS c', [Buffer.from('abc'), Buffer.from('ab'), 'AB', Buffer.from([0, 1, 255])]);
+  return [r.a, r.b, r.c];
+}, eq(['abc', 1, '0001FF']));
 check('mysql2', 'foreign keys: ER_NO_REFERENCED_ROW_2 1452 and ER_ROW_IS_REFERENCED_2 1451', async ({ c }) => {
   await c.query('DROP TABLE IF EXISTS m_child');
   await c.query('DROP TABLE IF EXISTS m_parent');
@@ -140,8 +141,8 @@ check('mysql2', 'pool: 20 queries in parallel', async ({ pool }) => {
 }, eq(190));
 check('mysql2', 'LAST_INSERT_ID() after an insert', async ({ c }) => {
   await c.query("INSERT INTO m_items (sku) VALUES ('lid')");
-  return (await c.query('SELECT LAST_INSERT_ID() AS id'))[0][0].id;
-}, eq(4));
+  return (await c.query("SELECT id = LAST_INSERT_ID() AS same FROM m_items WHERE sku = 'lid'"))[0][0].same;
+}, eq(1)); // (Which number: MySQL uses one up for a refused insert, see features.js.)
 check('mysql2', 'EXPLAIN: columns and a key look-up', async ({ c }) => {
   const [r, f] = await c.query("EXPLAIN SELECT note FROM m_items WHERE sku = 'a'");
   return [f.map((x) => x.name).join(), r.length, r[0].id, r[0].select_type, r[0].type, r[0].key, r[0].key_len, r[0].ref, r[0].rows, r[0].Extra];
@@ -183,6 +184,20 @@ check('mysql2', 'transaction sees its own writes; others do not until COMMIT', a
   await c.query("DELETE FROM m_items WHERE sku = 'tx3'");
   return [inside, outside, after];
 }, eq([1, 0, 1]));
+check('mysql2', 'a transaction that begins with a write sees what is there at its first SELECT', async ({ c, pool }) => {
+  await c.query("DELETE FROM m_items WHERE sku LIKE 'snap%'");
+  await c.query("INSERT INTO m_items (sku, qty) VALUES ('snap1', 1)");
+  // (nadb looks at the connection's account again about now: not in the transaction.)
+  await new Promise((r) => setTimeout(r, 1200));
+  await c.beginTransaction();
+  await c.query("UPDATE m_items SET qty = 9 WHERE sku = 'snap1'");
+  await pool.query("INSERT INTO m_items (sku, qty) VALUES ('snap2', 2)");
+  const count = async () => (await c.query("SELECT COUNT(*) AS n FROM m_items WHERE sku LIKE 'snap%'"))[0][0].n;
+  const n = await count();
+  await c.commit();
+  await c.query("DELETE FROM m_items WHERE sku LIKE 'snap%'");
+  return n;
+}, eq(2));
 check('mysql2', 'no lost updates: 10 concurrent read-modify-write transactions', async ({ pool }) => {
   await pool.query('DROP TABLE IF EXISTS m_counter');
   await pool.query('CREATE TABLE m_counter (id INT PRIMARY KEY, n INT NOT NULL)');
@@ -395,16 +410,24 @@ async function runDrivers() {
 }
 
 function printFeatures(list) {
-  const kinds = refAt ? ['same', 'different', 'refused', 'no mysql'] : ['answered', 'refused'];
+  const kinds = refAt ? ['same', 'different', 'refused', 'never', 'not asked', 'no mysql'] : ['answered', 'refused'];
   const row = (title, of) => console.log(title.padEnd(26) + kinds.map((k) => String(of.filter((f) => f.status === k).length).padStart(11)).join(''));
   console.log(`\n${'MySQL features'.padEnd(26)}${kinds.map((k) => k.padStart(11)).join('')}`);
   for (const g of new Set(list.map((f) => f.group))) row(g, list.filter((f) => f.group === g));
   row('all', list);
   if (!refAt) console.log('Not compared with a MySQL (--against), so "answered" does not say that the answer is right.');
-  for (const f of list) if (!['same', 'answered'].includes(f.status)) console.log(`  ${f.status.padEnd(10)} ${f.id.padEnd(5)} ${f.group}: ${f.name}\n${' '.repeat(19)}${f.sql}\n${' '.repeat(19)}${f.why}`);
+  for (const f of list) if (!['same', 'answered', 'not asked', 'never'].includes(f.status)) console.log(`  ${f.status.padEnd(10)} ${f.id.padEnd(5)} ${f.group}: ${f.name}\n${' '.repeat(19)}${f.sql}\n${' '.repeat(19)}${f.why}`);
 }
 
 (async () => {
+  if (opt.coverage) {
+    if (!refAt) stop('--coverage asks a MySQL: --against');
+    const c = await coverage(refAt);
+    console.log(`${c.topics} names in MySQL's help: ${c.lines} are in features.js`);
+    for (const [why, n] of Object.entries(c.reasons)) console.log(`${String(n).padStart(5)} not: ${why}`);
+    console.log(`${String(c.missing.length).padStart(5)} without a line or a reason${c.missing.length ? ': ' + c.missing.join(', ') : ''}`);
+    process.exit(c.missing.length ? 1 : 0);
+  }
   const results = opt.only === 'features' ? [] : await runDrivers();
   const groups = {};
   for (const r of results) {
@@ -423,7 +446,7 @@ function printFeatures(list) {
     printFeatures(report.features);
     // The console shows `results` by group. A feature is right only next to
     // MySQL's answer, so without one there is nothing to show there.
-    const g = 'MySQL features', measured = report.features.filter((f) => refAt && f.status !== 'no mysql');
+    const g = 'MySQL features', measured = report.features.filter((f) => refAt && !['no mysql', 'not asked', 'never'].includes(f.status));
     if (measured.length) {
       groups[g] = { passed: measured.filter((f) => f.status === 'same').length, total: measured.length };
       for (const f of measured) results.push({ group: g, name: `${f.group}: ${f.name}`, pass: f.status === 'same', why: f.status === 'same' ? '' : `${f.status}: ${f.why}`, ms: f.ms, mysql_agrees: f.status === 'same' });

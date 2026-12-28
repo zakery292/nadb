@@ -46,8 +46,25 @@ no part asks about.
 Each feature in `features.js` has a small set of statements and one result:
 `same`, `different`, `refused` (nadb does not run it), or `no mysql` (MySQL
 refuses it itself). `same` means: same for these statements. For `SHOW` and
-`EXPLAIN` only the titles of the columns are compared. Without `--against` it
-can only say `answered` or `refused`.
+`EXPLAIN` only the titles of the columns are compared. Two more: `never`
+(refused, and nadb is not going to have it) and `not asked` (it would change
+all of the reference server, so only nadb was asked). Without `--against` it
+can only say `answered` or `refused`. `--only features` leaves out the drivers.
+
+A new one is a line in `features.js`: `[name, roadmap id or '', statement...]`.
+`--coverage` asks MySQL's own help (`mysql.help_topic`) for functions,
+statements and types that no line names: there should be none.
+
+## checker.js
+
+Is `nadb check` right about what nadb does not have?
+
+    node check.js NADB --against MYSQL --only features --json /tmp/f.json
+    node checker.js ../target/release/nadb /tmp/f.json
+
+It writes every feature into one SQL file, lets `nadb check` read it and holds
+the two against each other. It fails when a refused feature is not told, or
+without what to do instead, or when one that works is said to need a change.
 
 `--json ../ui/compat.json` is what the console shows. The features are in it
 as a group, "MySQL features", only when they were compared with a MySQL.

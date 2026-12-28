@@ -301,6 +301,122 @@ enum Way {
     /// the columns outside. The last: what it gives where no row is found
     /// (aggregates give a row then too).
     Held(Answer, usize, Vec<(Option<String>, String, Kind)>, Option<Vec<Value>>),
+    /// An index leads to its rows: each row outside reads its own.
+    Keyed(Box<Keyed>),
+}
+
+/// The subquery as a join of the row outside with its table.
+struct Keyed {
+    again: join::Again,
+    outer: Vec<(Option<String>, String, Kind)>,
+    modes: crate::eval::Modes,
+    /// The columns it gives, or its aggregates: of which column (None:
+    /// COUNT(*)), and with what state they start.
+    items: Vec<usize>,
+    aggs: Vec<(Expr, Option<usize>, Option<TextMode>, Option<u8>)>,
+}
+
+impl Keyed {
+    fn answer(&self, x: Vec<Value>, exists: bool, rd: &dyn Reader, ctx: &mut Ctx) -> Result<Answer, String> {
+        if exists {
+            let mut any = false;
+            self.again.rows(x, false, rd, ctx, &mut |_, _| {
+                any = true;
+                Ok(false)
+            })?;
+            return Ok(Answer::new(0, if any { vec![Vec::new()] } else { Vec::new() }));
+        }
+        if self.aggs.is_empty() {
+            let mut rows = Vec::new();
+            self.again.rows(x, true, rd, ctx, &mut |row, _| {
+                rows.push(self.items.iter().map(|&c| row[c].clone()).collect());
+                Ok(true)
+            })?;
+            return Ok(Answer::new(self.items.len(), rows));
+        }
+        let mut states = self.aggs.iter().map(|(e, _, mode, scale)| AggState::new(e, *mode).map(|a| a.with_scale(*scale))).collect::<Result<Vec<_>, _>>()?;
+        let (charge, mut at) = (Charge::default(), 0);
+        self.again.rows(x, true, rd, ctx, &mut |row, ctx| {
+            at += 1;
+            for (st, (e, col, ..)) in states.iter_mut().zip(&self.aggs) {
+                match col {
+                    Some(c) if row[*c].is_null() => {}
+                    Some(c) => st.take(&row[*c], at, &charge)?,
+                    None => st.add(e, &|_, _| None, at, ctx, &charge)?,
+                }
+            }
+            Ok(true)
+        })?;
+        let row = states.into_iter().map(|s| s.finish(&mut 0, ctx)).collect::<Result<Vec<_>, _>>()?;
+        Ok(Answer::new(row.len(), vec![row]))
+    }
+}
+
+/// What `keyed` needs to know of a subquery: its table, the conditions on
+/// that alone, and `its column = column outside` (with that one's type).
+struct Links<'a> {
+    of: &'a Select,
+    rest: &'a [Expr],
+    mine: &'a [Expr],
+    outer: &'a [(Option<String>, String, Kind)],
+}
+
+fn keyed(l: &Links, mut inner: Sources, exists: bool, cat: &Catalog, s: &Session, ctx: &mut Ctx) -> Option<Keyed> {
+    const ROW: &str = "\0row";
+    let src = &inner[0];
+    let t = src.def.clone();
+    if crate::zone::named() && t.columns.iter().any(|c| c.stamp) {
+        return None;
+    }
+    let column = |q: &Option<String>, n: &str| locate(&inner, q.as_deref(), n).map(|(_, c)| c).filter(|&c| !matches!(t.columns[c].kind, Kind::Json | Kind::Text { members: Some(_), .. }));
+    let (mut items, mut aggs) = (Vec::new(), Vec::new());
+    if !exists {
+        for i in &l.of.items {
+            match i {
+                SelItem::Expr(Expr::Col(q, n), _) => items.push(column(q, n)?),
+                SelItem::Expr(e @ Expr::Func(f, args), _) if matches!(f.as_str(), "count" | "sum" | "avg" | "min" | "max") && args.len() == 1 => match &args[0] {
+                    Expr::Col(q, n) => aggs.push((e.clone(), Some(column(q, n)?))),
+                    Expr::Star if f == "count" => aggs.push((e.clone(), None)),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        if !items.is_empty() && !aggs.is_empty() {
+            return None;
+        }
+    }
+    // The row outside, as a table of its own.
+    let like = &t.columns[0];
+    let columns = l.outer.iter().enumerate().map(|(i, (_, _, kind))| ColDef { name: format!("\0{i}"), kind: kind.clone(), stamp: false, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false, ..like.clone() }).collect();
+    let def = TableDef { id: u32::MAX, name: ROW.into(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), temporary: false, checks: Vec::new(), comment: None, auto_increment_start: None };
+    let outside = Source { def: Arc::new(def), binding: ROW.into(), db: String::new(), short: ROW.into(), left: false, on: None, policy: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None };
+    inner.list.insert(0, outside);
+    let mut sources = Sources { list: inner.list, ..Sources::default() };
+    let modes = modes_for(&sources);
+    ctx.modes = modes.clone();
+    // The conditions as `select_from` makes them.
+    let mut filter = Vec::new();
+    for e in l.rest {
+        filter.push(typed(&moments::condition(&with_session(e, s), &sources, cat, s), &sources, true).ok()?);
+    }
+    for (i, e) in l.mine.iter().enumerate() {
+        filter.push(Expr::Binary("=".into(), Box::new(e.clone()), Box::new(Expr::Col(Some(ROW.into()), format!("\0{i}")))));
+    }
+    // (An aggregate that is turned into something else is not for here.)
+    if aggs.iter().any(|(e, _)| typed(&moments::value(e, &sources, cat, s), &sources, false).ok().as_ref() != Some(e)) {
+        return None;
+    }
+    let of: Vec<Expr> = aggs.iter().map(|(e, _)| e.clone()).collect();
+    let how = Grouping::new(&[], &[], &of, &sources, ctx);
+    let aggs = aggs.into_iter().zip(how.agg_modes).zip(how.agg_scales).map(|(((e, c), m), d)| (e, c, m, d)).collect::<Vec<_>>();
+    let mut need = vec![false; t.columns.len()];
+    items.iter().copied().chain(aggs.iter().filter_map(|a| a.1)).for_each(|c| need[c] = true);
+    for e in &filter {
+        walk(e, &mut |x| if let Expr::Col(q, n) = x { if let Some((1, c)) = locate(&sources, q.as_deref(), n) { need[c] = true } });
+    }
+    sources.list[1].need = Some(need);
+    Some(Keyed { again: join::Again::new(sources, filter, ctx)?, outer: l.outer.to_vec(), modes, items, aggs })
 }
 
 impl Linked {
@@ -328,6 +444,14 @@ impl Linked {
         }
         if matches!(self.way, Way::Always) {
             return Some(Answer::new(0, vec![Vec::new()]));
+        }
+        if let Way::Keyed(k) = &self.way {
+            let x = k.outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
+            let saved = std::mem::replace(&mut ctx.modes, k.modes.clone());
+            let a = k.answer(x, exists, rd, ctx);
+            ctx.modes = saved;
+            // (What fails is run as it is, and says so.)
+            return a.ok();
         }
         let Way::Held(all, cols, outer, none) = &self.way else { return None };
         let x = outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
@@ -393,6 +517,7 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         return None;
     }
     let (mut all, mut rest, mut outer, mut modes, mut group_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut links, mut by_key) = (Vec::new(), false);
     conjuncts(of.filter.as_ref()?, &mut all);
     for c in all {
         if own(&c) {
@@ -413,9 +538,7 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         // times as long as without the index, P254.)
         let t = &inner[mine.1 .0].def;
         let led = |parts: &[crate::catalog::Part]| parts.first().is_some_and(|p| p.col == mine.1 .1);
-        if rd.recorded() && (led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts))) {
-            return None;
-        }
+        by_key |= led(&t.pk) || t.indexes.iter().any(|i| led(&i.parts));
         // Of one type and collation, so that equal is equal by the key.
         let (kind, theirs) = (&inner[mine.1 .0].def.columns[mine.1 .1].kind, mode_of(q.as_deref(), name).1?);
         modes.push(match (kind, &theirs) {
@@ -427,10 +550,19 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
             group_by.push((**mine.0).clone());
         }
         items.push(SelItem::Expr((**mine.0).clone(), Some(format!("\0{}", outer.len()))));
+        links.push((**mine.0).clone());
         outer.push((q.clone(), name.clone(), theirs));
     }
     if outer.is_empty() || outer.len() > 32 {
         return None;
+    }
+    if by_key {
+        if let Some(k) = keyed(&Links { of, rest: &rest, mine: &links, outer: &outer }, inner, exists, cat, s, ctx) {
+            return Some(Way::Keyed(Box::new(k)));
+        }
+        if rd.recorded() {
+            return None;
+        }
     }
     let filter = rest.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
     let probe = Select { items: vec![SelItem::Expr(Expr::Lit(Lit::Num("1".into())), None)], from: of.from.clone(), filter: filter.clone(), limit: Some(most + 1), ..Select::nothing() };

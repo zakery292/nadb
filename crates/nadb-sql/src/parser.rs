@@ -145,25 +145,6 @@ fn balanced(op: &str, mut parts: Vec<Expr>) -> Expr {
 
 type R<T> = Result<T, ParseError>;
 
-/// A number of more than 38 characters in at most 38 digits: without zeros
-/// in front, rounded after the 30th decimal or later. None: that would lose
-/// more.
-fn fitting(n: &str) -> Option<String> {
-    let (i, f) = n.split_once('.').unwrap_or((n, ""));
-    let i = i.trim_start_matches('0');
-    let room = 38usize.checked_sub(i.len())?.min(30);
-    if f.len() <= room {
-        return Some(if f.is_empty() { format!("0{}", i) } else { format!("{}.{}", if i.is_empty() { "0" } else { i }, f) });
-    }
-    if room < 30 {
-        return None;
-    }
-    let v: i128 = format!("{}{}", i, &f[..room]).parse().ok()?;
-    let up = f.as_bytes()[room] >= b'5';
-    let d = format!("{:0>31}", v + i128::from(up));
-    (d.len() <= 38).then(|| format!("{}.{}", &d[..d.len() - 30], &d[d.len() - 30..]))
-}
-
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
@@ -246,6 +227,37 @@ impl<'a> Parser<'a> {
     /// A query starts n tokens on: SELECT, WITH, TABLE t or VALUES ROW(...).
     fn sel_at(&self, n: usize) -> bool {
         self.is_kw_at(n, "SELECT") || self.is_kw_at(n, "WITH") || self.is_kw_at(n, "TABLE") || (self.is_kw_at(n, "VALUES") && self.is_kw_at(n + 1, "ROW"))
+    }
+    /// A query from token `n` on: one as `sel_at` says, or one whose first
+    /// member is in brackets, `(SELECT ...) UNION ...` or `(SELECT ...)
+    /// LIMIT 1` (where a bracket alone would be a value, `((SELECT 1))`).
+    fn query_at(&self, n: usize) -> bool {
+        if self.sel_at(n) {
+            return true;
+        }
+        let mut k = n;
+        while matches!(self.peek_at(k), Tok::Sym("(")) {
+            k += 1;
+        }
+        if k == n || !self.sel_at(k) {
+            return false;
+        }
+        let (mut depth, mut i) = (0usize, n);
+        loop {
+            match self.peek_at(i) {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::End => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        ["UNION", "EXCEPT", "INTERSECT", "ORDER", "LIMIT"].iter().any(|w| self.is_kw_at(i + 1, w))
     }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
@@ -381,6 +393,13 @@ impl<'a> Parser<'a> {
 
     /// What stands where a table may: a table, or joins in brackets.
     fn table_factor(&mut self) -> R<Vec<Join>> {
+        // ODBC's {OJ a LEFT JOIN b ON ...}.
+        if self.eat_sym("{") {
+            self.ident()?;
+            let tables = self.nested(Self::table_list)?;
+            self.expect_sym("}")?;
+            return Ok(tables);
+        }
         let sub = self.query_in_brackets();
         if !matches!(self.peek(), Tok::Sym("(")) || sub {
             let table = self.from_ref()?;
@@ -579,6 +598,10 @@ impl<'a> Parser<'a> {
     /// name, where the query after (and the later WITH queries) reads it,
     /// is that query as a derived table.
     fn with_select(&mut self) -> R<Select> {
+        self.with(Self::select_here)
+    }
+
+    fn with<T>(&mut self, then: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         self.expect_kw("WITH")?;
         let recursive = self.eat_kw("RECURSIVE");
         let base = self.ctes.len();
@@ -607,7 +630,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            self.select_here()
+            then(self)
         })();
         self.ctes.truncate(base);
         r
@@ -874,6 +897,15 @@ impl<'a> Parser<'a> {
         bad.into_inner().map_or(Ok(()), |m| self.err(m))
     }
 
+    /// Of 'a' 'b' the first names the column.
+    fn first_text(&self, from: usize) -> Option<String> {
+        let at = self.toks[..self.p].iter().rposition(|t| t.start == from)?;
+        match &self.toks[at].tok {
+            Tok::Str(t) if self.p - at > 1 && self.toks[at..self.p].iter().all(|t| matches!(t.tok, Tok::Str(_))) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     /// SQL_CALC_FOUND_ROWS: of the statement's first SELECT.
     fn calc_found_rows(&mut self) -> R<bool> {
         if !self.is_kw("SQL_CALC_FOUND_ROWS") {
@@ -906,7 +938,8 @@ impl<'a> Parser<'a> {
                 || self.eat_kw("HIGH_PRIORITY")
                 || self.eat_kw("STRAIGHT_JOIN")
                 || self.eat_kw("SQL_SMALL_RESULT")
-                || self.eat_kw("SQL_BIG_RESULT"))
+                || self.eat_kw("SQL_BIG_RESULT")
+                || self.eat_kw("SQL_BUFFER_RESULT"))
             {
                 break;
             }
@@ -932,13 +965,13 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| {
+                let raw = (self.windows || matches!(self.toks[self.p - 1].tok, Tok::Num(_)) && self.src[from..].starts_with("0b") || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| {
                     // (MySQL looks one word ahead after a name: the blanks there are in the title.)
                     let (end, next) = (self.toks[self.p - 1].end, &self.toks[self.p]);
                     let name = matches!(&self.toks[self.p - 1].tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";"));
                     let blanks = self.src.get(end..next.start).filter(|t| name && t.bytes().all(|c| c.is_ascii_whitespace())).map_or(0, str::len);
-                    self.src[from..end + blanks].to_string()
-                });
+                    self.src[from..end + blanks].replace("|\u{1}", "||")
+                }).or_else(|| self.first_text(from));
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {
                     Some(match self.bump() {
@@ -1312,6 +1345,7 @@ impl<'a> Parser<'a> {
             while self.eat_sym(",") {
                 names.push(self.table_name()?);
             }
+            let _ = self.eat_kw("RESTRICT") || self.eat_kw("CASCADE");
             Stmt::DropTable { names, if_exists, temporary }
         } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
             Stmt::CreateView(self.create_view()?)
@@ -1370,6 +1404,8 @@ impl<'a> Parser<'a> {
             }
         } else if self.is_kw("INSERT") || self.is_kw("REPLACE") {
             Stmt::Insert(self.insert()?)
+        } else if let Some(update) = self.with_write() {
+            self.with(|p| Ok(if update { Stmt::Update(p.update()?) } else { Stmt::Delete(p.delete()?) }))?
         } else if self.sel_at(0) || (matches!(self.peek(), Tok::Sym("(")) && self.sel_at(1)) {
             let sel = self.select_paren()?;
             Stmt::Select(Select { calc: self.calc, ..sel })
@@ -1449,6 +1485,26 @@ impl<'a> Parser<'a> {
             (self.three, self.told_db) = (false, false);
         }
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    /// WITH ... before an UPDATE (true) or a DELETE?
+    fn with_write(&self) -> Option<bool> {
+        if !self.is_kw("WITH") {
+            return None;
+        }
+        let mut depth = 0;
+        for t in &self.toks[self.p..] {
+            match &t.tok {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                Tok::End | Tok::Sym(";") => return None,
+                Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("UPDATE") => return Some(true),
+                Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("DELETE") => return Some(false),
+                Tok::Word(w) if depth == 0 && ["SELECT", "TABLE", "VALUES"].iter().any(|k| w.eq_ignore_ascii_case(k)) => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     fn upkeep(&self) -> Option<Upkeep> {
@@ -1761,8 +1817,21 @@ impl<'a> Parser<'a> {
         loop {
             let a = if self.eat_kw("ADD") {
                 let column = self.eat_kw("COLUMN") || !(self.is_kw("PRIMARY") || self.is_kw("UNIQUE") || self.is_kw("KEY") || self.is_kw("INDEX") || self.is_kw("CONSTRAINT") || self.is_kw("FOREIGN") || self.is_kw("CHECK") || self.is_kw("FULLTEXT") || self.is_kw("SPATIAL"));
-                if matches!(self.peek(), Tok::Sym("(")) {
-                    return Ok(None); // ADD (col, col): not yet
+                if column && self.eat_sym("(") {
+                    // ADD (a INT, b INT, KEY (a)): one after another.
+                    loop {
+                        let mut def = CreateTable::empty(name.clone());
+                        self.element(&mut def)?;
+                        actions.push(if def.columns.len() == 1 { AlterAction::Column { old: None, def: Box::new(def), place: Place::Keep } } else { AlterAction::Add(Box::new(def)) });
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    continue;
                 }
                 let mut def = CreateTable::empty(name.clone());
                 self.element(&mut def)?;
@@ -2168,6 +2237,36 @@ impl<'a> Parser<'a> {
         };
         let lw = word.to_ascii_lowercase();
         let (base, name) = match lw.as_str() {
+            "int1" => (Base::TinyInt, "tinyint".into()),
+            "int2" => (Base::SmallInt, "smallint".into()),
+            "int3" | "middleint" => (Base::MediumInt, "mediumint".into()),
+            "int4" => (Base::Int, "int".into()),
+            "int8" | "serial" => (Base::BigInt, "bigint".into()),
+            "float4" => (Base::Float, "float".into()),
+            "float8" => (Base::Double, "double".into()),
+            "nchar" | "national" | "character" => {
+                if lw == "national" && !(self.eat_kw("CHAR") || self.eat_kw("CHARACTER")) {
+                    self.expect_kw("VARCHAR")?;
+                    (Base::Varchar, "varchar".into())
+                } else if self.eat_kw("VARYING") || lw == "nchar" && self.eat_kw("VARCHAR") {
+                    (Base::Varchar, "varchar".into())
+                } else {
+                    (Base::Char, "char".into())
+                }
+            }
+            "nvarchar" => (Base::Varchar, "varchar".into()),
+            "long" => {
+                if self.eat_kw("VARBINARY") {
+                    (Base::MediumBlob, "mediumblob".into())
+                } else {
+                    if self.eat_kw("CHAR") || self.eat_kw("CHARACTER") {
+                        self.expect_kw("VARYING")?;
+                    } else {
+                        self.eat_kw("VARCHAR");
+                    }
+                    (Base::MediumText, "mediumtext".into())
+                }
+            }
             "tinyint" => (Base::TinyInt, lw.clone()),
             "bool" | "boolean" => (Base::TinyInt, "tinyint".into()),
             "smallint" => (Base::SmallInt, lw.clone()),
@@ -2181,6 +2280,7 @@ impl<'a> Parser<'a> {
                 (Base::Double, "double".into())
             }
             "bit" => (Base::Bit, lw.clone()),
+            "char" if self.eat_kw("VARYING") => (Base::Varchar, "varchar".into()),
             "char" => (Base::Char, lw.clone()),
             "varchar" => (Base::Varchar, lw.clone()),
             "binary" => (Base::Binary, lw.clone()),
@@ -2206,7 +2306,7 @@ impl<'a> Parser<'a> {
                 return self.err(format!("unknown type {}", word));
             }
         };
-        let mut ty = Type { base, name, args: vec![], members: vec![], unsigned: false, zerofill: false };
+        let mut ty = Type { base, name, args: vec![], members: vec![], unsigned: lw == "serial", zerofill: false };
         if self.eat_sym("(") {
             if matches!(base, Base::Enum | Base::Set) {
                 loop {
@@ -2233,7 +2333,7 @@ impl<'a> Parser<'a> {
                 ty.unsigned = true;
             } else if self.eat_kw("SIGNED") {
             } else if self.eat_kw("ZEROFILL") {
-                ty.zerofill = true;
+                (ty.zerofill, ty.unsigned) = (true, true);
             } else {
                 break;
             }
@@ -2244,7 +2344,15 @@ impl<'a> Parser<'a> {
     /// A column; the CHECKs behind it go to `checks`.
     fn column(&mut self, checks: &mut Vec<Check>) -> R<Column> {
         let name = self.ident()?;
-        let ty = self.data_type()?;
+        let first = match self.peek() {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        let mut ty = self.data_type()?;
+        // CHAR(3) BYTE is BINARY(3).
+        if matches!(ty.base, Base::Char | Base::Varchar) && self.eat_kw("BYTE") {
+            (ty.base, ty.name) = if ty.base == Base::Char { (Base::Binary, "binary".into()) } else { (Base::Varbinary, "varbinary".into()) };
+        }
         let mut c = Column {
             name,
             ty,
@@ -2258,7 +2366,14 @@ impl<'a> Parser<'a> {
             comment: None,
             inline_primary: false,
             inline_unique: false,
+            not_yet: None,
         };
+        if matches!(first.as_str(), "NCHAR" | "NVARCHAR" | "NATIONAL") {
+            c.charset = Some("utf8mb3".into());
+        }
+        if first == "SERIAL" {
+            (c.null, c.auto_increment, c.inline_unique) = (Some(false), true, true);
+        }
         let mut binary = false;
         loop {
             if self.is_kw("CHARACTER") && self.is_kw_at(1, "SET") {
@@ -2313,7 +2428,20 @@ impl<'a> Parser<'a> {
                 c.inline_unique = true;
             } else if self.eat_kw("KEY") {
                 c.inline_primary = true;
-            } else if self.eat_kw("INVISIBLE") || self.eat_kw("VISIBLE") || self.eat_kw("SERIAL") {
+            } else if self.eat_kw("INVISIBLE") {
+                c.not_yet = Some("an INVISIBLE column is not supported yet");
+            } else if self.eat_kw("VISIBLE") {
+            } else if self.eat_kw("SERIAL") {
+                // SERIAL DEFAULT VALUE
+                self.expect_kw("DEFAULT")?;
+                self.expect_kw("VALUE")?;
+                (c.null, c.auto_increment, c.inline_unique) = (Some(false), true, true);
+            } else if self.eat_kw("COLUMN_FORMAT") || self.eat_kw("STORAGE") {
+                self.ident()?; // (Of NDB: InnoDB passes it over too.)
+            } else if self.eat_kw("ASCII") {
+                c.charset = Some("latin1".into());
+            } else if self.eat_kw("UNICODE") {
+                c.charset = Some("ucs2".into());
             } else if self.eat_kw("BINARY") {
                 // CHAR(36) BINARY: the _bin collation of its character set.
                 binary = true;
@@ -2325,6 +2453,25 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             }
+        }
+        // TEXT(100), BLOB(100): the smallest type that holds so much.
+        if let (Base::Text | Base::Blob, Some(&n)) = (c.ty.base, c.ty.args.first()) {
+            let wide = match c.charset.as_deref() {
+                _ if c.ty.base == Base::Blob => 1,
+                Some(s) if s.eq_ignore_ascii_case("utf8") || s.eq_ignore_ascii_case("utf8mb3") => 3,
+                Some(s) if s.eq_ignore_ascii_case("latin1") || s.eq_ignore_ascii_case("ascii") => 1,
+                _ => 4,
+            };
+            let (i, size) = match u64::from(n) * wide {
+                0..=255 => (0, "tiny"),
+                256..=65_535 => (1, ""),
+                65_536..=16_777_215 => (2, "medium"),
+                _ => (3, "long"),
+            };
+            let blob = c.ty.base == Base::Blob;
+            c.ty.base = if blob { [Base::TinyBlob, Base::Blob, Base::MediumBlob, Base::LongBlob][i] } else { [Base::TinyText, Base::Text, Base::MediumText, Base::LongText][i] };
+            c.ty.name = format!("{}{}", size, if blob { "blob" } else { "text" });
+            c.ty.args.clear();
         }
         if binary && c.collate.is_none() {
             // (Without a character set: the table's, see describe.rs.)
@@ -2363,18 +2510,13 @@ impl<'a> Parser<'a> {
         }
         Ok(match self.bump() {
             Tok::Num(n) if n.parse::<f64>().is_ok_and(f64::is_infinite) => return self.err(&format!("Illegal double '{}' value found during parsing", n)),
-            // More digits than nadb reckons with.
-            Tok::Num(n) if n.len() > 38 && !n.starts_with("0x") && !n.starts_with("0X") && !n.contains(['e', 'E']) => match fitting(&n) {
-                Some(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
-                None => return self.err(&format!("DECIMAL value is out of range in '{}': nadb has 38 digits", n)),
-            },
             Tok::Num(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
             Tok::Str(s) if !neg => Lit::Str(s),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("TRUE") => Lit::Bool(true),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("FALSE") => Lit::Bool(false),
             // _utf8mb4'text', X'0A0B', b'0101'
-            Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && (w.starts_with('_') || w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("b")) => {
+            Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && (w.starts_with('_') || ["x", "b", "n"].iter().any(|k| w.eq_ignore_ascii_case(k))) => {
                 let s = self.string()?;
                 if w.eq_ignore_ascii_case("x") {
                     // Bytes, like 0x...: as a string, bytes that are not
@@ -2627,7 +2769,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("IN") {
             self.expect_sym("(")?;
-            if self.sel_at(0) {
+            if self.query_at(0) {
                 let sel = self.select()?;
                 self.expect_sym(")")?;
                 return self.in_subquery(l, sel, not);
@@ -2727,14 +2869,30 @@ impl<'a> Parser<'a> {
         self.binary_level(&["*", "/", "%"], &["DIV", "MOD"], Self::expr_xorbit)
     }
     fn expr_xorbit(&mut self) -> R<Expr> {
-        self.binary_level(&["^"], &[], Self::expr_unary)
+        self.binary_level(&["^"], &[], Self::expr_joined)
+    }
+    /// `||` as CONCAT() (sql_mode PIPES_AS_CONCAT: the port writes it so).
+    fn expr_joined(&mut self) -> R<Expr> {
+        let (first, mut h) = self.measured(Self::expr_unary)?;
+        let mut parts = vec![first];
+        while self.eat_sym("|\u{1}") {
+            let (e, eh) = self.measured(Self::expr_unary)?;
+            parts.push(e);
+            h = h.max(eh);
+        }
+        if parts.len() == 1 {
+            self.tall(h)?;
+            return Ok(parts.remove(0));
+        }
+        self.tall(h + 1)?;
+        Ok(Expr::Func("concat".into(), parts))
     }
     fn expr_unary(&mut self) -> R<Expr> {
         if self.eat_sym("-") {
             let e = self.prefixed(Self::expr_unary)?;
             // Fold -number into a literal so values stay values.
             if let (Expr::Lit(Lit::Num(n)), false) = (&e, crate::binfn::is_hex(&e)) {
-                return Ok(Expr::Lit(Lit::Num(format!("-{}", n))));
+                return Ok(Expr::Lit(Lit::Num(n.strip_prefix('-').map_or_else(|| format!("-{}", n), String::from))));
             }
             return Ok(Expr::Unary("-", Box::new(e)));
         }
@@ -2782,11 +2940,17 @@ impl<'a> Parser<'a> {
         // A literal is taken before cloning the token (a large string was
         // copied here just to choose a branch).
         if matches!(self.peek(), Tok::Num(_) | Tok::Str(_)) {
-            return Ok(Expr::Lit(self.literal()?));
+            let mut l = self.literal()?;
+            // ('a' 'b' is one text.)
+            while let (Lit::Str(t), Tok::Str(more)) = (&mut l, self.peek()) {
+                t.push_str(more);
+                self.bump();
+            }
+            return Ok(Expr::Lit(l));
         }
         match self.peek().clone() {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
-            Tok::Sym("(") if self.sel_at(1) => {
+            Tok::Sym("(") if self.query_at(1) => {
                 self.bump();
                 let sel = self.select()?;
                 self.expect_sym(")")?;
@@ -2794,7 +2958,7 @@ impl<'a> Parser<'a> {
                 self.rows += rows::unread(&e);
                 Ok(e)
             }
-            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2) => {
+            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.query_at(2) => {
                 self.bump();
                 self.bump();
                 let sel = self.select()?;
@@ -2834,12 +2998,27 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Expr::Star)
             }
+            // ODBC's {d '2026-01-02'}, {t ...}, {ts ...}, {fn NOW()}.
+            Tok::Sym("{") => {
+                self.bump();
+                let what = self.ident()?.to_ascii_lowercase();
+                let e = match (what.as_str(), self.peek().clone()) {
+                    ("d" | "t" | "ts", Tok::Str(t)) => {
+                        self.bump();
+                        let ty = crate::dates::literal_type(match what.as_str() { "d" => "DATE", "t" => "TIME", _ => "TIMESTAMP" }, &t).or_else(|e| self.err(&e))?;
+                        Expr::Cast { e: Box::new(Expr::Lit(Lit::Str(t))), ty }
+                    }
+                    _ => self.expr()?,
+                };
+                self.expect_sym("}")?;
+                Ok(e)
+            }
             Tok::Quoted(_) => self.column_ref(),
             Tok::Word(w) => {
                 let u = w.to_ascii_uppercase();
                 match u.as_str() {
                     "NULL" | "TRUE" | "FALSE" => return Ok(Expr::Lit(self.literal()?)),
-                    _ if (w.starts_with('_') || u == "X" || u == "B") && matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
+                    _ if (w.starts_with('_') || u == "X" || u == "B" || u == "N") && matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
                     "CASE" => return self.case_expr(),
                     "DATE" | "TIME" | "TIMESTAMP" if matches!(self.peek_at(1), Tok::Str(_)) => {
                         self.bump();
@@ -2866,6 +3045,10 @@ impl<'a> Parser<'a> {
                     {
                         self.bump();
                         return Ok(Expr::Keyword(u, None));
+                    }
+                    "UTC_DATE" | "UTC_TIME" | "CURRENT_USER" if !matches!(self.peek_at(1), Tok::Sym("(" | ".")) => {
+                        self.bump();
+                        return Ok(Expr::Func(u.to_ascii_lowercase(), Vec::new()));
                     }
                     "INTERVAL" => {
                         self.bump();
@@ -3282,23 +3465,6 @@ UNLOCK TABLES;";
         let Expr::Binary(op, _, r) = e else { panic!() };
         assert_eq!(op, "or");
         assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
-    }
-
-    #[test]
-    fn numbers_of_many_digits() {
-        let nines = "9".repeat(38);
-        for (n, want) in [
-            (format!("00000000000{}", nines), Some(format!("0{}", nines))),
-            (format!("{}9", nines), None),
-            (format!("1.{}", "1".repeat(40)), Some(format!("1.{}", "1".repeat(30)))),
-            (format!("0.{}", "9".repeat(40)), Some(format!("1.{}", "0".repeat(30)))),
-            (format!("0.{}6", "0".repeat(29)), Some(format!("0.{}6", "0".repeat(29)))),
-            (format!("1234567890.{}", "1".repeat(40)), None),
-        ] {
-            assert_eq!(super::fitting(&n), want, "{}", n);
-        }
-        assert!(crate::parse_script(&format!("SELECT {}1", nines)).unwrap_err().msg.contains("value is out of range in"));
-        assert!(crate::parse_script(&format!("SELECT {}1e0, 0x{}", nines, "ab".repeat(30))).is_ok());
     }
 
     #[test]

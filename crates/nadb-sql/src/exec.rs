@@ -191,6 +191,12 @@ pub struct Session {
     pub stamp: u64,
     /// SET group_concat_max_len; 0: the default.
     pub concat_max: u64,
+    /// SET sql_select_limit.
+    pub select_limit: Option<u64>,
+    /// SET sql_safe_updates = 1.
+    pub safe_updates: bool,
+    /// SET max_execution_time, in milliseconds; 0: none.
+    pub exec_max: u64,
     /// @@warning_count and @@error_count: of the statement before.
     pub warnings: (u64, u64),
     /// SET sql_notes = 0.
@@ -359,7 +365,7 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
                 Ok(if c.stamp { crate::zone::present(v) } else { v })
             }
         }
-        Some(Dflt::Expr(e)) => eval(&crate::query::for_values(e, &Session::default()), &|_, _| None, ctx)?.coerce(&c.kind),
+        Some(Dflt::Expr(e)) => eval(crate::query::for_values(e, &c.kind, &Session::default())?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind),
         Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
         // (An ENUM's is its first member.)
         None if !c.nullable && crate::describe::is_enum(&c.kind) => crate::adjust::implicit(c),
@@ -390,7 +396,8 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
         Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(None, &qualify(s, &ct.name), cat, rd, ctx, s, run),
         _ => run(rd, ctx),
-    }?;
+    }
+    .map_err(compared_in_write)?;
     // A table an ALTER is copying takes no write and no other DDL until it
     // ends (the server holds them back; this is the last word). Its own
     // steps are what writes there, and a restore of a backup taken
@@ -402,6 +409,15 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     out.said_id = ctx.more.last_id();
     out.warned.append(ctx.more.warned());
     Ok((batch, out))
+}
+
+/// d = 'x' is another error in a write (1292) than in a query (1525).
+fn compared_in_write(e: String) -> String {
+    let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime")];
+    match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{} at row 1", is, t))) {
+        Some(e) => e,
+        None => e,
+    }
 }
 
 fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -621,10 +637,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             let v = match row_columns(expr, &t, &vals, ctx)? {
                 Some(own) => {
-                    let e = crate::query::for_table(&crate::query::with_session(expr, s), &t);
+                    let e = crate::query::for_table(&crate::query::with_session(expr, s), &t)?;
                     eval(&e, &|_, n| t.column(n).and_then(|i| own.iter().find(|o| o.0 == i)).map(|o| o.1.clone()), ctx)?
                 }
-                None => eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?,
+                None => eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?,
             };
             vals[ci] = Some(if ins.ignore {
                 crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
@@ -677,7 +693,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             if let Some((e, _)) = &c.generated {
                 let snapshot = vals.clone();
                 let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+                vals[ci] = crate::query::generated_value(e, &t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -1019,7 +1035,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if matches!(expr, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) || c.generated.is_some() {
             continue;
         }
-        let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
+        let v = eval(crate::query::for_values(expr, &c.kind, s)?.as_ref(), &|_, _| None, ctx)?;
         vals[ci] = Some(if ins_ignore {
             crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
         } else {
@@ -1056,7 +1072,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
             let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            vals[ci] = eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
+            vals[ci] = crate::query::generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).and_then(|v| v.coerce(&c.kind)).map_err(|e| crate::value::generated_error(&c.name, e))?;
         }
     }
     for (ci, c) in t.columns.iter().enumerate() {
@@ -1354,7 +1370,7 @@ pub(crate) fn ddl_type(k: &Kind) -> String {
 }
 
 /// The type for a computed column of CREATE TABLE ... SELECT, from what it
-/// holds: whole numbers BIGINT, exact ones DECIMAL(38, its places),
+/// holds: whole numbers BIGINT, exact ones DECIMAL(65, its places),
 /// floating DOUBLE, text TEXT (LONGTEXT past 16383 characters), bytes BLOB
 /// or LONGBLOB. Wide on purpose: MySQL sizes a computed column from its
 /// expression (CONCAT(varchar(10), '!') is varchar(11)), and a column sized
@@ -1376,6 +1392,10 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
             Value::Dec(_, s) => {
                 dec = true;
                 scale = scale.max(*s);
+            }
+            Value::Big(n) => {
+                dec = true;
+                scale = scale.max(n.places());
             }
             Value::Float(_) => float = true,
             Value::Text(t) => {
@@ -1408,7 +1428,7 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
         return "double".into();
     }
     if dec {
-        return format!("decimal(38,{})", scale.min(30));
+        return format!("decimal(65,{})", scale.min(30));
     }
     if uint && !int {
         return "bigint unsigned".into();
@@ -3231,5 +3251,33 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(ask("SELECT name, (SELECT SUM(c.g) FROM d LIMIT 1) FROM c", true).unwrap(), ["a,4"]);
         assert_eq!(ask("SELECT name, COUNT(*) FROM c", true).unwrap(), ["a,3"]);
         assert_eq!(ask("SELECT (SELECT SUM(c.id) OVER () FROM d LIMIT 1) FROM c ORDER BY 1", false).unwrap().len(), 3);
+    }
+
+    /// Measured on MySQL 8.0.45: a date is written into a number as the
+    /// number it is, compared as a date, and X'41' is 65.
+    #[test]
+    fn dates_and_hex_in_writes() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE n (id INT PRIMARY KEY, d DATE, h TIME, n BIGINT, g BIGINT AS (d + 0), v VARBINARY(5), CHECK (d > '2019-1-1'))");
+        d.ok("INSERT INTO n (id, d, n) VALUES (1, '2020-01-02', DATE'2020-01-01' + 0), (2, NULL, X'41'), (3, NULL, DATE'2020-01-02' = '2020-1-2')");
+        assert_eq!(d.q("SELECT id, n, g FROM n"), "1|20200101|20200102, 2|65|NULL, 3|1|NULL");
+        for (set, want) in [
+            ("n = d + 0", "20200102|20200102"),
+            ("n = (d = '2020-1-2')", "1|20200102"),
+            ("n = IF(d = '2020-1-2', 7, 8)", "7|20200102"),
+            ("n = X'42'", "66|20200102"),
+            ("n = ABS(X'43')", "67|20200102"),
+            ("v = X'41'", "67|20200102"),
+        ] {
+            d.ok(&format!("UPDATE n SET {} WHERE id = 1", set));
+            assert_eq!(d.q("SELECT n, g FROM n WHERE id = 1"), want, "{}", set);
+        }
+        d.ok("UPDATE n a JOIN n b ON a.id = b.id SET a.n = b.d + 1 WHERE a.id = 1");
+        assert_eq!(d.q("SELECT n, v FROM n WHERE id = 1"), "20200103|A");
+        d.ok("INSERT INTO n (id, d) VALUES (1, '2020-01-05') ON DUPLICATE KEY UPDATE n = VALUES(d) + 0");
+        assert_eq!(d.q("SELECT n, g FROM n WHERE id = 1"), "20200105|20200102");
+        assert!(d.err("INSERT INTO n (id, d) VALUES (4, '2018-05-05')").contains("violated"));
+        assert_eq!(d.err("UPDATE n SET n = 2 WHERE d = 'x'"), "Incorrect date value: 'x' at row 1");
+        assert_eq!(d.q("SELECT id FROM n WHERE d = 'x'"), "ERR Incorrect DATE value: 'x'");
     }
 }

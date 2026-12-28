@@ -75,14 +75,14 @@ by counting what the reference application's code uses.
 | ✅ M3.5 | Schema: `TRUNCATE` (the counter restarts at 1, as MySQL, whatever `AUTO_INCREMENT=`; 1701 for a foreign-key parent), `RENAME TABLE` (several pairs, all or none; foreign keys follow, also across databases) and `ALTER TABLE ... RENAME`, `DROP DATABASE` / `SCHEMA` (a database with no tables drops nothing and is no error, as databases exist by their tables), `ALTER [COLUMN] ... SET DEFAULT` / `DROP DEFAULT` (definition only, no rows rewritten; 1067 for a value the column cannot hold). Limit: TRUNCATE, DROP TABLE and DROP DATABASE delete key by key in one write, so a table of more than about 3 M keys is refused at the 63 MiB entry limit; a range delete in the log is the fix |
 | ⬜ M3.7 | Done: `INSERT INTO t VALUES ()` / `() VALUES ()` (and 1364 for a required column left out), the `BINARY x` operator, CREATE TABLE refusing a DEFAULT the column cannot hold (1067), the index MySQL adds for a foreign key none serves (named after the constraint, else the column; replaced by a fitting index added later; DROP INDEX refused with 1553; tables made before it keep none until a key is added). An `ALTER` of a table too big for one entry is copied in chunks (rows and about 1 MiB) into a new id, checked against the foreign keys both ways, and swapped in by its last entry; meanwhile the table takes no write and no other DDL (1205), reads see the old table, and a failure leaves the old table as it was; the copy goes on after its client has gone or the Peacekeeper changes (nadb-sql `alter::step`). The server runs those steps beside other writes and holds the table's writes back as a lock wait; checked with the Peacekeeper killed during each of three ALTERs. To do: a computed text column of a recursive WITH query has the width of its first members when they are constants, CASTs and text functions over them (CONCAT, CONCAT_WS, REPEAT, LPAD, LEFT, UPPER, COALESCE...), and longer rows are refused (1406) as in MySQL; one built from a table's column has none yet; REGEXP possessive quantifiers (`a++`) are refused, not run |
 | ✅ M3.6 | `EXPLAIN` (MySQL's 12 columns, made by the code that runs the statement; unknown numbers are NULL; no `FORMAT=JSON`/`TREE`, `ANALYZE`, `FOR CONNECTION`), `SHOW TABLE STATUS`, `SHOW [FULL] PROCESSLIST` and `information_schema.PROCESSLIST` (each node's own connections): doc 10 |
-| ✅ M3.8 | No silent yes: what is accepted is done, or refused. Done: `CHECK` constraints (enforced on every write, also behind a column, `ALTER ... CHECK`, 3819; doc 10); `READ ONLY` transactions (1792); `sql_mode` (honoured or refused); `time_zone` (offsets); `CREATE TEMPORARY TABLE` is refused; numbers of more than 38 digits are refused; `SQL_CALC_FOUND_ROWS`; row counts of REPLACE and DROP TABLE; one type for the values of `COALESCE`, `IF`, `CASE` and for a `UNION` column (by its members, not its rows); `ROUND`'s digits; a `DATE` next to mixed values and in number lists; JSON as a condition; `JSON_VALUE` that does not fit; `PI()`; `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` in every expression |
+| ✅ M3.8 | No silent yes: what is accepted is done, or refused. Done: `CHECK` constraints (enforced on every write, also behind a column, `ALTER ... CHECK`, 3819; doc 10); `READ ONLY` transactions (1792); `sql_mode` (honoured or refused); `time_zone` (offsets); `CREATE TEMPORARY TABLE` is refused; numbers of more than 38 digits were refused (now M5.6); `SQL_CALC_FOUND_ROWS`; row counts of REPLACE and DROP TABLE; one type for the values of `COALESCE`, `IF`, `CASE` and for a `UNION` column (by its members, not its rows); `ROUND`'s digits; a `DATE` next to mixed values and in number lists; JSON as a condition; `JSON_VALUE` that does not fit; `PI()`; `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` in every expression |
 
 **M4. Prove it**
 
 | Id | What |
 |---|---|
 | ✅ M4.1 | `node compat/compare.js NADB MYSQL`: random and fixed comparisons (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, grouping, writes, row locks), about a minute and a half; differences are new, open (26 causes today, see doc 10) or accepted |
-| ✅ M4.2 | `compat/check.js` also measures 181 features next to MySQL: 154 the same, 3 different, 23 refused, 1 that the reference cannot be asked (doc 10) |
+| ✅ M4.2 | `compat/check.js` also measures 767 features next to MySQL: 620 the same, 10 different, 117 refused, 3 never, 17 that are not or cannot be asked (doc 10) |
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
 
@@ -90,11 +90,11 @@ by counting what the reference application's code uses.
 
 | When | What |
 |---|---|
-| Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`; decimals of 39 to 65 digits (an `AVG` of a few divisions already reaches them) |
+| Now | ✅ warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, decimals of 39 to 65 digits |
 | When a real database needs it, in the order the checker finds | Triggers; stored procedures and functions; events; following a running MySQL (S3); partitions; full-text search; `JSON_TABLE`; `EXPLAIN FORMAT=JSON` and `ANALYZE` |
 | Never | Spatial types, XA (transactions over several databases), standing in as a MySQL replication source |
 
-`compat/check.js` on 181 features: 154 the same, 3 different, 23 refused.
+`compat/check.js` on 767 features: 620 the same, 10 different, 117 refused.
 What is missing is here or under Known gaps in docs/10; the list itself grows with what it misses (M5.9).
 
 | Id | What |
@@ -104,13 +104,13 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ⬜ M5.3 | Done: temporary tables, tables without a primary key (rows keyed by a hidden id of the statement's time, seed and row number: written order kept; no listing shows it; ALTER keeps it, makes it when a key goes, drops it when one comes; INSERT into such a table takes the serial path), `BIT`, `CREATE TABLE t LIKE u` / `(LIKE u)` (columns, keys and checks as MySQL: checks renamed t_chk_n, no foreign keys, no rows, no counter), ALTER's `ALGORITHM=` / `LOCK=` / `FORCE` (checked, then nadb's own way), table options (ENGINE, COMMENT, ROW_FORMAT, AUTO_INCREMENT moving the counter, a new default CHARSET / COLLATE that leaves the columns there are as they were), `CONVERT TO CHARACTER SET` (every text column, TEXT grown where characters widen). keys on expressions (`KEY ((LOWER(v)))`, also by CREATE INDEX / ALTER: a hidden generated column of the expression that a WHERE naming the expression reads; MySQL's 3756 / 3758 / 3762 / 3837 refusals; the expression shown as written, not in MySQL's form); character sets that hold what they say (1366 for what ascii, latin1 and utf8mb3 cannot hold, CONVERT TO binary to byte types, 3780 for a foreign key's columns that do not go together); views are written through. To do: multi-valued (`CAST(... AS ... ARRAY)`) keys, indexes over the members of a JSON array, `PARTITION BY` |
 | ⬜ M5.4 | Triggers, stored procedures, stored functions, events |
 | ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |
-| ⬜ M5.6 | ✅ Named time zones: `nadb zones`, or `mysql_tzinfo_to_sql`, once for the cluster (doc 10); decimals of 39 to 65 digits |
+| ✅ M5.6 | Named time zones: `nadb zones`, or `mysql_tzinfo_to_sql`, once for the cluster (doc 10). Decimals of 39 to 65 digits; shorter ones are stored as before (upgrade every node before wider ones are written) |
 | ✅ M5.7 | ✅ A subquery without outer columns runs once and is looked up (`IN`, `ANY`/`ALL`, rows), one correlated by equality reads its table once when many rows ask, aggregates too (100,000 rows: 0.4 to 0.7 s); ✅ a statement whose client is gone, or past 120 s, stops. ✅ `SKIP LOCKED`, `KILL [QUERY]` on the node asked (not of a running `ALTER`), `SHOW WARNINGS` / `ERRORS` and their count in the packets, `group_concat_max_len`; ✅ isolation levels that have their effect |
 | ✅ | `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` with columns of the SELECT, and subqueries there and in `VALUES`; `INSERT` / `UPDATE` / `DELETE IGNORE`: rows skipped and values adjusted with MySQL's warnings; 1062, 1451 and 1452 in MySQL's words, of the unique key it meets first |
 | ✅ | `CHAR(n)` drops trailing spaces (writes, keys, comparisons, ALTER); rows stored before are logged once, `CHECK TABLE` warns of them, `ALTER TABLE t FORCE` mends them. `ENUM ''` is 1265; one- and two-digit years in `YEAR` |
 | ⬜ | `database.table.column` in every statement |
 | ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); `SHOW COLLATION`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
-| ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
+| ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL 8.0, or a reason why not (`check.js --coverage`): 767, of which 620 the same, 10 different, 117 refused; `nadb check` is right about every refused one |
 
 **M6. Can my database move?**
 
@@ -144,7 +144,7 @@ is refused with a clear error, never answered wrongly.
 | 🔨 R1 | Power loss (`kill -9` keeps the page cache, so it proves nothing here). Done: power cuts and disk errors on recorded real files, for the log, the store, snapshots, three nodes and real servers. To do: cut the power of a virtual machine | 00 |
 | ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). Open: a table larger than the answer budget (256 MiB at most) must be dumped by mysqldump in pieces | 11 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
-| ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
+| ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
@@ -195,7 +195,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
 | ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
 | ⬜ P6 | Transaction reads on several threads |
-| ✅ P5 | `GROUP BY` with only `MIN`/`MAX` of the next index column: a seek per group (08) |
+| ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a twelfth of it, more with large rows) reads the table; a subquery tied to the outer row by a key asks that key; a joined table met by many rows is held in memory, packed when it is large; rows found by an index are looked up in key order, many at a time, on several threads (08) |
 
 ## Later, not planned
 

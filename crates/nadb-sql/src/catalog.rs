@@ -234,6 +234,9 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     if let Some(c) = ct.columns.iter().find(|c| c.ty.base == crate::ast::Base::Set && c.ty.members.len() > 64) {
         return Err(format!("Too many strings for column {} and SET", c.name));
     }
+    if let Some(why) = ct.columns.iter().find_map(|c| c.not_yet) {
+        return Err(why.into());
+    }
     let own = ct.columns.iter().flat_map(|c| c.generated.as_ref().map(|g| &g.0).into_iter().chain(match &c.default {
         Some(ast::Default::Expr(e)) => Some(e),
         _ => None,
@@ -490,6 +493,12 @@ pub trait Reader {
     fn get_many(&self, _keys: &[&[u8]], _most: usize) -> Option<Vec<Option<Vec<u8>>>> {
         None
     }
+    /// `get` of many keys in rising order, for a reader that records nothing
+    /// and holds no writes of its own (else None). A None inside: not read,
+    /// the values before it hold too much; ask for that one by `get`.
+    fn get_sorted(&self, _keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        None
+    }
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
     /// The last `limit` keys in [start, end), last first. Readers over a
@@ -546,6 +555,13 @@ pub trait Reader {
     /// false, having done nothing, if this reader or range is not for that.
     fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
         false
+    }
+    /// About how many bytes the entries in [start, end) take where they lie,
+    /// without reading them:
+    /// coarse, to be compared with another such number. None: not known, or
+    /// this reader records what is read (then few rows matter most).
+    fn about(&self, _start: &[u8], _end: &[u8]) -> Option<u64> {
+        None
     }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes

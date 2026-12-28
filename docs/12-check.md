@@ -29,7 +29,7 @@ Leave out `--no-data` when you can: rows that nadb would refuse are found too.
 |---|---|
 | Must change | nadb refused it. File, line, the reason and, where there is one, what to do instead |
 | Needs one of those | it names a table or routine that must change |
-| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, a setting nadb ignores, a write to a table whose trigger does not run |
+| Runs, but not as in MySQL | accepted, and part of it has no effect: `LOCK TABLES`, `ENGINE=MEMORY`, `FLOAT(7,3)`, a setting nadb ignores, a write to a table whose trigger does not run |
 | Not known | not tried, or refused for a reason MySQL would have too (a table that is in no file, `?` without its value, accounts). Never counted as good |
 | Ran | it was not refused. That is all it means |
 
@@ -46,6 +46,12 @@ but something runs differently or is not known, so the report must be read.
 A query log's `Prepare` without an `Execute` is "not known", as is a `?`.
 A trigger counts for the writes that would set it off: an upsert for those of
 UPDATE too, `REPLACE` for those of DELETE, each in the table's own database.
+
+What nadb does not have, with its name and what to do instead, is one table:
+`crates/nadb/src/refusal.rs`. The MySQL port answers from it too ("X is not
+supported yet by nadb. ...", 1235). Whether the check is right about each of
+them is tested by `compat/checker.js`, with a file that uses every feature of
+MySQL that `compat/features.js` lists.
 
 A table that is refused for a FULLTEXT or SPATIAL key, a spatial column or
 `PARTITION BY` is made without that on the node of the check, and the report

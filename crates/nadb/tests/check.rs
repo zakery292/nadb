@@ -58,6 +58,11 @@ fn a_missing_rule_blocks_and_its_equivalent_clears_it() {
     let (code, said) = check(&dir, &[("two.sql", two), ("asks.sql", asks)], &["two.sql", "--queries", "asks.sql"]);
     assert!(code == 1 && said.contains("Runs, but not as in MySQL (1)") && said.contains("asks.sql:2  INSERT") && said.contains("2 INSERT"), "{}", said);
 
+    // A time limit in the file does not end what comes after it.
+    let limit = "SET SESSION max_execution_time = 1;\nSELECT COUNT(*) FROM t WHERE SLEEP(0.05) = 0;\n";
+    let (code, said) = check(&dir, &[("t.sql", t), ("limit.sql", limit)], &["t.sql", "--queries", "limit.sql"]);
+    assert!(code == 0 && !said.contains("limit.sql:"), "{}", said);
+
     // Accepted without effect is no all-clear (P251).
     let (code, said) = check(&dir, &[("l.sql", "CREATE TABLE l (id INT PRIMARY KEY, n INT);\nLOCK TABLES l WRITE;\nUPDATE l SET n=n+1 WHERE id=1;\nUNLOCK TABLES;\n")], &["l.sql"]);
     assert!(code == 3 && said.contains("1 statement does not do what MySQL does"), "{}", said);

@@ -1000,3 +1000,52 @@ fn what_is_said_of_hidden_rows() {
     d.apply(&crate::exec::Batch { changes: [(entry, None)].into() });
     assert_eq!((&check(&s)[..], &check(&d.s)[..]), ("Corrupt", "index 'kv' lacks the entries of 1 rows; Corrupt"));
 }
+
+/// Tables large enough for joins held in memory, look-ups in the order of
+/// the keys, and subqueries kept between rows: as over the allowed rows.
+/// Three accounts ask in turn on one thread, so nothing of one statement
+/// (a constant worked out once, a table held) may be there in the next.
+#[test]
+fn large_joins_and_kept_parts_hold_allowed_rows_only() {
+    let mut d = db();
+    let owner = |i: usize| ["ann", "bob", "cy"][i % 7 % 3];
+    for (t, of) in [("t", None), ("t_ann", Some("ann")), ("t_bob", Some("bob"))] {
+        d.ok(&format!("CREATE TABLE {} (id INT PRIMARY KEY, owner VARCHAR(20), k INT, n INT, v VARCHAR(80), KEY kk (k), KEY kn (n))", t));
+        let rows: Vec<String> = (0..1500).filter(|i| of.is_none_or(|o| o == owner(*i))).map(|i| format!("({}, '{}', {}, {}, 'text {}')", i, owner(i), i % 50, i * 7919 % 1500, "x".repeat(i % 60))).collect();
+        d.ok(&format!("INSERT INTO {} VALUES {}", t, rows.join(",")));
+    }
+    d.ok("CREATE TABLE o (k INT PRIMARY KEY, w INT)");
+    d.ok(&format!("INSERT INTO o VALUES {}", (0..60).map(|k| format!("({}, {})", k, k % 9)).collect::<Vec<_>>().join(",")));
+    protect(&d, "t", false);
+    policy(&d, "t", ("own", Cmd::All, false, "", "owner = session('user_id')", ""));
+    let ask = [
+        "SELECT COUNT(*), SUM(a.n), SUM(LENGTH(b.v)) FROM {t} a JOIN {t} b ON b.k = a.k",
+        "SELECT COUNT(*), SUM(b.id), MIN(b.v) FROM o JOIN {t} b ON b.n = o.k + o.w",
+        "SELECT o.k, COUNT(b.id), MAX(b.v) FROM o LEFT JOIN {t} b ON b.k = o.k GROUP BY o.k ORDER BY o.k",
+        "SELECT COUNT(*) FROM {t} a JOIN {t} b ON b.v = a.v AND b.id <> a.id",
+        "SELECT id, v FROM {t} t FORCE INDEX (kn) WHERE n BETWEEN 100 AND 1300 ORDER BY n",
+        "SELECT o.k, (SELECT COUNT(*) FROM {t} t WHERE t.k = o.k), (SELECT MAX(v) FROM {t} t WHERE t.k = o.k) FROM o ORDER BY o.k",
+        "SELECT COUNT(*) FROM o WHERE EXISTS (SELECT 1 FROM {t} t WHERE t.n = o.k)",
+        "SELECT COUNT(*) FROM o WHERE k NOT IN (SELECT n FROM {t} t)",
+        "SELECT a.id, (SELECT SUM(b.n) FROM {t} b WHERE b.k = a.k AND b.n > a.n) FROM {t} a WHERE a.id < 200 ORDER BY a.id",
+        "SELECT COUNT(*) FROM o JOIN (SELECT k, COUNT(*) c FROM {t} t GROUP BY k) q ON q.k = o.k WHERE q.c > 3",
+    ];
+    // (Read of nobody's rows, and the same of each row of the statement.)
+    let whose = "SELECT DISTINCT CONCAT(CURRENT_USER(), '/', CURRENT_ROLE(), '/', IFNULL(session('user_id'), '-')) FROM o WHERE w < 100 AND CONCAT(session('user_id'), '') <=> CONCAT(session('user_id'), '')";
+    for par in [false, true] {
+        d.par = par;
+        let us = [(who(&d, "u", None, &[("user_id", "ann")]), "t_ann", "u@%/NONE/ann"), (who(&d, "v", None, &[("user_id", "bob")]), "t_bob", "v@%/NONE/bob"), (who(&d, "boss", None, &[]), "t", "boss@%/NONE/-")];
+        for _ in 0..2 {
+            for q in ask {
+                for (s, own, _) in &us {
+                    let (got, want) = (d.ask(&q.replace("{t}", "t"), s), d.q(&q.replace("{t}", own)));
+                    assert!(!got.is_empty() && !got.starts_with("ERR"), "{}: {}", q, got);
+                    assert!(got == want, "{} ({}, par {})\n{:.300}\n{:.300}", q, own, par, got, want);
+                }
+            }
+            for (s, _, name) in &us {
+                assert_eq!(d.ask(whose, s), *name);
+            }
+        }
+    }
+}

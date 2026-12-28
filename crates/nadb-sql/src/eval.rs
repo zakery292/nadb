@@ -5,9 +5,10 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::ast::{Expr, Lit};
+use crate::big::Num;
 use crate::parser::rows;
 use crate::query::members::{Answer, From};
-use crate::value::{Kind, fold, fold_cmp, parse_number, TextMode, Value};
+use crate::value::{Kind, fold, fold_cmp, parse_number, small, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
@@ -241,7 +242,9 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
 
 impl Ctx {
     pub fn new(unix_micros: u64, seed: u64) -> Ctx {
-        Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() }
+        let mut c = Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() };
+        c.more.serial = crate::funcs::next_serial();
+        c
     }
     /// A new row's hidden id (a table without a primary key): the
     /// statement's time, a random part drawn once for the statement, the
@@ -284,6 +287,7 @@ impl Ctx {
         }
         match &self.div0 {
             Some(f) => f.store(what, std::sync::atomic::Ordering::Relaxed),
+            None if what == 1 && self.more.quiet_division => {}
             None if what == 1 => self.more.warn(1365, "Division by 0"),
             None => self.more.warn(3020, "Invalid argument for logarithm"),
         }
@@ -367,7 +371,7 @@ fn exact(v: &Value) -> Option<(i128, u8)> {
 }
 
 pub(crate) fn is_numeric(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_))
+    matches!(v, Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_))
 }
 
 /// SQL comparison; text compares folded (most the reference application text is case-insensitive).
@@ -392,6 +396,9 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
             return Some(x.cmp(&y));
         }
     }
+    if let (Some(x), Some(y)) = (Num::of(a), Num::of(b)) {
+        return Some(x.compare(&y));
+    }
     if is_numeric(a) || is_numeric(b) {
         return as_float(a)?.partial_cmp(&as_float(b)?);
     }
@@ -414,18 +421,11 @@ fn divides(op: &str, a: &Value, b: &Value) -> bool {
     matches!(op, "/" | "%" | "div" | "mod") && !a.is_null() && !b.is_null()
 }
 
-pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
-    arith_as(op, a, b, &|| false)
-}
-
 fn range(kind: &str, op: &str, a: &Value, b: &Value) -> String {
     format!("{} value is out of range in '({} {} {})'", kind, a.to_text().unwrap_or_default(), op, b.to_text().unwrap_or_default())
 }
 
-/// `rounded`: does either side hold digits beyond its type's (a quotient)?
-/// Those may go where 38 digits do not hold them; any others are an error,
-/// never a wrong number (review of 5dd197f).
-fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<Value, String> {
+pub fn arith(op: &str, a: Value, b: Value) -> Result<Value, String> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
@@ -453,7 +453,12 @@ fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<
         };
     }
     if let (Some(x), Some(y)) = (exact(&a), exact(&b)) {
-        return exact_arith(op, x, y, rounded).ok_or_else(|| range(if op == "div" { "BIGINT" } else { "DECIMAL" }, op, &a, &b));
+        if let Some(v) = exact_arith(op, x, y) {
+            return Ok(v);
+        }
+    }
+    if let (Some(x), Some(y)) = (Num::of(&a), Num::of(&b)) {
+        return big_arith(op, &x, &y).ok_or_else(|| range(if op == "div" { "BIGINT" } else { "DECIMAL" }, op, &a, &b));
     }
     let (x, y) = (as_float(&a).ok_or("not a number")?, as_float(&b).ok_or("not a number")?);
     if matches!(op, "/" | "div" | "%" | "mod") && y == 0.0 {
@@ -467,7 +472,7 @@ fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<
         "div" => {
             // (By the digits they show, as MySQL: 0.7e0 DIV 0.1 is 7.)
             let shown = |f: f64| parse_number(&f.to_string()).and_then(|v| exact(&v));
-            if let Some(v) = shown(x).zip(shown(y)).and_then(|(x, y)| exact_arith(op, x, y, rounded)) {
+            if let Some(v) = shown(x).zip(shown(y)).and_then(|(x, y)| exact_arith(op, x, y)) {
                 return Ok(v);
             }
             let r = (x / y).trunc();
@@ -485,34 +490,16 @@ fn arith_as(op: &str, a: Value, b: Value, rounded: &dyn Fn() -> bool) -> Result<
     Ok(Value::Float(r))
 }
 
-/// Arithmetic on integers and decimals; None where 38 digits do not hold
-/// the result.
-fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8), rounded: &dyn Fn() -> bool) -> Option<Value> {
+/// Arithmetic on integers and decimals; None where an i128 does not hold
+/// the result with all the digits MySQL has (`big_arith`).
+fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8)) -> Option<Value> {
     let up = |v: i128, by: u8| 10i128.checked_pow(u32::from(by)).and_then(|m| v.checked_mul(m));
     if matches!(op, "/" | "div" | "%" | "mod") && y == 0 {
         return Some(Value::Null);
     }
-    let s = xs.max(ys);
     match op {
-        "*" => {
-            let (mut x, mut xs, mut y, mut ys) = (x, xs, y, ys);
-            let mut least = None;
-            loop {
-                if let Some(v) = x.checked_mul(y) {
-                    return Some(Value::Dec(v, xs + ys));
-                }
-                // No decimal shows more than 30 digits after the point.
-                let least = *least.get_or_insert_with(|| (xs + ys).min(if rounded() { 10 } else { 30 }));
-                if xs + ys <= least {
-                    return None;
-                }
-                if xs >= ys {
-                    (x, xs) = (crate::value::rescale(x, xs, xs - 1), xs - 1);
-                } else {
-                    (y, ys) = (crate::value::rescale(y, ys, ys - 1), ys - 1);
-                }
-            }
-        }
+        "*" if xs + ys <= 36 => Some(Value::Dec(x.checked_mul(y).and_then(small)?, xs + ys)),
+        "*" => None,
         // MySQL divides in groups of nine digits and keeps them all: 1/3 is
         // 0.333333333 to go on with ((1/3)*3 = 1.0000) and shows as 0.3333.
         "/" => {
@@ -520,47 +507,47 @@ fn exact_arith(op: &str, (x, xs): (i128, u8), (y, ys): (i128, u8), rounded: &dyn
             let more = 4u8.saturating_sub(words(xs) - xs + words(ys) - ys);
             let s = words(words(xs) + words(ys) + more);
             // x/10^xs / (y/10^ys) at scale s
-            let by = s + ys - xs.min(s + ys);
-            if let Some(n) = up(x, by) {
-                return Some(Value::Dec(n / y, s));
-            }
-            // Digit by digit, as many as fit.
-            let (mut q, mut r, mut got) = (x / y, x % y, i32::from(xs) - i32::from(ys));
-            while got < i32::from(s) {
-                let Some(r10) = r.checked_mul(10) else { break };
-                let Some(next) = q.checked_mul(10).and_then(|q| q.checked_add(r10 / y)) else { break };
-                (q, r, got) = (next, r10 % y, got + 1);
-            }
-            (got >= i32::from(xs) + 4).then_some(Value::Dec(q, got as u8))
+            if s > 36 { None } else { Some(Value::Dec(up(x, s + ys - xs)? / y, s)) }
         }
         _ => {
-            let at = |s: u8| {
-                let to = |v: i128, from: u8| if s >= from { up(v, s - from) } else { Some(crate::value::rescale(v, from, s)) };
-                let (x, y) = (to(x, xs)?, to(y, ys)?);
-                Some(match op {
-                    "+" => Value::Dec(x.checked_add(y)?, s),
-                    "-" => Value::Dec(x.checked_sub(y)?, s),
-                    "div" => Value::Int(i64::try_from(x / y).ok()?),
-                    "%" | "mod" => Value::Dec(x % y, s),
-                    _ => return None,
-                })
-            };
-            at(s).or_else(|| if matches!(op, "+" | "-") && s > 10 && rounded() { (10..s).rev().find_map(at) } else { None })
+            let s = xs.max(ys);
+            if s > 36 {
+                return None;
+            }
+            let (x, y) = (up(x, s - xs)?, up(y, s - ys)?);
+            Some(match op {
+                "+" => Value::Dec(x.checked_add(y).and_then(small)?, s),
+                "-" => Value::Dec(x.checked_sub(y).and_then(small)?, s),
+                "div" => Value::Int(i64::try_from(x / y).ok()?),
+                "%" | "mod" => Value::Dec(x % y, s),
+                _ => return None,
+            })
         }
     }
 }
 
-/// Does the expression hold a quotient (more digits than its type shows)?
-fn has_quotient(e: &Expr) -> bool {
-    match e {
-        Expr::Binary(o, a, b) => o == "/" || has_quotient(a) || has_quotient(b),
-        Expr::Unary(_, a) => has_quotient(a),
-        // (An aggregate worked out before: it may be an AVG.)
-        Expr::Col(q, _) => q.as_deref() == Some("\u{1}agg"),
-        Expr::Func(_, a) => a.iter().any(has_quotient),
-        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).any(has_quotient),
-        _ => false,
+/// The same with MySQL's 81 digits; None where those do not hold it.
+fn big_arith(op: &str, x: &Num, y: &Num) -> Option<Value> {
+    if matches!(op, "/" | "div" | "%" | "mod") && y.is_zero() {
+        return Some(Value::Null);
     }
+    Some(match op {
+        "+" => x.plus(y)?.value(),
+        "-" => x.plus(&y.minus())?.value(),
+        "*" => x.times(y)?.value(),
+        "/" => x.over(y)?.value(),
+        "div" => Value::Int(i64::try_from(x.over(y)?.round(0, true)?.to_i128()).ok()?),
+        "%" | "mod" => x.rest(y)?.value(),
+        _ => return None,
+    })
+}
+
+/// ROUND and TRUNCATE of a large decimal.
+fn rounded_big(n: &Num, places: i32, cut: bool) -> Result<Value, String> {
+    if places >= i32::from(n.places()) {
+        return Ok(Value::Big(Box::new(*n)));
+    }
+    n.round(places, cut).map(Num::value).ok_or_else(|| format!("DECIMAL value is out of range in '{}({}, {})'", if cut { "truncate" } else { "round" }, n.text(), places))
 }
 
 pub(crate) fn like(text: &str, pat: &str, exact: bool) -> bool {
@@ -653,7 +640,104 @@ fn run_sub(sel: &crate::ast::Select, row: &dyn Fn(Option<&str>, &str) -> Option<
     unsafe { (*p)(sel, row, exists, ctx) }
 }
 
+/// What a thread remembers of the expressions it worked out (`eval`):
+/// slot by the node's address, of one statement (`Extra::serial`).
+struct Seen {
+    at: usize,
+    serial: u64,
+    /// None: seen once. Some(None): not steady. Some(Some): its value.
+    steady: Option<Option<Box<(Expr, Value)>>>,
+}
+
+const SEEN_SLOTS: usize = 512;
+
+thread_local! {
+    static SEEN: std::cell::RefCell<Vec<Seen>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `e` of `row`. A part that reads no row and is the same all through the
+/// statement (query::is_steady) is worked out once a thread, the second
+/// time it is met: in a select list, CASE, UPDATE SET, a join's ON, a
+/// filter for each row. Not where working it out fails, warns or divides
+/// by 0: then each row says it, as before (MySQL warns for each row of a
+/// select list too).
+#[inline]
 pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let col = |x: &Expr| matches!(x, Expr::Col(..));
+    // (What surely reads the row, or is a value already, is not looked up.)
+    let plain = match e {
+        Expr::Lit(_) | Expr::Col(..) | Expr::Star | Expr::Subquery(_) | Expr::Exists(_) => true,
+        Expr::Binary(_, a, b) => col(a) || col(b),
+        Expr::Unary(_, a) | Expr::Cast { e: a, .. } | Expr::Json { e: a, .. } | Expr::Is { e: a, .. } => col(a),
+        Expr::In { e: a, .. } | Expr::Between { e: a, .. } | Expr::Like { e: a, .. } => col(a),
+        Expr::Func(_, args) => args.first().is_some_and(col),
+        _ => false,
+    };
+    if plain || ctx.more.serial == 0 {
+        return eval_here(e, row, ctx);
+    }
+    eval_seen(e, row, ctx)
+}
+
+#[inline(never)]
+fn eval_seen(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let serial = ctx.more.serial;
+    let at = e as *const Expr as usize;
+    let slot = (at >> 4) % SEEN_SLOTS;
+    // 0: new here, 1: seen once, 2: not steady, 3: steady (and the value).
+    let (state, value) = SEEN.with_borrow_mut(|seen| {
+        if seen.is_empty() {
+            seen.extend((0..SEEN_SLOTS).map(|_| Seen { at: 0, serial: 0, steady: None }));
+        }
+        let s = &mut seen[slot];
+        if s.at != at || s.serial != serial {
+            *s = Seen { at, serial, steady: None };
+            return (0, None);
+        }
+        match &s.steady {
+            None => (1, None),
+            Some(None) => (2, None),
+            // (The same address, and the same expression: not another one
+            // made where a dropped one was.)
+            Some(Some(b)) if b.0 == *e => (3, Some(b.1.clone())),
+            Some(Some(_)) => {
+                *s = Seen { at, serial, steady: None };
+                (0, None)
+            }
+        }
+    });
+    match state {
+        3 => return Ok(value.expect("kept")),
+        0 | 2 => return eval_here(e, row, ctx),
+        _ => {}
+    }
+    if !crate::query::is_steady(e) {
+        SEEN.with_borrow_mut(|seen| seen[slot].steady = Some(None));
+        return eval_here(e, row, ctx);
+    }
+    let before = ctx.more.warned();
+    let divided = ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed));
+    let v = eval_here(e, row, ctx);
+    let said = ctx.more.warned();
+    let clean = said.n == 0 && v.is_ok() && ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed)) == divided;
+    ctx.more.put_warned(before);
+    for w in said.list {
+        ctx.more.warn_at(w.level, w.code, w.text);
+    }
+    let keep = match (&v, clean) {
+        (Ok(v), true) => Some(Box::new((e.clone(), v.clone()))),
+        _ => None,
+    };
+    SEEN.with_borrow_mut(|seen| {
+        let s = &mut seen[slot];
+        if s.at == at && s.serial == serial {
+            s.steady = Some(keep);
+        }
+    });
+    v
+}
+
+fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     if let (true, Expr::Func(f, a)) = (crate::zone::named(), e) {
         // (Of a column it is the moment that counts, not what the clock says.)
@@ -816,7 +900,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                     for t in [&x, &y].into_iter().filter_map(|v| crate::warn::not_a_number(v, false)) {
                         ctx.more.warn(1292, format!("Truncated incorrect {} value: '{}'", if op == "div" { "DECIMAL" } else { "DOUBLE" }, t));
                     }
-                    let r = arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?;
+                    let r = arith(op, x, y)?;
                     ctx.divided(divides && r.is_null());
                     r
                 }
@@ -947,7 +1031,11 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             for i in 0..crate::funcs::bits(&n).unwrap_or(0) {
                 // (May it go on?)
                 if i % 64 == 0 {
-                    pause(std::time::Duration::ZERO)?;
+                    // (Out of time it says 0, as MySQL: the next read ends it.)
+                    match pause(std::time::Duration::ZERO) {
+                        Err(e) if e.ends_with("maximum statement execution time exceeded") => break,
+                        r => r?,
+                    }
                 }
                 ev(e, ctx)?;
             }
@@ -1049,7 +1137,7 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
     Some(match head.split_whitespace().next().unwrap_or("") {
         "signed" | "int" | "integer" => Kind::Int { bits: 64, unsigned: false },
         "unsigned" => Kind::Int { bits: 64, unsigned: true },
-        "decimal" | "dec" => Kind::Dec { precision: arg(0).unwrap_or(10).clamp(1, 38), scale: arg(1).unwrap_or(0).min(30), unsigned: false },
+        "decimal" | "dec" => Kind::Dec { precision: arg(0).filter(|p| *p > 0).unwrap_or(10).min(65), scale: arg(1).unwrap_or(0).min(30), unsigned: false },
         "double" | "real" => Kind::Float { single: false, unsigned: false },
         "float" => Kind::Float { single: true, unsigned: false },
         "date" => Kind::Date,
@@ -1060,6 +1148,14 @@ pub fn cast_kind(ty: &str) -> Option<Kind> {
         "binary" => Kind::Bytes { max: None, fixed: false },
         _ => return None,
     })
+}
+
+/// A text as the double it starts with: '12ab' is 12.
+fn number_in(v: Value) -> Value {
+    match v {
+        Value::Text(_) | Value::Bytes(_) => Value::Float(leading_number(&v.to_text().unwrap_or_default()).as_f64().unwrap_or(0.0)),
+        v => v,
+    }
 }
 
 /// The number a text starts with ("12.5kg" is 12.5, "x" is 0).
@@ -1095,6 +1191,10 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
         Value::Json(t) => crate::jsonfn::as_number(&t),
         v => v,
     };
+    if ty.starts_with("dec") {
+        let args: Vec<u64> = ty.split(['(', ',', ')']).skip(1).filter_map(|n| n.trim().parse().ok()).collect();
+        crate::alter::decimal_args(&args, "")?;
+    }
     let Some(kind) = cast_kind(ty) else {
         let t = match v {
             Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
@@ -1142,7 +1242,7 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
             match v.coerce(&kind) {
                 Ok(v) => v,
                 // Too large: the largest there is.
-                Err(_) => Value::Dec((10i128.pow(u32::from(precision)) - 1) * if low { -1 } else { 1 }, scale),
+                Err(_) => crate::value::largest(precision, scale, low),
             }
         }
         Kind::Float { .. } => {
@@ -1177,14 +1277,6 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
     })
 }
 
-/// With more digits after the point, if 38 hold them.
-fn widen(v: i128, from: u8, to: u8) -> Value {
-    match 10i128.checked_pow(u32::from(to - from)).and_then(|m| v.checked_mul(m)) {
-        Some(v) => Value::Dec(v, to),
-        None => Value::Dec(v, from),
-    }
-}
-
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
         return r;
@@ -1206,7 +1298,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             let mixed = a.iter().any(is_numeric) && !a.iter().all(is_numeric);
             let a: Vec<Value> = if mixed { a.iter().map(|v| Value::Text(v.to_text().unwrap_or_default())).collect() } else { a };
             // Numbers all take the widest type among them.
-            let scale = a.iter().map(|v| if let Value::Dec(_, s) = v { *s } else { 0 }).max().unwrap_or(0);
+            let scale = a.iter().map(|v| match v { Value::Dec(_, s) => *s, Value::Big(n) => n.places(), _ => 0 }).max().unwrap_or(0);
             let float = a.iter().any(|v| matches!(v, Value::Float(_)));
             let mut it = a.into_iter();
             let mut best = it.next().unwrap();
@@ -1218,10 +1310,8 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
                 }
             }
             match best {
-                Value::Int(_) | Value::UInt(_) | Value::Dec(..) if float => Value::Float(best.as_f64().unwrap_or(0.0)),
-                Value::Int(i) if scale > 0 => widen(i as i128, 0, scale),
-                Value::UInt(i) if scale > 0 => widen(i as i128, 0, scale),
-                Value::Dec(d, s) if s < scale => widen(d, s, scale),
+                Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) if float => Value::Float(best.as_f64().unwrap_or(0.0)),
+                v if scale > 0 => crate::value::with_places(&v, scale).unwrap_or(v),
                 v => v,
             }
         }
@@ -1279,6 +1369,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Bytes(b) => Value::Text(b.iter().map(|x| format!("{:02X}", x)).collect()),
             Value::Int(i) => Value::Text(format!("{:X}", i)),
             Value::UInt(u) => Value::Text(format!("{:X}", u)),
+            v @ (Value::Dec(..) | Value::Big(_) | Value::Float(_)) => Value::Text(format!("{:X}", v.as_i128().unwrap_or(0).clamp(i64::MIN.into(), i64::MAX.into()) as i64)),
             v => Value::Text(v.to_text().unwrap_or_default().bytes().map(|x| format!("{:02X}", x)).collect()),
         },
         "unhex" => match arg(0).to_text() {
@@ -1287,17 +1378,35 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         "char_length" | "character_length" => arg(0).to_text().map(|t| Value::Int(t.chars().count() as i64)).unwrap_or(Value::Null),
         "abs" => match arg(0) {
-            Value::Int(i) => Value::Int(i.abs()),
+            Value::Int(i) => Value::Int(i.checked_abs().ok_or_else(|| format!("BIGINT value is out of range in 'abs({})'", i))?),
+            v @ (Value::UInt(_) | Value::Null) => v,
             Value::Dec(d, s) => Value::Dec(d.abs(), s),
-            Value::Null => Value::Null,
-            v => Value::Float(v.as_f64().unwrap_or(0.0).abs()),
+            Value::Big(n) => Value::Big(Box::new(n.abs())),
+            v => Value::Float(as_float(&v).unwrap_or(0.0).abs()),
         },
-        "floor" => arg(0).as_f64().map(|f| Value::Int(f.floor() as i64)).unwrap_or(Value::Null),
-        "ceil" | "ceiling" => arg(0).as_f64().map(|f| Value::Int(f.ceil() as i64)).unwrap_or(Value::Null),
+        // (Of an exact number a whole one, of any other a double.)
+        "floor" | "ceil" | "ceiling" => match number_in(arg(0)) {
+            v @ (Value::Null | Value::Int(_) | Value::UInt(_)) => v,
+            v @ (Value::Dec(..) | Value::Big(_)) => {
+                let n = Num::of(&v).ok_or("not a number")?;
+                let whole = n.round(0, true).ok_or("not a number")?;
+                let up = name != "floor";
+                let off = if whole.compare(&n).is_eq() || n.negative() == up { None } else { Num::scaled(if up { 1 } else { -1 }, 0) };
+                let v = off.map_or(Some(whole), |o| whole.plus(&o)).ok_or_else(|| format!("DECIMAL value is out of range in '{}({})'", name, n.text()))?.value();
+                match v {
+                    Value::Dec(v, _) if i64::try_from(v).is_ok() => Value::Int(v as i64),
+                    v => v,
+                }
+            }
+            v => v.as_f64().map_or(Value::Null, |f| Value::Float(if name == "floor" { f.floor() } else { f.ceil() })),
+        },
         "round" => {
-            let d = arg(1).as_i128().unwrap_or(0).clamp(-38, 30) as i32;
+            let d = arg(1).as_i128().unwrap_or(0).clamp(-81, 30) as i32;
             if a.len() > 1 && arg(1).is_null() {
                 return Ok(Value::Null);
+            }
+            if let Value::Big(n) = arg(0) {
+                return rounded_big(&n, d, false);
             }
             match (exact(&arg(0)), arg(0)) {
                 (Some((v, s)), was) => {
@@ -1310,7 +1419,10 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
                     } else if s as i32 - d > 38 {
                         0
                     } else {
-                        crate::value::rescale(v, (s as i32 - d) as u8, 0).checked_mul(10i128.pow(-d as u32)).unwrap_or(0)
+                        match crate::value::rescale(v, (s as i32 - d) as u8, 0).checked_mul(10i128.pow(-d as u32)).and_then(small) {
+                            Some(v) => v,
+                            None => return Num::scaled(v, s).map_or(Ok(Value::Null), |n| rounded_big(&n, d, false)),
+                        }
                     };
                     match (whole, i64::try_from(v)) {
                         (true, Ok(i)) => Value::Int(i),
@@ -1338,9 +1450,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
         SCALE => match (arg(0), arg(1).as_i128()) {
-            (Value::Dec(v, s), Some(d)) if s as i128 > d => Value::Dec(crate::value::rescale(v, s, d as u8), d as u8),
-            (Value::Dec(v, s), Some(d)) => widen(v, s, d as u8),
-            (Value::Int(v), Some(d)) => widen(v as i128, 0, d as u8),
+            (v @ (Value::Dec(..) | Value::Big(_) | Value::Int(_)), Some(d)) => crate::value::with_places(&v, d as u8).unwrap_or(v),
             (v, _) => v,
         },
         "uuid" => Value::Text(ctx.uuid()),
@@ -1382,16 +1492,17 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             _ => Value::Null,
         },
         "format" => {
+            let mut way = ('.', Some(','), false);
             if a.len() > 2 {
-                match arg(2).to_text() {
-                    Some(l) if l.eq_ignore_ascii_case("en_US") => {}
-                    None => {}
-                    Some(l) => return Err(format!("FORMAT with locale '{}' is not supported yet (only en_US)", l)),
+                let name = arg(2).to_text();
+                match name.as_deref().and_then(crate::names::locale) {
+                    Some(l) => way = l,
+                    None => ctx.more.warn(1649, format!("Unknown locale: '{}'", name.as_deref().unwrap_or("NULL"))),
                 }
             }
             match (arg(0), arg(1).as_i128()) {
                 (Value::Null, _) | (_, None) => Value::Null,
-                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8)),
+                (x, Some(d)) => Value::Text(format_number(&x, d.clamp(0, 30) as u8, way)),
             }
         }
         "md5" => raw(&arg(0)).map(|b| Value::Text(crate::hashfn::hex(&crate::hashfn::md5(&b)))).unwrap_or(Value::Null),
@@ -1424,6 +1535,26 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured on MySQL 8.0.45.
+    #[test]
+    fn numbers_spelled_in_other_ways() {
+        let d = crate::testkit::Db::new();
+        for (sql, want) in [
+            ("SELECT HEX(1.5), HEX(2.5), HEX(-1.5), HEX(1.4), HEX(1e0), HEX(2.5e0), HEX('1.5'), HEX(-1)", "2|3|FFFFFFFFFFFFFFFE|1|1|2|312E35|FFFFFFFFFFFFFFFF"),
+            ("SELECT FORMAT(1234567.891, 2, 'de_DE'), FORMAT(1234567.891, 2, 'fr_FR'), FORMAT(1234567.891, 2, 'de_CH'), FORMAT(1234567.891, 2, 'en_IN'), FORMAT(1234567.891, 2, 'xx')", "1.234.567,89|1234567,89|1'234'567.89|12,34,567.89|1,234,567.89"),
+            ("SELECT EXTRACT(DAY_MINUTE FROM '2019-07-02 01:02:03'), EXTRACT(DAY_HOUR FROM CAST('2019-07-02 01:02:03' AS DATETIME)), EXTRACT(HOUR_MINUTE FROM '-50:30:00'), EXTRACT(DAY_SECOND FROM CAST('100:01:02' AS TIME))", "20102|1|-5030|1000102"),
+            ("SELECT FLOOR(1.5), CEIL(-1.5), FLOOR(1.5e0), CEIL('1.5x'), FLOOR(X'41'), FLOOR(12345678901234567890.5), CEIL(9223372036854775807.5), FLOOR(NULL), CEIL(-0.5), FLOOR(-0.5)", "1|-1|1|2|65|12345678901234567890|9223372036854775808|NULL|0|-1"),
+            ("SELECT X'41'+0, 0x41*2, 5-0x01, X'05'%3, -X'05'", "65|130|4|2|-5"),
+            ("SELECT JSON_SEARCH('{\"a\":\"x\",\"b\":{\"a\":\"x\",\"c\":[\"x\",{\"a\":\"x\"}]}}', 'all', 'x', NULL, '$**.c', '$**.a')", "[\"$.b.c[0]\", \"$.b.c[1].a\", \"$.a\", \"$.b.a\"]"),
+            ("SELECT JSON_CONTAINS('[1,2]', '[[1,2]]'), JSON_CONTAINS('[[1,2],3]', '[[1]]'), JSON_CONTAINS('[1,[2,[3]]]', '[[3]]'), JSON_CONTAINS('[]', '[[]]'), JSON_CONTAINS('[1]', '[]'), JSON_CONTAINS('[[1],[2]]', '[1,2]')", "0|1|1|0|1|1"),
+            ("SELECT CAST(DATE'2020-01-02' AS SIGNED), CAST(TIME'01:02:03.6' AS SIGNED), CAST(TIMESTAMP'2020-01-02 03:04:05.5' AS UNSIGNED), CAST(DATE'2020-01-02' AS DECIMAL(10,1))", "20200102|10204|20200102030406|20200102.0"),
+            ("SELECT ABS(18446744073709551615), ABS(X'41'), ABS('-3x')", "18446744073709551615|65|3"),
+            ("SELECT ABS(-9223372036854775808)", "ERR BIGINT value is out of range in 'abs(-9223372036854775808)'"),
+        ] {
+            assert_eq!(d.q(sql), want, "{}", sql);
+        }
+    }
 
     #[test]
     fn like_as_a_plain_search_finds_it() {
@@ -1697,10 +1828,14 @@ fn math_func(name: &str, a: &[Value], ctx: &mut Ctx) -> Result<Value, String> {
         "log" => positive(f(0)).map(|x| Value::Float(x.ln())).unwrap_or(Value::Null),
         "sign" => match exact(&arg(0)) {
             Some((v, _)) => Value::Int(v.signum() as i64),
+            None if matches!(arg(0), Value::Big(_)) => Value::Int(if arg(0).as_f64() < Some(0.0) { -1 } else { 1 }),
             None => Value::Int(f(0).map(|x| if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }).unwrap_or(0)),
         },
         "truncate" => {
-            let d = arg(1).as_i128().unwrap_or(0).clamp(-38, 30) as i32;
+            let d = arg(1).as_i128().unwrap_or(0).clamp(-81, 30) as i32;
+            if let Value::Big(n) = arg(0) {
+                return rounded_big(&n, d, true);
+            }
             match (exact(&arg(0)), arg(0)) {
                 (Some((v, s)), was) => {
                     let whole = matches!(was, Value::Int(_) | Value::UInt(_));
@@ -1709,7 +1844,7 @@ fn math_func(name: &str, a: &[Value], ctx: &mut Ctx) -> Result<Value, String> {
                             return Ok(was);
                         }
                         // Toward zero: integer division drops the digits.
-                        Value::Dec(v / 10i128.pow((s as i32 - d) as u32), d as u8)
+                        Value::Dec(10i128.checked_pow((s as i32 - d) as u32).map_or(0, |p| v / p), d as u8)
                     } else {
                         let drop = s as i32 - d;
                         let t = if drop > 38 { 0 } else { v / 10i128.pow(drop as u32) * 10i128.pow((-d) as u32) };
@@ -1759,8 +1894,8 @@ fn substring_index(t: &str, d: &str, n: i128) -> String {
 }
 
 /// FORMAT(x, d): rounded to d places (half away from zero, as ROUND for
-/// exact numbers), thousands separated by commas.
-fn format_number(x: &Value, d: u8) -> String {
+/// exact numbers), its digits in groups as the locale has them.
+fn format_number(x: &Value, d: u8, (point, between, indian): (char, Option<char>, bool)) -> String {
     let fixed = match exact(x) {
         Some((v, s)) => {
             // More places than the number has: digits appended as text (in
@@ -1776,19 +1911,27 @@ fn format_number(x: &Value, d: u8) -> String {
             let dot = if d as usize + pad > 0 { "." } else { "" };
             format!("{}{}{}{}{}", if neg { "-" } else { "" }, int, dot, frac, "0".repeat(pad))
         }
-        None => format!("{:.*}", d as usize, as_float(x).unwrap_or(0.0)),
+        None => match crate::value::with_places(x, d) {
+            Some(v) => {
+                let t = v.to_text().unwrap_or_default();
+                let has = t.split_once('.').map_or(0, |(_, f)| f.len());
+                format!("{}{}{}", t, if has == 0 && d > 0 { "." } else { "" }, "0".repeat(d as usize - has))
+            }
+            None => format!("{:.*}", d as usize, as_float(x).unwrap_or(0.0)),
+        },
     };
     let (sign, rest) = fixed.strip_prefix('-').map(|r| ("-", r)).unwrap_or(("", fixed.as_str()));
     let (int, frac) = rest.split_once('.').map(|(i, f)| (i, Some(f))).unwrap_or((rest, None));
     let mut grouped = String::new();
     for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            grouped.push(',');
+        let left = int.len() - i;
+        if i > 0 && (left == 3 || if indian { left > 3 && left % 2 == 1 } else { left % 3 == 0 }) {
+            grouped.extend(between);
         }
         grouped.push(c);
     }
     match frac {
-        Some(f) => format!("{}{}.{}", sign, grouped, f),
+        Some(f) => format!("{}{}{}{}", sign, grouped, point, f),
         None => format!("{}{}", sign, grouped),
     }
 }

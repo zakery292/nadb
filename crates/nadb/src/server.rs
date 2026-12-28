@@ -1050,13 +1050,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut ctx = Ctx::new(wall, random_seed());
                 let back = ev_tx.clone();
                 let asked = Instant::now();
+                // max_execution_time: a SELECT's reads end then.
+                let due = opts.due.filter(|_| matches!(stmt, Stmt::Select(_))).map(|d| asked + d);
+                ctx.more.due = due;
                 // SLEEP and BENCHMARK: as long as the client waits.
                 let stop = opts.stop.clone();
+                let end = due.map_or(asked + SQL_WAIT, |d| d.min(asked + SQL_WAIT));
                 ctx.more.pause = Some(std::sync::Arc::new(move |d: Duration| {
+                    if Instant::now() >= end {
+                        return Err(nadb_store::cpu::TIMED_OUT.into());
+                    }
                     if d.is_zero() {
                         nadb_store::cpu::rows(64);
                     } else {
-                        let until = Instant::now() + d.min(SQL_WAIT.saturating_sub(asked.elapsed()));
+                        let until = Instant::now() + d.min(end.saturating_duration_since(Instant::now()));
                         nadb_store::cpu::blocking(|| {
                             while !stop.load(Ordering::Relaxed) && Instant::now() < until {
                                 std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
@@ -1066,7 +1073,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     if stop.load(Ordering::Relaxed) {
                         return Err(nadb_store::cpu::STOPPED.into());
                     }
-                    if asked.elapsed() < SQL_WAIT { Ok(()) } else { Err("Query execution was interrupted, maximum statement execution time exceeded".into()) }
+                    if Instant::now() < end { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
                 let line = if short { &queries.1 } else { &queries.0 };
                 let _ = line.send(Box::new(move || {
@@ -1078,6 +1085,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         // A long query runs on CPU shared with the others.
                         let _cpu = nadb_store::cpu::Share::join();
                         let _stop = nadb_store::cpu::stop_by(Some(opts.stop.clone()));
+                        let _due = nadb_store::cpu::due_by(due);
                         ctx.more.stop = Some(opts.stop.clone());
                         let t0 = Instant::now();
                         let at = view.at;
@@ -1112,10 +1120,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
-                            Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
+                            Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session),
+                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
+                                // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                    r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
+                                }
+                                r
+                            }),
                             _ => unreachable!(),
                         }))
                         .unwrap_or_else(|p| Err(panic_detail(p)));
@@ -2709,6 +2723,8 @@ impl Asker {
                     tx.nofk = true;
                 } else if t == "open" {
                     tx.open = true;
+                } else if let Some(ms) = t.strip_prefix("due:").and_then(|v| v.parse().ok()) {
+                    tx.due = Some(Duration::from_millis(ms));
                 } else {
                     let who = tx.who.get_or_insert_default();
                     match t.split_once(':') {
@@ -2722,6 +2738,8 @@ impl Asker {
                         Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
                         Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
                         Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
+                        Some(("sl", v)) => who.select_limit = v.parse().ok(),
+                        Some(("mx", v)) => who.exec_max = v.parse().unwrap_or(0),
                         Some(("wc", v)) => {
                             let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
                             if let [all, errors, notes, kept] = n[..] {
@@ -2737,6 +2755,7 @@ impl Asker {
                             *(match w { "user" => &mut who.user, "host" => &mut who.host, _ => &mut who.from }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
+                        _ if t == "safe" => who.safe_updates = true,
                         _ => who.manual_commit |= t == "manual",
                     }
                 }
@@ -3175,6 +3194,12 @@ impl Reader for ViewReader {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         self.0.parallel(start, end, work)
     }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        Some(self.0.get_sorted(keys, 16 * nadb_sql::catalog::PAGE_BYTES))
+    }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        Some(self.0.about(start, end))
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -3520,7 +3545,7 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
 fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &exec::Session, at: u64) -> Result<(Batch, exec::Outcome, Option<String>), String> {
     let t0 = Instant::now();
     match st {
-        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more)))),
+        Stmt::Select(sel) => nadb_sql::query::select_limited(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more)))),
         _ => exec::execute(st, text, cat, rd, ctx, s).map(|(b, o)| (b, o, None)),
     }
 }
@@ -3579,6 +3604,8 @@ pub(crate) struct SqlOpts {
     long: bool,
     /// It looked for its rows on a thread this often, and they changed.
     tries: u8,
+    /// A SELECT of the client's: how long it may run (max_execution_time).
+    due: Option<Duration>,
 }
 
 /// The catalogs of connections with temporary tables: each beside the one
@@ -3913,6 +3940,9 @@ impl Drop for Slot {
 pub(crate) fn panic_detail(p: Box<dyn std::any::Any + Send>) -> String {
     if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::STOPPED) {
         return nadb_store::cpu::STOPPED.into();
+    }
+    if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::TIMED_OUT) {
+        return nadb_store::cpu::TIMED_OUT.into();
     }
     let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
     format!("internal error while running the statement ({}); nothing was changed", m)
@@ -4392,6 +4422,14 @@ impl Reader for TxReader<'_> {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         // (Staged writes and the record of reads are one thread's.)
         self.batch.is_empty() && self.log.is_none() && self.base.parallel(start, end, work)
+    }
+
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        if self.batch.is_empty() && self.log.is_none() && !keys.iter().any(|k| is_counter(k)) { self.base.get_sorted(keys) } else { None }
+    }
+
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        if self.batch.is_empty() && self.log.is_none() { self.base.about(start, end) } else { None }
     }
 
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {

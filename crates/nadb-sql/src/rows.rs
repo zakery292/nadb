@@ -144,6 +144,10 @@ impl Parser<'_> {
             }
         }
         if n.unwrap_or(1) == 1 {
+            // (x IN ((SELECT ...)) is a subquery's IN too.)
+            if let [q] = list.as_slice() {
+                no_limit(q)?;
+            }
             return Ok(Expr::In { e: Box::new(l), list, not });
         }
         if list.len() > 1 {
@@ -176,6 +180,7 @@ impl Parser<'_> {
             return operand(n);
         }
         if n == 1 {
+            no_limit(&sel)?;
             return Ok(Expr::In { e: Box::new(l), list: vec![sel], not });
         }
         self.rows += unread(&sel);
@@ -197,7 +202,7 @@ impl Parser<'_> {
         if !(all || self.is_kw("ANY") || self.is_kw("SOME")) || !matches!(self.peek_at(1), Tok::Sym("(")) {
             return Ok(None);
         }
-        if op == "<=>" || !self.sel_at(2) {
+        if op == "<=>" || !self.query_at(2) {
             return self.err("ANY, SOME and ALL take a subquery, after =, <>, <, <=, > or >=");
         }
         self.bump();

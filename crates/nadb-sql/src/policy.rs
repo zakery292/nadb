@@ -974,6 +974,33 @@ impl Reader for Guarded<'_> {
         }
         Some(v)
     }
+    fn get_many(&self, keys: &[&[u8]], most: usize) -> Option<Vec<Option<Vec<u8>>>> {
+        // (Of a table under policies: one by one, by `get`.)
+        if keys.iter().any(|k| self.of(k).is_some()) { None } else { self.rd.get_many(keys, most) }
+    }
+    fn get_sorted(&self, keys: &[&[u8]]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        let Some(g) = keys.first().and_then(|k| self.of(k)) else {
+            return if keys.iter().any(|k| self.of(k).is_some()) { None } else { self.rd.get_sorted(keys) };
+        };
+        // Rows of one table: their order is the same under its real id.
+        let g = g?;
+        let id = g.table.id.to_be_bytes();
+        if !keys.iter().all(|k| k.starts_with(&id) && is_row(k)) {
+            return None;
+        }
+        let real: Vec<Vec<u8>> = keys.iter().map(|k| g.real(k)).collect();
+        let mut found = self.rd.get_sorted(&real.iter().map(|k| &k[..]).collect::<Vec<_>>())?;
+        for v in found.iter_mut().flatten() {
+            if v.as_ref().is_some_and(|v| !g.passes(v)) {
+                *v = None;
+            }
+        }
+        Some(found)
+    }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        // (Of a table under policies it would tell of rows not to be seen.)
+        if self.of(start).is_some() { None } else { self.rd.about(start, end) }
+    }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         match self.of(start) {
             None => self.rd.scan(start, end, limit),
