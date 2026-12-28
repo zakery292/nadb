@@ -177,6 +177,9 @@ pub enum Input {
     /// Time has passed; the node checks its timers.
     Tick,
     Receive { from: NodeId, msg: Message },
+    /// The link from `peer` to us ended, or a new one began: what its
+    /// answers proved of the peer's version is forgotten (doc nadb/read-lease).
+    LinkReset { peer: NodeId },
     Write { req: RequestId, payload: Vec<u8>, level: Durability },
     /// The driver finished the flush requested by `Output::Flush { seq }`.
     FlushDone { seq: u64 },

@@ -41,7 +41,10 @@ use crate::wal::{self, Wal};
 pub(crate) enum Ev {
     /// `at`: when the listener read it off the wire (to measure how long
     /// it waits for the loop).
-    Peer { from: NodeId, msg: Message, at: Instant },
+    Peer { from: NodeId, msg: Message, at: Instant, link: u64 },
+    /// A link from a peer began (`up`) or ended: what came over another
+    /// one is dropped, and the core forgets what the link proved.
+    Link { from: NodeId, link: u64, up: bool },
     /// A peer's message waits, and the loop slept.
     Wake,
     /// `who`: an account, whose rights count (the HTTP API).
@@ -186,8 +189,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
-    let start = Instant::now();
-    let now = || start.elapsed().as_micros() as u64;
+    // The core's clock goes on while the machine is suspended (BOOTTIME):
+    // a lease must be over when it wakes (doc nadb/read-lease, e).
+    let start = boot_us();
+    let now = || boot_us().saturating_sub(start);
     let seed = random_seed();
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
@@ -384,6 +389,12 @@ pub fn serve(opts: ServeOpts) -> ! {
     let counting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut catalog: Option<Catalog> = None;
     let mut install: Option<Install> = None;
+    // A round to a majority for reads without a lease: when it began.
+    let mut read_round: Option<(u64, u64, u64)> = None;
+    // The link each peer's messages come over now (Ev::Link).
+    let mut links_now: BTreeMap<NodeId, u64> = BTreeMap::new();
+    // The term in which reads without proof were last logged.
+    let mut unproven_said = 0;
     // Core inputs held back while a snapshot install has the core paused.
     let mut held: std::collections::VecDeque<Ev> = std::collections::VecDeque::new();
     let mut released: std::collections::VecDeque<Ev> = std::collections::VecDeque::new();
@@ -452,6 +463,21 @@ pub fn serve(opts: ServeOpts) -> ! {
     let stop = crate::check::on_stop();
     loop {
         if stop.load(Ordering::Relaxed) {
+            // A Peacekeeper gives up its lease (every read checks it in this
+            // loop, which reads no more) and frees the voters at once, so a
+            // clean stop does not make them wait out their promise. The
+            // senders repeat no heartbeat from here on: one that passed its
+            // check is written before the Release (same thread, same queue),
+            // and a voter takes no promise from a released term anyway.
+            keep.leader_term.store(0, Ordering::Relaxed);
+            for out in node.resign(now()) {
+                if let Output::Send { to, msg: msg @ Message::Release { .. } } = out {
+                    if let (Some(tx), true) = (peers.get(&to), keep.proven_new.get(&to).is_some_and(|n| n.load(Ordering::Acquire))) {
+                        let _ = tx.try_send((Instant::now(), encode_message(&msg), 0));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
             // Everything this node said is with the disk thread by now, and
             // from here on it says nothing more.
             if install.is_none() && node.may_stop_clean() {
@@ -515,7 +541,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         };
         // While an install has the core paused, its inputs wait.
         let ev = match ev {
-            Some(ev @ (Ev::Peer { .. } | Ev::Flushed { .. })) if paused => {
+            Some(ev @ (Ev::Peer { .. } | Ev::Link { .. } | Ev::Flushed { .. })) if paused => {
                 held.push_back(ev);
                 None
             }
@@ -528,6 +554,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         what = match &ev {
             Some(Ev::Wake) => "idle",
             Some(Ev::Peer { .. }) => "peer message",
+            Some(Ev::Link { .. }) => "peer link",
             Some(Ev::Flushed { .. }) => "flush done",
             Some(Ev::Store(_)) => "store job done",
             Some(Ev::Sql { .. }) => "sql received",
@@ -543,7 +570,19 @@ pub fn serve(opts: ServeOpts) -> ! {
             None => what,
         };
         match ev {
-            Some(Ev::Peer { from, msg, at }) => {
+            Some(Ev::Link { from, link, up }) => {
+                if up || links_now.get(&from) == Some(&link) {
+                    if up {
+                        links_now.insert(from, link);
+                    } else {
+                        links_now.remove(&from);
+                    }
+                    outs = node.step(now(), Input::LinkReset { peer: from });
+                }
+            }
+            // A late message of a link that is no longer the peer's: as lost.
+            Some(Ev::Peer { from, link, .. }) if links_now.get(&from) != Some(&link) => {}
+            Some(Ev::Peer { from, msg, at, .. }) => {
                 heard.insert(from, Instant::now());
                 crate::room::heard(from);
                 let waited = at.elapsed();
@@ -692,6 +731,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 if is_small(&stmt) {
                                     small_at = Some(Instant::now());
                                 }
+                                let mut tx = tx;
+                                tx.came = now();
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
                             }
                         }
@@ -1016,6 +1057,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if is_small(&stmt) {
                             small_at = Some(Instant::now());
                         }
+                        let mut tx = tx;
+                        tx.came = now();
                         sql_queue.push_back((db, text, stmt, prep, reply, tx))
                     }
                     Ok(other) => released.push_back(other),
@@ -1037,13 +1080,65 @@ pub fn serve(opts: ServeOpts) -> ! {
             // view while the loop goes on: past the writes that wait, seeing
             // all that anyone was told of, but not past an earlier statement
             // of their own connection.
+            // Proof of leadership for reads (doc nadb/read-lease): a round to
+            // a majority confirms the reads that came before it began; one
+            // without an answer is begun again each heartbeat, and a read
+            // that waits too long is given up, never answered from here.
+            // A change of role or term ends every round and confirmation.
+            let leading = (node.role() == Role::Leader).then(|| node.term());
+            if read_round.is_some_and(|(_, term, _)| Some(term) != leading) {
+                read_round = None;
+            }
+            for q in sql_queue.iter_mut() {
+                if q.5.confirmed.is_some_and(|(term, _)| Some(term) != leading) {
+                    q.5.confirmed = None;
+                }
+            }
+            if let Some((began, term, _)) = read_round {
+                if node.confirmed(began) {
+                    // (Any commit known now is committed: reading at least it
+                    // is reading all that was confirmed before the round.)
+                    let c = node.commit_index();
+                    for q in sql_queue.iter_mut().filter(|q| is_read(&q.2) && q.5.turn.is_some_and(|t| t <= began)) {
+                        q.5.confirmed = Some((term, c));
+                    }
+                    read_round = None;
+                }
+            }
+            let limit = read_round_limit(opts.election_ms);
+            let mut i = 0;
+            while i < sql_queue.len() {
+                let q = &sql_queue[i];
+                if is_read(&q.2) && q.5.confirmed.is_none() && now().saturating_sub(q.5.came) > limit {
+                    let (_, _, _, _, reply, _) = sql_queue.remove(i).unwrap();
+                    READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
+                    let _ = reply.send(format!("{{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no majority confirmed this node as Peacekeeper within {} ms: the read was not answered\"}}", limit / 1000));
+                } else {
+                    i += 1;
+                }
+            }
             while applied {
+                let proof = node.read_proof(now());
+                let unproven = |o: &SqlOpts| o.confirmed.is_none() && proof == nadb_core::ReadProof::Round;
                 let mut before: HashSet<u64> = sql_running.iter().chain(&searching).map(|r| r.opts.conn).collect();
-                let next = sql_queue.iter().position(|q| {
-                    let go = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
+                let t = now();
+                let mut waits = false;
+                let next = sql_queue.iter_mut().position(|q| {
+                    let turn = is_read(&q.2) && !before.contains(&q.5.conn) && !overlay.of(q.5.conn);
                     before.insert(q.5.conn);
-                    go
+                    if turn && unproven(&q.5) {
+                        q.5.turn.get_or_insert(t);
+                        waits = true;
+                    }
+                    turn && !unproven(&q.5)
                 });
+                if waits && node.role() == Role::Leader {
+                    if read_round.is_none_or(|(b, _, _)| t >= b + opts.election_ms * 1000 / 5) {
+                        read_round = Some((t, node.term(), 0));
+                        READS_ROUND.fetch_add(1, Ordering::Relaxed);
+                        outs.extend(node.round(t));
+                    }
+                }
                 let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
                 if opts.last {
@@ -1079,6 +1174,27 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                     continue;
                 };
+                // The proof that counts, after the view: a loop that stood
+                // still between the two would have taken an old one.
+                let still = opts.confirmed.is_some_and(|(term, c)| node.role() == Role::Leader && node.term() == term && store.applied() >= c);
+                if !still {
+                    opts.confirmed = None;
+                    match node.read_proof(now()) {
+                        nadb_core::ReadProof::Lease { .. } => {}
+                        nadb_core::ReadProof::AsBefore => {
+                            READS_UNPROVEN.fetch_add(1, Ordering::Relaxed);
+                            if unproven_said != node.term() {
+                                unproven_said = node.term();
+                                eprintln!("nadb: reads without proof of leadership in term {}: voters of a version before the read lease (an upgrade); they are as safe as before it, no more", node.term());
+                            }
+                        }
+                        nadb_core::ReadProof::Round => {
+                            drop(view);
+                            sql_queue.insert(i, (db, _text, stmt, _prep, reply, opts));
+                            break;
+                        }
+                    }
+                }
                 // (Published above: shared, not a copy per read.)
                 let (gen, now_cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
                     (g, c) => (*g, c.clone().unwrap_or_default()),
@@ -2538,20 +2654,27 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
         if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
             return;
         }
-        // What this link proves of the peer's version ends with it.
-        struct Unproven<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+        // What this link proves of the peer's version ends with it, here
+        // and in the core (Ev::Link, after its last message).
+        static LINKS: AtomicU64 = AtomicU64::new(1);
+        let link = LINKS.fetch_add(1, Ordering::Relaxed);
+        struct Unproven<'a>(Option<&'a std::sync::atomic::AtomicBool>, SyncSender<Ev>, NodeId, u64);
         impl Drop for Unproven<'_> {
             fn drop(&mut self) {
                 if let Some(n) = self.0 {
                     n.store(false, Ordering::Release);
                 }
+                let _ = self.1.send(Ev::Link { from: self.2, link: self.3, up: false });
             }
         }
         let new = keep.proven_new.get(&from);
         if let Some(n) = new {
             n.store(false, Ordering::Release);
         }
-        let _unproven = Unproven(new);
+        if ev.send(Ev::Link { from, link, up: true }).is_err() {
+            return;
+        }
+        let _unproven = Unproven(new, ev.clone(), from, link);
         loop {
             let frame = match read_frame(&mut r) {
                 Ok(f) => f,
@@ -2584,7 +2707,7 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
                     if let Some(at) = keep.heard.get(&from) {
                         at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
                     }
-                    if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
+                    if ev.send(Ev::Peer { from, msg, at: Instant::now(), link }).is_err() {
                         return;
                     }
                     if keep.asleep.swap(false, Ordering::SeqCst) {
@@ -3564,6 +3687,37 @@ fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bo
 /// A look at a statement on the loop's own thread (which plan, which
 /// thread): if it fails, `or`, the careful answer. The statement then runs
 /// where a failure costs it alone, never the node (P315).
+/// CLOCK_BOOTTIME in µs: monotonic, and counting while suspended.
+fn boot_us() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        s: i64,
+        ns: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec { s: 0, ns: 0 };
+    // (7: CLOCK_BOOTTIME.)
+    if unsafe { clock_gettime(7, &mut ts) } != 0 {
+        die("CLOCK_BOOTTIME cannot be read");
+    }
+    ts.s as u64 * 1_000_000 + ts.ns as u64 / 1_000
+}
+
+/// Reads answered without proof of leadership, because so many voters are
+/// of a version before the read lease that none can exist (an upgrade).
+pub static READS_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+/// Reads that waited for a round to a majority, and those of them that
+/// were given up (no majority within READ_ROUND_LIMIT).
+pub static READS_ROUND: AtomicU64 = AtomicU64::new(0);
+pub static READS_ROUND_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// How long a read waits for a majority to confirm this node as Peacekeeper.
+fn read_round_limit(election_ms: u64) -> u64 {
+    (election_ms * 10).max(3_000) * 1_000
+}
+
 fn looked(or: bool, f: impl FnOnce() -> bool) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(or)
 }
@@ -3781,6 +3935,17 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 /// in) and `nofk` (SET FOREIGN_KEY_CHECKS = 0 on that connection).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
+    /// When it came (the core's clock), and whether a round to a majority
+    /// begun after that confirmed this node as Peacekeeper (a read without
+    /// a lease, doc nadb/read-lease h).
+    came: u64,
+    /// When its turn came (nothing of its connection before it) and it
+    /// waited for proof: only a round begun after that confirms it.
+    turn: Option<u64>,
+    /// (term, commit) of the round that confirmed it: it may read any state
+    /// applied up to that commit or later, while this node is still the
+    /// Peacekeeper of that term.
+    confirmed: Option<(u64, u64)>,
     tx: Option<u64>,
     /// `tx` begins here, if it has not yet.
     begin: Option<Isolation>,

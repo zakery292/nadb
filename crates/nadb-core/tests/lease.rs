@@ -132,4 +132,35 @@ fn resign_frees_the_voters_and_a_late_release_does_nothing() {
     assert!(!pre(&mut v, ET + 4_000));
     drive(&mut v, ET + 5_000, Input::Receive { from: 0, msg: Message::Release { term: 1 } });
     assert!(pre(&mut v, ET + 6_000), "freed by its Peacekeeper's Release");
+    // A heartbeat of that term repeated after the Release makes no new promise.
+    drive(&mut v, ET + 7_000, Input::Receive { from: 0, msg: hb(1) });
+    assert!(pre(&mut v, ET + 8_000), "a released term binds no more");
+}
+
+#[test]
+fn what_a_link_proved_goes_with_it() {
+    let (mut n, t) = leader();
+    answer(&mut n, t + 1_000, 1, false, None);
+    answer(&mut n, t + 2_000, 2, false, None);
+    assert_eq!(n.read_proof(t + 2_000), ReadProof::AsBefore);
+    // Voter 1's link ends (it restarts, perhaps as a new version, and is silent).
+    drive(&mut n, t + 3_000, Input::LinkReset { peer: 1 });
+    assert_eq!(n.read_proof(t + 3_000), ReadProof::Round, "an unknown voter is never taken as old");
+    answer(&mut n, t + 4_000, 1, false, None);
+    assert_eq!(n.read_proof(t + 4_000), ReadProof::AsBefore, "proven old again over its new link");
+}
+
+#[test]
+fn a_round_confirms_nothing_before_its_own_entry_is_committed() {
+    let (mut n, t) = leader();
+    let since = t + 10_000;
+    n.round(since);
+    let term = n.term();
+    for from in [1, 2] {
+        drive(&mut n, since + 500, Input::Receive { from, msg: Message::AppendResp { term, success: true, received: 0, flushed: 0, rejected: mark(ET), echo: Some(since) } });
+    }
+    assert!(n.commit_index() < n.last_index());
+    assert!(!n.confirmed(since), "a predecessor's commit may be unknown yet");
+    answer(&mut n, since + 600, 1, true, Some(since));
+    assert!(n.confirmed(since));
 }

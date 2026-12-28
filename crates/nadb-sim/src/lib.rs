@@ -788,6 +788,12 @@ impl Sim {
         self.log(|| format!("RESTART node {}", id));
         self.snapshot(id);
         self.schedule(self.now + 1, Event::Tick { node: id, inc });
+        // Its links are new: what the old ones proved of it is forgotten.
+        for other in 0..self.nodes.len() as NodeId {
+            if other != id && self.nodes[other as usize].node.is_some() {
+                self.step(other, Input::LinkReset { peer: id });
+            }
+        }
     }
 
     /// Copy `from`'s engine state up to `index` into `node`, if `from` still has it.

@@ -153,6 +153,9 @@ pub struct Node {
     term_start: Index,
     /// The `sent` of the newest Append taken from the Peacekeeper, and its term.
     last_sent: Option<(Term, Micros)>,
+    /// A Peacekeeper that released us in its term: its later Appends of
+    /// that term make no new promise (a repeat sent before the Release).
+    released: Option<(Term, NodeId)>,
     peers: BTreeMap<NodeId, Peer>,
     pending: Vec<Pending>,
 
@@ -270,6 +273,7 @@ impl Node {
             promise_disk: 0,
             term_start: Index::MAX,
             last_sent: None,
+            released: None,
             peers: BTreeMap::new(),
             pending: Vec::new(),
             out: Vec::new(),
@@ -366,6 +370,13 @@ impl Node {
         match input {
             Input::Tick => self.on_tick(),
             Input::Receive { from, msg } => self.on_message(from, msg),
+            Input::LinkReset { peer } => {
+                // (A promise it echoed stays given: only the proof of its
+                // version goes with the link.)
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.proven = Proven::Unknown;
+                }
+            }
             Input::Write { req, payload, level } => self.on_write(req, payload, level),
             Input::FlushDone { seq } => self.on_flush_done(seq),
             Input::Compact { upto } => self.compact(upto),
@@ -647,9 +658,8 @@ impl Node {
             return ReadProof::Round;
         }
         let k = self.others_needed();
-        let mine = self.commit >= self.term_start && (self.kind != NodeKind::Data || self.applied >= self.term_start);
-        if mine {
-            let mut until: Vec<Micros> = self.peers.values().filter(|p| p.proven == Proven::New).map(|p| p.bound_until).collect();
+        if self.own_entry_done() {
+            let mut until: Vec<Micros> = self.peers.values().map(|p| p.bound_until).collect();
             until.sort_unstable_by(|a, b| b.cmp(a));
             let lease = if k == 0 { Micros::MAX } else { until.get(k - 1).copied().unwrap_or(0) };
             if now < lease {
@@ -667,7 +677,13 @@ impl Node {
     /// Has a majority echoed an Append sent at `since` or later, in this
     /// term? (A read-index round: start one with `round`.)
     pub fn confirmed(&self, since: Micros) -> bool {
-        self.role == Role::Leader && self.peers.values().filter(|p| p.proven == Proven::New && p.echoed >= since).count() >= self.others_needed()
+        self.role == Role::Leader && self.own_entry_done() && self.peers.values().filter(|p| p.echoed >= since).count() >= self.others_needed()
+    }
+
+    /// Our term's first entry (its no-op) is committed and, on a data node,
+    /// applied: everything committed before us is in what we read.
+    fn own_entry_done(&self) -> bool {
+        self.commit >= self.term_start && (self.kind != NodeKind::Data || self.applied >= self.term_start)
     }
 
     /// Heartbeats to every peer now, for reads that wait (`confirmed`).
@@ -1065,6 +1081,14 @@ impl Node {
                 if term == self.term && self.leader_hint == Some(from) && self.role != Role::Leader {
                     self.leader_seen = None;
                     self.last_sent = None;
+                    self.released = Some((term, from));
+                    // Its Peacekeeper left on purpose: a data node asks for
+                    // the role soon (a short random wait, so two do not tie)
+                    // instead of a whole election timeout.
+                    if self.kind == NodeKind::Data {
+                        let et = self.cfg.election_timeout;
+                        self.election_due = self.election_due.min(self.now + self.rng.below(et / 5 + 1));
+                    }
                 }
             }
             Message::Snapshot { term, index, last_term } => self.on_snapshot(from, term, index, last_term),
@@ -1123,10 +1147,12 @@ impl Node {
         } else {
             self.reset_election_timer();
         }
-        self.leader_seen = Some(self.now);
-        self.keep_promise();
-        // (Only an Append that carried it is echoed: its sender reads the echo.)
-        self.last_sent = sent.map(|s| (term, s));
+        if self.released != Some((term, from)) {
+            self.leader_seen = Some(self.now);
+            self.keep_promise();
+            // (Only an Append that carried it is echoed: its sender reads the echo.)
+            self.last_sent = sent.map(|s| (term, s));
+        }
 
         let rejected = prev_index;
         let fail = |n: &mut Node, hint: Index| {
@@ -1225,8 +1251,10 @@ impl Node {
         } else {
             self.reset_election_timer();
         }
-        self.leader_seen = Some(self.now);
-        self.keep_promise();
+        if self.released != Some((term, from)) {
+            self.leader_seen = Some(self.now);
+            self.keep_promise();
+        }
         let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
         if index <= have {
             // We already hold it: say how far our log matches.
