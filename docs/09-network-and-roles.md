@@ -1,15 +1,22 @@
 # 09 — Network, encryption and node roles
 
-Status: design, not built except §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
+Status: design, not built except the cluster key (§1) and §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
 VPS (offsite backup and storage), and the same in the cloud: do we build
 tunnels between them, is data encrypted in flight?
 
 Answer: **no tunnels.** nadb encrypts and authenticates every connection
 itself, so a cluster works the same in a home lab, across a VPS and across
-cloud zones with nothing else to set up. (The prototype is plaintext today;
-this doc is the plan.)
+cloud zones with nothing else to set up. **Today it only authenticates**: both
+ends of a connection prove the cluster key (doc 06 §6), and then everything is
+sent in the clear. Until TLS is there, do use a tunnel on any network where
+others may listen.
 
 ## 1. Encryption in flight: mutual TLS everywhere
+
+Built: a shared **cluster key** (doc 06 §6.1) in place of certificates. It says
+"one of ours", not "node 2": whoever holds it can claim any node id, and taking
+it away from one machine means a new key for all. The rest is the plan; TLS
+goes below that handshake, and certificates can then replace the key.
 
 - `nadb init` creates a **cluster certificate authority** (an Ed25519 key
   and self-signed certificate) and the first node's certificate.
@@ -23,7 +30,9 @@ this doc is the plan.)
   one); logins on top (doc 06).
 - Implementation: `rustls` (memory-safe, no OpenSSL). The simulator is
   unaffected: TLS sits below the message layer the core sees.
-- `--insecure-lan` keeps plaintext for test rigs and says so loudly at start-up.
+- `--insecure-lan` (built) lets a node without a key listen on the network, for
+  test rigs, and says so loudly at start-up; without it such a node keeps to
+  its own machine.
 - WireGuard or a cloud VPC still work underneath if an operator wants them;
   nadb does not depend on them.
 
@@ -125,7 +134,7 @@ vault or witness, not a readable copy, where compliance needs that).
 ## 7. Order of work
 
 1. Leader preference (`avoid`): small, core + simulator.
-2. Mutual TLS on peer and client ports, `nadb init` / certificates.
+2. (The cluster key and logins are built: doc 06 §6.) Mutual TLS on peer and client ports, `nadb init` / certificates.
 3. ~~Log compaction and snapshot transfer~~ (built, doc 07).
 4. Vault role: encryption on the Peacekeeper, commit-rule changes,
    simulator scenarios (lose both local nodes; restore from the vault).

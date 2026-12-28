@@ -15,14 +15,22 @@
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
 //!   nadb check FILE.sql|FOLDER... [--queries LOG]   can a MySQL database move? (runs it on a nadb of its own)
+//!   nadb key new FILE                        a new cluster key
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
-//! Every command except serve also reads it from $NADB_CLUSTER.
+//! Every command also reads it from $NADB_CLUSTER.
+//! --key-file FILE: the cluster key, for every command that talks to a cluster
+//! (or $NADB_KEY_FILE). Given twice while keys are changed: the first is used,
+//! both are accepted ($NADB_KEY_FILE=new,old).
+//! A node without one listens on this machine only, unless --insecure-lan.
+//! --http-origin URL[,URL]: other pages that may use the HTTP API.
 
 mod cluster;
 mod codec;
 mod kv;
+mod link;
+mod login;
 mod server;
 mod settings;
 mod top;
@@ -53,10 +61,10 @@ mod alloctrace;
 static TRACE: alloctrace::Trace = alloctrace::Trace;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use cluster::Member;
+use link::{connect, Role, Stream};
 
 fn main() {
     // Statements are parsed, run and dropped by recursion, up to the depth
@@ -81,17 +89,17 @@ fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--to", "--ui"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
-            Some("restore") => &["--cluster", "--db", "--verify-only"],
-            Some("backup") => &["--cluster", "--to", "--node"],
+            Some("restore") => &["--cluster", "--key-file", "--db", "--verify-only"],
+            Some("backup") => &["--cluster", "--key-file", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report"],
-            Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("bench") => &["--cluster", "--key-file", "--n", "--conc", "--level", "--size", "--verify"],
+            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--http-origin", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -100,7 +108,7 @@ fn real_main() {
             if a.starts_with('-') && !a.starts_with("--") && a.parse::<f64>().is_err() {
                 die(&format!("unknown option {} (options start with --)", a));
             }
-            if a.starts_with("--") && args[i + 1..].iter().any(|b| b == a) {
+            if a.starts_with("--") && a != "--key-file" && args[i + 1..].iter().any(|b| b == a) {
                 die(&format!("{} given twice", a));
             }
             if a.starts_with("--") && !cmd_takes.is_empty() && !cmd_takes.contains(&a) {
@@ -139,7 +147,16 @@ fn real_main() {
     };
     let cluster = || -> Vec<Member> {
         let spec = get("--cluster").or_else(|| std::env::var("NADB_CLUSTER").ok()).unwrap_or_else(|| die("no --cluster (or $NADB_CLUSTER)"));
-        cluster::parse(&spec).unwrap_or_else(|e| die(&format!("--cluster: {}", e)))
+        let members = cluster::parse(&spec).unwrap_or_else(|e| die(&format!("--cluster: {}", e)));
+        // Whoever talks to the cluster has its key.
+        let given: Vec<String> = args.iter().enumerate().filter(|(_, a)| *a == "--key-file").filter_map(|(i, _)| args.get(i + 1).cloned()).collect();
+        let files = if given.is_empty() { std::env::var("NADB_KEY_FILE").unwrap_or_default().split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect() } else { given };
+        if files.len() > 2 {
+            die("two cluster keys at most: the new one and the one it replaces");
+        }
+        link::set_keys(&files).unwrap_or_else(|e| die(&e));
+        link::set_members(&members);
+        members
     };
     let level = || if flag("--instant") { "instant" } else if flag("--fast") { "fast" } else { "default" };
 
@@ -153,8 +170,15 @@ fn real_main() {
                 let sync = std::env::var("NADB_POWER_SYNC_MS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
                 nadb_power::trace::Tracer::start(dir.as_ref(), to.as_ref(), fault.as_deref(), Duration::from_millis(sync)).unwrap_or_else(|e| die(&format!("{to}: {e}")));
             }
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
+        Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
+            ["new", file] => {
+                link::new_key(file).unwrap_or_else(|e| die(&format!("{}: {}", file, e)));
+                println!("wrote a new cluster key to {}. Copy it to every node and to where nadb's commands run, and give each of them --key-file {}. Whoever has it can read and change everything.", file, file);
+            }
+            _ => die("usage: nadb key new FILE"),
+        },
         Some("status") => status(&cluster()),
         Some("top") => top::run(cluster(), flag("--once")),
         Some("put") => {
@@ -254,15 +278,8 @@ fn request(addr: &str, line: &str) -> std::io::Result<String> {
 /// As `request`, waiting up to `wait` for the answer (a row count of a big
 /// table takes minutes; giving up early leaves the server counting anyway).
 fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<String> {
-    let s = TcpStream::connect_timeout(
-        &addr.parse().or_else(|_| {
-            use std::net::ToSocketAddrs;
-            addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("cannot resolve"))
-        })?,
-        Duration::from_millis(500),
-    )?;
+    let s = connect(addr, Role::Client, Duration::from_millis(500))?;
     s.set_read_timeout(Some(wait))?;
-    s.set_nodelay(true)?;
     let mut w = s.try_clone()?;
     w.write_all(format!("{}\n", line).as_bytes())?; // one write: no Nagle stall
     let mut resp = String::new();
@@ -270,6 +287,9 @@ fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<Strin
     // (review of 5b4bd77: callers took "" as a final reply).
     if BufReader::new(s).read_line(&mut resp)? == 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed without a reply"));
+    }
+    if field(&resp, "error") == Some("key") {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, field(&resp, "detail").unwrap_or("it needs the cluster key").to_string()));
     }
     Ok(resp.trim().to_string())
 }
@@ -292,8 +312,12 @@ pub fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 /// Peacekeeper that just died (until their election timeout), so they are not trusted.
 pub fn find_leader(c: &[Member]) -> Option<Member> {
     let mut best: Option<(u64, Member)> = None;
+    let (mut talks, mut wrong) = (false, None);
     for m in c {
-        if let Ok(r) = request(&m.client_addr(), "STATUS") {
+        let r = request(&m.client_addr(), "STATUS");
+        talks |= r.is_ok();
+        wrong = r.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| format!("node {}: {}", m.id, e)).or(wrong);
+        if let Ok(r) = r {
             if field(&r, "role") == Some("peacekeeper") {
                 let term = field(&r, "term").and_then(|t| t.parse().ok()).unwrap_or(0);
                 if best.as_ref().map_or(true, |(t, _)| term > *t) {
@@ -301,6 +325,11 @@ pub fn find_leader(c: &[Member]) -> Option<Member> {
                 }
             }
         }
+    }
+    // "No Peacekeeper" would send whoever has the wrong key looking for
+    // the wrong thing. (A node goes on trying.)
+    if let Some(w) = wrong.filter(|_| !talks && link::is_tool()) {
+        die(&w);
     }
     best.map(|(_, m)| m)
 }
@@ -334,9 +363,9 @@ fn write_to_leader(c: &[Member], line: &str) -> String {
 fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
-    let rows: Vec<(Member, Option<String>)> = c.iter().map(|m| (m.clone(), request(&m.client_addr(), "STATUS").ok())).collect();
+    let rows: Vec<(Member, std::io::Result<String>)> = c.iter().map(|m| (m.clone(), request(&m.client_addr(), "STATUS"))).collect();
     for (_, r) in &rows {
-        if let Some(r) = r {
+        if let Ok(r) = r {
             if field(r, "role") == Some("peacekeeper") {
                 leader_last = field(r, "last").and_then(|v| v.parse::<u64>().ok());
             }
@@ -344,7 +373,7 @@ fn status(c: &[Member]) {
     }
     for (m, r) in rows {
         match r {
-            Some(r) => {
+            Ok(r) => {
                 let f = |k| field(&r, k).unwrap_or("-").to_string();
                 let lag = match (leader_last, field(&r, "applied").and_then(|v| v.parse::<u64>().ok())) {
                     (Some(l), Some(a)) if l > a && field(&r, "kind") == Some("data") => format!("  (behind by {})", l - a),
@@ -352,7 +381,7 @@ fn status(c: &[Member]) {
                 };
                 println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);
             }
-            None => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr()),
+            Err(e) => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}  ({})", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr(), e),
         }
     }
 }
@@ -373,9 +402,8 @@ fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify
             std::thread::spawn(move || -> (Vec<f64>, usize, Vec<String>, f64) {
                 // On a broken connection or a refusal, find the (new) Peacekeeper
                 // and carry on; the longest gap between acks is the failover stall.
-                let connect = |a: &str| -> Option<(TcpStream, BufReader<TcpStream>)> {
-                    let s = TcpStream::connect(a).ok()?;
-                    s.set_nodelay(true).ok();
+                let connect = |a: &str| -> Option<(Stream, BufReader<Stream>)> {
+                    let s = link::connect(a, Role::Client, Duration::from_secs(3)).ok()?;
                     s.set_read_timeout(Some(Duration::from_secs(12))).ok();
                     Some((s.try_clone().ok()?, BufReader::new(s)))
                 };
@@ -455,8 +483,7 @@ fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify
             std::thread::sleep(Duration::from_millis(100));
         }
         let leader = leader.unwrap_or_else(|| die("verify: no Peacekeeper within 10 s"));
-        let s = TcpStream::connect(leader.client_addr()).unwrap_or_else(|e| die(&format!("verify: {}", e)));
-        s.set_nodelay(true).ok();
+        let s = connect(&leader.client_addr(), Role::Client, Duration::from_secs(3)).unwrap_or_else(|e| die(&format!("verify: {}", e)));
         s.set_read_timeout(Some(Duration::from_secs(12))).ok();
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
@@ -565,7 +592,7 @@ mod wire_tests {
 /// A connection for SQL frames that follows the Peacekeeper across failovers.
 pub struct SqlConn {
     members: Vec<Member>,
-    conn: Option<(TcpStream, BufReader<TcpStream>)>,
+    conn: Option<(Stream, BufReader<Stream>)>,
     /// The transaction statements belong to (`tx:<id>` on each frame).
     pub tx: Option<u64>,
     /// SET FOREIGN_KEY_CHECKS = 0 (`nofk` on each frame).
@@ -611,8 +638,7 @@ impl SqlConn {
     fn connect(&mut self, addr: Option<String>) {
         let addr = addr.or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
         self.conn = addr.and_then(|a| {
-            let s = TcpStream::connect(&a).ok()?;
-            s.set_nodelay(true).ok();
+            let s = link::connect(&a, Role::Client, Duration::from_secs(3)).ok()?;
             s.set_read_timeout(Some(LOOK)).ok();
             Some((s.try_clone().ok()?, BufReader::new(s)))
         });

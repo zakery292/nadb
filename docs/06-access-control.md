@@ -1,8 +1,9 @@
 # 06 — Access control: users, grants, row policies
 
 Status: layer 1 is built on the MySQL port (accounts, passwords, table
-grants: doc 10). Not built: roles, tokens, row policies, and any login on the
-console, the HTTP API and the internal port. Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
+grants: doc 10) and on the console and HTTP API; the nodes' own ports take the
+cluster key (§6). Not built: roles, tokens from outside (JWT), row policies,
+TLS. Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
 users and grants first, then Postgres/Supabase-style row policies on top.
 
 ## 0. What nadb does and does not do
@@ -33,7 +34,7 @@ For the reference application the identity service issues tokens; nadb only chec
 |---|---|---|
 | `caching_sha2_password` | MySQL clients and drivers (the reference application services today) | MySQL 8's default, so existing drivers work unchanged. Stored as a salted hash, never the password |
 | `token` (JWT) | Apps talking to nadb directly, and offline devices (doc 05) | Signature checked against a configured key set (JWKS URL or PEM). A **token mapping** turns claims into a nadb user and session values (§3.2) |
-| `cluster key` / mTLS | Node to node | Peer port refuses anything else (§6) |
+| `cluster key` (built); mTLS | Node to node, nadb's own commands | The peer and client ports refuse anything else (§6) |
 
 A token user does not need a stored row per person: the mapping says
 "tokens from issuer X with `aud=myapp` log in as role `app_user`, and
@@ -148,19 +149,111 @@ Visibility is defined once, in the database, instead of in app code
   it is **re-checked at commit**: if it no longer has the privilege for a
   table it wrote, the commit fails. No write lands after its revoke in log order.
 - Sessions are closed when their user is dropped or loses `LOGIN`.
-- **Bootstrap**: the first `nadb serve --init` creates `root` with
+- **Bootstrap** (built differently for now, §6.3): the first `nadb serve --init` creates `root` with
   `nadb_admin` and reads its password from a file or prints a one-time
   token. There is no default password.
 
-## 6. Transport
+## 6. The network side
 
-- Client port: TLS (required unless `--insecure-lan`), MySQL protocol and
-  the native protocol.
-- Peer port: mTLS or a shared cluster key; refuses unauthenticated peers.
-  Today's prototype has neither (fixed membership, trusted network), and it
-  says so on start-up.
-- Note: a deployment on a private LAN its owner controls may accept plain connections
-  there. Open-source users will not all have that, so the defaults are secure.
+Built: the cluster key, the console's logins, and nodes that keep to their own
+machine without a key. Not built: TLS (A2). `scripts/break-in.py` tries to get
+past all of this section.
+
+**Not protected until there is TLS.** Nothing is encrypted. Whoever can
+listen on the network between nodes, clients and browsers reads the data, the
+console's passwords and its tokens (a stolen token works until it expires or
+the password changes; the MySQL port never sends the password itself). Whoever
+can change traffic on its way can take over a connection after its handshake
+and then do what its owner could. The key and the logins keep out everybody
+who can only connect. So: a network you trust, or a tunnel.
+
+### 6.1 The cluster key
+
+`nadb key new FILE` makes one (32 random bytes in hex; base64 is read too).
+Every node and every command that talks to the cluster gets it, with
+`--key-file FILE` or `$NADB_KEY_FILE`. A file that anybody but its owner may
+use is refused. **Whoever has the key has the cluster**: the client port does
+everything, without an account.
+
+The peer port and the client port take nobody who has not proven the key, and
+nobody talks to a node that has not proven it back. The key itself is never
+sent (`link.rs`):
+
+| | Message, always this long | |
+|---|---|---|
+| caller | hello, 43 bytes | version, role (peer or client), its node id (all ones: a command), 32 random bytes |
+| node | challenge, 41 | version, its node id, 32 random bytes |
+| caller | proof, 32 | HMAC-SHA-256 over `nadb link 1`, `c`, role, both ids, both random values |
+| node | result, 33 | yes or no, and the same HMAC with `n` for `c` |
+
+- Fresh random values on both sides: a recorded handshake is worth nothing.
+  The direction, the role and the ids are part of the proof: one cannot be
+  sent back to who made it, or used at another port or node.
+- The HMAC keys come from the cluster key with HKDF-SHA-256, a different one
+  for handshakes and for tokens. (Crate: `ring`, which TLS will use too.)
+- The proof has a place for the TLS session's own value, which will tie the
+  two together. TLS goes below the handshake: all connections are made in
+  `link::connect` and taken in `link::admit`.
+- One handshake per connection, on a small thread of its own, two round trips;
+  nothing is added per message.
+- Before the proof a caller gets 5 s in all, at most 43 bytes are read, and
+  there is room for 256 such connections per port (fewer when files or address
+  space are short). One more ends the oldest of the address that has most of
+  them, so who floods a port pushes out their own.
+- A refusal is logged with the address and the reason, one line per address in
+  10 s with the number left out.
+
+**Changing the key** without a stop: `--key-file` may be given twice. The first
+is used to call, both are accepted. Restart the nodes one at a time, three
+times round: `OLD NEW`, then `NEW OLD`, then `NEW`. Commands use `NEW` from the
+second round on; consoles log in again after the third.
+Going from no key to a key (or back) needs all nodes stopped at once.
+
+### 6.2 Without a key
+
+A node without a key listens on this machine only. If its address in
+`--cluster`, `--http` or `--mysql` is one that others can reach, it does not
+start and says why. `--insecure-lan` turns that off, for test rigs on a
+trusted network: everybody there can read and change everything, and the node
+says so at each start.
+
+### 6.3 Before the first account
+
+A new cluster has no accounts, and somebody has to make the first. Until then
+the MySQL port and the HTTP API take connections from the node's own machine
+only (or from everywhere with `--insecure-lan`); the console says that the
+cluster is open. The first account gets every right and ends this within a
+second. (A proxy on the node's machine makes everybody look local: create the
+account first.)
+
+### 6.4 Logins on the HTTP API and the console
+
+`POST /api/login` with `{"user": ..., "password": ...}` of a MySQL account
+gives a token for `Authorization: Bearer`. It is good for an hour, on every
+node, because one page shows them all. No cookie, so no other page can use
+it. Only `/api/health`, the login and the console's files work without one.
+
+    nadb1.<expires, unix seconds>.<user>.<host>.<stamp>.<mac>
+
+User, host, stamp and mac are in hex. The mac is an HMAC-SHA-256 of what is
+before it, with the token key. The stamp is one over the account, its password
+hash and when it was created: a new password or `DROP USER` ends every token
+of the account, within a second. Nodes keep no list of tokens; logging out
+makes the browser forget its own.
+
+- Rows and counts need `SELECT` on the table, and the list of tables shows
+  only those. The node's status takes any account.
+- A wrong password and an unknown user get the same answer after the same
+  work. After 10 failures from one address, or 30 for one name, in a minute,
+  logins are refused until it is over. (So somebody can keep a name out of
+  the console by guessing; tokens already given go on working.)
+- Accounts are read from the Peacekeeper at most once a second. While there is
+  none, those last read count. A node that has not read any since it started
+  shows its status, and nothing else, to a token of this cluster.
+- Which other pages may use the API (CORS): those of the cluster's members (by
+  the names in `--cluster`), of this machine, and those in `--http-origin
+  URL[,URL]`. That option is also needed if you open the console by a DNS name
+  that is not in `--cluster`: the other nodes refuse that page otherwise.
 
 ## 7. The reference application migration sketch (later)
 

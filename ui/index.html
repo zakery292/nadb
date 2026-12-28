@@ -21,6 +21,7 @@
     <strong class="state-word">Connecting</strong>
     <span id="health-text"></span>
   </p>
+  <div class="top-right">
   <form id="nodes-form" class="nodes-form">
     <label for="nodes">Nodes</label>
     <input id="nodes" name="nodes" type="text" spellcheck="false" autocomplete="off"
@@ -28,6 +29,11 @@
     <button type="submit">Watch</button>
     <span id="nodes-help" class="sr-only">HTTP addresses of the nodes, separated by commas. Saved in this browser.</span>
   </form>
+  <p id="who" class="who" hidden>
+    <span id="who-name"></span>
+    <button id="log-out" type="button" class="quiet">Log out</button>
+  </p>
+  </div>
   <nav class="tabs" aria-label="Screens">
     <a href="#/cluster" data-screen-link="cluster">Cluster</a>
     <a href="#/tables" data-screen-link="tables">Databases</a>
@@ -35,6 +41,8 @@
   </nav>
 </header>
 <main id="main" tabindex="-1">
+  <p id="open-note" class="notice" role="status" hidden></p>
+  <div id="screen-login" class="screen" hidden></div>
   <div id="screen-cluster" class="screen"></div>
   <div id="screen-tables" class="screen" hidden></div>
   <div id="screen-imports" class="screen" hidden></div>

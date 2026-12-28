@@ -9,6 +9,8 @@ license.workspace = true
 nadb-core = { path = "../nadb-core" }
 nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
+# HMAC, HKDF and random bytes for the cluster key and tokens (rustls will use it too).
+ring = "0.17"
 ratatui = "0.29"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 nadb-power = { path = "../nadb-power", optional = true }

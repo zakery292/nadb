@@ -53,6 +53,12 @@ pub fn connections(most: usize) -> usize {
     share(space().map(|s| s / 3), 66 << 20, 2, most)
 }
 
+/// Connections per port that have not proven who they are (link.rs): each
+/// holds a file descriptor and a small thread.
+pub fn unproven() -> usize {
+    (files().max(1024) as usize / 16).clamp(8, share(space(), 8 << 20, 8, 256))
+}
+
 /// What must stay free beside a new thread's stack: its signal stack, the
 /// allocator's next piece, and room for the threads already at work.
 fn spare(space: u64, stack: usize) -> u64 {

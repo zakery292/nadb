@@ -1,4 +1,5 @@
 // Small helpers shared by every panel. No dependencies.
+import { refused, tokenFor } from './login.js';
 
 /** Create an element. `props` may hold class, text, attrs (object), on (object of listeners). */
 export function el(tag, props = {}, ...children) {
@@ -10,6 +11,7 @@ export function el(tag, props = {}, ...children) {
     else if (k === 'attrs') for (const [a, av] of Object.entries(v)) { if (av != null && av !== false) e.setAttribute(a, av === true ? '' : av); }
     else if (k === 'on') for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
     else if (k === 'dataset') Object.assign(e.dataset, v);
+    else if (k === 'ref') v(e); // (styles are set this way: the page allows none in attributes)
     else e[k] = v;
   }
   for (const c of children.flat()) {
@@ -69,9 +71,10 @@ export function shortAddr(base) {
 }
 
 /**
- * GET a JSON endpoint with a timeout. Resolves to the parsed body (which has
+ * GET a JSON endpoint with a timeout, with the login if that node may see it. Resolves to the parsed body (which has
  * its own `ok`), or to {ok:false, error, unreachable:true} when the node did
- * not answer. Never rejects.
+ * not answer. A refusal has its word in `code` and says why in `error`.
+ * Never rejects.
  */
 export async function getJson(url, timeoutMs, signal) {
   const ctl = new AbortController();
@@ -80,11 +83,20 @@ export async function getJson(url, timeoutMs, signal) {
   if (signal) signal.addEventListener('abort', onOuter, { once: true });
   try {
     const t0 = performance.now();
-    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+    const token = tokenFor(url);
+    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store', headers: token ? { Authorization: `Bearer ${token}` } : {} });
     const text = await res.text();
     try {
       const body = JSON.parse(text);
-      if (body && typeof body === 'object') { body.wall_ms = Math.round(performance.now() - t0); return body; }
+      if (body && typeof body === 'object') {
+        body.wall_ms = Math.round(performance.now() - t0);
+        if ((res.status === 401 || res.status === 403 || res.status === 503) && body.detail) {
+          body.code = body.error;
+          body.error = body.detail;
+          if (token && res.status === 401) refused(url, body.code, body.detail);
+        }
+        return body;
+      }
     } catch { /* fall through */ }
     return { ok: false, error: `HTTP ${res.status}: not JSON` };
   } catch (e) {

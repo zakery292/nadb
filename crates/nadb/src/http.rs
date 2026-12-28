@@ -1,100 +1,234 @@
 //! Read-only HTTP JSON API for consoles and dashboards (`nadb serve --http ADDR`).
 //!
+//!   POST /api/login  {"user":..,"password":..}   a token (login.rs)
 //!   GET /api/status                              this node: role, term, log, store, peers
-//!   GET /api/tables                              every table and what it uses
+//!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
 //!   GET /api/rows?table=db.t&limit=50&after=HEX  one page of rows in key order; `next` continues
 //!   GET /api/health                              {"ok":true} while the process answers
 //!   GET /...                                     static files from --ui DIR (index.html at /)
 //!
-//! Every answer allows any origin (CORS), so one console page can poll every
-//! node. Nothing here writes. Each request is turned into the same line
-//! command the TCP client protocol uses and answered by the event loop.
+//! All but health, login and the files take `Authorization: Bearer <token>`
+//! (never a cookie, so no other page can use a login), unless the cluster is
+//! open (login.rs, `Who::Open`). A console served by one node may read the
+//! others (CORS). Nothing here writes. Each request is turned into the same
+//! line command the TCP client protocol uses and answered by the event loop.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::server::Ev;
+use crate::link::{ip_of, Gate, Pass, Timed};
+use crate::login::{Door, Who, TOKEN_SECS};
+use crate::mysql::{parse_json, J};
+use crate::server::{esc, Ev};
 
-pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>) {
+/// The request line and headers, and a login's body.
+const MAX_HEAD: u64 = 16 << 10;
+const MAX_BODY: usize = 1 << 10;
+/// Requests being answered at once (a count may take minutes).
+const MOST: usize = 256;
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>, door: Arc<Door>) {
+    {
+        let door = door.clone();
+        std::thread::Builder::new().name("http-accounts".into()).stack_size(crate::server::SMALL_STACK * 2).spawn(move || door.keep_reading()).expect("start a thread");
+    }
+    let gate = Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
-        let (ev, ui) = (ev.clone(), ui.clone());
-        let spare = stream.try_clone();
+        let (ev, ui, door) = (ev.clone(), ui.clone(), door.clone());
+        let stream = Arc::new(stream);
+        let pass = gate.enter(&stream);
+        let spare = stream.clone();
         let started = crate::limits::thread("http", crate::server::SMALL_STACK * 2, move || {
             crate::prio::background();
-            let _ = handle(stream, &ev, ui.as_deref());
+            let _ = handle(&stream, pass, &ev, ui.as_deref(), &door);
         });
         // No thread (address space short): answer busy instead of dropping
         // the connection silently, as the client and MySQL paths do.
         if let Err(e) = started {
             crate::server::no_thread("http", &e);
-            if let Ok(mut s) = spare {
-                let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = respond(&mut s, 503, "application/json", br#"{"ok":false,"error":"busy","detail":"the server cannot start another thread now; try again"}"#);
-            }
+            let _ = spare.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = Out { s: &spare, origin: None }.json(503, r#"{"ok":false,"error":"busy","detail":"the server cannot start another thread now; try again"}"#);
         }
     }
 }
 
-fn handle(stream: TcpStream, ev: &SyncSender<Ev>, ui: Option<&Path>) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
-    let mut r = BufReader::new(stream.try_clone()?);
-    let mut first = String::new();
-    r.read_line(&mut first)?;
-    // Drain the headers (bounded); a GET has no body we need.
-    let mut header = String::new();
-    for _ in 0..100 {
-        header.clear();
-        if r.read_line(&mut header)? == 0 || header.trim().is_empty() {
-            break;
+struct Slot;
+impl Drop for Slot {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What a request says of itself.
+#[derive(Default)]
+struct Head {
+    method: String,
+    target: String,
+    host: String,
+    origin: Option<String>,
+    bearer: Option<String>,
+    length: usize,
+    json: bool,
+}
+
+fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
+    let mut r = r.take(MAX_HEAD);
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let mut h = Head { method: parts.next().unwrap_or("").into(), target: parts.next().unwrap_or("/").into(), ..Head::default() };
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Err(std::io::ErrorKind::InvalidData.into()); // cut off, or too long
+        }
+        if line.trim().is_empty() {
+            return Ok(h);
+        }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim();
+        match k.to_ascii_lowercase().as_str() {
+            "host" => h.host = v.into(),
+            "origin" => h.origin = Some(v.into()),
+            "authorization" => h.bearer = v.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim().into()),
+            "content-length" => h.length = v.parse().unwrap_or(usize::MAX),
+            "content-type" => h.json = v.to_ascii_lowercase().starts_with("application/json"),
+            _ => {}
         }
     }
-    let mut parts = first.split_whitespace();
-    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    let mut w = stream;
-    if method == "OPTIONS" {
-        return respond(&mut w, 204, "text/plain", b"");
+}
+
+fn handle(stream: &TcpStream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, door: &Door) -> std::io::Result<()> {
+    let mut r = BufReader::new(Timed { s: stream, until: Instant::now() + Duration::from_secs(10) });
+    let h = read_head(&mut r)?;
+    stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
+    let ours = h.origin.as_deref().filter(|o| door.origin_ok(o, &h.host));
+    let mut w = Out { s: stream, origin: ours };
+    let (path, query) = h.target.split_once('?').unwrap_or((&h.target, ""));
+    match (h.method.as_str(), path) {
+        ("OPTIONS", _) => return w.send(204, "text/plain", b""),
+        ("POST", "/api/login") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not log in here (--http-origin)"}"#),
+        ("POST", "/api/login") => {
+            if !h.json || h.length > MAX_BODY {
+                return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
+            }
+            let mut body = vec![0u8; h.length];
+            r.read_exact(&mut body)?;
+            let j = parse_json(&String::from_utf8_lossy(&body));
+            let text = |k: &str| match j.as_ref().and_then(|j| j.get(k)) {
+                Some(J::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let (Some(user), Some(password)) = (text("user"), text("password")) else {
+                return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
+            };
+            return match door.login(ip_of(stream), &user, &password) {
+                Ok(t) => w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{}}}", t, esc(&user), TOKEN_SECS)),
+                Err(no) => w.no(no),
+            };
+        }
+        ("GET" | "HEAD", _) => {}
+        _ => return w.json(405, r#"{"ok":false,"error":"read-only API: GET only"}"#),
     }
-    if method != "GET" && method != "HEAD" {
-        return respond(&mut w, 405, "application/json", br#"{"ok":false,"error":"read-only API: GET only"}"#);
+    if path == "/api/health" {
+        return w.json(200, r#"{"ok":true}"#);
     }
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if !path.starts_with("/api/") {
+        return static_file(&mut w, ui, path);
+    }
+    let who = match door.who(ip_of(stream), h.bearer.as_deref()) {
+        Ok(w) => w,
+        Err(no) => return w.no(no),
+    };
+    if matches!(who, Who::Open(_)) && !door.host_ok(&h.host) {
+        return w.json(403, r#"{"ok":false,"error":"host","detail":"this cluster takes no login yet, so it answers only to its address, not to another name (--http-origin)"}"#);
+    }
+    // Known by now: it no longer waits among those who are not.
+    drop(pass);
+    let slot = Slot;
+    if BUSY.fetch_add(1, Ordering::AcqRel) >= MOST {
+        return w.json(503, r#"{"ok":false,"error":"busy","detail":"too many requests at once; try again"}"#);
+    }
+    let _slot = slot;
     let q = |name: &str| -> Option<String> {
         query.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| unescape(v))
     };
+    let need = r#"{"ok":false,"error":"need ?table=database.table"}"#;
+    let table = q("table").filter(|t| valid_name(t));
+    if let Some(t) = table.as_ref().filter(|t| matches!(path, "/api/count" | "/api/rows") && !matches!(who, Who::StatusOnly) && !who.may_read(t)) {
+        // (The same for a table that does not exist.)
+        return w.json(403, &format!("{{\"ok\":false,\"error\":\"denied\",\"detail\":\"this account has no SELECT on {}\"}}", esc(t)));
+    }
     let line = match path {
-        "/api/health" => return respond(&mut w, 200, "application/json", br#"{"ok":true}"#),
         "/api/status" => "STATUS".to_string(),
+        _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
         "/api/tables" => "TABLES".to_string(),
-        "/api/count" => match q("table").filter(|t| valid_name(t)) {
+        "/api/count" => match table {
             Some(t) => format!("COUNT {}", t),
-            None => return respond(&mut w, 400, "application/json", br#"{"ok":false,"error":"need ?table=database.table"}"#),
+            None => return w.json(400, need),
         },
-        "/api/rows" => match q("table").filter(|t| valid_name(t)) {
+        "/api/rows" => match table {
             Some(t) => {
                 let limit = q("limit").and_then(|n| n.parse::<usize>().ok()).unwrap_or(50);
                 let after = q("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or("-".into());
                 format!("ROWS {} {} {}", t, limit, after)
             }
-            None => return respond(&mut w, 400, "application/json", br#"{"ok":false,"error":"need ?table=database.table"}"#),
+            None => return w.json(400, need),
         },
-        p if p.starts_with("/api/") => return respond(&mut w, 404, "application/json", br#"{"ok":false,"error":"no such endpoint"}"#),
-        p => return static_file(&mut w, ui, p),
+        _ => return w.json(404, r#"{"ok":false,"error":"no such endpoint"}"#),
     };
     let (tx, rx) = crate::answer::channel();
     let t0 = Instant::now();
     if ev.send(Ev::Client { line, reply: tx }).is_err() {
-        return respond(&mut w, 503, "application/json", br#"{"ok":false,"error":"node is shutting down"}"#);
+        return w.json(503, r#"{"ok":false,"error":"node is shutting down"}"#);
     }
     // Counts run on their own thread over a frozen view: a big table may take minutes.
     match rx.recv_timeout(Duration::from_secs(600)) {
-        Ok(body) => respond(&mut w, 200, "application/json", with_ms(body.as_str(), t0.elapsed().as_millis()).as_bytes()),
-        Err(_) => respond(&mut w, 504, "application/json", br#"{"ok":false,"error":"timeout"}"#),
+        Ok(body) => {
+            let body = match path {
+                "/api/status" => with_access(body.as_str(), &who),
+                "/api/tables" => only_readable(body.as_str(), &who),
+                _ => None,
+            }
+            .map_or(body, |b| b.into());
+            w.json(200, &with_ms(body.as_str(), t0.elapsed().as_millis()))
+        }
+        Err(_) => w.json(504, r#"{"ok":false,"error":"timeout"}"#),
     }
+}
+
+/// STATUS says how one got to see it: "open" (and why), or the account.
+fn with_access(body: &str, who: &Who) -> Option<String> {
+    let what = match who {
+        Who::Open(why) => format!("\"open\":\"{}\"", why),
+        Who::Account { user, .. } => format!("\"user\":\"{}\"", esc(user)),
+        Who::StatusOnly => return None,
+    };
+    body.strip_prefix('{').map(|rest| format!("{{{},{}", what, rest))
+}
+
+/// TABLES without those the account may not read.
+fn only_readable(body: &str, who: &Who) -> Option<String> {
+    if matches!(who, Who::Open(_) | Who::Account { grants: None, .. }) {
+        return None;
+    }
+    // (Fails closed: an answer that cannot be read is not passed on.)
+    let mut j = parse_json(body).unwrap_or(J::Obj(vec![("ok".into(), J::Bool(false)), ("error".into(), J::Str("unreadable answer".into()))]));
+    if let J::Obj(o) = &mut j {
+        for (_, v) in o.iter_mut().filter(|(k, _)| k == "tables") {
+            if let J::Arr(t) = v {
+                t.retain(|t| matches!(t.get("name"), Some(J::Str(n)) if who.may_read(n)));
+            }
+        }
+    }
+    Some(j.text())
 }
 
 /// Every answer says how long the node took ("ms"), as a SQL client shows
@@ -110,22 +244,22 @@ fn valid_name(t: &str) -> bool {
     !t.is_empty() && t.len() <= 200 && !t.contains(char::is_whitespace)
 }
 
-fn static_file(w: &mut TcpStream, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
+fn static_file(w: &mut Out, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
     let Some(root) = ui else {
-        return respond(w, 404, "application/json", br#"{"ok":false,"error":"no console here (start with --ui DIR)"}"#);
+        return w.json(404, r#"{"ok":false,"error":"no console here (start with --ui DIR)"}"#);
     };
     let rel = unescape(path.trim_start_matches('/'));
     let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
     let rel_path = Path::new(&rel);
     // Only plain names below the root: no "..", no absolute paths.
     if !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
-        return respond(w, 400, "text/plain", b"bad path");
+        return w.send(400, "text/plain", b"bad path");
     }
     let full = root.join(rel_path);
     let mut body = Vec::new();
     match std::fs::File::open(&full).and_then(|mut f| f.read_to_end(&mut body)) {
-        Ok(_) => respond(w, 200, content_type(&full), &body),
-        Err(_) => respond(w, 404, "text/plain", b"not found"),
+        Ok(_) => w.send(200, content_type(&full), &body),
+        Err(_) => w.send(404, "text/plain", b"not found"),
     }
 }
 
@@ -143,29 +277,52 @@ fn content_type(p: &Path) -> &'static str {
     }
 }
 
-fn respond(w: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    let reason = match code {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        code,
-        reason,
-        ctype,
-        body.len()
-    );
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    w.write_all(&out)?;
-    crate::sysinfo::SENT_CLIENTS.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    w.flush()
+/// Where a request's answer goes, and the page of another place that may
+/// read it.
+struct Out<'a> {
+    s: &'a TcpStream,
+    origin: Option<&'a str>,
+}
+
+impl Out<'_> {
+    fn json(&mut self, code: u16, body: &str) -> std::io::Result<()> {
+        self.send(code, "application/json", body.as_bytes())
+    }
+
+    fn no(&mut self, (code, error, detail): crate::login::No) -> std::io::Result<()> {
+        self.json(code, &format!("{{\"ok\":false,\"error\":\"{}\",\"detail\":\"{}\"}}", error, detail))
+    }
+
+    fn send(&mut self, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+        let reason = match code {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            429 => "Too Many Requests",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "Error",
+        };
+        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n", code, reason, ctype, body.len());
+        if let Some(o) = self.origin {
+            head += &format!("Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\n", o);
+        }
+        if ctype.starts_with("text/html") {
+            // The page holds a login: no script but its own runs in it, and
+            // no other page can frame it.
+            head += "Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+        }
+        head += "\r\n";
+        let mut out = head.into_bytes();
+        out.extend_from_slice(body);
+        self.s.write_all(&out)?;
+        crate::sysinfo::SENT_CLIENTS.fetch_add(out.len() as u64, Ordering::Relaxed);
+        self.s.flush()
+    }
 }
 
 /// %XX and '+' decoding for query values and paths.
@@ -202,6 +359,26 @@ mod tests {
         assert_eq!(with_ms(r#"{"ok":true}"#, 12), r#"{"ms":12,"ok":true}"#);
         assert_eq!(with_ms(r#"{"ok":true,"ms":5}"#, 12), r#"{"ok":true,"ms":5}"#);
         assert_eq!(with_ms("not json", 12), "not json");
+    }
+
+    #[test]
+    fn heads_are_bounded() {
+        let read = |t: &str| read_head(&mut BufReader::new(t.as_bytes()));
+        let h = read("POST /api/login HTTP/1.1\r\nHost: a:1\r\nORIGIN: http://b\r\nauthorization: bearer  abc \r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 12\r\n\r\nbody").unwrap();
+        assert_eq!((h.method.as_str(), h.target.as_str(), h.host.as_str(), h.origin.as_deref(), h.bearer.as_deref(), h.length, h.json), ("POST", "/api/login", "a:1", Some("http://b"), Some("abc"), 12, true));
+        assert_eq!(read("GET / HTTP/1.1\r\nAuthorization: Basic abc\r\nContent-Length: x\r\n\r\n").map(|h| (h.bearer, h.length)).unwrap(), (None, usize::MAX));
+        assert!(read("GET / HTTP/1.1\r\nHost: a").is_err() && read(&"x".repeat(1 << 20)).is_err() && read(&format!("GET / HTTP/1.1\r\n{}\r\n", "A: b\r\n".repeat(9999))).is_err());
+    }
+
+    #[test]
+    fn tables_an_account_may_read() {
+        let body = r#"{"ok":true,"tables":[{"name":"a.t","id":3,"json":0,"x":true},{"name":"b.\"t","id":4}]}"#;
+        let who = |g: Option<Vec<crate::auth::GrantRow>>| Who::Account { user: "u".into(), grants: g };
+        assert_eq!(only_readable(body, &who(None)), None);
+        assert_eq!(only_readable(body, &who(Some(vec![("a".into(), "*".into(), vec!["SELECT".into()])]))).unwrap(), r#"{"ok":true,"tables":[{"name":"a.t","id":3,"json":0,"x":true}]}"#);
+        assert_eq!(only_readable(body, &who(Some(vec![("*".into(), "*".into(), vec!["SELECT".into()])]))).unwrap(), body);
+        assert_eq!(only_readable(body, &who(Some(vec![]))).unwrap(), r#"{"ok":true,"tables":[]}"#);
+        assert_eq!(with_access(r#"{"ok":true}"#, &Who::Open("no_key")).unwrap(), r#"{"open":"no_key","ok":true}"#);
     }
 
     #[test]

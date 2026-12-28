@@ -38,6 +38,18 @@ pub enum J {
 }
 
 impl J {
+    /// Back to text, as it was read.
+    pub fn text(&self) -> String {
+        let q = |s: &str| format!("\"{}\"", crate::server::esc(s));
+        match self {
+            J::Null => "null".into(),
+            J::Bool(b) => b.to_string(),
+            J::Num(n) => n.clone(),
+            J::Str(s) => q(s),
+            J::Arr(a) => format!("[{}]", a.iter().map(J::text).collect::<Vec<_>>().join(",")),
+            J::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}:{}", q(k), v.text())).collect::<Vec<_>>().join(",")),
+        }
+    }
     pub fn get(&self, k: &str) -> Option<&J> {
         match self {
             J::Obj(m) => m.iter().find(|(x, _)| x == k).map(|(_, v)| v),
@@ -1655,6 +1667,9 @@ impl Conn {
         self.io.seq = 0;
         self.io.put(&p);
         self.io.flush()?;
+        // One that never answers does not keep its place (MySQL's
+        // connect_timeout).
+        self.io.w.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
         let r = self.io.read()?;
         if r.len() < 32 {
             return Err(std::io::Error::other("short handshake response"));
@@ -1712,9 +1727,14 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
+        } else if !crate::link::open_lan() && !crate::link::ip_of(&self.io.w).is_loopback() {
+            self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
+            self.io.flush()?;
+            return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
         }
+        self.io.w.set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
         self.process.sleeps(&self.db);
         self.ok(0, 0, false, "");

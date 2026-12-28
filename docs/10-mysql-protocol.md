@@ -527,7 +527,8 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   privileges, no roles, no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`...; `SHOW`
   statements and `information_schema` are not filtered by grants (every
   account sees every table name); `USE db` needs nothing. The internal
-  client port and the HTTP API take no login at all.
+  client port takes the cluster key instead of a login; the HTTP API takes
+  these accounts (doc 06 §6).
 - No TLS.
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,

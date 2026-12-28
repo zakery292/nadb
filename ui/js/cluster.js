@@ -1,6 +1,7 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
 import { getJson, shortAddr } from './util.js';
+import { logOut, trust } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
@@ -107,6 +108,7 @@ export class Cluster {
     const wasUp = n.up;
     const prevRole = n.status && n.status.role;
     if (r.ok) {
+      trust(n.base, r.members);
       n.up = true; n.error = null; n.lastSeen = now;
       if (n.status && n.status.node !== r.node) n.samples = []; // a different node at this address
       n.status = r;
@@ -114,6 +116,7 @@ export class Cluster {
       if (wasUp === false) this.log(now, 'good', `${this.name(n)} is answering again (${r.role}).`);
       else if (prevRole && prevRole !== r.role) this.log(now, r.role === 'recovering' || r.role === 'candidate' ? 'warn' : 'info', `${this.name(n)}: ${prevRole} → ${r.role}.`);
     } else {
+      if (r.code === 'login' && n.status && n.status.open) return logOut('This cluster takes logins now.');
       n.up = false; n.error = r.error || 'error';
       if (wasUp !== false) this.log(now, 'bad', `${this.name(n)} is down: ${n.error}.`);
     }
