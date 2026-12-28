@@ -2819,4 +2819,19 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert!(ids[0].1.iter().all(|id| rows_of(*id) == 0));
         assert!(!crate::ast::Stmt::is_ddl(&crate::parse_script("CREATE TEMPORARY TABLE x (id INT)").unwrap().remove(0).stmt));
     }
+
+    /// AVG divides with the digits of its argument's type and 4 more, as
+    /// MySQL, also where the values have fewer (1.5 of a DECIMAL(12,4)).
+    #[test]
+    fn avg_divides_with_its_types_digits() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE nf (id INT PRIMARY KEY, k DECIMAL(12,4), g INT)").unwrap();
+        run(&db, "INSERT INTO nf VALUES (1, 1.5, 2), (2, 0, 2), (3, 2, 2), (4, NULL, 1)").unwrap();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        // 3.5 * 2.33 / 3 = 2.718333..., scale 6 + 4.
+        assert_eq!(r("SELECT AVG(k * 2.33) FROM nf WHERE g = 2"), ["2.7183333333"]);
+        assert_eq!(r("SELECT AVG(CASE WHEN g = 1 THEN k ELSE id END) FROM nf WHERE g = 2"), ["2.00000000"]);
+        assert_eq!(r("SELECT AVG(id) FROM nf WHERE g = 2"), ["2.0000"]);
+        assert_eq!(r("SELECT AVG(k) FROM nf WHERE id < 3"), ["0.75000000"]);
+    }
 }

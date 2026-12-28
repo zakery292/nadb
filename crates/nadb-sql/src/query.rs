@@ -2537,6 +2537,8 @@ struct Grouping<'a> {
     aggs: &'a [Expr],
     /// The collation MIN and MAX compare under.
     agg_modes: Vec<Option<TextMode>>,
+    /// The scale of an AVG's argument (AggState::Sum).
+    agg_scales: Vec<Option<u8>>,
     /// With one table: the column a key or an aggregate's only argument is,
     /// read without looking its name up on every row.
     by_col: Vec<Option<usize>>,
@@ -2556,11 +2558,18 @@ impl<'a> Grouping<'a> {
         let agg_at: Vec<_> = aggs.iter().map(arg).collect();
         let alone = |at: &Vec<Option<(usize, usize)>>| at.iter().map(|a| a.filter(|_| sources.len() == 1).map(|(_, c)| c)).collect();
         let mode = |e: &Expr| if matches!(e, Expr::Func(f, _) if f == "min" || f == "max") { crate::eval::expr_mode(e, ctx) } else { None };
-        Grouping { by, modes, aggs, agg_modes: aggs.iter().map(mode).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
+        let scale = |e: &Expr| match e {
+            Expr::Func(f, args) if f == "avg" => match args.last().and_then(|x| num_kind(x, sources)) {
+                Some(Kind::Dec { scale, .. }) => Some(scale),
+                _ => None,
+            },
+            _ => None,
+        };
+        Grouping { by, modes, aggs, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
-        self.aggs.iter().zip(&self.agg_modes).map(|(e, m)| AggState::new(e, *m)).collect()
+        self.aggs.iter().zip(&self.agg_modes).zip(&self.agg_scales).map(|((e, m), d)| AggState::new(e, *m).map(|a| a.with_scale(*d))).collect()
     }
 
     /// Its parts can be computed apart and put together: no value depends on
@@ -4965,7 +4974,9 @@ enum AggState {
     /// (exactly: the sum does not depend on the order of the rows).
     /// `kept`: with DISTINCT, each value taken and its key, so another
     /// part's can be put in (ROLLUP subtotals, threads).
-    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)> },
+    /// `scale`: the digits after the point the argument's type has (AVG
+    /// divides with 4 more of them, as MySQL, whatever the values have).
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)>, scale: Option<u8> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
@@ -5034,6 +5045,13 @@ fn concat_args_raw(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<Str
 }
 
 impl AggState {
+    fn with_scale(mut self, d: Option<u8>) -> AggState {
+        if let AggState::Sum { scale, .. } = &mut self {
+            *scale = d;
+        }
+        self
+    }
+
     /// `mode`: the collation MIN and MAX compare under.
     fn new(e: &Expr, mode: Option<TextMode>) -> Result<AggState, String> {
         let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
@@ -5041,8 +5059,8 @@ impl AggState {
         let set = || distinct.then(std::collections::HashSet::new);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
-            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new() },
-            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new() },
+            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new(), scale: None },
+            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new(), scale: None },
             "min" => AggState::MinMax { best: None, at: 0, max: false, mode },
             "max" => AggState::MinMax { best: None, at: 0, max: true, mode },
             "json_arrayagg" | "json_objectagg" => {
@@ -5310,7 +5328,17 @@ impl AggState {
                 Value::UInt(u) => Value::Dec(u as i128, 0),
                 other => other,
             },
-            AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
+            AggState::Sum { acc: Some(a), n, avg: true, scale, .. } => {
+                // The sum with the digits its type has: 1.5 of a DECIMAL(12,4)
+                // is divided as 1.5000 (review: AVG(k * 2.33) lost its last
+                // digits where the values had fewer than the type).
+                let a = match (a, scale) {
+                    (Value::Dec(m, s), Some(d)) if d > s && d <= 30 => m.checked_mul(10i128.pow((d - s) as u32)).map_or(Value::Dec(m, s), |m| Value::Dec(m, d)),
+                    (Value::Int(i), Some(d)) if d > 0 && d <= 30 => (i as i128).checked_mul(10i128.pow(d as u32)).map_or(Value::Int(i), |m| Value::Dec(m, d)),
+                    (a, _) => a,
+                };
+                arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null)
+            }
             AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
             AggState::Var { n, m2, sample, root, .. } => {
                 let div = if sample { n.saturating_sub(1) } else { n };
