@@ -528,6 +528,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         match ev {
             Some(Ev::Peer { from, msg, at }) => {
                 heard.insert(from, Instant::now());
+                crate::room::heard(from);
                 let waited = at.elapsed();
                 if waited >= Duration::from_millis(100) && last_wait_note.elapsed() >= Duration::from_secs(1) {
                     last_wait_note = Instant::now();

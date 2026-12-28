@@ -23,7 +23,7 @@ static LEAST: AtomicU64 = AtomicU64::new(0);
 static NODES: Mutex<BTreeMap<NodeId, (u64, Instant)>> = Mutex::new(BTreeMap::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 
-/// What another node said counts for so long without a new answer: one that
+/// What another node said counts for so long without a word from it: one that
 /// is only slow stays low, one that is down does not hold the others up.
 const HOLDS: Duration = Duration::from_secs(10);
 
@@ -49,6 +49,16 @@ fn said(node: NodeId, free: Option<u64>) {
         match free {
             Some(f) => eprintln!("nadb: the disk of node {} is nearly full ({} MiB free): statements that make the data grow are refused (1021)", node, f >> 20),
             None => eprintln!("nadb: the disk of node {} has room again, or the node is down", node),
+        }
+    }
+}
+
+/// A message of node `id` came, of whatever kind: what it said last stays.
+/// (Its STATUS can be out of reach while it copies the log as ever.)
+pub fn heard(id: NodeId) {
+    if low() {
+        if let Some(n) = NODES.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
+            n.1 = Instant::now();
         }
     }
 }
@@ -152,6 +162,12 @@ mod tests {
         assert!(low());
         expire(Instant::now());
         assert!(low());
+        let said_at = NODES.lock().unwrap()[&2].1;
+        std::thread::sleep(Duration::from_millis(20));
+        heard(2);
+        heard(3);
+        expire(said_at + HOLDS + Duration::from_millis(10));
+        assert!(low(), "it was heard from since");
         expire(Instant::now() + HOLDS + Duration::from_secs(1));
         assert!(!low());
     }
