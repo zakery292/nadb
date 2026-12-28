@@ -2515,27 +2515,31 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         // Bounds on the first of them. Wider is fine: rows are checked again.
         let (mut lo, mut hi) = (pre.clone(), prefix_end(&pre));
         let mut range = false;
-        if let Some(p) = first.filter(|p| !p.desc) {
+        if let Some(p) = first {
             let kind = &t.columns[p.col].kind;
             let key = |v: &Value| -> Option<Vec<u8>> {
-                let mut k = pre.clone();
-                if text_key(kind) == TextKey::No {
-                    key_encode(&mut k, &exact(v, kind)?, kind, None, false);
-                } else {
-                    k.extend(text_form(v, None)?);
+                if text_key(kind) != TextKey::No {
+                    return text_form(v, None);
                 }
+                let mut k = Vec::new();
+                key_encode(&mut k, &exact(v, kind)?, kind, None, false);
                 Some(k)
             };
+            let (mut low, mut high): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
             for c in by_col.get(&p.col).into_iter().flatten() {
                 let Cond::Range { lo: l, hi: h } = c else { continue };
                 if let Some(k) = l.as_ref().and_then(|(v, _)| key(v)) {
-                    lo = lo.max(k);
-                    range = true;
+                    low = low.max(Some(k));
                 }
-                if let Some(k) = h.as_ref().and_then(|(v, _)| key(v)) {
-                    hi = hi.min(prefix_end(&k));
-                    range = true;
+                if let Some(k) = h.as_ref().and_then(|(v, _)| key(v)).map(|k| prefix_end(&k)) {
+                    high = Some(high.map_or(k.clone(), |h| h.min(k)));
                 }
+            }
+            if low.is_some() || high.is_some() {
+                range = true;
+                let (from, to) = text_range(low, high, p.desc);
+                lo = [&pre[..], &from.unwrap_or_default()].concat();
+                hi = to.map_or(hi, |to| [&pre[..], &to].concat());
             }
         }
         let score = (fixed.len(), range, false);
@@ -2554,6 +2558,24 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
     plan_from(&src.def, &conditions(si, conds, sources, bound, ctx))
+}
+
+/// `plan_for`, but None where the plan would read so much of an index that
+/// reading the rows as they lie costs less: each entry leads to a row
+/// elsewhere, some four times the work of a row read in passing.
+fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
+}
+
+/// An index of fewer entries is read either way in no time.
+const WIDE_FROM: u64 = 20_000;
+
+fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
+    let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
+    let start = prefix(t.id, ix.id);
+    let Some(all) = rd.about(&start, &prefix_end(&start)).filter(|&n| n >= WIDE_FROM) else { return false };
+    let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
+    read * 4 > all
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3612,7 +3634,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     if subquery || !how.splits() || !filter.iter().all(pure) {
         return None;
     }
-    let (start, end) = match plan_for(src, 0, filter, sources, &vec![None], ctx) {
+    let (start, end) = match plan_worth(src, 0, filter, sources, &vec![None], rd, ctx) {
         None => (prefix(src.def.id, 0), prefix(src.def.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),
@@ -4845,6 +4867,9 @@ impl Reader for Derived<'_> {
     }
     fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
         !derived_key(s) && self.base.parallel(s, e, work)
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        if derived_key(s) { None } else { self.base.about(s, e) }
     }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if derived_key(s) {
@@ -8334,6 +8359,12 @@ mod tests {
         for (sql, most) in [
             ("SELECT m FROM a WHERE g = 2 ORDER BY m DESC LIMIT 3", 20),
             ("SELECT m FROM a WHERE g = 2 ORDER BY m LIMIT 9", 40),
+            ("SELECT m FROM a WHERE g = 2 AND m < '2026-01-20' ORDER BY m DESC LIMIT 3", 20),
+            ("SELECT m FROM a WHERE g = 2 AND m > '2026-01-20' ORDER BY m LIMIT 3", 20),
+            ("SELECT m FROM a WHERE g = 2 AND m >= '2026-01-20 10:00:00' AND m <= '2026-01-22' ORDER BY m DESC", 60),
+            ("SELECT d FROM a WHERE d > '2026-04-01' ORDER BY d LIMIT 3", 30),
+            ("SELECT d FROM a WHERE d <= '2026-04-01' ORDER BY d DESC LIMIT 3", 20),
+            ("SELECT d FROM a WHERE d < '2026-01-02' ORDER BY d DESC", 99),
             ("SELECT id FROM a WHERE s = 'zz' ORDER BY id LIMIT 3", 20),
             ("SELECT id FROM a WHERE e = 'x' ORDER BY id DESC LIMIT 3", 20),
             ("SELECT x.id, y.id FROM b x JOIN a y ON y.d = x.d WHERE x.id < 9 ORDER BY 1, 2", 900),

@@ -623,6 +623,12 @@ impl Reader for Local<'_> {
             work(&mut |f| rows(&mut |at, k, v| moved.show(k, v, &mut |k, v| f(at, k, v))))
         })
     }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        match self.of.table(start) {
+            None => self.rd.about(start, end),
+            Some(_) => self.rd.about(&self.of.bound(start), &self.of.bound(end)),
+        }
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.count(&self.of.bound(start), &self.of.bound(end))
     }

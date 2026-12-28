@@ -29,6 +29,7 @@ module.exports = {
     const val = () => ({ s: r.pick(["'dev'", "'DEV1'", "'a'", "'a b'", "'zz'", "''"]), d: `'2026-01-${r.pick(['0' + (1 + r.below(9)), '11'])}'`, b: r.pick(["'x'", "'X'", "''"]), h: r.below(5), v: r.below(180) - 60 })[like];
     return r.one(
       () => `SELECT id FROM en WHERE ${r.pick(['', `h = ${r.below(4)} AND `])}${r.pick([() => `${like} ${r.pick(['=', '<', '<=', '>', '>=', '<=>'])} ${val()}`, () => `${like} BETWEEN ${val()} AND ${val()}`, () => `${like} IN (${val()}, ${val()})`, () => `s LIKE '${r.pick(['dev%', 'D%', 'a%', 'a %', 'dé_%', 'a_b', 'dev', 'dev ', '%v', 'zz%', 'e%'])}'`])()} ORDER BY id`,
+      () => { const c = r.pick(['v', 'd']), at = () => (c === 'v' ? r.below(200) - 60 : `'2026-01-0${1 + r.below(9)}'`); return `SELECT ${c} FROM en WHERE ${c === 'v' ? r.pick([`g = ${r.below(5)}`, `s = 'dev1'`]) : `h = ${r.below(4)}`} AND ${c} ${r.pick(['<', '<=', '>', '>='])} ${at()}${r.pick(['', ` AND ${c} ${r.pick(['<', '>'])} ${at()}`])} ORDER BY ${c}${r.pick(['', ' DESC'])} LIMIT ${1 + r.below(9)}`; },
       () => `SELECT d, id FROM en WHERE h = ${r.below(4)}${r.pick(['', ` AND d ${r.pick(['<', '>='])} '2026-01-0${1 + r.below(9)}'`])} ORDER BY d DESC, id LIMIT ${1 + r.below(20)}`,
       () => `SELECT COUNT(*) n, SUM(e.id * f.id) t FROM en e JOIN en f ON ${r.pick(['f.h = e.h AND f.d = e.d', 'f.s = e.s', 'f.b = e.b', 'f.s = e.s AND f.id = e.id'])} WHERE e.id < ${1 + r.below(40)}`,
       () => `${grouped} ${order}${r.pick(['', ` LIMIT ${1 + r.below(5)}`])}`,

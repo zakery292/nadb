@@ -3012,6 +3012,9 @@ impl Reader for ViewReader {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         self.0.parallel(start, end, work)
     }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        Some(self.0.about(start, end))
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -4100,6 +4103,10 @@ impl Reader for TxReader<'_> {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         // (Staged writes and the record of reads are one thread's.)
         self.batch.is_empty() && self.log.is_none() && self.base.parallel(start, end, work)
+    }
+
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        if self.batch.is_empty() && self.log.is_none() { self.base.about(start, end) } else { None }
     }
 
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
