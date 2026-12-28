@@ -43,6 +43,20 @@ pub fn catalog_dropped_key(table: u32) -> Vec<u8> {
     k
 }
 
+/// A table that an ALTER TABLE is copying, a chunk at a time, into a new
+/// id (alter::step): the copy's state. One for each table's id.
+pub fn catalog_altering_key(table: u32) -> Vec<u8> {
+    let mut k = catalog_altering_prefix();
+    k.extend_from_slice(&table.to_be_bytes());
+    k
+}
+
+pub fn catalog_altering_prefix() -> Vec<u8> {
+    let mut k = prefix(0, 0);
+    k.push(b'L');
+    k
+}
+
 /// Smallest key above every key that starts with `p`.
 pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     let mut e = p.to_vec();

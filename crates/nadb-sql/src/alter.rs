@@ -7,9 +7,10 @@
 //! keys and NOT NULL checked. Catalog entry and rows change in one batch, so
 //! one log entry: readers see the old table or the new one, never a mix.
 //!
-//! The rewrite is the whole table in one batch: fine for application
-//! schemas (what ORMs migrate), not yet for tables of millions of rows
-//! (refused above ALTER_MAX_ROWS rather than building a huge entry).
+//! A table that fits one entry is rewritten in one batch. A bigger one is
+//! copied a chunk at a time into a new id and swapped in at the end (see
+//! `step`), once the server runs the steps (CHUNKED); until then it is one
+//! entry too, refused above ALTER_MAX_ROWS.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -732,14 +733,9 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         batch.put(catalog_table_key(&name), v);
         return Ok((batch, Outcome::default()));
     }
-    let mut batch = Batch::default();
-    let keys = table_keys(rd, old.id);
-    let rows: Vec<&(Vec<u8>, Vec<u8>)> = keys.iter().filter(|(k, _)| k.starts_with(&prefix(old.id, 0))).collect();
-    if rows.len() > ALTER_MAX_ROWS {
-        return Err(format!("ALTER TABLE rewrites the whole table in one step; {} has {} rows, over the {} nadb allows for now", name, rows.len(), ALTER_MAX_ROWS));
-    }
     let new_ai = w.cols.iter().any(|c| c.auto_increment && c.origin.is_none());
-    if new_ai && !rows.is_empty() {
+    let first_row = rd.scan(&prefix(old.id, 0), &prefix(old.id, 1), 1);
+    if new_ai && !first_row.is_empty() {
         return Err("adding an AUTO_INCREMENT column to a table with rows is not supported yet".into());
     }
     // Where each new column's values come from.
@@ -748,56 +744,46 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         .iter()
         .map(|c| w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)))
         .collect();
+    // More rows than one entry should carry: copied a chunk at a time into a
+    // new id, by `step`, and swapped in at the end (M3.7).
+    let (page, more) = rd.scan_page(&prefix(old.id, 0), &prefix(old.id, 1), chunk_rows() + 1, false);
+    let big = more || page.len() > chunk_rows() || page.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > CHUNK_BYTES;
+    drop(page);
+    if big && chunked() {
+        let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+        let c = Copying {
+            name: name.clone(),
+            old_id: old.id,
+            new_id: id,
+            sql,
+            from: from.clone(),
+            now: ctx.now.clone(),
+            rng: ctx.rng,
+            fk_checks: !s.no_fk_checks,
+            phase: Phase::Copy,
+            at: prefix(old.id, 0),
+            child: String::new(),
+            rows: 0,
+        };
+        let mut batch = Batch::default();
+        batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
+        batch.put(catalog_altering_key(old.id), c.encode());
+        return Ok((batch, Outcome { note: Some(COPYING.into()), ..Outcome::default() }));
+    }
+    let mut batch = Batch::default();
+    let keys = table_keys(rd, old.id);
+    let rows: Vec<&(Vec<u8>, Vec<u8>)> = keys.iter().filter(|(k, _)| k.starts_with(&prefix(old.id, 0))).collect();
+    if rows.len() > ALTER_MAX_ROWS {
+        return Err(format!("ALTER TABLE rewrites the whole table in one step; {} has {} rows, over the {} nadb allows for now", name, rows.len(), ALTER_MAX_ROWS));
+    }
     for (k, _) in &keys {
         batch.del(k.clone());
     }
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for (_, bytes) in rows {
-        let ov = row_decode(bytes, old.columns.len())?;
-        let mut vals = Vec::with_capacity(new.columns.len());
-        for (j, c) in new.columns.iter().enumerate() {
-            let v = match from[j] {
-                Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e))?,
-                Some(_) => Value::Null,
-                None if c.generated.is_some() => Value::Null,
-                None => {
-                    let d = default_value(c, ctx)?;
-                    if d.is_null() && !c.nullable {
-                        implicit_default(&c.kind).map(|v| v.coerce(&c.kind)).transpose()?.ok_or_else(|| format!("Invalid use of NULL value: column '{}' has no default for the existing rows", c.name))?
-                    } else {
-                        d
-                    }
-                }
-            };
-            vals.push(v);
-        }
-        for (ci, c) in new.columns.iter().enumerate() {
-            if let Some((e, _)) = &c.generated {
-                let snapshot = vals.clone();
-                let lookup = |_: Option<&str>, n: &str| new.column(n).map(|i| snapshot[i].clone());
-                vals[ci] = crate::eval::eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
-            }
-        }
-        for (ci, c) in new.columns.iter().enumerate() {
-            if !c.nullable && vals[ci].is_null() {
-                return Err(format!("Invalid use of NULL value: column '{}' has NULL in existing rows", c.name));
-            }
-        }
-        crate::checks::check_row(&new, &vals, ctx)?;
-        let pk = pk_bytes(&new, &vals);
-        let rk = row_key(&new, &pk);
-        if !seen.insert(rk.clone()) {
-            return Err(format!("Duplicate entry '{}' for key 'PRIMARY'", show(&new.pk.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>())));
-        }
-        batch.put(rk, row_encode(&vals));
-        for ix in &new.indexes {
-            let (k, v, unique) = index_entry(&new, ix, &vals, &pk);
-            if unique && !seen.insert(k.clone()) {
-                return Err(format!("Duplicate entry '{}' for key '{}.{}'", show(&ix.parts.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>()), w.short, ix.name));
-            }
-            batch.put(k, v);
-        }
+        let vals = convert(&old, &new, &from, bytes, ctx)?;
+        put_row(&new, &w.short, &vals, &mut batch, &mut seen, None)?;
         written.push(vals);
     }
     // Rows must satisfy the foreign keys of the new definition (checked once
@@ -814,7 +800,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         for c in crate::fk::referrers(&cat2, &new) {
             for (_, bytes) in table_keys(rd, c.id).iter().filter(|(k, _)| k.starts_with(&prefix(c.id, 0))) {
                 let vals = row_decode(bytes, c.columns.len())?;
-                crate::fk::check_child(&cat2, &c, &vals, None, rd, &batch).map_err(|e| format!("Cannot change table '{}': rows of {} would lose their parent: {}", name, c.name, e))?;
+                crate::fk::check_child(&cat2, &c, &vals, None, rd, &batch).map_err(|e| referrer_error(&name, &c.name, e))?;
             }
         }
     }
@@ -822,6 +808,396 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
     Ok((batch, Outcome::default()))
+}
+
+fn referrer_error(name: &str, child: &str, e: String) -> String {
+    format!("Cannot change table '{}': rows of {} would lose their parent: {}", name, child, e)
+}
+
+/// One old row under the new definition: values carried by column, new
+/// columns given their default, generated ones computed, NOT NULL and the
+/// checks asked.
+fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<Value>, String> {
+    let ov = row_decode(bytes, old.columns.len())?;
+    let mut vals = Vec::with_capacity(new.columns.len());
+    for (j, c) in new.columns.iter().enumerate() {
+        let v = match from[j] {
+            Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e))?,
+            Some(_) => Value::Null,
+            None if c.generated.is_some() => Value::Null,
+            None => {
+                let d = default_value(c, ctx)?;
+                if d.is_null() && !c.nullable {
+                    implicit_default(&c.kind).map(|v| v.coerce(&c.kind)).transpose()?.ok_or_else(|| format!("Invalid use of NULL value: column '{}' has no default for the existing rows", c.name))?
+                } else {
+                    d
+                }
+            }
+        };
+        vals.push(v);
+    }
+    for (ci, c) in new.columns.iter().enumerate() {
+        if let Some((e, _)) = &c.generated {
+            let snapshot = vals.clone();
+            let lookup = |_: Option<&str>, n: &str| new.column(n).map(|i| snapshot[i].clone());
+            vals[ci] = crate::eval::eval(e, &lookup, ctx).and_then(|v| v.coerce(&c.kind)).map_err(|e| format!("generated column {}: {}", c.name, e))?;
+        }
+    }
+    for (ci, c) in new.columns.iter().enumerate() {
+        if !c.nullable && vals[ci].is_null() {
+            return Err(format!("Invalid use of NULL value: column '{}' has NULL in existing rows", c.name));
+        }
+    }
+    crate::checks::check_row(new, &vals, ctx)?;
+    Ok(vals)
+}
+
+/// Write a converted row and its index entries, refusing a key already
+/// taken: in this entry (`seen`), or, for a copy in chunks, by an earlier
+/// chunk (`store`).
+fn put_row(new: &TableDef, short: &str, vals: &[Value], batch: &mut Batch, seen: &mut HashSet<Vec<u8>>, store: Option<&dyn Reader>) -> Result<(), String> {
+    let taken = |k: &Vec<u8>, seen: &mut HashSet<Vec<u8>>| !seen.insert(k.clone()) || store.is_some_and(|rd| rd.get(k).is_some());
+    let pk = pk_bytes(new, vals);
+    let rk = row_key(new, &pk);
+    if taken(&rk, seen) {
+        return Err(format!("Duplicate entry '{}' for key 'PRIMARY'", show(&new.pk.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>())));
+    }
+    batch.put(rk, row_encode(vals));
+    for ix in &new.indexes {
+        let (k, v, unique) = index_entry(new, ix, vals, &pk);
+        if unique && taken(&k, seen) {
+            return Err(format!("Duplicate entry '{}' for key '{}.{}'", show(&ix.parts.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>()), short, ix.name));
+        }
+        batch.put(k, v);
+    }
+    Ok(())
+}
+
+// ---------- ALTER of a table too big for one entry (M3.7) ----------
+//
+// The ALTER's own entry checks all an ALTER checks, takes a new table id
+// and writes the copy's state (catalog_altering_key of the old id). Then
+// `step`, run by the Peacekeeper's loop like ddl::sweep, copies the rows a
+// chunk at a time into the new id (Phase::Copy), asks the foreign keys of
+// the new definition of every copied row (Phase::OwnKeys: a row may name
+// one copied after it) and the rows of tables whose keys point at it
+// (Phase::Referrers), then swaps: the name points at the new id, the
+// AUTO_INCREMENT counter moves, the old id goes to the sweep. Foreign keys
+// and views name the table, not its id: they follow. Everything a step
+// needs is in the state and the store, so the copy goes on after the
+// client has gone and after a new Peacekeeper takes over. A failure drops
+// the state and hands the new id to the sweep: the old table is as it
+// was, and the error is the ALTER's. Until the end the table takes no
+// write and no other DDL (refuse_while_copying; the server holds them
+// back, waiting as for a lock).
+
+/// Rows and bytes one step copies at most.
+pub const CHUNK_ROWS: usize = 5_000;
+pub const CHUNK_BYTES: usize = 1 << 20;
+
+/// Outcome.note of an ALTER whose copy goes on in steps: its client is
+/// answered by the step that ends it.
+pub const COPYING: &str = "copying in steps";
+
+/// Set by a server that runs `step`: before that, a big ALTER is one entry
+/// as before (up to ALTER_MAX_ROWS).
+pub static CHUNKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Tests: chunks of this many rows on this thread (0: as the server).
+    pub(crate) static TEST_CHUNK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn chunk_rows() -> usize {
+    match TEST_CHUNK_ROWS.with(|c| c.get()) {
+        0 => CHUNK_ROWS,
+        n => n,
+    }
+}
+
+fn chunked() -> bool {
+    TEST_CHUNK_ROWS.with(|c| c.get()) != 0 || CHUNKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Copy,
+    OwnKeys,
+    Referrers,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Copying {
+    name: String,
+    old_id: u32,
+    new_id: u32,
+    /// The new CREATE TABLE.
+    sql: String,
+    from: Vec<Option<usize>>,
+    /// The ALTER's time and random seed: a default of NOW() or UUID() is
+    /// what it was at the ALTER, in every chunk.
+    now: String,
+    rng: u64,
+    fk_checks: bool,
+    phase: Phase,
+    /// The next key to read.
+    at: Vec<u8>,
+    /// Phase::Referrers: the table being read.
+    child: String,
+    rows: u64,
+}
+
+impl Copying {
+    const VERSION: u8 = 1;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut o = vec![Self::VERSION, self.phase as u8, self.fk_checks as u8];
+        o.extend_from_slice(&self.old_id.to_be_bytes());
+        o.extend_from_slice(&self.new_id.to_be_bytes());
+        o.extend_from_slice(&self.rng.to_be_bytes());
+        o.extend_from_slice(&self.rows.to_be_bytes());
+        for b in [self.name.as_bytes(), self.sql.as_bytes(), self.now.as_bytes(), &self.at, self.child.as_bytes()] {
+            o.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            o.extend_from_slice(b);
+        }
+        o.extend_from_slice(&(self.from.len() as u32).to_be_bytes());
+        for f in &self.from {
+            o.extend_from_slice(&f.map_or(u32::MAX, |i| i as u32).to_be_bytes());
+        }
+        o
+    }
+
+    fn decode(b: &[u8]) -> Option<Copying> {
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let x = b.get(at..at.checked_add(n)?)?;
+            at += n;
+            Some(x)
+        };
+        let head = take(3)?;
+        if head[0] != Self::VERSION {
+            return None;
+        }
+        let phase = match head[1] {
+            0 => Phase::Copy,
+            1 => Phase::OwnKeys,
+            2 => Phase::Referrers,
+            _ => return None,
+        };
+        let fk_checks = head[2] != 0;
+        let u32_ = |x: &[u8]| u32::from_be_bytes(x.try_into().unwrap());
+        let u64_ = |x: &[u8]| u64::from_be_bytes(x.try_into().unwrap());
+        let old_id = u32_(take(4)?);
+        let new_id = u32_(take(4)?);
+        let rng = u64_(take(8)?);
+        let rows = u64_(take(8)?);
+        let mut parts = Vec::new();
+        for _ in 0..5 {
+            let n = u32_(take(4)?) as usize;
+            parts.push(take(n)?.to_vec());
+        }
+        let n = u32_(take(4)?) as usize;
+        let mut from = Vec::with_capacity(n);
+        for _ in 0..n {
+            from.push(Some(u32_(take(4)?)).filter(|&i| i != u32::MAX).map(|i| i as usize));
+        }
+        let text = |v: Vec<u8>| String::from_utf8(v).ok();
+        let mut parts = parts.into_iter();
+        Some(Copying {
+            name: text(parts.next()?)?,
+            sql: text(parts.next()?)?,
+            now: text(parts.next()?)?,
+            at: parts.next()?,
+            child: text(parts.next()?)?,
+            old_id,
+            new_id,
+            rng,
+            rows,
+            from,
+            phase,
+            fk_checks,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn tests_round_trip() {
+    let c = Copying { name: "app.t".into(), old_id: 7, new_id: 9, sql: "CREATE TABLE t (id INT PRIMARY KEY)".into(), from: vec![Some(0), None, Some(3)], now: "2026-12-27 00:00:00.000000".into(), rng: 42, fk_checks: true, phase: Phase::Referrers, at: vec![0, 0, 0, 9, 0, 0, 1, 0], child: "app.k".into(), rows: 12 };
+    assert_eq!(Copying::decode(&c.encode()), Some(c.clone()));
+    let b = c.encode();
+    for n in 0..b.len() {
+        assert_eq!(Copying::decode(&b[..n]), None, "cut at {}", n);
+    }
+}
+
+/// What a step did.
+#[derive(Debug)]
+pub enum Step {
+    /// A chunk: rows copied or checked so far.
+    Chunk { batch: Batch, table: String, rows: u64 },
+    /// The swap: the ALTER is done.
+    Done { batch: Batch, table: String },
+    /// The ALTER failed: the batch drops its copy; `error` is its answer.
+    Failed { batch: Batch, table: String, error: String },
+}
+
+/// The tables ALTERs are copying, by full name.
+pub fn copying(rd: &dyn Reader) -> Vec<String> {
+    let p = catalog_altering_prefix();
+    rd.scan(&p, &prefix_end(&p), 64).iter().filter_map(|(_, v)| Copying::decode(v)).map(|c| c.name).collect()
+}
+
+/// The next step of the oldest-started copy, None when there is none.
+pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
+    let p = catalog_altering_prefix();
+    let (key, v) = rd.scan(&p, &prefix_end(&p), 1).pop()?;
+    let fail = |table: String, new_id: u32, error: String| {
+        let mut batch = Batch::default();
+        batch.del(key.clone());
+        crate::ddl::leave_rows(new_id, &mut batch);
+        Step::Failed { batch, table, error }
+    };
+    let Some(mut c) = Copying::decode(&v) else {
+        // A state this build cannot read: drop it (the old table is whole).
+        let mut batch = Batch::default();
+        batch.del(key.clone());
+        return Some(Step::Failed { batch, table: String::new(), error: "ALTER TABLE stopped: its copy's state is unreadable".into() });
+    };
+    let Some(old) = cat.get(&c.name).filter(|t| t.id == c.old_id).cloned() else {
+        return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: table {} changed while it was copied", c.name)));
+    };
+    let new = match crate::parse_script(&c.sql).map_err(|e| e.to_string()).and_then(|mut v| match v.drain(..).next().map(|p| p.stmt) {
+        Some(Stmt::CreateTable(ct)) => TableDef::new(&ct, c.new_id, &c.name).map(Arc::new),
+        _ => Err("not a CREATE TABLE".into()),
+    }) {
+        Ok(t) => t,
+        Err(e) => return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: {}", e))),
+    };
+    let mut cat2 = cat.clone();
+    cat2.tables.insert(c.name.clone(), new.clone());
+    let short = c.name.rsplit_once('.').map_or(c.name.as_str(), |(_, s)| s).to_string();
+    let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, ..Ctx::default() };
+    let mut batch = Batch::default();
+    let began = std::time::Instant::now();
+    let r: Result<(), String> = (|| {
+        match c.phase {
+            Phase::Copy => {
+                let end = prefix(c.old_id, 1);
+                let (page, more) = rd.scan_page(&c.at, &end, chunk_rows(), false);
+                let mut seen = HashSet::new();
+                let mut bytes = 0;
+                let mut stopped = None;
+                for (k, v) in &page {
+                    let vals = convert(&old, &new, &c.from, v, &mut ctx)?;
+                    put_row(&new, &short, &vals, &mut batch, &mut seen, Some(rd))?;
+                    c.rows += 1;
+                    bytes += v.len();
+                    if bytes >= CHUNK_BYTES || began.elapsed() >= std::time::Duration::from_millis(50) {
+                        stopped = Some([k.as_slice(), &[0]].concat());
+                        break;
+                    }
+                }
+                match (stopped, page.last()) {
+                    (Some(at), _) => c.at = at,
+                    (None, Some((k, _))) if more => c.at = [k.as_slice(), &[0]].concat(),
+                    _ => {
+                        c.phase = Phase::OwnKeys;
+                        c.at = prefix(c.new_id, 0);
+                    }
+                }
+                // (The next rows of the copy keep the seed's sequence.)
+                c.rng = ctx.rng;
+            }
+            Phase::OwnKeys => {
+                if !c.fk_checks || new.foreign_keys.is_empty() {
+                    c.phase = Phase::Referrers;
+                    c.at = Vec::new();
+                    return Ok(());
+                }
+                let (page, more) = rd.scan_page(&c.at, &prefix(c.new_id, 1), chunk_rows(), false);
+                for (_, v) in &page {
+                    let vals = row_decode(v, new.columns.len())?;
+                    crate::fk::check_child(&cat2, &new, &vals, None, rd, &batch)?;
+                    c.rows += 1;
+                }
+                match page.last() {
+                    Some((k, _)) if more => c.at = [k.as_slice(), &[0]].concat(),
+                    _ => {
+                        c.phase = Phase::Referrers;
+                        c.at = Vec::new();
+                    }
+                }
+            }
+            Phase::Referrers => {
+                let kids: Vec<Arc<TableDef>> = if c.fk_checks { crate::fk::referrers(&cat2, &new).into_iter().filter(|k| k.name != c.name).collect() } else { Vec::new() };
+                // The table being read, or the next one by name.
+                let Some(kid) = kids.iter().find(|k| c.child.is_empty() || k.name.as_str() >= c.child.as_str()).cloned() else {
+                    return swap(&c, &old, &mut batch, rd);
+                };
+                if kid.name != c.child {
+                    c.child = kid.name.clone();
+                    c.at = prefix(kid.id, 0);
+                }
+                let (page, more) = rd.scan_page(&c.at, &prefix(kid.id, 1), chunk_rows(), false);
+                for (_, v) in &page {
+                    let vals = row_decode(v, kid.columns.len())?;
+                    crate::fk::check_child(&cat2, &kid, &vals, None, rd, &batch).map_err(|e| referrer_error(&c.name, &kid.name, e))?;
+                }
+                match page.last() {
+                    Some((k, _)) if more => c.at = [k.as_slice(), &[0]].concat(),
+                    _ => {
+                        // On to the next table by name.
+                        c.child = format!("{}\u{0}", kid.name);
+                        c.at = Vec::new();
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = r {
+        return Some(fail(c.name.clone(), c.new_id, e));
+    }
+    if batch.changes.contains_key(&catalog_table_key(&c.name)) {
+        return Some(Step::Done { batch, table: c.name });
+    }
+    batch.put(key, c.encode());
+    Some(Step::Chunk { batch, table: c.name.clone(), rows: c.rows })
+}
+
+/// The copy is whole and checked: the name takes the new id.
+fn swap(c: &Copying, old: &TableDef, batch: &mut Batch, rd: &dyn Reader) -> Result<(), String> {
+    let mut v = c.new_id.to_be_bytes().to_vec();
+    v.extend_from_slice(c.sql.as_bytes());
+    batch.put(catalog_table_key(&c.name), v);
+    if let Some(n) = rd.get(&catalog_autoinc_key(old.id)) {
+        batch.put(catalog_autoinc_key(c.new_id), n);
+        batch.del(catalog_autoinc_key(old.id));
+    }
+    crate::ddl::leave_rows(old.id, batch);
+    batch.del(catalog_altering_key(old.id));
+    Ok(())
+}
+
+/// A batch that writes the rows of a table an ALTER is copying, or changes
+/// its definition, is refused as a write that waited too long for a lock
+/// (MySQL's 1205): its rows would be missing from the copy. exec::execute
+/// asks it of every statement; a COMMIT's batch must be asked it too.
+pub fn refuse_while_copying(batch: &Batch, rd: &dyn Reader) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let p = catalog_altering_prefix();
+    for (k, v) in rd.scan(&p, &prefix_end(&p), 64) {
+        let Some(c) = Copying::decode(&v) else { continue };
+        let rows = c.old_id.to_be_bytes();
+        let has = |x: &Vec<u8>| batch.changes.contains_key(x);
+        let touched = batch.changes.range(rows.to_vec()..prefix_end(&rows)).next().is_some() || has(&catalog_table_key(&c.name)) || has(&catalog_dropped_key(c.old_id)) || has(&k);
+        if touched {
+            return Err(format!("Lock wait timeout exceeded; try restarting transaction (table {} is being altered)", c.name));
+        }
+    }
+    Ok(())
 }
 
 fn show(vals: &[Value]) -> String {

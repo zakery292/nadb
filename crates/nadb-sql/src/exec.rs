@@ -32,7 +32,9 @@ impl Batch {
     /// node reload its catalog after every statement.
     pub fn touches_catalog(&self) -> bool {
         let cat = prefix(0, 0);
-        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G')))
+        // (Nor the state of an ALTER's copy: only its last entry, which
+        // writes the new definition, changes the catalog.)
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
     }
 
     /// Log payload: tag, count, then (key, flag, value).
@@ -235,12 +237,16 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     crate::query::refuse_lock_in_write(stmt)?;
     let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
-    match stmt {
+    let done = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(&qualify(s, &a.name), cat, rd, ctx, s, run),
         Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(&qualify(s, &ct.name), cat, rd, ctx, s, run),
         _ => run(rd, ctx),
-    }
+    }?;
+    // A table an ALTER is copying takes no write and no other DDL until it
+    // ends (the server holds them back; this is the last word).
+    crate::alter::refuse_while_copying(&done.0, rd)?;
+    Ok(done)
 }
 
 fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -1135,13 +1141,151 @@ mod tests {
     }
 
     fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
+        // Every ALTER here of more than 3 rows is copied in chunks, each
+        // step from a fresh catalog, as after a stop (alter::step).
+        crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(3));
         let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
         let cat = Catalog::load(db)?;
         let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
         let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &Session { database: "app".into(), ..Default::default() })?;
         let b = Batch::decode(&b.encode()).unwrap(); // through the log format
         db.apply(&b);
+        if o.note.as_deref() == Some(crate::alter::COPYING) {
+            return steps(db).map(|_| Outcome::default());
+        }
         Ok(o)
+    }
+
+    /// Run an ALTER's steps to its end: how many.
+    fn steps(db: &Mem) -> Result<usize, String> {
+        for n in 1.. {
+            let cat = Catalog::load(db)?;
+            match crate::alter::step(&cat, db) {
+                None => return Ok(n - 1),
+                Some(crate::alter::Step::Chunk { batch, .. }) => db.apply(&Batch::decode(&batch.encode()).unwrap()),
+                Some(crate::alter::Step::Done { batch, .. }) => {
+                    db.apply(&Batch::decode(&batch.encode()).unwrap());
+                    return Ok(n);
+                }
+                Some(crate::alter::Step::Failed { batch, error, .. }) => {
+                    db.apply(&Batch::decode(&batch.encode()).unwrap());
+                    return Err(error);
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    /// M3.7: an ALTER of a table bigger than one entry is copied in chunks
+    /// into a new id and swapped in; (a) the table takes no write meanwhile,
+    /// reads see the old table; (b) bounded chunks; (c) a failure halfway
+    /// leaves the old table as it was and the copy to the sweep; (d) the
+    /// copy needs nothing but the store; (e) a small table is one entry;
+    /// (f) foreign keys to and from it, and views, follow the swap.
+    #[test]
+    fn alter_in_chunks() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        let start = |sql: &str| {
+            crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(3));
+            let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+            let (b, o) = execute(&stmt, sql, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(1_798_329_600_000_000, 42), &Session { database: "app".into(), ..Default::default() }).unwrap();
+            db.apply(&b);
+            o
+        };
+        run(&db, "CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f'), (7, 'g')").unwrap();
+        run(&db, "CREATE TABLE c (id INT AUTO_INCREMENT PRIMARY KEY, p INT, up INT, v VARCHAR(10), FOREIGN KEY (p) REFERENCES p (id), FOREIGN KEY (up) REFERENCES c (id))").unwrap();
+        run(&db, "INSERT INTO c (p, up, v) VALUES (1, NULL, 'x1'), (2, 1, 'x2'), (3, 2, 'x3'), (4, 3, 'x4'), (5, 4, 'x5'), (6, 5, 'x6'), (7, 6, 'x7'), (7, 7, 'x8')").unwrap();
+        run(&db, "UPDATE c SET up = 8 WHERE id = 1").unwrap(); // a parent copied after its child
+        run(&db, "CREATE VIEW cv AS SELECT id, v FROM c").unwrap();
+        let old_id = Catalog::load(&db).unwrap().get("app.c").unwrap().id;
+
+        // (a) and (d): started, then stopped after each chunk.
+        assert_eq!(start("ALTER TABLE c ADD COLUMN at DATETIME DEFAULT CURRENT_TIMESTAMP, ADD UNIQUE KEY (v)").note.as_deref(), Some(crate::alter::COPYING));
+        assert_eq!(crate::alter::copying(&db), vec!["app.c"]);
+        let cat = Catalog::load(&db).unwrap();
+        let Some(crate::alter::Step::Chunk { batch, rows, .. }) = crate::alter::step(&cat, &db) else { panic!() };
+        assert_eq!(rows, 3, "(b) a chunk of three");
+        db.apply(&batch);
+        assert_eq!(r("SELECT COUNT(*) FROM c"), vec!["8"], "reads see the old table");
+        assert_eq!(r("SELECT * FROM c WHERE id = 1"), vec!["1,1,8,x1"]);
+        for w in ["INSERT INTO c (p, v) VALUES (1, 'y')", "UPDATE c SET v = 'z' WHERE id = 2", "UPDATE c SET up = NULL WHERE id = 1", "ALTER TABLE c ADD COLUMN q INT", "DROP TABLE c", "TRUNCATE c", "RENAME TABLE c TO c2"] {
+            assert!(run(&db, w).unwrap_err().starts_with("Lock wait timeout exceeded"), "{}", w);
+        }
+        // A cascade from another table into it is a write to it too.
+        assert!(run(&db, "DELETE FROM p WHERE id = 7").unwrap_err().contains("Lock wait timeout exceeded") || r("SELECT COUNT(*) FROM p") == vec!["7"]);
+        // Other tables carry on.
+        run(&db, "INSERT INTO p VALUES (8, 'h')").unwrap();
+        let n = steps(&db).unwrap();
+        assert!(n >= 4, "three more chunks, the checks, the swap: {}", n);
+        assert!(crate::alter::copying(&db).is_empty());
+        assert_eq!(r("SELECT id, p, up, v, at FROM c ORDER BY id LIMIT 2"), vec!["1,1,8,x1,2026-12-27 00:00:00", "2,2,1,x2,2026-12-27 00:00:00"]);
+        assert_eq!(r("SELECT COUNT(DISTINCT at), COUNT(*) FROM c"), vec!["1,8"], "one time for every chunk");
+        // (f) the view, the keys to and from it, the counter, the new index.
+        assert_eq!(r("SELECT COUNT(*) FROM cv"), vec!["8"]);
+        assert!(run(&db, "INSERT INTO c (p, v) VALUES (99, 'n')").unwrap_err().contains("foreign key constraint fails"));
+        assert!(run(&db, "DELETE FROM p WHERE id = 1").unwrap_err().contains("foreign key constraint fails"));
+        run(&db, "INSERT INTO c (p, up, v) VALUES (8, 1, 'x9')").unwrap();
+        assert_eq!(r("SELECT MAX(id) FROM c"), vec!["9"], "the AUTO_INCREMENT counter moved");
+        let e = run(&db, "INSERT INTO c (p, v) VALUES (1, 'x9')");
+        assert!(e.as_ref().is_err_and(|e| e.to_lowercase().contains("duplicate entry 'x9'")), "{:?}", e);
+        // The old id goes to the sweep.
+        assert_ne!(Catalog::load(&db).unwrap().get("app.c").unwrap().id, old_id);
+        while crate::ddl::sweep(&db).1.affected > 0 {
+            let (b, _) = crate::ddl::sweep(&db);
+            db.apply(&b);
+        }
+        let (b, _) = crate::ddl::sweep(&db);
+        db.apply(&b);
+        assert!(db.0.borrow().keys().all(|k| k[..4] != old_id.to_be_bytes()), "old rows cleared");
+
+        // (c) a failure halfway: a duplicate in the fourth chunk.
+        run(&db, "UPDATE c SET v = 'x1' WHERE id = 9").unwrap_err();
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, k INT)").unwrap();
+        run(&db, "INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 1)").unwrap();
+        let did = Catalog::load(&db).unwrap().get("app.d").unwrap().id;
+        let e = run(&db, "ALTER TABLE d ADD UNIQUE KEY k (k)").unwrap_err();
+        assert_eq!(e, "Duplicate entry '1' for key 'd.k'");
+        assert_eq!(Catalog::load(&db).unwrap().get("app.d").unwrap().id, did, "the old table stays");
+        assert_eq!(r("SELECT COUNT(*), SUM(k) FROM d"), vec!["10,46"]);
+        assert!(crate::alter::copying(&db).is_empty());
+        run(&db, "INSERT INTO d VALUES (11, 1)").unwrap();
+        loop {
+            let (b, o) = crate::ddl::sweep(&db);
+            db.apply(&b);
+            if o.affected == 0 {
+                break;
+            }
+        }
+        assert!(db.0.borrow().keys().all(|k| k[..4] != (did + 1).to_be_bytes() && k[..4] != (did + 2).to_be_bytes()), "the copy is swept");
+        // A child that would lose its parent, found after the copy.
+        assert!(run(&db, "ALTER TABLE p MODIFY name VARCHAR(10) COLLATE utf8mb4_bin").is_ok());
+        run(&db, "CREATE TABLE pk (k VARCHAR(5) PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO pk VALUES ('a'), ('b'), ('c'), ('d'), ('e'), ('f'), ('g')").unwrap();
+        run(&db, "CREATE TABLE ck (id INT PRIMARY KEY, k VARCHAR(5), FOREIGN KEY (k) REFERENCES pk (k))").unwrap();
+        run(&db, "INSERT INTO ck VALUES (1, 'b'), (2, 'c'), (3, 'd'), (4, 'e'), (5, 'G')").unwrap();
+        let e = run(&db, "ALTER TABLE pk MODIFY k VARCHAR(5) COLLATE utf8mb4_bin").unwrap_err();
+        assert!(e.starts_with("Cannot change table 'app.pk': rows of app.ck would lose their parent"), "{}", e);
+        assert_eq!(r("SELECT COUNT(*) FROM ck JOIN pk USING (k)"), vec!["5"], "pk as it was");
+
+        // (e) a small table: one entry, no copy.
+        run(&db, "CREATE TABLE s (id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO s VALUES (1), (2), (3)").unwrap();
+        assert_eq!(start("ALTER TABLE s ADD COLUMN x INT DEFAULT 7").note, None);
+        assert_eq!(r("SELECT SUM(x) FROM s"), vec!["21"]);
+        // Off (no server running the steps): one entry, whatever the size.
+        crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(0));
+        let stmt = crate::parse_script("ALTER TABLE d ADD COLUMN z INT").unwrap().remove(0).stmt;
+        let (b, o) = execute(&stmt, "", &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
+        assert_eq!(o.note, None);
+        db.apply(&b);
+        assert_eq!(r("SELECT COUNT(z), COUNT(*) FROM d"), vec!["0,11"]);
+    }
+
+    #[test]
+    fn alter_state_round_trip() {
+        crate::alter::tests_round_trip();
     }
 
     /// The parallel path (prepare on threads, commit in order) gives the same
