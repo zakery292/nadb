@@ -1,0 +1,932 @@
+//! Native functions of MySQL that are neither dates (dates.rs), JSON
+//! (jsonfn.rs) nor among the first ones (eval.rs), and what is known of
+//! every one of them: how many arguments it takes and of what type it is.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::aes;
+use crate::eval::{as_float, compare, leading_number, Ctx};
+use crate::value::{Kind, Value};
+
+/// SLEEP's wait, as the thread that runs the statement does it; a wait of
+/// nothing asks whether to go on.
+pub type PauseFn = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
+
+/// What a statement's functions need beside the clock and the seed. Copies
+/// of it (one for each part of the statement) share what they remember.
+#[derive(Clone, Default)]
+pub struct Extra {
+    /// The session's `block_encryption_mode` (aes::MODES).
+    pub cipher: u8,
+    /// None where the statement must not wait: on the thread all writes
+    /// share. SLEEP and BENCHMARK are refused there.
+    pub pause: Option<PauseFn>,
+    kept: Arc<Mutex<Kept>>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// The generator of each RAND(constant) of the statement.
+    seeded: HashMap<u64, Seeded>,
+    /// What LAST_INSERT_ID(n) said last.
+    last_id: Option<u64>,
+}
+
+impl std::fmt::Debug for Extra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Extra({})", self.cipher)
+    }
+}
+
+impl Extra {
+    /// What LAST_INSERT_ID(n) said in this statement: the session's from now on.
+    pub fn last_id(&self) -> Option<u64> {
+        self.kept().last_id
+    }
+    /// For a statement that begins: nothing remembered yet.
+    pub fn begin(&mut self, modes: u8) {
+        self.cipher = crate::session::cipher(modes);
+        self.kept = Arc::default();
+    }
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// MySQL's generator (my_rnd) for RAND(seed).
+#[derive(Clone, Copy)]
+struct Seeded(u64, u64);
+
+const RAND_MAX: u64 = 0x3FFF_FFFF;
+
+impl Seeded {
+    fn new(seed: &Value) -> Seeded {
+        let n = bits(seed).unwrap_or(0) as u32;
+        Seeded(u64::from(n.wrapping_mul(0x10001).wrapping_add(55_555_555)) % RAND_MAX, u64::from(n.wrapping_mul(0x1000_0001)) % RAND_MAX)
+    }
+    fn next(&mut self) -> f64 {
+        self.0 = (self.0 * 3 + self.1) % RAND_MAX;
+        self.1 = (self.0 + self.1 + 33) % RAND_MAX;
+        self.0 as f64 / RAND_MAX as f64
+    }
+}
+
+/// Names only the parser gives: CHAR(... USING charset) with the charset
+/// first, and a LAST_INSERT_ID() that follows a LAST_INSERT_ID(n).
+pub const CHAR_USING: &str = "char using";
+pub const SAME_ID: &str = "same id";
+/// How JSON_VALUE's ERROR ON EMPTY and ERROR ON ERROR reach it.
+pub const ERROR: &str = "\u{1}error";
+
+/// Do two calls with the same arguments differ? Then it is called once for
+/// each row, in order, by one thread.
+pub fn varies(name: &str) -> bool {
+    matches!(name, "rand" | "uuid" | "uuid_short" | "random_bytes" | "sleep" | "last_insert_id" | SAME_ID)
+}
+
+const ANY: u8 = u8::MAX;
+
+/// Each function and its least and most arguments. Those that MySQL's
+/// grammar names (a wrong count is a syntax error) are in `GRAMMAR`.
+#[rustfmt::skip]
+const NATIVE: &[(&str, u8, u8)] = &[
+    ("abs", 1, 1), ("acos", 1, 1), ("adddate", 2, 3), ("addtime", 2, 2), ("aes_decrypt", 2, 6), ("aes_encrypt", 2, 6), ("any_value", 1, 1), ("ascii", 1, 1), ("asin", 1, 1), ("atan", 1, 2), ("atan2", 1, 2), ("avg", 1, ANY),
+    ("benchmark", 2, 2), ("bin", 1, 1), ("bin_to_uuid", 1, 2), ("bit_and", 1, 1), ("bit_count", 1, 1), ("bit_length", 1, 1), ("bit_or", 1, 1), ("bit_xor", 1, 1),
+    ("ceil", 1, 1), ("ceiling", 1, 1), ("char", 1, ANY), ("char_length", 1, 1), ("character_length", 1, 1), ("coalesce", 1, ANY), ("concat", 1, ANY), ("concat_ws", 2, ANY), ("connection_id", 0, 0), ("conv", 3, 3), ("convert_tz", 3, 3), ("cos", 1, 1), ("cot", 1, 1),
+    ("count", 1, ANY), ("crc32", 1, 1), ("cume_dist", 0, 0), ("curdate", 0, 0), ("current_date", 0, 0), ("current_role", 0, 0), ("current_time", 0, 1), ("current_timestamp", 0, 1), ("current_user", 0, 0), ("curtime", 0, 1),
+    ("database", 0, 0), ("date", 1, 1), ("date_add", 2, 3), ("date_format", 2, 2), ("date_sub", 2, 3), ("datediff", 2, 2), ("day", 1, 1), ("dayname", 1, 1), ("dayofmonth", 1, 1), ("dayofweek", 1, 1), ("dayofyear", 1, 1), ("degrees", 1, 1), ("dense_rank", 0, 0),
+    ("elt", 2, ANY), ("exp", 1, 1), ("export_set", 3, 5), ("extract", 1, 2), ("field", 2, ANY), ("find_in_set", 2, 2), ("first_value", 1, 1), ("floor", 1, 1), ("format", 2, 3), ("format_bytes", 1, 1), ("format_pico_time", 1, 1), ("found_rows", 0, 0),
+    ("from_base64", 1, 1), ("from_days", 1, 1), ("from_unixtime", 1, 2), ("get_format", 2, 2), ("get_lock", 2, 2), ("greatest", 2, ANY), ("group_concat", 1, ANY), ("grouping", 1, ANY), ("hex", 1, 1), ("hour", 1, 1),
+    ("if", 3, 3), ("ifnull", 2, 2), ("inet_aton", 1, 1), ("inet_ntoa", 1, 1), ("inet6_aton", 1, 1), ("inet6_ntoa", 1, 1), ("insert", 4, 4), ("instr", 2, 2), ("interval", 2, ANY), ("is_free_lock", 1, 1), ("is_ipv4", 1, 1), ("is_ipv4_compat", 1, 1),
+    ("is_ipv4_mapped", 1, 1), ("is_ipv6", 1, 1), ("is_used_lock", 1, 1), ("is_uuid", 1, 1), ("isnull", 1, 1),
+    ("json_array", 0, ANY), ("json_array_append", 3, ANY), ("json_array_insert", 3, ANY), ("json_arrayagg", 1, 1), ("json_contains", 2, 3), ("json_contains_path", 3, ANY), ("json_depth", 1, 1), ("json_extract", 2, ANY), ("json_insert", 3, ANY),
+    ("json_keys", 1, 2), ("json_length", 1, 2), ("json_merge", 2, ANY), ("json_merge_patch", 2, ANY), ("json_merge_preserve", 2, ANY), ("json_object", 0, ANY), ("json_objectagg", 2, 2), ("json_overlaps", 2, 2), ("json_pretty", 1, 1),
+    ("json_quote", 1, 1), ("json_remove", 2, ANY), ("json_replace", 3, ANY), ("json_search", 3, ANY), ("json_set", 3, ANY), ("json_storage_free", 1, 1), ("json_storage_size", 1, 1), ("json_type", 1, 1), ("json_unquote", 1, 1), ("json_valid", 1, 1),
+    ("json_value", 2, ANY), ("lag", 1, 3), ("last_day", 1, 1), ("last_insert_id", 0, 1), ("last_value", 1, 1), ("lcase", 1, 1), ("lead", 1, 3), ("least", 2, ANY), ("left", 2, 2), ("length", 1, 1), ("ln", 1, 1), ("localtime", 0, 1), ("localtimestamp", 0, 1),
+    ("locate", 2, 3), ("log", 1, 2), ("log10", 1, 1), ("log2", 1, 1), ("lower", 1, 1), ("lpad", 3, 3), ("ltrim", 1, 1), ("make_set", 2, ANY), ("makedate", 2, 2), ("maketime", 3, 3), ("max", 1, ANY), ("md5", 1, 1), ("microsecond", 1, 1), ("mid", 2, 3),
+    ("min", 1, ANY), ("minute", 1, 1), ("mod", 2, 2), ("month", 1, 1), ("monthname", 1, 1), ("name_const", 2, 2), ("now", 0, 1), ("nth_value", 2, 2), ("ntile", 1, 1), ("nullif", 2, 2), ("oct", 1, 1), ("octet_length", 1, 1), ("ord", 1, 1), ("percent_rank", 0, 0),
+    ("period_add", 2, 2), ("period_diff", 2, 2), ("pi", 0, 0), ("position", 2, 2), ("pow", 2, 2), ("power", 2, 2), ("quarter", 1, 1), ("quote", 1, 1), ("radians", 1, 1), ("rand", 0, 1), ("random_bytes", 1, 1), ("rank", 0, 0), ("regexp_instr", 2, 6),
+    ("regexp_like", 2, 3), ("regexp_replace", 3, 6), ("regexp_substr", 2, 5), ("release_all_locks", 0, 0), ("release_lock", 1, 1), ("repeat", 2, 2), ("replace", 3, 3), ("reverse", 1, 1), ("right", 2, 2), ("round", 1, 2), ("row_count", 0, 0), ("row_number", 0, 0),
+    ("rpad", 3, 3), ("rtrim", 1, 1), ("schema", 0, 0), ("sec_to_time", 1, 1), ("second", 1, 1), ("session_user", 0, 0), ("sha", 1, 1), ("sha1", 1, 1), ("sha2", 2, 2), ("sign", 1, 1), ("sin", 1, 1), ("sleep", 1, 1), ("soundex", 1, 1), ("space", 1, 1), ("sqrt", 1, 1),
+    ("std", 1, ANY), ("stddev", 1, ANY), ("stddev_pop", 1, ANY), ("stddev_samp", 1, ANY), ("str_to_date", 2, 2), ("strcmp", 2, 2), ("subdate", 2, 3), ("substr", 2, 3), ("substring", 2, 3), ("substring_index", 3, 3), ("subtime", 2, 2), ("sum", 1, ANY), ("sysdate", 0, 1),
+    ("system_user", 0, 0), ("tan", 1, 1), ("time", 1, 1), ("time_format", 2, 2), ("time_to_sec", 1, 1), ("timediff", 2, 2), ("timestamp", 1, 2), ("timestampadd", 3, 3), ("timestampdiff", 3, 3), ("to_base64", 1, 1), ("to_days", 1, 1), ("to_seconds", 1, 1),
+    ("trim", 1, 3), ("truncate", 2, 2), ("ucase", 1, 1), ("uncompress", 1, 1), ("uncompressed_length", 1, 1), ("unhex", 1, 1), ("unix_timestamp", 0, 1), ("upper", 1, 1), ("user", 0, 0), ("utc_date", 0, 0), ("utc_time", 0, 1), ("utc_timestamp", 0, 1),
+    ("uuid", 0, 0), ("uuid_short", 0, 0), ("uuid_to_bin", 1, 2), ("values", 1, 1), ("var_pop", 1, ANY), ("var_samp", 1, ANY), ("variance", 1, ANY), ("version", 0, 0), ("week", 1, 2), ("weekday", 1, 1), ("weekofyear", 1, 1), ("year", 1, 1), ("yearweek", 1, 2),
+];
+
+/// Those whose call the grammar spells out: MySQL's error for a wrong
+/// number of arguments is that of the syntax.
+const GRAMMAR: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value", 
+    "adddate", "ascii", "avg", "bit_and", "bit_or", "bit_xor", "char", "coalesce", "count", "curdate", "current_date", "current_time", "current_timestamp", "current_user", "curtime", "database", "date", "date_add", "date_sub", "day", "extract",
+    "format", "get_format", "group_concat", "grouping", "hour", "if", "insert", "interval", "json_arrayagg", "json_objectagg", "json_value", "left", "localtime", "localtimestamp", "max", "microsecond", "mid", "min", "minute", "mod", "month",
+    "now", "position", "quarter", "repeat", "replace", "reverse", "right", "row_count", "schema", "second", "session_user", "std", "stddev", "stddev_pop", "stddev_samp", "subdate", "substr", "substring", "sum", "sysdate", "system_user",
+    "time", "timestamp", "timestampadd", "timestampdiff", "trim", "truncate", "user", "utc_date", "utc_time", "utc_timestamp", "values", "var_pop", "var_samp", "variance", "week", "year",
+];
+
+/// Functions MySQL has and nadb has not (all of ST_... and MBR... too).
+#[rustfmt::skip]
+const MISSING: &[&str] = &[
+    "asymmetric_decrypt", "asymmetric_derive", "asymmetric_encrypt", "asymmetric_sign", "asymmetric_verify", "can_access_column", "can_access_database", "can_access_table", "can_access_user", "can_access_view", "charset", "coercibility", "collation", "compress",
+    "create_asymmetric_priv_key", "create_asymmetric_pub_key", "create_dh_parameters", "create_digest", "default", "extractvalue", "geomcollection", "geometrycollection", "get_dd_column_privileges", "get_dd_create_options", "get_dd_index_sub_part_length",
+    "gtid_subset", "gtid_subtract", "icu_version", "json_schema_valid", "json_schema_validation_report", "json_table", "linestring", "load_file", "master_pos_wait", "match", "multilinestring", "multipoint", "multipolygon", "point", "polygon",
+    "ps_current_thread_id", "ps_thread_id", "roles_graphml", "source_pos_wait", "statement_digest", "statement_digest_text", "updatexml", "validate_password_strength", "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids", "weight_string",
+];
+
+/// Why a call is refused before anything runs, if it is: an unknown name,
+/// or not the number of arguments it takes.
+pub fn refused(name: &str, args: usize) -> Option<String> {
+    let Some((_, least, most)) = NATIVE.iter().find(|(n, ..)| *n == name) else { return unknown(name) };
+    if args >= usize::from(*least) && (*most == ANY || args <= usize::from(*most)) {
+        return None;
+    }
+    Some(if GRAMMAR.contains(&name) { format!("You have an error in your SQL syntax: wrong number of arguments of {}", name.to_uppercase()) } else { format!("Incorrect parameter count in the call to native function '{}'", name.to_uppercase()) })
+}
+
+/// Why there is no such function here. (Names with a space, `collate` and
+/// `row` are the parser's own.)
+pub fn unknown(name: &str) -> Option<String> {
+    if NATIVE.iter().any(|(n, ..)| *n == name) || name.contains([' ', '\u{1}']) || matches!(name, "collate" | "row") {
+        return None;
+    }
+    let missing = MISSING.contains(&name) || name.starts_with("st_") || name.starts_with("mbr");
+    Some(if missing { format!("function {}() is not supported yet", name.to_uppercase()) } else { format!("FUNCTION {} does not exist", name) })
+}
+
+/// The type of those that give bytes, not text.
+pub fn bytes_kind(name: &str) -> Option<Kind> {
+    match name {
+        "inet6_aton" | "uuid_to_bin" => Some(Kind::Bytes { max: Some(16), fixed: false }),
+        "aes_encrypt" | "aes_decrypt" | "random_bytes" | "uncompress" | "char" | "unhex" | "from_base64" => Some(Kind::Bytes { max: None, fixed: false }),
+        _ => None,
+    }
+}
+
+/// The type of what a function gives, where its arguments do not matter.
+pub fn kind(name: &str) -> Option<Kind> {
+    Some(match name {
+        "acos" | "asin" | "atan" | "atan2" | "cos" | "cot" | "degrees" | "radians" | "sin" | "tan" => Kind::Float { single: false, unsigned: false },
+        "benchmark" | "bit_count" | "bit_length" | "grouping" | "interval" | "is_ipv4" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_ipv6" | "is_uuid" | "json_storage_free" | "json_storage_size" | "ord" | "period_add" | "period_diff" | "sleep" | "to_seconds"
+        | "uncompressed_length" => Kind::Int { bits: 64, unsigned: false },
+        _ if unsigned(name) => Kind::Int { bits: 64, unsigned: true },
+        _ => return None,
+    })
+}
+
+/// Is what it gives a BIGINT UNSIGNED?
+pub fn unsigned(name: &str) -> bool {
+    matches!(name, "inet_aton" | "uuid_short" | "last_insert_id" | SAME_ID | "crc32" | "bit_and" | "bit_or" | "bit_xor")
+}
+
+/// A value where MySQL wants an integer (val_int), as its 64 bits: of a
+/// text the digits it begins with, of bytes the number they are.
+pub fn bits(v: &Value) -> Option<u64> {
+    let signed = |v: i128| v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 as u64;
+    Some(match v {
+        Value::Null => return None,
+        Value::UInt(u) => *u,
+        Value::Int(i) => *i as u64,
+        Value::Bytes(b) => b[b.len().saturating_sub(8)..].iter().fold(0, |n, x| n << 8 | u64::from(*x)),
+        Value::Text(t) => digits(t),
+        Value::Json(t) => return bits(&crate::jsonfn::as_number(t)),
+        v => signed(v.as_i128().unwrap_or(0)),
+    })
+}
+
+fn digits(t: &str) -> u64 {
+    let t = t.trim_start();
+    let (neg, d) = t.strip_prefix('-').map_or((false, t.strip_prefix('+').unwrap_or(t)), |d| (true, d));
+    let n = d.bytes().take_while(u8::is_ascii_digit).try_fold(0u64, |n, c| n.checked_mul(10)?.checked_add(u64::from(c - b'0')));
+    match (neg, n) {
+        (false, n) => n.unwrap_or(u64::MAX),
+        (true, n) => n.filter(|n| *n <= 1 << 63).unwrap_or(1 << 63).wrapping_neg(),
+    }
+}
+
+fn int(v: &Value) -> Option<i64> {
+    bits(v).map(|b| b as i64)
+}
+
+fn bytes(v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Bytes(b) => Some(b.clone()),
+        v => v.to_text().map(String::into_bytes),
+    }
+}
+
+/// A text or, made of bytes, bytes.
+fn like(binary: bool, b: Vec<u8>) -> Value {
+    if binary { Value::Bytes(b) } else { Value::Text(String::from_utf8_lossy(&b).into_owned()) }
+}
+
+/// A bitwise operator. `hex` tells which sides are literals (0x0F), which
+/// are numbers here as long as the other side is no binary string.
+pub fn bitwise(op: &str, x: &Value, y: &Value, literal: (bool, bool)) -> Result<Value, String> {
+    if x.is_null() || y.is_null() {
+        return Ok(Value::Null);
+    }
+    let shift = matches!(op, "<<" | ">>");
+    let both = matches!((x, y), (Value::Bytes(_), Value::Bytes(_))) && !(literal.0 && literal.1);
+    match (x, y) {
+        (Value::Bytes(a), Value::Bytes(b)) if both && !shift => bytewise(op, a, b).map(Value::Bytes),
+        (Value::Bytes(a), n) if shift && !literal.0 => Ok(Value::Bytes(shifted(op == "<<", a, bits(n).unwrap_or(0)))),
+        _ => {
+            // (Bytes that are no literal count as the digits they begin with.)
+            let number = |v: &Value, literal: bool| match v {
+                Value::Bytes(b) if !literal => digits(&String::from_utf8_lossy(b)),
+                v => bits(v).unwrap_or(0),
+            };
+            let (p, q) = (number(x, literal.0), number(y, literal.1));
+            let by = u32::try_from(q).unwrap_or(u32::MAX);
+            Ok(Value::UInt(match op {
+                "|" => p | q,
+                "&" => p & q,
+                "^" => p ^ q,
+                "<<" => p.checked_shl(by).unwrap_or(0),
+                _ => p.checked_shr(by).unwrap_or(0),
+            }))
+        }
+    }
+}
+
+pub fn bytewise(op: &str, a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
+    if a.len() != b.len() {
+        return Err("Binary operands of bitwise operators must be of equal length".into());
+    }
+    Ok(a.iter()
+        .zip(b)
+        .map(|(x, y)| match op {
+            "|" => x | y,
+            "&" => x & y,
+            _ => x ^ y,
+        })
+        .collect())
+}
+
+fn shifted(left: bool, a: &[u8], by: u64) -> Vec<u8> {
+    let n = a.len();
+    let whole = usize::try_from(by / 8).unwrap_or(usize::MAX);
+    let part = (by % 8) as u32;
+    let at = |i: Option<usize>| i.and_then(|i| a.get(i)).copied().unwrap_or(0);
+    (0..n)
+        .map(|i| {
+            if left {
+                let j = i.checked_add(whole);
+                (u16::from(at(j)) << part) as u8 | (u16::from(at(j.and_then(|j| j.checked_add(1)))) >> (8 - part)) as u8
+            } else {
+                let j = i.checked_sub(whole);
+                (u16::from(at(j)) >> part) as u8 | (u16::from(at(j.and_then(|j| j.checked_sub(1)))) << (8 - part)) as u8
+            }
+        })
+        .collect()
+}
+
+/// One of the functions here; None for any other name.
+pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, String>> {
+    let null = Value::Null;
+    let arg = |i: usize| a.get(i).unwrap_or(&null);
+    let text = |i: usize| arg(i).to_text();
+    let flag = |b: Option<bool>| b.map_or(Value::Null, |b| Value::Int(i64::from(b)));
+    let made = |t: Option<String>| t.map_or(Value::Null, Value::Text);
+    let whole = |n: Option<i64>| n.map_or(Value::Null, Value::Int);
+    let blob = |b: Option<Vec<u8>>| b.map_or(Value::Null, Value::Bytes);
+    Some(Ok(match name {
+        // (An aggregate takes it from the first row of the group.)
+        "any_value" => arg(0).clone(),
+        "name_const" => arg(1).clone(),
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "cot" | "degrees" | "radians" => return Some(angle(name, a)),
+        "rand" => {
+            if a.is_empty() {
+                return None;
+            }
+            // (Its place in the statement: a seed that is the same for all rows.)
+            Value::Float(match a.get(1).and_then(bits) {
+                Some(site) => ctx.more.kept().seeded.entry(site).or_insert_with(|| Seeded::new(arg(0))).next(),
+                None => Seeded::new(arg(0)).next(),
+            })
+        }
+        "last_insert_id" => {
+            let n = bits(arg(0));
+            ctx.more.kept().last_id = Some(n.unwrap_or(0));
+            n.map_or(Value::Null, Value::UInt)
+        }
+        SAME_ID => ctx.more.last_id().map_or_else(|| arg(0).clone(), Value::UInt),
+        "current_role" => Value::Text("NONE".into()),
+        "bit_count" => whole(match arg(0) {
+            Value::Bytes(b) => Some(b.iter().map(|x| i64::from(x.count_ones())).sum()),
+            v => bits(v).map(|n| i64::from(n.count_ones())),
+        }),
+        "bit_length" => whole(bytes(arg(0)).map(|b| b.len() as i64 * 8)),
+        "crc32" => bytes(arg(0)).map_or(Value::Null, |b| Value::UInt(u64::from(crate::eval::crc32(&b)))),
+        "ord" => whole(match arg(0) {
+            Value::Bytes(b) => Some(b.first().map_or(0, |x| i64::from(*x))),
+            v => v.to_text().map(|t| t.chars().next().map_or(0, |c| c.encode_utf8(&mut [0; 4]).bytes().fold(0, |n, b| n << 8 | i64::from(b)))),
+        }),
+        "char" => Value::Bytes(chars(a)),
+        CHAR_USING => return Some(in_charset(&text(0).unwrap_or_default(), chars(&a[1..]))),
+        "quote" => match arg(0) {
+            Value::Null => Value::Text("NULL".into()),
+            v => like(matches!(v, Value::Bytes(_)), quoted(&bytes(v).unwrap_or_default())),
+        },
+        "soundex" => made(text(0).map(|t| soundex(&t))),
+        "make_set" => match bits(arg(0)) {
+            Some(n) if a.len() > 1 => {
+                let of: Vec<&Value> = a[1..].iter().enumerate().filter(|(i, v)| *i < 64 && n >> i & 1 == 1 && !v.is_null()).map(|(_, v)| v).collect();
+                like(a[1..].iter().any(|v| matches!(v, Value::Bytes(_))), of.iter().filter_map(|v| bytes(v)).collect::<Vec<_>>().join(&b','))
+            }
+            _ => Value::Null,
+        },
+        "export_set" => {
+            if a.iter().any(Value::is_null) {
+                return Some(Ok(Value::Null));
+            }
+            let (n, sep) = (bits(arg(0)).unwrap_or(0), if a.len() > 3 { bytes(arg(3)).unwrap_or_default() } else { b",".to_vec() });
+            let (on, off) = (bytes(arg(1)).unwrap_or_default(), bytes(arg(2)).unwrap_or_default());
+            let many = a.get(4).and_then(int).filter(|n| (0..=64).contains(n)).unwrap_or(64);
+            let parts: Vec<&[u8]> = (0..many).map(|i| if n >> i & 1 == 1 { &on[..] } else { &off[..] }).collect();
+            like(a[1..].iter().take(3).any(|v| matches!(v, Value::Bytes(_))), parts.join(&sep[..]))
+        }
+        "interval" => {
+            let number = |v: &Value| match v {
+                Value::Text(t) => leading_number(t),
+                Value::Bytes(_) => Value::UInt(bits(v).unwrap_or(0)),
+                v => v.clone(),
+            };
+            let x = number(arg(0));
+            if x.is_null() {
+                return Some(Ok(Value::Int(-1)));
+            }
+            if a.len() < 2 {
+                return Some(Err(wrong_count(name)));
+            }
+            let less = |v: &Value| compare(&x, &number(v)) == Some(std::cmp::Ordering::Less);
+            Value::Int(a[1..].iter().position(less).unwrap_or(a.len() - 1) as i64)
+        }
+        "period_add" | "period_diff" => return Some(period(name, a)),
+        "inet_aton" => text(0).and_then(|t| inet_aton(&t)).map_or(Value::Null, Value::UInt),
+        "inet_ntoa" => made(int(arg(0)).and_then(|n| u32::try_from(n).ok()).map(|n| std::net::Ipv4Addr::from(n).to_string())),
+        "inet6_aton" => blob(text(0).filter(|_| !matches!(arg(0), Value::Bytes(_))).and_then(|t| ipv4(&t).map(|b| b.to_vec()).or_else(|| ipv6(&t).map(|b| b.to_vec())))),
+        "inet6_ntoa" => made(match arg(0) {
+            Value::Bytes(b) if b.len() == 4 => Some(b.iter().map(u8::to_string).collect::<Vec<_>>().join(".")),
+            Value::Bytes(b) => <[u8; 16]>::try_from(&b[..]).ok().map(|b| ipv6_text(&b)),
+            _ => None,
+        }),
+        "is_ipv4" => flag(text(0).map(|t| ipv4(&t).is_some())),
+        "is_ipv6" => flag(text(0).map(|t| ipv6(&t).is_some())),
+        "is_ipv4_compat" | "is_ipv4_mapped" => flag((!arg(0).is_null()).then(|| match arg(0) {
+            Value::Bytes(b) if b.len() == 16 && b[..10].iter().all(|x| *x == 0) => {
+                let last = u32::from_be_bytes([b[12], b[13], b[14], b[15]]);
+                if name == "is_ipv4_mapped" { b[10..12] == [255, 255] } else { b[10..12] == [0, 0] && last > 1 }
+            }
+            _ => false,
+        })),
+        "is_uuid" => flag(text(0).map(|t| uuid(&t).is_some())),
+        "uuid_to_bin" => match text(0) {
+            None => Value::Null,
+            Some(t) => match uuid(&t) {
+                None => return Some(Err(format!("Incorrect string value: '{}' for function uuid_to_bin", t))),
+                Some(b) if bits(arg(1)).unwrap_or(0) == 0 => Value::Bytes(b.to_vec()),
+                Some(b) => Value::Bytes([&b[6..8], &b[4..6], &b[..4], &b[8..]].concat()),
+            },
+        },
+        "bin_to_uuid" => match bytes(arg(0)) {
+            None => Value::Null,
+            Some(b) if b.len() != 16 => return Some(Err(format!("Incorrect string value: '{}' for function bin_to_uuid", String::from_utf8_lossy(&b)))),
+            Some(b) => {
+                let b = if bits(arg(1)).unwrap_or(0) == 0 { b } else { [&b[4..8], &b[2..4], &b[..2], &b[8..]].concat() };
+                let h = crate::hashfn::hex(&b);
+                Value::Text([&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-"))
+            }
+        },
+        "uuid_short" => Value::UInt(uuid_short()),
+        "random_bytes" => match int(arg(0)) {
+            None => Value::Null,
+            Some(n @ 1..=1024) => {
+                use std::io::Read;
+                let mut b = vec![0u8; n as usize];
+                if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+                    return Some(Err(format!("no random bytes: {}", e)));
+                }
+                Value::Bytes(b)
+            }
+            Some(_) => return Some(Err("length value is out of range in 'random_bytes'".into())),
+        },
+        "aes_encrypt" | "aes_decrypt" => return Some(cipher(name, a, ctx.more.cipher)),
+        "uncompressed_length" => whole(bytes(arg(0)).map(|b| if b.len() <= 4 { 0 } else { i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x3FFF_FFFF) })),
+        "uncompress" => blob(bytes(arg(0)).and_then(|b| {
+            if b.is_empty() {
+                return Some(b);
+            }
+            let long = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) & 0x3FFF_FFFF;
+            // (No longer than max_allowed_packet.)
+            if long > 64 << 20 { None } else { crate::inflate::zlib(&b[4..], long as usize) }
+        })),
+        "format_bytes" => made(as_float(arg(0)).map(|x| {
+            let units = [(60, "EiB"), (50, "PiB"), (40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")].map(|(p, u)| ((1u64 << p) as f64, u));
+            in_units(x, &units, 4, "bytes")
+        })),
+        "format_pico_time" => made(as_float(arg(0)).map(|x| in_units(x, &[(86_400e12, "d"), (3600e12, "h"), (60e12, "min"), (1e12, "s"), (1e9, "ms"), (1e6, "us"), (1e3, "ns")], 3, "ps"))),
+        "get_format" => made(text(1).and_then(|f| {
+            let i = ["EUR", "USA", "JIS", "ISO", "INTERNAL"].iter().position(|n| f.eq_ignore_ascii_case(n))?;
+            Some(match text(0).as_deref() {
+                Some("date") => ["%d.%m.%Y", "%m.%d.%Y", "%Y-%m-%d", "%Y-%m-%d", "%Y%m%d"][i],
+                Some("time") => ["%H.%i.%s", "%h:%i:%s %p", "%H:%i:%s", "%H:%i:%s", "%H%i%s"][i],
+                _ => ["%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s", "%Y%m%d%H%i%s"][i],
+            }.to_string())
+        })),
+        "sleep" => {
+            let Some(pause) = &ctx.more.pause else { return Some(Err(NOT_HERE.replace("{}", "SLEEP()"))) };
+            match arg(0).is_null().then_some(-1.0).or(as_float(arg(0))) {
+                Some(s) if s >= 0.0 => match pause(Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX)) {
+                    Ok(()) => Value::Int(0),
+                    Err(e) => return Some(Err(e)),
+                },
+                _ => return Some(Err("Incorrect arguments to sleep.".into())),
+            }
+        }
+        _ => return None,
+    }))
+}
+
+pub const NOT_HERE: &str = "{} in a statement that writes is not supported yet (it would hold up every other write)";
+
+/// The sine and its kin; more than a DOUBLE holds is an error.
+fn angle(name: &str, a: &[Value]) -> Result<Value, String> {
+    if a.is_empty() || a.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let x = as_float(&a[0]).unwrap_or(0.0);
+    let r = match name {
+        "sin" => x.sin(),
+        "cos" => x.cos(),
+        "tan" => x.tan(),
+        "cot" => 1.0 / x.tan(),
+        "asin" | "acos" if !(-1.0..=1.0).contains(&x) => return Ok(Value::Null),
+        "asin" => x.asin(),
+        "acos" => x.acos(),
+        "degrees" => x * (180.0 / std::f64::consts::PI),
+        "radians" => x * (std::f64::consts::PI / 180.0),
+        _ => match a.get(1) {
+            Some(y) => x.atan2(as_float(y).unwrap_or(0.0)),
+            None => x.atan(),
+        },
+    };
+    if r.is_finite() { Ok(Value::Float(r)) } else { Err(format!("DOUBLE value is out of range in '{}({})'", name, a[0].to_text().unwrap_or_default())) }
+}
+
+/// The bytes of CHAR(n, ...): each number's own, the leading zeros left out.
+fn chars(a: &[Value]) -> Vec<u8> {
+    let mut o = Vec::new();
+    for n in a.iter().filter_map(bits) {
+        let b = (n as u32).to_be_bytes();
+        o.extend(&b[b.iter().position(|x| *x != 0).unwrap_or(3)..]);
+    }
+    o
+}
+
+/// Bytes read as text of a character set; NULL where they are none.
+fn in_charset(name: &str, b: Vec<u8>) -> Result<Value, String> {
+    let text = |t: Option<String>| Ok(t.map_or(Value::Null, Value::Text));
+    match name.to_ascii_lowercase().as_str() {
+        "utf8mb4" => text(String::from_utf8(b).ok()),
+        "utf8" | "utf8mb3" => text(String::from_utf8(b).ok().filter(|t| t.chars().all(|c| c.len_utf8() < 4))),
+        "binary" => Ok(Value::Bytes(b)),
+        "ascii" => text(Some(b.iter().map(|x| if x.is_ascii() { *x as char } else { '?' }).collect())),
+        // (Windows-1252, as MySQL's latin1; its five holes stay themselves.)
+        "latin1" => {
+            const HIGH: [u16; 32] = [
+                0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D,
+                0x017E, 0x0178,
+            ];
+            text(Some(b.iter().map(|x| if (0x80..0xA0).contains(x) { char::from_u32(u32::from(HIGH[usize::from(x - 0x80)])).unwrap_or('?') } else { *x as char }).collect()))
+        }
+        "armscii8" | "big5" | "cp1250" | "cp1251" | "cp1256" | "cp1257" | "cp850" | "cp852" | "cp866" | "cp932" | "dec8" | "eucjpms" | "euckr" | "gb18030" | "gb2312" | "gbk" | "geostd8" | "greek" | "hebrew" | "hp8" | "keybcs2" | "koi8r" | "koi8u"
+        | "latin2" | "latin5" | "latin7" | "macce" | "macroman" | "sjis" | "swe7" | "tis620" | "ucs2" | "ujis" | "utf16" | "utf16le" | "utf32" => Err(format!("CHAR(... USING {}) is not supported yet", name)),
+        _ => Err(format!("Unknown character set: '{}'", name)),
+    }
+}
+
+fn quoted(b: &[u8]) -> Vec<u8> {
+    let mut o = vec![b'\''];
+    for &c in b {
+        match c {
+            0 => o.extend(b"\\0"),
+            0x1a => o.extend(b"\\Z"),
+            b'\'' | b'\\' => o.extend([b'\\', c]),
+            c => o.push(c),
+        }
+    }
+    o.push(b'\'');
+    o
+}
+
+/// The first letter and the digits of the consonants after it, four signs
+/// at least (MySQL's is not cut).
+fn soundex(t: &str) -> String {
+    let digit = |c: char| match c.to_ascii_uppercase() {
+        c @ 'A'..='Z' => b"01230120022455012623010202"[c as usize - 'A' as usize] as char,
+        _ => '0',
+    };
+    let mut letters = t.chars().filter(|c| c.is_ascii_alphabetic() || *c >= '\u{C0}');
+    let Some(first) = letters.next() else { return String::new() };
+    let mut o = String::from(first.to_ascii_uppercase());
+    let (mut last, mut n) = (digit(first), 1);
+    for d in letters.map(digit) {
+        if d != '0' && d != last {
+            o.push(d);
+            (last, n) = (d, n + 1);
+        }
+    }
+    (n..4).for_each(|_| o.push('0'));
+    o
+}
+
+fn period(name: &str, a: &[Value]) -> Result<Value, String> {
+    let [x, y] = a else { return Err(wrong_count(name)) };
+    let (Some(x), Some(y)) = (int(x), int(y)) else { return Ok(Value::Null) };
+    let valid = |p: i64| p > 0 && (1..=12).contains(&(p % 100));
+    if !valid(x) || name == "period_diff" && !valid(y) {
+        return Err(format!("Incorrect arguments to {}", name));
+    }
+    let months = |p: i64| {
+        let y = p as u64 / 100;
+        (if y < 70 { y + 2000 } else if y < 100 { y + 1900 } else { y }).wrapping_mul(12).wrapping_add(p as u64 % 100 - 1)
+    };
+    if name == "period_diff" {
+        return Ok(Value::Int(months(x).wrapping_sub(months(y)) as i64));
+    }
+    let m = months(x).wrapping_add(y as u64);
+    if m == 0 {
+        return Ok(Value::Int(0));
+    }
+    let y = m / 12;
+    let y = if y < 70 { y + 2000 } else if y < 100 { y + 1900 } else { y };
+    Ok(Value::Int(y.wrapping_mul(100).wrapping_add(m % 12 + 1) as i64))
+}
+
+/// a.b.c.d, and the short forms a.d and a.b.d.
+fn inet_aton(t: &str) -> Option<u64> {
+    let (mut sum, mut part, mut dots) = (0u64, 0u64, 0u32);
+    for c in t.bytes() {
+        match c {
+            b'0'..=b'9' => {
+                part = part * 10 + u64::from(c - b'0');
+                if part > 255 {
+                    return None;
+                }
+            }
+            b'.' => (sum, part, dots) = ((sum << 8) + part, 0, dots + 1),
+            _ => return None,
+        }
+    }
+    if t.is_empty() || t.ends_with('.') || dots > 3 {
+        return None;
+    }
+    let skipped = if dots == 0 { 0 } else { 3 - dots };
+    Some((sum << (8 * skipped + 8)) + part)
+}
+
+fn ipv4(t: &str) -> Option<[u8; 4]> {
+    let mut o = [0u8; 4];
+    let mut n = 0;
+    for p in t.split('.') {
+        if n == 4 || !(1..=3).contains(&p.len()) || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        o[n] = p.parse().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(o)
+}
+
+fn ipv6(t: &str) -> Option<[u8; 16]> {
+    let b = t.as_bytes();
+    if !(2..=39).contains(&b.len()) || b[0] == b':' && b[1] != b':' {
+        return None;
+    }
+    let mut o: Vec<u8> = Vec::with_capacity(16);
+    let mut i = usize::from(b[0] == b':');
+    let (mut group, mut value, mut signs, mut gap) = (i, 0u32, 0, None);
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        match c {
+            b':' => {
+                group = i;
+                if signs == 0 {
+                    if gap.replace(o.len()).is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                if i == b.len() || o.len() + 2 > 16 {
+                    return None;
+                }
+                o.extend((value as u16).to_be_bytes());
+                (value, signs) = (0, 0);
+            }
+            b'.' => {
+                if o.len() + 4 > 16 {
+                    return None;
+                }
+                o.extend(ipv4(&t[group..])?);
+                signs = 0;
+                break;
+            }
+            c => {
+                value = value << 4 | (c as char).to_digit(16)?;
+                signs += 1;
+                if signs > 4 {
+                    return None;
+                }
+            }
+        }
+    }
+    if signs > 0 {
+        o.extend((value as u16).to_be_bytes());
+    }
+    match gap {
+        Some(at) if o.len() < 16 => {
+            let zeros = vec![0; 16 - o.len()];
+            o.splice(at..at, zeros);
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    o.try_into().ok()
+}
+
+fn ipv6_text(b: &[u8; 16]) -> String {
+    let w: Vec<u16> = b.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    // The first of the longest runs of zeros.
+    let (mut at, mut long) = (8, 0);
+    let mut i = 0;
+    while i < 8 {
+        let n = w[i..].iter().take_while(|x| **x == 0).count();
+        if n > long {
+            (at, long) = (i, n);
+        }
+        i += n.max(1);
+    }
+    let mut o = String::new();
+    let mut i = 0;
+    while i < 8 {
+        if i == at {
+            o += if i == 0 { "::" } else { ":" };
+            i += long;
+        } else if i == 6 && at == 0 && (long == 6 || long == 5 && w[5] == 0xffff) {
+            return o + &b[12..].iter().map(u8::to_string).collect::<Vec<_>>().join(".");
+        } else {
+            o += &format!("{:x}", w[i]);
+            i += 1;
+            if i < 8 {
+                o.push(':');
+            }
+        }
+    }
+    o
+}
+
+/// xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, the same in {}, or 32 digits.
+fn uuid(t: &str) -> Option<[u8; 16]> {
+    let b = t.as_bytes();
+    let b = match b.len() {
+        38 if b[0] == b'{' && b[37] == b'}' => &b[1..37],
+        32 | 36 => b,
+        _ => return None,
+    };
+    let dash = |i: usize| b.len() == 36 && matches!(i, 8 | 13 | 18 | 23);
+    let mut h = Vec::with_capacity(32);
+    for (i, &c) in b.iter().enumerate() {
+        if dash(i) {
+            if c != b'-' {
+                return None;
+            }
+        } else {
+            h.push((c as char).to_digit(16)? as u8);
+        }
+    }
+    let mut o = [0u8; 16];
+    o.iter_mut().zip(h.chunks(2)).for_each(|(o, c)| *o = c[0] << 4 | c[1]);
+    Some(o)
+}
+
+/// Always larger than the one before, and than those of an earlier run.
+fn uuid_short() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    // MySQL's parts: the server (1), a time in seconds, a count of 24 bits.
+    let now = 1 << 56 | (t.as_secs() & 0xffff_ffff) << 24 | u64::from(t.subsec_micros()) << 4;
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(l) => last = l,
+        }
+    }
+}
+
+fn wrong_count(name: &str) -> String {
+    format!("Incorrect parameter count in the call to native function '{}'", name)
+}
+
+fn cipher(name: &str, a: &[Value], mode: u8) -> Result<Value, String> {
+    if a.len() > 3 {
+        return Err(format!("{}() with a key derivation function is not supported yet", name.to_uppercase()));
+    }
+    let [data, key, ..] = a else { return Err(wrong_count(name)) };
+    let (data, key) = (bytes(data), bytes(key));
+    let iv = a.get(2).and_then(bytes).unwrap_or_default();
+    if aes::has_iv(mode) {
+        if a.len() < 3 {
+            return Err(wrong_count(name));
+        }
+        if iv.len() < aes::IV {
+            return Err(format!("The initialization vector supplied to {} is too short. Must be at least {} bytes long", name, aes::IV));
+        }
+    }
+    let (Some(data), Some(key)) = (data, key) else { return Ok(Value::Null) };
+    Ok(if name == "aes_encrypt" { Value::Bytes(aes::encrypt(&data, &key, &iv, mode)) } else { aes::decrypt(&data, &key, &iv, mode).map_or(Value::Null, Value::Bytes) })
+}
+
+/// `x` in the largest unit it fills, or as whole ones of the smallest.
+fn in_units(x: f64, units: &[(f64, &str)], width: usize, least: &str) -> String {
+    match units.iter().find(|(n, _)| x.abs() >= *n) {
+        None => format!("{:>width$} {}", x as i64, least),
+        Some((n, unit)) if (x / n).abs() >= 100_000.0 => {
+            let t = format!("{:.2e}", x / n);
+            let (m, e) = t.split_once('e').unwrap_or((&t, "0"));
+            format!("{}e+{:0>2} {}", m, e, unit)
+        }
+        Some((n, unit)) => format!("{:.2} {}", x / n, unit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Db;
+
+    /// (Answers of MySQL 8.0.45.)
+    #[test]
+    fn functions_answer_as_mysql() {
+        let d = Db::new();
+        for (e, want) in [
+            ("ATAN(1.5, NULL)", "NULL"),
+            ("ASIN(2)", "NULL"),
+            ("COT(1)", "0.6420926159343306"),
+            ("ATAN2(1)", "0.7853981633974483"),
+            ("BIT_COUNT(-1)", "64"),
+            ("BIT_COUNT('3.9')", "2"),
+            ("BIT_COUNT(3.5)", "1"),
+            ("BIT_COUNT(UNHEX('FFFFFFFFFFFFFFFFFFFF'))", "80"),
+            ("ORD('é')", "50089"),
+            ("ORD('')", "0"),
+            ("HEX(CHAR(77, 77.3, '77.3', 256, 0, NULL, -1))", "4D4D4D010000FFFFFFFF"),
+            ("CHAR(195, 169 USING utf8mb4)", "é"),
+            ("CHAR(65, 255 USING utf8mb4)", "NULL"),
+            ("CHAR(128 USING latin1)", "€"),
+            ("QUOTE('a\\'b\\\\c')", "'a\\'b\\\\c'"),
+            ("QUOTE(NULL)", "NULL"),
+            ("SOUNDEX('Quadratically')", "Q36324"),
+            ("SOUNDEX('Tymczak')", "T520"),
+            ("SOUNDEX('Übermß')", "Ü165"),
+            ("SOUNDEX('123')", ""),
+            ("'hello' SOUNDS LIKE 'hallo'", "1"),
+            ("INET_ATON('127.1')", "2130706433"),
+            ("INET_ATON('1..2')", "16777218"),
+            ("INET_ATON('1.2.3.')", "NULL"),
+            ("INET_NTOA('167773449')", "10.0.5.9"),
+            ("INET_NTOA(-1)", "NULL"),
+            ("HEX(INET6_ATON('1:2:3:4:5::1.2.3.4'))", "00010002000300040005000001020304"),
+            ("INET6_ATON('1::2::3')", "NULL"),
+            ("INET6_NTOA(INET6_ATON('1:0:0:2:0:0:0:3'))", "1:0:0:2::3"),
+            ("INET6_NTOA(INET6_ATON('::1:2'))", "::0.1.0.2"),
+            ("INET6_NTOA(INET6_ATON('AB::'))", "ab::"),
+            ("IS_IPV4_COMPAT(INET6_ATON('::1'))", "0"),
+            ("IS_IPV4_MAPPED(INET6_ATON('::ffff:1.2.3.4'))", "1"),
+            ("IS_UUID('{6ccd780cbaba102695645b8c656024db}')", "0"),
+            ("HEX(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1))", "1026BABA6CCD780C95645B8C656024DB"),
+            ("BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)", "6ccd780c-baba-1026-9564-5b8c656024db"),
+            ("HEX(AES_ENCRYPT('a', 'k', NULL))", "53E61674DBCC997DD27BD802A2EB9F22"),
+            ("AES_DECRYPT('a', 'k')", "NULL"),
+            ("EXPORT_SET(6, '1', '0', ',', 10)", "0,1,1,0,0,0,0,0,0,0"),
+            ("MAKE_SET(1 | 4, 'hello', 'nice', NULL, 'world')", "hello"),
+            ("INTERVAL(23, 1, 15, 17, 30, 44, 200)", "3"),
+            ("INTERVAL(5, 1, NULL, 6)", "2"),
+            ("INTERVAL(NULL, 1, 2)", "-1"),
+            ("PERIOD_ADD(6912, 1)", "207001"),
+            ("PERIOD_ADD(200801, -24097)", "6148914691236517176"),
+            ("PERIOD_DIFF(200802, 200703)", "11"),
+            ("GET_FORMAT(DATETIME, 'eur')", "%Y-%m-%d %H.%i.%s"),
+            ("TIME_FORMAT('-100:20:30', '%h %k')", "-04 100"),
+            ("TIME_FORMAT('10:20:30', '%W')", "NULL"),
+            ("TO_SECONDS('2009-11-29 13:43:32')", "63426721412"),
+            ("FORMAT_BYTES(1e30)", "8.67e+11 EiB"),
+            ("FORMAT_BYTES(512)", " 512 bytes"),
+            ("FORMAT_PICO_TIME(188732396662000)", "3.15 min"),
+            ("UNCOMPRESS(UNHEX('78000000789C4B4C4A56481C000C0013A72635')) = REPEAT('abc ', 30)", "1"),
+            ("UNCOMPRESSED_LENGTH(UNHEX('78000000789C4B4C4A56481C000C0013A72635'))", "120"),
+            ("UNCOMPRESS('abcdefgh')", "NULL"),
+            ("NAME_CONST('n', -1)", "-1"),
+            ("NULL IS UNKNOWN", "1"),
+            ("0 IS NOT UNKNOWN", "1"),
+            ("CURRENT_ROLE()", "NONE"),
+            ("RAND(3.5)", "0.15595286540310166"),
+            ("RAND(NULL)", "0.15522042769493574"),
+            ("HEX(UNHEX('0F0F') >> 4)", "00F0"),
+            ("HEX(UNHEX('0F') ^ UNHEX('FF'))", "F0"),
+            ("0x0F | 1", "15"),
+            ("0x0F + 1", "16"),
+            ("-x'41'", "-65"),
+            ("UNHEX('0F') & 1", "0"),
+            ("'99999999999999999999' | 0", "18446744073709551615"),
+            ("LAST_INSERT_ID('12abc')", "12"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT {}", e)), want, "{}", e);
+        }
+        for (e, why) in [
+            ("COT(0)", "DOUBLE value is out of range in 'cot(0)'"),
+            ("UUID_TO_BIN('x')", "Incorrect string value: 'x' for function uuid_to_bin"),
+            ("PERIOD_ADD(200813, 1)", "Incorrect arguments to period_add"),
+            ("RANDOM_BYTES(1025)", "length value is out of range in 'random_bytes'"),
+            ("UNHEX('0F') & UNHEX('FFFF')", "Binary operands of bitwise operators must be of equal length"),
+            ("SLEEP(1)", "not supported yet"),
+            ("BENCHMARK(1, 1)", "not supported yet"),
+            ("AES_ENCRYPT('a', 'k', '', 'hkdf')", "not supported yet"),
+        ] {
+            assert!(d.q(&format!("SELECT {}", e)).contains(why), "{}: {}", e, d.q(&format!("SELECT {}", e)));
+        }
+        for (sql, why) in [
+            ("SELECT SIN()", "Incorrect parameter count in the call to native function 'SIN'"),
+            ("SELECT FOO(1)", "FUNCTION foo does not exist"),
+            ("SELECT ST_X(1)", "function ST_X() is not supported yet"),
+            ("SELECT LEFT('a')", "You have an error in your SQL syntax"),
+        ] {
+            assert!(crate::parse_script(sql).unwrap_err().to_string().starts_with(why), "{}", sql);
+        }
+    }
+
+    #[test]
+    fn json_value_says_what_stands_in() {
+        let d = Db::new();
+        for (e, want) in [
+            (r#"'{"a":1}', '$.b' DEFAULT 'x' ON EMPTY"#, "x"),
+            (r#"'{"a":1}', '$.b' RETURNING DECIMAL(5,2) DEFAULT 5 ON EMPTY"#, "5.00"),
+            (r#"'{"a":"x"}', '$.a' RETURNING SIGNED DEFAULT 1 ON EMPTY DEFAULT -2 ON ERROR"#, "-2"),
+            (r#"'{"a":[1,2]}', '$.a[*]' DEFAULT 'e' ON EMPTY DEFAULT 'r' ON ERROR"#, "r"),
+            (r#"'{"a":null}', '$.a' DEFAULT 'e' ON EMPTY DEFAULT 'r' ON ERROR"#, "NULL"),
+            (r#"'{"a":1}', '$.b' ERROR ON ERROR"#, "NULL"),
+            (r#"'{bad', '$.a' DEFAULT 'r' ON ERROR"#, "r"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT JSON_VALUE({})", e)), want, "{}", e);
+        }
+        for (e, why) in [
+            (r#"'{"a":1}', '$.b' ERROR ON EMPTY"#, "No value was found by 'json_value'"),
+            (r#"'{"a":[1,2]}', '$.a[*]' ERROR ON ERROR"#, "More than one value was found by 'json_value'"),
+            (r#"'{"a":1}', '$.a' RETURNING SIGNED DEFAULT 'zz' ON EMPTY"#, "Truncated incorrect INTEGER SIGNED value: 'zz'"),
+            (r#"'{"a":1}', '$.b' RETURNING UNSIGNED DEFAULT -1 ON EMPTY"#, "UNSIGNED DEFAULT value is out of range"),
+        ] {
+            assert!(d.q(&format!("SELECT JSON_VALUE({})", e)).contains(why), "{}", e);
+        }
+        for (doc, want) in [("'{\"a\":1}'", "13"), ("'[1,2,3]'", "14"), ("'70000'", "5"), ("'1.5'", "9"), ("'true'", "2"), (r#"'[70000, "x", 1.5, {"abc": [null, true, 5000000000]}]'"#, "66"), ("CONCAT('[\"',REPEAT('a',65530),'\"]')", "65547"), ("CONCAT('[70000,1,\"',REPEAT('a',70000),'\"]')", "70027")] {
+            assert_eq!(d.q(&format!("SELECT JSON_STORAGE_SIZE({})", doc)), want, "{}", doc);
+        }
+    }
+
+    #[test]
+    fn over_rows_as_mysql() {
+        let d = Db::new();
+        d.ok("CREATE TABLE f (id INT PRIMARY KEY, a INT, b VARBINARY(4), g VARCHAR(5))");
+        d.ok("INSERT INTO f VALUES (1,5,x'0F0F','x'),(2,6,x'FF00','y'),(3,NULL,NULL,'x'),(4,-1,x'0101','x')");
+        for (sql, want) in [
+            ("SELECT BIT_AND(a), BIT_OR(a), BIT_XOR(a), HEX(BIT_AND(b)), HEX(BIT_XOR(b)) FROM f", "4|18446744073709551615|18446744073709551612|0100|F10E"),
+            ("SELECT BIT_AND(a), BIT_OR(a), HEX(BIT_AND(b)), HEX(BIT_OR(b)) FROM f WHERE id > 9", "18446744073709551615|0|FFFFFFFF|00000000"),
+            ("SELECT g, BIT_XOR(a), GROUPING(g) FROM f GROUP BY g WITH ROLLUP", "x|18446744073709551610|0, y|6|0, NULL|18446744073709551612|1"),
+            ("SELECT BIT_AND(a) OVER (PARTITION BY g ORDER BY id) FROM f ORDER BY id", "5, 6, 5, 5"),
+            ("SELECT g, ANY_VALUE(a), COUNT(*) FROM f GROUP BY g", "x|5|3, y|6|1"),
+            ("SELECT ANY_VALUE(a) FROM f", "5, 6, NULL, -1"),
+            ("SELECT g, COUNT(*) FROM f GROUP BY g WITH ROLLUP HAVING GROUPING(g) = 1", "NULL|4"),
+            ("SELECT IF(GROUPING(g), 'all', g), COUNT(*) FROM f GROUP BY g WITH ROLLUP ORDER BY GROUPING(g) DESC, g", "all|4, x|3, y|1"),
+            // One sequence for each call, over the rows.
+            ("SELECT RAND(1), RAND(id) FROM f WHERE id < 3", "0.40540353712197724|0.40540353712197724, 0.8716141803857071|0.6555866465490187"),
+            ("SELECT id FROM f ORDER BY RAND(3)", "3, 2, 4, 1"),
+            ("SELECT id FROM f WHERE RAND(3) < 0.5", "2, 3"),
+            ("SELECT id, (SELECT RAND(3)) FROM f WHERE id < 3", "1|0.9057697559760601, 2|0.37307905813034536"),
+        ] {
+            assert_eq!(d.q(sql), want, "{}", sql);
+        }
+        assert!(d.err("INSERT INTO f (id, a) VALUES (9, SLEEP(1))").contains("not supported yet"));
+        assert!(d.err("CREATE TABLE w (a INT, b INT AS (FOO(a)))").contains("FUNCTION foo does not exist"));
+        // LAST_INSERT_ID(n): the session's id from now on, unless one is generated.
+        assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 1").said_id, Some(6));
+        assert_eq!(d.ok("UPDATE f SET a = LAST_INSERT_ID(a + 1) WHERE id = 99").said_id, None);
+        d.ok("CREATE TABLE n (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE)");
+        let o = d.ok("INSERT INTO n (k) VALUES (LAST_INSERT_ID(70))");
+        assert_eq!((o.last_insert_id, o.said_id), (1, Some(70)));
+        let o = d.ok("INSERT INTO n (k) VALUES (70) ON DUPLICATE KEY UPDATE k = LAST_INSERT_ID(500)");
+        assert_eq!((o.last_insert_id, o.said_id), (0, Some(500)));
+    }
+}

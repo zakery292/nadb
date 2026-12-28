@@ -777,6 +777,38 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
     nadb_sql::eval::Ctx::new(wall, crate::server::random_seed())
 }
 
+/// SLEEP and BENCHMARK on a connection's own thread: until the client is gone.
+fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
+    use std::time::{Duration, Instant};
+    let s = s.try_clone().ok()?;
+    let looked = std::sync::Mutex::new(Instant::now());
+    Some(std::sync::Arc::new(move |d: Duration| {
+        let until = Instant::now().checked_add(d);
+        loop {
+            const STEP: Duration = Duration::from_millis(200);
+            let left = until.map_or(STEP, |u| u.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                nadb_store::cpu::rows(64);
+            } else {
+                nadb_store::cpu::blocking(|| std::thread::sleep(left.min(STEP)));
+            }
+            let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
+            if looked.elapsed() >= STEP {
+                *looked = Instant::now();
+                let _ = s.set_nonblocking(true);
+                let gone = matches!(s.peek(&mut [0u8]), Ok(0));
+                let _ = s.set_nonblocking(false);
+                if gone {
+                    return Err("Query execution was interrupted".into());
+                }
+            }
+            if left <= STEP && until.is_some() {
+                return Ok(());
+            }
+        }
+    }))
+}
+
 pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     let d = detail.to_ascii_lowercase();
     if d.starts_with("multi-statement transaction required more than") {
@@ -831,10 +863,32 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("groups is not supported yet", 1235, "42000"),
         ("can't group on '", 1056, "42000"),
         ("incorrect arguments to ", 1210, "HY000"),
+        ("maximum statement execution time exceeded", 3024, "HY000"),
+        ("query execution was interrupted", 1317, "70100"),
+        ("the initialization vector supplied to ", 1882, "HY000"),
+        ("no value was found by 'json_value'", 3966, "22035"),
+        ("more than one value was found by 'json_value'", 3967, "22034"),
+        ("binary operands of bitwise operators must be", 3513, "HY000"),
+        ("aggregate bitwise functions cannot accept", 3514, "HY000"),
+        ("unknown character set: '", 1115, "42000"),
+        ("of grouping function is not in group by", 3602, "HY000"),
+        ("truncated incorrect ", 1292, "22007"),
     ] {
         if d.contains(text) {
             return (code, state);
         }
+    }
+    if d.starts_with("incorrect string value: '") && d.contains("' for function ") {
+        return (1411, "HY000");
+    }
+    if d.starts_with("function ") && d.ends_with(" does not exist") {
+        return (1305, "42000");
+    }
+    if d.starts_with("function ") && d.ends_with("() is not supported yet") {
+        return (1235, "42000");
+    }
+    if d.starts_with("you have an error in your sql syntax") {
+        return (1064, "42000");
     }
     if d.starts_with("check constraint '") {
         for (text, code) in [("' is violated.", 3819), ("auto-increment column.", 3818), ("cannot be dropped or renamed.", 3959), ("' is not found in the table.", 3821)] {
@@ -882,6 +936,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
         _ if d.contains("column names list have different column counts") => (1353, "HY000"),
+        _ if d.starts_with("expression of generated column") && d.contains("disallowed function: ") => (3763, "HY000"),
+        _ if d.starts_with("default value expression of column") && d.contains("disallowed function: ") => (3770, "HY000"),
         _ if d.starts_with("expression of generated column") => (3102, "HY000"),
         _ if d.starts_with("default value expression of column") => (3769, "HY000"),
         _ if d.starts_with("an expression of a check constraint") && d.ends_with("disallowed function.") => (3815, "HY000"),
@@ -1188,6 +1244,23 @@ impl Conn {
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
         }
+    }
+
+    /// A SELECT that reads no table, on this thread.
+    fn select_here(&self, sel: &nadb_sql::ast::Select) -> Result<String, String> {
+        // This node's clock and a fresh seed: Ctx::default() had no
+        // time (NOW() failed) and a zero seed (UUID() and RAND() were
+        // constant). Errors by kind, as every other path (1690 for a
+        // DOUBLE out of range; it said 1105).
+        let mut ctx = local_ctx();
+        let long = nadb_sql::query::waits(sel);
+        if long {
+            ctx.more.pause = patience(self.io.r.get_ref());
+        }
+        let _cpu = long.then(nadb_store::cpu::Share::join);
+        let (s, cat) = (self.session(), nadb_sql::catalog::Catalog::default());
+        let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)))?;
+        Ok(crate::server::result_json(&rs, 0, 0, ctx.more.last_id()))
     }
 
     /// The value of an expression that reads tables, as a literal; or the
@@ -2477,14 +2550,27 @@ impl Conn {
         if let Some(rest) = sql.trim_start().get(..3).filter(|w| w[..2].eq_ignore_ascii_case("DO") && w.ends_with(char::is_whitespace)).map(|_| &sql.trim_start()[3..]) {
             let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let text = format!("SELECT {}", rest);
+            let mut local = None;
             if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)) {
                 if let Err((code, msg)) = self.check_stmt(&st) {
                     self.err(code, "42000", &msg);
                     return false;
                 }
+                if let nadb_sql::ast::Stmt::Select(sel) = &st {
+                    if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) {
+                        local = Some(self.select_here(sel));
+                    }
+                }
             }
-            let ans = self.run_checked(&db, &text);
+            let ans = match local {
+                Some(Ok(ans)) => ans,
+                Some(Err(e)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", crate::server::esc(&e)),
+                None => self.run_checked(&db, &text),
+            };
             if crate::field(&ans, "ok") == Some("true") {
+                if let Some(n) = crate::field(&ans, "said_id").and_then(|n| n.parse().ok()) {
+                    self.last_insert_id = n;
+                }
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -2530,7 +2616,7 @@ impl Conn {
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
             match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
                 None => {}
-                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0), binary, more, false),
+                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, None), binary, more, false),
                 Some(Err(e)) => {
                     let (code, state) = error_code("statement", &e);
                     self.err(code, state, &e);
@@ -2641,6 +2727,7 @@ impl Conn {
                     match c {
                         Change::ForeignKeys(on) => self.sql.nofk = !on,
                         Change::SqlMode(m) => self.set.sql_mode = Some(m),
+                        Change::Cipher(m) => self.set.cipher = m,
                         Change::TimeZone(n, off) => self.set.time_zone = (n, off),
                         Change::ReadOnly { next: true, on } => self.set.next = Some(on),
                         Change::ReadOnly { on, .. } => (self.set.read_only, self.set.next) = (on, None),
@@ -2686,20 +2773,8 @@ impl Conn {
             }
             Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) => {
                 // Session-only: answer here, with this connection's session.
-                let s = self.session();
-                let cat = nadb_sql::catalog::Catalog::default();
-                let rd = Empty;
-                // This node's clock and a fresh seed: Ctx::default() had no
-                // time (NOW() failed) and a zero seed (UUID() and RAND() were
-                // constant). Errors by kind, as every other path (1690 for a
-                // DOUBLE out of range; it said 1105).
-                let mut ctx = local_ctx();
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
-                match res {
-                    Ok(rs) => {
-                        let json = crate::server::result_json(&rs, 0, 0);
-                        return self.answer(&json, binary, more, false);
-                    }
+                match self.select_here(sel) {
+                    Ok(json) => return self.answer(&json, binary, more, false),
                     Err(e) => {
                         let (code, state) = error_code("statement", &e);
                         self.err(code, state, &e);
@@ -2822,16 +2897,21 @@ impl Conn {
                 affected = j.get("matched").map(|v| v.u64()).unwrap_or(affected).max(affected);
             }
             let id = j.get("last_insert_id").map(|v| v.u64()).unwrap_or(0);
-            if id > 0 {
-                self.last_insert_id = id;
+            // (An id generated goes before what LAST_INSERT_ID(n) said.)
+            let said = j.get("said_id").map(|v| v.u64()).filter(|_| id == 0);
+            if let Some(n) = said.or(Some(id).filter(|n| *n > 0)) {
+                self.last_insert_id = n;
             }
             // No id generated: the packet carries the last row's own
             // AUTO_INCREMENT value, as MySQL; LAST_INSERT_ID() does not change.
-            let packet_id = if id > 0 { id } else { j.get("insert_id").map(|v| v.u64()).unwrap_or(0) };
+            let packet_id = if id > 0 { id } else { said.unwrap_or_else(|| j.get("insert_id").map(|v| v.u64()).unwrap_or(0)) };
             let info = j.get("note").and_then(|n| n.str()).unwrap_or("").to_string();
             self.ok(affected, packet_id, more, &info);
             return true;
         };
+        if let Some(n) = j.get("said_id") {
+            self.last_insert_id = n.u64();
+        }
         let rows: Vec<&Vec<J>> = match j.get("rows") {
             Some(J::Arr(r)) => r.iter().filter_map(|x| if let J::Arr(v) = x { Some(v) } else { None }).collect(),
             _ => Vec::new(),

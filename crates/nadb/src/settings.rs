@@ -15,6 +15,8 @@ pub struct Settings {
     pub read_only: bool,
     /// SET TRANSACTION READ ONLY | WRITE: of the next transaction only.
     pub next: Option<bool>,
+    /// The bits of block_encryption_mode in `Session::modes`.
+    pub cipher: u8,
 }
 
 impl Settings {
@@ -31,7 +33,7 @@ impl Settings {
         o
     }
     pub fn modes(&self) -> u8 {
-        self.sql_mode.as_deref().map_or(0, rules::mode_bits)
+        self.sql_mode.as_deref().map_or(0, rules::mode_bits) | self.cipher
     }
     /// May the transaction about to begin not write?
     pub fn next_read_only(&self) -> bool {
@@ -50,6 +52,7 @@ pub enum Change {
     Autocommit(bool),
     ForeignKeys(bool),
     SqlMode(String),
+    Cipher(u8),
     TimeZone(String, i32),
     /// Of the session, or of the next transaction only.
     ReadOnly { next: bool, on: bool },
@@ -149,7 +152,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "transaction_read_only" | "tx_read_only" | "next") {
+        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "transaction_read_only" | "tx_read_only" | "next") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -190,6 +193,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
             "foreign_key_checks" => Change::ForeignKeys(if default { true } else { on()? }),
             "transaction_read_only" | "tx_read_only" | "next" => Change::ReadOnly { next: name == "next", on: if default { false } else { on()? } },
+            "block_encryption_mode" => Change::Cipher(rules::cipher_bits(if default { nadb_sql::aes::MODES[0] } else { &shown_value }).map_err(|e| if e.contains("not supported") { (1235, "42000", e) } else { (1231, "42000", e) })?),
             "sql_mode" => {
                 if !matches!(v, Value::Text(_)) && !default {
                     return Err((1235, "42000", "sql_mode as a number is not supported: write the names".into()));
@@ -212,6 +216,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::ReadOnly { on, .. } => !on,
                 Change::SqlMode(m) => m == rules::DEFAULT_SQL_MODE,
                 Change::TimeZone(_, off) => *off == 0,
+                Change::Cipher(m) => *m == 0,
             };
             global(&shown, !is_default)?;
             continue;

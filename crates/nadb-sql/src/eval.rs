@@ -19,6 +19,8 @@ pub struct Ctx {
     /// Set where a division by zero is an error (session.rs): was there one
     /// (1), or a logarithm of no positive number (2)?
     pub div0: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    /// What some functions need more.
+    pub more: crate::funcs::Extra,
 }
 
 /// Column (qualifier, name) to its text mode.
@@ -666,15 +668,16 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             let v = ev(x, ctx)?;
             match *op {
                 // (-u of an unsigned number is a signed one.)
+                "-" if crate::binfn::is_hex(x) => crate::funcs::bits(&v).map_or(Value::Null, |n| Value::Float(-(n as f64))),
                 "-" => match v {
                     Value::UInt(u) if u <= 1 << 63 => Value::Int((u as i64).wrapping_neg()),
                     Value::UInt(u) => return Err(format!("BIGINT value is out of range in '-({})'", u)),
                     v => arith("-", Value::Int(0), v)?,
                 },
                 "not" => boolv(truth(&v).map(|b| !b)),
-                "~" => match v.as_i128() {
-                    Some(i) => Value::UInt(!(i as u64)),
-                    None => Value::Null,
+                "~" => match v {
+                    Value::Bytes(b) if !matches!(**x, Expr::Lit(_)) => Value::Bytes(b.iter().map(|x| !x).collect()),
+                    v => crate::funcs::bits(&v).map_or(Value::Null, |n| Value::UInt(!n)),
                 },
                 _ => return Err(format!("unknown operator {}", op)),
             }
@@ -712,7 +715,8 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 _ => {}
             }
             let (mut x, mut y) = (ev(a, ctx)?, ev(b, ctx)?);
-            if matches!(x, Value::Bytes(_)) || matches!(y, Value::Bytes(_)) {
+            // (Next to a binary string a bit operator takes 0x0F for one: funcs::bitwise.)
+            if (matches!(x, Value::Bytes(_)) || matches!(y, Value::Bytes(_))) && !matches!(op.as_str(), "|" | "&" | "^" | "<<" | ">>") {
                 let maths = !matches!(op.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>" | "||");
                 if maths || is_numeric(&y) {
                     crate::binfn::as_number(a, &mut x);
@@ -735,19 +739,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                     (false, false) => (compare(&x, &y) == Some(Ordering::Equal)) as i64,
                     _ => 0,
                 }),
-                "|" | "&" | "^" | "<<" | ">>" => match (x.as_i128(), y.as_i128()) {
-                    (Some(p), Some(q)) => {
-                        let (p, q) = (p as u64, q as u64);
-                        Value::UInt(match op.as_str() {
-                            "|" => p | q,
-                            "&" => p & q,
-                            "^" => p ^ q,
-                            "<<" => p.checked_shl(q as u32).unwrap_or(0),
-                            _ => p.checked_shr(q as u32).unwrap_or(0),
-                        })
-                    }
-                    _ => Value::Null,
-                },
+                "|" | "&" | "^" | "<<" | ">>" => crate::funcs::bitwise(op, &x, &y, (matches!(**a, Expr::Lit(_)), matches!(**b, Expr::Lit(_))))?,
                 _ => {
                     let divides = divides(op, &x, &y);
                     let r = arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?;
@@ -865,6 +857,22 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 vals.push(ev(a, ctx)?);
             }
             crate::regexpfn::call(name, &vals, mode)?
+        }
+        Expr::Func(name, args) if name == "benchmark" => {
+            let [n, e] = &args[..] else { return Err("BENCHMARK needs two arguments".into()) };
+            let Some(pause) = ctx.more.pause.clone() else { return Err(crate::funcs::NOT_HERE.replace("{}", "BENCHMARK()")) };
+            let n = ev(n, ctx)?;
+            if n.is_null() || crate::funcs::bits(&n).is_some_and(|b| !matches!(n, Value::UInt(_)) && (b as i64) < 0) {
+                return Ok(Value::Null);
+            }
+            for i in 0..crate::funcs::bits(&n).unwrap_or(0) {
+                // (May it go on?)
+                if i % 64 == 0 {
+                    pause(std::time::Duration::ZERO)?;
+                }
+                ev(e, ctx)?;
+            }
+            Value::Int(0)
         }
         Expr::Func(name, args) if name == "field" || name == "find_in_set" => {
             let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
@@ -1050,7 +1058,7 @@ fn widen(v: i128, from: u8, to: u8) -> Value {
 }
 
 fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
-    if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)) {
+    if let Some(r) = crate::dates::func(name, &a, &ctx.now).or_else(|| crate::jsonfn::func(name, &a)).or_else(|| crate::funcs::func(name, &a, ctx)) {
         return r;
     }
     if let Some(r) = crate::binfn::func(name, &a, &mut |a| func(name, a, ctx)) {
@@ -1110,10 +1118,6 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
                 arg(2)
             }
         }
-        "crc32" => match arg(0).to_text() {
-            Some(t) => Value::UInt(crc32(t.as_bytes()) as u64),
-            None => Value::Null,
-        },
         "concat" => {
             let mut s = String::new();
             for v in &a {
@@ -1191,6 +1195,8 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             }
         }
         "collate" => arg(0),
+        // (Where there are rows that roll others up, the query layer answers it.)
+        "grouping" => return Err("Invalid use of group function".into()),
         SCALE => match (arg(0), arg(1).as_i128()) {
             (Value::Dec(v, s), Some(d)) if s as i128 > d => Value::Dec(crate::value::rescale(v, s, d as u8), d as u8),
             (Value::Dec(v, s), Some(d)) => widen(v, s, d as u8),
@@ -1520,14 +1526,7 @@ fn math_func(name: &str, a: &[Value], ctx: &mut Ctx) -> Result<Value, String> {
     let positive = |x: Option<f64>| x.filter(|v| *v > 0.0);
     Ok(match name {
         "pi" => Value::Float(std::f64::consts::PI),
-        "rand" => {
-            if !a.is_empty() {
-                // MySQL's seeded sequence carries on from row to row in one
-                // statement; one value per call would differ, so refuse it.
-                return Err("RAND(N) with a seed is not supported yet; use RAND()".into());
-            }
-            Value::Float((ctx.next() >> 11) as f64 / (1u64 << 53) as f64)
-        }
+        "rand" => Value::Float((ctx.next() >> 11) as f64 / (1u64 << 53) as f64),
         "pow" | "power" => {
             let (x, y) = (f(0).unwrap_or(0.0), f(1).unwrap_or(0.0));
             // NaN (a negative to a fraction) is refused too, as MySQL.

@@ -1,6 +1,7 @@
 //! nadb-sql: reads the MySQL dialect (dumps first, queries next), keeps
 //! tables as rows and indexes on the storage engine — doc 08.
 
+pub mod aes;
 pub mod ast;
 pub mod binfn;
 pub mod canon;
@@ -15,7 +16,9 @@ pub mod commontype;
 pub mod describe;
 pub mod ddl;
 pub mod fsum;
+pub mod funcs;
 pub mod hashfn;
+mod inflate;
 pub mod infoschema;
 pub mod json;
 pub mod jsonfn;

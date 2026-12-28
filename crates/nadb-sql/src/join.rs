@@ -579,7 +579,7 @@ fn join_key(v: &Value, mode: Option<TextMode>) -> Option<(JoinKey, KeyKind)> {
 /// tables.
 pub(super) fn pure(e: &Expr) -> bool {
     let mut ok = true;
-    walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(f, _) if f == "uuid" || f == "rand"));
+    walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(f, _) if crate::funcs::varies(f)));
     ok
 }
 

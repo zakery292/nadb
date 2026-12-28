@@ -26,7 +26,14 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside (as MySQL without LATERAL); duplicate names 1060, no alias 1064 |
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
 | String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL 8.0 does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
-| Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets; zone names give NULL, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `SEC_TO_TIME`, `TIME_TO_SEC`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
+| Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
+| Codes and addresses | `ORD`, `CHAR(... USING cs)`, `HEX`, `QUOTE`, `SOUNDEX`, `SOUNDS LIKE`, `MAKE_SET`, `EXPORT_SET`, `INTERVAL()`, `INET_ATON` / `INET_NTOA` / `INET6_ATON` / `INET6_NTOA`, `IS_IPV4`, `IS_IPV6`, `IS_IPV4_COMPAT`, `IS_IPV4_MAPPED`, `UUID_TO_BIN` / `BIN_TO_UUID` / `IS_UUID` with the swap flag, `UUID_SHORT`, `RANDOM_BYTES`, `UNCOMPRESS`, `FORMAT_BYTES`, `FORMAT_PICO_TIME` |
+| `AES_ENCRYPT`, `AES_DECRYPT` | Modes ecb and cbc with keys of 128, 192 and 256 bits, by `block_encryption_mode`. The modes cfb and ofb, and a key derivation function, are refused |
+| `RAND(seed)` | MySQL's generator: the same numbers for the same seed, one sequence for each call written in the statement. A seed that is read from the row starts anew for each |
+| `SLEEP`, `BENCHMARK` | In what only reads: on the connection's own thread, or on a reader's. They end when the client is gone. In a write, or a `SELECT ... FOR UPDATE`, they are refused (1235): all writes share one thread |
+| `LAST_INSERT_ID(n)` | Gives n back and keeps it for the session, also from an UPDATE or `ON DUPLICATE KEY UPDATE`; the answer to the write carries it |
+| `GROUPING`, `ANY_VALUE` | `GROUPING` in SELECT, HAVING and ORDER BY of a `WITH ROLLUP`; `ANY_VALUE` gives the first row's |
+| Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets; zone names give NULL, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<` ..., as in MySQL. The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
@@ -387,26 +394,26 @@ back by `SELECT ?` is a Buffer (MySQL: text), and the AUTO_INCREMENT counter
 does not skip a number after a refused insert (MySQL's does).
 
 `check.js` also runs the features of MySQL listed in `compat/features.js`, a
-few statements each, on both servers. 2026-12-27, against MySQL 8.0.45:
+few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 14 | 0 | 7 |
+| Queries | 18 | 0 | 5 |
 | Joins | 4 | 1 | 2 |
-| Subqueries and sets | 6 | 0 | 3 |
+| Subqueries and sets | 7 | 0 | 2 |
 | Window functions | 3 | 0 | 0 |
-| JSON | 6 | 0 | 4 |
-| Numbers | 9 | 0 | 4 |
-| Text | 8 | 0 | 5 |
-| Dates and times | 7 | 1 | 0 |
-| Writes | 14 | 0 | 2 |
+| JSON | 10 | 0 | 3 |
+| Numbers | 14 | 0 | 1 |
+| Text | 20 | 0 | 5 |
+| Dates and times | 8 | 1 | 0 |
+| Writes | 15 | 0 | 1 |
 | Transactions and locks | 6 | 0 | 1 |
-| Schema | 13 | 0 | 14 |
-| Session and information | 13 | 2 | 4 |
-| All 153 | 103 | 4 | 46 |
+| Schema | 14 | 0 | 13 |
+| Session and information | 15 | 2 | 3 |
+| All 175, of which one could not be asked | 134 | 4 | 36 |
 
 The list was chosen by hand and its features weigh the same, common or rare,
-so 103 of 153 is no measure of how many applications run.
+so 134 of 175 is no measure of how many applications run.
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
@@ -434,8 +441,18 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
     1e15), one below 1e-4 too. (As a result column it is as in MySQL.)
   - Dates: `tm IN (SELECT text ...)` compares as times; fractions of a second of
     dates made from texts.
-  - `JSON_VALUE` has `NULL ON EMPTY`, `NULL ON ERROR` and `ERROR ON ERROR`;
-    `DEFAULT ... ON` and `ERROR ON EMPTY` are refused.
+- Functions that are not there say so (1235): `CHARSET`, `COLLATION`,
+  `COERCIBILITY`, `WEIGHT_STRING`, `COMPRESS`, `EXTRACTVALUE`, `UPDATEXML`,
+  `JSON_SCHEMA_VALID` and its report, `DEFAULT(column)`, `LOAD_FILE`, `ICU_VERSION`,
+  `STATEMENT_DIGEST` and `_TEXT`, `VALIDATE_PASSWORD_STRENGTH`,
+  `ROLES_GRAPHML`, `PS_THREAD_ID`, `PS_CURRENT_THREAD_ID`, everything about GTIDs and replication, everything
+  spatial. So are `BIT_AND`, `BIT_OR` and `BIT_XOR` of a binary string that is
+  worked out (a column of one is fine) or as window functions. A name
+  MySQL does not know either is 1305.
+- `ANY_VALUE` in the total row of a `WITH ROLLUP` is of the first row (MySQL: the
+  last). `BIT_COUNT(-1e30)` is cut to 64 bits (MySQL: 1690).
+  `JSON_STORAGE_SIZE` counts a decimal as a double.
+  `SET max_execution_time` ends nothing.
 - A user variable or a parameter in `ORDER BY` or `GROUP BY` is a constant, as
   in MySQL; only a number written there is the position of a column. A `SET`
   of several variables reads the values from before it, and sets none if one
@@ -492,13 +509,15 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   `_REMOVE`, `_ARRAY_APPEND`, `_ARRAY_INSERT`, `_CONTAINS`, `_CONTAINS_PATH`,
   `_OVERLAPS`, `MEMBER OF`, `_SEARCH`, `_LENGTH`, `_KEYS`, `_DEPTH`, `_TYPE`,
   `_VALID`, `_OBJECT`, `_ARRAY`, `_MERGE_PATCH`, `_MERGE_PRESERVE`, `_QUOTE`,
-  `_UNQUOTE`, `_PRETTY`, `_VALUE` (with `RETURNING`), `_ARRAYAGG`,
+  `_UNQUOTE`, `_PRETTY`, `_STORAGE_SIZE`,
+  `_STORAGE_FREE` (always 0), `_VALUE` (with `RETURNING`, and `NULL`, `ERROR` or
+  `DEFAULT ... ON EMPTY` and `ON ERROR`), `_ARRAYAGG`,
   `_OBJECTAGG`. JSON compares by JSON's types: `j->'$.a' = '1'` is false for
   the number 1; texts from JSON are case-sensitive.
   Different from MySQL: JSON next to a DATE or DATETIME column compares as
   text (MySQL: never equal); `JSON_TYPE` says DOUBLE for a DECIMAL;
   `JSON_SEARCH` writes `$[1]` where MySQL writes `$[last]`; binary data is
-  refused; `DEFAULT ... ON EMPTY`, `JSON_TABLE`, the storage functions and
+  refused; `JSON_TABLE` and
   indexes on array members (`MULTI-VALUED`) are missing.
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it
   was: `HOUR(IF(x, d, 'text'))` and `UNIX_TIMESTAMP(IF(...))` can differ where

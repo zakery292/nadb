@@ -138,6 +138,37 @@ const REFUSED: &[&str] = &[
     "statement_digest_text", "roles_graphml", "icu_version", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set",
 ];
 
+/// Those of them that a DEFAULT may call.
+const IN_DEFAULT: &[&str] = &[
+    "now", "curdate", "curtime", "utc_date", "utc_time", "utc_timestamp", "unix_timestamp", "rand", "uuid", "uuid_short", "random_bytes", "user", "current_user", "session_user", "system_user", "current_role", "database", "connection_id",
+];
+
+/// The function an expression calls, by MySQL's name for it.
+fn called(e: &Expr) -> Option<String> {
+    let n = match e {
+        Expr::Keyword(n, _) | Expr::Func(n, _) => n.to_ascii_lowercase(),
+        _ => return None,
+    };
+    Some(match n.as_str() {
+        "current_timestamp" | "localtime" | "localtimestamp" => "now".into(),
+        "current_date" => "curdate".into(),
+        "current_time" => "curtime".into(),
+        "schema" => "database".into(),
+        _ => n,
+    })
+}
+
+/// The function a generated column, or the DEFAULT of one, cannot call.
+pub(crate) fn disallowed(e: &Expr, default: bool) -> Option<String> {
+    let mut found = None;
+    crate::query::walk(e, &mut |e| {
+        if let Some(f) = called(e).filter(|f| REFUSED.contains(&f.as_str()) && !(default && IN_DEFAULT.contains(&f.as_str()))) {
+            found.get_or_insert(f);
+        }
+    });
+    found
+}
+
 /// Why MySQL would refuse the constraint, if it would.
 fn refused(c: &Check, name: &str, t: &TableDef) -> Option<String> {
     let mut why: Option<String> = None;
@@ -147,23 +178,11 @@ fn refused(c: &Check, name: &str, t: &TableDef) -> Option<String> {
     let mut cols: Vec<String> = Vec::new();
     crate::query::walk(&c.expr, &mut |e| {
         let f = match e {
-            Expr::Keyword(k, _) => match k.to_ascii_uppercase().as_str() {
-                "CURRENT_DATE" => "curdate".to_string(),
-                "CURRENT_TIME" => "curtime".into(),
-                "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => "now".into(),
-                k => k.to_ascii_lowercase(),
-            },
-            Expr::Func(n, _) => match n.as_str() {
-                "current_timestamp" | "localtime" | "localtimestamp" => "now".into(),
-                "current_date" => "curdate".into(),
-                "current_time" => "curtime".into(),
-                "schema" => "database".into(),
-                _ if crate::query::is_agg(e) => {
-                    why.get_or_insert_with(|| "Invalid use of group function".into());
-                    return;
-                }
-                n => n.to_string(),
-            },
+            Expr::Func(..) if crate::query::is_agg(e) => {
+                why.get_or_insert_with(|| "Invalid use of group function".into());
+                return;
+            }
+            Expr::Keyword(..) | Expr::Func(..) => called(e).unwrap_or_default(),
             Expr::Col(_, n) if n.starts_with('@') => {
                 why.get_or_insert_with(|| format!("An expression of a check constraint '{}' cannot refer to a user or system variable.", name));
                 return;

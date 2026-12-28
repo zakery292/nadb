@@ -340,8 +340,8 @@ fn format(x: &Dt, f: &str) -> Option<String> {
             'i' => o += &format!("{:02}", mi),
             's' | 'S' => o += &format!("{:02}", s),
             'f' => o += &format!("{:06}", x.t % 1_000_000),
-            'p' => o += if h < 12 { "AM" } else { "PM" },
-            'r' => o += &format!("{:02}:{:02}:{:02} {}", h12, mi, s, if h < 12 { "AM" } else { "PM" }),
+            'p' => o += if h % 24 < 12 { "AM" } else { "PM" },
+            'r' => o += &format!("{:02}:{:02}:{:02} {}", h12, mi, s, if h % 24 < 12 { "AM" } else { "PM" }),
             'T' => o += &format!("{:02}:{:02}:{:02}", h, mi, s),
             'U' => o += &format!("{:02}", week(x, 0, false)?.0),
             'u' => o += &format!("{:02}", week(x, 1, false)?.0),
@@ -353,6 +353,28 @@ fn format(x: &Dt, f: &str) -> Option<String> {
         }
     }
     Some(o)
+}
+
+/// TO_DAYS. (MySQL's year 0 has no leap day: what comes before counts one more.)
+fn day_number(x: &Dt) -> Option<i64> {
+    match (x.y, x.m, x.d) {
+        (0, 2, 29) => None,
+        (0, 1 | 2, _) => Some(x.days()? + EPOCH + 1),
+        _ => Some(x.days()? + EPOCH),
+    }
+}
+
+/// TIME_FORMAT: a time has no day, month or week to name (NULL), and zeros
+/// for the numbers of a date.
+fn time_format(t: i64, f: &str) -> Option<String> {
+    let mut it = f.chars();
+    while let Some(c) = it.next() {
+        if c == '%' && it.next().is_some_and(|c| "MbDWawjUuVvXx".contains(c)) {
+            return None;
+        }
+    }
+    let text = format(&Dt { y: 0, m: 0, d: 0, t: t.abs(), timed: true, fsp: 6 }, f)?;
+    Some(if t < 0 { format!("-{}", text) } else { text })
 }
 
 /// What a STR_TO_DATE format makes: a date, a time, its digits of a second.
@@ -779,10 +801,10 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
     }
     let n_args = match name {
         "date" | "time" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter" | "dayofweek" | "weekday" | "dayofyear" | "weekofyear" | "dayname" | "monthname" | "last_day" | "to_days" | "from_days"
-        | "time_to_sec" | "sec_to_time" => 1..=1,
+        | "time_to_sec" | "sec_to_time" | "to_seconds" => 1..=1,
         "week" | "yearweek" | "timestamp" | "from_unixtime" => 1..=2,
         "unix_timestamp" | "curtime" | "current_time" | "utc_time" => 0..=1,
-        "datediff" | "timediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "addtime" | "subtime" => 2..=2,
+        "datediff" | "timediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "addtime" | "subtime" | "time_format" => 2..=2,
         "timestampdiff" | "timestampadd" | "convert_tz" | "maketime" => 3..=3,
         "date_add" | "date_sub" | "adddate" | "subdate" => 2..=3,
         _ => return None,
@@ -805,7 +827,10 @@ pub fn func(name: &str, a: &[Value], now: &str) -> Option<Result<Value, String>>
         "weekofyear" => int(dt().and_then(|x| week(&x, 3, false)).map(|w| w.0)),
         "yearweek" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, true)).map(|(w, y)| y * 100 + w)),
         "last_day" => txt(dt().and_then(|x| (x.m > 0 && x.d > 0).then(|| Dt { d: month_len(x.y, x.m), ..x }.date()))),
-        "to_days" => int(dt().and_then(|x| Some(x.days()? + EPOCH))),
+        "to_seconds" => int(dt().and_then(|x| Some(day_number(&x)? * 86_400 + x.t / 1_000_000))),
+        "time_format" => txt(time_of(arg(0)).zip(text(1)).filter(|(_, f)| !f.is_empty()).and_then(|((t, _), f)| time_format(t, &f))),
+        "to_days" => int(dt().and_then(|x| day_number(&x))),
+        "from_days" if arg(0).as_f64().is_some_and(|n| n.round() <= 365.0) => Value::Text("0000-00-00".into()),
         "from_days" => txt(arg(0).as_f64().and_then(|n| Dt::at((n.round() as i64 - EPOCH).checked_mul(DAY)?, false, 0)).map(|x| x.date())),
         "makedate" => txt((|| {
             let (y, n) = (arg(0).as_f64()?.round() as i64, arg(1).as_f64()?.round() as i64);

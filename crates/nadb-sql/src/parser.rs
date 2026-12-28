@@ -11,8 +11,14 @@ pub struct ParseError {
     pub msg: String,
 }
 
+/// The place of an error that is not one of the syntax.
+const NOWHERE: usize = usize::MAX;
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.pos == NOWHERE {
+            return f.write_str(&self.msg);
+        }
         write!(f, "at byte {}: {}", self.pos, self.msg)
     }
 }
@@ -47,7 +53,13 @@ pub struct Parser<'a> {
     /// Where the statement began, and whether it says SQL_CALC_FOUND_ROWS.
     begin: usize,
     calc: bool,
+    /// LAST_INSERT_ID(n) was read.
+    said_id: bool,
 }
+
+/// An interval (`INTERVAL 1 DAY`) where it is read: what follows it says
+/// what it is for. The function INTERVAL() has the plain name.
+pub(crate) const INTERVAL: &str = "an interval";
 
 /// One `WITH` name: its columns' names, and its query (None while a
 /// RECURSIVE one's own query is read; `used` says it named itself).
@@ -117,7 +129,7 @@ fn fitting(n: &str) -> Option<String> {
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new(), begin: 0, calc: false })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new(), begin: 0, calc: false, said_id: false })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -790,7 +802,7 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. })).then(|| self.src[from..self.toks[self.p - 1].end].to_string());
+                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| self.src[from..self.toks[self.p - 1].end].to_string());
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {
                     Some(match self.bump() {
@@ -810,7 +822,9 @@ impl<'a> Parser<'a> {
                         _ => None,
                     }
                 };
-                items.push(SelItem::Expr(e, alias.or(raw)));
+                // (NAME_CONST names its column.)
+                let named = if let Expr::Func(n, a) = &e { if let ("name_const", Some(Expr::Lit(Lit::Str(t)))) = (n.as_str(), a.first()) { Some(t.clone()) } else { None } } else { None };
+                items.push(SelItem::Expr(e, alias.or(named).or(raw)));
             }
             if !self.eat_sym(",") {
                 break;
@@ -2226,7 +2240,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("IS") {
                 let not = self.eat_kw("NOT");
                 let what = match self.bump() {
-                    Tok::Word(w) if w.eq_ignore_ascii_case("NULL") => Lit::Null,
+                    Tok::Word(w) if w.eq_ignore_ascii_case("NULL") || w.eq_ignore_ascii_case("UNKNOWN") => Lit::Null,
                     Tok::Word(w) if w.eq_ignore_ascii_case("TRUE") => Lit::Bool(true),
                     Tok::Word(w) if w.eq_ignore_ascii_case("FALSE") => Lit::Bool(false),
                     _ => {
@@ -2244,6 +2258,13 @@ impl<'a> Parser<'a> {
     /// (a = b IN (1, 2) is a = (b IN (1, 2))).
     fn predicate(&mut self) -> R<Expr> {
         let l = self.expr_bitor()?;
+        if self.is_kw("SOUNDS") && self.is_kw_at(1, "LIKE") {
+            self.bump();
+            self.bump();
+            let r = self.expr_bitor()?;
+            let of = |e| Box::new(Expr::Func("soundex".into(), vec![e]));
+            return Ok(Expr::Binary("=".into(), of(l), of(r)));
+        }
         let not = self.is_kw("NOT") && (self.is_kw_at(1, "IN") || self.is_kw_at(1, "BETWEEN") || self.is_kw_at(1, "LIKE") || self.is_kw_at(1, "REGEXP") || self.is_kw_at(1, "RLIKE"));
         if not {
             self.bump();
@@ -2320,7 +2341,7 @@ impl<'a> Parser<'a> {
     }
     fn expr_add(&mut self) -> R<Expr> {
         // d + INTERVAL n unit is DATE_ADD(d, INTERVAL n unit).
-        let is_interval = |e: &Expr| matches!(e, Expr::Func(n, _) if n == "interval");
+        let is_interval = |e: &Expr| matches!(e, Expr::Func(n, _) if n == INTERVAL);
         let mut spine = Vec::new();
         let mut e = self.binary_level(&["+", "-"], &[], Self::expr_mul)?;
         loop {
@@ -2356,7 +2377,7 @@ impl<'a> Parser<'a> {
         if self.eat_sym("-") {
             let e = self.prefixed(Self::expr_unary)?;
             // Fold -number into a literal so values stay values.
-            if let Expr::Lit(Lit::Num(n)) = &e {
+            if let (Expr::Lit(Lit::Num(n)), false) = (&e, crate::binfn::is_hex(&e)) {
                 return Ok(Expr::Lit(Lit::Num(format!("-{}", n))));
             }
             return Ok(Expr::Unary("-", Box::new(e)));
@@ -2479,9 +2500,12 @@ impl<'a> Parser<'a> {
                     }
                     "INTERVAL" => {
                         self.bump();
+                        if let Some(args) = self.interval_function()? {
+                            return Ok(Expr::Func("interval".into(), args));
+                        }
                         let e = self.expr_add()?;
                         let unit = self.ident()?.to_ascii_lowercase();
-                        return Ok(Expr::Func("interval".into(), vec![e, Expr::Lit(Lit::Str(unit))]));
+                        return Ok(Expr::Func(INTERVAL.into(), vec![e, Expr::Lit(Lit::Str(unit))]));
                     }
                     _ => {}
                 }
@@ -2529,6 +2553,15 @@ impl<'a> Parser<'a> {
                             self.expect_sym(",")?;
                         }
                     }
+                    if name == "get_format" {
+                        let what = self.ident()?.to_ascii_lowercase();
+                        if !matches!(what.as_str(), "date" | "time" | "datetime" | "timestamp") {
+                            self.p -= 1;
+                            return self.err("expected DATE, TIME or DATETIME");
+                        }
+                        args.push(Expr::Lit(Lit::Str(what)));
+                        self.expect_sym(",")?;
+                    }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
                     }
@@ -2548,6 +2581,11 @@ impl<'a> Parser<'a> {
                         if self.eat_kw("FOR") {
                             args.push(self.expr()?);
                         }
+                    }
+                    if name == "char" && self.eat_kw("USING") {
+                        args.insert(0, Expr::Lit(Lit::Str(self.ident()?)));
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(crate::funcs::CHAR_USING.into(), args));
                     }
                     if name == "json_value" && self.eat_kw("RETURNING") {
                         args.push(Expr::Lit(Lit::Str(self.returning_type()?)));
@@ -2585,11 +2623,19 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_sym(")")?;
                     if matches!(name.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") {
-                        if let Some(Expr::Func(i, iv)) = args.last().filter(|e| matches!(e, Expr::Func(i, _) if i == "interval")).cloned() {
+                        if let Some(Expr::Func(i, iv)) = args.last().filter(|e| matches!(e, Expr::Func(i, _) if i == INTERVAL)).cloned() {
                             let _ = i;
                             args.pop();
                             args.extend(iv);
                         }
+                    }
+                    self.native(&name, &mut args)?;
+                    // (After LAST_INSERT_ID(n) it gives that n.)
+                    if name == "last_insert_id" {
+                        if args.is_empty() && self.said_id {
+                            return Ok(Expr::Func(crate::funcs::SAME_ID.into(), vec![Expr::Func(name, args)]));
+                        }
+                        self.said_id |= !args.is_empty();
                     }
                     return self.windowed(name, args);
                 }
@@ -2615,29 +2661,99 @@ impl<'a> Parser<'a> {
         Ok(self.src[start..end].trim().to_ascii_lowercase())
     }
 
-    /// JSON_VALUE(... [NULL ON EMPTY] [NULL | ERROR ON ERROR]).
+    /// JSON_VALUE(... [NULL | ERROR | DEFAULT x ON EMPTY] [... ON ERROR]):
+    /// both as arguments after the type, ON ERROR first.
     fn json_value_errors(&mut self, args: &mut Vec<Expr>) -> R<()> {
+        let (mut on_error, mut on_empty) = (Lit::Null, None);
         while !matches!(self.peek(), Tok::Sym(")")) {
-            if self.is_kw("DEFAULT") {
-                return self.err("JSON_VALUE with DEFAULT ... ON is not supported yet");
-            }
-            let error = self.eat_kw("ERROR");
-            if !error {
-                self.expect_kw("NULL")?;
-            }
-            self.expect_kw("ON")?;
-            if self.eat_kw("EMPTY") {
-                if error {
-                    return self.err("JSON_VALUE with ERROR ON EMPTY is not supported yet");
+            let what = if self.eat_kw("DEFAULT") {
+                let minus = self.eat_sym("-");
+                match self.bump() {
+                    Tok::Str(t) if !minus => Lit::Str(t),
+                    Tok::Num(n) => Lit::Str(if minus { format!("-{}", n) } else { n }),
+                    _ => {
+                        self.p -= 1;
+                        return self.err("expected a value after DEFAULT");
+                    }
                 }
+            } else if self.eat_kw("ERROR") {
+                Lit::Str(crate::funcs::ERROR.into())
+            } else {
+                self.expect_kw("NULL")?;
+                Lit::Null
+            };
+            self.expect_kw("ON")?;
+            if on_empty.is_none() && self.eat_kw("EMPTY") {
+                on_empty = Some(what);
                 continue;
             }
             self.expect_kw("ERROR")?;
-            if error {
-                args.resize(3, Expr::Lit(Lit::Null));
-                args.push(Expr::Lit(Lit::Bool(true)));
-            }
+            on_error = what;
+            on_empty = on_empty.or(Some(Lit::Null));
             break;
+        }
+        let on_empty = on_empty.unwrap_or(Lit::Null);
+        if on_error != Lit::Null || on_empty != Lit::Null {
+            args.resize(3, Expr::Lit(Lit::Null));
+            args.extend([Expr::Lit(on_error), Expr::Lit(on_empty)]);
+        }
+        Ok(())
+    }
+
+    /// INTERVAL(n, a, ...), the function; None (and nothing read) for an
+    /// interval whose number is in brackets.
+    fn interval_function(&mut self) -> R<Option<Vec<Expr>>> {
+        let from = self.p;
+        if self.eat_sym("(") {
+            let mut args = vec![self.expr()?];
+            while self.eat_sym(",") {
+                args.push(self.expr()?);
+            }
+            if args.len() > 1 {
+                self.expect_sym(")")?;
+                return Ok(Some(args));
+            }
+        }
+        self.p = from;
+        Ok(None)
+    }
+
+    /// Checks a call of a native function, and says in its arguments what
+    /// only its place tells.
+    fn native(&mut self, name: &str, args: &mut Vec<Expr>) -> R<()> {
+        // (A definition stored by an older nadb is read whatever it calls: one
+        // that is made now is checked by catalog::check_column_exprs.)
+        let stored = matches!(self.toks.get(self.begin).map(|t| &t.tok), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CREATE"));
+        if let Some(why) = crate::funcs::refused(name, args.len()) {
+            return if stored { Ok(()) } else { Err(ParseError { pos: NOWHERE, msg: why }) };
+        }
+        match name {
+            // A seed that is the same for every row: one sequence for this call.
+            "rand" if args.len() == 1 => {
+                let mut fixed = true;
+                crate::query::walk(&args[0], &mut |x| fixed &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Col(_, n) if !n.starts_with('@')) && !matches!(x, Expr::Func(n, _) if crate::funcs::varies(n)));
+                if fixed {
+                    // (In a table's definition: the same however it is written.)
+                    let is = |t: Option<&Token>, w: &str| matches!(t.map(|t| &t.tok), Some(Tok::Word(x)) if x.eq_ignore_ascii_case(w));
+                    let site = if stored && is(self.toks.get(self.begin + 1), "TABLE") {
+                        (self.begin..self.p).filter(|i| is(self.toks.get(*i), "RAND")).count()
+                    } else {
+                        (self.src.len() << 24) + self.pos()
+                    };
+                    args.push(Expr::Lit(Lit::Num(site.to_string())));
+                }
+            }
+            "name_const" => {
+                let plain = match &args[1] {
+                    Expr::Unary("-", x) => matches!(**x, Expr::Lit(_)),
+                    e => matches!(e, Expr::Lit(_)),
+                };
+                if !plain || !matches!(args[0], Expr::Lit(_)) {
+                    return Err(ParseError { pos: NOWHERE, msg: "Incorrect arguments to NAME_CONST".into() });
+                }
+            }
+            "grouping" if args.iter().any(|a| matches!(a, Expr::Lit(_))) => return Err(ParseError { pos: NOWHERE, msg: "Incorrect arguments to GROUPING function".into() }),
+            _ => {}
         }
         Ok(())
     }

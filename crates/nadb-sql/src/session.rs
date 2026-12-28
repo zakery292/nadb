@@ -52,6 +52,26 @@ pub fn mode_bits(mode: &str) -> u8 {
     (if has("NO_AUTO_VALUE_ON_ZERO") { KEEP_ZERO_ID } else { 0 }) | unless("NO_ZERO_DATE", ZERO_DATE) | unless("NO_ZERO_IN_DATE", ZERO_IN_DATE) | unless("ERROR_FOR_DIVISION_BY_ZERO", DIVIDE_BY_ZERO)
 }
 
+/// `block_encryption_mode` has three bits of `Session::modes`.
+const CIPHER: u8 = 4;
+
+pub fn cipher(modes: u8) -> u8 {
+    (modes >> CIPHER & 7).min(crate::aes::MODES.len() as u8 - 1)
+}
+
+/// The bits of a `block_encryption_mode`, as named or by number. (MySQL's
+/// other modes, and what is none, are errors.)
+pub fn cipher_bits(text: &str) -> Result<u8, String> {
+    // MySQL's own order: ecb, cbc, cfb1, cfb8, cfb128, ofb, of three lengths each.
+    let low = text.to_ascii_lowercase();
+    let i = crate::aes::MODES.iter().position(|m| *m == low).or_else(|| text.parse::<usize>().ok().filter(|n| *n < 6));
+    if let Some(i) = i {
+        return Ok((i as u8) << CIPHER);
+    }
+    let other = ["cfb1", "cfb8", "cfb128", "ofb"].iter().any(|m| ["128", "192", "256"].iter().any(|n| low == format!("aes-{}-{}", n, m))) || text.parse::<usize>().is_ok_and(|n| n < 18);
+    Err(if other { format!("block_encryption_mode {} is not supported yet", text) } else { format!("Variable 'block_encryption_mode' can't be set to the value of '{}'", text) })
+}
+
 /// A time zone as set: its name as it reads back, and minutes east of UTC.
 /// Offsets from -13:59 to +14:00, SYSTEM and UTC; nadb has no zone tables.
 pub fn time_zone(text: &str) -> Result<(String, i32), String> {
@@ -84,7 +104,9 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "autocommit" => Value::Int(!s.manual_commit as i64),
         "foreign_key_checks" => Value::Int(!s.no_fk_checks as i64),
         "transaction_read_only" | "tx_read_only" => Value::Int(s.read_only as i64),
+        "last_insert_id" | "identity" => Value::UInt(s.last_insert_id),
         "sql_mode" => Value::Text(s.sql_mode.clone().unwrap_or_else(|| DEFAULT_SQL_MODE.into())),
+        "block_encryption_mode" => Value::Text(crate::aes::MODES[usize::from(cipher(s.modes))].into()),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         _ => return None,
     })

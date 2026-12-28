@@ -115,6 +115,8 @@ pub struct Outcome {
     /// generated: what MySQL's OK packet reports then (LAST_INSERT_ID()
     /// stays as it was; review of b00aae3: VALUES (21), (22) reported 0).
     pub insert_id: u64,
+    /// What LAST_INSERT_ID(n) said: the session's from now on.
+    pub said_id: Option<u64>,
     pub note: Option<String>,
 }
 
@@ -235,9 +237,10 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     crate::query::refuse_lock_in_write(stmt)?;
+    ctx.more.begin(s.modes);
     let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
-    let done = match stmt {
+    let (batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(&qualify(s, &a.name), cat, rd, ctx, s, run),
         Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(&qualify(s, &ct.name), cat, rd, ctx, s, run),
@@ -247,9 +250,10 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     // ends (the server holds them back; this is the last word). Its own
     // steps are what writes there.
     if !matches!(stmt, Stmt::AlterStep) {
-        crate::alter::refuse_while_copying(&done.0, rd)?;
+        crate::alter::refuse_while_copying(&batch, rd)?;
     }
-    Ok(done)
+    out.said_id = ctx.more.last_id();
+    Ok((batch, out))
 }
 
 fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -353,7 +357,10 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
 /// already hold earlier slices of the same statement: a big INSERT can run in
 /// pieces between heartbeats and still become one atomic batch.
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
-    crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch)))
+    ctx.more.cipher = crate::session::cipher(s.modes);
+    let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch)))?;
+    out.said_id = ctx.more.last_id();
+    Ok(out)
 }
 
 fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
@@ -521,11 +528,17 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                         if let Some(ai) = ai_col {
                             if let Some(i) = written[ai].as_i128().filter(|&i| i > 0) {
                                 counter = counter.max(i as u64);
-                                out.last_insert_id = i as u64;
+                                // (LAST_INSERT_ID(n) among the assignments says it.)
+                                out.last_insert_id = if ctx.more.last_id().is_some() { before.1 } else { i as u64 };
                             }
                         }
                     }
-                    None => out.matched += 1,
+                    None => {
+                        out.matched += 1;
+                        if ctx.more.last_id().is_some() {
+                            out.last_insert_id = before.1;
+                        }
+                    }
                 }
                 continue;
             }

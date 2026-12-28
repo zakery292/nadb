@@ -312,7 +312,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
     };
     let special = |e: &Expr| {
         let mut any = has_agg(e);
-        walk(e, &mut |x| any |= matches!(x, Expr::Func(n, _) if n == window::OVER || n == "rand" || n == "uuid"));
+        walk(e, &mut |x| any |= matches!(x, Expr::Func(n, _) if n == window::OVER || crate::funcs::varies(n)));
         any
     };
     let plain = q.from.is_some() && !q.distinct && q.group_by.is_empty() && q.having.is_none() && q.limit.is_none() && q.offset == 0 && q.union.is_empty();

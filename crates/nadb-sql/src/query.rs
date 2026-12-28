@@ -441,7 +441,7 @@ fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "std", "stddev", "variance", "stddev_pop", "stddev_samp", "var_pop", "var_samp"];
+const AGGS: &[&str] = &["count", "sum", "avg", "min", "max", "group_concat", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "bit_xor", "std", "stddev", "variance", "stddev_pop", "stddev_samp", "var_pop", "var_samp"];
 
 pub(crate) fn is_agg(e: &Expr) -> bool {
     matches!(e, Expr::Func(n, _) if AGGS.contains(&n.as_str()))
@@ -580,6 +580,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
         "group_concat_max_len" => i(1024),
+        "block_encryption_mode" => t(crate::aes::MODES[0]),
         "div_precision_increment" => i(4),
         "port" => i(3306),
         "hostname" => t("nadb"),
@@ -611,7 +612,8 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Func(n, args) if args.len() == 3 && matches!(n.as_str(), "date_add" | "date_sub") => {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
-        Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().map(expr_text).collect::<Vec<_>>().join(",")),
+        // (Its second argument is the parser's.)
+        Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().take(if n == "rand" { 1 } else { usize::MAX }).map(expr_text).collect::<Vec<_>>().join(",")),
         Expr::Json { e, path, unquote } => format!("{}{}'{}'", expr_text(e), if *unquote { "->>" } else { "->" }, path),
         Expr::Star => "*".into(),
         Expr::Keyword(k, _) => k.clone(),
@@ -745,6 +747,8 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             _ => None,
         },
         _ if is_bool(e) => Some(Kind::Int { bits: 64, unsigned: false }),
+        Expr::Func(n, _) if crate::funcs::bytes_kind(n).is_some() => crate::funcs::bytes_kind(n),
+        Expr::Func(n, a) if matches!(n.as_str(), "bit_and" | "bit_or" | "bit_xor") && a.len() == 2 => Some(Kind::Bytes { max: Some(255), fixed: false }),
         Expr::Func(n, _) if matches!(n.as_str(), "json_length" | "json_depth" | crate::eval::ENUM_NUMBER | crate::eval::SET_NUMBER) => Some(Kind::Int { bits: 64, unsigned: false }),
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty),
         // The first or last of a column is of its type.
@@ -768,6 +772,9 @@ fn unsigned_bits(e: &Expr, sources: &Sources) -> Option<u8> {
             _ => None,
         },
         Expr::Cast { ty, .. } => matches!(crate::eval::cast_kind(ty), Some(Kind::Int { unsigned: true, .. })).then_some(64),
+        Expr::Binary(o, ..) if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") => num_kind(e, sources).map(|_| 64),
+        Expr::Unary("~", _) => num_kind(e, sources).map(|_| 64),
+        Expr::Func(n, _) if crate::funcs::unsigned(n) => num_kind(e, sources).map(|_| 64),
         Expr::Binary(o, a, b) if matches!(o.as_str(), "+" | "-" | "*") => unsigned_bits(a, sources).or(unsigned_bits(b, sources)).map(|_| 64),
         Expr::Case { arms, otherwise, .. } => all(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
@@ -830,7 +837,9 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 _ => None,
             }
         }
+        Expr::Unary("-", a) if crate::binfn::is_hex(a) => Some(FLOAT),
         Expr::Unary("-", a) => part(a),
+        Expr::Unary("~", a) if part(a).is_some() || matches!(**a, Expr::Lit(_)) => Some(INT),
         Expr::Cast { ty, .. } => match crate::eval::cast_kind(ty)? {
             Kind::Int { .. } => Some(INT),
             Kind::Dec { scale, .. } => Some(dec(scale)),
@@ -841,6 +850,10 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         Expr::Binary(o, a, b) => {
             if o == "div" {
                 return Some(INT);
+            }
+            // (Bytes on the left, or on both sides, give bytes.)
+            if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") {
+                return (part(a).is_some() || matches!(**a, Expr::Lit(_)) || !matches!(o.as_str(), "<<" | ">>") && part(b).is_some()).then_some(INT);
             }
             if !matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "mod") {
                 return None;
@@ -858,6 +871,10 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }
         }
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            // (Of bytes they give bytes: `bits_of`.)
+            ("bit_and" | "bit_or" | "bit_xor", a) if a.len() != 1 || !matches!(bit_width(&a[0], sources), Ok(None)) => None,
+            (n, _) if crate::funcs::kind(n).is_some() => crate::funcs::kind(n).map(|k| if matches!(k, Kind::Int { .. }) { INT } else { k }),
+            ("name_const", [_, x]) => of(x),
             ("count", _) => Some(INT),
             ("sum" | "avg", a) => Some(match part(a.last()?)? {
                 k if k == FLOAT => FLOAT,
@@ -1200,7 +1217,65 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
         walk(e, &mut |x| json |= is_json(x, sources));
     }
     let e = if json { as_conditions(e, true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
+    let e = bits_of(e, sources)?;
     as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
+}
+
+/// How many bytes a BIT_AND of this gives, if it is a binary string (a
+/// literal, 0x0F, is a number).
+fn bit_width(e: &Expr, sources: &Sources) -> Result<Option<usize>, String> {
+    match e {
+        Expr::Col(q, n) if !n.starts_with('@') => match locate(sources, q.as_deref(), n).map(|(s, c)| &sources[s].def.columns[c].kind) {
+            Some(Kind::Bytes { max, .. }) => match max {
+                Some(n) if *n <= 511 => Ok(Some(*n as usize)),
+                _ => Err("Aggregate bitwise functions cannot accept arguments longer than 511 bytes; consider using the SUBSTRING() function".into()),
+            },
+            _ => Ok(None),
+        },
+        Expr::Lit(_) => Ok(None),
+        _ => {
+            let bytes = matches!(made_kind(e, sources), Some(Kind::Bytes { .. }));
+            if bytes { Err("BIT_AND, BIT_OR and BIT_XOR of a computed binary string are not supported yet".into()) } else { Ok(None) }
+        }
+    }
+}
+
+/// BIT_AND, BIT_OR and BIT_XOR of a binary column with its length as a
+/// second argument: that long is their answer for no rows.
+fn bits_of(e: Expr, sources: &Sources) -> Result<Expr, String> {
+    let is = |n: &str| matches!(n, "bit_and" | "bit_or" | "bit_xor");
+    let (mut any, mut why) = (false, None);
+    walk(&e, &mut |x| {
+        if let Expr::Func(n, a) = x {
+            if is(n) && a.len() == 1 {
+                match bit_width(&a[0], sources) {
+                    Ok(w) => any |= w.is_some(),
+                    Err(e) => why = Some(e),
+                }
+            }
+        }
+    });
+    if let Some(e) = why {
+        return Err(e);
+    }
+    if !any {
+        return Ok(e);
+    }
+    Ok(map_funcs(&e, &|n, a| {
+        let w = if is(n) && a.len() == 1 { bit_width(&a[0], sources).ok()?? } else { return None };
+        Some(Expr::Func(n.into(), vec![a[0].clone(), Expr::Lit(Lit::Num(w.to_string()))]))
+    }))
+}
+
+/// GROUPING(a, b) in a row that rolls up the last `rolled` keys: a bit for
+/// each argument that is rolled up, the first the highest.
+fn grouping_as(e: &Expr, by: &[Expr], rolled: usize) -> Expr {
+    map_funcs(e, &|n, a| {
+        (n == "grouping").then(|| {
+            let of = |x: &Expr| u64::from(by.iter().position(|g| g == x).is_some_and(|i| i >= by.len() - rolled));
+            Expr::Lit(Lit::Num(a.iter().fold(0, |n, x| n << 1 | of(x)).to_string()))
+        })
+    })
 }
 
 /// What is compared with a date is compared as one: a constant becomes the
@@ -2336,12 +2411,12 @@ impl<'a> Grouping<'a> {
         let distinct = |args: &[Expr]| matches!(args.first(), Some(Expr::Keyword(k, _)) if k == "DISTINCT");
         let pure = |e: &Expr| {
             let mut ok = true;
-            walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(f, _) if f == "uuid" || f == "rand"));
+            walk(e, &mut |x| ok &= !matches!(x, Expr::Subquery(_) | Expr::Exists(_)) && !matches!(x, Expr::Func(f, _) if crate::funcs::varies(f)));
             ok
         };
         self.by.iter().chain(self.aggs).all(pure)
             && self.aggs.iter().all(|a| match a {
-                Expr::Func(f, args) => matches!(f.as_str(), "count" | "min" | "max") || matches!(f.as_str(), "sum" | "avg") && !distinct(args),
+                Expr::Func(f, args) => matches!(f.as_str(), "count" | "min" | "max" | "bit_and" | "bit_or" | "bit_xor") || matches!(f.as_str(), "sum" | "avg") && !distinct(args),
                 _ => false,
             })
     }
@@ -2577,7 +2652,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     let [src] = &sources[..] else { return None };
     let pure = |e: &Expr| {
         let mut ok = true;
-        walk(e, &mut |x| ok &= !matches!(x, Expr::Func(f, _) if f == "uuid" || f == "rand"));
+        walk(e, &mut |x| ok &= !matches!(x, Expr::Func(f, _) if crate::funcs::varies(f)));
         ok
     };
     if subquery || !how.splits() || !filter.iter().all(pure) {
@@ -2789,6 +2864,8 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
             bound.limit = Some(1);
         }
         let key = if correlated { None } else { Some(format!("{}{:?}", exists, bound)) };
+        // (What differs from call to call is asked for each row.)
+        let key = key.filter(|k| !["rand", "uuid", "uuid_short", "random_bytes", "sleep"].iter().any(|f| k.contains(&format!("Func(\"{}\"", f))));
         if let Some(hit) = key.as_ref().and_then(|k| cache.borrow().get(k).cloned()) {
             return Ok(hit);
         }
@@ -3130,6 +3207,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 }
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    ctx.more.cipher = crate::session::cipher(s.modes);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
     crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
@@ -4447,7 +4525,32 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         if rollup {
             groups = rollup_rows(groups, &group_exprs, &group_modes, &sources, ctx, &charge)?;
         }
+        // (GROUPING() is a number in each kind of row.)
+        let mut asked = Vec::new();
+        lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).for_each(|e| {
+            walk(e, &mut |x| {
+                if let Expr::Func(n, a) = x {
+                    if n == "grouping" {
+                        asked.extend(a.iter().cloned());
+                    }
+                }
+            })
+        });
+        if !asked.is_empty() && !rollup {
+            return Err("Invalid use of group function".into());
+        }
+        if let Some(i) = asked.iter().position(|a| !group_exprs.contains(a)) {
+            return Err(format!("Argument #{} of GROUPING function is not in GROUP BY", i + 1));
+        }
+        let plain = (lifted, having, order);
+        let by_level: Vec<_> = (0..if asked.is_empty() { 0 } else { group_exprs.len() + 1 })
+            .map(|n| {
+                let of = |e: &Expr| grouping_as(e, &group_exprs, n);
+                (plain.0.iter().map(of).collect::<Vec<_>>(), plain.1.as_ref().map(of), plain.2.iter().map(|(o, d)| (o.as_ref().map(|i| *i).map_err(of), *d)).collect::<Vec<_>>())
+            })
+            .collect();
         for (row, states, rolled) in groups {
+            let (lifted, having, order) = by_level.get(rolled).unwrap_or(&plain);
             let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect::<Result<_, _>>()?;
             // In a ROLLUP row, the rolled-up GROUP BY columns are NULL.
             let gone = &group_exprs[group_exprs.len() - rolled..];
@@ -4644,6 +4747,9 @@ enum AggState {
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
+    /// BIT_AND, BIT_OR and BIT_XOR; `bytes`: of binary strings, how long
+    /// the answer is without a value, and what they make so far.
+    Bits { op: &'static str, n: u64, bytes: Option<(usize, Option<Vec<u8>>)> },
 }
 
 /// GROUP_CONCAT's arguments: the values, the ORDER BY keys (with DESC),
@@ -4730,6 +4836,15 @@ impl AggState {
                 }
                 AggState::Var { n: 0, mean: 0.0, m2: 0.0, sample: name.ends_with("_samp"), root: name.starts_with("std") }
             }
+            "bit_and" | "bit_or" | "bit_xor" => {
+                let bytes = if let Some(Expr::Lit(Lit::Num(w))) = args.get(1) { Some((w.parse().unwrap_or(0), None)) } else { None };
+                let (op, n) = match name.as_str() {
+                    "bit_and" => ("&", u64::MAX),
+                    "bit_or" => ("|", 0),
+                    _ => ("^", 0),
+                };
+                AggState::Bits { op, n, bytes }
+            }
             other => return Err(format!("aggregate {} is not supported yet", other.to_uppercase())),
         })
     }
@@ -4801,7 +4916,7 @@ impl AggState {
                 charge.add((v.len() + name.as_ref().map_or(0, |n| n.len())) * 2 + 64)?;
                 parts.push((name, v));
             }
-            AggState::Var { .. } => {
+            AggState::Var { .. } | AggState::Bits { .. } => {
                 if let Some(v) = vals.first().filter(|v| !v.is_null()) {
                     self.take(v, at, charge)?;
                 }
@@ -4840,6 +4955,22 @@ impl AggState {
                 let d = x - *mean;
                 *mean += d / *n as f64;
                 *m2 += d * (x - *mean);
+            }
+            AggState::Bits { op, bytes: Some((_, so_far)), .. } => {
+                let Value::Bytes(b) = v else { return Err("not a binary string".into()) };
+                *so_far = Some(match so_far.take() {
+                    Some(a) => crate::funcs::bytewise(op, &a, b)?,
+                    None => b.clone(),
+                });
+            }
+            AggState::Bits { .. } if matches!(v, Value::Bytes(b) if b.len() > 8) => return Err("BIT_AND, BIT_OR and BIT_XOR of a computed binary string are not supported yet".into()),
+            AggState::Bits { op, n, .. } => {
+                let v = crate::funcs::bits(v).unwrap_or(0);
+                *n = match *op {
+                    "&" => *n & v,
+                    "|" => *n | v,
+                    _ => *n ^ v,
+                };
             }
             AggState::Concat { .. } | AggState::Json { .. } => {}
         }
@@ -4906,6 +5037,11 @@ impl AggState {
                     }
                 }
             }
+            (this @ AggState::Bits { .. }, AggState::Bits { n, bytes, .. }) => match bytes {
+                None => this.take(&Value::UInt(n), 0, charge)?,
+                Some((_, Some(b))) => this.take(&Value::Bytes(b), 0, charge)?,
+                Some(_) => {}
+            },
             (AggState::Json { parts }, AggState::Json { parts: more }) => {
                 charge.add(more.iter().map(|(k, v)| k.as_ref().map_or(0, |k| k.len()) + v.len() + 48).sum())?;
                 parts.extend(more);
@@ -4960,6 +5096,8 @@ impl AggState {
                 }
             }
             AggState::Json { parts } => jsonfn::gathered(parts),
+            AggState::Bits { op, bytes: Some((w, b)), .. } => Value::Bytes(b.unwrap_or_else(|| vec![if op == "&" { 255 } else { 0 }; w])),
+            AggState::Bits { n, .. } => Value::UInt(n),
             AggState::Concat { mut parts, desc, sep, .. } => {
                 if parts.is_empty() {
                     Value::Null
@@ -5480,7 +5618,7 @@ pub fn is_point_read(sel: &Select, cat: &Catalog, s: &Session) -> bool {
     let Some(from) = &sel.from else { return true };
     let everything = Expr::Lit(Lit::Bool(true));
     let f = sel.filter.as_ref().unwrap_or(&everything);
-    if !sel.joins.is_empty() || !sel.union.is_empty() || from.sub.is_some() || uses_subquery(sel) {
+    if !sel.joins.is_empty() || !sel.union.is_empty() || from.sub.is_some() || uses_subquery(sel) || waits(sel) {
         return false;
     }
     let Ok(sources) = resolve_sources(from, &[], cat, s) else { return true };
@@ -5489,6 +5627,14 @@ pub fn is_point_read(sel: &Select, cat: &Catalog, s: &Session) -> bool {
     }
     let Ok(f) = typed(&with_session(f, s), &sources, true) else { return true };
     few_keys(&f, &sources)
+}
+
+/// Does it call SLEEP or BENCHMARK?
+pub fn waits(sel: &Select) -> bool {
+    let mut any = false;
+    let items = sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+    items.chain(&sel.filter).chain(&sel.group_by).chain(&sel.having).chain(sel.order_by.iter().map(|(e, _)| e)).for_each(|e| walk(e, &mut |x| any |= matches!(x, Expr::Func(n, _) if n == "sleep" || n == "benchmark")));
+    any
 }
 
 /// Does the condition name a few unique keys of the one source?
@@ -6892,7 +7038,7 @@ mod tests {
             let r = try_q(sql);
             assert!(r.as_ref().is_err_and(|e| e.contains("unknown column")), "{}: {:?}", sql, r);
         }
-        for sql in ["SELECT id FROM k ORDER BY nonsense(id) LIMIT 0", "SELECT id FROM k WHERE EXISTS (SELECT 1 FROM missing) LIMIT 0"] {
+        for sql in ["SELECT id FROM k ORDER BY SLEEP(id) LIMIT 0", "SELECT id FROM k WHERE EXISTS (SELECT 1 FROM missing) LIMIT 0"] {
             assert!(try_q(sql).is_err(), "{}", sql);
         }
     }
@@ -7476,7 +7622,6 @@ mod tests {
         assert!(crate::parse_script("SELECT 1e309").is_err());
         assert_eq!(q(&db, "SELECT '1e309' + 0 = 1.7976931348623157e308"), vec![vec!["1"]]);
         assert!(q_err(&db, "SELECT POW(-8, 1/3)").contains("out of range"));
-        assert!(q_err(&db, "SELECT RAND(3)").contains("not supported"));
 
         run(&db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT)").unwrap();
         run(&db, "INSERT INTO t VALUES (1,1,2),(2,1,4),(3,1,4),(4,1,4),(5,1,5),(6,1,5),(7,1,7),(8,1,9),(9,2,NULL),(10,3,10)").unwrap();

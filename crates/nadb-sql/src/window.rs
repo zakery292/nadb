@@ -19,7 +19,7 @@ pub(crate) const FRAME: &str = "\u{1}frame";
 /// Functions that exist only with OVER.
 pub(crate) const ONLY: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"];
 /// Aggregates that also take it.
-pub(crate) const ALSO: &[&str] = &["count", "sum", "avg", "min", "max", "std", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "json_arrayagg", "json_objectagg"];
+pub(crate) const ALSO: &[&str] = &["count", "sum", "avg", "min", "max", "std", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "bit_xor"];
 
 pub(super) const TABLE: &str = "\u{1}w";
 
@@ -448,6 +448,9 @@ impl Plan {
         if n == 0 && matches!(name.as_str(), "ntile" | "nth_value") {
             return Err(format!("Incorrect arguments to {}", name));
         }
+        if matches!(name.as_str(), "bit_and" | "bit_or" | "bit_xor") && bit_width(&args[0], sources)?.is_some() {
+            return Err(format!("{} of a binary string as window function is not supported yet", name));
+        }
         let taken: Vec<Expr> = match name.as_str() {
             "ntile" => Vec::new(),
             "nth_value" => args[..1].to_vec(),
@@ -464,6 +467,7 @@ impl Plan {
         let kind = match name.as_str() {
             "row_number" | "rank" | "dense_rank" | "ntile" => Some(Kind::Int { bits: 64, unsigned: true }),
             "count" => Some(Kind::Int { bits: 64, unsigned: false }),
+            "bit_and" | "bit_or" | "bit_xor" => Some(Kind::Int { bits: 64, unsigned: true }),
             "json_arrayagg" | "json_objectagg" => Some(Kind::Json),
             "percent_rank" | "cume_dist" => Some(Kind::Float { single: false, unsigned: false }),
             "sum" | "avg" if members_of(&args[0], sources).is_some() => Some(Kind::Float { single: false, unsigned: false }),
@@ -500,7 +504,7 @@ impl Plan {
                         },
                         _ => {
                             let (n, unit) = match n {
-                                Expr::Func(f, a) if f == "interval" && a.len() == 2 => (&a[0], Some(a[1].clone())),
+                                Expr::Func(f, a) if f == crate::parser::INTERVAL && a.len() == 2 => (&a[0], Some(a[1].clone())),
                                 n => (n, None),
                             };
                             if !temporal && !numeric {

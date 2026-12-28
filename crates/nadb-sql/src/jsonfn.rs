@@ -797,11 +797,88 @@ fn arity(f: &str) -> Option<(usize, usize, usize)> {
         "json_merge" | "json_merge_preserve" | "json_merge_patch" => (2, ANY, 1),
         "json_overlaps" | MEMBER_OF => (2, 2, 1),
         "json_length" | "json_keys" => (1, 2, 1),
-        "json_value" => (2, 4, 1),
-        "json_type" | "json_valid" | "json_depth" | "json_pretty" | "json_quote" | "json_unquote" => (1, 1, 1),
+        "json_value" => (2, 5, 1),
+        "json_storage_size" | "json_storage_free" | "json_type" | "json_valid" | "json_depth" | "json_pretty" | "json_quote" | "json_unquote" => (1, 1, 1),
         AS_JSON | JSON_BOOL | JSON_DATE | JSON_TEXT => (1, 1, 1),
         _ => return None,
     })
+}
+
+/// What JSON_VALUE gives in place of a value: NULL, or a DEFAULT as its
+/// type; None is an error.
+fn otherwise(v: Option<&Value>, ty: Option<&str>) -> Result<Option<Value>, String> {
+    use crate::value::Kind;
+    let Some(t) = v.and_then(|v| v.to_text()) else { return Ok(Some(Value::Null)) };
+    if t == crate::funcs::ERROR {
+        return Ok(None);
+    }
+    let Some(kind) = ty.map(|ty| (ty, crate::eval::cast_kind(ty))) else { return Ok(Some(Value::Text(t))) };
+    let large = || Err(format!("{} DEFAULT value is out of range in 'json_value'", ty.unwrap_or("char").split(['(', ' ']).next().unwrap_or("").to_uppercase()));
+    Ok(Some(match kind {
+        (_, Some(Kind::Json)) => Value::Json(normalize(&t).map_err(|e| format!("Invalid JSON text in argument 1 to function json_value: {}", e.strip_prefix("Invalid JSON text: ").unwrap_or(&e)))?),
+        (_, Some(k @ Kind::Int { .. })) => match parse_number(&t) {
+            Some(n) if !matches!(n, Value::Dec(_, 1..) | Value::Float(_) | Value::Text(_)) => match n.coerce(&k) {
+                Ok(v) => v,
+                Err(_) => return large(),
+            },
+            _ => return Err(format!("Truncated incorrect INTEGER {} value: '{}'", ty.unwrap_or("").to_uppercase(), t)),
+        },
+        (_, Some(k @ (Kind::Dec { .. } | Kind::Float { .. }))) => match parse_number(&t) {
+            Some(n) if !matches!(n, Value::Text(_)) => match n.coerce(&k) {
+                Ok(v) => v,
+                Err(_) => return large(),
+            },
+            _ => return Err(format!("Truncated incorrect {} value: '{}'", if matches!(k, Kind::Dec { .. }) { "DECIMAL" } else { "DOUBLE" }, t)),
+        },
+        (_, Some(k @ (Kind::Date | Kind::DateTime { .. } | Kind::Time { .. }))) => Value::Text(t.clone()).coerce(&k).map_err(|_| format!("Incorrect {} value: '{}'", if matches!(k, Kind::Time { .. }) { "time" } else { "datetime" }, t))?,
+        (ty, k) => {
+            let most: Option<usize> = ty.split_once('(').and_then(|(_, n)| n.split(')').next()?.trim().parse().ok());
+            if most.is_some_and(|n| t.chars().count() > n) {
+                return large();
+            }
+            match k {
+                Some(k) => Value::Text(t).coerce(&k)?,
+                None => crate::eval::cast(Value::Text(t), ty)?,
+            }
+        }
+    }))
+}
+
+/// The bytes MySQL's binary JSON takes for a value, without its type, and
+/// whether it needs offsets of four bytes (its container does too then).
+fn stored(j: &J) -> (usize, bool) {
+    // A string's length, seven bits to a byte.
+    let counted = |n: usize| (1..).find(|i| n >> (7 * i) == 0).unwrap_or(1) + n;
+    let (names, parts): (Vec<&str>, Vec<&J>) = match j {
+        J::Null | J::Bool(_) => return (1, false),
+        J::Str(s) => return (counted(s.len()), false),
+        J::Num(n) => {
+            return (
+                match n.parse::<i64>() {
+                    Ok(n) if i16::try_from(n).is_ok() => 2,
+                    Ok(n) if i32::try_from(n).is_ok() => 4,
+                    _ => 8,
+                },
+                false,
+            )
+        }
+        J::Arr(v) => (Vec::new(), v.iter().collect()),
+        J::Obj(m) => m.iter().map(|(k, v)| (k.as_str(), v)).unzip(),
+    };
+    let each: Vec<(usize, bool, bool)> = parts
+        .iter()
+        .map(|p| {
+            let (n, large) = stored(p);
+            // (Small values stand in place of their offset.)
+            (n, large, matches!(p, J::Null | J::Bool(_)) || matches!(p, J::Num(n) if n.parse::<i64>().is_ok()))
+        })
+        .collect();
+    let size = |wide: usize| {
+        let values: usize = each.iter().map(|(n, _, fits)| 1 + wide + if *fits && *n <= wide || *fits && *n == 1 { 0 } else { *n }).sum();
+        2 * wide + names.iter().map(|k| wide + 2 + k.len()).sum::<usize>() + values
+    };
+    let small = size(2);
+    if small <= 65_535 && !each.iter().any(|e| e.1) { (small, false) } else { (size(4), true) }
 }
 
 /// One of the functions here; None for any other name.
@@ -855,30 +932,43 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
             extract(&d, &paths)
         }
         "json_value" => {
-            let strict = a.len() == 4;
-            // A document that is none is NULL, unless ERROR ON ERROR.
+            let ty = a.get(2).and_then(|v| v.to_text());
+            let on_error = otherwise(a.get(3), ty.as_deref())?;
+            let on_empty = otherwise(a.get(4), ty.as_deref())?;
+            // What makes no value: the error, NULL, or a value in its place.
+            macro_rules! failed {
+                ($e:expr) => {{
+                    let e = $e;
+                    return on_error.map_or(Err(e), Ok);
+                }};
+            }
             let d = need!(match doc(a, 0, f) {
-                Err(e) if strict || !matches!(a[0], Value::Text(_)) => return Err(e),
-                d => d.unwrap_or(None),
+                Err(e) if !matches!(a[0], Value::Text(_)) => return Err(e),
+                Err(e) => failed!(e),
+                Ok(d) => d,
             });
             let p = need!(path(&a[1], false)?);
-            // Several places, or none: NULL.
             let root;
             let t = if path(&a[1], true).is_ok() {
-                need!(seek_text(&d, &p)).to_string()
+                seek_text(&d, &p).map(str::to_string)
             } else {
                 root = parse(&d);
-                let [one] = seek(&root, &p, true)[..] else { return Ok(Value::Null) };
-                let mut t = String::new();
-                write(one, &mut t);
-                t
+                match seek(&root, &p, true)[..] {
+                    [] => None,
+                    [one] => {
+                        let mut t = String::new();
+                        write(one, &mut t);
+                        Some(t)
+                    }
+                    _ => failed!("More than one value was found by 'json_value' on the specified path.".to_string()),
+                }
             };
+            let Some(t) = t else { return on_empty.map_or_else(|| Err("No value was found by 'json_value' on the specified path.".into()), Ok) };
             if t == "null" {
                 return Ok(Value::Null);
             }
             let number = strict_number(&t);
             let t = unquoted(&t);
-            let ty = a.get(2).and_then(|v| v.to_text());
             // (Without a type, a VARCHAR(512).)
             let most = match &ty {
                 None => Some(512),
@@ -892,10 +982,9 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
                 Some((_, Some(k @ (crate::value::Kind::Int { .. } | crate::value::Kind::Dec { .. } | crate::value::Kind::Float { .. })))) => number.and_then(|n| n.coerce(&k).ok()),
                 Some((_, Some(k))) => Value::Text(t).coerce(&k).ok(),
             };
-            // What does not fit is NULL too.
             match got {
-                None if strict => Err(format!("{} value is out of range in 'json_value'", ty.as_deref().unwrap_or("char").split(['(', ' ']).next().unwrap_or("").to_uppercase())),
-                got => Ok(got.unwrap_or(Value::Null)),
+                None => failed!(format!("{} value is out of range in 'json_value'", ty.as_deref().unwrap_or("char").split(['(', ' ']).next().unwrap_or("").to_uppercase())),
+                Some(got) => Ok(got),
             }
         }
         "json_unquote" => match &a[0] {
@@ -920,6 +1009,12 @@ fn run(f: &str, a: &[Value]) -> Result<Value, String> {
             Value::Text(t) => Value::Int(i64::from(normalize(t).is_ok())),
             _ => Value::Int(0),
         }),
+        "json_storage_free" => Ok(Value::Int(need!(doc(a, 0, f)?.map(|_| 0)))),
+        "json_storage_size" => {
+            let j = parse(&need!(doc(a, 0, f)?));
+            // (Its type, and the value. No number here is a decimal.)
+            Ok(Value::Int(1 + stored(&j).0 as i64))
+        }
         "json_type" => {
             let d = need!(doc(a, 0, f)?);
             Ok(Value::Text(

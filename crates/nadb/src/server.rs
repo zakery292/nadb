@@ -898,6 +898,15 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut ctx = Ctx::new(wall, random_seed());
                 let back = ev_tx.clone();
                 let asked = Instant::now();
+                // SLEEP and BENCHMARK: as long as the client waits.
+                ctx.more.pause = Some(std::sync::Arc::new(move |d: Duration| {
+                    if d.is_zero() {
+                        nadb_store::cpu::rows(64);
+                    } else {
+                        nadb_store::cpu::blocking(|| std::thread::sleep(d.min(SQL_WAIT.saturating_sub(asked.elapsed()))));
+                    }
+                    if asked.elapsed() < SQL_WAIT { Ok(()) } else { Err("Query execution was interrupted, maximum statement execution time exceeded".into()) }
+                }));
                 let line = if short { &queries.1 } else { &queries.0 };
                 let _ = line.send(Box::new(move || {
                         // (Its client has stopped waiting for the answer.)
@@ -928,7 +937,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
                         }
                         let _ = reply.send(match res {
-                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis()),
+                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), ctx.more.last_id()),
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
@@ -1270,6 +1279,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 Ok(o) => {
                                     r.out.affected += o.affected;
                                     r.out.matched += o.matched.max(o.affected);
+                                    r.out.said_id = o.said_id;
                                     if o.insert_id > 0 {
                                         r.out.insert_id = o.insert_id;
                                     }
@@ -2577,7 +2587,8 @@ impl Reader for ViewReader {
 }
 
 /// A query result: columns (name, table, type) and rows of JSON values.
-pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String {
+/// `said`: what LAST_INSERT_ID(n) said in it (Extra::last_id).
+pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, said: Option<u64>) -> String {
     use nadb_sql::value::Kind;
     let cols: Vec<String> = rs
         .columns
@@ -2617,7 +2628,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128) -> String
         }
         rows.push(']');
     }
-    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), rs.found.map_or(String::new(), |n| format!(",\"found\":{}", n)), at, ms)
+    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}{}{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), rs.found.map_or(String::new(), |n| format!(",\"found\":{}", n)), said.map_or(String::new(), |n| format!(",\"said_id\":{}", n)), at, ms)
 }
 
 /// Store reads and the block cache, for STATUS.
@@ -2742,12 +2753,13 @@ fn entry_too_large(bytes: usize) -> String {
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}}}",
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
         o.insert_id,
         index.map(|i| i.to_string()).unwrap_or("null".into()),
+        o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
         o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default()
     )
 }
@@ -2860,7 +2872,7 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
 fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &exec::Session, at: u64) -> Result<(Batch, exec::Outcome, Option<String>), String> {
     let t0 = Instant::now();
     match st {
-        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis())))),
+        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), ctx.more.last_id())))),
         _ => exec::execute(st, text, cat, rd, ctx, s).map(|(b, o)| (b, o, None)),
     }
 }

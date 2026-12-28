@@ -133,7 +133,7 @@ pub(crate) fn pause() {
 
 /// This thread read `n` more rows. Once it has read many, and now and then
 /// from there on: have a slot, and let the next in line go first.
-pub(crate) fn rows(n: usize) {
+pub fn rows(n: usize) {
     if STATE.get() == State::Exempt {
         return;
     }
@@ -152,7 +152,7 @@ fn turn() {
 }
 
 /// `wait` blocks on another thread: without the slot, then with it again.
-pub(crate) fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+pub fn blocking<T>(wait: impl FnOnce() -> T) -> T {
     let had = STATE.get() == State::Running;
     pause();
     let r = wait();

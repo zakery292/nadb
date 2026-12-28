@@ -403,7 +403,6 @@ mod tests {
         }
         assert!(d.q("SELECT JSON_VALUE('{bad', '$.a' ERROR ON ERROR)").contains("Invalid JSON text"));
         assert!(d.q(r#"SELECT JSON_VALUE('{"a":"12x"}', '$.a' RETURNING SIGNED ERROR ON ERROR)"#).contains("SIGNED value is out of range in 'json_value'"));
-        assert!(crate::parse_script("SELECT JSON_VALUE('{}', '$.a' DEFAULT 1 ON EMPTY)").err().unwrap().to_string().contains("not supported"));
     }
 
     #[test]

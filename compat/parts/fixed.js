@@ -14,5 +14,6 @@ module.exports = [
   list('zones', 'SET time_zone: TIMESTAMP columns and functions', ['zna', 'znb']),
   list('values', 'the types of COALESCE, IF, CASE and UNION, dates next to mixed values, JSON as a condition, PI(), typed literals', ['va']),
   list('bytes', 'binary strings that are no UTF-8: comparisons, sorts, joins, functions', ['bya', 'byk']),
+  list('functions', 'functions one by one: bits, angles, addresses, UUID, AES, RAND(n), LAST_INSERT_ID(n), JSON_VALUE ... ON EMPTY, and their errors', ['fna', 'fnb', 'fnq1', 'fnq2', 'fnq3', 'fnq4', 'fnq5']),
   list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
 ];

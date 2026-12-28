@@ -131,13 +131,34 @@ pub fn check_column_exprs(ct: &CreateTable) -> Result<(), String> {
     if let Some(c) = ct.columns.iter().find(|c| c.ty.base == crate::ast::Base::Set && c.ty.members.len() > 64) {
         return Err(format!("Too many strings for column {} and SET", c.name));
     }
+    let own = ct.columns.iter().flat_map(|c| c.generated.as_ref().map(|g| &g.0).into_iter().chain(match &c.default {
+        Some(ast::Default::Expr(e)) => Some(e),
+        _ => None,
+    }));
+    let mut why = None;
+    own.chain(ct.checks.iter().map(|c| &c.expr)).for_each(|e| {
+        crate::query::walk(e, &mut |x| {
+            if let Expr::Func(n, _) = x {
+                why = why.take().or_else(|| crate::funcs::unknown(n));
+            }
+        })
+    });
+    if let Some(e) = why {
+        return Err(e);
+    }
     for c in &ct.columns {
         if c.generated.as_ref().is_some_and(|(e, _)| crate::query::has_subquery(e)) {
             return Err(format!("Expression of generated column '{}' contains a disallowed function.", c.name));
         }
+        if let Some(f) = c.generated.as_ref().and_then(|(e, _)| crate::checks::disallowed(e, false)) {
+            return Err(format!("Expression of generated column '{}' contains a disallowed function: {}.", c.name, f));
+        }
         if let Some(ast::Default::Expr(e)) = &c.default {
             if crate::query::has_subquery(e) {
                 return Err(format!("Default value expression of column '{}' contains a disallowed function.", c.name));
+            }
+            if let Some(f) = crate::checks::disallowed(e, true) {
+                return Err(format!("Default value expression of column '{}' contains a disallowed function: {}.", c.name, f));
             }
         }
     }
