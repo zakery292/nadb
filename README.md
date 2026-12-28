@@ -16,6 +16,11 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
+- **A damaged log can lose confirmed writes.** A node whose log file was damaged in the middle (a
+  flipped bit, pieces in the wrong place) cuts the log there and goes on as if it had never had
+  the rest. With all other nodes healthy they bring it back. With three data nodes, the damage on
+  one and another one down, confirmed writes were lost in our test; with two data nodes and a
+  witness the cluster stopped instead. Being fixed: such a node must refuse (roadmap R10).
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a

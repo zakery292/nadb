@@ -155,6 +155,7 @@ is refused with a clear error, never answered wrongly.
 | ✅ R7 | A node that is cut off or frozen no longer keeps the rows its clients locked: the Peacekeeper closes its links after 5 s of silence and rolls back what was open | 09 |
 | ◐ R8 | Jepsen (its MySQL tests and three of ours): crashes, freezes and network cuts, two shapes, two durabilities; no confirmed write lost, SERIALIZABLE holds, REPEATABLE READ shows what MySQL's shows. It found R7, and with a strictly serializable check also R9. Open: runs of hours, separate machines, wrong clocks, the harness in this repository | 00 |
 | 🔨 R9 | A read proves that its node still leads: a lease from the voters' answers, else a round to a majority. Today a Peacekeeper that was frozen can answer reads from its old state when it wakes | 02 |
+| 🔨 R10 | A log damaged in the middle is told from a torn end: the node refuses and says so, it does not forget what it had confirmed | 02 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
 ## G — Getting started
