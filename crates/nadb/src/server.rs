@@ -887,6 +887,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
+                if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
+                    t.views.extend(nadb_sql::query::explain::views_used(&stmt, &cat, &opts.session(&db)));
+                }
                 if let Some(first) = views_first(&stmt, &cat, &opts, &db) {
                     let _ = reply.send(first);
                     continue;
@@ -1016,6 +1019,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         continue;
                     }
                     let tx = opts.tx;
+                    if let (Some(t), Some(cat)) = (tx.and_then(|id| txs.get_mut(&id)), catalog.as_ref()) {
+                        t.views.extend(nadb_sql::query::explain::views_used(&stmt, cat, &opts.session(&db)));
+                    }
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                     // Prepared rows count only if the catalog is the one they were built against.
                     let current = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
@@ -1023,7 +1029,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, wrote: false });
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), wrote: false });
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -3014,6 +3020,8 @@ struct Tx {
     snap: Option<(nadb_store::View, std::sync::Arc<Catalog>)>,
     /// It ran a write or a locking read.
     wrote: bool,
+    /// The views its statements read or wrote through.
+    views: HashSet<String>,
     /// So many of its savepoints were set before it read or wrote.
     unread: usize,
     level: Isolation,
@@ -3393,11 +3401,10 @@ impl Tx {
     /// this transaction is rolled back instead).
     fn schema_changed_under(&self, now: Option<&Catalog>) -> bool {
         let (Some(was), Some(now)) = (self.began_with.as_deref(), now) else { return true };
-        // Any view changed: which views a statement read is not recorded,
-        // so every one counts (review of d6aa829: CREATE OR REPLACE VIEW
-        // between two reads of it in one transaction went unseen).
+        // A view it used, made anew between two reads of it, is one (review
+        // of d6aa829); another is not.
         let view = |v: &nadb_sql::views::View| (v.definer.clone(), v.invoker, v.text.clone(), v.named, v.check, v.algorithm);
-        if was.views.len() != now.views.len() || was.views.iter().any(|(n, v)| now.views.get(n).is_none_or(|w| view(w) != view(v))) {
+        if self.views.iter().any(|n| was.views.get(n).map(|v| view(v)) != now.views.get(n).map(|v| view(v))) {
             return true;
         }
         let used = self.tables_used();

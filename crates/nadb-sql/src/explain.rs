@@ -696,6 +696,16 @@ pub fn needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<crate::views::Need> {
     out
 }
 
+/// The views a statement reads or writes through, inner ones too.
+pub fn views_used(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<String> {
+    if cat.views.is_empty() {
+        return Vec::new();
+    }
+    let mut out = crate::views::used(&tables_of_stmt(st), cat, s);
+    out.extend(crate::views::write_needs(st, cat, s).into_iter().map(|n| n.view));
+    out
+}
+
 /// EXPLAIN `st`: nothing is run, written or locked.
 pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     if let Some(why) = refused {

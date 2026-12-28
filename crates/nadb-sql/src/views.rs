@@ -480,6 +480,19 @@ pub fn write_needs(st: &Stmt, cat: &Catalog, s: &Session) -> Vec<Need> {
     out
 }
 
+/// The views among `reads`, and those they are made of.
+pub(crate) fn used(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut next: Vec<String> = reads.iter().map(|t| full_name(t, s)).collect();
+    while let Some(name) = next.pop() {
+        if let Some(v) = cat.views.get(&name).filter(|v| !out.contains(&v.name)) {
+            out.push(v.name.clone());
+            next.extend(tables_read(&v.select).iter().map(|t| full_name(t, s)));
+        }
+    }
+    out
+}
+
 pub fn needs(reads: &[&TableRef], cat: &Catalog, s: &Session) -> Vec<Need> {
     fn go(v: &View, who: Option<&str>, cat: &Catalog, s: &Session, depth: usize, out: &mut Vec<Need>) {
         let who = if v.invoker { who } else { Some(v.definer.as_str()) };
