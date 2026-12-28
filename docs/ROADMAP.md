@@ -153,7 +153,8 @@ is refused with a clear error, never answered wrongly.
 | ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |
 | ✅ R7 | A node that is cut off or frozen no longer keeps the rows its clients locked: the Peacekeeper closes its links after 5 s of silence and rolls back what was open | 09 |
-| ◐ R8 | Jepsen (its MySQL tests and three of ours): crashes, freezes and network cuts, two shapes, two durabilities; no confirmed write lost, SERIALIZABLE holds, REPEATABLE READ shows what MySQL's shows. It found R7. Open: runs of hours, separate machines, wrong clocks, the harness in this repository | 00 |
+| ◐ R8 | Jepsen (its MySQL tests and three of ours): crashes, freezes and network cuts, two shapes, two durabilities; no confirmed write lost, SERIALIZABLE holds, REPEATABLE READ shows what MySQL's shows. It found R7. It did not find R9: SERIALIZABLE allows an old read, and only a test made for it shows one. Open: runs of hours, separate machines, wrong clocks, the harness in this repository | 00 |
+| 🔨 R9 | A read proves that its node still leads: a lease from the voters' answers, else a round to a majority. Today a Peacekeeper that was frozen can answer once from its old state (`scripts/stale-read-test.js`) | 02 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
 ## G — Getting started

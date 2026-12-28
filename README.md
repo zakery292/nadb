@@ -10,8 +10,21 @@ A small, true-quorum, high-availability SQL database, started for a production I
 Design: `docs/00` to `13`; start with `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
-untrusted network: there is no encryption yet, so whoever can listen there
-reads everything, passwords for the console included.
+untrusted network. With a cluster key the nodes speak TLS to each other, and MySQL clients and
+browsers may; `--tls require` makes them. Without a key, or with `--tls off`, whoever can listen
+reads everything, passwords for the console included (docs/06, part 6).
+
+## Known faults
+
+- **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
+  or cut off and wakes up after another node has taken over, it may still answer a read from its
+  old state. Confirmed writes are not lost by it. Seen in a test on 28 December 2026 (one read in
+  366, after a freeze); a fix is being built (roadmap R9).
+- **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
+  than guesses. In our Jepsen runs that lasted up to 70 seconds.
+
+Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
+attached to each release.
 
 ## Install
 
