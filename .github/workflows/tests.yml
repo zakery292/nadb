@@ -1,0 +1,48 @@
+# Every push to main: the whole test suite and simulated clusters, on GitHub's own machines, for anybody to read.
+# What this does NOT run: comparisons with a real MySQL, Jepsen, kills of real nodes, planted bugs (compat/, scripts/).
+name: tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - name: The source of this commit
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --force FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustc --version
+
+      - name: Test suite
+        run: cargo test --release --locked --workspace
+
+      - name: Tests that are known to fail or need something, by name
+        run: grep -rnE -A3 '#\[ignore' crates --include=*.rs || true
+
+      - name: Simulated clusters, 500 new seeds for each of five set-ups
+        run: |
+          cargo build --release --locked -p nadb-sim
+          from=$((GITHUB_RUN_NUMBER * 1000)); echo "seeds from $from"
+          for how in "" "--topology 3d" "--topology 4d1w" "--mode chaos" "--mode chaos --topology 3d"; do
+            for s in $(seq $from $((from + 499))); do
+              timeout 60 target/release/nadb-sim --seed $s $how > sim.out 2>&1 && grep -q ": OK" sim.out || { echo "seed $s $how"; tail -20 sim.out; exit 1; }
+            done
+            echo "ok: 500 seeds $how"
+          done
