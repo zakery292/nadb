@@ -225,7 +225,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let charge = Arc::new(Charge::default());
     charge.add(rs.rows.len() * plans.len() * (std::mem::size_of::<Value>() + 8))?;
 
-    let mut columns: Vec<ColDef> = rs.columns.iter().enumerate().map(|(i, c)| held_column(c.name.clone(), c.kind.clone().unwrap_or_else(|| guess_kind(rs.rows.iter().map(|r| &r[i]), c.mode)))).collect();
+    let mut columns: Vec<ColDef> = rs.columns.iter().enumerate().map(|(i, c)| ColDef { nullable: c.nullable, ..held_column(c.name.clone(), c.kind.clone().unwrap_or_else(|| guess_kind(rs.rows.iter().map(|r| &r[i]), c.mode))) }).collect();
     let mut made: Vec<Vec<Value>> = Vec::new();
     let mut order: Vec<usize> = (0..rs.rows.len()).collect();
     for (i, p) in plans.iter().enumerate() {
@@ -233,7 +233,9 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
         let (mut vals, sorted) = p.run(&rs.rows, ctx, &charge)?;
         order = sorted;
         let kind = p.fit(&mut vals, arg);
-        columns.push(held_column(format!("\u{1}w{}", i), kind.unwrap_or_else(|| guess_kind(vals.iter(), p.mode))));
+        // (A count or a rank is never NULL: MySQL's NOT_NULL_FLAG.)
+        let never_null = matches!(p.name.as_str(), "count" | "row_number" | "rank" | "dense_rank" | "ntile" | "percent_rank" | "cume_dist");
+        columns.push(ColDef { nullable: !never_null, ..held_column(format!("\u{1}w{}", i), kind.unwrap_or_else(|| guess_kind(vals.iter(), p.mode))) });
         made.push(vals);
     }
 
@@ -263,7 +265,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let mut out = select_from(&second_step, &held.cat, &held, ctx, s)?;
     for (c, (e, title)) in out.columns.iter_mut().zip(&items) {
         let from = inner.0.iter().position(|x| x == e).map(|i| &kept[i]).filter(|_| matches!(e, Expr::Col(..)));
-        *c = Column { kind: c.kind.clone(), mode: c.mode, whole: c.whole, sort: c.sort, nullable: from.is_none_or(|f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
+        *c = Column { kind: c.kind.clone(), mode: c.mode, whole: c.whole, sort: c.sort, nullable: from.map_or(c.nullable, |f| f.nullable), ..from.cloned().unwrap_or_else(|| Column::computed(String::new())) };
         // (An integer a window gives is shown as a BIGINT.)
         if let (Some(Kind::Int { bits, .. }), None) = (&mut c.kind, from) {
             *bits = 64;

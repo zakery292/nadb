@@ -67,7 +67,7 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
 
     let heads = std::cell::RefCell::new(Vec::<Column>::new());
     let runner = subquery_runner_with(&ov.cat, ov, s, Some(&heads));
-    let mut rs = ResultSet { columns: Vec::new(), rows: Vec::new(), charge: Some(Arc::new(Charge::default())), found: None };
+    let mut rs = ResultSet { columns: Vec::new(), rows: Vec::new(), charge: Some(Arc::new(Charge::default())), found: None, flags: Vec::new() };
     let (mut keys, mut done) = (Vec::new(), std::collections::HashSet::new());
     let twice = std::cell::RefCell::new(None::<String>);
     // The columns of `rs` that some run gave a value.

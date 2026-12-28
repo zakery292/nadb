@@ -3352,8 +3352,13 @@ impl Conn {
                 let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
                 // (An assigned date or JSON is a text, as every variable.)
                 let kind = c.get("type").and_then(|t| t.str()).map(|t| if assigned.contains(&ci) && (t.starts_with("date") || t.starts_with("time") || t.starts_with("json")) { "text" } else { t });
-                let t = col_type(kind, &sample);
-                computed_long(t, c.get("table").and_then(|v| v.str()).unwrap_or(""))
+                let t = computed_long(col_type(kind, &sample), c.get("table").and_then(|v| v.str()).unwrap_or(""));
+                // The flags MySQL gives the column (keys, NOT NULL, ...: P250);
+                // without them, its type's but NUM, which MySQL never sends.
+                match c.get("flags").map(|f| f.u64()) {
+                    Some(f) => ColType { flags: f as u16, ..t },
+                    None => ColType { flags: t.flags & !NUM_FLAG, ..t },
+                }
             })
             .collect();
         let mut p = Vec::new();
