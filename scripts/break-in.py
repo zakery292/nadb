@@ -86,7 +86,9 @@ def subkey(file, what):
     prk = hmac.digest(b"nadb cluster key 1", bytes.fromhex(open(file).read().strip()), "sha256")
     return hmac.digest(prk, what + b"\x01", "sha256")
 
-MAGIC, ROLE = b"\xdbnad\x01", {"peer": 1, "client": 2}
+# The last byte is the version: 1, and one more for each order of texts.
+ORDER = int(re.search(r"const VERSION: \w+ = (\d+)", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../crates/nadb-sql/src/collate.rs")).read())[1])
+MAGIC, ROLE = b"\xdbnad" + bytes([1 + ORDER]), {"peer": 1, "client": 2}
 def hello(role, frm, nonce): return MAGIC + bytes([ROLE[role]]) + struct.pack("<I", frm) + nonce + b"\n"
 def mac(key, by, role, frm, to, a, b): return hmac.digest(key, b"nadb link 1" + by + bytes([ROLE[role]]) + struct.pack("<II", frm, to) + a + b, "sha256")
 
@@ -197,6 +199,8 @@ for name, port in (("client", CLIENT[lead]), ("peer", PEER[lead])):
     s = conn(port); s.sendall(b"STATUS\n" if name == "client" else struct.pack("<II", 4, 1 - lead)); r = take(s, 500)
     ok(f"{name} port, no key", r == b"" or b'"error":"key"' in r, r[:60].decode(errors="replace"))
     good, said = shake(port, name, A, 1 - lead); ok(f"{name} port, the right key gets in", good is not None)
+    s = conn(port); s.sendall(b"\xdbnad\x01" + hello(name, 1 - lead, os.urandom(32))[5:]); r = take(s, 500)
+    ok(f"{name} port, an older version hears which one this is and no more", r == MAGIC + bytes(36), r[:60].hex())
     ok(f"{name} port, wrong key", shake(port, name, B, 1 - lead)[0] is None)
     s = conn(port); s.sendall(said); r = take(s, 74); ok(f"{name} port, a recorded handshake sent again", r[41:] == bytes(33), "answer: no")
     other = "peer" if name == "client" else "client"
