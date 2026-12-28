@@ -1,0 +1,54 @@
+#!/bin/bash
+# A Debian package of a built nadb: the program and its unit, not started and
+# not enabled (nadb install makes the machine a node).
+#   scripts/make-deb.sh BINARY VERSION x86_64|aarch64 FOLDER
+set -euo pipefail
+[ $# = 4 ] || { echo "usage: $0 BINARY VERSION x86_64|aarch64 FOLDER" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+case $3 in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) echo "$0: $3 is neither x86_64 nor aarch64" >&2; exit 2 ;; esac
+# (A program that needs a C library says which, or it would not start elsewhere.)
+depends=""
+if readelf -lW "$1" | grep -q INTERP; then
+  least=$(readelf -VW "$1" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+  depends="Depends: libc6 (>= ${least#GLIBC_}), libgcc-s1"
+fi
+
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+chmod 755 "$d"
+install -Dm755 "$1" "$d/usr/bin/nadb"
+install -Dm644 "$here/packaging/nadb.service" "$d/usr/lib/systemd/system/nadb.service"
+install -Dm644 "$here/LICENSE" "$d/usr/share/doc/nadb/copyright"
+mkdir -m755 "$d/DEBIAN"
+{
+  echo "Package: nadb"
+  echo "Version: $2"
+  echo "Architecture: $arch"
+  echo "Maintainer: The nadb project <nadb@example.com>"
+  echo "Section: database"
+  echo "Priority: optional"
+  echo "Installed-Size: $(du -sk "$d/usr" | cut -f1)"
+  [ -z "$depends" ] || echo "$depends"
+  echo "Description: Not Another Database, a replicated SQL database (experimental)"
+  echo " Three machines, no single one that must not fail, and the protocol of MySQL."
+  echo " Make this machine a node with: nadb install --id N --config FILE"
+} > "$d/DEBIAN/control"
+cat > "$d/DEBIAN/postinst" <<'END'
+#!/bin/sh
+set -e
+[ ! -d /run/systemd/system ] || systemctl daemon-reload
+# A new version is not started by itself: nodes are restarted one after the other.
+if [ "$1" = configure ] && [ -n "$2" ] && [ -f /etc/nadb/nadb.conf ]; then
+  echo "nadb: this node still runs the old version. Restart one node at a time: systemctl restart nadb"
+fi
+END
+cat > "$d/DEBIAN/prerm" <<'END'
+#!/bin/sh
+set -e
+# (Its data, settings and key stay. To delete those: nadb uninstall --data, before this.)
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl disable --now nadb.service >/dev/null 2>&1 || true
+fi
+END
+chmod 755 "$d/DEBIAN/postinst" "$d/DEBIAN/prerm"
+dpkg-deb --build --root-owner-group "$d" "$4/nadb_$2_$arch.deb"
