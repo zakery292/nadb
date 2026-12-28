@@ -431,11 +431,12 @@ pub(super) fn written(sources: &Sources, conds: &[Expr], order_by: &[(Expr, bool
 }
 
 /// `group_extrema` would seek the ends of each group in the index `id`
-/// (0: the primary key), whose first `n` parts are the groups'.
+/// (0: the primary key), by its first `n` parts (the groups', and what is
+/// the least or greatest).
 pub(super) fn seeks(sources: &Sources, id: u16, n: usize, reads_rows: bool) {
     let t = &sources[0].def;
     let (_, name, parts) = keys(t).into_iter().find(|k| k.0.map_or(0, |i| t.indexes[i].id) == id).unwrap();
-    let mut l = Line { table: Some(table_name(sources, 0)), how: Some("range"), possible: vec![name.clone()], key: Some(name), key_len: Some(parts[..=n].iter().map(|p| part_len(t, p)).sum()), ..Line::default() };
+    let mut l = Line { table: Some(table_name(sources, 0)), how: Some("range"), possible: vec![name.clone()], key: Some(name), key_len: Some(parts.iter().take(n).map(|p| part_len(t, p)).sum()), ..Line::default() };
     l.extra.push(if reads_rows { "Using index for group-by (rows read at its ends)" } else { "Using index for group-by" }.into());
     trace(|t| {
         t.after.retain(|a| *a != "Using temporary");
@@ -938,6 +939,18 @@ mod tests {
         assert!(!on());
         // Of a table, it is DESCRIBE.
         assert!(matches!(crate::parse_script("EXPLAIN a").unwrap()[0].stmt, Stmt::Show(Show::Columns { .. })));
+    }
+
+    /// Its groups are the whole index: there is no part after them.
+    #[test]
+    fn groups_by_a_whole_index() {
+        let db = Seen::default();
+        run(&db, "CREATE TABLE g (id INT PRIMARY KEY, a INT, b INT, KEY k (a, b), KEY j (b))");
+        (0..90).for_each(|i| run(&db, &format!("INSERT INTO g VALUES ({}, {}, {})", i, i % 3, i % 7)));
+        for (sql, key) in [("SELECT b FROM g GROUP BY b", "|j|5|"), ("SELECT a FROM g GROUP BY a", "|k|5|"), ("SELECT a, MIN(b) FROM g GROUP BY a", "|k|10|"), ("SELECT a, b FROM g GROUP BY a, b", "|k|10|")] {
+            let told = short(&db, sql);
+            assert!(told[0].contains(key), "{}: {:?}", sql, told);
+        }
     }
 
     /// What random queries walk is what EXPLAIN said they would, and

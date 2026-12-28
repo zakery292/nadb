@@ -3446,7 +3446,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     let mut groups = Groups::default();
     let covering = index.is_some() && filter.is_empty() && parts[..n + value.iter().len()].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
     if explain::on() {
-        explain::seeks(sources, id, n, index.is_some() && !covering);
+        explain::seeks(sources, id, n + value.iter().len(), index.is_some() && !covering);
         return Some(groups);
     }
     // What is asked of the groups' columns alone holds for a whole group.

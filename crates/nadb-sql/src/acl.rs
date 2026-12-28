@@ -11,6 +11,8 @@ use crate::policy::{Cmd, Mapping, Policy, Rule, Security};
 use crate::value::row_decode;
 
 pub const SYSTEM_DB: &str = "nadb_system";
+/// In place of the hash of its password: nobody can log in as it.
+pub const LOCKED: &str = "!";
 pub const USERS: &str = "users";
 pub const GRANTS: &str = "grants";
 pub const COLUMN_GRANTS: &str = "column_grants";
@@ -39,6 +41,13 @@ pub const CREATE_TEMPORARY: &str = "CREATE TEMPORARY TABLES";
 /// Those that can be given on columns.
 pub const COLUMN_PRIVS: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
 
+/// What tells an account from one made later under the same name: of its row
+/// in `users`. (`id`: 16 digits of its CREATE USER, 16 of its password; an
+/// account from before there were ids has none of the first.)
+pub fn born(created: &str, id: &str) -> String {
+    format!("{}/{}", if id.len() == 32 { id.get(..16).unwrap_or("") } else { "" }, created)
+}
+
 /// (user, host).
 pub type Who = (String, String);
 
@@ -57,6 +66,8 @@ pub struct ColumnGrant {
 pub struct Account {
     /// It is in `users` (rights may be kept of one that is not).
     pub exists: bool,
+    /// Which one of this name it is (`born`).
+    pub born: String,
     pub grants: Vec<GrantRow>,
     pub columns: Vec<ColumnGrant>,
     /// Roles granted to it, and whether it may grant them on.
@@ -70,6 +81,8 @@ pub struct Acl {
     pub accounts: BTreeMap<Who, Account>,
     /// There is a grants table. (Without: every account may do everything.)
     pub limited: bool,
+    /// There is an account that can log in: without one the port is open.
+    pub closed: bool,
     /// Its tables are those of a version that knows no column grants yet.
     pub earlier: bool,
     /// Of all accounts.
@@ -170,8 +183,11 @@ impl Acl {
         let mut acl = Acl::default();
         let privs = |s: &str| s.split(',').filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
         let who = |r: &[String], i: usize| (r[i].clone(), r[i + 1].clone());
-        for r in rows(USERS, &["user", "host"])?.unwrap_or_default() {
-            acl.accounts.entry(who(&r, 0)).or_default().exists = true;
+        for r in rows(USERS, &["user", "host", "auth_string", "created", "id"])?.unwrap_or_default() {
+            acl.closed |= r.get(2).is_some_and(|h| h != LOCKED);
+            let a = acl.accounts.entry(who(&r, 0)).or_default();
+            let of = |i: usize| r.get(i).map_or("", |v| v);
+            (a.exists, a.born) = (true, born(of(3), of(4)));
         }
         let grants = rows(GRANTS, &["user", "host", "db", "tbl", "privs"])?;
         acl.limited = grants.is_some();
@@ -232,14 +248,16 @@ impl Acl {
     pub fn load(rd: &dyn Reader, cat: &Catalog) -> Result<Acl, String> {
         let mut acl = Acl::build(&mut |table, cols| {
             let Some(def) = cat.get(&format!("{}.{}", SYSTEM_DB, table)) else { return Ok(None) };
-            let at: Vec<usize> = cols.iter().map(|c| def.column(c).ok_or_else(|| format!("{} has no column {}", def.name, c))).collect::<Result<_, _>>()?;
+            // (`users.id` came later; what else tells an account from another
+            // may be missing in a table made by hand.)
+            let at: Vec<Option<usize>> = cols.iter().map(|c| def.column(c).map(Some).or(["auth_string", "created", "id"].contains(c).then_some(None)).ok_or_else(|| format!("{} has no column {}", def.name, c))).collect::<Result<_, _>>()?;
             let (mut from, mut out) = (prefix(def.id, 0), Vec::new());
             let end = crate::catalog::prefix_end(&from);
             loop {
                 let page = rd.scan(&from, &end, 1000);
                 for (_, v) in &page {
                     let row = row_decode(v, def.columns.len())?;
-                    out.push(at.iter().map(|&i| row[i].to_text().unwrap_or_default()).collect());
+                    out.push(at.iter().map(|i| i.and_then(|i| row[i].to_text()).unwrap_or_default()).collect());
                 }
                 match page.last() {
                     Some((k, _)) if page.len() == 1000 => {

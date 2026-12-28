@@ -8,8 +8,9 @@
 //! connection must log in).
 
 pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT '', PRIMARY KEY (user, host))";
-/// `id`: random, new with each CREATE USER and each new password, so that an
-/// account made again, or a password set back, is not what it was (login.rs).
+/// `id`: random, one half new with each CREATE USER, the other also with each
+/// new password (acl::born), so that an account made again, or a password set
+/// back, is not what it was: login.rs for tokens, mysql.rs for connections.
 /// Tables from before it get it with the next of these; the other accounts
 /// keep ''.
 pub const ADD_ID: &str = "ALTER TABLE users ADD COLUMN id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT ''";
@@ -32,7 +33,8 @@ pub const CREATE_DEFAULT_ROLES: &str = "CREATE TABLE IF NOT EXISTS default_roles
 pub const CREATE_OPTIONS: &str = "CREATE TABLE IF NOT EXISTS account_options (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL, name VARCHAR(64) NOT NULL, value TEXT NOT NULL, PRIMARY KEY (user, host, name))";
 
 /// In place of a password's hash: nobody can log in (a role).
-pub const LOCKED: &str = "!";
+pub use nadb_sql::acl::LOCKED;
+pub const NOW_CLOSED: &str = "Access denied: accounts were created after this connection logged in without one; log in again";
 
 pub use nadb_sql::acl::{COLUMN_PRIVS, CREATE_TEMPORARY, PRIVS, SYSTEM_DB};
 

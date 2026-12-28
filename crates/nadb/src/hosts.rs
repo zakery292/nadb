@@ -139,14 +139,19 @@ pub fn choose<'a, T>(accounts: &'a [T], who: impl Fn(&T) -> (&str, &str), user: 
     accounts.iter().filter(|a| who(a).0 == user && fits(who(a).1, ip)).min_by(|a, b| order(who(a).1, who(b).1))
 }
 
+pub fn ended(me: &nadb_sql::acl::Who, ip: IpAddr) -> String {
+    format!("Access denied for user '{}'@'{}': '{}'@'{}', the account of this connection, is no longer the one for this address, or was made anew: connect again", me.0, name(ip), me.0, me.1)
+}
+
 /// Is `me` still the account of `acl` that a login from `ip` would get? One
 /// made since may say the host more closely: then what was opened with `me`
-/// goes on no more, or the narrower account could be walked around.
-pub fn still(acl: &nadb_sql::acl::Acl, me: &nadb_sql::acl::Who, ip: IpAddr) -> Result<(), String> {
+/// goes on no more, or the narrower account could be walked around. `born`
+/// (acl.rs): and not another one that was made under the same name.
+pub fn still(acl: &nadb_sql::acl::Acl, me: &nadb_sql::acl::Who, born: Option<&str>, ip: IpAddr) -> Result<(), String> {
     let all: Vec<_> = acl.accounts.iter().filter(|a| a.1.exists).map(|a| a.0).collect();
     match choose(&all, |w| (&w.0, &w.1), &me.0, ip) {
-        Some(w) if *w == me => Ok(()),
-        _ => Err(format!("Access denied for user '{}'@'{}': '{}'@'{}', the account of this connection, is no longer the one for this address: connect again", me.0, name(ip), me.0, me.1)),
+        Some(w) if *w == me && born.is_none_or(|b| acl.accounts[me].born == b) => Ok(()),
+        _ => Err(ended(me, ip)),
     }
 }
 
@@ -193,6 +198,20 @@ mod tests {
         // An IPv4 address in an IPv6 one is that IPv4 address.
         assert_eq!(wins("::ffff:192.0.2.9", &["192.0.2.%", "::ffff:%", "::ffff:192.0.2.9", "192.0.2.9", "%"]).0, ["192.0.2.9", "192.0.2.%", "%"]);
         assert_eq!(wins("2001:db8::7", &["2001:db8::%", "2001:DB8::7", "%", "2001:db8::/32", "2001:db8:0::7"]).0, ["2001:DB8::7", "2001:db8::%", "%"]);
+    }
+
+    #[test]
+    fn one_made_again_is_another_account() {
+        use nadb_sql::acl::{born, Acl, USERS};
+        let acl = |created: &str, id: &str| Acl::build(&mut |t, _| Ok((t == USERS).then(|| vec![["a", "%", "x", created, id].map(String::from).to_vec()]))).unwrap();
+        let (me, ip, id, day) = (("a".to_string(), "%".to_string()), "192.0.2.1".parse().unwrap(), "1".repeat(16), "2026-01-01 00:00:00");
+        let mine = born(day, &(id.clone() + &"2".repeat(16)));
+        for (created, now, same) in [(day, id.clone() + &"2".repeat(16), true), (day, id.clone() + &"3".repeat(16), true), (day, "3".repeat(32), false), (day, String::new(), false), ("2026-01-01 00:00:01", id + &"2".repeat(16), false)] {
+            assert_eq!(still(&acl(created, &now), &me, Some(&mine), ip).is_ok(), same, "{} {}", created, now);
+            assert!(still(&acl(created, &now), &me, None, ip).is_ok());
+        }
+        // From before there were ids: also with its first new password since.
+        assert_eq!((born(day, ""), born(day, "")), (born(day, &"3".repeat(16)), format!("/{}", day)));
     }
 
     #[test]

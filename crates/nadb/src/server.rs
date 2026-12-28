@@ -390,6 +390,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Some(b) => b,
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
+                        let accounts = b.touches_accounts();
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
@@ -400,6 +401,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                         for (k, v) in b.changes {
                             store.write(k, entry.index, v);
+                        }
+                        if accounts {
+                            crate::accounts::changed();
                         }
                     }
                     Some(p) => {
@@ -566,7 +570,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 catalog = None;
-                    forget_catalog(&shared_catalog);
+                forget_catalog(&shared_catalog);
+                crate::accounts::changed();
                 install = None;
                 eprintln!("nadb: installed a snapshot at index {} (term {})", index, term);
                 outs = node.step(now(), Input::SnapshotInstalled { index, term });
@@ -1828,6 +1833,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         if !long_turn && now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
             next_tick = now() + 1_000;
+            crate::accounts::set_in_step(node.kind() == NodeKind::Data && (node.is_leader() || apply_q.is_empty() && node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1))));
         }
         for out in outs {
             match out {
@@ -1851,6 +1857,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let i = sql_inflight.iter().position(|f| f.0 == req).unwrap();
                     let (_, ok, reply) = sql_inflight.remove(i).unwrap();
                     acked = if acked == u64::MAX { acked } else { acked.max(index) };
+                    if overlay.touches_accounts() {
+                        crate::accounts::changed();
+                    }
                     let _ = reply.send(ok);
                     while deferred.front().is_some_and(|d| d.0 <= req) {
                         let (_, reply, text) = deferred.pop_front().unwrap();
@@ -1908,6 +1917,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
+                    crate::accounts::changed();
                 }
                 Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
                 Output::FetchSnapshot { from, index, .. } => {
@@ -2679,6 +2689,8 @@ impl Asker {
                     // (Unreadable: an account that may do nothing.)
                     let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                     tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
+                } else if let Some(b) = t.strip_prefix("born:") {
+                    tx.born = Some(String::from_utf8_lossy(&unhex(b).unwrap_or_default()).into_owned());
                 } else if let Some(ip) = t.strip_prefix("ip:") {
                     // (Unreadable: nowhere.)
                     tx.from = Some(ip.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()));
@@ -2695,6 +2707,8 @@ impl Asker {
                     tx.begin = Isolation::read(l);
                 } else if t == "nofk" {
                     tx.nofk = true;
+                } else if t == "open" {
+                    tx.open = true;
                 } else {
                     let who = tx.who.get_or_insert_default();
                     match t.split_once(':') {
@@ -3266,16 +3280,9 @@ fn is_bulk(st: &Stmt) -> bool {
     matches!(st, Stmt::Insert(i) if i.rows.len() >= 20) || matches!(st, Stmt::Load(_))
 }
 
-/// One that somebody waits for beside INSERTs of many rows. (Not nadb's own:
-/// each connection reads its account again every second, and with 64 of them
-/// the INSERTs were held back with nothing beside them. P293.)
+/// One that somebody waits for beside INSERTs of many rows.
 fn is_small(st: &Stmt) -> bool {
-    let own = match st {
-        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref() == Some("nadb_system")),
-        Stmt::EndTemporary { .. } => true,
-        _ => false,
-    };
-    !own && !is_bulk(st)
+    !matches!(st, Stmt::EndTemporary { .. }) && !is_bulk(st)
 }
 
 fn is_read(st: &Stmt) -> bool {
@@ -3550,8 +3557,14 @@ pub(crate) struct SqlOpts {
     /// The account it is run for, and its active roles as CURRENT_ROLE()
     /// says them. None: the cluster's own, which may do everything.
     acts: Option<Box<(nadb_sql::acl::Who, String)>>,
+    /// From a client that logged in while no account could: it may do
+    /// everything until one can.
+    open: bool,
     /// Where its client is (None: a port of an older version does not say).
     from: Option<std::net::IpAddr>,
+    /// Which account of that name it logged in as (acl::born; None: from a
+    /// port of an older version).
+    born: Option<String>,
     /// Sent by the MySQL port of an older version, for an account with
     /// limits. It checked them itself, but for what views read.
     old_port: bool,
@@ -3629,7 +3642,13 @@ impl SqlOpts {
         if self.old_port && !nadb_sql::query::explain::needs(stmt, cat, &self.session(db)).is_empty() {
             return Err(Denied { code: 1105, text: "views cannot be read through a node of an older version until it is upgraded".into() });
         }
-        let Some(acts) = &self.acts else { return Ok(()) };
+        if self.open && acl.closed && !matches!(stmt, Stmt::Rollback) {
+            return Err(Denied { code: 1045, text: crate::auth::NOW_CLOSED.into() });
+        }
+        let Some(acts) = &self.acts else {
+            self.checked = gen.map(|g| (g, Ok(())));
+            return Ok(());
+        };
         // (What its connection's temporary tables hide may be another table
         // the next time.)
         let gen = gen.filter(|_| self.temp().is_none());
@@ -3643,7 +3662,7 @@ impl SqlOpts {
         }
         // (What is done may be ended by an account that is no longer the one.)
         if let Some(ip) = self.from.filter(|_| !matches!(stmt, Stmt::Commit | Stmt::Rollback)) {
-            if let Err(text) = crate::hosts::still(acl, &acts.0, ip) {
+            if let Err(text) = crate::hosts::still(acl, &acts.0, self.born.as_deref(), ip) {
                 return Err(Denied { code: 1045, text });
             }
         }
@@ -3683,7 +3702,7 @@ impl SqlOpts {
 
     /// Was that last asked of another catalog?
     fn unchecked(&self, gen: u64) -> bool {
-        self.acts.is_some() && self.checked.as_ref().is_none_or(|c| c.0 != gen)
+        (self.acts.is_some() || self.open) && self.checked.as_ref().is_none_or(|c| c.0 != gen)
     }
 
     fn session(&self, db: &str) -> Session {

@@ -809,6 +809,17 @@ pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> Strin
     out
 }
 
+/// COMMIT or ROLLBACK, and nothing more that would go on.
+fn ends_tx(sql: &str) -> bool {
+    use nadb_sql::lexer::{tokenize, Tok};
+    let toks = if sql.len() < 200 { tokenize(sql).unwrap_or_default() } else { Vec::new() };
+    let words: Vec<String> = toks.iter().map(|t| if let Tok::Word(w) = &t.tok { w.to_ascii_uppercase() } else { String::new() }).filter(|w| w != "WORK").collect();
+    matches!(words.first().map(|w| w.as_str()), Some("COMMIT" | "ROLLBACK")) && words[1..].iter().all(|w| w.is_empty())
+}
+
+/// With the statements of a client that logged in while no account existed.
+pub const UNNAMED: &str = " open";
+
 /// MySQL error code and SQLSTATE for one of nadb's error answers.
 /// What an expression worked out on this connection (no table, nothing
 /// replicated) runs with: this node's clock and a fresh seed. Ctx::default()
@@ -1138,6 +1149,15 @@ const MAX_VARS: usize = 16 << 20;
 
 const NO_ACCOUNT: &str = "Access denied; a token goes with an account, and none was logged in with (there are no accounts yet)";
 
+/// An account that a login may be for.
+#[derive(Clone)]
+struct Named {
+    user: String,
+    host: String,
+    hash: String,
+    born: String,
+}
+
 struct Conn {
     io: Io,
     sql: SqlConn,
@@ -1150,8 +1170,12 @@ struct Conn {
     ip: std::net::IpAddr,
     /// Logged in while no account existed (re-checked per statement).
     open_login: bool,
-    /// When an open login last confirmed there are still no accounts.
-    open_checked: Option<std::time::Instant>,
+    /// When the accounts were last looked at, and accounts::changes then.
+    looked: Option<(Instant, u64)>,
+    /// Which account of its name it logged in as (acl::born).
+    born: String,
+    /// The open transaction wrote to the tables of accounts itself.
+    wrote_accounts: bool,
     /// Close after answering (the login no longer holds).
     closing: bool,
     /// What SHOW WARNINGS shows: of the last statement that was none of
@@ -1372,7 +1396,9 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     from: String::new(),
                     ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
                     open_login: false,
-                    open_checked: None,
+                    looked: None,
+                    born: String::new(),
+                    wrote_accounts: false,
                     closing: false,
                     assigns: None,
                     roles: "NONE".into(),
@@ -1961,7 +1987,7 @@ impl Conn {
         let plugin = login.plugin;
         let mut response = login.response;
         // Accounts (auth.rs): none defined = open, as before.
-        let accounts = match self.accounts() {
+        let accounts = match self.accounts(true) {
             Ok(a) => a,
             Err(e) => {
                 // Not "access denied": the password was never checked, and a
@@ -1972,7 +1998,7 @@ impl Conn {
             }
         };
         if let Some(accounts) = accounts {
-            let found = crate::hosts::choose(&accounts, |a| (&a.0, &a.1), &self.user, self.ip).cloned();
+            let found = crate::hosts::choose(&accounts, |a| (&a.user, &a.host), &self.user, self.ip).cloned();
             // (Also for a name that is not there: that is not to be told.)
             if plugin != "mysql_native_password" {
                 // The client answered for another plugin (MySQL 8 clients
@@ -1989,19 +2015,19 @@ impl Conn {
                 place = self.place()?;
                 drop(pass);
             }
-            if found.as_ref().is_some_and(|a| a.2 == crate::auth::LOCKED) {
+            if found.as_ref().is_some_and(|a| a.hash == crate::auth::LOCKED) {
                 self.err(3118, "HY000", &format!("Access denied for user '{}'@'{}'. Account is locked.", self.user, self.from));
                 self.io.flush()?;
                 return Err(std::io::Error::other("account locked"));
             }
-            let ok = found.as_ref().is_some_and(|(_, _, stored)| crate::auth::verify(&salt, &response, stored));
+            let ok = found.as_ref().is_some_and(|a| crate::auth::verify(&salt, &response, &a.hash));
             if !ok {
                 let using = if response.is_empty() { "NO" } else { "YES" };
                 self.err(1045, "28000", &format!("Access denied for user '{}'@'{}' (using password: {})", self.user, self.from, using));
                 self.io.flush()?;
                 return Err(std::io::Error::other("access denied"));
             }
-            self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
+            (self.host, self.born) = found.map(|a| (a.host, a.born)).unwrap_or_else(|| ("%".into(), String::new()));
             let db = self.db.clone();
             if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
                 self.err(code, state_of(code), &msg);
@@ -2026,14 +2052,18 @@ impl Conn {
     /// The accounts, or None when there are none (the port is then open).
     /// A read: transient answers (an election, a dropped connection) are
     /// retried for up to 10 s, so a login during a leader change waits
-    /// rather than being refused.
-    fn accounts(&mut self) -> Result<Option<Vec<(String, String, String)>>, String> {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    /// rather than being refused. (Not `wait`: asked once.)
+    fn accounts(&mut self, wait: bool) -> Result<Option<Vec<Named>>, String> {
+        let until = Instant::now() + Duration::from_secs(if wait { 10 } else { 0 });
         // Not in the connection's transaction: one lost with its leader made
         // every later look fail, and COMMIT never said so (review of d7be548).
         let tx = self.sql.tx.take();
         let ans = loop {
-            let ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+            let mut ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string, created, id FROM users");
+            if ans.contains("nknown column") {
+                // (A table from before there were ids: auth::ADD_ID.)
+                ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string, created, '' FROM users");
+            }
             let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
             let transient = matches!(err.as_deref(), Some("connection_lost" | "no_peacekeeper" | "not_leader" | "retry" | "busy" | "timeout"));
             if !transient || std::time::Instant::now() >= until {
@@ -2055,12 +2085,12 @@ impl Conn {
             for r in rows {
                 if let J::Arr(c) = r {
                     let t = |k: usize| c.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
-                    out.push((t(0), t(1), t(2)));
+                    out.push(Named { user: t(0), host: t(1), hash: t(2), born: nadb_sql::acl::born(&t(3), &t(4)) });
                 }
             }
         }
         // (Roles alone do not close the port: nobody could log in.)
-        Ok(if out.iter().all(|a| a.2 == crate::auth::LOCKED) { None } else { Some(out) })
+        Ok(if out.iter().all(|a| a.hash == crate::auth::LOCKED) { None } else { Some(out) })
     }
 
     /// The account and its active roles, for each statement it sends: the
@@ -2068,10 +2098,10 @@ impl Conn {
     /// port asks for itself without. (Nothing while no account exists.)
     fn acts_as(&self) -> String {
         if self.open_login {
-            return String::new();
+            return UNNAMED.into();
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
-        format!(" as:{}@{} ip:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
+        format!(" as:{}@{} ip:{} born:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.born), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
     }
 
     /// The token that counts now: the statement's, else the open
@@ -2163,6 +2193,13 @@ impl Conn {
         self.sql.access = self.acts_as();
         let ans = self.sql.run_given(db, sql, given);
         self.sql.access.clear();
+        self.closing |= self.open_login && ans.contains("\"code\":1045");
+        // (Written by hand, not with CREATE USER: seen as this node's own
+        // change at the latest when its client has the answer.)
+        if self.wrote_accounts && self.sql.tx.is_none() {
+            self.wrote_accounts = false;
+            crate::accounts::changed();
+        }
         ans
     }
 
@@ -2231,6 +2268,7 @@ impl Conn {
                 true
             }
             Err((code, msg)) => {
+                self.closing |= self.open_login && code == 1045;
                 self.err(code, state_of(code), &msg);
                 false
             }
@@ -2239,7 +2277,10 @@ impl Conn {
 
     /// Is its account still the one for its address?
     fn still(&self, acl: &nadb_sql::acl::Acl) -> Result<(), (u16, String)> {
-        if self.open_login { Ok(()) } else { crate::hosts::still(acl, &(self.user.clone(), self.host.clone()), self.ip).map_err(|e| (1045, e)) }
+        if self.open_login {
+            return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
+        }
+        crate::hosts::still(acl, &(self.user.clone(), self.host.clone()), Some(&self.born), self.ip).map_err(|e| (1045, e))
     }
 
     /// What this connection may do, by `acl`.
@@ -2407,7 +2448,12 @@ impl Conn {
             }
             self.sql.tx = None;
             match res {
-                Ok(r) => return r,
+                Ok(r) => {
+                    // (Another node may be the Peacekeeper: this one learns
+                    // of it here, before its client does.)
+                    crate::accounts::changed();
+                    return r;
+                }
                 Err((kind, d)) if matches!(kind.as_str(), "conflict" | "transaction_lost" | "retry" | "busy") => last = d,
                 Err((_, d)) if crate::auth::no_id(&d) && last != d => {
                     // A users table from before `id`: it gets it first. (The
@@ -2426,6 +2472,15 @@ impl Conn {
         loop {
             let p = self.io.read()?;
             let Some((&cmd, body)) = p.split_first() else { continue };
+            // (Statements are asked for themselves (`one`), long data below;
+            // to close one needs no account.)
+            if !matches!(cmd, 0x01 | 0x03 | 0x17 | 0x18 | 0x19) && !self.still_in(false, true) {
+                self.io.flush()?;
+                if self.closing {
+                    return Ok(());
+                }
+                continue;
+            }
             match cmd {
                 0x01 => return Ok(()),
                 0x0e => self.ok(0, 0, false, ""),
@@ -2479,10 +2534,7 @@ impl Conn {
                     // Limits per connection (review of 2e9d8d7: prepared text
                     // and long data grew without bound, also on a stale open
                     // login after accounts existed).
-                    // Always a fresh look: not a plain read (review of 9eae8b2).
-                    if !self.open_still(true, true) {
-                        // answered (and closing if accounts now exist)
-                    } else if self.stmts.len() + self.named.len() >= MAX_STMTS {
+                    if self.stmts.len() + self.named.len() >= MAX_STMTS {
                         self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
                     } else if self.prepared_bytes().0 + body.len() > MAX_STMT_TEXT {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
@@ -2552,11 +2604,11 @@ impl Conn {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         let p = u16::from_le_bytes([body[4], body[5]]) as usize;
                         // No answer to this packet, so a refusal shows at execute.
-                        // Always a fresh look. If it cannot be made (accounts
+                        // If the accounts cannot be looked at when they changed (they are
                         // unreadable) the chunk is not kept, and the statement
                         // must not run without it: the next execute is refused
                         // (review of 9eae8b2: it ran with the plain parameter).
-                        if !self.open_still(true, false) {
+                        if !self.still_in(false, false) {
                             if self.closing {
                                 return Ok(());
                             }
@@ -2622,34 +2674,52 @@ impl Conn {
         }
     }
 
-    /// A connection that logged in while no account existed: still valid?
-    /// Looks at the accounts when `due` (else trusts the last look, under a
-    /// second old). Once accounts exist the connection is closed; `answer`
-    /// false for packets MySQL never answers (long data).
-    fn open_still(&mut self, due: bool, answer: bool) -> bool {
-        let stale = self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if !self.open_login || !(due || stale) {
+    /// Is this still the connection of the account it logged in as (or are
+    /// there still none)? Asked before everything it does, also what never
+    /// reaches the Peacekeeper, which asks the same where a statement runs.
+    /// Looks at the accounts when `due`, or when they changed since the last
+    /// look (accounts::changes; a node that is not told looks again after a
+    /// second). `answer` false for packets MySQL never answers (long data).
+    fn still_in(&mut self, due: bool, answer: bool) -> bool {
+        let changes = crate::accounts::changes();
+        let same = self.looked.is_some_and(|l| l.1 == changes);
+        if same && !due && (crate::accounts::in_step() || self.looked.is_some_and(|l| l.0.elapsed() < Duration::from_secs(1))) {
             return true;
         }
-        match self.accounts() {
-            Ok(None) => {
-                self.open_checked = Some(std::time::Instant::now());
-                true
+        // (With an account, what was so when this node was last told holds
+        // on while there is no Peacekeeper: it can still ask for the time.)
+        let holds = same && !self.open_login;
+        let (code, text) = match self.accounts(!holds) {
+            Ok(None) if self.open_login => {
+                self.looked = Some((Instant::now(), changes));
+                return true;
             }
-            Ok(Some(_)) => {
-                if answer {
-                    self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
-                }
+            Ok(Some(_)) if self.open_login => {
                 self.closing = true;
-                false
+                (1045, crate::auth::NOW_CLOSED.to_string())
             }
-            Err(e) => {
-                if answer {
-                    self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
+            Ok(all) => {
+                let all = all.unwrap_or_default();
+                if crate::hosts::choose(&all, |a| (&a.user, &a.host), &self.user, self.ip).is_some_and(|a| a.host == self.host && a.born == self.born) {
+                    self.looked = Some((Instant::now(), changes));
+                    return true;
                 }
-                false
+                // (Others may wait for what it holds.)
+                if self.sql.pinned {
+                    let _ = self.lock("all", None, None);
+                }
+                (1045, crate::hosts::ended(&(self.user.clone(), self.host.clone()), self.ip))
             }
+            Err(_) if holds => {
+                self.looked = Some((Instant::now(), changes));
+                return true;
+            }
+            Err(e) => (1105, format!("accounts cannot be read now ({}); try again", e)),
+        };
+        if answer {
+            self.err(code, state_of(code), &text);
         }
+        false
     }
 
     /// Bytes this connection holds in prepared statements (text and long data).
@@ -2727,6 +2797,10 @@ impl Conn {
 
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        // (What is done may be ended also by who is no longer the one.)
+        if !(self.in_tx && ends_tx(sql)) && !self.still_in(false, true) {
+            return false;
+        }
         self.with_token(sql, binary, more, false)
     }
 
@@ -2791,22 +2865,16 @@ impl Conn {
     }
 
     fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
-        // Logged in while no account existed: valid only while that is
-        // still so (review of 431126e: such a session could drop the first
-        // account and reopen the port). Checked before every statement;
-        // once accounts exist the connection must log in again.
         let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
-        // At most once a second, except before account and grant statements,
-        // which always look again: a 1 s window to keep running ordinary
-        // statements, never to act on accounts.
-        // The window covers plain reads only, and never the system database:
-        // a stale session could DELETE the first account directly (review
-        // of 9b5ea9c) or read the password hashes.
+        // Logged in while no account existed: always a fresh look before account and grant statements, and what
+        // names the system database: a stale session could DELETE the first
+        // account directly (review of 9b5ea9c) or read the password hashes.
+        // (For the others the Peacekeeper looks too, where they run.)
         let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
         let plain_read = matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN");
         let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || contains_ci(sql, crate::auth::SYSTEM_DB);
-        let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if !self.open_still(due, true) {
+        self.wrote_accounts |= system && !plain_read;
+        if self.open_login && (acct.is_some() || system) && !self.still_in(true, true) {
             return false;
         }
         if let Some(st) = crate::rowsec::set_token(sql) {
@@ -2900,7 +2968,7 @@ impl Conn {
             return self.answer(&ans, false, more, false);
         }
         if let Some(st) = acct {
-            self.open_checked = None; // it may create the first account
+            self.looked = None; // it may create the first account
             if self.set.read_only && !sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("SHOW")) {
                 let (code, state, text) = crate::settings::READ_ONLY;
                 self.err(code, state, text);
@@ -3263,9 +3331,16 @@ impl Conn {
             return true;
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        if self.open_login {
+            self.sql.access = UNNAMED.into();
+        }
         let ans = self.sql.run(&db, what);
+        self.sql.access.clear();
         self.sql.tx = None;
         self.in_tx = false;
+        if std::mem::take(&mut self.wrote_accounts) {
+            crate::accounts::changed();
+        }
         if ans.contains("\"ok\":true") {
             return true;
         }
@@ -3427,6 +3502,16 @@ impl nadb_sql::catalog::Reader for Empty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_only_ends_a_transaction() {
+        for q in ["COMMIT", "rollback", "Commit Work", "/* x */ ROLLBACK", "ROLLBACK -- bye"] {
+            assert!(ends_tx(q), "{}", q);
+        }
+        for q in ["COMMIT AND CHAIN", "ROLLBACK TO SAVEPOINT a", "ROLLBACK AND NO CHAIN RELEASE", "COMMIT; SELECT 1", "SELECT 1", "", "BEGIN", "'COMMIT'"] {
+            assert!(!ends_tx(q), "{}", q);
+        }
+    }
 
     #[test]
     fn a_lock_call_that_may_be_skipped_is_refused() {

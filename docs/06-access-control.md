@@ -119,7 +119,17 @@ HTTP API is of the account chosen at the login, and is refused (401
 none. The same for an open connection: once an account that says its host more
 closely is made, or its own is dropped, its statements are refused (1045) but
 for COMMIT and ROLLBACK, until it connects again. (MySQL goes on with the
-rights of the new account.) So who makes `'root'@'localhost'` while connected
+rights of the new account.) The same once its account is dropped, also if one
+is made again under the same name: that is another account, with its own id
+(`nadb_system.users.id`, one half of `CREATE USER`, one of the password), and
+gets nothing of the old one's connections. Prepared statements, statements in a
+transaction and those that ask for no table (`SELECT 1`, `GET_LOCK`,
+`SHOW PROCESSLIST`, `SET`, `KILL`, a ping) are refused as well, and the named
+locks of the connection are given back with the first refusal. (MySQL gives the
+old connection the grants on databases and tables of the new account. nadb
+takes the safe side.) A new password ends no connection, as in MySQL. An
+account from before there were ids is told by when it was made, in whole
+seconds. So who makes `'root'@'localhost'` while connected
 as `'root'@'%'` from there has to connect again. `KILL`, `SHOW PROCESSLIST`,
 `DEFINER`, `SET PASSWORD` and `ALTER USER CURRENT_USER()` mean the account
 chosen too, and so does `current_user()` in a policy (`bob@192.0.2.%`).
@@ -506,8 +516,8 @@ know, and both go with its folder.
 A new cluster has no accounts, and somebody has to make the first. Until then
 the MySQL port and the HTTP API take connections from the node's own machine
 only (or from everywhere with `--insecure-lan`); the console says that the
-cluster is open. The first account gets every right and ends this within a
-second. (A proxy on the node's machine makes everybody look local: create the
+cluster is open. The first account gets every right and ends this at once,
+as any change of accounts (6.4). (A proxy on the node's machine makes everybody look local: create the
 account first.)
 
 ### 6.4 Logins on the HTTP API and the console
@@ -524,7 +534,7 @@ before it, with the token key. The stamp is one over the account, its password
 hash, when it was created and a random id that `CREATE USER` and every new
 password give it (the hash has no salt, so it is the same for the same
 password): a new password, also an earlier one, or `DROP USER` ends every
-token of the account, within a second. Nodes keep no list of tokens; logging
+token of the account at once. Nodes keep no list of tokens; logging
 out makes the browser forget its own.
 
 - Rows and counts are what a `SELECT` of the account would see with the roles
@@ -543,8 +553,16 @@ out makes the browser forget its own.
   work. After 10 failures from one address, or 30 for one name, in a minute,
   logins are refused until it is over. (So somebody can keep a name out of
   the console by guessing; tokens already given go on working.)
-- Accounts are read from the Peacekeeper at most once a second. While there is
-  none, those last read count. A node that has not read any since it started
+- A change of accounts, roles, grants or policies counts from when it is
+  applied, not after some time: each node counts such changes, and what it
+  keeps of the accounts is good while that number is what it was when they were
+  read. On the node that answered the change, and on the Peacekeeper, it holds
+  for every request after the answer. The other data node has it as soon as it
+  has applied it: it can be behind by its replication lag (some ms; more while
+  it catches up). A node that is not told of changes, because it holds no data
+  or has not heard of the Peacekeeper for a second, reads the accounts again
+  each second. While there is no Peacekeeper, those last read count, but not if
+  they are known to have changed. A node that has not read any since it started
   shows its status, and nothing else, to a token of this cluster.
 - The answer to a login names the consoles of all members (`consoles`: scheme,
   host and port; a node learns the others' ports from them, over connections

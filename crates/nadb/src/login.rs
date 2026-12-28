@@ -35,7 +35,9 @@ use crate::SqlConn;
 
 /// How long a token is good for.
 pub const TOKEN_SECS: u64 = 3600;
-/// Accounts read this long ago are read again.
+/// Accounts are read again when they changed (accounts::changes). A node
+/// that is not told (it holds no data, or has lost the Peacekeeper) reads
+/// them again after this long.
 const FRESH: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
@@ -57,8 +59,9 @@ type Known = Arc<Vec<Account>>;
 #[derive(Default)]
 struct Look {
     known: Option<Known>,
-    /// When the reading that gave `known` began.
+    /// When the reading that gave `known` began, and accounts::changes then.
     at: Option<Instant>,
+    changes: u64,
     /// Somebody waits for a newer one.
     asked: bool,
 }
@@ -145,11 +148,11 @@ impl Door {
             }
             l.asked = false;
             drop(l);
-            let began = Instant::now();
+            let (began, changes) = (Instant::now(), crate::accounts::changes());
             let got = read_accounts(&mut sql);
             let mut l = self.look();
             match got {
-                Ok(k) => (l.known, l.at) = (Some(Arc::new(k)), Some(began)),
+                Ok(k) => (l.known, l.at, l.changes) = (Some(Arc::new(k)), Some(began), changes),
                 Err(e) => {
                     drop(l);
                     crate::link::say("accounts", &format!("the console's logins cannot be checked now: {}", e));
@@ -162,19 +165,24 @@ impl Door {
         }
     }
 
-    /// The accounts: read since `since`, or the last known if that takes
-    /// longer than `wait` (with whether they are that new).
+    /// The accounts, read since `since` if that is given: and whether they
+    /// are that new, and as they are now. Else the last known if to read them
+    /// takes longer than `wait`; none if those are known to have changed.
     fn accounts(&self, since: Option<Instant>, wait: Duration) -> (Option<Known>, bool) {
-        let since = since.unwrap_or_else(|| Instant::now().checked_sub(FRESH).unwrap_or_else(Instant::now));
         let until = Instant::now() + wait;
         let mut l = self.look();
         loop {
-            if l.at.is_some_and(|at| at >= since) {
+            let now = l.changes == crate::accounts::changes();
+            let new = match since {
+                Some(t) => l.at.is_some_and(|at| at >= t),
+                None => crate::accounts::in_step() || l.at.is_some_and(|at| at.elapsed() < FRESH),
+            };
+            if l.known.is_some() && now && new {
                 return (l.known.clone(), true);
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return (l.known.clone(), false);
+                return (l.known.clone().filter(|_| now), false);
             }
             if !l.asked {
                 l.asked = true;
@@ -190,8 +198,11 @@ impl Door {
         if keys.is_empty() {
             return Ok(Who::Open("no_key"));
         }
-        let first = self.look().known.is_none();
-        let (known, _) = self.accounts(None, Duration::from_millis(if first { 2000 } else { 300 }));
+        let changed = {
+            let l = self.look();
+            l.known.is_none() || l.changes != crate::accounts::changes()
+        };
+        let (known, _) = self.accounts(None, Duration::from_millis(if changed { 2000 } else { 300 }));
         judge(keys, known.as_ref(), crate::link::open_lan() || ip.is_loopback(), bearer, ip, unix_now())
     }
 

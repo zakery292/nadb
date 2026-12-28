@@ -843,9 +843,10 @@ root> CREATE TABLE w_rows.az (a INT)
 h2> USE w_rows
 h2= SELECT a FROM az
 h2> SELECT CURRENT_USER(), USER()
-h1> SELECT CURRENT_USER()
 # (MySQL looks for grants by the client's host each time, so a new account takes
-# over a connection from before. nadb runs no more of its statements: 1045.)
+# over a connection from before. nadb runs no more of its statements: 1045,
+# also for one that asks for no table.)
+h1= SELECT CURRENT_USER()
 h1= SELECT b FROM at WHERE 1 = 0
 h1= SELECT a FROM at WHERE 1 = 0
 h1= SHOW GRANTS

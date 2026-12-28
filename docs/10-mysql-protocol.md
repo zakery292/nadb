@@ -191,13 +191,13 @@ A password stands in quotes (`'` or `"`), as in MySQL.
 Bootstrap: with no account defined the port is open, as before; the first
 `CREATE USER` closes it. Dropping the last account opens it again. A
 connection that logged in while the port was open is closed (1045) once an
-account exists. It re-reads the accounts at most once a second for plain
-reads (SELECT, SHOW, DESCRIBE, EXPLAIN) outside `nadb_system`, and before
-every other statement, prepare and long-data packet; long data that arrives
-while the accounts cannot be read is dropped and the next execute of that
-statement is refused (1105), never run with the plain parameter. The host
-part is stored and shown but not matched against the client address yet
-(every account behaves as `'%'`).
+account exists. Every connection, with an account or without, looks at the
+accounts again when they changed (docs/06, 6.4: at once on the node that
+answered the change), before the next statement, prepare or long-data packet;
+where nothing changes it asks nothing. Long data that arrives while the
+accounts cannot be read is dropped and the next execute of that
+statement is refused (1105), never run with the plain parameter. Which account
+a login is for, and when a connection ends with it: docs/06, 2.1.
 
 ## Limits
 

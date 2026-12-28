@@ -735,7 +735,7 @@ impl SqlConn {
         // an older version cannot read that and hangs up, rather than run
         // the statement without asking for them. `p`: and row policies count,
         // which those before them cannot read either.)
-        let kind = match self.access.is_empty() {
+        let kind = match self.access.is_empty() || self.access == mysql::UNNAMED {
             true => "",
             _ if self.access.contains(" token:") || server::ROW_SECURITY.load(std::sync::atomic::Ordering::Relaxed) => "p",
             _ => "r",

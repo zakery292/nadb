@@ -185,7 +185,7 @@ good, out = sql("CREATE DATABASE shop; CREATE TABLE shop.items (id INT PRIMARY K
 ok("tables", good, out)
 sql("CREATE USER root IDENTIFIED BY 'root-pw'")
 good, out = sql("CREATE USER app IDENTIFIED BY 'app-pw'; CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON shop.items TO reader", password="root-pw")
-ok("accounts", good, out); time.sleep(1.2)
+ok("accounts", good, out)
 if OTHER:
     kill(1); start(1, [A], at=OTHER); up(A)
     ok("with an account it opens to others", sql("SELECT 1", password="root-pw", node=1, host=OTHER)[0] and not sql("SELECT 1", password="x", node=1, host=OTHER)[0])
@@ -379,7 +379,6 @@ step("accounts of one name")
 sql("CREATE USER bob@'%' IDENTIFIED BY 'broad-pw'; CREATE USER bob@'127.0.0.1' IDENTIFIED BY 'narrow-pw'; CREATE USER bob@'127.0.5.%' IDENTIFIED BY 'five-pw'; CREATE USER bob@'127.0.0.0/255.255.0.0' IDENTIFIED BY 'mask-pw';"
     "CREATE USER bob@'127.0.6.0/24' IDENTIFIED BY 'net-pw'; CREATE USER bob@'192.0.2.%' IDENTIFIED BY 'far-pw'; CREATE USER bob@'app.example.org' IDENTIFIED BY 'name-pw'; CREATE USER lost@'app.example.org' IDENTIFIED BY 'lost-pw';"
     "GRANT SELECT ON shop.* TO bob@'%'; GRANT SELECT ON shop.items TO bob@'127.0.0.1'; GRANT SELECT ON *.* TO bob@'192.0.2.%', bob@'app.example.org', lost@'app.example.org'", password="root-pw")
-time.sleep(1.3)
 def at(frm, password, user="bob"):
     r = subprocess.run(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", f"--bind-address={frm}", "-h127.0.0.1", f"-P{MYSQL[0]}", f"-u{user}", "-N", "-B", "-e", "SELECT CURRENT_USER()"], env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else re.sub(r".*(ERROR \d+).*", r"\1", r.stderr.strip().splitlines()[-1])
@@ -392,7 +391,7 @@ for frm, (pw, who) in bobs.items():  # (a mask goes before a pattern)
     seen = [(p, at(frm, p)) for p in ("broad-pw", "narrow-pw", "five-pw", "mask-pw", "net-pw", "far-pw", "name-pw")]
     ok(f"from {frm} only the password of {who} is taken", all(s == (who if p == pw else "ERROR 1045") for p, s in seen), "; ".join(f"{p}: {s}" for p, s in seen if s != "ERROR 1045"))
 ok("an account that no address can fit lets nobody in", all(at(f, "lost-pw", "lost") == "ERROR 1045" for f in ("127.0.0.1", "127.0.5.9")))
-sql("DROP USER bob@'127.0.0.0/255.255.0.0'", password="root-pw"); time.sleep(1.3)
+sql("DROP USER bob@'127.0.0.0/255.255.0.0'", password="root-pw")
 ok("... and with that gone, the pattern", at("127.0.5.9", "five-pw") == "bob@127.0.5.%" and at("127.0.7.9", "broad-pw") == "bob@%" and at("127.0.7.9", "mask-pw") == "ERROR 1045")
 _, j = web_at("127.0.0.1", "/api/login", body={"user": "bob", "password": "narrow-pw"}); narrow = j.get("token")
 _, j = web_at("127.9.9.9", "/api/login", body={"user": "bob", "password": "broad-pw"}); broad = j.get("token")
@@ -404,10 +403,10 @@ s, j = web_at("127.9.9.9", "/api/status", narrow); ok("a token goes nowhere that
 
 # Opened with the broad account, where a narrower one is the one.
 class Open:
-    def __init__(s, frm, password):
-        s.p = subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", f"--bind-address={frm}", "-h127.0.0.1", f"-P{MYSQL[0]}", "-ubob", "-N", "-B", "--unbuffered", "--force", "shop"], env=os.environ | {"MYSQL_PWD": password}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def __init__(s, frm, password, user="bob", node=0):
+        s.p = subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", f"--bind-address={frm}", "-h127.0.0.1", f"-P{MYSQL[node]}", f"-u{user}", "-N", "-B", "--unbuffered", "--force", "shop"], env=os.environ | {"MYSQL_PWD": password}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     def ask(s, text):
-        s.p.stdin.write(text + ";\nSELECT 'done';\n"); s.p.stdin.flush(); out = []
+        s.p.stdin.write(text + ";\n\\! echo done\n"); s.p.stdin.flush(); out = []
         while (l := s.p.stdout.readline().strip()) not in ("done", ""): out.append(re.sub(r"(ERROR \d+).*", r"\1", l))
         return " ".join(out)
 ok("a token from another address has nothing of the broad account", [web_at(f, "/api/status", broad)[1].get("error") for f in ("127.0.0.1", "127.0.6.9")] == ["elsewhere"] * 2 and [rows(f, "wages", broad) for f in ("127.0.0.1", "127.0.6.9", "127.9.9.9")] == [401, 401, 200])
@@ -416,14 +415,65 @@ ok("(a connection of the broad account reads)", "ERROR" not in c.ask("SELECT COU
 c.ask("BEGIN; SELECT COUNT(*) FROM wages")
 for host in ("127.9.9.9", "127.9.0.0/16", "127.9.%"):
     sql(f"CREATE USER bob@'{host}' IDENTIFIED BY 'new-pw'", password="root-pw")
-    mine = [c.ask(q) for q in ("SELECT COUNT(*) FROM wages", "SELECT COUNT(*) FROM items", "SHOW GRANTS", "SHOW TABLES", "DO (SELECT 1 FROM wages LIMIT 1)", "SET @a = (SELECT 1 FROM wages LIMIT 1)", "SET PASSWORD = 'mine'")]
-    time.sleep(1.3); there = web_at("127.9.9.9", "/api/status", t)[1].get("error")
+    mine = [c.ask(q) for q in ("SELECT COUNT(*) FROM wages", "SELECT COUNT(*) FROM items", "SHOW GRANTS", "SHOW TABLES", "DO (SELECT 1 FROM wages LIMIT 1)", "SET @a = (SELECT 1 FROM wages LIMIT 1)", "SET PASSWORD = 'mine'", "SELECT 1", "SHOW PROCESSLIST", "SET @x = 1", "SELECT GET_LOCK('bob', 0)", "PREPARE p FROM 'SELECT 1'", "KILL QUERY 1")]
+    there = web_at("127.9.9.9", "/api/status", t)[1].get("error")
     ok(f"once bob@{host} is made, an open connection and a token of bob@% end", mine == ["ERROR 1045"] * len(mine) and there == "elsewhere", (mine, there))
-    sql(f"DROP USER bob@'{host}'", password="root-pw"); time.sleep(1.3)
+    sql(f"DROP USER bob@'{host}'", password="root-pw")
     ok("... and go on when it is dropped", "ERROR" not in c.ask("SELECT COUNT(*) FROM wages") and web_at("127.9.9.9", "/api/status", t)[0] == 200)
-sql("CREATE ROLE bob@'127.9.9.9'", password="root-pw"); time.sleep(1.3)
+sql("CREATE ROLE bob@'127.9.9.9'", password="root-pw")
 ok("a role of that name lets nobody in either", at("127.9.9.9", "broad-pw") == "ERROR 3118" and c.ask("SELECT COUNT(*) FROM wages") == "ERROR 1045" and web_at("127.9.9.9", "/api/status", t)[0] == 401)
 sql("DROP ROLE bob@'127.9.9.9'", password="root-pw"); c.p.stdin.close(); c.p.wait()
+
+step("a change of accounts counts at once")
+def fast(node):  # (a token of eve@'%' at the address of eve@'127.0.0.1': 60 times made, looked at, dropped)
+    j = web("/api/login", node=node, body={"user": "eve", "password": "eve-pw"})[1]["token"]; bad = []
+    for i in range(60):
+        for q, want in ((f"CREATE USER eve@'127.0.0.{'1' if i % 2 else '%'}' IDENTIFIED BY 'x'", 401), (f"DROP USER eve@'127.0.0.{'1' if i % 2 else '%'}'", 200)):
+            r.stdin.write(q + ";\nSELECT 'done';\n"); r.stdin.flush()
+            while (l := r.stdout.readline().strip()) not in ("done", ""): bad.append(l)
+            got = web("/api/rows?table=shop.wages", j, node=node)[0]
+            if got != want: bad.append((i, q, got))
+            other = time.time()
+            while web("/api/rows?table=shop.wages", j, node=1 - node)[0] != want and time.time() - other < 3: pass
+            late.append(time.time() - other)
+    return bad
+sql("CREATE USER eve@'%' IDENTIFIED BY 'eve-pw'; GRANT SELECT ON shop.* TO eve@'%'", password="root-pw"); late = []
+for node in (0, 1):
+    r = subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", "-h127.0.0.1", f"-P{MYSQL[node]}", "-uroot", "-N", "-B", "--unbuffered", "--force"], env=os.environ | {"MYSQL_PWD": "root-pw"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    bad = fast(node); r.stdin.close(); r.wait()
+    ok(f"for a request right after the answer, on node {node}{' (the Peacekeeper)' if state(A)[0] == node else ''}", not bad, bad[:3])
+ok("on the other node as soon as it has it", max(late) < 1, f"at most {max(late) * 1000:.0f} ms later, half of them within {sorted(late)[len(late) // 2] * 1000:.0f} ms")
+hand = {"INSERT": "INSERT INTO nadb_system.users (user, host, auth_string, created, id) SELECT user, '127.0.0.1', auth_string, created, 'by-hand' FROM nadb_system.users WHERE user = 'eve' AND host = '%'",
+        "DELETE": "START TRANSACTION; DELETE FROM nadb_system.users WHERE user = 'eve' AND host = '127.0.0.1'; COMMIT"}
+for node in (0, 1):
+    t, got = login("eve", "eve-pw", node=node), []
+    for text in hand.values(): sql(text, password="root-pw", node=node); got.append(web("/api/rows?table=shop.wages", t, node=node)[0])
+    ok(f"also what is written to the tables by hand, on node {node}", got == [401, 200], got)
+sql("DROP USER eve@'%'", password="root-pw")
+
+step("what an open connection is bound to")
+# Each kind of statement, also those that the connection answers by itself.
+KINDS = ["SELECT COUNT(*) FROM items", "SELECT 1", "SELECT GET_LOCK('mine', 0)", "SELECT IS_USED_LOCK('mine')", "SELECT RELEASE_LOCK('mine')", "SHOW PROCESSLIST", "SHOW GRANTS", "SHOW WARNINGS", "SHOW VARIABLES LIKE 'version'", "SET @x = 1", "SET autocommit = 1",
+         "DO SLEEP(0)", "PREPARE p FROM 'SELECT 1'", "EXECUTE q", "DEALLOCATE PREPARE q", "KILL QUERY 1", "BEGIN", "SAVEPOINT s", "INSERT INTO items VALUES (77, 'x')", "SET PASSWORD = 'mine'", "SET ROLE NONE", "ROLLBACK AND CHAIN", "DO (SELECT 1 FROM items LIMIT 1)"]
+def refused(c): return [q for q in KINDS if c.ask(q) != "ERROR 1045"]
+def lock_free(name): return sql(f"SELECT IS_FREE_LOCK('{name}')", password="root-pw")[1]
+for node in (0, 1):
+    make = lambda pw, grant: sql(f"CREATE USER dan IDENTIFIED BY '{pw}'; GRANT {grant} ON shop.* TO dan", password="root-pw", node=1 - node)
+    make("dan-pw", "SELECT, INSERT")
+    c, t = Open("127.0.0.1", "dan-pw", "dan", node), Open("127.0.0.1", "dan-pw", "dan", node)
+    tok = web("/api/login", node=node, body={"user": "dan", "password": "dan-pw"})[1]["token"]
+    c.ask("SELECT GET_LOCK('dan', 0)"); c.ask("PREPARE q FROM 'SELECT COUNT(*) FROM items'"); t.ask("BEGIN"); t.ask("INSERT INTO items VALUES (100, 'in a transaction')"); held = lock_free("dan")
+    sql("ALTER USER dan IDENTIFIED BY 'dan-2'", password="root-pw", node=node)
+    ok(f"a new password: the token ends at once, a connection goes on (node {node})", web("/api/status", tok, node=node)[0] == 401 and "ERROR" not in c.ask("SELECT COUNT(*) FROM items") + c.ask("EXECUTE q") + t.ask("SELECT COUNT(*) FROM items"))
+    sql("DROP USER dan; CREATE USER dan IDENTIFIED BY 'dan-3'; GRANT ALL ON shop.* TO dan", password="root-pw", node=node)
+    left = refused(c)
+    ok(f"an account made again under the name is another one: 1045 for all of the old connection's (node {node})", not left, left)
+    ok("... which holds its named locks no more", (held, lock_free("dan")) == ("0", "1"), (held, lock_free("dan")))
+    left = refused(t); end = t.ask("ROLLBACK")
+    ok("... also in a transaction, which it may end", not left and "ERROR" not in end and refused(t) == [] and sql("SELECT COUNT(*) FROM shop.items WHERE id = 100", password="root-pw")[1] == "0", (left, end))
+    n = Open("127.0.0.1", "dan-3", "dan", node); ok("... and a new one has the new account's rights", "ERROR" not in n.ask("SELECT COUNT(*) FROM wages"))
+    sql("DROP USER dan", password="root-pw", node=node); ok("dropped: the same", refused(n) == [])
+    for x in (c, t, n): x.p.stdin.close(); x.p.wait()
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
@@ -455,23 +505,23 @@ s = conn(HTTP[0]);
 try: s.sendall(b"GET / HTTP/1.1\r\nX: " + b"x" * (8 << 20))
 except ConnectionError: pass
 ok("8 MiB of headers", take(s, 100) == b"")
-sql("ALTER USER app IDENTIFIED BY 'other-pw'; DROP USER reader", password="root-pw"); time.sleep(1.3)
+sql("ALTER USER app IDENTIFIED BY 'other-pw'; DROP USER reader", password="root-pw"); time.sleep(0.3)  # (the other node follows)
 ok("a token from before a password change", [web("/api/status", app, node=n)[1]["error"] for n in (0, 1)] == ["ended"] * 2)
 ok("a token of a dropped account", web("/api/status", reader)[1]["error"] == "ended")
-sql("CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON shop.items TO reader", password="root-pw"); time.sleep(1.3)
+sql("CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON shop.items TO reader", password="root-pw")
 ok("also when it is made again with the same password", web("/api/status", reader)[1]["error"] == "ended")
 for _ in range(20):  # (until all of it falls into one second)
     drop = "DROP USER IF EXISTS twin; CREATE USER twin IDENTIFIED BY 'twin-pw'; SELECT created FROM nadb_system.users WHERE user = 'twin'"
     a = sql(drop, password="root-pw")[1]; old = login("twin", "twin-pw"); b = sql(drop, password="root-pw")[1]
     if a == b: break
-time.sleep(1.3); ok("also when all of that is within the same second", a == b and web("/api/status", old)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str), a)
-t = login("twin", "twin-pw"); sql("ALTER USER twin IDENTIFIED BY 'other'; ALTER USER twin IDENTIFIED BY 'twin-pw'", password="root-pw"); time.sleep(1.3)
+ok("also when all of that is within the same second", a == b and web("/api/status", old)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str), a)
+t = login("twin", "twin-pw"); sql("ALTER USER twin IDENTIFIED BY 'other'; ALTER USER twin IDENTIFIED BY 'twin-pw'", password="root-pw")
 ok("a password changed and changed back ends it as well", web("/api/status", t)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str))
-sql("ALTER TABLE nadb_system.users DROP COLUMN id", password="root-pw"); time.sleep(1.3)
+sql("ALTER TABLE nadb_system.users DROP COLUMN id", password="root-pw")
 old = login("reader", "reader-pw", node=1); good = isinstance(old, str) and web("/api/status", old)[0] == 200
 ok("accounts from before they had ids log in", good and sql("SELECT 1", "reader", "reader-pw")[0])
 sql("ALTER USER reader IDENTIFIED BY 'reader-pw'; DROP USER twin; CREATE USER twin IDENTIFIED BY 'twin-pw'", password="root-pw")
-time.sleep(1.3); ok("a new password (or CREATE USER) gives them, and an old token ends", web("/api/status", old)[1]["error"] == "ended" and sql("SELECT COUNT(DISTINCT id) FROM nadb_system.users WHERE id <> ''", password="root-pw")[1] == "2")
+ok("a new password (or CREATE USER) gives them, and an old token ends", web("/api/status", old)[1]["error"] == "ended" and sql("SELECT COUNT(DISTINCT id) FROM nadb_system.users WHERE id <> ''", password="root-pw")[1] == "2")
 root = login("root", "root-pw")
 times = {"root": [], "nobody": []}
 for i in range(4):

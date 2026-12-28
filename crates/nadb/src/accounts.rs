@@ -4,6 +4,8 @@
 //! a statement counts whole or not at all, and never on rights that were
 //! just taken away.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use nadb_sql::access::{global, Denied};
 use nadb_sql::acl::{self, quoted, role_list, Access, Acl, ColumnGrant, Who, PRIVS, SYSTEM_DB};
 
@@ -11,6 +13,32 @@ use crate::auth::{lit, native_hash, Roles, UserStmt, LOCKED};
 use crate::mysql::{parse_json, J};
 
 type R<T> = Result<T, Denied>;
+
+/// Raised whenever accounts, roles, grants, policies or token mappings may
+/// have changed, as far as this node knows: what was read of them is good
+/// while this is what it was when the reading began.
+static CHANGES: AtomicU64 = AtomicU64::new(1);
+/// Does this node learn of changes as they come: it leads, or takes the
+/// entries of one that does?
+static IN_STEP: AtomicBool = AtomicBool::new(false);
+
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::SeqCst)
+}
+
+/// They changed. Said before the change is answered, so that nobody who has
+/// the answer meets what was read before it; and when it is applied.
+pub fn changed() {
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn in_step() -> bool {
+    IN_STEP.load(Ordering::SeqCst)
+}
+
+pub fn set_in_step(on: bool) {
+    IN_STEP.store(on, Ordering::SeqCst);
+}
 
 fn no<T>(code: u16, text: impl Into<String>) -> R<T> {
     Err(Denied { code, text: text.into() })
@@ -39,7 +67,10 @@ pub const TABLES: [(&str, &str); 6] = [
 /// transaction, if it has one). `missing`: the tables that are not there yet.
 pub fn read(conn: &mut crate::SqlConn, missing: &mut Vec<&'static str>) -> Result<Acl, String> {
     Acl::build(&mut |table, cols| {
-        let ans = conn.run(SYSTEM_DB, &format!("SELECT {} FROM {}", cols.join(", "), table));
+        let mut ans = conn.run(SYSTEM_DB, &format!("SELECT {} FROM {}", cols.join(", "), table));
+        if table == acl::USERS && parse_json(&ans).and_then(|j| j.get("detail").and_then(|d| d.str()).map(crate::auth::no_id)) == Some(true) {
+            ans = conn.run(SYSTEM_DB, &format!("SELECT {}, '' FROM {}", cols[..cols.len() - 1].join(", "), table));
+        }
         let j = parse_json(&ans).ok_or("unreadable answer")?;
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("failed");
@@ -300,7 +331,9 @@ impl Plan<'_> {
         if self.acl.is_role(w) {
             return no(1235, format!("nadb does not run a password for {} yet: it is a role, which cannot log in", at(w)));
         }
-        Ok(format!("UPDATE users SET auth_string = {}, id = {} WHERE {}", lit(&native_hash(password)), lit(&new_id()?), of(w)))
+        // (It stays the same account: acl::born.)
+        let id = format!("CONCAT(IF(LENGTH(id) = 32, LEFT(id, 16), ''), {})", lit(&new_id()?[..16]));
+        Ok(format!("UPDATE users SET auth_string = {}, id = {} WHERE {}", lit(&native_hash(password)), id, of(w)))
     }
 
     /// All or nothing, as MySQL. What they were given goes with them, and
@@ -485,7 +518,7 @@ fn in_order(privs: &[String]) -> Vec<&str> {
     PRIVS.iter().copied().filter(|p| privs.iter().any(|x| x == p)).collect()
 }
 
-/// `users.id` (auth.rs) of an account made or given a password now.
+/// `users.id` (auth.rs, acl::born) of an account made now.
 fn new_id() -> R<String> {
     crate::link::random::<16>().map(|b| crate::server::hex(&b)).or_else(|e| no(1105, e.to_string()))
 }

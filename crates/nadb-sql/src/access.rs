@@ -1141,8 +1141,9 @@ mod tests {
         let sql = "DELETE FROM grants WHERE user = 'ann'";
         let (mut b, _) = crate::exec::execute(&Db::stmt(sql), sql, &cat, &db, &mut crate::eval::Ctx::new(1, 1), &db.s).unwrap();
         assert!(!b.touches_catalog());
+        assert!(!b.touches_accounts());
         crate::acl::mark(&mut b, &cat.acl);
-        assert!(b.touches_catalog() && b.only_accounts());
+        assert!(b.touches_catalog() && b.only_accounts() && b.touches_accounts());
         db.apply(&b);
         db.s.database = "app".into();
         assert_eq!(code(&db, "SELECT * FROM t"), 1142);
@@ -1150,6 +1151,6 @@ mod tests {
         let sql = "INSERT INTO t (a) VALUES (1)";
         let (mut b, _) = crate::exec::execute(&Db::stmt(sql), sql, &cat, &db, &mut crate::eval::Ctx::new(1, 1), &db.s).unwrap();
         crate::acl::mark(&mut b, &cat.acl);
-        assert!(!b.touches_catalog());
+        assert!(!b.touches_catalog() && !b.touches_accounts());
     }
 }

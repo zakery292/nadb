@@ -212,7 +212,9 @@ async function random(nadb, my) {
       refused += right(b);
       if (short(a) === short(b)) continue;
       // (Lists of what is seen that differ: more, or less.)
-      const kind = Object.keys(kinds)[right(a) && right(b) ? 2 : right(a) || (!right(b) && a.length < b.length) ? 1 : 0];
+      // (No such column in a temporary table of its own: MySQL says 1143.)
+      const none = /^ERROR 1054 /.test(a) && /^ERROR 1143 /.test(b) && [...own].some((t) => new RegExp(`\\b${t}\\b`).test(q));
+      const kind = Object.keys(kinds)[(right(a) || none) && right(b) ? 2 : right(a) || (!right(b) && a.length < b.length) ? 1 : 0];
       kinds[kind]++;
       console.log(`${kind}: ${q}\n  nadb   ${a}\n  mysql  ${b}\n  with   ${grants.map((g, j) => `${g} TO ${to[j]}`).join('; ')}; w_y to ${roleTo}; it is ${hosts[0]}`);
     }

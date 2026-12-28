@@ -30,6 +30,7 @@ struct Entry {
     batch: Option<Batch>,
     bytes: usize,
     catalog: bool,
+    accounts: bool,
     /// Its keys are not in `top`: laying out 100,000 would hold up the loop.
     large: bool,
 }
@@ -38,10 +39,10 @@ const LARGE: usize = 10_000;
 
 impl Overlay {
     pub fn push(&mut self, index: u64, term: u64, conn: u64, b: Batch) {
-        let catalog = b.touches_catalog();
+        let (catalog, accounts) = (b.touches_catalog(), b.touches_accounts());
         if b.changes.len() > LARGE {
             self.closed += 1;
-            self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes: 0, catalog, large: true });
+            self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes: 0, catalog, accounts, large: true });
             return;
         }
         let bytes = b.changes.iter().map(|(k, v)| 2 * k.len() + v.as_ref().map_or(0, |v| v.len()) + 96).sum();
@@ -50,7 +51,7 @@ impl Overlay {
         }
         self.bytes += bytes;
         self.closed += usize::from(catalog);
-        self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes, catalog, large: false });
+        self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes, catalog, accounts, large: false });
     }
 
     /// The writes of the entry at `index` of `term`, for the store: they
@@ -118,6 +119,10 @@ impl Overlay {
 
     pub fn touches_catalog(&self) -> bool {
         self.entries.iter().any(|e| e.catalog)
+    }
+
+    pub fn touches_accounts(&self) -> bool {
+        self.entries.iter().any(|e| e.accounts)
     }
 
     /// May a statement run over them?

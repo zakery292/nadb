@@ -47,6 +47,17 @@ impl Batch {
         self.changes.range(cat.clone()..prefix_end(&cat)).all(|(k, _)| matches!(k.get(cat.len()), Some(b'A' | b'G' | b'C')))
     }
 
+    /// Does it change accounts, roles, grants, policies or token mappings:
+    /// their rows (acl::mark) or the tables they are in?
+    pub fn touches_accounts(&self) -> bool {
+        let cat = prefix(0, 0);
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| match k.get(cat.len()) {
+            Some(b'C') => true,
+            Some(b'T') => k[cat.len() + 1..].starts_with(b"nadb_system."),
+            _ => false,
+        })
+    }
+
     /// Log payload: tag, count, then (key, flag, value).
     pub fn encode(&self) -> Vec<u8> {
         let mut o = vec![Self::TAG];
@@ -1653,7 +1664,9 @@ mod tests {
         b.put(prefix(7, 0), vec![1]);
         assert!(!b.touches_catalog());
         b.put(catalog_table_key("app.t"), vec![1]);
-        assert!(b.touches_catalog());
+        assert!(b.touches_catalog() && !b.touches_accounts());
+        b.put(catalog_table_key("nadb_system.users"), vec![1]);
+        assert!(b.touches_accounts());
     }
 
     /// Skipped duplicates count against the slice budget (review probe), and
