@@ -331,7 +331,7 @@ mod tests {
         d.ok("CREATE TABLE t (id INT PRIMARY KEY, a INT, CHECK (a <> 700))");
         let go = |sql: &str| {
             let crate::ast::Stmt::Insert(ins) = Db::stmt(sql) else { panic!() };
-            prepare_insert(&ins, &d.cat(), &d.s, "2026-01-01 00:00:00", 4).map(|p| p.map(|p| commit_prepared(&ins, p, &d.cat(), &d, &mut Batch::default()).unwrap().affected))
+            prepare_insert(&ins, &d.cat(), &d.s, "2026-01-01 00:00:00", 4, 7).map(|p| p.map(|p| commit_prepared(&ins, p, &d.cat(), &d, &mut Batch::default()).unwrap().affected))
         };
         let rows = |n: usize| (0..n).map(|i| format!("({},{})", i, i)).collect::<Vec<_>>().join(",");
         assert_eq!(go(&format!("INSERT INTO t VALUES {}", rows(700))), Ok(Some(700)));

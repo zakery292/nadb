@@ -656,14 +656,11 @@ impl Prepared {
 /// auto-increment value, expression defaults, anything that draws random
 /// numbers, ON DUPLICATE KEY. Errors are those of the first failing row,
 /// worded as `insert_rows` words them.
-pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize) -> Result<Option<Prepared>, String> {
+/// `salt`: the random part of the statement's hidden row ids (a table
+/// without a primary key; Ctx::hidden_row_id), drawn by the caller.
+pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize, salt: u64) -> Result<Option<Prepared>, String> {
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
-    // (A table without a primary key: its rows' ids take the statement's
-    // seed, which the serial path has.)
-    if t.hidden_key() {
-        return Ok(None);
-    }
     crate::query::refuse_lock_in_write(&Stmt::Insert(ins.clone()))?;
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
@@ -709,7 +706,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                 let prepare = move || -> ChunkOut {
                     let _zone = crate::zone::Zone::new(s.offset);
                     let div0 = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-                    let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), ..Ctx::default() };
+                    let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), row_salt: Some(salt), ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;
@@ -1366,7 +1363,7 @@ mod tests {
         let cat = Catalog::load(&m).unwrap();
         let sql = format!("INSERT IGNORE INTO t VALUES {},(2)", vec!["(1)"; 4096].join(","));
         let Stmt::Insert(ins) = crate::parse_script(&sql).unwrap().remove(0).stmt else { panic!() };
-        let p = prepare_insert(&ins, &cat, &Session { database: "app".into(), ..Default::default() }, "2026-01-01 00:00:00", 4).unwrap().unwrap();
+        let p = prepare_insert(&ins, &cat, &Session { database: "app".into(), ..Default::default() }, "2026-01-01 00:00:00", 4, 7).unwrap().unwrap();
         let mut c = Committing::new(p);
         let mut b = Batch::default();
         assert!(!commit_step(&ins, &mut c, &cat, &m, &mut b, std::time::Duration::ZERO).unwrap(), "ignored rows must still yield");
@@ -1423,9 +1420,14 @@ mod tests {
         }
         // A row without an id needs the serial path (the counter decides it).
         stmts.push("INSERT INTO m (sn,ts,v,d) VALUES ('Z1','2026-01-01 00:00:00',1,2)".into());
+        // A table without a primary key: the same hidden ids both ways.
+        let many: Vec<String> = (0..600).map(|i| format!("({}, 'k{}')", i % 7, i % 3)).collect();
+        stmts.push(format!("INSERT INTO nk VALUES {}", many.join(",")));
         let (a, b) = (Mem::default(), Mem::default());
         run(&a, ddl).unwrap();
         run(&b, ddl).unwrap();
+        run(&a, "CREATE TABLE nk (a INT, b VARCHAR(5), KEY (b))").unwrap();
+        run(&b, "CREATE TABLE nk (a INT, b VARCHAR(5), KEY (b))").unwrap();
         let s = Session { database: "app".into(), ..Default::default() };
         let (mut same_err, mut parallel) = (0, 0);
         for sql in &stmts {
@@ -1433,8 +1435,9 @@ mod tests {
             let Stmt::Insert(ins) = &stmt else { unreachable!() };
             let cat = Catalog::load(&a).unwrap();
             let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+            ctx.row_salt = Some(7);
             let serial = execute(&stmt, sql, &cat, &a, &mut ctx, &s);
-            let par = match prepare_insert(ins, &cat, &s, &ctx.now, 4) {
+            let par = match prepare_insert(ins, &cat, &s, &ctx.now, 4, 7) {
                 Ok(Some(p)) => {
                     parallel += 1;
                     let mut batch = Batch::default();
@@ -1442,6 +1445,7 @@ mod tests {
                 }
                 Ok(None) => {
                     let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+                    ctx.row_salt = Some(7);
                     execute(&stmt, sql, &cat, &b, &mut ctx, &s)
                 }
                 Err(e) => Err(e),
@@ -1462,6 +1466,8 @@ mod tests {
         }
         assert_eq!(*a.0.borrow(), *b.0.borrow());
         assert!(parallel >= 30, "only {} statements took the parallel path", parallel);
+        let Stmt::Insert(ins) = crate::parse_script(stmts.last().unwrap()).unwrap().remove(0).stmt else { unreachable!() };
+        assert!(prepare_insert(&ins, &Catalog::load(&a).unwrap(), &s, "2026-01-01 00:00:00", 4, 7).unwrap().is_some(), "a keyless table's rows take the parallel path");
         assert!(same_err >= 1, "no duplicate-key errors were compared");
     }
 

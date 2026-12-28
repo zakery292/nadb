@@ -1668,7 +1668,8 @@ fn prepare_on_threads(ins: &nadb_sql::ast::Insert, shared: &SharedCatalog, s: &S
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     let now = Ctx::new(wall, 1).now;
     // Errors are left to the loop's serial path, which words them the same.
-    exec::prepare_insert(ins, &cat, s, &now, prep_threads()).ok().flatten().map(|p| (gen, p))
+    // (The salt: the random part of a keyless table's row ids.)
+    exec::prepare_insert(ins, &cat, s, &now, prep_threads(), random_seed()).ok().flatten().map(|p| (gen, p))
 }
 
 /// A change to the catalog was applied: prepared rows built against the old
