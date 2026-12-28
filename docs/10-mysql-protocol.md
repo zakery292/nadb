@@ -81,11 +81,12 @@ SELECTs see:
 | Level | A plain SELECT reads | COMMIT looks at it again |
 |---|---|---|
 | READ UNCOMMITTED, READ COMMITTED | the present, each time (never what is not committed) | no |
-| REPEATABLE READ | the moment of the transaction's first SELECT, and its own writes | no |
-| SERIALIZABLE (the default) | one moment until it writes, then the present | yes |
+| REPEATABLE READ (the default, as in MySQL) | the moment of the transaction's first SELECT, and its own writes | no |
+| SERIALIZABLE | one moment until it writes, then the present | yes |
 
 At REPEATABLE READ, as in MySQL, a value read by a plain SELECT may be old by
-the time it is written back: read it `FOR UPDATE`. A row that others changed
+the time it is written back, and the other's change is lost: read it
+`FOR UPDATE`, write `SET n = n + 1`, or use SERIALIZABLE. A row that others changed
 since that moment and the transaction then writes itself is seen as written.
 So a value of a unique key can be seen in two rows, the one that had it then
 and the one this transaction gave it to: nadb always finds both, MySQL only
@@ -537,6 +538,9 @@ it is the default: nadb would forget it.
   REPLACE and `SELECT ... FOR UPDATE` are 1792. A CREATE or ALTER commits the
   transaction and runs, unless the session is read only. The isolation level
   has its effect (above); `SET GLOBAL` of another than the default is 1235.
+- `COUNT(DISTINCT UUID())`, `COUNT(DISTINCT RAND())`: MySQL counts 1, since
+  no column is in it; nadb counts the values the rows have, as MySQL does
+  for `COUNT(DISTINCT IF(n > 0, UUID(), NULL))` (P316).
 - **sql_mode.** Honoured: `NO_AUTO_VALUE_ON_ZERO`, and with a STRICT mode
   `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` (1292) and `ERROR_FOR_DIVISION_BY_ZERO`
   (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,

@@ -539,9 +539,47 @@ pub(super) struct Buffer {
 
 const END: u32 = u32::MAX;
 
-/// Rows as values, or once they are many, as they are stored: a value takes
-/// 32 bytes also in the columns that the statement does not read.
+/// A number of a row held: half of a `Value`, and nothing on the heap.
+#[derive(Clone, Copy)]
+enum Small {
+    Null,
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Dec(i64, u8),
+}
+
+impl Small {
+    fn of(v: &Value) -> Option<Small> {
+        Some(match v {
+            Value::Null => Small::Null,
+            Value::Int(n) => Small::Int(*n),
+            Value::UInt(n) => Small::UInt(*n),
+            Value::Float(n) => Small::Float(*n),
+            Value::Dec(n, scale) => Small::Dec(i64::try_from(*n).ok()?, *scale),
+            _ => return None,
+        })
+    }
+    fn value(self) -> Value {
+        match self {
+            Small::Null => Value::Null,
+            Small::Int(n) => Value::Int(n),
+            Small::UInt(n) => Value::UInt(n),
+            Small::Float(n) => Value::Float(n),
+            Small::Dec(n, scale) => Value::Dec(n as i128, scale),
+        }
+    }
+}
+
+/// Rows held: the columns that the statement reads, one row after the other,
+/// while they are all numbers; else as values, or once those are many, as
+/// they are stored.
 struct Held {
+    /// Which columns `small` has of a row.
+    cols: Vec<usize>,
+    small: Vec<Small>,
+    /// How many rows `small` has.
+    thin: usize,
     plain: Vec<Vec<Value>>,
     packed: Vec<u8>,
     /// Where each packed row ends.
@@ -550,11 +588,49 @@ struct Held {
 }
 
 impl Held {
-    fn len(&self) -> usize {
-        self.plain.len() + self.ends.len()
+    fn new(ncols: usize, need: Option<&[bool]>) -> Held {
+        let cols = (0..ncols).filter(|&i| need.is_none_or(|n| n.get(i) == Some(&true))).collect();
+        Held { cols, small: Vec::new(), thin: 0, plain: Vec::new(), packed: Vec::new(), ends: Vec::new(), ncols }
     }
-    /// Gives what the row takes.
+    fn len(&self) -> usize {
+        self.thin + self.plain.len() + self.ends.len()
+    }
+    /// What row `i` of `small` is as values.
+    fn wide(&self, i: usize, vals: &mut Vec<Value>) {
+        if vals.len() != self.ncols {
+            *vals = vec![Value::Null; self.ncols];
+        }
+        let w = self.cols.len();
+        for (&c, v) in self.cols.iter().zip(&self.small[i * w..(i + 1) * w]) {
+            vals[c] = v.value();
+        }
+    }
+    /// Gives what the rows take more than before.
     fn push(&mut self, vals: Vec<Value>) -> usize {
+        if self.plain.is_empty() && self.ends.is_empty() {
+            let from = self.small.len();
+            for &c in &self.cols {
+                match Small::of(&vals[c]) {
+                    Some(v) => self.small.push(v),
+                    None => break,
+                }
+            }
+            if self.small.len() == from + self.cols.len() {
+                self.thin += 1;
+                return self.cols.len() * std::mem::size_of::<Small>();
+            }
+            // Not only numbers: from here on as values.
+            self.small.truncate(from);
+            for i in 0..self.thin {
+                let mut vals = Vec::new();
+                self.wide(i, &mut vals);
+                self.plain.push(vals);
+            }
+            let had = self.small.len() * std::mem::size_of::<Small>();
+            (self.small, self.thin) = (Vec::new(), 0);
+            self.plain.push(vals);
+            return self.plain.iter().map(|r| row_bytes(r)).sum::<usize>() - had;
+        }
         if self.ends.is_empty() {
             let n = row_bytes(&vals);
             self.plain.push(vals);
@@ -575,6 +651,17 @@ impl Held {
     }
     /// Row `i` into `at`, over the row that is there.
     fn show<'b>(&'b self, i: usize, at: &mut Option<Cells<'b>>) {
+        if i < self.thin {
+            match at {
+                Some(Cells::Own(v)) => self.wide(i, v),
+                _ => {
+                    let mut vals = Vec::new();
+                    self.wide(i, &mut vals);
+                    *at = Some(Cells::Own(vals));
+                }
+            }
+            return;
+        }
         if let Some(r) = self.plain.get(i) {
             *at = Some(Cells::Lent(r));
             return;
@@ -590,8 +677,81 @@ impl Held {
 }
 
 enum Index {
-    One(HashMap<JoinKey, (u32, u32)>),
-    Many(HashMap<Vec<JoinKey>, (u32, u32)>),
+    One(HashMap<JoinKey, (u32, u32), Seeded>),
+    /// Numbers (`JoinKey::Num`), to the first row of each.
+    Nums(HashMap<u64, u32, Seeded>),
+    /// Whole numbers near each other: the first row of each from the first
+    /// number on, END where there is none.
+    Near(i64, Vec<u32>),
+    Many(HashMap<Vec<JoinKey>, (u32, u32), Seeded>),
+}
+
+/// The index of rows by a number each, and in `next` the row after each with
+/// the same one.
+fn by_number(keys: &[(u64, u32)], next: &mut [u32]) -> Index {
+    let whole = |k: u64| Some(f64::from_bits(k)).filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64);
+    let ends = keys.iter().try_fold((i64::MAX, i64::MIN), |(a, b), &(k, _)| whole(k).map(|n| (a.min(n), b.max(n))));
+    // (From the last row to the first: so each is put before those after it.)
+    if let Some((from, to)) = ends.filter(|(a, b)| (b - a) as usize <= keys.len() * 4 + 64) {
+        let mut first = vec![END; (to - from) as usize + 1];
+        for &(k, at) in keys.iter().rev() {
+            next[at as usize] = std::mem::replace(&mut first[(f64::from_bits(k) as i64 - from) as usize], at);
+        }
+        return Index::Near(from, first);
+    }
+    let mut first = HashMap::with_capacity_and_hasher(keys.len(), Seeded::new());
+    for &(k, at) in keys.iter().rev() {
+        next[at as usize] = first.insert(k, at).unwrap_or(END);
+    }
+    Index::Nums(first)
+}
+
+/// Hashes keys by one multiplication for eight bytes, from a random start so
+/// that nobody can choose keys that all fall together.
+#[derive(Clone)]
+struct Seeded(u64);
+
+impl Seeded {
+    fn new() -> Seeded {
+        use std::hash::{BuildHasher, Hasher};
+        Seeded(std::hash::RandomState::new().build_hasher().finish())
+    }
+}
+
+impl std::hash::BuildHasher for Seeded {
+    type Hasher = Mix;
+    fn build_hasher(&self) -> Mix {
+        Mix(self.0)
+    }
+}
+
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn write_u64(&mut self, n: u64) {
+        let m = (self.0 ^ n) as u128 * 0x9E37_79B9_7F4A_7C15_u128;
+        self.0 = (m as u64 ^ (m >> 64) as u64).wrapping_add(0x2545_F491_4F6C_DD1D);
+    }
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) {
+            let mut n = [0; 8];
+            n[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(n));
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        let m = self.0 as u128 * 0xD6E8_FEB8_6659_FD93_u128;
+        m as u64 ^ (m >> 64) as u64
+    }
 }
 
 /// The rows that may match.
@@ -744,9 +904,9 @@ impl Buffer {
         }
         let limit = RESULT_LIMIT.load(Ordering::Acquire) / 4;
         let charge = Charge::default();
-        let by_key = if mine.len() == 1 { Index::One(HashMap::new()) } else { Index::Many(HashMap::new()) };
+        let by_key = if mine.len() == 1 { Index::One(HashMap::with_hasher(Seeded::new())) } else { Index::Many(HashMap::with_hasher(Seeded::new())) };
         let done = step.here.iter().map(|h| own.contains(h)).collect();
-        let rows = Held { plain: Vec::new(), packed: Vec::new(), ends: Vec::new(), ncols: sources[j].def.columns.len() };
+        let rows = Held::new(sources[j].def.columns.len(), sources[j].need.as_deref());
         let mut b = Buffer { rows, like: vec![KeyKind::default(); mine.len()], probe, modes, by_key, next: Vec::new(), done, _charge: charge };
         if explain::on() {
             explain::held(plan);
@@ -757,6 +917,7 @@ impl Buffer {
         let mut row = alone;
         // (What the rows take, and their keys.)
         let (mut held, mut keys) = (0, 0);
+        let mut nums: Vec<(u64, u32)> = Vec::new();
         let mut fits = true;
         scan_rows(&sources[j].def, plan.as_ref(), &pick, rd, &mut |_, vals| {
             row[j] = Some(vals.into());
@@ -790,16 +951,19 @@ impl Buffer {
                 key.push(k);
             }
             let vals = row[j].take().unwrap().into_own();
-            let k = if key.is_empty() { 0 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
+            let k = if key.is_empty() { 0 } else if let [JoinKey::Num(_)] = key[..] { 32 } else { 64 + key.iter().map(|k| 32 + if let JoinKey::Text(t) = k { t.len() } else { 0 }).sum::<usize>() };
             if b.rows.len() >= END as usize || !b.like.iter().all(|k| k.ok()) {
                 fits = false;
                 return Ok(false);
             }
             let at = b.rows.len() as u32;
-            if !key.is_empty() {
+            if let (Index::One(_), Some(&JoinKey::Num(n))) = (&b.by_key, key.first()) {
+                nums.push((n, at));
+            } else if !key.is_empty() {
                 let ends = match &mut b.by_key {
-                    Index::One(m) => m.entry(key.pop().unwrap()).or_insert((at, at)),
                     Index::Many(m) => m.entry(key).or_insert((at, at)),
+                    Index::One(m) => m.entry(key.pop().unwrap()).or_insert((at, at)),
+                    _ => unreachable!("made when all rows are here"),
                 };
                 if ends.1 != at {
                     b.next[ends.1 as usize] = at;
@@ -821,6 +985,9 @@ impl Buffer {
             Ok(fits)
         })
         .ok()?;
+        if !nums.is_empty() {
+            b.by_key = by_number(&nums, &mut b.next);
+        }
         fits.then_some(b)
     }
 
@@ -841,8 +1008,8 @@ impl Buffer {
             }
             match join_key(v, self.modes[i]) {
                 Some((k, kind)) if self.like[i].and(kind).ok() => match &self.by_key {
-                    Index::One(_) => first = Some(k),
                     Index::Many(_) => key.push(k),
+                    _ => first = Some(k),
                 },
                 // A text with numbers, say: compared one by one.
                 _ => return Ok(Found::All),
@@ -850,6 +1017,12 @@ impl Buffer {
         }
         let ends = match (&self.by_key, first) {
             (Index::One(m), Some(k)) => m.get(&k),
+            (Index::Nums(m), Some(JoinKey::Num(k))) => return Ok(Found::From(m.get(&k).copied().unwrap_or(END))),
+            (Index::Near(from, m), Some(JoinKey::Num(k))) => {
+                let f = f64::from_bits(k);
+                let at = if f.fract() == 0.0 && f.abs() < 9e15 { (f as i64).checked_sub(*from).and_then(|i| usize::try_from(i).ok()) } else { None };
+                return Ok(Found::From(at.and_then(|i| m.get(i)).copied().unwrap_or(END)));
+            }
             (Index::Many(m), _) if !key.is_empty() => m.get(&key),
             _ => return Ok(Found::All),
         };

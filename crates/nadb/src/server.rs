@@ -1027,7 +1027,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // (Its accounts and policies are those of now all the same.)
                 let earlier = !std::sync::Arc::ptr_eq(&cat, &now_cat);
                 let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
-                let cat = match with_temporary(&mut temps, cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
+                let cat = match with_temporary(&mut temps, cat, &now_cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
@@ -3609,12 +3609,13 @@ pub(crate) struct SqlOpts {
 }
 
 /// The catalogs of connections with temporary tables: each beside the one
-/// it was made from (which is made anew whenever any table changes).
-type Temps = HashMap<u64, (std::sync::Arc<Catalog>, std::sync::Arc<Catalog>)>;
+/// it was made from, which may be that of a transaction's moment, and the
+/// newest then (made anew whenever any table changes, a temporary one too).
+type Temps = HashMap<u64, [std::sync::Arc<Catalog>; 3]>;
 
-fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<std::sync::Arc<Catalog>, String> {
+fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, newest: &std::sync::Arc<Catalog>, rd: &dyn Reader, opts: &SqlOpts, db: &str) -> Result<std::sync::Arc<Catalog>, String> {
     let Some(token) = opts.temp() else { return Ok(cat) };
-    if let Some((_, mine)) = temps.get(&token).filter(|(of, _)| std::sync::Arc::ptr_eq(of, &cat)) {
+    if let Some([_, _, mine]) = temps.get(&token).filter(|[of, then, _]| std::sync::Arc::ptr_eq(of, &cat) && std::sync::Arc::ptr_eq(then, newest)) {
         return Ok(mine.clone());
     }
     let mine = match nadb_sql::temporary::catalog(&cat, rd, &opts.session(db))? {
@@ -3624,7 +3625,7 @@ fn with_temporary(temps: &mut Temps, cat: std::sync::Arc<Catalog>, rd: &dyn Read
     if temps.len() >= 64 {
         temps.clear();
     }
-    temps.insert(token, (cat, mine.clone()));
+    temps.insert(token, [cat, newest.clone(), mine.clone()]);
     Ok(mine)
 }
 
@@ -3634,7 +3635,7 @@ fn own_catalog(temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader, opts:
         return Ok(None);
     }
     let cat = shared.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-    cat.map(|cat| with_temporary(temps, cat, rd, opts, db)).transpose()
+    cat.map(|cat| with_temporary(temps, cat.clone(), &cat, rd, opts, db)).transpose()
 }
 
 /// While a restore is unfinished nothing else runs: the answer then.

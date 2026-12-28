@@ -1,6 +1,6 @@
 # 04 — Concurrency: why nadb does not inherit SQLite's write lock
 
-Status: built in a different form: transactions are optimistic and serializable, checked at COMMIT (doc 10), and since M2.6 locking reads and writes also hold row locks others wait for (`rowlocks.rs`), with deadlock detection. Status of the work: `ROADMAP.md`. It answers The owner's question: can nadb replace SQLite and do away with its single read/write lock and foreign key problems?
+Status: built in a different form: transactions have MySQL's isolation levels, REPEATABLE READ unless one asks for another; SERIALIZABLE is optimistic, checked at COMMIT (doc 10), and since M2.6 locking reads and writes also hold row locks others wait for (`rowlocks.rs`), with deadlock detection. Status of the work: `ROADMAP.md`. It answers The owner's question: can nadb replace SQLite and do away with its single read/write lock and foreign key problems?
 
 ## 1. Two different problems
 
