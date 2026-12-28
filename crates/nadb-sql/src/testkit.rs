@@ -95,6 +95,7 @@ impl Db {
     pub fn ask(&self, sql: &str, s: &Session) -> String {
         let r = match Db::stmt(sql) {
             Stmt::Select(sel) => crate::query::select(&sel, &self.cat_of(s), self, &mut Ctx::new(NOW, 42), s),
+            Stmt::Show(sh) => crate::query::show_stmt(&sh, &self.cat_of(s), s),
             other => panic!("not a query: {:?}", other),
         };
         match r {

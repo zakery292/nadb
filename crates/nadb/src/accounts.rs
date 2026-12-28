@@ -8,6 +8,7 @@ use nadb_sql::access::{global, Denied};
 use nadb_sql::acl::{self, quoted, role_list, Access, Acl, ColumnGrant, Who, PRIVS, SYSTEM_DB};
 
 use crate::auth::{lit, native_hash, Roles, UserStmt, LOCKED};
+use crate::mysql::{parse_json, J};
 
 type R<T> = Result<T, Denied>;
 
@@ -33,6 +34,30 @@ pub const TABLES: [(&str, &str); 6] = [
     // (Last: from here on an account without grants may do nothing.)
     (acl::GRANTS, crate::auth::CREATE_GRANTS),
 ];
+
+/// Accounts, roles and grants as they are, read over `conn` (in its
+/// transaction, if it has one). `missing`: the tables that are not there yet.
+pub fn read(conn: &mut crate::SqlConn, missing: &mut Vec<&'static str>) -> Result<Acl, String> {
+    Acl::build(&mut |table, cols| {
+        let ans = conn.run(SYSTEM_DB, &format!("SELECT {} FROM {}", cols.join(", "), table));
+        let j = parse_json(&ans).ok_or("unreadable answer")?;
+        if j.get("ok") != Some(&J::Bool(true)) {
+            let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("failed");
+            if detail.contains("does not exist") {
+                missing.extend(TABLES.iter().chain(&crate::rowsec::TABLES).map(|t| t.0).filter(|t| *t == table));
+                return Ok(None);
+            }
+            return Err(detail.to_string());
+        }
+        let text = |v: &J| match v {
+            J::Num(n) => n.to_string(),
+            J::Bool(b) => u8::from(*b).to_string(),
+            v => v.str().unwrap_or("").to_string(),
+        };
+        let Some(J::Arr(rows)) = j.get("rows") else { return Ok(Some(Vec::new())) };
+        Ok(Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { Some(c.iter().map(text).collect()) } else { None }).collect()))
+    })
+}
 
 pub struct Plan<'a> {
     pub acl: &'a Acl,
@@ -113,7 +138,7 @@ impl Plan<'_> {
                 // The first account administers the rest: everything, with
                 // the right to grant it.
                 let first = !self.acl.accounts.iter().any(|(w, a)| a.exists && !self.acl.is_role(w));
-                out.push(new_user(&w, &native_hash(password)));
+                out.push(new_user(&w, &native_hash(password))?);
                 if first {
                     out.push(Plan::put_grant(&w, "*", "*", &PRIVS.iter().map(|p| p.to_string()).collect::<Vec<_>>()));
                 }
@@ -146,7 +171,7 @@ impl Plan<'_> {
                 }
                 self.out_of_policies(&roles.iter().filter(|r| !self.exists(r)).cloned().collect::<Vec<_>>(), &mut out);
                 for r in roles.iter().filter(|r| !self.exists(r)) {
-                    out.push(new_user(r, LOCKED));
+                    out.push(new_user(r, LOCKED)?);
                     out.push(option(r, acl::IS_ROLE, "1"));
                 }
             }
@@ -273,7 +298,7 @@ impl Plan<'_> {
         if self.acl.is_role(w) {
             return no(1235, format!("nadb does not run a password for {} yet: it is a role, which cannot log in", at(w)));
         }
-        Ok(format!("UPDATE users SET auth_string = {} WHERE {}", lit(&native_hash(password)), of(w)))
+        Ok(format!("UPDATE users SET auth_string = {}, id = {} WHERE {}", lit(&native_hash(password)), lit(&new_id()?), of(w)))
     }
 
     /// All or nothing, as MySQL. What they were given goes with them, and
@@ -458,8 +483,13 @@ fn in_order(privs: &[String]) -> Vec<&str> {
     PRIVS.iter().copied().filter(|p| privs.iter().any(|x| x == p)).collect()
 }
 
-fn new_user(w: &Who, auth: &str) -> String {
-    format!("INSERT INTO users (user, host, plugin, auth_string) VALUES ({}, {}, 'mysql_native_password', {})", lit(&w.0), lit(&w.1), lit(auth))
+/// `users.id` (auth.rs) of an account made or given a password now.
+fn new_id() -> R<String> {
+    crate::link::random::<16>().map(|b| crate::server::hex(&b)).or_else(|e| no(1105, e.to_string()))
+}
+
+fn new_user(w: &Who, auth: &str) -> R<String> {
+    Ok(format!("INSERT INTO users (user, host, plugin, auth_string, id) VALUES ({}, {}, 'mysql_native_password', {}, {})", lit(&w.0), lit(&w.1), lit(auth), lit(&new_id()?)))
 }
 
 pub fn option(w: &Who, name: &str, value: &str) -> String {

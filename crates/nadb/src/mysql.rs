@@ -12,16 +12,21 @@
 //! markers, and SELECTs with no FROM (they need only the session:
 //! LAST_INSERT_ID(), @@variables, DATABASE()...).
 //!
-//! Not yet: TLS.
+//! TLS (tls.rs) starts in the middle of the handshake, when the client asks
+//! for it, as in MySQL.
 
 use nadb_sql::warn::{Level, Warned, Warning};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::cluster::Member;
 use crate::tokens::Token;
+use crate::link::{Gate, Pass, Timed};
+use crate::tls::{self, Stream};
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -38,6 +43,18 @@ pub enum J {
 }
 
 impl J {
+    /// Back to text, as it was read.
+    pub fn text(&self) -> String {
+        let q = |s: &str| format!("\"{}\"", crate::server::esc(s));
+        match self {
+            J::Null => "null".into(),
+            J::Bool(b) => b.to_string(),
+            J::Num(n) => n.clone(),
+            J::Str(s) => q(s),
+            J::Arr(a) => format!("[{}]", a.iter().map(J::text).collect::<Vec<_>>().join(",")),
+            J::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}:{}", q(k), v.text())).collect::<Vec<_>>().join(",")),
+        }
+    }
     pub fn get(&self, k: &str) -> Option<&J> {
         match self {
             J::Obj(m) => m.iter().find(|(x, _)| x == k).map(|(_, v)| v),
@@ -188,30 +205,51 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
 // ---------- packets ----------
 
 struct Io {
-    r: BufReader<TcpStream>,
-    w: TcpStream,
+    r: BufReader<Stream>,
+    w: Stream,
     seq: u8,
     out: Vec<u8>,
 }
 
+/// One packet, and the number the next one has.
+fn read_packet(r: &mut impl Read, seq: &mut u8, most: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut h = [0u8; 4];
+        r.read_exact(&mut h)?;
+        let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
+        *seq = h[3].wrapping_add(1);
+        let st = body.len();
+        if st + n > most {
+            return Err(std::io::Error::other("packet too large"));
+        }
+        body.resize(st + n, 0);
+        r.read_exact(&mut body[st..])?;
+        if n < 0xff_ffff {
+            return Ok(body);
+        }
+    }
+}
+
 impl Io {
     fn read(&mut self) -> std::io::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        loop {
-            let mut h = [0u8; 4];
-            self.r.read_exact(&mut h)?;
-            let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
-            self.seq = h[3].wrapping_add(1);
-            let st = body.len();
-            body.resize(st + n, 0);
-            self.r.read_exact(&mut body[st..])?;
-            if n < 0xff_ffff {
-                return Ok(body);
-            }
-            if body.len() > 256 << 20 {
-                return Err(std::io::Error::other("packet too large"));
-            }
-        }
+        read_packet(&mut self.r, &mut self.seq, (256 << 20) + 0xff_ffff)
+    }
+
+    /// A packet of somebody who has not logged in: a small one, all of it in
+    /// time, and nothing read beyond it (TLS may start there).
+    fn read_login(&mut self, until: Instant) -> std::io::Result<Vec<u8>> {
+        read_packet(&mut Timed { s: &self.w, until }, &mut self.seq, 128 << 10)
+    }
+
+    /// The client starts TLS now.
+    fn encrypt(&mut self, cfg: &Arc<rustls::ServerConfig>, until: Instant) -> std::io::Result<()> {
+        let Stream::Plain(sock) = &self.w else { return Err(std::io::Error::other("TLS twice")) };
+        let s = tls::accept(cfg, sock.clone(), until)?;
+        s.sock().set_write_timeout(Some(WRITE_TIMEOUT))?;
+        self.r = BufReader::with_capacity(1 << 16, s.clone());
+        self.w = s;
+        Ok(())
     }
 
     /// Queue a packet (sent by `flush`).
@@ -285,6 +323,8 @@ const ST_IN_TRANS: u16 = 0x0001;
 const ST_AUTOCOMMIT: u16 = 0x0002;
 const ST_MORE_RESULTS: u16 = 0x0008;
 
+/// The client wants TLS (offered unless `--tls off`).
+const SSL: u32 = 0x0000_0800;
 const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     | 0x0000_0002 // FOUND_ROWS
     | 0x0000_0004 // LONG_FLAG
@@ -778,9 +818,9 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
 }
 
 /// SLEEP and BENCHMARK on a connection's own thread: until the client is gone.
-fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::funcs::PauseFn> {
+fn patience(s: &Stream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::funcs::PauseFn> {
     use std::time::{Duration, Instant};
-    let s = s.try_clone().ok()?;
+    let s = s.clone();
     let looked = std::sync::Mutex::new(Instant::now());
     Some(std::sync::Arc::new(move |d: Duration| {
         let until = Instant::now().checked_add(d);
@@ -798,7 +838,7 @@ fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::func
             let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
             if looked.elapsed() >= STEP {
                 *looked = Instant::now();
-                if crate::is_gone(&s) {
+                if s.gone() {
                     stop.store(true, Ordering::Relaxed);
                     return Err("Query execution was interrupted".into());
                 }
@@ -1218,21 +1258,39 @@ const MAX_CONNECTIONS: usize = 1000;
 /// (MySQL's net_write_timeout).
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a client has to answer the greeting, TLS included (MySQL's
+/// connect_timeout).
+const LOGIN_TIME: Duration = Duration::from_secs(10);
+
+/// One of the places. A client has one from when its login has arrived;
+/// before that it waits at the gate (link.rs), where those of one address
+/// push each other out, or whoever opens connections and says nothing would
+/// have them all.
 struct Open;
+impl Open {
+    fn take() -> Option<Open> {
+        let had = OPEN.fetch_add(1, Ordering::AcqRel);
+        let open = Open;
+        (had < crate::limits::connections(MAX_CONNECTIONS)).then_some(open)
+    }
+}
 impl Drop for Open {
     fn drop(&mut self) {
         OPEN.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+const FULL: (u16, &str, &str) = (1040, "08004", "Too many connections");
+
 /// ER_CON_COUNT_ERROR, sent in place of the greeting.
-fn refuse(s: &mut TcpStream) {
-    let mut p = vec![0xff, 0x10, 0x04];
-    p.extend_from_slice(b"#08004Too many connections");
+fn refuse(mut s: &TcpStream) {
+    let mut p = vec![0xff];
+    p.extend_from_slice(&FULL.0.to_le_bytes());
+    p.extend_from_slice(format!("#{}{}", FULL.1, FULL.2).as_bytes());
     let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
     f.push(0);
     f.extend_from_slice(&p);
-    let _ = std::io::Write::write_all(s, &f);
+    let _ = s.write_all(&f);
 }
 
 /// Tokens of connections with temporary tables: the node (8 bits), when it
@@ -1253,7 +1311,7 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
     let _ = ended.send((node, first.saturating_sub(1)));
     let _ = TOKENS.set(Tokens { next: std::sync::atomic::AtomicU64::new(first), ended });
     let run = move || {
-        let mut sql = SqlConn { via: Some(me), ..SqlConn::new(members) };
+        let mut sql = SqlConn::of_node(members, me);
         for (from, to) in rx {
             while !sql.line(&format!("TEMPS {} {}", from, to)).contains("\"ok\":true") {
                 sql.reset();
@@ -1269,29 +1327,38 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
 pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     end_temporary(members.clone(), me);
     let most = crate::limits::connections(MAX_CONNECTIONS);
-    for mut s in l.incoming().flatten() {
-        if OPEN.fetch_add(1, Ordering::AcqRel) >= most {
-            OPEN.fetch_sub(1, Ordering::AcqRel);
-            refuse(&mut s);
+    // (As many as there are places: a pool of honest clients that all come at
+    // once must not push itself out.)
+    let gate = Gate::new(crate::limits::unanswered(most));
+    crate::links::sweep(members.clone());
+    for s in l.incoming().flatten() {
+        if OPEN.load(Ordering::Acquire) >= most {
+            refuse(&s);
             continue;
         }
         let members = members.clone();
-        let spare = s.try_clone();
+        let s = Arc::new(s);
+        let spare = s.clone();
+        let pass = gate.enter(&s);
+        let gate = gate.clone();
         let spawned = crate::limits::thread("mysql-conn", crate::STACK, move || {
-                let _open = Open;
                 crate::prio::background();
                 crate::locks::keepalive(&s);
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-                let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: s.try_clone().ok().map(std::sync::Arc::new) };
+                let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: Some(s.clone()) };
                 let key = Some((reach.key, reach.stop.clone()));
                 let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default(), reach);
-                let client = s.try_clone().ok();
+                let s = Stream::Plain(s);
+                let client = Some(s.clone());
                 let mut c = Conn {
-                    io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
-                    sql: SqlConn { via: Some(me), client, key, ..SqlConn::new(members) },
+                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
+                    sql: {
+                        let mut sql = SqlConn::of_node(members, me);
+                        (sql.client, sql.key) = (client, key);
+                        sql
+                    },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
@@ -1321,7 +1388,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     token_tx: None,
                     token: None,
                 };
-                if c.handshake().is_ok() {
+                let place = c.handshake(&gate, pass);
+                if place.is_ok() {
                     let _ = c.serve();
                 }
                 // A client that leaves mid-transaction: roll it back now
@@ -1334,10 +1402,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
-            if let Ok(mut s) = spare {
-                refuse(&mut s);
-            }
-            OPEN.fetch_sub(1, Ordering::AcqRel); // the guard never ran
+            refuse(&spare);
         }
     }
 }
@@ -1679,7 +1744,7 @@ impl Conn {
             if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
                 return Ok(v);
             }
-            let gone = crate::is_gone(self.io.r.get_ref());
+            let gone = self.io.r.get_ref().gone();
             if gone || self.process.stopper().load(Ordering::Relaxed) {
                 self.closing |= gone;
                 return Err((1317, "70100", "Query execution was interrupted".into()));
@@ -1691,7 +1756,15 @@ impl Conn {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        s.tls = self.tls().map(Arc::new);
         s
+    }
+
+    /// What this connection may say of TLS; None: the node has none.
+    fn tls(&self) -> Option<nadb_sql::session::Tls> {
+        let (cert, key) = tls::server()?.files.clone();
+        let (version, cipher) = self.io.w.speaks().map(|(v, c)| (v.to_string(), c)).unwrap_or_default();
+        Some(nadb_sql::session::Tls { required: tls::mode() == tls::Mode::Require, cert, key, version, cipher })
     }
 
     /// What the Peacekeeper needs to know of this connection to run `sql`:
@@ -1702,12 +1775,13 @@ impl Conn {
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
-        if sql.len() > 1 << 20 || !OF.iter().any(|w| has(w)) {
+        let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
+        if sql.len() > 1 << 20 || !(show || OF.iter().any(|w| has(w))) {
             return String::new();
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default())
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
             + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
     }
 
@@ -1777,20 +1851,31 @@ impl Conn {
         self.io.put(&p);
     }
 
-    fn handshake(&mut self) -> std::io::Result<()> {
+    /// The client's login has arrived: a place for it.
+    fn place(&mut self) -> std::io::Result<Open> {
+        if let Some(p) = Open::take() {
+            return Ok(p);
+        }
+        self.err(FULL.0, FULL.1, FULL.2);
+        self.io.flush()?;
+        Err(std::io::Error::other("no place"))
+    }
+
+    fn handshake(&mut self, gate: &Arc<Gate>, pass: Pass) -> std::io::Result<Open> {
         // From the kernel: a guessable scramble would let a recorded login
         // be replayed.
         let salt = crate::auth::salt();
+        let offered = CAPS | if tls::server().is_some() { SSL } else { 0 };
         let mut p = vec![10u8];
         p.extend_from_slice(nadb_sql::query::SERVER_VERSION.as_bytes());
         p.push(0);
         p.extend_from_slice(&self.id.to_le_bytes());
         p.extend_from_slice(&salt[..8]);
         p.push(0);
-        p.extend_from_slice(&(CAPS as u16).to_le_bytes());
+        p.extend_from_slice(&(offered as u16).to_le_bytes());
         p.push(255); // utf8mb4_0900_ai_ci
         p.extend_from_slice(&ST_AUTOCOMMIT.to_le_bytes());
-        p.extend_from_slice(&((CAPS >> 16) as u16).to_le_bytes());
+        p.extend_from_slice(&((offered >> 16) as u16).to_le_bytes());
         p.push(21);
         p.extend_from_slice(&[0; 10]);
         p.extend_from_slice(&salt[8..]);
@@ -1799,17 +1884,29 @@ impl Conn {
         self.io.seq = 0;
         self.io.put(&p);
         self.io.flush()?;
-        let r = self.io.read()?;
-        if r.len() < 32 {
-            return Err(std::io::Error::other("short handshake response"));
-        }
-        let caps = u32::from_le_bytes(r[0..4].try_into().unwrap());
-        self.found_rows = caps & 0x2 != 0;
-        if caps & 0x800 != 0 {
-            self.err(1045, "28000", "nadb does not offer TLS yet: connect without SSL");
+        let until = Instant::now() + LOGIN_TIME;
+        let mut r = self.io.read_login(until)?;
+        let caps = |r: &[u8]| r.get(..4).filter(|_| r.len() >= 32).map(|c| u32::from_le_bytes(c.try_into().unwrap())).ok_or_else(|| std::io::Error::other("short handshake response"));
+        if caps(&r)? & SSL != 0 {
+            let Some(t) = tls::server() else {
+                self.err(1045, "28000", "this node runs with --tls off: connect without SSL");
+                self.io.flush()?;
+                return Err(std::io::Error::other("client wanted TLS"));
+            };
+            self.io.encrypt(&t.others, until)?;
+            self.sql.client = Some(self.io.w.clone());
+            // Now the same again, with the user name.
+            r = self.io.read_login(until)?;
+        } else if tls::mode() == tls::Mode::Require {
+            self.err(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.");
             self.io.flush()?;
-            return Err(std::io::Error::other("client wanted TLS"));
+            return Err(std::io::Error::other("client without TLS"));
         }
+        self.found_rows = caps(&r)? & 0x2 != 0;
+        // (Not at the gate from here on: with no Peacekeeper the accounts
+        // take a while to read, and a whole pool of honest clients waits.)
+        let mut place = self.place()?;
+        drop(pass);
         let login = match parse_login(&r) {
             Ok(l) => l,
             Err(e) => {
@@ -1846,7 +1943,11 @@ impl Conn {
                 sw.push(0);
                 self.io.put(&sw);
                 self.io.flush()?;
-                response = self.io.read()?;
+                drop(place);
+                let pass = gate.enter(self.io.w.tcp());
+                response = self.io.read_login(Instant::now() + LOGIN_TIME)?;
+                place = self.place()?;
+                drop(pass);
             }
             if let Some((u, h, _)) = found.as_ref().filter(|a| a.2 == crate::auth::LOCKED) {
                 self.err(3118, "HY000", &format!("Access denied for user '{}'@'{}'. Account is locked.", u, h));
@@ -1867,13 +1968,19 @@ impl Conn {
                 self.io.flush()?;
                 return Err(std::io::Error::other("no right on the database"));
             }
+        } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
+            self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
+            self.io.flush()?;
+            return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
         }
+        self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
         self.process.sleeps(&self.db);
         self.ok(0, 0, false, "");
-        self.io.flush()
+        self.io.flush()?;
+        Ok(place)
     }
 
     /// The accounts, or None when there are none (the port is then open).
@@ -1886,7 +1993,7 @@ impl Conn {
         // every later look fail, and COMMIT never said so (review of d7be548).
         let tx = self.sql.tx.take();
         let ans = loop {
-            let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+            let ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
             let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
             let transient = matches!(err.as_deref(), Some("connection_lost" | "no_peacekeeper" | "not_leader" | "retry" | "busy" | "timeout"));
             if !transient || std::time::Instant::now() >= until {
@@ -2030,26 +2137,7 @@ impl Conn {
     /// Accounts, roles and grants as they are (in the open transaction, if
     /// there is one). `missing`: the tables that are not there yet.
     fn read_accounts(&mut self, missing: &mut Vec<&'static str>) -> Result<nadb_sql::acl::Acl, String> {
-        let conn = &mut self.sql;
-        nadb_sql::acl::Acl::build(&mut |table, cols| {
-            let ans = conn.run(crate::auth::SYSTEM_DB, &format!("SELECT {} FROM {}", cols.join(", "), table));
-            let j = parse_json(&ans).ok_or("unreadable answer")?;
-            if j.get("ok") != Some(&J::Bool(true)) {
-                let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("failed");
-                if detail.contains("does not exist") {
-                    missing.extend(crate::accounts::TABLES.iter().chain(&crate::rowsec::TABLES).map(|t| t.0).filter(|t| *t == table));
-                    return Ok(None);
-                }
-                return Err(detail.to_string());
-            }
-            let text = |v: &J| match v {
-                J::Num(n) => n.to_string(),
-                J::Bool(b) => u8::from(*b).to_string(),
-                v => v.str().unwrap_or("").to_string(),
-            };
-            let Some(J::Arr(rows)) = j.get("rows") else { return Ok(Some(Vec::new())) };
-            Ok(Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { Some(c.iter().map(text).collect()) } else { None }).collect()))
-        })
+        crate::accounts::read(&mut self.sql, missing)
     }
 
     /// Statements about accounts, roles and grants (auth.rs reads them,
@@ -2251,6 +2339,12 @@ impl Conn {
             match res {
                 Ok(r) => return r,
                 Err((kind, d)) if matches!(kind.as_str(), "conflict" | "transaction_lost" | "retry" | "busy") => last = d,
+                Err((_, d)) if crate::auth::no_id(&d) && last != d => {
+                    // A users table from before `id`: it gets it first. (The
+                    // answer does not matter: another node may have been first.)
+                    let _ = run(&mut self.sql, crate::auth::ADD_ID);
+                    last = d;
+                }
                 Err((_, d)) => return Err((1105, d)),
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

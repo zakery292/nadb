@@ -13,7 +13,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Area | State |
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
-| TLS | not offered; a client that insists is refused with an error |
+| TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
 | COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters are bound into the text as literals, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
@@ -191,7 +191,8 @@ part is stored and shown but not matched against the client address yet
 
 | Limit | Value | Over it |
 |---|---|---|
-| MySQL connections per node | 1000 (MySQL's max_connections) | 1040 Too many connections |
+| MySQL connections per node | 1000 (MySQL's max_connections), counted from when a client has sent its login | 1040 Too many connections |
+| Connections that have not sent a login (the greeting unanswered, TLS not finished) | 1000 more per node (fewer when files or address space are short), 10 s each | the oldest of the address that has most of them is closed |
 | Client-port connections per node | 4000 (each MySQL connection also holds one) | `busy` |
 | Prepared statements per connection | 1024 (max_prepared_stmt_count) | 1461 |
 | Prepared statement text per connection | 64 MiB | 1153 |
@@ -439,7 +440,8 @@ not exist for `nadb sql` and the HTTP API.
 
 `KILL [CONNECTION | QUERY] id` is for the connections of the node that is
 asked, by the id they have there. An account may end its own; the others
-(1095) take the right to manage accounts, as SHOW PROCESSLIST.
+(1095) take the right to manage accounts, as SHOW PROCESSLIST. (As in MySQL,
+an id that is not there is 1094, so an account can find out which are.)
 
 - The statement ends with 1317 within a fraction of a second (`GET_LOCK`: a
   second), also one that waits for a row. Its transaction stays open after
@@ -476,7 +478,9 @@ no date; a `DECIMAL` that is cut to its type's largest; the statement as MySQL
 rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
 DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
 or leaves rows out may work a value out more or fewer times than MySQL, and
-warns as often. `max_error_count` over 1024 is refused.
+warns as often. `max_error_count` over 1024 is refused. For accounts that do
+not manage accounts, a warning about a value read through a view does not show
+that value (doc 06 §3.5).
 
 ## ANALYZE, OPTIMIZE, CHECK, REPAIR TABLE
 
@@ -485,7 +489,8 @@ entries up in each index and counts the entries, whatever words follow it
 (`QUICK`, `FAST`: 120,000 rows with an index in 0.3 s); it reads one node's
 copy, the Peacekeeper's. nadb keeps no statistics, so `ANALYZE` has nothing to
 do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235),
-and `CHECKSUM TABLE`.
+and `CHECKSUM TABLE`. As in MySQL `CHECK` takes `SELECT` on the table, and the
+others `SELECT` and `INSERT`; a grant on one column is enough.
 
 ## Settings of a connection
 
@@ -669,9 +674,12 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
   `'alice'` too.)
 - Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
-  stands for `CREATE VIEW`. The internal client port and the HTTP API take no
-  login at all.
-- No TLS.
+  stands for `CREATE VIEW`. The internal client port takes the cluster key
+  instead of a login; the HTTP API takes these accounts (doc 06 §6).
+- `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,
+  `@@require_secure_transport` and the like say what the node has, and `SHOW
+  STATUS LIKE 'Ssl_cipher'` what the connection has (`SHOW STATUS` holds
+  `Ssl_cipher` and `Ssl_version`, nothing else).
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;

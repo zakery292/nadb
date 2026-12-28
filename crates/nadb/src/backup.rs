@@ -21,7 +21,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,6 +31,7 @@ use nadb_sql::load::{mark_key, Load, Step};
 
 use crate::cluster::Member;
 use crate::codec::{fnv64, read_frame_max, Dec, Enc};
+use crate::link::{connect, Role, Stream};
 use crate::{die, field};
 
 const MAGIC: &str = "NADB BACKUP ";
@@ -352,13 +352,12 @@ fn open(path: &str) -> io::Result<(BufReader<File>, u64)> {
 /// The state of the node at `addr`, page by page, at an index from `want`
 /// up. `head` gets the index and term it is of, before any page.
 fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()>, mut page: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-    let sa = addr.to_socket_addrs()?.next().ok_or_else(|| bad("no address"))?;
     let until = Instant::now() + Duration::from_secs(20);
     let mut pause = Duration::from_millis(50);
     // It may be a little behind, or busy sending to others.
     let mut r = loop {
-        let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
-        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let mut s = connect(addr, Role::Client, Duration::from_secs(3))?;
+        s.sock().set_read_timeout(Some(Duration::from_secs(60)))?;
         s.write_all(b"BACKUP\n")?;
         let mut r = BufReader::with_capacity(1 << 20, s);
         let h = read_frame_max(&mut r, crate::snapshot::MAX_FRAME)?;
@@ -595,7 +594,7 @@ const PATIENCE: Duration = Duration::from_secs(120);
 struct Loader<'a> {
     members: &'a [Member],
     id: String,
-    conn: Option<(TcpStream, BufReader<TcpStream>)>,
+    conn: Option<(Stream, BufReader<Stream>)>,
     owed: VecDeque<Vec<u8>>,
     /// The last log entry it wrote.
     index: u64,
@@ -622,10 +621,9 @@ impl Loader<'_> {
 
     fn connect(&mut self) -> Option<()> {
         let l = crate::find_leader(self.members)?;
-        let s = TcpStream::connect(l.client_addr()).ok()?;
-        s.set_nodelay(true).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(130))).ok()?;
-        let mut w = s.try_clone().ok()?;
+        let s = connect(&l.client_addr(), Role::Client, Duration::from_secs(3)).ok()?;
+        s.sock().set_read_timeout(Some(Duration::from_secs(130))).ok()?;
+        let mut w = s.clone();
         for f in &self.owed {
             w.write_all(f).ok()?;
         }

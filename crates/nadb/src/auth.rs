@@ -7,7 +7,16 @@
 //! is open, as before (the bootstrap: create the first account, then every
 //! connection must log in).
 
-pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user, host))";
+pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT '', PRIMARY KEY (user, host))";
+/// `id`: random, new with each CREATE USER and each new password, so that an
+/// account made again, or a password set back, is not what it was (login.rs).
+/// Tables from before it get it with the next of these; the other accounts
+/// keep ''.
+pub const ADD_ID: &str = "ALTER TABLE users ADD COLUMN id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT ''";
+/// Is this the error of a users table from before `id`?
+pub fn no_id(e: &str) -> bool {
+    e.to_lowercase().contains("unknown column id")
+}
 
 /// Grants: one row per account and level; db and tbl are '*' for "every".
 /// Privileges are kept as a comma list of PRIVS names.
@@ -109,8 +118,7 @@ pub fn verify(scramble: &[u8], response: &[u8], stored: &str) -> bool {
     sha1(&h1).iter().zip(h2.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-/// The client's side, for tests.
-#[cfg(test)]
+/// The client's side (`nadb check`, and tests).
 pub fn scramble_response(scramble: &[u8], password: &str) -> Vec<u8> {
     let h1 = sha1(password.as_bytes());
     let h2 = sha1(&h1);

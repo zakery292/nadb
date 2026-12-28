@@ -124,7 +124,7 @@ export function mountImports(root, cluster) {
       if (p) {
         const pct = Math.max(0, Math.min(100, p.pct || 0));
         body.push(el('div', { class: 'bar', attrs: { role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct.toFixed(1), 'aria-label': 'Share of the dump read' } },
-          el('span', { attrs: { style: `width:${pct}%` } })));
+          el('span', { ref: (e) => { e.style.width = `${pct}%`; } })));
         body.push(el('p', { class: 'small' },
           `${pct.toFixed(1)} % of the dump read \u00b7 ${num(p.rows_confirmed)} rows confirmed written \u00b7 ${fmtRate(p.rows_per_s)} rows/s over the last 5 s \u00b7 ${num(p.statements)} statements sent \u00b7 last update ${when(utc(p.at))}`));
         body.push(rateSpark(i.progress));

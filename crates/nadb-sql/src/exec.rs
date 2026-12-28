@@ -177,6 +177,8 @@ pub struct Session {
     pub no_notes: bool,
     /// SET max_error_count.
     pub errors_kept: Option<u64>,
+    /// TLS of this connection and its node (@@have_ssl, Ssl_cipher).
+    pub tls: Option<std::sync::Arc<crate::session::Tls>>,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {

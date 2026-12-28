@@ -227,19 +227,26 @@ struct Client {
 static STOP: AtomicBool = AtomicBool::new(false);
 
 impl Client {
-    fn connect(port: u16) -> std::io::Result<Client> {
+    /// As root, with `password` (None: there are no accounts yet).
+    fn connect(port: u16, password: Option<&str>) -> std::io::Result<Client> {
         let io = TcpStream::connect(("127.0.0.1", port))?;
         io.set_nodelay(true)?;
         io.set_read_timeout(Some(Duration::from_millis(200)))?;
         let mut c = Client { io, db: String::new() };
-        c.read(Duration::from_secs(10))?; // its greeting
+        // Its greeting: version and a 0, id (4), salt (8), 19 bytes, salt (12).
+        let hello = c.read(Duration::from_secs(10))?;
+        let salt = hello.iter().position(|b| *b == 0).and_then(|i| Some([hello.get(i + 5..i + 13)?, hello.get(i + 32..i + 44)?].concat()));
+        let salt = salt.ok_or_else(|| std::io::Error::other("not a nadb"))?;
         // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
         let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
         let mut p = flags.to_le_bytes().to_vec();
         p.extend_from_slice(&(64u32 << 20).to_le_bytes());
         p.push(255);
         p.extend_from_slice(&[0; 23]);
-        p.extend_from_slice(b"root\0\0");
+        p.extend_from_slice(b"root\0");
+        let answer = password.map_or(Vec::new(), |w| crate::auth::scramble_response(&salt, w));
+        p.push(answer.len() as u8);
+        p.extend_from_slice(&answer);
         c.write(1, &p)?;
         match c.read(Duration::from_secs(10))?.first() {
             Some(0) => Ok(c),
@@ -334,11 +341,13 @@ impl Client {
     }
 }
 
-/// A nadb of our own, for as long as this lives.
+/// A nadb of our own, for as long as this lives. Others on this machine can
+/// reach its ports too, so it has a key and an account that only we know.
 struct Scratch {
     child: std::process::Child,
     dir: PathBuf,
     port: u16,
+    password: String,
 }
 
 impl Scratch {
@@ -350,12 +359,20 @@ impl Scratch {
         let ports: Vec<u16> = free.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.port()).collect();
         drop(free);
         let [peer, client, port] = ports[..] else { return Err("no free port on 127.0.0.1".into()) };
+        let key = dir.join("key");
+        crate::link::new_key(&key.to_string_lossy()).map_err(|e| format!("{}: {}", key.display(), e))?;
+        let password = crate::link::random::<16>().map(|b| crate::server::hex(&b)).map_err(|e| e.to_string())?;
         let log = std::fs::File::create(dir.join("log")).map_err(|e| e.to_string())?;
         let child = std::env::current_exe()
             .and_then(|exe| {
                 std::process::Command::new(exe)
                     .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", peer, client), "--mysql", &format!("127.0.0.1:{}", port), "--dir"])
                     .arg(dir.join("data"))
+                    .arg("--key-file")
+                    .arg(&key)
+                    // (Of the person's own cluster.)
+                    .env_remove("NADB_KEY_FILE")
+                    .env_remove("NADB_TLS")
                     .stdin(std::process::Stdio::null())
                     .stdout(log.try_clone()?)
                     .stderr(log)
@@ -365,10 +382,10 @@ impl Scratch {
                 let _ = std::fs::remove_dir_all(&dir);
                 format!("cannot start a nadb to check with: {}", e)
             })?;
-        let mut s = Scratch { child, dir, port };
+        let mut s = Scratch { child, dir, port, password };
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(Ok(Answer::Fine)) = Client::connect(port).map(|mut c| c.ask(3, b"CREATE TABLE IF NOT EXISTS nadb_check.ready (id INT PRIMARY KEY)", Duration::from_secs(5))) {
+            if s.make_account() {
                 return Ok(s);
             }
             if Instant::now() > until || STOP.load(Ordering::Relaxed) || !matches!(s.child.try_wait(), Ok(None)) {
@@ -377,6 +394,16 @@ impl Scratch {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+impl Scratch {
+    /// The first account ends that everybody on this machine may log in.
+    fn make_account(&self) -> bool {
+        let first = format!("CREATE USER IF NOT EXISTS root IDENTIFIED BY '{}'", self.password);
+        let _ = Client::connect(self.port, None).map(|mut c| c.ask(3, first.as_bytes(), Duration::from_secs(5)));
+        let mine = Client::connect(self.port, Some(&self.password)).map(|mut c| c.ask(3, b"CREATE TABLE IF NOT EXISTS nadb_check.ready (id INT PRIMARY KEY)", Duration::from_secs(5)));
+        matches!(mine, Ok(Ok(Answer::Fine)))
     }
 }
 
@@ -527,6 +554,33 @@ fn sets_off(sql: &[u8], s: &Shape, db: &str) -> Vec<(&'static str, String)> {
         // (Not read: by its first words.)
         _ => ["INSERT", "UPDATE", "DELETE"].into_iter().filter(|v| *v == s.verb).map(|v| (v, s.full(db))).collect(),
     }
+}
+
+/// The statement with the definer it names (`DEFINER=a@b`) blanked, so that
+/// it is ours: the accounts of the other server are not here.
+fn own_definer(sql: &[u8], toks: &[Token]) -> Option<Vec<u8>> {
+    if !matches!(word(toks.first()).as_str(), "CREATE" | "ALTER") {
+        return None;
+    }
+    // (Before what it makes: later on it may be a column.)
+    let kind = |i: &usize| matches!(word(toks.get(*i)).as_str(), "VIEW" | "TABLE" | "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT");
+    let d = (1..toks.len()).take_while(|i| !kind(i)).find(|&i| word(toks.get(i)) == "DEFINER" && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Sym("="))))?;
+    // (@localhost comes as one word.)
+    let last = match &toks.get(d + 3)?.tok {
+        Tok::Word(w) if w == "@" => d + 4,
+        Tok::Word(w) if w.starts_with('@') => d + 3,
+        _ => d + 2,
+    };
+    let mut end = toks.get(last)?.end;
+    // CURRENT_USER()
+    if let [Tok::Sym("("), Tok::Sym(")")] = [&toks.get(d + 3)?.tok, &toks.get(d + 4)?.tok] {
+        end = toks[d + 4].end;
+    }
+    let mut out = sql.to_vec();
+    // (The places are those in the text as it was read: not of broken UTF-8.)
+    std::str::from_utf8(sql.get(..end)?).ok()?;
+    out[toks[d].start..end].fill(b' ');
+    Some(out)
 }
 
 impl Shape {
@@ -707,7 +761,7 @@ const OF_A_SHAPE: usize = 20;
 
 impl Check {
     fn open(&self, db: &str) -> Result<Client, String> {
-        let mut c = Client::connect(self.node.port).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
+        let mut c = Client::connect(self.node.port, Some(&self.node.password)).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
         c.db = db.to_lowercase();
         c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
         Ok(c)
@@ -725,10 +779,11 @@ impl Check {
         self.begins |= matches!(s.verb.as_str(), "BEGIN" | "START");
         let find = |verdict, why: &str, instead: &str| Some(Finding { file, line: p.line, verdict, what: s.told(&p.text), why: why.into(), instead: instead.into(), times: 1 });
         // Accounts would close our own node to us.
-        if matches!(s.verb.as_str(), "GRANT" | "REVOKE" | "CREATE USER" | "ALTER USER" | "DROP USER" | "CREATE ROLE" | "DROP ROLE") || s.verb == "SET" && word(toks.get(1)) == "PASSWORD" {
+        if matches!(s.verb.as_str(), "GRANT" | "REVOKE" | "CREATE USER" | "ALTER USER" | "DROP USER" | "RENAME USER" | "CREATE ROLE" | "DROP ROLE") || s.verb == "SET" && word(toks.get(1)) == "PASSWORD" {
             return find(Verdict::Unknown, "Accounts and rights are not tried here.", "Make the accounts on nadb by hand.");
         }
-        let ans = conn.ask(if p.marks { 0x16 } else { 3 }, &p.text, WAIT).unwrap_or_else(|e| {
+        let ours = own_definer(&p.text, &toks);
+        let ans = conn.ask(if p.marks { 0x16 } else { 3 }, ours.as_ref().unwrap_or(&p.text), WAIT).unwrap_or_else(|e| {
             Answer::Lost(match e.kind() {
                 std::io::ErrorKind::TimedOut => format!("no answer in {} s", WAIT.as_secs()),
                 _ => format!("the connection was lost ({})", e),
@@ -1181,6 +1236,17 @@ mod tests {
     fn split(sql: &str) -> Vec<(usize, String)> {
         let mut s = Splitter::new(sql.as_bytes());
         std::iter::from_fn(|| s.next().unwrap()).map(|p| (p.line, String::from_utf8(p.text).unwrap())).collect()
+    }
+
+    #[test]
+    fn a_definer_from_elsewhere_is_left_out() {
+        let own = |sql: &str| own_definer(sql.as_bytes(), &words(sql.as_bytes())).map(|t| String::from_utf8(t).unwrap().split_whitespace().collect::<Vec<_>>().join(" "));
+        assert_eq!(own("/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=`a`@`%` SQL SECURITY DEFINER */ /*!50001 VIEW `v` AS select 1 */").unwrap(), "/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 SQL SECURITY DEFINER */ /*!50001 VIEW `v` AS select 1 */");
+        assert_eq!(own("CREATE DEFINER = 'a'@localhost VIEW v AS SELECT 1").unwrap(), "CREATE VIEW v AS SELECT 1");
+        assert_eq!(own("CREATE DEFINER=a VIEW v AS SELECT 1").unwrap(), "CREATE VIEW v AS SELECT 1");
+        assert_eq!(own("CREATE DEFINER=CURRENT_USER() VIEW v AS SELECT 1").unwrap(), "CREATE VIEW v AS SELECT 1");
+        assert_eq!(own("CREATE VIEW v AS SELECT definer = a FROM t"), None);
+        assert_eq!(own("INSERT INTO t VALUES ('DEFINER=a')"), None);
     }
 
     #[test]

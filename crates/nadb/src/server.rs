@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
+use crate::tls::Stream;
 use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
@@ -43,7 +44,8 @@ pub(crate) enum Ev {
     Peer { from: NodeId, msg: Message, at: Instant },
     /// A peer's message waits, and the loop slept.
     Wake,
-    Client { line: String, reply: crate::answer::Reply },
+    /// `who`: an account, whose rights count (the HTTP API).
+    Client { line: String, reply: crate::answer::Reply, who: Option<nadb_sql::acl::Who> },
     Flushed { seq: u64 },
     Store(Done),
     /// Parsed on the connection's thread, so a multi-MB statement does not stall the loop.
@@ -110,6 +112,13 @@ pub struct ServeOpts {
     pub id: NodeId,
     pub dir: PathBuf,
     pub cluster: Vec<Member>,
+    /// Without a key: let other machines in all the same (`--insecure-lan`).
+    pub insecure_lan: bool,
+    /// The certificate and key files MySQL clients and browsers are shown
+    /// (`--tls-cert`, `--tls-key`); None: one the node makes for itself.
+    pub tls_files: Option<(String, String)>,
+    /// Pages from other places that may use the HTTP API (`--http-origin`).
+    pub http_origin: Vec<String>,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
     pub election_ms: u64,
     /// When an SQL write is confirmed.
@@ -137,10 +146,32 @@ pub fn serve(opts: ServeOpts) -> ! {
         eprintln!("nadb: node {} is not in --cluster", opts.id);
         std::process::exit(2)
     });
+    crate::link::set_node(opts.id, opts.insecure_lan);
+    let ip = crate::link::bind_ip(&me.host, me.client_port).unwrap_or_else(|e| die(&e));
+    for (what, addr) in [("--http", &opts.http), ("--mysql", &opts.mysql)] {
+        if let Some(a) = addr.as_deref().filter(|a| crate::link::keys().is_empty() && !opts.insecure_lan && !crate::link::is_loopback(a)) {
+            die(&format!("{} {} can be reached from other machines: that takes a cluster key (--key-file FILE), or --insecure-lan if you trust everybody on that network", what, a));
+        }
+    }
+    match (crate::link::keys().len(), opts.insecure_lan) {
+        (0, true) => eprintln!("nadb: WARNING --insecure-lan without --key-file: ANYBODY who can reach this machine can read and change ALL data, without a password"),
+        (0, false) => eprintln!("nadb: no cluster key: listening on this machine only"),
+        (n, open) => eprintln!("nadb: cluster key in use{}{}", if n > 1 { " (and a second one accepted)" } else { "" }, if open { "; --insecure-lan: until there is an account, anybody on the network can use the MySQL port and the console" } else { "" }),
+    }
     let members: Vec<(NodeId, NodeKind)> = opts.cluster.iter().map(|m| (m.id, m.kind)).collect();
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    if crate::tls::mode() == crate::tls::Mode::Off {
+        eprintln!("nadb: --tls off: everything is sent in the clear");
+    } else {
+        let named = |a: &Option<String>| a.as_deref().and_then(|a| a.rsplit_once(':')).map(|(h, _)| h.trim_matches(['[', ']']).to_string()).filter(|h| h.parse::<std::net::IpAddr>().map_or(true, |ip| !ip.is_unspecified()));
+        let mut names = vec![me.host.clone()];
+        names.extend([named(&opts.http), named(&opts.mysql)].into_iter().flatten());
+        names.extend(opts.http_origin.iter().filter_map(|o| Some(o.split_once("://")?.1.split(':').next()?.to_string())));
+        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
+        eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
+    }
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
@@ -196,22 +227,23 @@ pub fn serve(opts: ServeOpts) -> ! {
     let shared_catalog: SharedCatalog = std::sync::Arc::new(std::sync::Mutex::new((0, None)));
     {
         let (wake, ev_tx) = (ev_tx.clone(), peer_tx.clone());
-        let l = TcpListener::bind(("0.0.0.0", me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
+        let l = TcpListener::bind((ip, me.peer_port)).unwrap_or_else(|e| die(&format!("bind peer port {}: {}", me.peer_port, e)));
         let ids: Vec<NodeId> = members.iter().map(|m| m.0).collect();
         thread::Builder::new().name("peer-listen".into()).stack_size(SMALL_STACK).spawn({ let keep = keep.clone(); move || peer_listener(l, ev_tx, wake, ids, keep) }).unwrap();
     }
     {
         let ev_tx = ev_tx.clone();
-        let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
+        let l = TcpListener::bind((ip, me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
         let (shared, me_id, keep) = (shared_catalog.clone(), me.id, keep.clone());
         thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared, me_id, keep)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
-        eprintln!("nadb: HTTP API on http://{}/api/status{}", addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
+        eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
+        let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone(), addr.clone()));
         let ui = opts.ui.clone();
-        thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui)).unwrap();
+        thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui, door)).unwrap();
     }
     if let Some(addr) = &opts.mysql {
         let l = TcpListener::bind(addr).unwrap_or_else(|e| die(&format!("binding the MySQL port {}: {}", addr, e)));
@@ -380,6 +412,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         what = "idle";
         keep.loop_ms.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
         keep.leader_term.store(if node.role() == Role::Leader { node.term() } else { 0 }, Ordering::Relaxed);
+        crate::links::leads(node.leader_hint());
         // Entries left to apply: look for events, but do not sleep.
         let wait = if apply_q.is_empty() { next_tick.saturating_sub(now()) } else { 0 };
         let paused = matches!(install, Some(Install::Draining { .. } | Install::Committing));
@@ -577,7 +610,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 }
             }
-            Some(Ev::Client { line, reply }) => {
+            Some(Ev::Client { line, reply, who }) => {
                 match parse_command(&line) {
                     Cmd::Write { op, level } => {
                         let payload = kv::encode(&op);
@@ -670,6 +703,33 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => "{\"ok\":false,\"error\":\"catalog unreadable\"}".into(),
                         });
                     }
+                    // For an account: on a thread, as its policies may pass
+                    // over many rows.
+                    cmd @ (Cmd::Rows { .. } | Cmd::Count(_)) if who.is_some() => {
+                        let rd = StoreReader { store: &store, at: store.applied() };
+                        if catalog.is_none() {
+                            catalog = Catalog::load(&rd).ok();
+                        }
+                        let at = rd.at;
+                        match (&catalog, store.view(at)) {
+                            _ if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
+                                let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
+                            }
+                            (Some(c), Ok(view)) => {
+                                let (cat, who, slot) = (c.clone(), who.unwrap(), Slot::take(&counting));
+                                on_thread("rows", reply, move |reply| {
+                                    crate::prio::background();
+                                    let _ = reply.send(slot.answer(|| read_as(&who, &cat, &ViewReader(view), at, cmd)));
+                                });
+                            }
+                            (None, _) => {
+                                let _ = reply.send("{\"ok\":false,\"error\":\"catalog unreadable\"}".into());
+                            }
+                            (_, Err(t)) => {
+                                let _ = reply.send(too_old(t.horizon));
+                            }
+                        }
+                    }
                     Cmd::Rows { table, limit, after } => {
                         let rd = StoreReader { store: &store, at: store.applied() };
                         if catalog.is_none() {
@@ -678,7 +738,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let _ = reply.send(match catalog.as_ref().and_then(|c| c.get(&table)) {
                             // (HS256's secret signs tokens; nobody has logged in here.)
                             Some(t) if t.name == format!("{}.{}", nadb_sql::acl::SYSTEM_DB, nadb_sql::acl::TOKEN_MAPPINGS) => format!("{{\"ok\":false,\"error\":\"denied\",\"table\":\"{}\"}}", esc(&table)),
-                            Some(t) => rows_json(t, &rd, limit, after),
+                            Some(t) => rows_json(t, &(0..t.shown().len()).collect::<Vec<_>>(), &rd, rd.at, limit, after),
                             None => format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&table)),
                         });
                     }
@@ -2002,18 +2062,19 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
         }
     };
     loop {
-        let stream = addr
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut a| a.next())
-            .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(300)).ok());
-        let Some(stream) = stream else {
-            while rx.try_recv().is_ok() {} // drop what queued while the peer was away
-            thread::sleep(Duration::from_millis(100));
-            continue;
+        let stream = match crate::link::connect(&addr, crate::link::Role::Peer, Duration::from_millis(300)) {
+            Ok(s) => s,
+            Err(e) => {
+                let wrong = e.kind() == std::io::ErrorKind::PermissionDenied;
+                if wrong || e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    crate::link::say(&addr, &format!("cannot talk to the node at {}: {}", addr_label(&addr), e));
+                }
+                while rx.try_recv().is_ok() {} // drop what queued while the peer was away
+                thread::sleep(Duration::from_millis(if wrong { 1000 } else { 100 }));
+                continue;
+            }
         };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
         if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
             continue;
@@ -2195,64 +2256,71 @@ fn addr_label(a: &str) -> &str {
 }
 
 fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+    let gate = crate::link::Gate::new(crate::limits::unproven());
     for stream in l.incoming().flatten() {
-        let ev = ev.clone();
-        let ids = ids.clone();
-        let (keep, wake) = (keep.clone(), wake.clone());
-        let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
-            let _ = stream.set_nodelay(true);
-            let mut r = BufReader::with_capacity(256 * 1024, stream);
-            let Ok(hello) = read_frame(&mut r) else { return };
-            if hello.len() != 4 {
-                return;
-            }
-            let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
-            if !ids.contains(&from) {
-                return;
-            }
-            loop {
-                let frame = match read_frame(&mut r) {
-                    Ok(f) => f,
-                    // Said, not a silent reconnect: a frame this node will not
-                    // read leaves it behind for as long as it is resent.
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
+        let (ev, wake, ids, keep) = (ev.clone(), wake.clone(), ids.clone(), keep.clone());
+        crate::link::admit(&gate, stream, crate::link::Role::Peer, move |stream, proven| peer(stream, proven, ev, wake, ids, keep));
+    }
+}
+
+/// One connection to the peer port, on a thread of its own.
+fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+    let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
+        let _ = stream.sock().set_nodelay(true);
+        if crate::link::wants_handshake(&stream) {
+            return;
+        }
+        let mut r = BufReader::with_capacity(256 * 1024, stream);
+        let Ok(hello) = read_frame(&mut r) else { return };
+        if hello.len() != 4 {
+            return;
+        }
+        let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
+        if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
+            return;
+        }
+        loop {
+            let frame = match read_frame(&mut r) {
+                Ok(f) => f,
+                // Said, not a silent reconnect: a frame this node will not
+                // read leaves it behind for as long as it is resent.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
+                    return;
+                }
+                Err(_) => return,
+            };
+            match decode_message(&frame) {
+                Ok(msg) => {
+                    // A higher term ends this node's heartbeat repeats at
+                    // once, before the loop has read the message.
+                    let real = match &msg {
+                        Message::PreVote { .. } => 0, // proposes a term, changes none
+                        Message::PreVoteResp { current, .. } => *current,
+                        m => m.term(),
+                    };
+                    keep.heard_term.fetch_max(real, Ordering::Relaxed);
+                    if let Some(at) = keep.heard.get(&from) {
+                        at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
                         return;
                     }
-                    Err(_) => return,
-                };
-                match decode_message(&frame) {
-                    Ok(msg) => {
-                        // A higher term ends this node's heartbeat repeats at
-                        // once, before the loop has read the message.
-                        let real = match &msg {
-                            Message::PreVote { .. } => 0, // proposes a term, changes none
-                            Message::PreVoteResp { current, .. } => *current,
-                            m => m.term(),
-                        };
-                        keep.heard_term.fetch_max(real, Ordering::Relaxed);
-                        if let Some(at) = keep.heard.get(&from) {
-                            at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        }
-                        if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
-                            return;
-                        }
-                        if keep.asleep.swap(false, Ordering::SeqCst) {
-                            let _ = wake.try_send(Ev::Wake);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("nadb: dropping connection from node {}: {}", from, e);
-                        return;
+                    if keep.asleep.swap(false, Ordering::SeqCst) {
+                        let _ = wake.try_send(Ev::Wake);
                     }
                 }
+                Err(e) => {
+                    eprintln!("nadb: dropping connection from node {}: {}", from, e);
+                    return;
+                }
             }
-        });
-        if let Err(e) = started {
-            // The peer connects again; this thread must outlive the shortage.
-            no_thread("peer", &e);
-            thread::sleep(Duration::from_millis(50));
         }
+    });
+    if let Err(e) = started {
+        // The peer connects again; this thread must outlive the shortage.
+        no_thread("peer", &e);
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -2388,282 +2456,291 @@ impl Drop for ClientSlot {
 
 fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>) {
     let locks = Arc::new(crate::locks::Locks::default());
-    for mut stream in l.incoming().flatten() {
-        if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
-            CLIENTS.fetch_sub(1, Ordering::AcqRel);
-            let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
-            continue;
-        }
-        let ev = ev.clone();
-        let shared = shared.clone();
-        let (keep, locks) = (keep.clone(), locks.clone());
-        crate::locks::keepalive(&stream);
-        let slot = ClientSlot;
-        let spare = stream.try_clone();
-        let started = crate::limits::thread("client", crate::STACK, move || {
-            let _slot = slot;
-            crate::prio::background();
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
-            let Ok(write_half) = stream.try_clone() else { return };
-            let route = Arc::new(std::sync::atomic::AtomicU8::new(0));
-            let mut w = BufWriter::new(Routed(write_half, route.clone()));
-            let mut r = BufReader::with_capacity(1 << 20, stream);
-            let mut line = String::new();
-            // Requests are pipelined: this thread reads (and prepares) the next
-            // request while a writer thread waits for earlier answers and
-            // writes them back in request order. At most 16 outstanding.
-            let mut writer: Option<(mpsc::SyncSender<Waited>, thread::JoinHandle<()>)> = None;
-            // Answers owed on this connection. A non-SQL request (COUNT,
-            // STATUS, GET, ...) waits until it is zero, so it sees every
-            // statement sent before it on the connection.
-            let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let conn = CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _locks = EndLocks(&locks, conn);
-            let mut had_tx = EndTx(&ev, conn, false);
-            // The term its named locks were given in (0: it holds none).
-            let mut since = 0;
-            // Its statements that may still run.
-            let stops = Stops::default();
-            let mut known: Option<Known> = None;
-            'conn: loop {
-                line.clear();
-                match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                let l = line.trim_end().to_string();
-                if l.trim().is_empty() {
-                    continue;
-                }
-                if l == "SNAPSHOT" && writer.is_none() {
-                    // Stream our state as frames until the loop closes the channel.
-                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
-                    if ev.send(Ev::SnapshotReq { tx }).is_err() {
-                        return;
-                    }
-                    let _ = stream_frames(&mut w, rx);
-                    return;
-                }
-                if l == "BACKUP" && writer.is_none() {
-                    // The same, for `nadb backup`: few pages waiting, and a
-                    // reader that is too slow is cut off (backup.rs).
-                    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-                    if ev.send(Ev::SnapshotReq { tx }).is_err() {
-                        return;
-                    }
-                    let _ = stream_frames(&mut crate::backup::Paced::new(&mut w), rx);
-                    return;
-                }
-                let (tx_reply, rx) = crate::answer::channel();
-                let stop = nadb_store::cpu::Stop::default();
-                // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
-                let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
-                    let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
-                    (None, Duration::from_secs(10))
-                } else if let Some(key) = l.strip_prefix("STOP ") {
-                    // KILL, from the MySQL port the connection is on.
-                    let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
-                    if let Some(of) = of {
-                        stop_all(&of);
-                        let _ = ev.send(Ev::Stopped);
-                    }
-                    let _ = tx_reply.send(if keep.leader_term.load(Ordering::Relaxed) == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
-                    (None, Duration::from_secs(10))
-                } else if let Some(rest) = l.strip_prefix("LOAD ") {
-                    // A piece of a backup being restored (backup.rs).
-                    let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
-                    let tx = SqlOpts { conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
-                } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
-                    // Connections with temporary tables ended.
-                    let tx = SqlOpts { conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: tx_reply, tx }), SQL_WAIT)
-                } else if let Some(rest) = l.strip_prefix("SQL ") {
-                    let mut it = rest.split_whitespace();
-                    let word = it.next().unwrap_or("");
-                    let limited = word.starts_with(['r', 'p']);
-                    let n: usize = match word.strip_prefix(['r', 'p']).unwrap_or(word).parse().ok() {
-                        Some(n) if n <= 64 << 20 => n,
-                        _ => return,
-                    };
-                    let db = crate::name_of_wire(it.next().unwrap_or("main"));
-                    let mut tx = SqlOpts { conn, stop: stop.clone(), ..SqlOpts::default() };
-                    if limited {
-                        tx.acts = Some(Default::default()); // (one that may do nothing, until `as:`)
-                    }
-                    for t in it {
-                        if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
-                            tx.tx = Some(id);
-                            had_tx.2 = true;
-                        } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
-                            // From a node's own MySQL port, which counts what
-                            // it sends its client itself.
-                            route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
-                        } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
-                            known.get_or_insert_with(|| Known::new(k, &stops));
-                        } else if let Some((u, h)) = t.strip_prefix("as:").and_then(|t| t.split_once('@')) {
-                            // (Unreadable: an account that may do nothing.)
-                            let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                            tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
-                        } else if let (Some(v), Some(acts)) = (t.strip_prefix("roles:"), tx.acts.as_mut()) {
-                            acts.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
-                        } else if let Some(v) = t.strip_prefix("token:") {
-                            match crate::tokens::Token::new(v).filter(|_| limited) {
-                                Some(t) => tx.token = Some(t),
-                                None => return,
-                            }
-                        } else if t.starts_with("views:") {
-                            tx.old_port = true;
-                        } else if t == "nofk" {
-                            tx.nofk = true;
-                        } else {
-                            let who = tx.who.get_or_insert_default();
-                            match t.split_once(':') {
-                                Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
-                                Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
-                                Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
-                                Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
-                                Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
-                                Some(("temp", v)) => who.temp = v.parse().ok(),
-                                Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
-                                Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
-                                Some(("wc", v)) => {
-                                    let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
-                                    if let [all, errors, notes, kept] = n[..] {
-                                        (who.warnings, who.no_notes, who.errors_kept) = ((all, errors), notes == 0, Some(kept));
-                                    }
-                                }
-                                Some(("zone", v)) => who.time_zone = v.to_string(),
-                                Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
-                                Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
-                                Some((w @ ("user" | "host"), v)) => {
-                                    let b = unhex(v).unwrap_or_default();
-                                    *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
-                                }
-                                _ if t == "ro" => who.read_only = true,
-                                _ => who.manual_commit |= t == "manual",
-                            }
-                        }
-                    }
-                    let mut body = vec![0u8; n];
-                    if std::io::Read::read_exact(&mut r, &mut body).is_err() {
-                        return;
-                    }
-                    // (Its locks ended with the term they were given in, also if
-                    // this node leads again.)
-                    if since != 0 && since != keep.leader_term.load(Ordering::Relaxed) {
-                        let _ = r.get_ref().write_all(b"{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}\n");
-                        break;
-                    }
-                    let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                    let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
-                    if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
-                        let now = match &*shared.lock().unwrap_or_else(|p| p.into_inner()) {
-                            (g, Some(c)) => Some((*g, c.clone())),
-                            _ => None,
-                        };
-                        if let Some((g, cat)) = now {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.check(st, &cat, &cat.acl, Some(g), &db)));
-                        }
-                    }
-                    let prep = match &stmt {
-                        // (Not into a temporary table: the shared catalog has none.)
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
-                        _ => None,
-                    };
-                    // (To copy a large table takes as long as it takes.)
-                    let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
-                    (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), wait)
-                } else {
-                    // If the writer has stopped (the client went away), the
-                    // answers it dropped will never be paid: close instead.
-                    while owed.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                        if writer.as_ref().is_some_and(|w| w.1.is_finished()) {
-                            break 'conn;
-                        }
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    // COUNT and CHECKSUM run on their own threads and always
-                    // answer; a whole table can take minutes. Anything else
-                    // answers within a loop turn or two.
-                    let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
-                    (Some(Ev::Client { line: l, reply: tx_reply }), Duration::from_secs(if slow { 1800 } else { 10 }))
-                };
-                // (Started before the first request is handed over: if it cannot
-                // start, nothing has been done that the client is not told of.)
-                if writer.is_none() {
-                    let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
-                    let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
-                        Ok(s) => Routed(s, route.clone()),
-                        Err(_) => return,
-                    }));
-                    let owed = owed.clone();
-                    let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
-                        for (rx, wait, stop) in wrx {
-                            let _settle = Owed(&owed);
-                            let resp = rx
-                                .recv_timeout(wait)
-                                .unwrap_or_else(|_| {
-                                    stop.store(true, Ordering::Relaxed);
-                                    "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into()
-                                });
-                            // A client that stopped reading (write timeout) or went
-                            // away: close the connection, which also ends the reader.
-                            if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
-                                let _ = w.get_ref().0.shutdown(std::net::Shutdown::Both);
-                                return;
-                            }
-                        }
-                    });
-                    match h {
-                        Ok(h) => writer = Some((wtx, h)),
-                        Err(e) => {
-                            // (Nothing of the request has been done.)
-                            no_thread("client-writer", &e);
-                            let mut s = r.get_ref();
-                            let _ = s.write_all(NO_ROOM);
-                            return;
-                        }
-                    }
-                }
-                if ev_msg.is_some_and(|m| ev.send(m).is_err()) {
-                    break;
-                }
-                owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                {
-                    let mut stops = stops.lock().unwrap_or_else(|p| p.into_inner());
-                    stops.retain(|s| s.strong_count() > 0);
-                    stops.push(Arc::downgrade(&stop));
-                }
-                if writer.as_ref().unwrap().0.send((rx, wait, stop.clone())).is_err() {
-                    break;
-                }
-            }
-            // (Of a MySQL port: its client is gone. Others may have sent all
-            // they had to, and read on.)
-            if route.load(Ordering::Relaxed) != 0 {
-                stop_all(&stops);
-                let _ = ev.send(Ev::Stopped);
-            }
-            // Finish writing the answers still owed, then close.
-            if let Some((wtx, h)) = writer {
-                drop(wtx);
-                let _ = h.join();
-            }
-        });
-        if let (Err(e), Ok(mut s)) = (started, spare) {
-            no_thread("client", &e);
-            // The request is read first: closing with it unread would reset
-            // the connection and lose the answer.
-            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
-            let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
-            let _ = s.write_all(NO_ROOM);
-        }
+    let gate = crate::link::Gate::new(crate::limits::unproven());
+    for stream in l.incoming().flatten() {
+        let (ev, shared, keep, locks) = (ev.clone(), shared.clone(), keep.clone(), locks.clone());
+        crate::link::admit(&gate, stream, crate::link::Role::Client, move |stream, _| client(stream, ev, shared, me, keep, locks));
     }
 }
 
+/// One connection to the client port, on a thread of its own.
+fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>, locks: Arc<crate::locks::Locks>) {
+    if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
+        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+        let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
+        return;
+    }
+    crate::locks::keepalive(stream.sock());
+    let slot = ClientSlot;
+    let mut spare = stream.clone();
+    let started = crate::limits::thread("client", crate::STACK, move || {
+        let _slot = slot;
+        crate::prio::background();
+        let _ = stream.sock().set_nodelay(true);
+        let _ = stream.sock().set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
+        if crate::link::wants_handshake(&stream) {
+            return;
+        }
+        let write_half = stream.clone();
+        let route = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mut w = BufWriter::new(Routed(write_half, route.clone()));
+        let mut r = BufReader::with_capacity(1 << 20, stream);
+        let mut line = String::new();
+        // Requests are pipelined: this thread reads (and prepares) the next
+        // request while a writer thread waits for earlier answers and
+        // writes them back in request order. At most 16 outstanding.
+        let mut writer: Option<(mpsc::SyncSender<Waited>, thread::JoinHandle<()>)> = None;
+        // Answers owed on this connection. A non-SQL request (COUNT,
+        // STATUS, GET, ...) waits until it is zero, so it sees every
+        // statement sent before it on the connection.
+        let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let conn = CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _locks = EndLocks(&locks, conn);
+        let mut had_tx = EndTx(&ev, conn, false);
+        // The term its named locks were given in (0: it holds none).
+        let mut since = 0;
+        // Its statements that may still run.
+        let stops = Stops::default();
+        let mut known: Option<Known> = None;
+        'conn: loop {
+            line.clear();
+            match r.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let l = line.trim_end().to_string();
+            if l.trim().is_empty() {
+                continue;
+            }
+            if l == "SNAPSHOT" && writer.is_none() {
+                // Stream our state as frames until the loop closes the channel.
+                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+                if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                    return;
+                }
+                let _ = stream_frames(&mut w, rx);
+                return;
+            }
+            if l == "BACKUP" && writer.is_none() {
+                // The same, for `nadb backup`: few pages waiting, and a
+                // reader that is too slow is cut off (backup.rs).
+                let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+                if ev.send(Ev::SnapshotReq { tx }).is_err() {
+                    return;
+                }
+                let _ = stream_frames(&mut crate::backup::Paced::new(&mut w), rx);
+                return;
+            }
+            let (tx_reply, rx) = crate::answer::channel();
+            let stop = nadb_store::cpu::Stop::default();
+            // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
+            let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
+                let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
+                (None, Duration::from_secs(10))
+            } else if let Some(key) = l.strip_prefix("STOP ") {
+                // KILL, from the MySQL port the connection is on.
+                let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
+                if let Some(of) = of {
+                    stop_all(&of);
+                    let _ = ev.send(Ev::Stopped);
+                }
+                let _ = tx_reply.send(if keep.leader_term.load(Ordering::Relaxed) == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
+                (None, Duration::from_secs(10))
+            } else if let Some(rest) = l.strip_prefix("LOAD ") {
+                // A piece of a backup being restored (backup.rs).
+                let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
+                let tx = SqlOpts { conn, ..SqlOpts::default() };
+                (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
+            } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                // Connections with temporary tables ended.
+                let tx = SqlOpts { conn, ..SqlOpts::default() };
+                (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: tx_reply, tx }), SQL_WAIT)
+            } else if let Some(rest) = l.strip_prefix("SQL ") {
+                let mut it = rest.split_whitespace();
+                let word = it.next().unwrap_or("");
+                let limited = word.starts_with(['r', 'p']);
+                let n: usize = match word.strip_prefix(['r', 'p']).unwrap_or(word).parse().ok() {
+                    Some(n) if n <= 64 << 20 => n,
+                    _ => return,
+                };
+                let db = crate::name_of_wire(it.next().unwrap_or("main"));
+                let mut tx = SqlOpts { conn, stop: stop.clone(), ..SqlOpts::default() };
+                if limited {
+                    tx.acts = Some(Default::default()); // (one that may do nothing, until `as:`)
+                }
+                let mut key = None;
+                for t in it {
+                    if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
+                        tx.tx = Some(id);
+                        had_tx.2 = true;
+                    } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
+                        // From a node's own MySQL port, which counts what
+                        // it sends its client itself.
+                        route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
+                    } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
+                        key = Some(k);
+                    } else if let Some((u, h)) = t.strip_prefix("as:").and_then(|t| t.split_once('@')) {
+                        // (Unreadable: an account that may do nothing.)
+                        let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                        tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
+                    } else if let (Some(v), Some(acts)) = (t.strip_prefix("roles:"), tx.acts.as_mut()) {
+                        acts.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
+                    } else if let Some(v) = t.strip_prefix("token:") {
+                        match crate::tokens::Token::new(v).filter(|_| limited) {
+                            Some(t) => tx.token = Some(t),
+                            None => return,
+                        }
+                    } else if t.starts_with("views:") {
+                        tx.old_port = true;
+                    } else if t == "nofk" {
+                        tx.nofk = true;
+                    } else {
+                        let who = tx.who.get_or_insert_default();
+                        match t.split_once(':') {
+                            Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
+                            Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
+                            Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
+                            Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
+                            Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
+                            Some(("temp", v)) => who.temp = v.parse().ok(),
+                            Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
+                            Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
+                            Some(("wc", v)) => {
+                                let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                                if let [all, errors, notes, kept] = n[..] {
+                                    (who.warnings, who.no_notes, who.errors_kept) = ((all, errors), notes == 0, Some(kept));
+                                }
+                            }
+                            Some(("tls", v)) => who.tls = nadb_sql::session::Tls::of_text(&String::from_utf8_lossy(&unhex(v).unwrap_or_default())).map(Arc::new),
+                            Some(("zone", v)) => who.time_zone = v.to_string(),
+                            Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
+                            Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
+                            Some((w @ ("user" | "host"), v)) => {
+                                let b = unhex(v).unwrap_or_default();
+                                *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
+                            }
+                            _ if t == "ro" => who.read_only = true,
+                            _ => who.manual_commit |= t == "manual",
+                        }
+                    }
+                }
+                // (A link goes from one client to the next: links.rs.)
+                if known.as_ref().map(|n| n.0) != key {
+                    known = key.map(|k| Known::new(k, &stops));
+                }
+                let mut body = vec![0u8; n];
+                if std::io::Read::read_exact(&mut r, &mut body).is_err() {
+                    return;
+                }
+                // (Its locks ended with the term they were given in, also if
+                // this node leads again.)
+                if since != 0 && since != keep.leader_term.load(Ordering::Relaxed) {
+                    let _ = r.get_ref().write_all(b"{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}\n");
+                    break;
+                }
+                let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+                if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
+                    let now = match &*shared.lock().unwrap_or_else(|p| p.into_inner()) {
+                        (g, Some(c)) => Some((*g, c.clone())),
+                        _ => None,
+                    };
+                    if let Some((g, cat)) = now {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.check(st, &cat, &cat.acl, Some(g), &db)));
+                    }
+                }
+                let prep = match &stmt {
+                    // (Not into a temporary table: the shared catalog has none.)
+                    Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
+                    _ => None,
+                };
+                // (To copy a large table takes as long as it takes.)
+                let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
+                (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), wait)
+            } else {
+                // If the writer has stopped (the client went away), the
+                // answers it dropped will never be paid: close instead.
+                while owed.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    if writer.as_ref().is_some_and(|w| w.1.is_finished()) {
+                        break 'conn;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // COUNT and CHECKSUM run on their own threads and always
+                // answer; a whole table can take minutes. Anything else
+                // answers within a loop turn or two.
+                let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
+                (Some(Ev::Client { line: l, reply: tx_reply, who: None }), Duration::from_secs(if slow { 1800 } else { 10 }))
+            };
+            // (Started before the first request is handed over: if it cannot
+            // start, nothing has been done that the client is not told of.)
+            if writer.is_none() {
+                let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
+                let mut w = std::mem::replace(&mut w, BufWriter::new(Routed(r.get_ref().clone(), route.clone())));
+                let owed = owed.clone();
+                let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
+                    for (rx, wait, stop) in wrx {
+                        let _settle = Owed(&owed);
+                        let resp = rx
+                            .recv_timeout(wait)
+                            .unwrap_or_else(|_| {
+                                stop.store(true, Ordering::Relaxed);
+                                "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into()
+                            });
+                        // A client that stopped reading (write timeout) or went
+                        // away: close the connection, which also ends the reader.
+                        if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
+                            let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                    }
+                });
+                match h {
+                    Ok(h) => writer = Some((wtx, h)),
+                    Err(e) => {
+                        // (Nothing of the request has been done.)
+                        no_thread("client-writer", &e);
+                        let mut s = r.get_ref();
+                        let _ = s.write_all(NO_ROOM);
+                        return;
+                    }
+                }
+            }
+            if ev_msg.is_some_and(|m| ev.send(m).is_err()) {
+                break;
+            }
+            owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut stops = stops.lock().unwrap_or_else(|p| p.into_inner());
+                stops.retain(|s| s.strong_count() > 0);
+                stops.push(Arc::downgrade(&stop));
+            }
+            if writer.as_ref().unwrap().0.send((rx, wait, stop.clone())).is_err() {
+                break;
+            }
+        }
+        // (Of a MySQL port: its client is gone. Others may have sent all
+        // they had to, and read on.)
+        if route.load(Ordering::Relaxed) != 0 {
+            stop_all(&stops);
+            let _ = ev.send(Ev::Stopped);
+        }
+        // Finish writing the answers still owed, then close.
+        if let Some((wtx, h)) = writer {
+            drop(wtx);
+            let _ = h.join();
+        }
+    });
+    if let Err(e) = started {
+        no_thread("client", &e);
+        // The request is read first: closing with it unread would reset
+        // the connection and lose the answer.
+        let _ = spare.sock().set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = std::io::Read::read(&mut spare, &mut [0u8; 4096]);
+        let _ = spare.write_all(NO_ROOM);
+    }
+}
 enum Cmd {
     Write { op: kv::Op, level: Durability },
     Barrier,
@@ -4163,14 +4240,14 @@ impl TxReader<'_> {
     }
 }
 
-fn unhex(h: &str) -> Option<Vec<u8>> {
+pub fn unhex(h: &str) -> Option<Vec<u8>> {
     if h.len() % 2 != 0 {
         return None;
     }
     (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect()
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
 
@@ -4203,7 +4280,25 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
 }
 
 /// One page of a table's rows in primary-key order, with column metadata.
-fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, after: Option<Vec<u8>>) -> String {
+/// ROWS and COUNT for an account: the rows and columns its SELECT would see,
+/// by the accounts, grants and policies of the same moment as the rows.
+fn read_as(who: &nadb_sql::acl::Who, cat: &Catalog, rd: &dyn Reader, at: u64, cmd: Cmd) -> String {
+    let access = cat.acl.access(who, None);
+    let s = Session { user: who.0.clone(), host: who.1.clone(), roles: Some(nadb_sql::acl::role_list(&access.active)), access: Some(access), ..Session::default() };
+    let t0 = Instant::now();
+    let r = match cmd {
+        Cmd::Rows { table, limit, after } => nadb_sql::policy::readable(cat, rd, &s, &table, |t, cols, rd| rows_json(t, cols, rd, at, limit, after)),
+        Cmd::Count(table) => nadb_sql::policy::readable(cat, rd, &s, &table, |t, _, rd| {
+            let (from, end) = count_range(t);
+            format!("{{\"ok\":true,\"table\":\"{}\",\"rows\":{},\"at\":{},\"ms\":{}}}", esc(&table), rd.count(&from, &end), at, t0.elapsed().as_millis())
+        }),
+        _ => return "{\"ok\":false,\"error\":\"denied\"}".into(),
+    };
+    r.unwrap_or_else(|d| format!("{{\"ok\":false,\"error\":\"{}\",\"detail\":\"{}\"}}", if d.code == 1146 { "no_table" } else { "denied" }, esc(&d.text)))
+}
+
+/// `cols`: those shown, by their places.
+fn rows_json(t: &nadb_sql::catalog::TableDef, cols: &[usize], rd: &dyn Reader, at: u64, limit: usize, after: Option<Vec<u8>>) -> String {
     let start = match after {
         Some(mut k) => {
             k.push(0);
@@ -4218,23 +4313,24 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, af
     let page = rd.scan(&start, &end, limit);
     let pk: Vec<usize> = t.pk.iter().map(|p| p.col).collect();
     // (Not the hidden row id of a table without a primary key.)
-    let cols: Vec<String> = t
-        .shown()
+    let names: Vec<String> = cols
         .iter()
-        .enumerate()
+        .map(|&i| (i, &t.columns[i]))
         .map(|(i, c)| format!("{{\"name\":\"{}\",\"type\":\"{}\",\"nullable\":{},\"pk\":{}}}", esc(&c.name), esc(&c.kind.describe()), c.nullable, pk.contains(&i)))
         .collect();
     let mut rows = Vec::with_capacity(page.len());
     for (_, v) in &page {
         match nadb_sql::value::row_decode(v, t.columns.len()) {
-            Ok(vals) => rows.push(format!("[{}]", vals.iter().zip(t.shown()).map(|(v, c)| value_json(v, &c.kind)).collect::<Vec<_>>().join(","))),
+            Ok(vals) => rows.push(format!("[{}]", cols.iter().map(|&i| value_json(&vals[i], &t.columns[i].kind)).collect::<Vec<_>>().join(","))),
             Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&e)),
         }
     }
-    let next = if page.len() == limit { page.last().map(|(k, _)| format!("\"{}\"", hex(k))) } else { None };
+    // (A key says the primary key's values.)
+    let told = pk.iter().all(|i| *i >= t.shown().len() || cols.contains(i));
+    let next = if page.len() == limit && told { page.last().map(|(k, _)| format!("\"{}\"", hex(k))) } else { None };
     format!(
-        "{{\"ok\":true,\"table\":\"{}\",\"at\":{},\"columns\":[{}],\"rows\":[{}],\"next\":{}}}",
-        esc(&t.name), rd.at, cols.join(","), rows.join(","), next.unwrap_or("null".into())
+        "{{\"ok\":true,\"table\":\"{}\",\"at\":{},\"columns\":[{}],\"rows\":[{}],\"next\":{}{}}}",
+        esc(&t.name), at, names.join(","), rows.join(","), next.unwrap_or("null".into()), if page.len() == limit && !told { ",\"more\":true" } else { "" }
     )
 }
 

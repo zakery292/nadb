@@ -2,6 +2,8 @@
 # Run a 3-node nadb cluster on one machine (two data nodes + a witness).
 #   scripts/local-cluster.sh start | stop | kill N | start-node N | status
 # Data in $NADB_DATA (default /tmp/nadb), logs in $NADB_DATA/N.log.
+# With NADB_KEY_FILE set, nodes and commands use that cluster key; without it
+# they work on this machine only.
 # Extra serve options for node N in $NADB_ARGS_N (e.g. NADB_ARGS_0="--mysql 127.0.0.1:3307").
 set -u
 BIN=${NADB_BIN:-"$(dirname "$0")/../target/release/nadb"}

@@ -9,9 +9,12 @@ license.workspace = true
 nadb-core = { path = "../nadb-core" }
 nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
-ratatui = "0.29"
-# Signatures of tokens (tokens.rs).
+# HMAC, HKDF and random bytes for the cluster key, signatures of tokens; rustls uses it too.
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Makes a node's own certificate.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ratatui = "0.29"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 nadb-power = { path = "../nadb-power", optional = true }
 

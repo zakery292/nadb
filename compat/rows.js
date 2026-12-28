@@ -1,5 +1,6 @@
 // Row policies and signed tokens (docs/06 section 3) on a running nadb:
-//   node compat/rows.js [host:port] [--other host:port] [--rows N]
+//   node compat/rows.js [host:port] [--other host:port] [--http host:port] [--rows N]
+// --http: that node's console, of a cluster with a key: what it shows is held to the same.
 // Makes the database w_rowsec and accounts and roles named w_rs_*, and drops
 // them at the end. NADB_USER / NADB_PWD: an administrator.
 const mysql = require('mysql2/promise');
@@ -352,6 +353,63 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     is(`SKIP LOCKED by ${by}: held hidden ones say nothing`, [await next(x, ann, ''), await col(y, `${hint(ann)}SELECT COUNT(*) FROM q FOR UPDATE SKIP LOCKED`)], [[1, 3, 5, 7], [0]]);
     for (const t of [x, r2]) await t.query('ROLLBACK');
     for (const t of [x, y, z, r2]) await t.end();
+  }
+
+  // --- a link between nodes goes from one client to the next (links.rs): nothing of the first is left on it
+  for (const where of [at, other]) {
+    for (let i = 0; i < 6; i++) {
+      const x = await open('w_rs_svc', 'p', where);
+      await x.query('SET ROLE w_rs_admin'); await x.query('SET SESSION nadb.token = ?', [token({ sub: 'ann', role: 'w_rs_admin' })]);
+      await x.query('CREATE TEMPORARY TABLE open (id INT PRIMARY KEY)'); await x.query('INSERT INTO open VALUES (77)');
+      await x.query("SET SESSION sql_mode = '', time_zone = '+05:00', foreign_key_checks = 0"); await x.query('SELECT GET_LOCK(?, 0)', ['w_rs_l']); await x.query('SELECT RELEASE_LOCK(?)', ['w_rs_l']);
+      if (i % 3 === 1) { await x.query('BEGIN'); await x.query('SELECT id FROM t FOR UPDATE'); }
+      if (i % 3 === 2) { await x.query('BEGIN'); await x.query('ROLLBACK'); }
+      is('link: the first', [await col(x, 'SELECT id FROM open'), (await col(x, 'SELECT id FROM t ORDER BY id')).length], [[77], 4]);
+      if (i % 2) x.destroy(); else await x.end();
+      const y = await open('w_rs_plain', 'p', where);
+      is('link: the next', [await col(y, 'SELECT id FROM open'), await ids(y), await col(y, "SELECT CONCAT_WS('|', CURRENT_ROLE(), CURRENT_USER(), COALESCE(session('user_id'), 'none'))")], [[1], [], ['NONE|w_rs_plain@%|none']]);
+      const z = await open('w_rs_svc', 'p', where);
+      is('link: the same account', [await err(z.query('SELECT id FROM t')), await col(z, 'SELECT CURRENT_ROLE()'), await col(z, 'SELECT id FROM open')], [1227, ['NONE'], [1]]);
+      // KILL finds the one that has the link now.
+      const its = (await col(z, 'SELECT CONNECTION_ID()'))[0], slow = z.query(`${hint(ann)}SELECT SLEEP(20) FROM t`).then(() => 0, (e) => e.errno), t0 = Date.now();
+      await new Promise((r) => setTimeout(r, 200)); await (await open('w_rs_svc', 'p', where)).query(`KILL QUERY ${its}`); await slow;
+      is('link: KILL QUERY', Date.now() - t0 < 5000, true);
+      await y.end(); await z.end();
+    }
+  }
+
+  // --- the HTTP API
+  const web = arg('--http');
+  if (web) {
+    const login = async (user) => (await (await fetch(`http://${web}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ user, password: 'p' }) })).json()).token;
+    const get = async (user, path) => { const r = await fetch(`http://${web}${path}`, { headers: { authorization: `Bearer ${await login(user)}` } }); return [r.status, await r.json()]; };
+    const see = async (user, t, more = '') => { const [s, j] = await get(user, `/api/rows?table=${DB}.${t}${more}`); return j.rows || [s, j.error]; };
+    const count = async (user, t) => { const [s, j] = await get(user, `/api/count?table=${DB}.${t}`); return j.rows ?? [s, j.error]; };
+    await R('DROP USER IF EXISTS w_rs_web', 'DROP ROLE IF EXISTS w_rs_webr', "CREATE USER w_rs_web IDENTIFIED BY 'p'", 'CREATE ROLE w_rs_webr', `CREATE TABLE ${DB}.h (id INT PRIMARY KEY, owner VARCHAR(20), pay INT)`, `INSERT INTO ${DB}.h VALUES (1,'w_rs_web@%',10),(2,'bob',20),(3,'w_rs_web@%',30),(4,'bob',40)`,
+      `CREATE TABLE ${DB}.hp (id INT, pay INT, PRIMARY KEY (pay))`, `INSERT INTO ${DB}.hp VALUES (1, 901), (2, 902), (3, 903)`, `CREATE VIEW ${DB}.hv AS SELECT * FROM ${DB}.h`);
+    const settle = () => new Promise((r) => setTimeout(r, 1300)); // (accounts are read once a second)
+    await settle();
+    is('http: no grant', [await see('w_rs_web', 'h'), await count('w_rs_web', 'h'), (await get('w_rs_web', '/api/tables'))[1].tables], [[403, 'denied'], [403, 'denied'], []]);
+    await R(`GRANT SELECT ON ${DB}.h TO w_rs_webr`, 'GRANT w_rs_webr TO w_rs_web'); await settle();
+    is('http: a role that is not active', await see('w_rs_web', 'h'), [403, 'denied']);
+    await R('SET DEFAULT ROLE w_rs_webr TO w_rs_web'); await settle();
+    is('http: a role', [(await see('w_rs_web', 'h')).length, await count('w_rs_web', 'h'), (await get('w_rs_web', '/api/tables'))[1].tables.map((t) => t.name)], [4, 4, [`${DB}.h`]]);
+    await R(`ALTER TABLE ${DB}.h ENABLE ROW SECURITY`); await settle();
+    is('http: no policy, no rows', [await see('w_rs_web', 'h'), await count('w_rs_web', 'h')], [[], 0]);
+    await R(`CREATE POLICY mine ON ${DB}.h USING (owner = current_user())`); await settle();
+    is('http: a policy', [(await see('w_rs_web', 'h')).map((r) => r[0]), await count('w_rs_web', 'h')], [[1, 3], 2]);
+    is('http: page by page', await (async () => { const out = []; let after = ''; for (let i = 0; i < 9; i++) { const j = (await get('w_rs_web', `/api/rows?table=${DB}.h&limit=1${after}`))[1]; out.push(...j.rows.map((r) => r[0])); if (!j.next) break; after = `&after=${j.next}`; } return out; })(), [1, 3]);
+    await R(`REVOKE SELECT ON ${DB}.h FROM w_rs_webr`, `GRANT SELECT (id, owner) ON ${DB}.h TO w_rs_web`, `GRANT SELECT (id) ON ${DB}.hp TO w_rs_web`); await settle();
+    is('http: some columns', [await see('w_rs_web', 'h'), (await get('w_rs_web', `/api/rows?table=${DB}.h`))[1].columns.map((x) => x.name)], [[[1, 'w_rs_web@%'], [3, 'w_rs_web@%']], ['id', 'owner']]);
+    const hp = (await get('w_rs_web', `/api/rows?table=${DB}.hp&limit=2`))[1];
+    is('http: a key it may not see', [hp.rows, hp.next, hp.more], [[[1], [2]], null, true]);
+    is('http: a view, the secrets of tokens', [(await see('w_rs_web', 'hv'))[1], (await get('w_rs_web', '/api/rows?table=nadb_system.token_mappings'))[0]], ['denied', 403]);
+    is('http: a token is asked for', [await see('w_rs_svc', 'h'), await count('w_rs_svc', 'h')], [[200, 'denied'], [200, 'denied']]);
+    is('http: BYPASS, no token', [(await see('w_rs_free', 'h')).length, await count('w_rs_free', 'h')], [4, 4]);
+    is('http: a role does not log in', await login('w_rs_webr'), undefined);
+    const old = await login('w_rs_web'); await R('DROP USER w_rs_web', "CREATE USER w_rs_web IDENTIFIED BY 'p'", `GRANT SELECT ON ${DB}.* TO w_rs_web`); await settle();
+    is('http: an account made again', (await (await fetch(`http://${web}/api/status`, { headers: { authorization: `Bearer ${old}` } })).json()).error, 'ended');
+    await R('DROP USER w_rs_web', 'DROP ROLE w_rs_webr');
   }
 
   // --- a transaction that reads an earlier moment: rights and policies of now
