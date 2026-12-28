@@ -2641,7 +2641,9 @@ pub fn esc_into(o: &mut String, s: &str) {
 
 pub(crate) fn random_seed() -> u64 {
     let mut b = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    // (Kept open: every statement asks for one.)
+    static SOURCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    if let Some(mut f) = SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref() {
         use std::io::Read;
         if f.read_exact(&mut b).is_ok() {
             return u64::from_le_bytes(b);
