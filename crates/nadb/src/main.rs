@@ -32,8 +32,11 @@
 //! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
 //! of the one the node makes for itself.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
+//! --config FILE: these from a file, one `name = value` a line (docs/11-setup.md);
+//! what stands on the command line wins. Every command that talks to a cluster takes it.
 
 mod cluster;
+mod conf;
 mod codec;
 mod kv;
 mod link;
@@ -117,20 +120,21 @@ fn real_main() {
     if let Some(i) = args.iter().position(|a| a == "--page").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
         args.insert(i + 1, "0".into());
     }
+    conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
-            Some("restore") => &["--cluster", "--key-file", "--tls", "--db", "--verify-only"],
-            Some("backup") => &["--cluster", "--key-file", "--tls", "--to", "--node"],
+            Some("restore") => &["--config", "--cluster", "--key-file", "--tls", "--db", "--verify-only"],
+            Some("backup") => &["--config", "--cluster", "--key-file", "--tls", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
-            Some("zones") => &["--cluster", "--key-file", "--tls", "--from"],
-            Some("bench") => &["--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
+            Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
+            Some("serve") => &["--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -177,7 +181,7 @@ fn real_main() {
         out
     };
     let cluster = || -> Vec<Member> {
-        let spec = get("--cluster").or_else(|| std::env::var("NADB_CLUSTER").ok()).unwrap_or_else(|| die("no --cluster (or $NADB_CLUSTER)"));
+        let spec = get("--cluster").or_else(|| std::env::var("NADB_CLUSTER").ok()).unwrap_or_else(|| die("which cluster? Give --config FILE, --cluster SPEC or $NADB_CLUSTER"));
         let members = cluster::parse(&spec).unwrap_or_else(|e| die(&format!("--cluster: {}", e)));
         // Whoever talks to the cluster has its key.
         let given: Vec<String> = args.iter().enumerate().filter(|(_, a)| *a == "--key-file").filter_map(|(i, _)| args.get(i + 1).cloned()).collect();
