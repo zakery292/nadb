@@ -23,7 +23,15 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Session | `USE`, `SET` (assignments read token by token: `autocommit`, `foreign_key_checks`, `sql_mode`, `time_zone` and `transaction_read_only` are kept per connection, see "Settings of a connection"; all others are accepted and ignored), `LAST_INSERT_ID()`, `DATABASE()`, `@@variables` answered on the connection (those five with its own values) |
 | Transactions | real: see below. `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]`, `RELEASE SAVEPOINT`, `SET autocommit = 0/1`; `READ ONLY` (1792 for a write) |
 | Subqueries | `(SELECT ...)` as a value (one column, at most one row: 1242/1241 otherwise), `EXISTS (SELECT ...)`, `x [NOT] IN (SELECT ...)`, in SELECT, WHERE, HAVING, ORDER BY, UPDATE and DELETE. Correlated: a column the subquery's own tables do not have comes from the outer row. One that reads no outer column runs once per statement. Privileges are checked on every table a statement reads, subqueries included. Not yet: correlation across two levels |
-| Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside (as MySQL without LATERAL); duplicate names 1060, no alias 1064 |
+| Derived tables | `FROM (SELECT ...) [AS] name`, also in JOIN and nested (ORMs write one for an include with a limit). Run once per statement and held in memory (charged to the result pool); no outer columns inside without LATERAL; duplicate names 1060, no alias 1064 |
+| Rows | `(a, b) = (1, 2)`, `<`, `<=>`, `ROW(a, b)`, nested; `(a, b) IN ((1, 2), (3, 4))`; a row of a subquery, `(a, b) IN (SELECT ...)`. Read as the comparisons of their columns, so types, collations and indexes are as for single values. Another number of columns: 1241 |
+| `ANY`, `ALL`, `SOME` | With every comparison, and with rows for `= ANY` and `<> ALL` (as MySQL). No rows: `ALL` is true, `ANY` false; a NULL that would decide makes the answer NULL |
+| `LIKE ... ESCAPE` | One character or none (1210 otherwise) |
+| `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
+| `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
+| Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]`: read and checked (1176, 1221), without effect: nadb chooses by itself |
+| `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As MySQL 8.0.45, a `VALUES` statement by itself ignores its `ORDER BY` |
+| `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
 | String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL 8.0 does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
 | Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
@@ -40,7 +48,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
-| User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement; `:=` inside a query is not supported |
+| User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
 | `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected. A column that is not grouped is not refused (no 1140 / 1055) |
 | `GREATEST`, `LEAST` | Numbers, texts and dates |
@@ -398,22 +406,22 @@ few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 18 | 0 | 5 |
-| Joins | 4 | 1 | 2 |
-| Subqueries and sets | 7 | 0 | 2 |
+| Queries | 22 | 0 | 1 |
+| Joins | 9 | 0 | 0 |
+| Subqueries and sets | 12 | 0 | 0 |
 | Window functions | 3 | 0 | 0 |
 | JSON | 10 | 0 | 3 |
 | Numbers | 14 | 0 | 1 |
 | Text | 20 | 0 | 5 |
 | Dates and times | 8 | 1 | 0 |
-| Writes | 15 | 0 | 1 |
+| Writes | 16 | 0 | 0 |
 | Transactions and locks | 6 | 0 | 1 |
-| Schema | 14 | 0 | 13 |
-| Session and information | 15 | 2 | 3 |
-| All 175, of which one could not be asked | 134 | 4 | 36 |
+| Schema | 18 | 0 | 9 |
+| Session and information | 16 | 2 | 3 |
+| All 181, of which one could not be asked | 154 | 3 | 23 |
 
 The list was chosen by hand and its features weigh the same, common or rare,
-so 134 of 175 is no measure of how many applications run.
+so 154 of 181 is no measure of how many applications run.
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
@@ -522,8 +530,16 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
 - `IF()` over a DATE and a text gives the text, but MySQL remembers which it
   was: `HOUR(IF(x, d, 'text'))` and `UNIX_TIMESTAMP(IF(...))` can differ where
   the text is no date.
-- `SELECT *` over `USING` gives the shared column twice (MySQL once, first).
-- `USING` where joins in brackets are the right side (write it as `ON`).
+- `ANY` and `ALL` of a window function (`ROW_NUMBER() OVER () > ALL (...)`)
+  and a function that gives another value each time, such as `RAND()`, in a
+  comparison of rows are refused (1235).
+- `x IN (SELECT ... LIMIT n)` is answered (MySQL: 1235), and so is a
+  `(VALUES ... LIMIT 1)` as a value. `VALUES ... INTO @a` is refused.
+- `(NULL, 2) <=> (SELECT x, y ...)` is true where the subquery's row is the
+  same; MySQL says so only for rows written out.
+- Signs (`_`, `%`, `|`) sort by their code, not as `utf8mb4_0900_ai_ci` has it.
+- A variable read in arithmetic keeps its own digits (`@n + 1` is `4.00`;
+  MySQL pads to 30), and one set to a NULL of a number is a text.
 - Whole features that are missing: `ROADMAP.md` M2 and M3.
 - Result sets are built in memory (refused past 5 M rows) and travel as JSON
   between the Peacekeeper and the protocol thread.
