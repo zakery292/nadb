@@ -602,7 +602,7 @@ fn query(r: &mut Dice) -> String {
     }
 }
 
-fn write(r: &mut Dice, k: usize) -> String {
+fn write(r: &mut Dice, k: usize, keyed: bool) -> String {
     let t = r.of(&["a", "b"]);
     let w = format!(" WHERE {}", cond(r, "x", 1));
     let set = match r.n(4) {
@@ -613,7 +613,13 @@ fn write(r: &mut Dice, k: usize) -> String {
     };
     let row = |r: &mut Dice, id: usize| format!("({}, '{}', '{}', {}, 's{}', '2026-01-0{} 10:00:00', 1.5)", id, r.of(&["ann", "ann", "bob"]), r.of(&["O/A/q", "O/B/"]), r.n(12), r.n(9), 1 + r.n(9));
     // (Ids the hidden rows do not have: those are looked at elsewhere.)
-    let id = |r: &mut Dice| if r.n(2) == 0 { 10_000 + r.n(30) } else { 1000 + k };
+    // Without a primary key each is a new one: of equal ones, any comes first.
+    let given = std::cell::Cell::new(0);
+    let id = |r: &mut Dice| {
+        let id = if r.n(2) == 0 { 10_000 + r.n(30) } else { 1000 + k };
+        given.set(given.get() + 1);
+        if keyed { id } else { 100_000 + 10 * k + given.get() }
+    };
     match r.n(23) {
         // Through views (vw: WITH CHECK OPTION; vj: a join).
         11 => format!("UPDATE v x SET {}{}", set, w),
@@ -624,7 +630,7 @@ fn write(r: &mut Dice, k: usize) -> String {
         16 => format!("{} INTO vw (id, who, num) VALUES ({}, '{}', {}), ({}, 'ann', {})", r.of(&["INSERT", "INSERT IGNORE", "REPLACE"]), id(r), r.of(&["ann", "bob"]), r.n(12), id(r), r.n(12)),
         17 => format!("INSERT INTO vw (id, who, num) SELECT x.id + {}, x.owner, x.n FROM b x{} ORDER BY x.id LIMIT 3{}", 20_000 + 1000 * k, w, r.of(&["", " ON DUPLICATE KEY UPDATE num = num + 1"])),
         // What an upsert reads beside its row, and IGNORE.
-        18 | 19 => format!("INSERT {}INTO {} (id, owner, path, n) SELECT {}, y.owner, 'O/A/u', y.n FROM {} y WHERE {} ORDER BY y.id LIMIT 3 ON DUPLICATE KEY UPDATE {}", r.of(&["", "IGNORE "]), t, id(r), r.of(&["b", "v"]), cond(r, "y", 1), r.of(&["f = y.f + 1", "n = y.n", "f = (SELECT COUNT(*) FROM b z WHERE z.n = y.n)", "s = CONCAT('k', y.id)"]).replace("b z", if t == "a" { "b z" } else { "a z" })),
+        18 | 19 => format!("INSERT {}INTO {} (id, owner, path, n) SELECT {}, y.owner, 'O/A/u', y.n FROM {} y WHERE {} ORDER BY y.id LIMIT {} ON DUPLICATE KEY UPDATE {}", r.of(&["", "IGNORE "]), t, id(r), r.of(&["b", "v"]), cond(r, "y", 1), if keyed { 3 } else { 1 }, r.of(&["f = y.f + 1", "n = y.n", "f = (SELECT COUNT(*) FROM b z WHERE z.n = y.n)", "s = CONCAT('k', y.id)"]).replace("b z", if t == "a" { "b z" } else { "a z" })),
         20 => format!("INSERT INTO {} (id, owner, path, n, f) VALUES ({}, 'ann', 'O/A/s', (SELECT MAX(y.n) FROM {} y WHERE {}), (SELECT COUNT(*) FROM {2} y))", t, id(r), if t == "a" { "b" } else { "v" }, cond(r, "y", 1)),
         21 => format!("UPDATE IGNORE {} x SET {}, x.id = x.id + {}{}", t, set, r.of(&["0", "0", "0 * x.n"]), w).replace(", x.id = x.id + 0 * x.n", ""),
         22 => format!("DELETE IGNORE FROM {} WHERE id > 60 AND n = {}", r.of(&["a", "b", "v"]), r.n(12)),
@@ -751,7 +757,7 @@ fn as_if_only_the_allowed_rows_were_there() {
             if k % 3 != 0 {
                 continue;
             }
-            let sql = write(&mut r, k);
+            let sql = write(&mut r, k, pk.contains("PRIMARY"));
             let was = |d: &Db| d.data();
             let before = (was(&full), was(&few));
             match full.run_as(&sql, &me) {

@@ -182,7 +182,7 @@ fn same_equality(a: &Kind, b: &Kind) -> bool {
 
 /// Equal under `k`'s rules (its collation): the key encodings agree.
 fn equal_under(k: &Kind, a: &Value, b: &Value) -> bool {
-    let (Ok(a), Ok(b)) = (a.clone().coerce(k), b.clone().coerce(k)) else { return false };
+    let (Ok(a), Ok(b)) = (a.clone().sought(k), b.clone().sought(k)) else { return false };
     let (mut x, mut y) = (Vec::new(), Vec::new());
     key_encode(&mut x, &a, k, None, false);
     key_encode(&mut y, &b, k, None, false);
@@ -229,7 +229,7 @@ fn rows_with(t: &TableDef, cols: &[usize], vals: &[Value], rule: &[&Kind], rd: &
     let l = Layered { base: rd, batch };
     let mut out = Vec::new();
     let narrow = cols.iter().zip(rule).all(|(c, k)| same_equality(&t.columns[*c].kind, k));
-    let exact: Option<Vec<Value>> = cols.iter().zip(vals).map(|(c, v)| v.clone().coerce(&t.columns[*c].kind).ok()).collect();
+    let exact: Option<Vec<Value>> = cols.iter().zip(vals).map(|(c, v)| v.clone().sought(&t.columns[*c].kind).ok()).collect();
     let exact = match exact {
         Some(e) => e,
         None if narrow => return Ok(out), // not representable in t: no row has it

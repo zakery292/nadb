@@ -15,7 +15,7 @@ use crate::value::*;
 const BASE: u32 = 0xFFF0_0000;
 
 fn text() -> Kind {
-    Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }
+    Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }
 }
 fn int() -> Kind {
     Kind::Int { bits: 64, unsigned: true }

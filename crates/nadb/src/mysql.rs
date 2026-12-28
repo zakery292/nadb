@@ -404,6 +404,7 @@ pub fn col_type(name: Option<&str>, sample: &[&J]) -> ColType {
         "float" => ColType { decimals: 31, ..num(4, 12, false) },
         "double" => ColType { decimals: arg(0).map_or(31, |d| d as u8), ..num(5, 22, false) },
         "varchar" => text(253, arg(0).unwrap_or(255) * 4),
+        "char" => text(254, arg(0).unwrap_or(1) * 4),
         "enum" => ColType { flags: 256, ..text(254, 1024) },
         "set" => ColType { flags: 2048, ..text(254, 1024) },
         "tinytext" => text(252, 255),
@@ -1060,7 +1061,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("column count doesn't match value count") => (1136, "21S01"),
         _ if d.ends_with("' is not base table") => (1347, "HY000"),
         _ if d.starts_with("unknown algorithm '") => (1800, "HY000"),
-        _ if d.starts_with("incorrect string value: '") && d.contains("' for column '") => (1366, "HY000"),
+        _ if ["string", "integer", "decimal"].iter().any(|t| d.starts_with(&format!("incorrect {} value: '", t))) && d.contains("' for column '") => (1366, "HY000"),
         _ if d.starts_with("referencing column '") && d.ends_with("are incompatible.") => (3780, "HY000"),
         _ if d.starts_with("column '") && d.ends_with("' is not updatable") => (1348, "HY000"),
         _ if d.starts_with("check option failed '") => (1369, "HY000"),
@@ -2640,7 +2641,7 @@ impl Conn {
                 c.kind = Some(match c.name.as_str() {
                     "Id" => Kind::Int { bits: 64, unsigned: true },
                     "Time" => Kind::Int { bits: 32, unsigned: false },
-                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full },
+                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full, fixed: false },
                 });
             }
         }
@@ -3140,23 +3141,13 @@ impl Conn {
         let id = new_tx_id(self.id);
         self.tx_read_only = self.set.next_read_only();
         self.set.next = None;
-        self.sql.tx = Some(id);
-        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
-        // (The next transaction's level is said at its BEGIN only.)
-        let usual = self.set.isolation;
-        let level = self.set.next_isolation.take().unwrap_or(usual);
-        self.set.isolation = level;
-        self.sql.opts = self.set.frame();
-        let ans = self.sql.run(&db, "BEGIN");
-        self.set.isolation = usual;
-        self.sql.opts = self.set.frame();
-        if !ans.contains("\"ok\":true") {
-            self.sql.tx = None;
-            return self.answer(&ans, false, more, false);
-        }
+        // (The next transaction's level is said with its first statements only.)
+        let level = self.set.next_isolation.take().unwrap_or(self.set.isolation);
+        (self.sql.tx, self.sql.begin, self.sql.begun) = (Some(id), Some(level.name()), false);
         self.in_tx = true;
         if snapshot && level == nadb_sql::session::Isolation::RepeatableRead {
             // (The first read sets the moment that all of them see.)
+            let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let ans = self.sql.run(&db, "SELECT 1");
             if !ans.contains("\"ok\":true") {
                 let _ = self.sql.run(&db, "ROLLBACK");
@@ -3172,6 +3163,11 @@ impl Conn {
 
     /// COMMIT or ROLLBACK the open transaction; on an error, answer it.
     fn end_tx(&mut self, what: &str, more: bool) -> bool {
+        if self.sql.begin.is_some() && !self.sql.begun {
+            // Nothing was asked in it.
+            (self.sql.tx, self.sql.begin, self.in_tx) = (None, None, false);
+            return true;
+        }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         let ans = self.sql.run(&db, what);
         self.sql.tx = None;

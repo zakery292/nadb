@@ -45,7 +45,7 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   const clean = async () => {
     for (const m of ['w_rs_hs', 'w_rs_rs', 'w_rs_es', 'w_rs_m']) await R(`DROP TOKEN MAPPING IF EXISTS ${m}`);
     await R(`DROP DATABASE IF EXISTS ${DB}`, 'DROP USER IF EXISTS w_rs_svc, w_rs_plain, w_rs_free, w_rs_all, w_rs_gone, w_rs_view, w_rs_def', 'DROP ROLE IF EXISTS w_rs_user, w_rs_admin, w_rs_no');
-    
+
   };
   await clean();
   await R(
@@ -210,6 +210,15 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     await c.query('BEGIN'); await c.query('SET LOCAL nadb.token = ?', [ann]); await c.query('UPDATE t SET n = 5 WHERE id = 1');
     await R(`CREATE POLICY more ON ${DB}.open USING (TRUE)`, `DROP POLICY more ON ${DB}.open`);
     is('of another table: no harm', await err(c.query('COMMIT')), 0);
+  }
+  // (BEGIN goes with the first statement: one that is refused leaves it as open.)
+  for (const [q, code] of [["INSERT INTO t VALUES (90, 'bob', 0, '')", 1369], ["INSERT INTO t VALUES (91, 'ann', 0, 'x') ON DUPLICATE KEY UPDATE owner = nosuch", 1054], ["SELECT * FROM mysql.user", null], ["INSERT INTO t VALUES (2, 'ann', 0, '')", 1062]]) {
+    await c.query('BEGIN'); await c.query('SET LOCAL nadb.token = ?', [ann]);
+    const got = await err(c.query(q));
+    is(`first in it: ${q}`, code === null ? got !== 0 : got, code === null ? true : code);
+    await c.query('UPDATE t SET n = n + 10 WHERE id = 1');
+    is('then', await err(c.query('ROLLBACK')), 0);
+    is('rolled back', await col(root, `SELECT n FROM ${DB}.t WHERE id = 1`), [5]);
   }
 
   // --- a session's token, and pools

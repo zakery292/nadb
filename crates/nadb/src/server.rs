@@ -318,6 +318,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     nadb_sql::alter::CHUNKED.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
     let mut overlay = Overlay::default();
+    let mut looked_for_spaces = false;
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
@@ -918,6 +919,12 @@ pub fn serve(opts: ServeOpts) -> ! {
             if applied {
                 renew(&mut catalog, &mut accounts_changed, &store).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+                if !looked_for_spaces {
+                    looked_for_spaces = true;
+                    if let (Ok(view), Some(cat)) = (store.view(store.applied()), &catalog) {
+                        look_for_spaces(view, cat, opts.dir.join(SPACES_LOOKED));
+                    }
+                }
             }
             // Reads (SELECT, SHOW) run on their own threads over a frozen
             // view while the loop goes on: past the writes that wait, seeing
@@ -932,6 +939,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 });
                 let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
+                begin_with(&mut txs, &opts, &shared_catalog);
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
                 let tx_batch = match tx {
@@ -1134,6 +1142,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, mut opts)) = at.and_then(|i| sql_queue.remove(i)) {
+                    begin_with(&mut txs, &opts, &shared_catalog);
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
@@ -1166,7 +1175,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), through: HashSet::new(), wrote: false, rights: Vec::new() });
+                            txs.insert(id, Tx::new(current, began_with, opts.conn, opts.who.as_ref().map(|w| w.isolation).unwrap_or_default()));
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -1869,6 +1878,40 @@ pub fn serve(opts: ServeOpts) -> ! {
                 die("store thread stopped");
             }
         }
+    }
+}
+
+/// There once no table held a row that `look_for_spaces` looks for.
+const SPACES_LOOKED: &str = "char-spaces-looked";
+
+/// Tell of the rows an older version wrote with spaces at the end of a CHAR
+/// (nadb_sql::upkeep), beside all other work. A node looks when it first
+/// becomes the Peacekeeper, from when on all rows are written as they
+/// should be, and not again once there are none.
+fn look_for_spaces(view: nadb_store::View, cat: &Catalog, done: std::path::PathBuf) {
+    if done.exists() {
+        return;
+    }
+    let tables: Vec<_> = cat.all().filter(|t| nadb_sql::upkeep::may_hold_spaces(t)).cloned().collect();
+    let started = thread::Builder::new().name("char-spaces".into()).stack_size(SMALL_STACK).spawn(move || {
+        crate::prio::background();
+        let mut clean = true;
+        for t in tables {
+            let mut n = 0u64;
+            for (_, v) in view.clone().range(&nadb_sql::catalog::prefix(t.id, 0), Some(&nadb_sql::catalog::prefix(t.id, 1))) {
+                n += nadb_sql::upkeep::holds_spaces(&t, &v) as u64;
+            }
+            if n > 0 {
+                clean = false;
+                eprintln!("nadb: {}: {}", t.name, nadb_sql::upkeep::spaces_told(&t, n));
+            }
+        }
+        if clean {
+            let _ = std::fs::write(&done, "");
+        }
+    });
+    if let Err(e) = started {
+        no_thread("char-spaces", &e);
     }
 }
 
@@ -2585,6 +2628,8 @@ fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: Nod
                         }
                     } else if t.starts_with("views:") {
                         tx.old_port = true;
+                    } else if let Some(l) = t.strip_prefix("begin:") {
+                        tx.begin = Isolation::read(l);
                     } else if t == "nofk" {
                         tx.nofk = true;
                     } else {
@@ -2981,7 +3026,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
             )
         })
         .collect();
-    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None, cs: nadb_sql::value::Charset::Full };
+    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None, cs: nadb_sql::value::Charset::Full, fixed: false };
     let mut rows = String::new();
     for (i, r) in rs.rows.iter().enumerate() {
         if i > 0 {
@@ -3284,6 +3329,8 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
     tx: Option<u64>,
+    /// `tx` begins here, if it has not yet.
+    begin: Option<Isolation>,
     nofk: bool,
     /// Sent with a statement that asks for them.
     who: Option<Box<Session>>,
@@ -3473,6 +3520,23 @@ struct Tx {
     later: std::sync::Arc<std::sync::Mutex<Later>>,
     /// Whose rights its writes were made with, and what those were.
     rights: Vec<Rights>,
+}
+
+/// A statement that its transaction begins with. (When it is taken up: a table
+/// made just before must be in the catalog the transaction starts from.)
+fn begin_with(txs: &mut HashMap<u64, Tx>, opts: &SqlOpts, shared: &SharedCatalog) {
+    if let (Some(id), Some(level)) = (opts.tx, opts.begin) {
+        txs.entry(id).or_insert_with(|| {
+            let (gen, cat) = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            Tx::new(gen, cat, opts.conn, level)
+        });
+    }
+}
+
+impl Tx {
+    fn new(catalog_gen: u64, began_with: Option<std::sync::Arc<Catalog>>, conn: u64, level: Isolation) -> Tx {
+        Tx { batch: Default::default(), log: TxLog::default(), catalog_gen, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn, locks: Default::default(), unread: 0, level, later: Default::default(), snap: None, views: HashSet::new(), through: HashSet::new(), wrote: false, rights: Vec::new() }
+    }
 }
 
 /// A transaction's own writes were made to the rows of the present; its

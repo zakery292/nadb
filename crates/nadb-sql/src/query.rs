@@ -35,6 +35,8 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "years.rs"]
+mod years;
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]
@@ -70,7 +72,7 @@ impl Column {
     pub(crate) fn shown_kind(&self) -> Kind {
         self.kind.clone().unwrap_or_else(|| match self.whole {
             Some(unsigned) => Kind::Int { bits: 64, unsigned },
-            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full },
+            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false },
         })
     }
 
@@ -902,7 +904,7 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
     match e {
         // LONGTEXT, as MySQL (P170: it was VAR_STRING).
-        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }),
+        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }),
         Expr::Func(n, a) if n == "json_value" => match a.get(2) {
             Some(Expr::Lit(Lit::Str(ty))) => crate::eval::cast_kind(ty),
             _ => None,
@@ -1197,7 +1199,8 @@ fn into_kind(e: &Expr, kind: &Kind, sources: &Sources) -> Expr {
 fn as_members(e: &Expr, sources: &Sources) -> Expr {
     let mut any = false;
     walk(e, &mut |x| any |= members_of(x, sources).is_some());
-    if any { members_in(e, sources) } else { e.clone() }
+    let e = years::as_years(e, sources);
+    if any { members_in(&e, sources) } else { e.into_owned() }
 }
 
 fn members_in(e: &Expr, sources: &Sources) -> Expr {
@@ -1829,7 +1832,7 @@ fn exact(v: &Value, kind: &Kind) -> Option<Value> {
     if text_col != matches!(v, Value::Text(_) | Value::Bytes(_)) {
         return None;
     }
-    let c = v.clone().coerce(kind).ok()?;
+    let c = v.clone().sought(kind).ok()?;
     (compare(&c, v) == Some(std::cmp::Ordering::Equal)).then_some(c)
 }
 
@@ -3271,7 +3274,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
-    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
         let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
@@ -4247,7 +4250,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
             kind: match (c.kind.clone(), c.mode) {
                 // A computed text's collation is its column's (REGEXP_REPLACE
                 // of a _bin column stays _bin when held).
-                (Some(Kind::Text { max_chars, max_bytes, members, cs, .. }), Some(m)) if c.table.is_empty() => Kind::Text { max_chars, max_bytes, mode: m, members, cs },
+                (Some(Kind::Text { max_chars, max_bytes, members, cs, fixed, .. }), Some(m)) if c.table.is_empty() => Kind::Text { max_chars, max_bytes, mode: m, members, cs, fixed },
                 (Some(k), _) => k,
                 (None, _) => if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) },
             },
@@ -4360,7 +4363,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     // as a BLOB); its rows are checked against it below.
     for (c, w) in first.columns.iter_mut().zip(width.iter_mut()) {
         if let (None, Some(n @ 1..)) = (&c.kind, *w) {
-            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full });
+            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false });
         }
     }
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
@@ -4420,7 +4423,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
 
 /// A column type for a computed derived-table column, from its values.
 fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>) -> Kind {
-    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full };
+    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false };
     let mut vals = vals.into_iter().filter(|v| !v.is_null());
     let first = vals.next();
     // (Numbers and texts together are held as texts.)
@@ -5973,9 +5976,7 @@ fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str)
     if at.ignore {
         return crate::adjust::adjusted(v, &t.columns[ci], at, ctx, s);
     }
-    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, at.row))?;
-    crate::session::check_date(&t.columns[ci], &v, s, false)?;
-    Ok(v)
+    crate::adjust::strict(v, &t.columns[ci], at.row, ctx, s)
 }
 
 /// The writes of an UPDATE, row by row.
@@ -8236,8 +8237,8 @@ mod tests {
         assert_eq!(q(&db, "SELECT id FROM t WHERE id < 4 ORDER BY e DESC"), vec![vec!["3"], vec!["2"], vec!["1"]]);
         run(&db, "UPDATE t SET i = e WHERE id = 3").unwrap();
         assert_eq!(q(&db, "SELECT i FROM t WHERE id = 3"), vec![vec!["3"]]);
-        assert!(run(&db, "INSERT INTO t VALUES (5, 4, 1, 0)").unwrap_err().contains("allowed values"));
-        assert!(run(&db, "INSERT INTO t VALUES (5, 1, 'q', 0)").unwrap_err().contains("allowed values"));
+        assert!(run(&db, "INSERT INTO t VALUES (5, 4, 1, 0)").unwrap_err().contains("Data truncated for column 'e' at row 1"));
+        assert!(run(&db, "INSERT INTO t VALUES (5, 1, 'q', 0)").unwrap_err().contains("Data truncated for column 'w' at row 1"));
     }
 
     #[test]
