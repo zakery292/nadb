@@ -1,6 +1,6 @@
 // Row policies and signed tokens (docs/06 section 3) on a running nadb:
 //   node compat/rows.js [host:port] [--other host:port] [--http host:port] [--rows N]
-// --http: that node's console, of a cluster with a key: what it shows is held to the same.
+// --http: the consoles of the nodes (with commas between), of a cluster with a key: what it shows is held to the same.
 // Makes the database w_rowsec and accounts and roles named w_rs_*, and drops
 // them at the end. NADB_USER / NADB_PWD: an administrator.
 const mysql = require('mysql2/promise');
@@ -379,8 +379,7 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   }
 
   // --- the HTTP API
-  const web = arg('--http');
-  if (web) {
+  for (const web of (arg('--http') || '').split(',').filter(Boolean)) {
     const login = async (user) => (await (await fetch(`http://${web}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ user, password: 'p' }) })).json()).token;
     const get = async (user, path) => { const r = await fetch(`http://${web}${path}`, { headers: { authorization: `Bearer ${await login(user)}` } }); return [r.status, await r.json()]; };
     const see = async (user, t, more = '') => { const [s, j] = await get(user, `/api/rows?table=${DB}.${t}${more}`); return j.rows || [s, j.error]; };
@@ -409,7 +408,7 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     is('http: a role does not log in', await login('w_rs_webr'), undefined);
     const old = await login('w_rs_web'); await R('DROP USER w_rs_web', "CREATE USER w_rs_web IDENTIFIED BY 'p'", `GRANT SELECT ON ${DB}.* TO w_rs_web`); await settle();
     is('http: an account made again', (await (await fetch(`http://${web}/api/status`, { headers: { authorization: `Bearer ${old}` } })).json()).error, 'ended');
-    await R('DROP USER w_rs_web', 'DROP ROLE w_rs_webr');
+    await R('DROP USER w_rs_web', 'DROP ROLE w_rs_webr', `DROP VIEW ${DB}.hv`, `DROP TABLE ${DB}.h, ${DB}.hp`);
   }
 
   // --- a transaction that reads an earlier moment: rights and policies of now

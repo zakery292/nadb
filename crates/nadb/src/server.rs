@@ -706,12 +706,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     // For an account: on a thread, as its policies may pass
                     // over many rows.
                     cmd @ (Cmd::Rows { .. } | Cmd::Count(_)) if who.is_some() => {
-                        let rd = StoreReader { store: &store, at: store.applied() };
-                        if catalog.is_none() {
-                            catalog = Catalog::load(&rd).ok();
-                        }
-                        let at = rd.at;
-                        match (&catalog, store.view(at)) {
+                        // (The accounts too as they are now: nobody else
+                        // reads them again on a node that does not lead.)
+                        let known = renew(&mut catalog, &mut accounts_changed, &store).is_ok();
+                        let at = store.applied();
+                        match (catalog.as_ref().filter(|_| known), store.view(at)) {
                             _ if counting.load(std::sync::atomic::Ordering::SeqCst) >= 4 => {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             }
@@ -917,15 +916,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {
-                if catalog.is_none() || accounts_changed {
-                    let base = StoreReader { store: &store, at: store.applied() };
-                    let new = match catalog.take() {
-                        Some(c) => nadb_sql::acl::Acl::load(&base, &c).map(|a| Catalog { acl: std::sync::Arc::new(a), ..c }),
-                        None => Catalog::load(&base),
-                    };
-                    catalog = Some(new.unwrap_or_else(|e| die(&format!("catalog: {}", e))));
-                    accounts_changed = false;
-                }
+                renew(&mut catalog, &mut accounts_changed, &store).unwrap_or_else(|e| die(&format!("catalog: {}", e)));
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
             }
             // Reads (SELECT, SHOW) run on their own threads over a frozen
@@ -4280,6 +4271,19 @@ fn value_json(v: &nadb_sql::value::Value, kind: &nadb_sql::value::Kind) -> Strin
 }
 
 /// One page of a table's rows in primary-key order, with column metadata.
+/// The catalog, with its accounts, as of the last entry applied.
+fn renew(catalog: &mut Option<Catalog>, accounts_changed: &mut bool, store: &Store) -> Result<(), String> {
+    if catalog.is_none() || *accounts_changed {
+        let base = StoreReader { store, at: store.applied() };
+        *catalog = Some(match catalog.take() {
+            Some(c) => nadb_sql::acl::Acl::load(&base, &c).map(|a| Catalog { acl: Arc::new(a), ..c })?,
+            None => Catalog::load(&base)?,
+        });
+        *accounts_changed = false;
+    }
+    Ok(())
+}
+
 /// ROWS and COUNT for an account: the rows and columns its SELECT would see,
 /// by the accounts, grants and policies of the same moment as the rows.
 fn read_as(who: &nadb_sql::acl::Who, cat: &Catalog, rd: &dyn Reader, at: u64, cmd: Cmd) -> String {

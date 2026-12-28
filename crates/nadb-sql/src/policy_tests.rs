@@ -687,7 +687,8 @@ fn as_if_only_the_allowed_rows_were_there() {
             }
             for t in ["a", "b"] {
                 let all = format!("SELECT * FROM {} ORDER BY id", t);
-                assert_eq!(full.ask(&all, &me), few.ask(&all, &plain), "seed {} round {} rule {} after\n{}", seed, round, rule, sql);
+                // (Without a primary key, ids that are equal come in any order.)
+                assert_eq!(sorted(&all, full.ask(&all, &me)), sorted(&all, few.ask(&all, &plain)), "seed {} round {} rule {} after\n{}", seed, round, rule, sql);
             }
             assert_eq!(hidden(&full, &few), kept, "seed {} round {} rule {} changed hidden rows\n{}", seed, round, rule, sql);
         }
