@@ -175,7 +175,7 @@ fn last_line(dir: &Path, id: usize) -> String {
 }
 
 /// As a shell takes it.
-fn quoted(t: &str) -> String {
+pub fn quoted(t: &str) -> String {
     if t.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b)) { t.into() } else { format!("'{}'", t.replace('\'', "'\\''")) }
 }
 

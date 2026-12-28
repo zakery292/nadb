@@ -1,6 +1,7 @@
 //! nadb — Not Another Database (experimental).
 //!
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
+//!   nadb setup  [--plan FILE] [--yes | --check | --undo] [--user NAME] [--password-file FILE] [--json]   a cluster on machines that ssh reaches: asks, looks, shows the plan, does it (docs/13-setup.md)
 //!   nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] [--json]   this machine as node N: a systemd service (docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
@@ -57,6 +58,8 @@ mod settings;
 mod skip;
 mod top;
 mod reach;
+mod remote;
+mod setup;
 mod trial;
 mod restore;
 mod http;
@@ -134,12 +137,12 @@ fn real_main() {
     if args.first().is_none_or(|a| !matches!(a.as_str(), "install" | "account")) {
         conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
     }
-    // (`uninstall --undo NAME`.)
+    // (`uninstall --undo NAME`, and `setup --undo` alone.)
     let valued = |a: &str| VALUED.contains(&a) || a == "--undo" && args[0] == "uninstall";
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -151,6 +154,7 @@ fn real_main() {
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
             Some("try") => &["--dir", "--port", "--stop"],
             Some("install") => &["--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
+            Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
@@ -176,7 +180,7 @@ fn real_main() {
                         die(&format!("{} needs a value", a));
                     }
                     i += 1;
-                } else if !FLAGS.contains(&a) {
+                } else if !FLAGS.contains(&a) && a != "--undo" {
                     die(&format!("unknown option {} (options take no '=': write --db NAME, and flags alone)", a));
                 }
             }
@@ -247,6 +251,20 @@ fn real_main() {
                 die("usage: nadb try [--dir DIR] [--port N] [--stop]");
             }
             trial::run(trial::Ask { dir: get("--dir"), port: get("--port"), stop: flag("--stop") }).unwrap_or_else(|e| die(&e));
+        }
+        Some("setup") => {
+            if let Some(p) = positional.first() {
+                die(&format!("setup does not take '{}'", p));
+            }
+            let json = flag("--json");
+            let done = setup::run(setup::Ask { plan: get("--plan"), yes: flag("--yes"), check: flag("--check"), undo: flag("--undo"), json, user: get("--user"), password_file: get("--password-file") });
+            if let Err(e) = done {
+                if json {
+                    println!("{}", json::obj([("step", "end".into()), ("ok", false.into()), ("error", e.into())]));
+                    std::process::exit(1);
+                }
+                die(&e);
+            }
         }
         Some("reach") => {
             let id = get("--id").and_then(|n| n.parse().ok()).unwrap_or_else(|| die("reach needs --id N"));
