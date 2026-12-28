@@ -295,18 +295,18 @@ fn boolean(e: &Expr) -> bool {
 }
 
 /// The text of a table's constraint names after a rename: those of the form
-/// `<old>_chk_<n>` follow the table, as in MySQL.
+/// `<old>_chk_<n>` and `<old>_ibfk_<any>` follow the table, as in MySQL.
 pub(crate) fn rename_own(sql: &str, old: &str, new: &str) -> Result<String, String> {
     let toks = tokenize(sql).map_err(|e| format!("{:?}", e))?;
-    let pre = format!("{}_chk_", old);
     let mut out = sql.to_string();
     for w in toks.windows(3).rev() {
         let (Tok::Word(a), Tok::Word(n) | Tok::Quoted(n), Tok::Word(c)) = (&w[0].tok, &w[1].tok, &w[2].tok) else { continue };
-        if !a.eq_ignore_ascii_case("CONSTRAINT") || !c.eq_ignore_ascii_case("CHECK") {
+        let kind = if c.eq_ignore_ascii_case("CHECK") { "chk" } else { "ibfk" };
+        if !a.eq_ignore_ascii_case("CONSTRAINT") || kind == "ibfk" && !c.eq_ignore_ascii_case("FOREIGN") {
             continue;
         }
-        if let Some(k) = n.strip_prefix(&pre).filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-            out.replace_range(w[1].start..w[1].end, &format!("`{}_chk_{}`", new.replace('`', "``"), k));
+        if let Some(k) = n.strip_prefix(&format!("{}_{}_", old, kind)).filter(|k| !k.is_empty() && (kind == "ibfk" || k.bytes().all(|b| b.is_ascii_digit()))) {
+            out.replace_range(w[1].start..w[1].end, &format!("`{}_{}_{}`", new.replace('`', "``"), kind, k));
         }
     }
     Ok(out)

@@ -53,6 +53,8 @@ struct WCol {
 /// The table being altered, element by element.
 struct Work {
     short: String,
+    /// ... with its database.
+    full: String,
     cols: Vec<WCol>,
     primary: Option<Index>,
     indexes: Vec<(String, Index)>,
@@ -271,7 +273,7 @@ fn key_name(ix: &Index, taken: &[(String, Index)]) -> String {
 impl Work {
     fn from(ct: &CreateTable, old: &TableDef) -> Result<Work, String> {
         let short = old.name.rsplit('.').next().unwrap_or(&old.name).to_string();
-        let mut w = Work { short: short.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone(), made: vec![] };
+        let mut w = Work { short: short.clone(), full: old.name.clone(), cols: vec![], primary: None, indexes: vec![], fks: vec![], checks: vec![], options: ct.options_src.clone(), made: vec![] };
         let mut k = 0;
         let mut inline_unique = Vec::new();
         for (e, src) in &ct.elements {
@@ -533,6 +535,11 @@ impl Work {
                     *c = to.to_string();
                 }
             }
+            // (One that refers to the table itself.)
+            let own = fk.ref_table.eq_ignore_ascii_case(if fk.ref_table.contains('.') { &self.full } else { &self.short });
+            for c in fk.ref_columns.iter_mut().filter(|c| own && c.eq_ignore_ascii_case(from)) {
+                *c = to.to_string();
+            }
         }
         Ok(())
     }
@@ -654,7 +661,7 @@ impl Work {
                 }
                 self.set_texts_default(&charset, &collate);
             }
-            AlterAction::RenameTable(_) => return Err("RENAME with other changes in one ALTER TABLE is not supported yet: rename in its own statement".into()),
+            AlterAction::RenameTable(_) => return Err("RENAME TO is refnames::alter_and_rename's".into()),
             AlterAction::RenameColumn { from, to } => {
                 let i = self.col(from).ok_or_else(|| format!("Unknown column '{}' in '{}'", from, self.short))?;
                 if self.col(to).is_some_and(|j| j != i) {
@@ -833,7 +840,11 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             AlterAction::DropCheck(_) | AlterAction::Enforce { .. } | AlterAction::ByCopy => true,
             _ => false,
         };
-        w.apply(act, &exprs)?;
+        w.apply(act, &exprs).map_err(|e| match act {
+            // (What MySQL says first.)
+            AlterAction::DropColumn(n) if e.starts_with("dropping primary key") => crate::fk::needed_column(cat, &old, |c| !c.eq_ignore_ascii_case(n)).err().unwrap_or(e),
+            _ => e,
+        })?;
     }
     w.fk_indexes(&before_fks, &had)?;
     w.name_checks();
@@ -847,11 +858,6 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
     Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
-    if !s.no_fk_checks {
-        crate::fk::check_create(&cat2, &new)?;
-        crate::fk::check_referrers(&cat2, &new)?;
-    }
-
     // Where each new column's values come from.
     let from: Vec<Option<usize>> = new
         .columns
@@ -862,8 +868,18 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             false => w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)),
         })
         .collect();
+    // (The keys of other tables that refer to a renamed column follow.)
+    let followed = crate::refnames::follow(&mut cat2, &old, &new, &from)?;
+    crate::fk::still_referred(cat, &cat2, (&old, &new), &from)?;
+    if !s.no_fk_checks {
+        crate::fk::check_create(&cat2, &new)?;
+        crate::fk::check_referrers(&cat2, &new)?;
+    }
     crate::bycopy::stays_virtual(&old, &new, &from)?;
     let by_copy = crate::bycopy::copies(a, (&ct, &old), (&new_ct, &new), &from, !s.no_fk_checks);
+    if by_copy && crate::refnames::of_a_key(cat, &old, &new, &from) {
+        return Err("ALGORITHM=COPY is not supported. Reason: Columns participating in a foreign key are renamed. Try ALGORITHM=INPLACE.".into());
+    }
     let counted = || altered(if by_copy { rd.count(&prefix(old.id, 0), &prefix(old.id, 1)) as u64 } else { 0 });
 
     // Only defaults change: the rows stay as they are (as MySQL, which
@@ -880,6 +896,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
+        crate::refnames::put(&mut batch, &followed);
         // AUTO_INCREMENT=n: the next id is n, or past the ids used (MySQL).
         for act in &a.actions {
             let AlterAction::TableOption(k, val) = act else { continue };
@@ -910,6 +927,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
+        crate::refnames::put(&mut batch, &followed);
         return Ok((batch, counted()));
     }
     // Other names, and new columns at the end that are NULL in the rows there
@@ -919,6 +937,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         let mut v = old.id.to_be_bytes().to_vec();
         v.extend_from_slice(sql.as_bytes());
         batch.put(catalog_table_key(&name), v);
+        crate::refnames::put(&mut batch, &followed);
         return Ok((batch, counted()));
     }
     let new_ai = w.cols.iter().any(|c| c.auto_increment && c.origin.is_none());
@@ -971,7 +990,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     // Rows must satisfy the foreign keys of the new definition (checked once
     // all are written, so a self-reference finds rows later in the scan).
-    if !s.no_fk_checks && !new.foreign_keys.is_empty() {
+    if let Some(new) = crate::refnames::to_ask(&old, &new, &from).filter(|_| !s.no_fk_checks) {
         for vals in &written {
             crate::fk::check_child(&cat2, &new, vals, None, rd, &batch)?;
         }
@@ -980,7 +999,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     // definition (review of 95e2e62: a parent column changed to a binary
     // collation left a child 'ABC' under parent 'abc').
     if !s.no_fk_checks {
-        for c in crate::fk::referrers(&cat2, &new) {
+        for c in crate::refnames::referrers_to_ask(&cat2, &old, &new, &from) {
             for (_, bytes) in table_keys(rd, c.id).iter().filter(|(k, _)| k.starts_with(&prefix(c.id, 0))) {
                 let vals = row_decode(bytes, c.columns.len())?;
                 crate::fk::check_child(&cat2, &c, &vals, None, rd, &batch).map_err(|e| referrer_error(&name, &c.name, e))?;
@@ -990,6 +1009,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut v = old.id.to_be_bytes().to_vec();
     v.extend_from_slice(sql.as_bytes());
     batch.put(catalog_table_key(&name), v);
+    crate::refnames::put(&mut batch, &followed);
     Ok((batch, altered(if by_copy { written.len() as u64 } else { 0 })))
 }
 
@@ -1007,7 +1027,7 @@ fn rows_stay(old: &TableDef, new: &TableDef, from: &[Option<usize>]) -> bool {
         && new.columns.iter().enumerate().all(same)
         && parts(&old.pk, &new.pk)
         && keys
-        && new.foreign_keys.iter().all(|f| old.foreign_keys.contains(f))
+        && crate::refnames::same_keys(old, new, from)
         && new.checks.iter().filter(|c| c.active()).all(|c| c.asked_in(old))
 }
 
@@ -1366,6 +1386,10 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
     };
     let mut cat2 = cat.clone();
     Arc::make_mut(&mut cat2.tables).insert(c.name.clone(), new.clone());
+    let followed = match crate::refnames::follow(&mut cat2, &old, &new, &c.from) {
+        Ok(f) => f,
+        Err(e) => return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: {}", e))),
+    };
     // (New hidden row ids keep one salt through the copy: rows stay in
     // their order from chunk to chunk.)
     let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, row_salt: Some(c.new_id as u64), ..Ctx::default() };
@@ -1401,11 +1425,11 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 c.rng = ctx.rng;
             }
             Phase::OwnKeys => {
-                if !c.fk_checks || new.foreign_keys.is_empty() {
+                let Some(new) = crate::refnames::to_ask(&old, &new, &c.from).filter(|_| c.fk_checks) else {
                     c.phase = Phase::Referrers;
                     c.at = Vec::new();
                     return Ok(());
-                }
+                };
                 let (page, more) = rd.scan_page(&c.at, &prefix(c.new_id, 1), chunk_rows(), false);
                 for (_, v) in &page {
                     let vals = row_decode(v, new.columns.len())?;
@@ -1420,7 +1444,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 }
             }
             Phase::Referrers => {
-                let kids: Vec<Arc<TableDef>> = if c.fk_checks { crate::fk::referrers(&cat2, &new).into_iter().filter(|k| k.name != c.name).collect() } else { Vec::new() };
+                let kids: Vec<Arc<TableDef>> = if c.fk_checks { crate::refnames::referrers_to_ask(&cat2, &old, &new, &c.from) } else { Vec::new() };
                 // The table being read, or the next one by name.
                 let Some(kid) = kids.iter().find(|k| c.child.is_empty() || k.name.as_str() >= c.child.as_str()).cloned() else {
                     // (A policy may have been made while it was copied.)
@@ -1452,6 +1476,17 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         return Some(fail(c.name.clone(), c.new_id, e));
     }
     if batch.changes.contains_key(&catalog_table_key(&c.name)) {
+        crate::refnames::put(&mut batch, &followed);
+        // (A table that is being copied itself has its new definition here.)
+        for (k, v) in rd.scan(&p, &prefix_end(&p), usize::MAX) {
+            if let Some(mut other) = Copying::decode(&v).filter(|o| o.old_id != c.old_id) {
+                let sql = crate::refnames::follow_text(&other.sql, &other.name, &old, &new, &c.from);
+                if sql != other.sql {
+                    other.sql = sql;
+                    batch.put(k, other.encode());
+                }
+            }
+        }
         return Some(Step::Done { batch, table: c.name, rows: if c.by_copy { c.rows } else { 0 } });
     }
     batch.put(key, c.encode());

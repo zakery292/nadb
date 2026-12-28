@@ -381,6 +381,23 @@ COLUMN a FLOAT NULL`), defaults, comments, checks that go. Not yet, though
 MySQL can: a new column with a default or between others, one that goes, a
 longer VARCHAR. `ALGORITHM=INSTANT` is read and does not refuse a copy.
 
+**Foreign keys of other tables** follow a column that is renamed (`RENAME
+COLUMN`, `CHANGE`), in the same log entry, with `foreign_key_checks` on and off
+(`refnames.rs`); a table's keys to itself too, and those of a table that is
+being copied. An open transaction that used one of these tables gets 1213. As
+in MySQL a column a key refers to cannot go (1829), nor its index (1553), nor
+get a type that does not fit (3780), and `ALGORITHM=COPY` cannot rename it
+(1846). `RENAME TO` may stand beside other changes; for a table with a policy,
+or one large enough to be copied in pieces, it is refused (1235). Rows
+written with `foreign_key_checks = 0` are asked for their parent only by an
+ALTER that adds the key or changes a type in it.
+
+A row may be its own parent (`up = id`). As in MySQL such a row cannot be
+deleted while the key is `RESTRICT` (1451: set `up` to NULL first), and no
+UPDATE cascades within one table: a referred value that changes is 1451 there,
+whatever the key says. Not as MySQL: a cascade that comes back
+to the row it began with, through another table, is refused (1452).
+
 A big table is copied in pieces (at most 5,000 rows, 1 MiB or 50 ms each), one
 log entry a piece, and the last entry swaps the tables. There is no limit on
 rows. While it runs:

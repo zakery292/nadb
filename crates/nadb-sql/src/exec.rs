@@ -437,7 +437,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::EndTemporary { .. } => unreachable!("answered above"),
         Stmt::AlterTable(a) => {
             return match a.actions.as_slice() {
-                [ast::AlterAction::RenameTable(to)] => crate::ddl::rename(&[(a.name.clone(), to.clone())], cat, s),
+                x if x.iter().any(|x| matches!(x, ast::AlterAction::RenameTable(_))) => crate::refnames::alter_and_rename(a, cat, rd, ctx, s),
                 _ => crate::alter::alter(a, cat, rd, ctx, s),
             }
         }

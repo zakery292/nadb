@@ -376,7 +376,7 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
         Some(FkAction::Restrict) => format!(" ON {} RESTRICT", on),
         Some(FkAction::NoAction) | None => String::new(),
     };
-    let list = |c: &[String]| c.iter().map(|c| name(c)).collect::<Vec<_>>().join(",");
+    let list = |c: &[String]| c.iter().map(|c| name(c)).collect::<Vec<_>>().join(", ");
     // (An unnamed one stays so: with a name it would be another table.)
     for fk in &ct.foreign_keys {
         let to = match fk.ref_table.split_once('.') {

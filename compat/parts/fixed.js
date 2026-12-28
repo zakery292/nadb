@@ -23,4 +23,5 @@ module.exports = [
   list('spellings', 'other ways to write a thing: types, literals, WITH before a write; sql_select_limit, sql_safe_updates, sql_mode ANSI', ['spa', 'spb', 'spc', 'spd']),
   list('written', "dates and X'41' in what is written: SET, VALUES, generated columns, CHECK, and as errors; JSON_CONTAINS of arrays", ['dn', 'ck', 'hx', 'q', 'jc', 'e']),
   list('checks', 'CHECK constraints: what they stop, ALTER TABLE, what is refused', ['cka', 'ckb', 'ckc']),
+  list('keynames', 'columns that foreign keys refer to, renamed, changed and dropped; RENAME TO with other changes', []),
 ];

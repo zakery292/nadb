@@ -75,7 +75,7 @@ fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Result<Link, Strin
             .clone()
     };
     let cols: Vec<usize> = fk.columns.iter().map(|c| child.column(c).ok_or_else(|| format!("Key column '{}' doesn't exist in table (foreign key {})", c, name))).collect::<Result<_, _>>()?;
-    let ref_cols: Vec<usize> = fk.ref_columns.iter().map(|c| parent.column(c).ok_or_else(|| format!("Failed to add the foreign key constraint. Missing column '{}' for constraint '{}' in the referenced table '{}'", c, name, parent.name))).collect::<Result<_, _>>()?;
+    let ref_cols: Vec<usize> = fk.ref_columns.iter().map(|c| parent.column(c).ok_or_else(|| format!("Failed to add the foreign key constraint. Missing column '{}' for constraint '{}' in the referenced table '{}'", c, name, parent.name.rsplit('.').next().unwrap_or("")))).collect::<Result<_, _>>()?;
     if cols.len() != ref_cols.len() {
         return Err(format!("foreign key {} has {} columns but references {}", name, cols.len(), ref_cols.len()));
     }
@@ -143,6 +143,49 @@ pub(crate) fn check_referrers(cat: &Catalog, t: &TableDef) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Every column a foreign key refers to in `t` must be one of those kept.
+pub(crate) fn needed_column(cat: &Catalog, t: &TableDef, kept: impl Fn(&str) -> bool) -> Result<(), String> {
+    for l in incoming(cat, t) {
+        if let Some(&c) = l.ref_cols.iter().find(|c| !kept(&t.columns[**c].name)) {
+            return Err(format!("Cannot drop column '{}': needed in a foreign key constraint '{}' of table '{}'", t.columns[c].name, l.name, l.child.name.rsplit('.').next().unwrap_or("")));
+        }
+    }
+    Ok(())
+}
+
+/// ... and with checks off too: what a key of another table refers to in
+/// `old` is still there in `new`, of a type that goes with it (`before` and
+/// `after`: the catalogs, `from`: the old column each new one is).
+pub(crate) fn still_referred(before: &Catalog, after: &Catalog, (old, new): (&TableDef, &TableDef), from: &[Option<usize>]) -> Result<(), String> {
+    needed_column(before, old, |c| old.column(c).is_none_or(|i| from.contains(&Some(i))))?;
+    // An index has to lead to the rows a key refers to.
+    let leads = |parts: &[crate::catalog::Part], cols: &[usize]| parts.len() >= cols.len() && parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
+    let had = incoming(before, old);
+    for l in incoming(after, new) {
+        let Some(was) = had.iter().find(|w| w.child.id == l.child.id && w.name.eq_ignore_ascii_case(&l.name)) else { continue };
+        if leads(&new.pk, &l.ref_cols) || new.indexes.iter().any(|x| leads(&x.parts, &l.ref_cols)) {
+            continue;
+        }
+        let gone = |n: &str| !new.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(n));
+        let of = if leads(&old.pk, &was.ref_cols) { Some("PRIMARY") } else { old.indexes.iter().find(|x| leads(&x.parts, &was.ref_cols) && gone(&x.name)).map(|x| x.name.as_str()) };
+        if let Some(n) = of {
+            return Err(format!("Cannot drop index '{}': needed in a foreign key constraint", n));
+        }
+    }
+    // (Its own keys too, where what they refer to is there.)
+    let table = Arc::new(new.clone());
+    let own = (0..table.foreign_keys.len()).filter_map(|i| resolve(after, &table, i).ok()).collect::<Vec<_>>();
+    // (Texts may change their character set and collation: with checks on
+    // check_create and check_referrers ask, with checks off it is taken.)
+    let texts = |l: &&Link| l.cols.iter().zip(&l.ref_cols).all(|(&c, &p)| matches!((&l.child.columns[c].kind, &l.parent.columns[p].kind), (Kind::Text { members: None, .. }, Kind::Text { members: None, .. })));
+    incoming(after, new).iter().filter(|l| l.child.id != old.id).chain(&own).filter(|l| !texts(l)).try_for_each(fits)
+}
+
+/// Does a foreign key, of any table, refer to this column of `t`?
+pub(crate) fn refers_to(cat: &Catalog, t: &TableDef, col: &str) -> bool {
+    incoming(cat, t).iter().any(|l| l.ref_cols.iter().any(|&c| t.columns[c].name.eq_ignore_ascii_case(col)))
 }
 
 /// Other tables with a foreign key pointing at `t`.
@@ -312,6 +355,20 @@ pub(crate) fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u
     m.into_iter().collect()
 }
 
+/// Of a key of a table to itself: does MySQL write the index it refers to
+/// before the key's own? It asks when it comes to the latter, so only then a
+/// row counts as its own parent, and a row that refers to itself holds back
+/// its own DELETE (in the order of SHOW KEYS).
+fn own_first(l: &Link) -> bool {
+    let t = &l.parent;
+    let leads = |parts: &[crate::catalog::Part], cols: &[usize]| parts.len() >= cols.len() && parts.iter().zip(cols).all(|(p, c)| p.col == *c && p.prefix.is_none());
+    let place = |cols: &[usize]| {
+        let rest = t.indexes.iter().enumerate().filter(|(_, x)| leads(&x.parts, cols)).map(|(i, x)| (if !x.unique { 3 } else { 1 + x.parts.iter().any(|p| t.columns[p.col].nullable) as usize }, i));
+        leads(&t.pk, cols).then_some((0, 0)).into_iter().chain(rest).min()
+    };
+    place(&l.ref_cols) < place(&l.cols)
+}
+
 /// A child row about to be written: each of its keys must find a parent.
 /// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
 pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
@@ -326,7 +383,18 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
                 continue;
             }
         }
-        if rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 1)?.is_empty() {
+        // A row may be its own parent (`old` is replaced in `batch` already,
+        // what is new is not there yet).
+        let own = |r: &[Value]| l.parent.id == t.id && l.ref_cols.iter().zip(&vals).zip(&rule).all(|((c, v), k)| !r[*c].is_null() && equal_under(k, &r[*c], v));
+        let itself = own(row);
+        if itself && (own_first(&l) || old.is_some_and(own)) {
+            continue;
+        }
+        let mut found = rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 2)?;
+        if itself && old.is_some() {
+            found.retain(|(_, r)| r.as_slice() != row);
+        }
+        if found.is_empty() {
             return Err(format!("Cannot add or update a child row: a foreign key constraint fails ({})", l.sql()));
         }
     }
@@ -357,8 +425,13 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
             }
         }
         let action = if after.is_some() { &l.on_update } else { &l.on_delete };
-        let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault);
-        let children = rows_with(&l.child, &l.cols, &before, &rule, rd, batch, if restrict { 1 } else { usize::MAX })?;
+        // (An UPDATE does not cascade within its own table, as in MySQL.)
+        let restrict = matches!(action, FkAction::Restrict | FkAction::NoAction | FkAction::SetDefault) || new.is_some() && l.child.id == t.id;
+        let own = l.child.id == t.id && l.cols.iter().zip(&before).zip(&rule).all(|((c, v), k)| !old[*c].is_null() && equal_under(k, &old[*c], v));
+        if restrict && own && own_first(&l) {
+            return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql()));
+        }
+        let children = rows_with(&l.child, &l.cols, &before, &rule, rd, batch, if restrict { 2 } else { usize::MAX })?;
         // A row referencing itself, being deleted: not a child left behind.
         let children: Vec<_> = children.into_iter().filter(|(_, r)| !(l.child.id == t.id && new.is_none() && r.as_slice() == old)).collect();
         if children.is_empty() {

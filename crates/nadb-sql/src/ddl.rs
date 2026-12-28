@@ -173,12 +173,12 @@ pub fn rename(pairs: &[(String, String)], cat: &Catalog, s: &Session) -> Result<
         if cat.views.contains_key(&f) {
             return Err(format!("RENAME TABLE of view {} is not supported yet: CREATE OR REPLACE the view under the new name and DROP VIEW the old", f));
         }
+        if state.contains_key(&t) || cat.views.contains_key(&t) {
+            return Err(format!("Table '{}' already exists", short_of(&t)));
+        }
         let Some((id, sql)) = state.remove(&f) else {
             return Err(format!("table {} does not exist", f));
         };
-        if state.contains_key(&t) || f == t || cat.views.contains_key(&t) {
-            return Err(format!("Table '{}' already exists", short_of(&t)));
-        }
         if SYSTEM_DBS.iter().any(|d| d.eq_ignore_ascii_case(db_of(&t))) {
             return Err(format!("Access denied: tables cannot be moved into database '{}'", db_of(&t)));
         }
