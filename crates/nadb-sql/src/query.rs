@@ -3076,10 +3076,16 @@ fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Valu
 
 /// `f`, which works out a constant ahead of the rows: its warnings are
 /// said once for the statement, however often it is worked out (by each
-/// thread of a scan, by the plan and the scan).
+/// thread of a scan, by the plan and the scan). A division by 0 is no
+/// error of a write here: a row's is (an UPDATE of an empty table that
+/// divides by 0 changes nothing and says nothing, as MySQL's).
 fn ahead<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> T {
     let mut said = Vec::new();
+    let divided = ctx.div0.as_ref().map(|d| d.load(std::sync::atomic::Ordering::Relaxed));
     let v = ahead_quietly(ctx, &mut said, f);
+    if let (Some(d), Some(was)) = (&ctx.div0, divided) {
+        d.store(was, std::sync::atomic::Ordering::Relaxed);
+    }
     for w in said {
         ctx.more.warn_ahead(w);
     }

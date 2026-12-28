@@ -246,6 +246,15 @@ mod tests {
             assert_eq!(d.err(sql), want, "{}", sql);
         }
         assert_eq!(d.q("SELECT 1/0"), "NULL");
+        // A table without rows meets no 1/0 (MySQL 8.0.45): with one, a row does.
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, n INT, k INT, KEY (k))");
+        for sql in ["UPDATE e SET n = n + 1 WHERE n = 1/0", "DELETE FROM e WHERE n = 1/0", "UPDATE e SET n = 1 WHERE k = 1/0", "UPDATE e SET n = 1 WHERE id = 1/0"] {
+            d.ok(sql);
+        }
+        d.ok("INSERT INTO e VALUES (1, 1, 1)");
+        for sql in ["UPDATE e SET n = n + 1 WHERE n = 1/0", "DELETE FROM e WHERE n = 1/0"] {
+            assert_eq!(d.err(sql), "Division by 0", "{}", sql);
+        }
         d.ok("INSERT IGNORE INTO t (id, a) VALUES (7, 1/0)");
         d.s.modes = mode_bits("NO_AUTO_VALUE_ON_ZERO");
         d.ok("INSERT INTO t VALUES (0, 1/0, '2026-00-01', '0000-00-00')");
