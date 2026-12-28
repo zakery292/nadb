@@ -56,6 +56,9 @@ module.exports = [
     // (No key serves CONCAT(column), which has the column's collation.)
     confirm: (sql) => sql.replace(/WHERE (\w) /, 'WHERE CONCAT($1) ').replace(/ON x\.(\w)=y\.(\w)/, 'ON CONCAT(x.$1)=CONCAT(y.$2)'),
     reason: 'MySQL misses rows by a key (a tab or a space at the end); without the key it finds those that nadb finds' },
+  { id: 'mysql-text-by-prefix-key', receipt: 'text-by-prefix-key', part: 'collations', kind: 'wrong', sql: /^SELECT COUNT\(\*\) n, COUNT\(\w\) c, .* z FROM co WHERE \w > /,
+    confirm: (sql) => sql.replace(/ z FROM co WHERE (\w) > /, ' z FROM co WHERE CONCAT($1) > '),
+    reason: "MySQL misses rows by a key of a column's first characters (v > 'éœ-' with KEY (v(2))); without the key it finds those that nadb finds" },
   { id: 'mysql-text-by-hash', receipt: 'mysql-text-by-hash', part: 'collations', kind: 'wrong', sql: /^SELECT COUNT\(\*\) (n, MIN\(id\) i FROM co GROUP BY|FROM \(SELECT \w t FROM co UNION SELECT)/,
     confirm: (sql) => sql.replace(/^SELECT COUNT\(\*\) n/, 'SELECT SQL_BIG_RESULT COUNT(*) n')
       .replace(/^SELECT COUNT\(\*\) FROM (.*) UNION SELECT/, 'SELECT COUNT(DISTINCT t) + (COUNT(t) < COUNT(*)) FROM $1 UNION ALL SELECT'),
@@ -226,6 +229,8 @@ module.exports = [
     reason: 'a variable holding a DECIMAL is a column of its own digits, in MySQL of 30' },
   { id: 'variable-that-is-no-date', open: true, receipt: 'date-above-a-variable-refused', part: 'fixed-text', kind: 'refused', sql: /^SELECT COUNT\(\*\) FROM uw WHERE d > @w/, nadb: /^ERR 1525 /,
     reason: "d > @v (all but =) with a text that is no date: refused with 1525, MySQL compares it as a column's text" },
+  { id: 'parameter-after-its-table-changed', open: true, part: 'modes', kind: ['digits', 'wrong'], sql: /^SELECT 1; ALTER TABLE mod_d .* after the prepare(, and back)?; SELECT id, LEAST\(t, \?\) v/,
+    reason: 'LEAST(datetime, ?) once its own table was altered and a value of another kind came: MySQL writes a date with a time and six digits, the same moment; and a number after a date is NULL there, here a text that is compared' },
   { id: 'parameter-type-without-values', open: true, part: 'params', kind: 'type', when: (d) => typesAll(d, (x, y) => /, no values$/.test(x) && /, no values$/.test(y)),
     reason: 'an answer without rows, or with only NULLs, after a statement was prepared again for the kind of a value: MySQL types it by the value it had then (docs/10)' },
   { id: 'parameter-type-after-another', open: true, part: 'params', kind: 'type', sql: /^SELECT id, (IF\(g = 1, \?, i|COALESCE\(d, \?)\)/, when: (d) => typesAll(d, (x, y) => / double$/.test(x) && / int$/.test(y) || / date$/.test(x) && / text$/.test(y)),

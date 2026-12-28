@@ -4,7 +4,7 @@
 //! writes its values as literals of their types.
 
 use nadb_sql::parser::Titles;
-use nadb_sql::query::params::{infer, write, MARK, Param, Sent, Temps, Ty};
+use nadb_sql::query::params::{infer, stands_on, write, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
 use std::sync::Arc;
@@ -16,6 +16,8 @@ pub struct Typed {
     /// (`Own::changes`) and this database. None inside: they cannot be told,
     /// values go in as they are sent.
     of: Option<(u64, u64, String, Option<Vec<Param>>)>,
+    /// The tables of the statement, as they were then (`stands_on`).
+    on: u64,
     /// Their types since a value was of another kind, or a table changed
     /// (MySQL prepares again).
     held: Option<Vec<Ty>>,
@@ -176,9 +178,11 @@ impl Typed {
                 [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
                 _ => None,
             };
-            // (Tables changed since: the parameters keep the types they have,
-            // as in MySQL.)
-            if let Some((_, _, _, Some(p))) = &self.of {
+            // (Its tables changed since: the parameters keep the types they
+            // have, as in MySQL.)
+            let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables));
+            let was = std::mem::replace(&mut self.on, on);
+            if let Some((_, _, _, Some(p))) = self.of.as_ref().filter(|_| was != on) {
                 again = true;
                 self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
             }

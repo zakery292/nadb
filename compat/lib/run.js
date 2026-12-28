@@ -10,7 +10,7 @@
 //        statement a line, {db} is the database, `-- with [1]` its parameters
 //   { name, about, tables, run(ctx) }      anything else (row locks)
 // {db} in any statement is the database; with `second` there is another one
-// beside it, {db}_two.
+// beside it, {db}_two (or the name it gives: parts run at the same time).
 // Optional: tol (for doubles), names (compare column names too).
 const fs = require('fs');
 const path = require('path');

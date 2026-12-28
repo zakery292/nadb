@@ -117,6 +117,31 @@ fn names_of(st: &Stmt, db: &str) -> Vec<String> {
     out
 }
 
+/// A number for the tables that `st` uses, as they are now: another once one
+/// of them is altered or made again, or one below a view. (Only then MySQL
+/// prepares a statement again, not for a change of any other table.)
+pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let (mut left, mut seen) = (names_of(st, &s.database), std::collections::HashSet::new());
+    while let Some(name) = left.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        name.hash(&mut h);
+        if let Some(t) = temps.get(&name) {
+            format!("{:?}", t).hash(&mut h);
+        } else if let Some(t) = cat.tables.get(&name) {
+            format!("{:?}", t).hash(&mut h);
+        } else if let Some(v) = cat.views.get(&name) {
+            v.text.hash(&mut h);
+            let db = v.name.split('.').next().unwrap_or("");
+            left.extend(crate::parse_in(&v.text, db).unwrap_or_default().iter().flat_map(|p| names_of(&p.stmt, db)));
+        }
+    }
+    h.finish()
+}
+
 /// The parameters of `st`, which has `n` of them, read by `parse_marked`.
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
@@ -781,7 +806,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 // (Where a text or a date is taken, that is what the next one is.)
                 (Ty::Text | Ty::Date, Sent::Int | Sent::Dec | Sent::Double, At::Among | At::Branch | At::Value) if params[i].beside && types[i] == params[i].ty => types[i],
                 // (COALESCE(date, ?): a number before does not make the text after it one.)
-                (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => params[i].ty,
+                (Ty::Int | Ty::Dec | Ty::Double, Sent::Text, At::Among | At::Branch) if params[i].beside && matches!(params[i].ty, Ty::Date | Ty::DateTime | Ty::Time) => if params[i].ty == Ty::Date { Ty::Text } else { params[i].ty },
                 // (A number with a point has been one of an INT's kind before.)
                 (Ty::Dec, Sent::Double, _) if params[i].ty == Ty::Int && becomes(Ty::Int, sent[i], &vals[i]) == Ty::Int => Ty::Dec,
                 _ => becomes(types[i], sent[i], &vals[i]),
@@ -809,6 +834,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
                 }
                 (At::Branch | At::Value, Ty::Text) if !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
                 (At::Among | At::Branch | At::Clock, Ty::DateTime) if day && v.len() == 10 => *ty = Ty::Date,
+                (At::Among | At::Branch, Ty::Date) if again && *ty == Ty::DateTime && day && v.len() == 10 => *ty = Ty::Date,
                 (At::Among | At::Branch, Ty::Date | Ty::DateTime | Ty::Time) if match params[i].ty {
                     Ty::Time => day && v.len() == 10 || crate::dates::cast_time(&Value::Text(v.into()), 6) == Value::Null,
                     _ => !day || crate::dates::cast_date(&Value::Text(v.into()), Some(6)) == Value::Null,
@@ -1161,6 +1187,26 @@ mod tests {
         let with = |d| told(&cat, "SELECT 1 FROM pt WHERE d = ?", &Temps::from([(name.clone(), d)])).map(|p| p[0].ty);
         assert_eq!(with(Some(Arc::new(def))), Some(Date));
         assert_eq!(with(None), None);
+    }
+
+    #[test]
+    fn a_statement_stands_on_its_own_tables() {
+        let db = db();
+        for sql in ["CREATE TABLE other (id INT PRIMARY KEY)", "CREATE VIEW vp AS SELECT id, d FROM pt", "CREATE VIEW vv AS SELECT d FROM vp"] {
+            db.ok(sql);
+        }
+        let on = || ["SELECT 1 FROM pt WHERE d = 1", "SELECT 1 FROM vv", "INSERT INTO pt (id) VALUES (1)", "SELECT (SELECT MAX(id) FROM pt)", "UPDATE pt SET d = 1", "SELECT 1 FROM other"].map(|sql| {
+            let st = crate::parse_script(sql).unwrap().pop().unwrap().stmt;
+            stands_on(&st, &Catalog::load(&db).unwrap(), &db.s, &Temps::new())
+        });
+        let was = on();
+        assert_eq!(on(), was);
+        db.ok("CREATE TABLE more (id INT PRIMARY KEY)");
+        db.ok("INSERT INTO pt (id) VALUES (77)");
+        assert_eq!(on(), was);
+        db.ok("ALTER TABLE pt ADD COLUMN extra INT");
+        let now = on();
+        assert_eq!((0..6).filter(|i| now[*i] == was[*i]).collect::<Vec<_>>(), [5]);
     }
 
     fn run(db: &Db, sql: &str, held: &mut Option<Vec<Ty>>, vals: &[(Sent, &str)]) -> String {
