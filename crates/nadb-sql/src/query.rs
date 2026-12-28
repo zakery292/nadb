@@ -32,6 +32,8 @@ pub(crate) mod window;
 pub mod explain;
 #[path = "join.rs"]
 mod join;
+#[path = "lateral.rs"]
+mod lateral;
 use join::{cell, cell_of, join_rows, value_at, Cells};
 
 /// One column of a result.
@@ -231,10 +233,8 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
             return Err(format!("Not unique table/alias: '{}'", self::binding(t)));
         }
-        let mut using = Vec::new();
-        on.iter().for_each(|e| walk(e, &mut |x| if let Expr::Col(Some(q), n) = x { if q.starts_with(crate::parser::USING_LEFT) { using.push(n.to_ascii_lowercase()) } }));
-        let on = on.map(|e| using_left(&e, &out)).transpose()?;
-        out.push(Source { def, binding, using, db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
+        hinted(t, &def)?;
+        out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
         Ok(())
     };
     add(sel_from, false, None)?;
@@ -244,6 +244,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
     for (at, g) in joins.iter().enumerate().flat_map(|(i, j)| j.groups.iter().map(move |g| (i + 1, g))) {
         out[at].groups.push(g.clone());
     }
+    shared_columns(&mut out)?;
     in_brackets(&mut out);
     Ok(Sources { list: out, found: Vec::new().into() })
 }
@@ -273,28 +274,104 @@ fn in_brackets(list: &mut [Source]) {
     }
 }
 
-/// USING's condition with its left columns given to the table before the
-/// join that has them.
-fn using_left(on: &Expr, before: &[Source]) -> Result<Expr, String> {
-    let mut err = None;
-    let e = map_cols(on, &mut |q, n| {
-        let n_left: usize = q?.strip_prefix(crate::parser::USING_LEFT)?.parse().ok()?;
-        let before = &before[before.len() - n_left..];
-        // (One joined USING this column already equals an earlier one.)
-        let mut has = before.iter().filter(|s| {
-            let joined = |on: &Expr| matches!(on, Expr::Binary(_, l, r) if matches!((&**l, &**r), (Expr::Col(Some(_), a), Expr::Col(Some(b), c)) if a.eq_ignore_ascii_case(n) && c.eq_ignore_ascii_case(n) && b.eq_ignore_ascii_case(&s.binding)));
-            let mut parts = Vec::new();
-            s.on.iter().for_each(|e| conjuncts(e, &mut parts));
-            s.def.column(n).is_some() && !parts.iter().any(joined)
-        });
-        match (has.next(), has.next()) {
-            (Some(s), None) => return Some(Expr::Col(Some(s.binding.clone()), n.to_string())),
-            (Some(_), Some(_)) => err = Some(format!("Column '{}' in from clause is ambiguous", n)),
-            _ => err = Some(format!("Unknown column '{}' in 'from clause'", n)),
+/// USING and NATURAL, now that the tables are known: each column they share
+/// is given to the table on either side that has it.
+fn shared_columns(list: &mut [Source]) -> Result<(), String> {
+    use crate::parser::{NATURAL, USING_LEFT};
+    // In the order the joins are made: the one that ends first, and of
+    // those that end at one table the smallest.
+    let mut joins: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+    for (at, x) in list.iter().enumerate() {
+        joins.push((at + 1, 1, at, None));
+        joins.extend(x.groups.iter().enumerate().map(|(i, g)| (at + g.len, g.len, at, Some(i))));
+    }
+    joins.sort_by_key(|j| (j.0, j.1));
+    for (_, _, at, g) in joins {
+        let on = match g {
+            None => list[at].on.clone(),
+            Some(g) => list[at].groups[g].on.clone(),
+        };
+        let Some(on) = on else { continue };
+        // (LATERAL's own condition may stand beside.)
+        let (mut before, mut here, mut names, mut parts, mut all) = (0, 0, Vec::new(), Vec::new(), Vec::new());
+        conjuncts(&on, &mut all);
+        for on in all {
+            match &on {
+                Expr::Func(n, a) if n == NATURAL => {
+                    let [Expr::Lit(Lit::Num(b)), Expr::Lit(Lit::Num(h))] = a.as_slice() else { continue };
+                    (before, here) = (b.parse().unwrap_or(0), h.parse().unwrap_or(0));
+                    let has = |l: &[Source], n: &str| l.iter().any(|s| s.def.column(n).is_some());
+                    for c in list[at..at + here].iter().flat_map(|s| &s.def.columns) {
+                        if !hidden(&c.name) && has(&list[at - before..at], &c.name) && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&c.name)) {
+                            names.push(c.name.clone());
+                        }
+                    }
+                }
+                Expr::Binary(_, l, r) => match (&**l, &**r) {
+                    (Expr::Col(Some(l), n), Expr::Col(Some(r), _)) if l.starts_with(USING_LEFT) => {
+                        before = l[USING_LEFT.len()..].parse().unwrap_or(0);
+                        here = r[USING_LEFT.len() + 1..].parse().unwrap_or(0);
+                        names.push(n.clone());
+                    }
+                    _ => parts.push(on),
+                },
+                _ => parts.push(on),
+            }
         }
-        None
-    });
-    err.map_or(Ok(e), Err)
+        if here == 0 {
+            continue;
+        }
+        for n in &names {
+            let side = |from: usize, to: usize| -> Result<usize, String> {
+                // (One joined USING this column already equals an earlier one.)
+                let mut has = (from..to).filter(|&i| list[i].def.column(n).is_some() && !list[i].using.iter().any(|u| u.eq_ignore_ascii_case(n)));
+                match (has.next(), has.next()) {
+                    (Some(i), None) => Ok(i),
+                    (None, _) => Err(format!("Unknown column '{}' in 'from clause'", n)),
+                    _ => Err(format!("Column '{}' in from clause is ambiguous", n)),
+                }
+            };
+            let (l, r) = (side(at - before, at)?, side(at, at + here)?);
+            let col = |i: usize| Box::new(Expr::Col(Some(list[i].binding.clone()), n.clone()));
+            parts.push(Expr::Binary("=".into(), col(l), col(r)));
+            list[r].using.push(n.to_ascii_lowercase());
+        }
+        let on = parts.into_iter().reduce(|a, b| Expr::Binary("and".into(), Box::new(a), Box::new(b)));
+        match g {
+            None => list[at].on = on,
+            Some(g) => list[at].groups[g].on = on,
+        }
+    }
+    Ok(())
+}
+
+/// Does an index of the table go by this name, or by one that begins so?
+fn hinted(t: &TableRef, def: &TableDef) -> Result<(), String> {
+    let names: Vec<&str> = def.indexes.iter().map(|i| i.name.as_str()).chain((!def.pk.is_empty() && !def.hidden_key()).then_some("PRIMARY")).collect();
+    for h in &t.hints {
+        let begins = names.iter().filter(|n| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h))).count();
+        if begins != 1 && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
+            return Err(format!("Key '{}' doesn't exist in table '{}'", h, binding(t)));
+        }
+    }
+    Ok(())
+}
+
+/// A column no query names: a hidden row id, the key of a held LATERAL.
+fn hidden(name: &str) -> bool {
+    name.starts_with('\0')
+}
+
+/// `*` over USING and NATURAL, as the columns it stands for.
+fn unjoined(items: &[SelItem], sources: &[Source]) -> Vec<SelItem> {
+    let of = |t: &str| sources.iter().find(|s| s.binding.eq_ignore_ascii_case(t)).map(|s| s.def.columns.iter().filter(|c| !hidden(&c.name)).map(|c| c.name.clone()).collect()).unwrap_or_default();
+    items
+        .iter()
+        .flat_map(|i| match i {
+            SelItem::Joined(j) => j.columns(&of).into_iter().map(|(t, c)| SelItem::Expr(Expr::Col(Some(t), c), None)).collect(),
+            i => vec![i.clone()],
+        })
+        .collect()
 }
 
 /// Which source and column a reference names.
@@ -989,7 +1066,7 @@ fn is_bool(e: &Expr) -> bool {
     match e {
         Expr::Lit(Lit::Bool(_)) | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Exists(_) | Expr::Unary("not", _) => true,
         Expr::Binary(o, ..) => matches!(o.as_str(), "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "xor"),
-        Expr::Func(n, _) => matches!(n.as_str(), "isnull" | "json_contains" | "json_contains_path" | "json_valid" | "json_overlaps" | jsonfn::MEMBER_OF),
+        Expr::Func(n, _) => matches!(n.as_str(), "isnull" | "json_contains" | "json_contains_path" | "json_valid" | "json_overlaps" | jsonfn::MEMBER_OF | crate::parser::rows::ROWS),
         _ => false,
     }
 }
@@ -2736,6 +2813,11 @@ fn lookup(sources: &Sources, row: &Row, q: Option<&str>, n: &str) -> Option<Valu
 /// delete). Columns the subquery's own tables do not have come from the
 /// outer row; a subquery that takes none is run once per statement.
 fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
+    subquery_runner_with(cat, rd, s, None)
+}
+
+/// `heads`: where the columns of the last one run go.
+fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session, heads: Option<&'a std::cell::RefCell<Vec<Column>>>) -> impl Fn(&Select, &dyn Fn(Option<&str>, &str) -> Option<Value>, bool, &mut Ctx) -> Result<(usize, Vec<Vec<Value>>), String> + 'a {
     let cache: std::cell::RefCell<HashMap<String, (usize, Vec<Vec<Value>>)>> = std::cell::RefCell::new(HashMap::new());
     move |sel, near, exists, ctx| {
         if let Some(none) = explain::evaluates() {
@@ -2874,6 +2956,9 @@ fn subquery_runner<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session) -> 
         let rs = select(&bound, cat, rd, ctx, s);
         ctx.modes = saved;
         let rs = rs?;
+        if let Some(h) = heads {
+            *h.borrow_mut() = rs.columns.clone();
+        }
         let mut rows = rs.rows.clone();
         for (i, _) in rs.columns.iter().enumerate().filter(|(_, c)| c.kind == Some(Kind::Json)) {
             for r in &mut rows {
@@ -2946,8 +3031,12 @@ fn select_exprs(sel: &Select) -> Vec<&Expr> {
 fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer: &dyn Fn(Option<&str>, &str) -> Option<Value>, modes: &crate::eval::Modes, ids: &mut HashMap<u64, u64>) -> Result<(Select, bool), String> {
     let mut b = sel.clone();
     let mut any = false;
-    for t in b.from.iter_mut().chain(b.joins.iter_mut().map(|j| &mut j.table)) {
+    let tables: Vec<TableRef> = if sel.joins.iter().any(|j| j.table.lateral) { sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).cloned().collect() } else { Vec::new() };
+    for (at, t) in b.from.iter_mut().chain(b.joins.iter_mut().map(|j| &mut j.table)).enumerate() {
+        let lateral = t.lateral;
         let Some(sub) = t.sub.as_mut() else { continue };
+        let further = |q: Option<&str>, n: &str| if lateral && lateral::sibling(&tables[..at], q, n, cat, s) { None } else { outer(q, n) };
+        let outer: &dyn Fn(Option<&str>, &str) -> Option<Value> = &further;
         let (mut q, mut c) = bind_derived(sub, cat, rd, s, outer, modes, ids)?;
         if let Some(own) = recursive_self(&q) {
             let (q2, c2) = bind_recursive(&q, &own, t.cols.as_deref(), cat, rd, s, outer, modes)?;
@@ -3137,7 +3226,12 @@ pub(crate) fn map_cols(e: &Expr, f: &mut dyn FnMut(Option<&str>, &str) -> Option
 /// ci = (SELECT MAX(z.ub) ...) compared folded).
 pub(crate) fn mark_subqueries(e: &Expr, cat: &Catalog, s: &Session) -> Expr {
     let of = |sub: &Select| -> Option<TextMode> {
-        let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
+        let at = crate::parser::rows::place(sub).map(|p| p.1);
+        let item = match (sub.items.as_slice(), at) {
+            ([SelItem::Expr(item, _)], _) => item,
+            (l, Some(at)) if at < l.len() => if let SelItem::Expr(item, _) = &l[at] { item } else { return None },
+            _ => return None,
+        };
         let from = sub.from.as_ref()?;
         let sources = resolve_sources(from, &sub.joins, cat, s).ok()?;
         let ctx = Ctx { modes: modes_for(&sources), ..Ctx::default() };
@@ -3648,12 +3742,18 @@ impl Drop for CteScope {
 
 /// Run each derived table of `sel` once and give back `sel` reading them
 /// as tables, with the reader that holds their rows. A derived table sees
-/// no outer columns (as MySQL without LATERAL).
+/// no columns of its neighbours, but with LATERAL (lateral.rs).
 fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Select, Derived<'a>), String> {
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
     let mut out = sel.clone();
-    let mut refs: Vec<&mut TableRef> = out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)).collect();
-    for t in refs.iter_mut() {
+    for at in 0..out.from.iter().count() + out.joins.len() {
+        let mut runs = None;
+        if let Some(t) = at.checked_sub(1).map(|i| &out.joins[i].table).filter(|t| t.lateral) {
+            if let Some(sub) = &t.sub {
+                runs = lateral::run(&out, at, sub, &ov, ctx, s)?;
+            }
+        }
+        let t = if at == 0 { out.from.as_mut().expect("counted") } else { &mut out.joins[at - 1].table };
         let Some(sub) = t.sub.take() else { continue };
         if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&id).cloned())) {
             let block = explain::derived(t);
@@ -3667,9 +3767,11 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let saved = ctx.modes.clone();
         let block = explain::derived(t);
         let names = t.cols.take();
-        let rs = match recursive_self(&sub) {
-            Some(own) => recursive(&sub, &own, names.as_deref(), cat, rd, ctx, s),
-            None => select(&sub, cat, rd, ctx, s),
+        let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
+        let rs = match (runs, recursive_self(&sub)) {
+            (Some(r), _) => Ok(r.rs),
+            (_, Some(own)) => recursive(&sub, &own, names.as_deref(), cat, rd, ctx, s),
+            _ => select(&sub, cat, rd, ctx, s),
         };
         ctx.modes = saved;
         let mut rs = rs?;
@@ -3687,7 +3789,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             }
             seen.push(l);
         }
-        let columns = held_columns(&rs.columns, &rs.rows);
+        let mut columns = held_columns(&rs.columns, &rs.rows);
+        if let Some(keys) = keys {
+            let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
+            columns.push(ColDef { stamp: false, name: lateral::KEY.into(), kind, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            rs.rows.iter_mut().zip(keys).for_each(|(r, k)| r.push(k));
+        }
         if let Some(id) = t.shared {
             // Named again later in the statement: kept (and charged) for it.
             if let Some(c) = &rs.charge {
@@ -3702,6 +3809,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         ov.mark_explicit(&t.name, &sub, &names);
         explain::holds(&ov.cat, &t.name, block);
         t.db = Some(DERIVED_DB.to_string());
+        if let (Some(on), Some(j)) = (on, at.checked_sub(1).map(|i| &mut out.joins[i])) {
+            j.on = Some(match j.on.take() {
+                Some(own) => Expr::Binary("and".into(), Box::new(on), Box::new(own)),
+                None => on,
+            });
+        }
     }
     Ok((out, ov))
 }
@@ -4145,8 +4258,9 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
-    for (item, written) in sel.items.iter().zip(&orig.items) {
+    for (item, written) in unjoined(&sel.items, &sources).iter().zip(&unjoined(&orig.items, &sources)) {
         match item {
+            SelItem::Joined(_) => {}
             SelItem::Wild(q) => {
                 if sources.is_empty() {
                     return Err("SELECT * needs a FROM".into());
@@ -4159,7 +4273,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         }
                     }
                     any = true;
-                    for c in src.def.shown() {
+                    for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
                         cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
@@ -6812,6 +6926,45 @@ mod tests {
         assert_eq!(tables_read(&sel).len(), 2);
     }
 
+    // Answers measured on MySQL 8.0.45.
+    #[test]
+    fn rows_quantifiers_joined_columns_and_lateral() {
+        let db = Mem::default();
+        for sql in [
+            "CREATE TABLE a (id INT PRIMARY KEY, x INT, s VARCHAR(10), KEY kx (x))",
+            "CREATE TABLE b (id INT PRIMARY KEY, x INT, y INT)",
+            "INSERT INTO a VALUES (1,10,'p%q'),(2,20,'b_c'),(3,NULL,NULL),(4,40,'d')",
+            "INSERT INTO b SET id = 1, x = 10, y = 7",
+            "INSERT INTO b VALUES ROW(2,21,8), ROW(5,50,9)",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        let r = |sql: &str| q(&db, sql).into_iter().map(|r| r.join(",")).collect::<Vec<_>>().join(" ");
+        let err = |sql: &str| match crate::parse_script(sql).map(|mut s| s.remove(0).stmt) {
+            Ok(Stmt::Select(sel)) => select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err(),
+            Ok(_) => panic!("not a select"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(r("SELECT (1,2)=(1,2), (1,NULL)=(1,2), (1,NULL)=(2,2), (NULL,1)<=>(NULL,1), (1,2)<(1,3), (1,NULL)<(2,1), (NULL,1)<(2,1)"), "1,NULL,0,1,1,1,NULL");
+        assert_eq!(r("SELECT (1,2) IN ((1,2),(3,4)), (1,NULL) IN ((1,2)), (1,NULL) IN ((2,2)), (1,2) NOT IN ((3,4))"), "1,NULL,0,1");
+        assert_eq!(r("SELECT id FROM a WHERE (id,x) IN (SELECT id,x FROM b)"), "1");
+        assert_eq!(r("SELECT id FROM a WHERE (id,x) = (SELECT id,x FROM b WHERE id=1)"), "1");
+        // Without rows ALL is true and ANY false, also for a NULL.
+        assert_eq!(r("SELECT NULL > ALL (SELECT x FROM a WHERE id=9), NULL > ANY (SELECT x FROM a WHERE id=9), NULL > ALL (SELECT id FROM a)"), "1,0,NULL");
+        assert_eq!(r("SELECT 1 = ANY (SELECT x FROM a), 11 > SOME (SELECT x FROM a), 100 > ALL (SELECT x FROM a), 1 > ALL (SELECT x FROM a)"), "NULL,1,NULL,0");
+        assert_eq!(r("SELECT 'a%c' LIKE 'a|%c' ESCAPE '|', 'abc' LIKE 'a|%c' ESCAPE '|', 'a|' LIKE 'a||' ESCAPE '|'"), "1,0,1");
+        assert_eq!(r("SELECT * FROM a JOIN b USING (id) ORDER BY id"), "1,10,p%q,10,7 2,20,b_c,21,8");
+        assert_eq!(r("SELECT * FROM a NATURAL RIGHT JOIN b ORDER BY id"), "1,10,7,p%q 2,21,8,NULL 5,50,9,NULL");
+        assert_eq!(r("SELECT a.id, t.m FROM a LEFT JOIN LATERAL (SELECT b.y m FROM b WHERE b.x >= a.x ORDER BY b.y LIMIT 1) t ON TRUE ORDER BY 1"), "1,7 2,8 3,NULL 4,9");
+        assert_eq!(r("SELECT a.id, t.n FROM a, LATERAL (SELECT COUNT(*) n FROM b WHERE b.id > a.id) t WHERE t.n > 1 ORDER BY 1"), "1,2");
+        assert_eq!(r("TABLE b ORDER BY id DESC LIMIT 1"), "5,50,9");
+        assert_eq!(r("SELECT q FROM (VALUES ROW(1,2),ROW(3,4)) t (p,q) WHERE p > 1"), "4");
+        assert_eq!(r("SELECT id FROM a USE INDEX (KX) IGNORE INDEX FOR ORDER BY (PRIMARY) WHERE x = 10"), "1");
+        assert_eq!(err("SELECT id FROM a USE INDEX (nope)"), "Key 'nope' doesn't exist in table 'a'");
+        assert_eq!(err("SELECT (1,2) = (1,2,3)"), "Operand should contain 2 column(s)");
+        assert_eq!(err("SELECT 1 > ANY (SELECT id, x FROM a)"), "Operand should contain 1 column(s)");
+    }
+
     #[test]
     fn subqueries_scalar_exists_and_in() {
         let db = Mem::default();
@@ -6851,7 +7004,8 @@ mod tests {
             select(&sel, &cat, &db, &mut Ctx::default(), &sess()).unwrap_err()
         };
         assert!(err("SELECT (SELECT id FROM r)").contains("more than 1 row"));
-        assert!(err("SELECT (SELECT id, dev FROM r LIMIT 1)").contains("1 column"));
+        // (Known when it is read.)
+        assert_eq!(crate::parse_script("SELECT (SELECT id, dev FROM r LIMIT 1)").unwrap_err().to_string(), "Operand should contain 1 column(s)");
     }
 
     fn reads(db: &Mem, sql: &str) -> usize {

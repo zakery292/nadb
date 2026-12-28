@@ -204,6 +204,35 @@ pub(crate) fn check_default(c: &ColDef) -> Result<(), String> {
 
 /// A NOT NULL column with no DEFAULT that an INSERT leaves out: 1364, as
 /// MySQL in strict mode (it was 1048, "cannot be NULL").
+/// The columns of the row itself that a value of INSERT names (`SET a = 1,
+/// b = a + 1`): what they were given before it, or their default.
+fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) -> Result<Option<Vec<(usize, Value)>>, String> {
+    if matches!(e, Expr::Lit(_)) {
+        return Ok(None);
+    }
+    let short = t.name.rsplit('.').next().unwrap_or(&t.name);
+    let mut named = Vec::new();
+    crate::query::walk(e, &mut |x| if let Expr::Col(q, n) = x {
+        if let Some(i) = t.column(n).filter(|_| q.as_ref().is_none_or(|q| q.eq_ignore_ascii_case(short))) {
+            named.push(i);
+        }
+    });
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let of = |i: usize| -> Result<(usize, Value), String> {
+        let c = &t.columns[i];
+        Ok((i, match (&vals[i], &c.default) {
+            (Some(v), _) => v.clone(),
+            _ if c.auto_increment => Value::Int(0),
+            (_, Some(ast::Default::Value(_))) => default_value(c, ctx)?,
+            (_, None) if c.nullable && c.generated.is_none() => Value::Null,
+            _ => return Err(format!("a value that names column {} before it has one is not supported yet", c.name)),
+        }))
+    };
+    Ok(Some(named.into_iter().map(of).collect::<Result<_, _>>()?))
+}
+
 fn omitted_required(c: &ColDef) -> Result<(), String> {
     if c.default.is_none() && !c.nullable && !c.auto_increment {
         return Err(format!("Field '{}' doesn't have a default value", c.name));
@@ -372,7 +401,12 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
     }
     let t = cat.get(&name).ok_or_else(|| format!("table {} does not exist", name))?.clone();
     let targets: Vec<usize> = match &ins.columns {
-        Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
+        Some(cols) => {
+            if let Some((_, c)) = cols.iter().enumerate().find(|(i, c)| cols[..*i].iter().any(|x| x.eq_ignore_ascii_case(c))) {
+                return Err(format!("Column '{}' specified twice", c));
+            }
+            cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?
+        }
         // VALUES () (every row empty): every column its default, as MySQL.
         None if every_row_empty(ins) => Vec::new(),
         None => (0..t.shown().len()).collect(),
@@ -424,7 +458,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
             if c.generated.is_some() {
                 continue; // computed below, as MySQL ignores supplied values only via DEFAULT
             }
-            let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
+            let v = match row_columns(expr, &t, &vals, ctx)? {
+                Some(own) => {
+                    let e = crate::query::for_table(&crate::query::with_session(expr, s), &t);
+                    eval(&e, &|_, n| t.column(n).and_then(|i| own.iter().find(|o| o.0 == i)).map(|o| o.1.clone()), ctx)?
+                }
+                None => eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?,
+            };
             let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
             crate::session::check_date(c, &v, s, ins.ignore)?;
             vals[ci] = Some(v);
@@ -1014,6 +1054,9 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     for c in &rs.columns {
         if seen.iter().any(|x| x.eq_ignore_ascii_case(&c.name)) {
             return Err(format!("Duplicate column name '{}'", c.name));
+        }
+        if c.name.ends_with(' ') {
+            return Err(format!("Incorrect column name '{}'", c.name));
         }
         seen.push(c.name.clone());
     }
@@ -1757,7 +1800,8 @@ mod tests {
         assert_eq!(r("SELECT a.x, b.id, c.id FROM a RIGHT JOIN b ON a.id = b.aid LEFT JOIN c ON c.id = b.id ORDER BY b.id"), vec!["a1,10,10", "NULL,11,NULL"]);
         // After a comma, only the last table is its left side.
         assert_eq!(r("SELECT COUNT(*) FROM c, a RIGHT JOIN b ON a.id = b.aid"), vec!["4"]);
-        assert!(crate::parse_script("SELECT * FROM a RIGHT JOIN b USING (id)").is_err());
+        // USING: the shared column once, as the right side has it.
+        assert_eq!(r("SELECT * FROM a RIGHT JOIN b USING (id) ORDER BY id"), vec!["10,1,NULL", "11,3,NULL"]);
         // In brackets too (review of 005f001: b's columns came first).
         assert_eq!(r("SELECT * FROM (a RIGHT JOIN b ON a.id = b.aid) ORDER BY b.id"), vec!["1,a1,10,1", "NULL,NULL,11,3"]);
         assert_eq!(r("SELECT * FROM (a RIGHT JOIN b ON a.id = b.aid) JOIN c ON c.id = b.id ORDER BY b.id"), vec!["1,a1,10,1,10"]);

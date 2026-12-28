@@ -60,6 +60,8 @@ module.exports = [
     reason: "MySQL's 'Range checked for each record' over KEY (y, x) gives NULL or too little for a correlated range in a SUM subquery until ANALYZE TABLE; nadb's sums were checked by hand" },
   { id: 'ci-column-with-bin-subquery', part: 'fixed-text', kind: 'wrong', sql: /WHERE s (=|IN) \(SELECT k FROM/,
     reason: 'a case-insensitive column compared with a subquery on a _bin column (roadmap M2.3)' },
+  { id: 'mysql-null-safe-row-of-a-subquery', part: 'syntax', kind: 'wrong', sql: /\) <=> \(SELECT /,
+    reason: "a row with a NULL <=> a row of a subquery: MySQL says 0 for (NULL, 2) <=> (SELECT x, z ...) that reads (NULL, 2), and 1 for the same two rows written out; nadb says 1 for both" },
   { id: 'range-below-zero', part: 'windows', kind: 'accepted', sql: /ORDER BY u( DESC)? RANGE/, mysql: /^ERR 1690 BIGINT UNSIGNED/,
     reason: 'RANGE n PRECEDING on an unsigned column: MySQL fails where the bound would be below 0' },
   { id: 'min-of-its-own-order', part: 'windows', kind: 'wrong', sql: /M(IN|AX)\((ABS\(x\)|[^()]+)\) OVER \((?:[^()]|\([^()]*\))*ORDER BY \2(?= |,|\)|$)/,

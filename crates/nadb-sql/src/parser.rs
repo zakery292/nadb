@@ -5,6 +5,9 @@
 use crate::ast::*;
 use crate::lexer::{tokenize, Tok, Token};
 
+#[path = "rows.rs"]
+pub(crate) mod rows;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
     pub pos: usize,
@@ -42,12 +45,17 @@ pub struct Parser<'a> {
     /// Height of the tallest expression finished since the enclosing one
     /// began measuring (see `measured`).
     height: usize,
-    /// A RIGHT JOIN was turned round in the FROM being read: its tables'
-    /// bindings in written order, which `SELECT *` keeps.
-    swapped: Option<Vec<String>>,
-    /// The bindings of the last table factor read, in written order (a
-    /// bracketed RIGHT JOIN inside it has its tables turned round).
-    factor_order: Vec<String>,
+    /// A RIGHT JOIN was turned round in the FROM being read: `SELECT *`
+    /// keeps the order its tables were written in.
+    swapped: bool,
+    /// How the tables of the last table factor read were joined, as written.
+    joined: Joined,
+    /// Rows, `(a, b)` and `(SELECT a, b)`, that no comparison has taken yet.
+    rows: isize,
+    /// The last union member read is a VALUES statement.
+    values: bool,
+    /// Subqueries whose rows were given places so far (rows.rs).
+    places: u64,
     /// The WITH names in scope, innermost last.
     ctes: Vec<Cte>,
     /// Where the statement began, and whether it says SQL_CALC_FOUND_ROWS.
@@ -93,6 +101,17 @@ const MAX_DEPTH: usize = 200;
 /// side, which a comma or a bracket ends. No identifier can be this.
 pub const USING_LEFT: &str = "\0using";
 const MAX_HEIGHT: usize = 2000;
+/// A NATURAL JOIN's condition: (tables before, tables here) it joins.
+pub const NATURAL: &str = "natural join";
+
+/// A union read as a derived table, with its own ORDER BY and LIMIT.
+fn over_union(head: Select, order_by: Vec<(Expr, bool)>, limit: Option<u64>, offset: u64) -> Select {
+    // Names in a union's ORDER BY are its result columns.
+    let order_by = order_by.into_iter().map(|(e, d)| (crate::query::unqualify(&e), d)).collect();
+    let name = "\u{0}union".to_string();
+    let from = TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None, shared: None, lateral: false, hints: Vec::new() };
+    Select { items: vec![SelItem::Wild(None)], from: Some(from), order_by, limit, offset, ..Select::nothing() }
+}
 
 /// `parts` joined by an associative operator, as a balanced tree: as many
 /// ORs as fit in a statement are a few levels deep. Read left to right it
@@ -129,7 +148,7 @@ fn fitting(n: &str) -> Option<String> {
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: None, factor_order: Vec::new(), ctes: Vec::new(), begin: 0, calc: false, said_id: false })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -199,9 +218,9 @@ impl<'a> Parser<'a> {
     fn is_kw_at(&self, n: usize, kw: &str) -> bool {
         matches!(self.peek_at(n), Tok::Word(w) if w.eq_ignore_ascii_case(kw))
     }
-    /// A query starts n tokens on: SELECT, or WITH.
+    /// A query starts n tokens on: SELECT, WITH, TABLE t or VALUES ROW(...).
     fn sel_at(&self, n: usize) -> bool {
-        self.is_kw_at(n, "SELECT") || self.is_kw_at(n, "WITH")
+        self.is_kw_at(n, "SELECT") || self.is_kw_at(n, "WITH") || self.is_kw_at(n, "TABLE") || (self.is_kw_at(n, "VALUES") && self.is_kw_at(n + 1, "ROW"))
     }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
@@ -300,7 +319,7 @@ impl<'a> Parser<'a> {
                 _ => None,
             }
         };
-        Ok(TableRef { db, name, alias, sub: None, cols: None, shared: None })
+        Ok(TableRef { db, name, alias, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() })
     }
 
     /// A savepoint's name: an identifier of at most 64 characters, as MySQL
@@ -314,18 +333,39 @@ impl<'a> Parser<'a> {
         Ok(n)
     }
 
+    /// Does the bracket here hold a query, `(SELECT ...)` or `((SELECT ...)
+    /// UNION ...)`, not joins that begin with one, `((SELECT ...) x JOIN ...)`?
+    fn query_in_brackets(&self) -> bool {
+        if !matches!(self.peek_at(1), Tok::Sym("(")) || !self.sel_at(2) {
+            return self.sel_at(1);
+        }
+        let (mut n, mut depth) = (1, 0);
+        loop {
+            match self.peek_at(n) {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => depth -= 1,
+                Tok::End => return true,
+                _ => {}
+            }
+            n += 1;
+            if depth == 0 {
+                return !matches!(self.peek_at(n), Tok::Quoted(_)) && !matches!(self.peek_at(n), Tok::Word(w) if !is_clause_word(w));
+            }
+        }
+    }
+
     /// What stands where a table may: a table, or joins in brackets.
     fn table_factor(&mut self) -> R<Vec<Join>> {
-        let sub = self.sel_at(1) || (matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2));
+        let sub = self.query_in_brackets();
         if !matches!(self.peek(), Tok::Sym("(")) || sub {
             let table = self.from_ref()?;
-            self.factor_order = vec![table.alias.clone().unwrap_or_else(|| table.name.clone())];
+            self.joined = Joined::Table(table.alias.clone().unwrap_or_else(|| table.name.clone()));
             return Ok(vec![Join { kind: JoinKind::Inner, table, on: None, groups: Vec::new() }]);
         }
         self.bump();
         let tables = self.nested(Self::table_list)?;
         self.expect_sym(")")?;
-        // (table_list left its written order here.)
+        // (table_list left in `joined` how they were.)
         Ok(tables)
     }
 
@@ -333,13 +373,19 @@ impl<'a> Parser<'a> {
     /// one's kind means nothing).
     fn table_list(&mut self) -> R<Vec<Join>> {
         let mut out = self.table_factor()?;
-        let mut order: Vec<String> = std::mem::take(&mut self.factor_order);
+        // How the tables before the last comma, and those after it, are joined.
+        let (mut before, mut shape): (Option<Joined>, Joined) = (None, self.joined.clone());
         let mut left = 0; // where the left side of the next join starts
         loop {
-            let kind = if self.eat_sym(",") {
+            let natural = self.eat_kw("NATURAL");
+            let kind = if !natural && self.eat_sym(",") {
                 left = out.len();
                 out.extend(self.table_factor()?);
-                order.append(&mut self.factor_order);
+                let done = std::mem::replace(&mut shape, self.joined.clone());
+                before = Some(match before {
+                    Some(b) => Joined::pair(b, done, Shared::Nothing, false),
+                    None => done,
+                });
                 continue;
             } else if self.eat_kw("LEFT") {
                 self.eat_kw("OUTER");
@@ -351,12 +397,10 @@ impl<'a> Parser<'a> {
                 self.eat_kw("OUTER");
                 self.expect_kw("JOIN")?;
                 let mut r = self.table_factor()?;
-                order.append(&mut self.factor_order);
-                if !self.eat_kw("ON") {
-                    return self.err("RIGHT JOIN needs ON here (USING with RIGHT JOIN is not supported yet)");
-                }
-                let on = self.expr()?;
                 let mut g: Vec<Join> = out.drain(left..).collect();
+                let right = self.joined.clone();
+                let (Some(on), shared) = self.join_on(natural, r.len(), g.len())? else { return self.err("RIGHT JOIN needs ON or USING") };
+                shape = Joined::pair(shape, right, shared, true);
                 r[0].kind = g[0].kind;
                 if g.len() == 1 {
                     (g[0].kind, g[0].on) = (JoinKind::Left, Some(on));
@@ -366,50 +410,26 @@ impl<'a> Parser<'a> {
                 }
                 out.extend(r);
                 out.extend(g);
-                self.swapped = Some(Vec::new());
+                self.swapped = true;
                 continue;
-            } else if self.eat_kw("INNER") || self.eat_kw("CROSS") {
+            } else if self.eat_kw("INNER") || (!natural && self.eat_kw("CROSS")) {
                 self.expect_kw("JOIN")?;
                 JoinKind::Inner
-            } else if self.eat_kw("JOIN") || self.eat_kw("STRAIGHT_JOIN") {
+            } else if self.eat_kw("JOIN") || (!natural && self.eat_kw("STRAIGHT_JOIN")) {
                 JoinKind::Inner
+            } else if natural {
+                return self.err("expected JOIN after NATURAL");
             } else {
-                if self.swapped.is_some() {
-                    self.swapped = Some(order.clone());
-                }
-                self.factor_order = order;
+                self.joined = match before {
+                    Some(b) => Joined::pair(b, shape, Shared::Nothing, false),
+                    None => shape,
+                };
                 return Ok(out);
             };
             let mut right = self.table_factor()?;
-            order.append(&mut self.factor_order);
-            let on = if self.eat_kw("ON") {
-                Some(self.expr()?)
-            } else if self.eat_kw("USING") {
-                if right.len() > 1 {
-                    return self.err("USING after joins in brackets is not supported yet (write it as ON)");
-                }
-                // USING (a, b) = left.a = right.a AND ...
-                self.expect_sym("(")?;
-                // (Which left table has the column is known once the tables
-                // are: query.rs resolve_sources.)
-                let rq = right[0].table.alias.clone().unwrap_or(right[0].table.name.clone());
-                let mut cond: Option<Expr> = None;
-                loop {
-                    let c = self.ident()?;
-                    let eq = Expr::Binary("=".into(), Box::new(Expr::Col(Some(format!("{}{}", USING_LEFT, out.len() - left)), c.clone())), Box::new(Expr::Col(Some(rq.clone()), c)));
-                    cond = Some(match cond {
-                        None => eq,
-                        Some(p) => Expr::Binary("and".into(), Box::new(p), Box::new(eq)),
-                    });
-                    if !self.eat_sym(",") {
-                        break;
-                    }
-                }
-                self.expect_sym(")")?;
-                cond
-            } else {
-                None
-            };
+            let other = self.joined.clone();
+            let (on, shared) = self.join_on(natural, out.len() - left, right.len())?;
+            shape = Joined::pair(shape, other, shared, false);
             let len = right.len();
             if len == 1 {
                 (right[0].kind, right[0].on) = (kind, on);
@@ -420,9 +440,64 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// ON, USING or what NATURAL stands for, between the `before` tables
+    /// that come first (once a RIGHT JOIN is turned round) and the `here`
+    /// after them. Which of them has a column is known once the tables are:
+    /// query.rs shared_columns.
+    fn join_on(&mut self, natural: bool, before: usize, here: usize) -> R<(Option<Expr>, Shared)> {
+        if natural {
+            let n = |n: usize| Expr::Lit(Lit::Num(n.to_string()));
+            return Ok((Some(Expr::Func(NATURAL.into(), vec![n(before), n(here)])), Shared::Natural));
+        }
+        if self.eat_kw("ON") {
+            return Ok((Some(self.expr()?), Shared::Nothing));
+        }
+        if !self.eat_kw("USING") {
+            return Ok((None, Shared::Nothing));
+        }
+        let names = self.name_list()?;
+        let col = |side: String, c: &String| Box::new(Expr::Col(Some(side), c.clone()));
+        let parts = names.iter().map(|c| Expr::Binary("=".into(), col(format!("{}{}", USING_LEFT, before), c), col(format!("{}+{}", USING_LEFT, here), c))).collect();
+        Ok((Some(balanced("and", parts)), Shared::Using(names)))
+    }
+
+    /// `USE | FORCE | IGNORE {INDEX | KEY} [FOR ...] (names)`, several times.
+    fn index_hints(&mut self) -> R<Vec<String>> {
+        let (mut names, mut kinds) = (Vec::new(), [false; 2]);
+        while ["USE", "FORCE", "IGNORE"].iter().any(|k| self.is_kw(k)) && (self.is_kw_at(1, "INDEX") || self.is_kw_at(1, "KEY")) {
+            let use_index = self.is_kw("USE");
+            kinds[0] |= use_index;
+            kinds[1] |= self.is_kw("FORCE");
+            self.bump();
+            self.bump();
+            if self.eat_kw("FOR") && !self.eat_kw("JOIN") {
+                if !self.eat_kw("ORDER") {
+                    self.expect_kw("GROUP")?;
+                }
+                self.expect_kw("BY")?;
+            }
+            if use_index && matches!(self.peek(), Tok::Sym("(")) && matches!(self.peek_at(1), Tok::Sym(")")) {
+                self.bump();
+                self.bump();
+                continue;
+            }
+            names.extend(self.name_list()?);
+        }
+        if kinds == [true; 2] {
+            return Err(ParseError { pos: NOWHERE, msg: "Incorrect usage of USE INDEX and FORCE INDEX".into() });
+        }
+        Ok(names)
+    }
+
     /// A FROM or JOIN source: a table, or a derived table `(SELECT ...) [AS] name`.
     fn from_ref(&mut self) -> R<TableRef> {
-        if matches!(self.peek(), Tok::Sym("(")) && (self.sel_at(1) || (matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2))) {
+        let lateral = self.is_kw("LATERAL") && matches!(self.peek_at(1), Tok::Sym("("));
+        if lateral {
+            self.bump();
+        } else if self.is_kw("LATERAL") {
+            return self.err("expected a query in brackets after LATERAL");
+        }
+        if matches!(self.peek(), Tok::Sym("(")) && self.query_in_brackets() {
             self.bump();
             let sub = self.select()?;
             self.expect_sym(")")?;
@@ -433,18 +508,23 @@ impl<'a> Parser<'a> {
                 _ => return self.err("Every derived table must have its own alias".to_string()),
             };
             self.bump();
-            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols: None, shared: None });
+            let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
+            return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols, shared: None, lateral, hints: Vec::new() });
         }
-        let t = self.table_ref(true)?;
+        let mut t = self.table_ref(true)?;
+        t.hints = self.index_hints()?;
         // A WITH name: its query as a derived table (as a view's).
         if t.db.is_none() {
             if let Some(c) = self.ctes.iter_mut().rev().find(|c| c.name == t.name) {
                 let alias = t.alias.unwrap_or_else(|| t.name.clone());
+                if let Some(h) = t.hints.first() {
+                    return Err(ParseError { pos: NOWHERE, msg: format!("Key '{}' doesn't exist in table '{}'", h, alias) });
+                }
                 return Ok(match &c.body {
-                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(c.id) },
+                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(c.id), lateral: false, hints: Vec::new() },
                     None => {
                         c.used = true;
-                        TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None, shared: None }
+                        TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }
                     }
                 });
             }
@@ -505,9 +585,27 @@ impl<'a> Parser<'a> {
     }
 
     fn select_here(&mut self) -> R<Select> {
-        let (mut head, _) = self.select_member()?;
+        let (mut head, paren) = self.select_member()?;
         let set_word = |p: &Self| p.is_kw("UNION") || p.is_kw("EXCEPT") || p.is_kw("INTERSECT");
         if !set_word(self) {
+            if paren && (self.is_kw("ORDER") || self.is_kw("LIMIT")) {
+                let order_by = self.order_by()?;
+                let (limit, offset) = self.limit()?;
+                if self.values && head.limit.is_none() && head.from.is_none() {
+                    rows::unsorted(&head, &order_by)?;
+                    return Ok(if head.union.is_empty() { Select { limit, offset, ..head } } else if limit.is_none() { head } else { over_union(head, Vec::new(), limit, offset) });
+                }
+                return Ok(over_union(head, order_by, limit, offset));
+            }
+            // (VALUES ROW(1), ROW(2) ORDER BY ...)
+            if self.values && !paren {
+                let by = std::mem::take(&mut head.order_by);
+                rows::unsorted(&head, &by)?;
+                if !head.union.is_empty() && head.limit.is_some() {
+                    let (limit, offset) = (head.limit.take(), std::mem::take(&mut head.offset));
+                    return Ok(over_union(head, Vec::new(), limit, offset));
+                }
+            }
             return Ok(head);
         }
         let mut last_paren = false;
@@ -544,6 +642,7 @@ impl<'a> Parser<'a> {
             }
             last_paren = p;
         }
+        self.values = false;
         let (order_by, (limit, offset)) = if last_paren {
             (self.order_by()?, self.limit()?)
         } else {
@@ -556,22 +655,7 @@ impl<'a> Parser<'a> {
         if order_by.is_empty() && limit.is_none() && offset == 0 {
             return Ok(head);
         }
-        // Names in a union's ORDER BY are its result columns.
-        let order_by = order_by.into_iter().map(|(e, d)| (crate::query::unqualify(&e), d)).collect();
-        let name = "\u{0}union".to_string();
-        Ok(Select {
-            distinct: false,
-            items: vec![SelItem::Wild(None)],
-            from: Some(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(head)), cols: None, shared: None }),
-            joins: Vec::new(),
-            filter: None,
-            group_by: Vec::new(),
-            having: None,
-            order_by,
-            limit,
-            offset,
-            union: Vec::new(), lock: None, calc: false,
-        })
+        Ok(over_union(head, order_by, limit, offset))
     }
 
     /// One union member: `SELECT ...` or `( SELECT ... )` (true).
@@ -581,7 +665,16 @@ impl<'a> Parser<'a> {
             self.expect_sym(")")?;
             return Ok((s, true));
         }
-        Ok((self.select_one()?, false))
+        if self.is_kw("TABLE") {
+            self.values = false;
+            return Ok((self.table_stmt()?, false));
+        }
+        if self.is_kw("VALUES") {
+            return Ok((self.values_stmt()?, false));
+        }
+        let sel = self.select_one()?;
+        self.values = false;
+        Ok((sel, false))
     }
 
     /// A function read up to its closing bracket, and the OVER after it.
@@ -802,7 +895,13 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| self.src[from..self.toks[self.p - 1].end].to_string());
+                let raw = (self.windows || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| {
+                    // (MySQL looks one word ahead after a name: the blanks there are in the title.)
+                    let (end, next) = (self.toks[self.p - 1].end, &self.toks[self.p]);
+                    let name = matches!(&self.toks[self.p - 1].tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";"));
+                    let blanks = self.src.get(end..next.start).filter(|t| name && t.bytes().all(|c| c.is_ascii_whitespace())).map_or(0, str::len);
+                    self.src[from..end + blanks].to_string()
+                });
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {
                     Some(match self.bump() {
@@ -830,23 +929,26 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let mut sel = Select { distinct, items, from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false };
+        let mut sel = Select { distinct, items, ..Select::nothing() };
         if self.eat_kw("FROM") {
             if self.is_kw("DUAL") {
                 self.bump();
             } else {
-                let outer = self.swapped.take();
+                let outer = std::mem::take(&mut self.swapped);
                 let mut tables = self.table_list()?;
                 if tables.len() > 61 {
                     return self.err("Too many tables; a join can have at most 61 (as MySQL)");
                 }
                 // A RIGHT JOIN is run as a LEFT JOIN with its sides turned
-                // round; `*` still lists the tables as written.
-                if let Some(order) = std::mem::replace(&mut self.swapped, outer) {
+                // round; `*` still lists the tables as written. USING and
+                // NATURAL give the columns they share once.
+                let shares = self.joined.shares();
+                if std::mem::replace(&mut self.swapped, outer) || shares {
                     sel.items = std::mem::take(&mut sel.items)
                         .into_iter()
                         .flat_map(|it| match it {
-                            SelItem::Wild(None) => order.iter().map(|b| SelItem::Wild(Some(b.clone()))).collect(),
+                            SelItem::Wild(None) if shares => vec![SelItem::Joined(Box::new(self.joined.clone()))],
+                            SelItem::Wild(None) => self.joined.tables().into_iter().map(|b| SelItem::Wild(Some(b))).collect(),
                             it => vec![it],
                         })
                         .collect();
@@ -1142,7 +1244,7 @@ impl<'a> Parser<'a> {
         if *self.peek() == Tok::End {
             return Ok(None);
         }
-        (self.begin, self.calc) = (self.p, false);
+        (self.begin, self.calc, self.rows) = (self.p, false, 0);
         let start = self.pos();
         let stmt = if let Some(a) = self.index_stmt()? {
             Stmt::AlterTable(a)
@@ -1214,7 +1316,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(a)) => Stmt::AlterTable(a),
                 // DISABLE KEYS, ALGORITHM=..., anything else: read, not run.
                 _ => {
-                    self.p = at;
+                    (self.p, self.rows) = (at, 0);
                     self.skip_to_semicolon();
                     Stmt::Other("ALTER".into())
                 }
@@ -1291,6 +1393,7 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), Tok::Sym(";") | Tok::End) {
             return self.err("expected ';' after the statement");
         }
+        self.rows_read()?;
         Ok(Some(Parsed { stmt, start, end }))
     }
 
@@ -1317,7 +1420,7 @@ impl<'a> Parser<'a> {
             }
             i += 3;
         }
-        let stmt = ["SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"].iter().any(|k| self.is_kw_at(i, k)) || matches!(self.peek_at(i), Tok::Sym("("));
+        let stmt = ["SELECT", "WITH", "TABLE", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE"].iter().any(|k| self.is_kw_at(i, k)) || matches!(self.peek_at(i), Tok::Sym("("));
         (stmt || i > 1).then_some((i, refused))
     }
 
@@ -2218,13 +2321,25 @@ impl<'a> Parser<'a> {
         };
         let mut rows = Vec::new();
         let mut select = None;
-        if self.sel_at(0) || paren_select(self) {
+        let mut columns = columns;
+        let set = columns.is_none() && self.eat_kw("SET");
+        let values = self.is_kw("VALUES");
+        // VALUES ROW(...), ROW(...).
+        let worded = values && self.is_kw_at(1, "ROW");
+        if set {
+            let (names, row) = self.insert_set(&table)?;
+            columns = Some(names);
+            rows.push(row);
+        } else if !values && self.sel_at(0) || paren_select(self) {
             // INSERT ... SELECT (ON DUPLICATE KEY after it, as MySQL).
             select = Some(Box::new(self.select()?));
         } else if !self.eat_kw("VALUES") {
             self.expect_kw("VALUE")?;
         }
-        while select.is_none() {
+        while select.is_none() && !set {
+            if worded {
+                self.expect_kw("ROW")?;
+            }
             self.expect_sym("(")?;
             let mut row = Vec::new();
             if !matches!(self.peek(), Tok::Sym(")")) {
@@ -2266,6 +2381,30 @@ impl<'a> Parser<'a> {
         Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select, row_alias: alias })
     }
 
+    /// `INSERT ... SET a = 1, b = DEFAULT`: the columns and the row.
+    fn insert_set(&mut self, table: &str) -> R<(Vec<String>, Vec<Expr>)> {
+        let (mut names, mut row) = (Vec::new(), Vec::new());
+        loop {
+            // [[database.]table.]column
+            let mut path = vec![self.ident()?];
+            while path.len() < 3 && self.eat_sym(".") {
+                path.push(self.ident()?);
+            }
+            let name = path.pop().expect("one");
+            if !path.is_empty() && path.join(".") != table && Some(path[path.len() - 1].as_str()) != table.rsplit('.').next() {
+                return self.err(format!("unknown column {}.{}", path.join("."), name));
+            }
+            if !self.eat_sym(":=") {
+                self.expect_sym("=")?;
+            }
+            names.push(name);
+            row.push(self.expr()?);
+            if !self.eat_sym(",") {
+                return Ok((names, row));
+            }
+        }
+    }
+
     // ---- expressions (precedence climbing, MySQL order) ----
 
     pub fn expr(&mut self) -> R<Expr> {
@@ -2305,8 +2444,13 @@ impl<'a> Parser<'a> {
             if let Tok::Sym(s) = self.peek().clone() {
                 if matches!(s, "=" | "<=>" | ">=" | ">" | "<=" | "<" | "<>" | "!=") {
                     self.bump();
+                    let op = if s == "!=" { "<>" } else { s };
+                    if let Some(all) = self.quantifier(op)? {
+                        l = self.quantified(op, l, all)?;
+                        continue;
+                    }
                     let r = self.predicate()?;
-                    l = Expr::Binary(if s == "!=" { "<>".into() } else { s.into() }, Box::new(l), Box::new(r));
+                    l = self.compared(op, l, r)?;
                     continue;
                 }
             }
@@ -2350,14 +2494,14 @@ impl<'a> Parser<'a> {
             if self.sel_at(0) {
                 let sel = self.select()?;
                 self.expect_sym(")")?;
-                return Ok(Expr::In { e: Box::new(l), list: vec![Expr::Subquery(Box::new(sel))], not });
+                return self.in_subquery(l, sel, not);
             }
             let mut list = vec![self.expr()?];
             while self.eat_sym(",") {
                 list.push(self.expr()?);
             }
             self.expect_sym(")")?;
-            Ok(Expr::In { e: Box::new(l), list, not })
+            self.in_list(l, list, not)
         } else if self.eat_kw("BETWEEN") {
             let lo = self.expr_bitor()?;
             self.expect_kw("AND")?;
@@ -2371,7 +2515,10 @@ impl<'a> Parser<'a> {
             self.expect_sym(")")?;
             Ok(Expr::Func(crate::jsonfn::MEMBER_OF.into(), vec![l, list]))
         } else if self.eat_kw("LIKE") {
-            let pat = self.expr_bitor()?;
+            let mut pat = self.expr_bitor()?;
+            if self.eat_kw("ESCAPE") {
+                pat = self.escape(pat)?;
+            }
             Ok(Expr::Like { e: Box::new(l), pat: Box::new(pat), not })
         } else if self.eat_kw("REGEXP") || self.eat_kw("RLIKE") {
             let pat = self.expr_bitor()?;
@@ -2507,7 +2654,9 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let sel = self.select()?;
                 self.expect_sym(")")?;
-                Ok(Expr::Subquery(Box::new(sel)))
+                let e = Expr::Subquery(Box::new(sel));
+                self.rows += rows::unread(&e);
+                Ok(e)
             }
             Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2) => {
                 self.bump();
@@ -2520,7 +2669,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let e = self.expr()?;
                 if self.eat_sym(",") {
-                    // Row constructor: (a, b) — kept as a function for now.
+                    // A row: what compares it takes it apart (rows.rs).
                     let mut items = vec![e];
                     loop {
                         items.push(self.expr()?);
@@ -2529,9 +2678,20 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_sym(")")?;
+                    self.rows += 1;
                     return Ok(Expr::Func("row".into(), items));
                 }
                 self.expect_sym(")")?;
+                Ok(e)
+            }
+            // ROW(a, b): the same (ROW(a) is an error, as in MySQL).
+            Tok::Word(w) if w.eq_ignore_ascii_case("ROW") && matches!(self.peek_at(1), Tok::Sym("(")) => {
+                self.bump();
+                let had = self.rows;
+                let e = self.primary()?;
+                if !matches!(&e, Expr::Func(n, _) if n == "row") || self.rows == had {
+                    return self.err("ROW needs two values or more");
+                }
                 Ok(e)
             }
             Tok::Sym("*") => {
@@ -3045,7 +3205,7 @@ fn full_window(spec: &Expr, named: &[(String, Expr)], depth: usize) -> Result<Ex
 /// Words that end a select item or table name: never taken as a bare alias.
 fn is_clause_word(w: &str) -> bool {
     const W: &[&str] = &[
-        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW",
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW", "USE", "FORCE", "IGNORE", "LATERAL",
     ];
     W.iter().any(|k| k.eq_ignore_ascii_case(w))
 }
