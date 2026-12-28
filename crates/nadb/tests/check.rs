@@ -2,6 +2,8 @@
 //! otherwise good migration; with the rule kept another way it is clear, and
 //! what is not known stays not known.
 
+mod common;
+
 use std::process::Command;
 
 fn check(dir: &std::path::Path, files: &[(&str, &str)], args: &[&str]) -> (i32, String) {
@@ -96,7 +98,7 @@ fn its_node_has_a_key_and_accounts_of_its_own() {
 fn beside_another_server() {
     let dir = std::env::temp_dir().join(format!("nadb-check-beside-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let ports: Vec<u16> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect::<Vec<_>>().iter().map(|l| l.local_addr().unwrap().port()).collect();
+    let ports = common::ports(3);
     let mut node = Command::new(env!("CARGO_BIN_EXE_nadb"))
         .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", ports[0], ports[1]), "--mysql", &format!("127.0.0.1:{}", ports[2]), "--dir"])
         .arg(dir.join("data"))
@@ -115,6 +117,7 @@ fn beside_another_server() {
         if got.0 != 2 {
             break;
         }
+        assert!(node.try_wait().unwrap().is_none(), "the node on {:?} is not running", ports);
         std::thread::sleep(std::time::Duration::from_millis(100));
         got = run();
     }

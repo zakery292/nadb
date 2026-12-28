@@ -548,13 +548,46 @@ fn write_to_leader(c: &[Member], line: &str) -> String {
     die("could not reach a Peacekeeper (is a majority of nodes up?)")
 }
 
+/// How long `nadb status` waits for a node: somebody looks because one hangs.
+const GLANCE: Duration = Duration::from_secs(2);
+
+/// What every node says of itself, all asked at once and none waited for
+/// longer than `wait`, wherever it hangs: a frozen one still accepts the
+/// connection (its kernel does), and then neither proves that it has the key
+/// nor answers.
+fn glance(c: &[Member], wait: Duration) -> Vec<(Member, std::io::Result<String>)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let until = Instant::now() + wait;
+    let ask = |m: &Member| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let named = std::sync::Arc::new(AtomicBool::new(false));
+        let (addr, found) = (m.client_addr(), named.clone());
+        nadb_store::threads::detached(std::thread::Builder::new(), move || {
+            let known = std::net::ToSocketAddrs::to_socket_addrs(&addr).map(drop);
+            found.store(true, Ordering::Relaxed);
+            let _ = tx.send(known.and_then(|_| request_wait(&addr, "STATUS", wait)));
+        })
+        .expect("start a thread");
+        (m.clone(), named, rx)
+    };
+    let asked: Vec<_> = c.iter().map(ask).collect();
+    let late = |named: &AtomicBool| {
+        // (Not to be reached at all takes half a second, see `request_wait`.)
+        let what = if named.load(Ordering::Relaxed) { "it accepted the connection but did not answer" } else { "its name was not found" };
+        std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} within {} s", what, wait.as_secs_f32()))
+    };
+    asked.into_iter().map(|(m, named, rx)| {
+        // (The time to read an answer runs out as the first of the two, or as the second.)
+        let r = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let r = r.unwrap_or_else(|_| Err(late(&named))).map_err(|e| if e.kind() == std::io::ErrorKind::WouldBlock { late(&named) } else { e });
+        (m, r)
+    }).collect()
+}
+
 fn status(c: &[Member]) {
     println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}", "node", "kind", "role", "term", "buffer", "on-disk", "commit", "applied", "tables", "address");
     let mut leader_last = None;
-    let rows: Vec<(Member, std::io::Result<String>)> = std::thread::scope(|s| {
-        let asked: Vec<_> = c.iter().map(|m| (m.clone(), s.spawn(|| request(&m.client_addr(), "STATUS")))).collect();
-        asked.into_iter().map(|(m, t)| (m, t.join().expect("asking a node"))).collect()
-    });
+    let rows = glance(c, GLANCE);
     for (_, r) in &rows {
         if let Ok(r) = r {
             if field(r, "role") == Some("peacekeeper") {
