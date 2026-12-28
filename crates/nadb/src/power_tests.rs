@@ -382,7 +382,7 @@ impl Group {
         speed[0] = speed[0].max(20); // (the log's: or nothing gets done)
         Group {
             cfg: Config { election_timeout: 150 * MS, heartbeat: 30 * MS, max_batch: [1, 3, 64][rng.below(3) as usize], ..Config::default() },
-            opts: Options { mem_limit: 1 << (8 + rng.below(4)), max_tables: 2, history: 200, table_size: 1 << 10, level_base: 4 << 10 },
+            opts: Options { mem_limit: 1 << (8 + rng.below(4)), max_tables: 2, history: 200, table_size: 1 << 10, level_base: 4 << 10, order: 1 },
             seg: [1_000, 4_000, 64_000][rng.below(3) as usize],
             now: 0, machines, net: Vec::new(), speed, chosen: Vec::new(), firm: 0, asked: BTreeMap::new(), acked: [0; 2], next_req: 1, all_at_once, armed: None, alone: (0, 0), cuts: 0, installs: 0, rollbacks: 0, lost: 0, rng,
         }
@@ -898,7 +898,7 @@ fn rows(s: &Store) -> Rows {
 /// every change. It has its own state then or the other's, whole.
 fn install_seed(seed: u64, dir: &Path) -> Res {
     let mut rng = SmallRng::new(seed);
-    let opts = Options { mem_limit: 1 << 10, max_tables: 2, history: 0, table_size: 1 << 10, level_base: 4 << 10 };
+    let opts = Options { mem_limit: 1 << 10, max_tables: 2, history: 0, table_size: 1 << 10, level_base: 4 << 10, order: 1 };
     write_image(dir, &Image::new());
     let from = test_dir("install-from");
     let mut other = Store::open(&from.join("store"), opts.clone()).unwrap();
@@ -951,6 +951,9 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
             snapshot::settle(dir, base).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
             swapped(dir);
             let s = Store::open(&dir.join("store"), opts.clone()).map_err(|e| format!("cut at {n} of {done}: store: {e}"))?;
+            if nadb_store::order_of(&dir.join("store")).ok().flatten() != Some(opts.order) {
+                return Err(format!("cut at {n} of {done}: the store lost the number of its order"));
+            }
             let c = s.checkpoint();
             if c < base.0 {
                 return Err(format!("cut at {n} of {done}: the store's checkpoint {c} is behind the log base {}", base.0));

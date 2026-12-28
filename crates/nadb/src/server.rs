@@ -164,6 +164,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    // Before anything else is read or written there.
+    crate::order::claim(&opts.dir).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
     if crate::tls::mode() == crate::tls::Mode::Off {
         eprintln!("nadb: --tls off: everything is sent in the clear");
     } else {
@@ -260,7 +262,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     }
 
     // Storage engine, with one background thread for its flushes and compactions.
-    let mut store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store: {}", e)));
+    let mut store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store: {}", e)));
     if me.kind == NodeKind::Data && store.checkpoint() < base.0 {
         die(&format!("the store's checkpoint {} is behind the log base {}: entries in between are gone; this node needs a rebuild", store.checkpoint(), base.0));
     }
@@ -589,7 +591,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::BaseInstalled { index, term }) => {
                 // The base is durable: the snapshot is ours. Swap the stores.
                 crate::snapshot::swap(&opts.dir).unwrap_or_else(|e| die(&format!("snapshot swap: {}", e)));
-                store = Store::open(&opts.dir.join("store"), nadb_store::Options::default()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
+                store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 catalog = None;
                 forget_catalog(&shared_catalog);
@@ -2257,7 +2259,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
         };
         let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
-        if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
+        if write_frame(&mut w, &crate::order::greeting(my_id)).is_err() {
             continue;
         }
         let mut wrote = Instant::now();
@@ -2453,10 +2455,10 @@ fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSe
         }
         let mut r = BufReader::with_capacity(256 * 1024, stream);
         let Ok(hello) = read_frame(&mut r) else { return };
-        if hello.len() != 4 {
+        let Some(from) = crate::order::greeted(&hello) else {
+            crate::link::say("order", &format!("refusing a node: {}", crate::order::ANOTHER));
             return;
-        }
-        let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
+        };
         if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
             return;
         }
@@ -3476,7 +3478,7 @@ fn tables_json(c: &Catalog) -> String {
         .tables
         .values()
         .map(|t| {
-            let folded = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { mode: TextMode::Folded { .. }, members: None, .. })).count();
+            let folded = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { mode: TextMode::Folded(_), members: None, .. })).count();
             let choice = t.columns.iter().filter(|c| matches!(c.kind, Kind::Text { members: Some(_), .. })).count();
             let json = t.columns.iter().filter(|c| c.kind == Kind::Json).count();
             format!(

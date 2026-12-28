@@ -2,7 +2,7 @@
 //! the node that answers as one word, and only when one is not the default.
 
 use crate::exec::Session;
-use crate::value::Value;
+use crate::value::{TextMode, Value};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,6 +15,9 @@ pub struct Rare {
     pub div: Option<u8>,
     /// cte_max_recursion_depth; None: 1000.
     pub depth: Option<u32>,
+    /// collation_connection, which decides where no column does: MySQL's
+    /// number for it; 0: utf8mb4_0900_ai_ci.
+    pub names: u16,
     /// insert_id: the next AUTO_INCREMENT value; 0: the table's own.
     pub insert_id: u64,
 }
@@ -22,23 +25,25 @@ pub struct Rare {
 impl Rare {
     /// The word (without its name) for a frame; None: all defaults.
     pub fn word(&self) -> Option<String> {
-        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id))
+        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names))
     }
     pub fn read(w: &str) -> Option<Rare> {
         let mut p = w.split('/');
         let mut next = || p.next();
-        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()? })
+        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()? })
     }
 }
 
 /// `@@name`, if it is one of these.
 pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
     Some(match n {
-        "lc_time_names" => Value::Text(names(r.locale)[0].into()),
+        "lc_time_names" => Value::Text(words(r.locale)[0].into()),
         "default_week_format" => Value::UInt(r.week.into()),
         "div_precision_increment" => Value::UInt(r.div.unwrap_or(4).into()),
         "cte_max_recursion_depth" => Value::UInt(r.depth.unwrap_or(1000).into()),
         "insert_id" => Value::UInt(r.insert_id),
+        "collation_connection" => Value::Text(named(r.names).into()),
+        "character_set_connection" | "character_set_client" | "character_set_results" if r.names != 0 => Value::Text(named(r.names).split('_').next().unwrap_or("").into()),
         _ => return None,
     })
 }
@@ -48,7 +53,7 @@ pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
 const LOCALES: &str = include_str!("locales.txt");
 
 /// The words of a locale: 1 + 12 + 12 + 7 + 7.
-pub(crate) fn names(locale: u8) -> &'static [&'static str] {
+pub(crate) fn words(locale: u8) -> &'static [&'static str] {
     static ALL: std::sync::OnceLock<Vec<Vec<&str>>> = std::sync::OnceLock::new();
     let all = ALL.get_or_init(|| LOCALES.lines().map(|l| l.split('|').collect()).collect());
     all.get(usize::from(locale)).unwrap_or(&all[0])
@@ -65,6 +70,36 @@ pub fn locale(v: &Value) -> Result<u8, String> {
 
 thread_local! {
     static DIV: Cell<u8> = const { Cell::new(4) };
+    static TEXTS: Cell<(u16, TextMode)> = const { Cell::new((0, TextMode::ALL[0])) };
+}
+
+/// The collations a connection may have, and their numbers.
+pub const CONNECTION: &[(u16, &str)] = &[
+    (0, "utf8mb4_0900_ai_ci"), (255, "utf8mb4_0900_ai_ci"), (305, "utf8mb4_0900_as_ci"), (278, "utf8mb4_0900_as_cs"), (309, "utf8mb4_0900_bin"), (224, "utf8mb4_unicode_ci"), (246, "utf8mb4_unicode_520_ci"),
+    (45, "utf8mb4_general_ci"), (46, "utf8mb4_bin"), (33, "utf8mb3_general_ci"), (192, "utf8mb3_unicode_ci"), (214, "utf8mb3_unicode_520_ci"), (83, "utf8mb3_bin"), (11, "ascii_general_ci"), (65, "ascii_bin"), (63, "binary"),
+];
+
+fn named(names: u16) -> &'static str {
+    CONNECTION.iter().find(|c| c.0 == names).unwrap_or(&CONNECTION[0]).1
+}
+
+/// The number of a collation; None: no connection may have it.
+pub fn connection(collation: &str) -> Option<u16> {
+    CONNECTION.iter().find(|c| c.1 == collation).map(|c| c.0)
+}
+
+pub(crate) fn number() -> u16 {
+    TEXTS.get().0
+}
+
+/// How the statement running on this thread compares texts of no column.
+pub(crate) fn texts() -> TextMode {
+    TEXTS.get().1
+}
+
+/// collation_connection of the statement running on this thread.
+pub(crate) fn names() -> &'static str {
+    named(TEXTS.get().0)
 }
 
 /// div_precision_increment of the statement running on this thread.
@@ -72,19 +107,25 @@ pub(crate) fn div() -> u8 {
     DIV.get()
 }
 
-/// Sets it for this thread until it is dropped.
-pub(crate) struct Digits(u8);
+/// Sets both for this thread until it is dropped.
+pub(crate) struct Digits(u8, (u16, TextMode));
 impl Digits {
     pub(crate) fn of(s: &Session) -> Digits {
-        Digits::new(s.rare.div.unwrap_or(4))
+        Digits::new(s.rare.div.unwrap_or(4), s.rare.names)
     }
-    pub(crate) fn new(n: u8) -> Digits {
-        Digits(DIV.replace(n))
+    /// For the expressions of a table: its texts compare by the default
+    /// collation, whoever writes a row.
+    pub(crate) fn usual() -> Digits {
+        Digits::new(DIV.get(), 0)
+    }
+    pub(crate) fn new(n: u8, names: u16) -> Digits {
+        Digits(DIV.replace(n), TEXTS.replace((names, TextMode::from_collation(named(names)))))
     }
 }
 impl Drop for Digits {
     fn drop(&mut self) {
         DIV.set(self.0);
+        TEXTS.set(self.1);
     }
 }
 
@@ -107,7 +148,7 @@ mod tests {
     #[test]
     fn what_they_change() {
         let mut d = Db::new();
-        d.s.rare = Rare { locale: 4, week: 3, div: Some(2), depth: Some(10), insert_id: 0 };
+        d.s.rare = Rare { locale: 4, week: 3, div: Some(2), depth: Some(10), insert_id: 0, ..Rare::default() };
         assert_eq!(d.q("SELECT DAYNAME('2026-01-05'), MONTHNAME('2026-03-05'), DATE_FORMAT('2026-03-05', '%W %a %M %b')"), "Montag|März|Donnerstag Do März Mär");
         assert_eq!(d.q("SELECT WEEK('2026-01-04'), WEEK('2026-01-04', 0), YEARWEEK('2026-01-04'), DATE_FORMAT('2026-01-04', '%U %u')"), "1|1|202601|01 01");
         d.ok("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a INT)");

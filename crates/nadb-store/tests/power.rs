@@ -59,7 +59,7 @@ impl Life {
 
 fn store_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
     let mut rng = SmallRng::new(seed);
-    let opts = Options { mem_limit: 1 << (8 + rng.below(4)), max_tables: 1 + rng.below(3) as usize, history: rng.below(3) * 20, table_size: 1 << (9 + rng.below(3)), level_base: 2 << 10 };
+    let opts = Options { mem_limit: 1 << (8 + rng.below(4)), max_tables: 1 + rng.below(3) as usize, history: rng.below(3) * 20, table_size: 1 << (9 + rng.below(3)), level_base: 2 << 10, order: 1 };
     let mut disk = Disk::new(&Image::new());
     write_image(dir, &Image::new());
     let at = dir.join("store");

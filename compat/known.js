@@ -48,10 +48,18 @@ module.exports = [
     reason: 'a table that is written may be read in a subquery; MySQL refuses that (docs/10)' },
   { id: 'children-go-first', part: ['joinwrites', 'fixed-writes'], kind: 'accepted', sql: /^DELETE \w+, ?\w+ FROM/, mysql: /^ERR 1451 /,
     reason: 'a joined DELETE takes the rows of a child table before their parents\' (docs/10)' },
-  { id: 'joins-mix-collations', part: 'jointypes', kind: 'accepted', mysql: /^ERR 1267 /,
-    // (nadb answered, with columns: a spoiled answer for an error has none.)
-    when: (d) => d.width > 0,
-    reason: 'a join of two columns with other collations is answered; MySQL refuses it (docs/10)' },
+  { id: 'mysql-json-beside-an-equal-text', part: 'jointypes', kind: 'wrong', sql: /^SELECT .* p JOIN jtq q ON p\.(\w)=q\.(\w) .*\b(r\.j=[pq]\.[gsk]\b|[pq]\.[gsk]=r\.j\b)/,
+    // (Equal for the join, but not what the optimizer puts one for the other by.)
+    confirm: (sql) => sql.replace(/ ON p\.(\w)=q\.(\w) /, ' ON CONCAT(p.$1)=CONCAT(q.$2) '),
+    reason: "JSON = text is exact; from p.g=q.g MySQL takes p.g ('a') for q.g ('A ') there" },
+  { id: 'mysql-text-by-key', part: 'collations', kind: 'wrong', sql: /^SELECT (id FROM co WHERE \w (LIKE|BETWEEN) |id FROM co WHERE (\w)=\(SELECT M(?:IN|AX)\(\3\) FROM co WHERE \3 |x\.id a, y\.i b FROM co x )/,
+    // (No key serves CONCAT(column), which has the column's collation.)
+    confirm: (sql) => sql.replace(/WHERE (\w) /, 'WHERE CONCAT($1) ').replace(/ON x\.(\w)=y\.(\w)/, 'ON CONCAT(x.$1)=CONCAT(y.$2)'),
+    reason: 'MySQL misses rows by a key (a tab or a space at the end); without the key it finds those that nadb finds' },
+  { id: 'mysql-text-by-hash', part: 'collations', kind: 'wrong', sql: /^SELECT COUNT\(\*\) (n, MIN\(id\) i FROM co GROUP BY|FROM \(SELECT \w t FROM co UNION SELECT)/,
+    confirm: (sql) => sql.replace(/^SELECT COUNT\(\*\) n/, 'SELECT SQL_BIG_RESULT COUNT(*) n')
+      .replace(/^SELECT COUNT\(\*\) FROM (.*) UNION SELECT/, 'SELECT COUNT(DISTINCT t) + (COUNT(t) < COUNT(*)) FROM $1 UNION ALL SELECT'),
+    reason: 'texts of characters without weight and spaces are equal, but MySQL counts them apart in the temporary table of a UNION or GROUP BY; its COUNT(DISTINCT) and its sort count as nadb does' },
   { id: 'spaces-in-bin-joins', part: ['jointypes', 'fixed-text'], kind: 'wrong', sql: /\w\.k=(UPPER\()?\w\.s\b|\w\.s\)?=\w\.k\b/,
     // (MySQL gives nadb's answer when it cannot read the _0900_ column's
     // index: CONCAT(r.s); IGNORE INDEX (s) does the same.)
@@ -89,8 +97,9 @@ module.exports = [
   { id: 'mysql-range-checked-before-analyze', part: 'nesting', kind: 'wrong', sql: /\(SELECT SUM\([^]*\bFROM ns2 q1\b[^]*\bq1\.y >= q0\.x\b/,
     when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
     reason: "MySQL's 'Range checked for each record' over KEY (y, x) gives NULL or too little for a correlated range in a SUM subquery until ANALYZE TABLE; nadb's sums were checked by hand" },
-  { id: 'mysql-extreme-of-a-rounded-key', part: 'nesting', kind: 'wrong', sql: /\(SELECT (MIN|MAX)\((q\d)\.(\w+)\) FROM \w+ \2 WHERE \2\.\3 = \(SELECT AVG\(/,
-    reason: 'MAX(x) WHERE x = (SELECT AVG(x) ...) of 2.11 on an indexed INT: MySQL looks 2 up in the index and gives 2; with COUNT(*) beside it, or IGNORE INDEX, it gives NULL itself, as nadb does' },
+  { id: 'mysql-extreme-of-a-rounded-key', part: 'nesting', kind: 'wrong', sql: /\(SELECT (MIN|MAX)\((q\d)\.(\w+)\) FROM \w+ \2 WHERE \2\.\3 (?:=|[<>]=?) \(SELECT AVG\(/,
+    confirm: (sql) => sql.replace(/\b(MIN|MAX)\((q\d)\.(\w+)\)/g, '$1($2.$3+0)'),
+    reason: 'MAX(x) WHERE x = (SELECT AVG(x) ...) of 2.11 on an indexed INT (and < or >): MySQL looks 2 up in the index and gives 2; with COUNT(*) beside it, or IGNORE INDEX, it gives NULL itself, as nadb does' },
   { id: 'ci-column-with-bin-subquery', part: 'fixed-text', kind: 'wrong', sql: /WHERE s (=|IN) \(SELECT k FROM/,
     reason: 'a case-insensitive column compared with a subquery on a _bin column (roadmap M2.3)' },
   { id: 'mysql-null-safe-row-of-a-subquery', part: 'syntax', kind: 'wrong', sql: /\) <=> \(SELECT /,
@@ -168,6 +177,20 @@ module.exports = [
     when: (d) => every(d, (c) => typeof c.nadb === 'number' && typeof c.mysql === 'number' && Math.abs(c.nadb - c.mysql) <= 1e-13 * Math.max(1, Math.abs(c.nadb), Math.abs(c.mysql))),
     reason: 'SUM and AVG of DOUBLEs are exact in nadb; MySQL adds them one by one and keeps the rounding (docs/10)' },
   // ---------- open: found by compare.js, not fixed ----------
+  { id: 'prefix-key-and-no-weight', open: true, part: 'collations', kind: 'wrong', sql: /^SELECT id FROM co WHERE (\w) ?(IN |=|<|>)/,
+    // (MySQL by the same key gives nadb's answer; by the table the right one.)
+    confirm: (sql) => sql.replace(/^SELECT id FROM co WHERE (\w)/, 'SELECT id FROM co FORCE INDEX (k$1) WHERE $1'),
+    reason: 'a key on the first characters, KEY (t(2)), misses equal texts with a character without weight among them, in MySQL too: which answer comes is a matter of the plan (docs/10)' },
+  { id: 'order-by-a-using-column', open: true, part: ['names', 'fixed-order'], kind: 'accepted', sql: /(USING|NATURAL).* ORDER BY /, mysql: /^ERR 1052 Column '\w+' in order clause/,
+    reason: 'ORDER BY id after USING (id): MySQL takes the selected column of that name first, behind its alias too (1052 if two have it); nadb the joined one' },
+  { id: 'order-by-a-using-column-rows', open: true, part: 'fixed-order', kind: 'wrong', sql: /^SELECT oua\.id a, oub\.v FROM oua RIGHT JOIN/,
+    reason: 'as order-by-a-using-column: the rows without a partner come in another order' },
+  { id: 'date-and-time-apart', open: true, part: 'fixed-times', kind: 'wrong', sql: /^SELECT (TIMEDIFF\(d, '01:00:00'\)|ADDTIME\(t, d\)) x FROM tdt/,
+    reason: 'TIMEDIFF of a DATE and a time, ADDTIME with a DATE column as the time: NULL, MySQL 838:59:59 and 29:00:00' },
+  { id: 'parameter-in-coalesce', open: true, part: 'fixed-values', kind: 'wrong', sql: /^EXECUTE pco /,
+    reason: "COALESCE, IFNULL, IF: a parameter keeps its own type, MySQL gives it that of the others ('x' beside a number is 0)" },
+  { id: 'variable-with-a-collation', open: true, part: 'fixed-text', kind: 'wrong', sql: /^SELECT 'A' = @vb/,
+    reason: 'a variable has no collation of its own (docs/10)' },
   { id: 'type-without-values', open: true, kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text' },
   { id: 'type-loses-unsigned', open: true, part: ['windows', 'fixed-windows', 'fixed-text', 'fixed-json', 'fixed-bytes'], kind: 'type',

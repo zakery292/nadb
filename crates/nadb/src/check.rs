@@ -716,8 +716,8 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                     "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
                 ];
                 let value = toks.get(i + 2).map(|t| if let Tok::Word(w) | Tok::Str(w) | Tok::Quoted(w) = &t.tok { w.to_ascii_lowercase() } else { String::new() }).unwrap_or_default();
-                if !dump && (n.starts_with("character_set_") && !value.is_empty() && !value.starts_with(['@', 'u']) && !matches!(value.as_str(), "binary" | "null" | "default") || n == "collation_connection" && value.contains("_") && !value.starts_with('@') && value != "utf8mb4_0900_ai_ci") {
-                    return Some(("Accepted, and texts still come and go as utf8mb4 and compare as utf8mb4_0900_ai_ci where no column says otherwise.", "Connect with utf8mb4."));
+                if !dump && matches!(n, "character_set_client" | "character_set_results") && !value.is_empty() && !value.starts_with(['@', 'u']) && !matches!(value.as_str(), "binary" | "null" | "default") {
+                    return Some(("Accepted, and texts still come and go as utf8mb4.", "Connect with utf8mb4."));
                 }
                 if !name.is_empty() && !name.starts_with('@') | name.starts_with("@@") && !DONE.contains(&n) {
                     return Some(("This setting is accepted and has no effect.", ""));
@@ -1170,8 +1170,11 @@ impl Check {
                             }
                             _ => said,
                         };
-                        let hint = if about_rows(c) { "" } else { crate::refusal::of(&toks).map_or("", |m| m.instead) };
+                        // (Of a collation it says itself what to use.)
+                        let whole = said.contains("it would order texts in another way");
+                        let hint = if about_rows(c) || whole { "" } else { crate::refusal::of(&toks).map_or("", |m| m.instead) };
                         let hint = match (hint, c) {
+                            _ if whole => "",
                             ("", _) if mysql_takes => "The MySQL beside it takes this, with the same rows.",
                             ("", c) if about_rows(c) => "nadb refuses this row. If MySQL took it, look at its sql_mode and at the row.",
                             ("", 1064) => "nadb does not read this. If MySQL does, write it another way, or tell us.",

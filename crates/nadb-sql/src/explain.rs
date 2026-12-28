@@ -805,7 +805,7 @@ fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
 
 /// The columns of MySQL's EXPLAIN.
 fn columns() -> Vec<Column> {
-    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false };
+    let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false };
     let big = Kind::Int { bits: 64, unsigned: true };
     let of = |n: &str, kind: Kind| Column { kind: Some(kind), ..Column::computed(n.into()) };
     vec![
@@ -851,7 +851,7 @@ mod tests {
                 return Vec::new();
             }
             // (Not `ordered_plan` looking for trailing spaces.)
-            if limit > 1 || !s.ends_with(&[0, 2]) {
+            if limit > 1 || s.len() <= 6 || !s.ends_with(&[0, 2]) {
                 self.note(s);
             }
             self.0.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()

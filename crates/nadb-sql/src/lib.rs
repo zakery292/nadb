@@ -12,6 +12,7 @@ pub mod bycopy;
 pub mod canon;
 pub mod catalog;
 pub mod checks;
+pub mod collate;
 pub mod eval;
 pub mod exec;
 pub mod fk;

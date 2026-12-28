@@ -752,7 +752,7 @@ impl Search<'_> {
     fn go(&mut self, j: &J, path: &mut String) {
         let (pat, one, out) = (self.pat, self.one, &mut self.out);
         places(j, path, &mut |j, path| {
-            if matches!(j, J::Str(s) if !(one && !out.is_empty()) && crate::eval::like(s, pat, true)) {
+            if matches!(j, J::Str(s) if !(one && !out.is_empty()) && crate::eval::like(s, pat, crate::value::TextMode::Exact { pad: false })) {
                 out.push(path.to_string());
             }
         });

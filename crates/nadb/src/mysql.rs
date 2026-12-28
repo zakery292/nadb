@@ -1147,6 +1147,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("too big scale ") => (1425, "42000"),
         _ if d.starts_with("too-big precision ") => (1426, "42000"),
         _ if d.starts_with("for float(m,d), double(m,d) or decimal(m,d)") => (1427, "42000"),
+        _ if d.contains("illegal mix of collations for operation") => (1271, "HY000"),
+        _ if d.contains("illegal mix of collations") && d.contains("), (") => (1270, "HY000"),
         _ if d.contains("illegal mix of collations") => (1267, "HY000"),
         _ if d.contains("duplicate key name") => (1061, "42000"),
         _ if d.contains("check that column/key exists") => (1091, "42000"),
@@ -1352,6 +1354,8 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// and panicked the connection thread before authentication).
 pub struct Login {
     pub user: String,
+    /// The number of its collation, or the last 8 bits of it.
+    pub names: u8,
     pub response: Vec<u8>,
     pub db: Option<String>,
     pub plugin: String,
@@ -1395,7 +1399,7 @@ pub fn parse_login(r: &[u8]) -> Result<Login, String> {
     };
     let db = if caps & 0x8 != 0 && i < r.len() { Some(nul(&mut i)?) } else { None };
     let plugin = if caps & 0x0008_0000 != 0 && i < r.len() { nul(&mut i)? } else { "mysql_native_password".to_string() };
-    Ok(Login { user, response, db, plugin })
+    Ok(Login { user, names: r[8], response, db, plugin })
 }
 
 pub(crate) fn new_tx_id(conn: u32) -> u64 {
@@ -2151,6 +2155,10 @@ impl Conn {
         self.user = login.user;
         self.ip = crate::link::ip_of(self.io.w.sock());
         self.from = crate::hosts::name(self.ip);
+        // (latin1's, which old clients send, is none here.)
+        if let Some(c) = nadb_sql::rare::CONNECTION.iter().find(|c| c.0 != 255 && c.0 == u16::from(login.names)) {
+            self.set.rare.names = c.0;
+        }
         if let Some(db) = login.db {
             self.db = db;
         }
@@ -2834,7 +2842,7 @@ impl Conn {
                 c.kind = Some(match c.name.as_str() {
                     "Id" => Kind::Int { bits: 64, unsigned: true },
                     "Time" => Kind::Int { bits: 32, unsigned: false },
-                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: nadb_sql::value::Charset::Full, fixed: false },
+                    _ => Kind::Text { max_chars: Some(chars), max_bytes: None, mode: TextMode::default(), members: None, cs: nadb_sql::value::Charset::Full, fixed: false },
                 });
             }
         }

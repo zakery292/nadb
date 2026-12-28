@@ -12,7 +12,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn small() -> Options {
-    Options { mem_limit: 4 << 10, max_tables: 3, history: 10, table_size: 8 << 10, level_base: 32 << 10 }
+    Options { mem_limit: 4 << 10, max_tables: 3, history: 10, table_size: 8 << 10, level_base: 32 << 10, order: 1 }
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_view_survives_compaction_and_later_writes() {
 #[test]
 fn levels_form_and_stay_disjoint_through_reopen() {
     let dir = tmp("levels");
-    let opts = Options { mem_limit: 2 << 10, max_tables: 2, history: 5, table_size: 4 << 10, level_base: 16 << 10 };
+    let opts = Options { mem_limit: 2 << 10, max_tables: 2, history: 5, table_size: 4 << 10, level_base: 16 << 10, order: 1 };
     // Three passes over a key space in shuffled order: overwrites and
     // deletes reach every level. `from`: replay only above a checkpoint, as
     // a node replays its log after a restart.

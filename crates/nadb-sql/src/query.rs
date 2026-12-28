@@ -77,7 +77,7 @@ impl Column {
     pub(crate) fn shown_kind(&self) -> Kind {
         self.kind.clone().unwrap_or_else(|| match self.whole {
             Some(unsigned) => Kind::Int { bits: 64, unsigned },
-            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false },
+            None => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode: self.mode.unwrap_or(TextMode::default()), members: None, cs: crate::value::Charset::Full, fixed: false },
         })
     }
 
@@ -1161,21 +1161,35 @@ pub(crate) fn with_session(e: &Expr, s: &Session) -> Expr {
 
 /// A copy of `e` with every function call `f` answers replaced by its answer.
 pub(crate) fn map_funcs(e: &Expr, f: &dyn Fn(&str, &[Expr]) -> Option<Expr>) -> Expr {
-    let m = |x: &Expr| Box::new(map_funcs(x, f));
+    if let Expr::Func(n, args) = e {
+        if let Some(x) = f(n, args) {
+            return x;
+        }
+    }
+    map_parts(e, &|x| map_funcs(x, f))
+}
+
+/// `e` with every expression in it, the inner ones first, as `f` makes it
+/// (None: as it is).
+pub(crate) fn map_all(e: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    let e = map_parts(e, &|x| map_all(x, f));
+    f(&e).unwrap_or(e)
+}
+
+/// `e` with each expression directly in it as `f` makes it.
+fn map_parts(e: &Expr, f: &dyn Fn(&Expr) -> Expr) -> Expr {
+    let m = |x: &Expr| Box::new(f(x));
     match e {
-        Expr::Func(n, args) => match f(n, args) {
-            Some(x) => x,
-            None => Expr::Func(n.clone(), args.iter().map(|a| map_funcs(a, f)).collect()),
-        },
+        Expr::Func(n, args) => Expr::Func(n.clone(), args.iter().map(f).collect()),
         Expr::Unary(o, a) => Expr::Unary(o, m(a)),
         Expr::Binary(o, a, b) => Expr::Binary(o.clone(), m(a), m(b)),
-        Expr::In { e, list, not } => Expr::In { e: m(e), list: list.iter().map(|a| map_funcs(a, f)).collect(), not: *not },
+        Expr::In { e, list, not } => Expr::In { e: m(e), list: list.iter().map(f).collect(), not: *not },
         Expr::Between { e, lo, hi, not } => Expr::Between { e: m(e), lo: m(lo), hi: m(hi), not: *not },
         Expr::Like { e, pat, not } => Expr::Like { e: m(e), pat: m(pat), not: *not },
         Expr::Is { e, what, not } => Expr::Is { e: m(e), what: what.clone(), not: *not },
         Expr::Case { operand, arms, otherwise } => Expr::Case {
             operand: operand.as_ref().map(|o| m(o)),
-            arms: arms.iter().map(|(a, b)| (map_funcs(a, f), map_funcs(b, f))).collect(),
+            arms: arms.iter().map(|(a, b)| (f(a), f(b))).collect(),
             otherwise: otherwise.as_ref().map(|o| m(o)),
         },
         Expr::Cast { e, ty } => Expr::Cast { e: m(e), ty: ty.clone() },
@@ -1421,7 +1435,7 @@ fn made_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
     }
     match e {
         // LONGTEXT, as MySQL (P170: it was VAR_STRING).
-        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }),
+        Expr::Func(n, _) if n == "regexp_replace" => Some(Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }),
         Expr::Func(n, a) if n == "json_value" => match a.get(2) {
             Some(Expr::Lit(Lit::Str(ty))) => crate::eval::cast_kind(ty),
             _ => None,
@@ -1930,6 +1944,22 @@ pub(crate) fn generated_value<'a>(e: &'a Expr, t: &TableDef) -> Result<std::borr
     Ok(if any { std::borrow::Cow::Owned(as_dates(e, &one_source(&Arc::new(t.clone())))?) } else { std::borrow::Cow::Borrowed(e) })
 }
 
+/// The value of generated column `c` of `t` in a row with the values
+/// `vals`: its texts compare as when it was made, whatever the collation of
+/// the connection. (`row` and `ignore` as in `adjust::generated`.)
+pub(crate) fn generate(e: &Expr, c: &crate::catalog::ColDef, t: &TableDef, vals: &[Value], (row, ignore): (usize, bool), ctx: &mut Ctx) -> Result<Value, String> {
+    let _usual = crate::rare::Digits::usual();
+    let mut texts = false;
+    walk(e, &mut |x| texts |= matches!(x, Expr::Binary(..) | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Case { .. } | Expr::Func(..)));
+    let before = texts.then(|| std::mem::replace(&mut ctx.modes, modes_for(&one_source(&Arc::new(t.clone())))));
+    let look = |_: Option<&str>, n: &str| t.column(n).map(|i| vals[i].clone());
+    let v = generated_value(e, t).and_then(|e| eval(&e, &look, ctx)).map_err(|e| crate::value::generated_error(&c.name, e));
+    if let Some(m) = before {
+        ctx.modes = m;
+    }
+    crate::adjust::generated(v?, c, row, ignore, ctx)
+}
+
 /// A CHECK's condition ready to be asked of a row of `t`, and the
 /// collations it compares under.
 pub(crate) fn for_check(e: &Expr, t: &Arc<TableDef>) -> Result<(Expr, crate::eval::Modes), String> {
@@ -2420,23 +2450,24 @@ struct Plan {
 enum Cond {
     Eq(Vec<Value>),
     Range { lo: Option<(Value, bool)>, hi: Option<(Value, bool)> },
+    /// Text keys that begin with these bytes.
+    Begins(Vec<u8>),
 }
 
-/// How a text-like column's key compares with `compare` (which folds case
-/// and accents and ignores trailing spaces, whatever the collation).
+/// How the key of a text-like column stands to the values looked for.
 #[derive(PartialEq)]
 enum TextKey {
     /// Not text: numbers etc. go through `exact`.
     No,
     /// Keys are ordered differently from `compare` (JSON): never narrow.
     Never,
-    /// The key is the value's bytes (binary collations, BINARY and
-    /// VARBINARY): an equality narrows, as for numbers; a range does not.
+    /// The key is the value's bytes (BINARY and VARBINARY): an equality
+    /// narrows, as for numbers; a range does not.
     Exact,
-    /// The key is the compare form itself (folded, padded collation).
+    /// The key is the text's form under the column's collation
+    /// (TextMode::form): the same for equal texts, and in their order.
     Same,
-    /// The key is the compare form followed by whatever trailing spaces the
-    /// value had (no-pad collations, dates and times kept as text).
+    /// Dates and times: the text itself.
     Spaces,
 }
 
@@ -2444,57 +2475,42 @@ fn has_members(kind: &Kind) -> bool {
     matches!(kind, Kind::Text { members: Some(_), .. })
 }
 
-fn exact_key(kind: &Kind) -> bool {
-    text_key(kind) == TextKey::Exact
-}
-
 fn text_key(kind: &Kind) -> TextKey {
     match kind {
-        Kind::Text { mode: TextMode::Folded { pad: true }, .. } => TextKey::Same,
-        Kind::Text { mode: TextMode::Folded { pad: false }, .. } => TextKey::Spaces,
-        // (Leader, after d9a81b0: v = 'k5' on an indexed _bin column read
-        // the whole table.)
-        Kind::Text { mode: TextMode::Exact { .. }, .. } | Kind::Bytes { .. } => TextKey::Exact,
+        Kind::Text { .. } => TextKey::Same,
+        Kind::Bytes { .. } => TextKey::Exact,
         Kind::Json => TextKey::Never,
         Kind::Date | Kind::DateTime { .. } | Kind::Time { .. } => TextKey::Spaces,
         _ => TextKey::No,
     }
 }
 
-/// Key bytes (non-null marker, escaped compare form, no terminator) of a
-/// text probe; None when it cannot narrow (not text, control characters).
-fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
+/// Key bytes (non-null marker, escaped form, no terminator) of a text looked
+/// for in a column of `kind`; None when it cannot narrow.
+fn text_form(v: &Value, kind: &Kind, prefix: Option<u32>) -> Option<Vec<u8>> {
     let Value::Text(t) = v else { return None };
+    if let Kind::Text { mode, .. } = kind {
+        let cut = prefix.and_then(|p| t.char_indices().nth(p as usize)).map_or(t.len(), |x| x.0);
+        return Some(form_bytes(&mode.form(&t[..cut])));
+    }
+    let t = t.trim_end_matches(' ');
     // (The mark of the later of two hours is one of a time's own.)
-    form_bytes(fold(t.trim_end_matches(' ')), prefix, crate::zone::named() && crate::zone::is_later(v))
-}
-
-/// The same for a key of `kind`: under a binary collation the text as it is.
-/// (Without its spaces at the end, and with none that has control
-/// characters: where shorter texts are padded, those come before a space.)
-fn text_form_of(v: &Value, kind: &Kind) -> Option<Vec<u8>> {
-    match (v, kind) {
-        (Value::Text(t), Kind::Text { mode: TextMode::Exact { .. }, .. }) => form_bytes(t.trim_end_matches(' ').to_string(), None, false),
-        _ => text_form(v, None),
-    }
-}
-
-fn form_bytes(mut f: String, prefix: Option<u32>, marked: bool) -> Option<Vec<u8>> {
-    if let Some(p) = prefix {
-        f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
-    }
-    // (But for the mark of a time in the later of two equal hours.)
-    if f.chars().any(|c| (c as u32) < 0x20) && !marked {
+    if t.bytes().any(|c| c < 0x20) && !(crate::zone::named() && crate::zone::is_later(v)) {
         return None;
     }
-    let mut out = vec![1u8];
+    Some(form_bytes(t))
+}
+
+fn form_bytes(f: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f.len() + 3);
+    out.push(1);
     for &b in f.as_bytes() {
         out.push(b);
         if b == 0 {
             out.push(0xff);
         }
     }
-    Some(out)
+    out
 }
 
 /// The bytes of a key part in the order of the key: a descending one has
@@ -2587,7 +2603,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 };
                 // A key of the bytes serves only a comparison of the bytes
                 // (bin_col = 'a' COLLATE utf8mb4_0900_ai_ci matches 'A').
-                if exact_key(&sources[si].def.columns[col].kind) && matches!(crate::eval::expr_mode(other, ctx), Some(TextMode::Folded { .. })) {
+                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[a, b], op == "=", ctx) {
                     continue;
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
@@ -2615,8 +2631,6 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 };
                 let cond = match op {
                     "=" => Cond::Eq(std::iter::once(v).chain(later).collect()),
-                    // (A range under another collation is not one of the key's.)
-                    _ if crate::eval::always_exact(other, ctx) => continue,
                     "<" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), false)) },
                     "<=" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
@@ -2629,7 +2643,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if !list.iter().all(&known) {
                     continue;
                 }
-                if exact_key(&sources[si].def.columns[col].kind) && list.iter().any(|x| matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. }))) {
+                if !crate::eval::serves(&sources[si].def.columns[col].kind, &std::iter::once(e.as_ref()).chain(list).collect::<Vec<_>>(), true, ctx) {
                     continue;
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
@@ -2646,8 +2660,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     continue;
                 }
                 // (Under another collation it is not one range of the key's.)
-                let folded = exact_key(&sources[si].def.columns[col].kind);
-                if [lo, hi].iter().any(|x| if folded { matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. })) } else { crate::eval::always_exact(x, ctx) }) {
+                if !crate::eval::serves(&sources[si].def.columns[col].kind, &[e, lo, hi], false, ctx) {
                     continue;
                 }
                 let (Some(mut l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
@@ -2661,15 +2674,13 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             // holds, and so does every key of a range from 'dev' to 'dev'.
             Expr::Like { e, pat, not: false } => {
                 let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { members: None, .. })) else { continue };
-                let exact = exact_key(&sources[si].def.columns[col].kind);
-                if exact && matches!(crate::eval::expr_mode(pat, ctx), Some(TextMode::Folded { .. })) {
-                    continue;
-                }
+                let kind = &sources[si].def.columns[col].kind;
+                let (Kind::Text { mode, .. }, true) = (kind, crate::eval::serves(kind, &[e, pat], false, ctx)) else { continue };
                 let Some(Value::Text(p)) = Some(pat).filter(|p| known(p)).and_then(|p| val(p, ctx)) else { continue };
-                let start: String = if exact { p.to_string() } else { fold(&p) }.chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
-                if !start.trim_end_matches(' ').is_empty() {
-                    let v = Value::Text(start.into());
-                    by_col.entry(col).or_default().push(Cond::Range { lo: Some((v.clone(), true)), hi: Some((v, true)) });
+                let start: String = p.chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
+                let start = mode.form_start(&start);
+                if !start.is_empty() {
+                    by_col.entry(col).or_default().push(Cond::Begins(form_bytes(&start)));
                 }
             }
             _ => {}
@@ -2678,10 +2689,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
     by_col
 }
 
-/// Can keys of this kind stand in for ORDER BY? Not text (collations), bytes,
-/// JSON, or TIME (negative and three-digit hours).
+/// Can keys of this kind stand in for ORDER BY? Not ENUM and SET, bytes, JSON,
+/// or TIME (negative and three-digit hours).
 fn orders(kind: &Kind) -> bool {
-    matches!(kind, Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year | Kind::Bit { .. } | Kind::Date | Kind::DateTime { .. })
+    matches!(kind, Kind::Text { members: None, .. } | Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year | Kind::Bit { .. } | Kind::Date | Kind::DateTime { .. })
 }
 
 /// A key whose entries are already in the order asked for (columns and
@@ -2713,7 +2724,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
                     key_encode(&mut pre, &v, kind, None, p.desc);
                 }
                 tk => {
-                    let Some(f) = text_form(v, None) else { break };
+                    let Some(f) = text_form(v, kind, None) else { break };
                     pre.extend(turned(f, p.desc));
                     // Values that differ in trailing spaces only are other keys.
                     let (mut s, mut e) = (pre.clone(), pre.clone());
@@ -2724,7 +2735,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
                         s.extend_from_slice(&[0, 2]);
                         e.push(0x21);
                     }
-                    if tk == TextKey::Spaces && !has_members(kind) && !rd.scan(&s, &e, 1).is_empty() {
+                    if tk == TextKey::Spaces && !rd.scan(&s, &e, 1).is_empty() {
                         continue 'keys;
                     }
                     pre.extend(turned(vec![0, 1], p.desc));
@@ -2750,7 +2761,7 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             let kind = &t.columns[p.col].kind;
             let key = |v: &Value| -> Option<Vec<u8>> {
                 if text_key(kind) != TextKey::No {
-                    return text_form(v, None);
+                    return text_form(v, kind, None);
                 }
                 let mut k = Vec::new();
                 key_encode(&mut k, &exact(v, kind)?, kind, None, false);
@@ -2758,6 +2769,10 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
             };
             let (mut low, mut high): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
             for c in by_col.get(&p.col).into_iter().flatten() {
+                if let Cond::Begins(k) = c {
+                    low = low.max(Some(k.clone()));
+                    high = Some(high.map_or(prefix_end(k), |h: Vec<u8>| h.min(prefix_end(k))));
+                }
                 let Cond::Range { lo: l, hi: h } = c else { continue };
                 if let Some(k) = l.as_ref().and_then(|(v, _)| key(v)) {
                     low = low.max(Some(k));
@@ -2818,7 +2833,7 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     // makes that way dearer (P307), and so do large rows: more than 40 times
     // their index entry, some 600 bytes (P310); over a third of the table it is
     // read whole at any width (P320).
-    let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
+    let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded(_), .. }));
     let worth = if texts { 8.0 } else { 12.0 };
     let part = read as f64 / index as f64;
     part * worth > 1.0 && (part * 3.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
@@ -2856,25 +2871,20 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
             if tk == TextKey::Never {
                 break;
             }
-            if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none() && !matches!(kind, Kind::Text { members: None, .. })) {
+            if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none()) {
                 break;
             }
-            if !matches!(tk, TextKey::No | TextKey::Exact) || tk == TextKey::Exact && eq.is_none() {
-                // Text: equal under `compare` = same folded form, trailing
-                // spaces aside. Unless the key is exactly that form, read
-                // every key that starts with it followed by a byte below
+            if !matches!(tk, TextKey::No | TextKey::Exact) {
+                // Text: equal under its collation = the same form. Of a time
+                // read every key that starts with it followed by a byte below
                 // '!' (spaces, the terminator); rows are re-checked anyway.
                 if let Some(vals) = eq {
-                    let forms: Option<Vec<Vec<u8>>> = vals.iter().map(|v| text_form(v, p.prefix)).collect();
+                    let forms: Option<Vec<Vec<u8>>> = vals.iter().map(|v| text_form(v, kind, p.prefix)).collect();
                     let Some(forms) = forms else { break };
                     if prefixes.len() * forms.len() > 1000 {
                         break;
                     }
-                    // (An ENUM or SET holds its members, never with trailing
-                    // spaces: its key is the whole value, and the next part
-                    // narrows too. Leader, after d9a81b0: e = outer.e AND
-                    // id < 20 over KEY (e, id) read every row of that e.)
-                    let whole = (tk == TextKey::Same || has_members(kind)) && p.prefix.is_none();
+                    let whole = tk == TextKey::Same;
                     prefixes = prefixes.iter().flat_map(|pre| forms.iter().map(move |f| {
                         let mut k = pre.clone();
                         let mut f = f.clone();
@@ -2886,6 +2896,9 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                     })).collect();
                     eqs += 1;
                     if whole {
+                        if p.prefix.is_some() {
+                            break; // (as below)
+                        }
                         continue;
                     }
                     range = Some(space_range(p.desc));
@@ -2897,16 +2910,20 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 let (mut lo, mut hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
                 let mut ok = true;
                 for c in conds.into_iter().flatten() {
+                    if let Cond::Begins(k) = c {
+                        lo = lo.max(Some(k.clone()));
+                        hi = Some(hi.map_or(prefix_end(k), |h| h.min(prefix_end(k))));
+                    }
                     if let Cond::Range { lo: l, hi: h } = c {
                         if let Some((v, _)) = l {
-                            match text_form_of(v, kind) {
+                            match text_form(v, kind, None) {
                                 Some(f) if lo.as_ref().is_none_or(|x| f > *x) => lo = Some(f),
                                 Some(_) => {}
                                 None => ok = false,
                             }
                         }
                         if let Some((v, _)) = h {
-                            match text_form_of(v, kind) {
+                            match text_form(v, kind, None) {
                                 Some(f) => {
                                     let e = prefix_end(&f);
                                     if hi.as_ref().is_none_or(|x| e < *x) {
@@ -3299,20 +3316,10 @@ fn ahead_quietly<T>(ctx: &mut Ctx, said: &mut Vec<crate::warn::Warning>, f: impl
     v
 }
 
-/// `compare_in` for ASCII text, without building the folded copies.
+/// `compare_in` of two ASCII texts.
 fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Ordering {
-    let (exact, pad) = match mode {
-        Some(TextMode::Exact { pad }) => (true, pad),
-        Some(TextMode::Folded { pad }) => (false, pad),
-        None => (false, true),
-    };
-    let cut = |s: &[u8]| if pad { s.iter().rposition(|c| *c != b' ').map_or(0, |i| i + 1) } else { s.len() };
-    let (a, b) = (&a[..cut(a)], &b[..cut(b)]);
-    if exact {
-        a.cmp(b)
-    } else {
-        a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
-    }
+    let s = |x| std::str::from_utf8(x).expect("ASCII");
+    mode.unwrap_or_else(crate::rare::texts).compare(s(a), s(b))
 }
 
 /// What a scan does with each stored row before giving it out.
@@ -3820,7 +3827,7 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
     }
     let exact = |p: &Part| {
         let kind = &t.columns[p.col].kind;
-        p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. })
+        p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. } | Kind::Text { .. })
     };
     let fits = |parts: &[Part]| {
         parts.len() >= n + value.iter().len()
@@ -4447,7 +4454,7 @@ fn bind_recursive(q: &Select, own: &str, names: Option<&[String]>, cat: &Catalog
             .ok_or_else(|| "a recursive WITH query reading the outer row needs its columns named (not *) yet".to_string())?,
     };
     let mut ov = Derived { cat: cat.clone(), rows: std::collections::BTreeMap::new(), base: rd, _charges: Vec::new() };
-    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
+    let defs = cols.iter().map(|n| ColDef { stamp: false, name: n.clone(), kind: Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }, nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false }).collect();
     ov.hold(own, defs, std::iter::empty::<Vec<Value>>());
     for (op, m) in &members[k..] {
         let (mb, c) = bind_outer(m, &ov.cat, s, outer, modes)?;
@@ -4473,9 +4480,9 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             }
             let v = outer(q, n)?;
             correlated = true;
-            // (A binary collation decides inside too.)
+            // (Its collation decides inside too.)
             let named = match (&v, modes.0.as_ref().and_then(|f| f(q, n))) {
-                (Value::Text(_), Some(TextMode::Exact { pad })) => Some(if pad { "utf8mb4_bin" } else { "utf8mb4_0900_bin" }),
+                (Value::Text(_), Some(m)) => Some(m.collation()),
                 _ => None,
             };
             let lit = match named {
@@ -4590,13 +4597,13 @@ pub(crate) fn mark_subqueries(e: &Expr, cat: &Catalog, s: &Session) -> Expr {
         let from = sub.from.as_ref()?;
         let sources = resolve_sources(from, &sub.joins, cat, s).ok()?;
         let ctx = Ctx { modes: modes_for(&sources), ..Ctx::default() };
-        crate::eval::expr_mode(item, &ctx).filter(|m| matches!(m, TextMode::Exact { .. }))
+        crate::eval::expr_mode(item, &ctx)
     };
     let mark = |x: &Expr| -> Expr {
         let x = mark_subqueries(x, cat, s);
         match &x {
             Expr::Subquery(sub) => match of(sub) {
-                Some(m) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str(if m == (TextMode::Exact { pad: true }) { "utf8mb4_bin" } else { "utf8mb4_0900_bin" }.into()))]),
+                Some(m) => Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str(m.collation().into()))]),
                 None => x,
             },
             _ => x,
@@ -4803,7 +4810,7 @@ pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
         Kind::Year => UNSIGNED | ZEROFILL,
         Kind::Bytes { .. } | Kind::Json | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. } => BINARY,
         Kind::Text { members: Some(m), .. } => if m.set { SET } else { ENUM },
-        Kind::Text { mode: crate::value::TextMode::Exact { .. }, .. } => BINARY,
+        Kind::Text { mode, .. } if mode.is_bin() => BINARY,
         _ => 0,
     };
     if blob {
@@ -4995,6 +5002,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
     ctx.modes = saved.clone();
     let first = first?;
     let n = first.columns.len();
+    let mut met: Vec<Option<Met>> = first.columns.iter().enumerate().map(|(i, c)| met_by(c, &head, i, n)).collect();
     let mut columns = first.columns;
     let mut rows = first.rows;
     let charge = Arc::new(Charge(AtomicUsize::new(0)));
@@ -5025,6 +5033,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         }
         for (i, (c, o)) in columns.iter_mut().zip(&r.columns).enumerate() {
             texts[i] |= text(o, i, &r.rows);
+            met[i] = meet_in_union(met[i], met_by(o, &m, i, n))?;
             if o.sort == Sort::Null || c.sort == Sort::Null {
                 // NULL is of the other's type.
                 if c.sort == Sort::Null {
@@ -5038,10 +5047,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             if !kinds[i].contains(&o.kind) {
                 kinds[i].push(o.kind.clone());
             }
-            c.mode = match (text_mode(c), text_mode(o)) {
-                (_, b @ Some(TextMode::Exact { .. })) => b,
-                (a, b) => a.or(b),
-            };
+            c.mode = met[i].map(|m| m.mode).or(text_mode(c)).or(text_mode(o));
             if c.kind != o.kind {
                 // (A computed integer has no kind.)
                 let int = |rows: &[Vec<Value>]| rows.iter().any(|r| !r[i].is_null()).then(|| rows.iter().all(|r| matches!(r[i], Value::Int(_) | Value::Null))).unwrap_or(false).then_some(Kind::Int { bits: 64, unsigned: false });
@@ -5175,6 +5181,40 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
         });
     }
     Ok(ResultSet { columns, rows, charge: Some(charge), found: None, flags: Vec::new() })
+}
+
+/// The collation of a UNION's column, of texts of columns; none of
+/// constants, which take what the others have.
+#[derive(Clone, Copy)]
+struct Met {
+    cs: Charset,
+    mode: TextMode,
+    /// By COLLATE.
+    named: bool,
+}
+
+fn met_by(c: &Column, sel: &Select, i: usize, n: usize) -> Option<Met> {
+    let cs = if let Some(Kind::Text { cs, .. }) = c.kind { cs } else { Charset::Full };
+    // (With `*` among them, which is which is not looked at.)
+    let named = sel.items.len() == n && matches!(&sel.items[i], SelItem::Expr(Expr::Func(f, _), _) if f == "collate");
+    text_mode(c).map(|mode| Met { cs, mode, named })
+}
+
+fn meet_in_union(a: Option<Met>, b: Option<Met>) -> Result<Option<Met>, String> {
+    let (Some(x), Some(y)) = (a, b) else { return Ok(a.or(b)) };
+    let width = |c: Charset| match c {
+        Charset::Ascii => 0,
+        Charset::Latin1 => 1,
+        Charset::Mb3 | Charset::Ucs2 => 2,
+        _ => 3,
+    };
+    Ok(Some(match (x.mode, y.mode) {
+        (p, q) if p == q && x.named == y.named => if width(y.cs) > width(x.cs) { y } else { x },
+        _ if x.named != y.named => if x.named { x } else { y },
+        _ if !x.named && width(x.cs) != width(y.cs) => if width(x.cs) > width(y.cs) { x } else { y },
+        (p, q) if !x.named && p.is_bin() != q.is_bin() => if p.is_bin() { x } else { y },
+        _ => return Err("Illegal mix of collations for operation 'UNION'".into()),
+    }))
 }
 
 fn text_mode(c: &Column) -> Option<TextMode> {
@@ -5560,7 +5600,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
     // as a BLOB); its rows are checked against it below.
     for (c, w) in first.columns.iter_mut().zip(width.iter_mut()) {
         if let (None, Some(n @ 1..)) = (&c.kind, *w) {
-            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false });
+            c.kind = Some(Kind::Text { max_chars: Some(n as u32), max_bytes: None, mode: c.mode.unwrap_or(TextMode::default()), members: None, cs: crate::value::Charset::Full, fixed: false });
         }
     }
     let modes: Vec<_> = first.columns.iter().map(text_mode).collect();
@@ -5620,7 +5660,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
 
 /// A column type for a computed derived-table column, from its values.
 fn guess_kind<'v>(vals: impl Iterator<Item = &'v Value>, mode: Option<TextMode>) -> Kind {
-    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::Folded { pad: false }), members: None, cs: crate::value::Charset::Full, fixed: false };
+    let text = Kind::Text { max_chars: None, max_bytes: None, mode: mode.unwrap_or(TextMode::default()), members: None, cs: crate::value::Charset::Full, fixed: false };
     let mut vals = vals.into_iter().filter(|v| !v.is_null());
     let first = vals.next();
     // (Numbers and texts together are held as texts.)
@@ -6145,7 +6185,16 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         })
         .collect();
     let sel = &Select { order_by: timed, ..sel.clone() };
-    let group_exprs: Vec<Expr> = sel.group_by.iter().map(|g| alias_of(g).map(|i| exprs[i].clone()).unwrap_or(g.clone())).collect();
+    let group_exprs: Vec<Expr> = sel
+        .group_by
+        .iter()
+        .map(|g| match g {
+            // (A column goes before an alias here, but for one that two
+            // tables have.)
+            Expr::Col(None, n) if sources.iter().filter(|x| x.def.column(n).is_some()).count() == 1 => g.clone(),
+            g => alias_of(g).map_or_else(|| g.clone(), |i| exprs[i].clone()),
+        })
+        .collect();
     let mut filter = Vec::new();
     if let Some(f) = &sel.filter {
         conjuncts(f, &mut filter);
@@ -6607,7 +6656,7 @@ enum AggState {
     /// JSON_ARRAYAGG and JSON_OBJECTAGG: (name, value's text).
     Json { parts: Vec<(Option<String>, String)> },
     /// `keys`: with DISTINCT, each part's key (for merging).
-    Concat { parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String },
+    Concat { parts: Vec<(Vec<Value>, Value)>, distinct: Option<std::collections::HashSet<String>>, keys: Vec<String>, desc: Vec<bool>, sep: String, modes: Vec<Option<TextMode>> },
     /// STD/STDDEV/VARIANCE and their _POP/_SAMP forms (Welford: count,
     /// mean, sum of squared differences; parts merge with Chan's formula).
     Var { n: u64, mean: f64, m2: f64, sample: bool, root: bool },
@@ -6706,7 +6755,7 @@ impl AggState {
                     return Err(e);
                 }
                 let (_, order, sep) = concat_args(args);
-                AggState::Concat { parts: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
+                AggState::Concat { parts: Vec::new(), modes: Vec::new(), distinct: set(), keys: Vec::new(), desc: order.iter().map(|(_, d)| *d).collect(), sep: sep.unwrap_or_else(|| ",".into()) }
             }
             "std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp" => {
                 if distinct {
@@ -6806,7 +6855,10 @@ impl AggState {
                     self.take(v, at, charge)?;
                 }
             }
-            AggState::Concat { parts, distinct, keys: part_keys, .. } => {
+            AggState::Concat { parts, distinct, keys: part_keys, modes, .. } => {
+                if modes.is_empty() {
+                    *modes = order.iter().map(|(k, _)| crate::eval::expr_mode(k, ctx)).collect();
+                }
                 if let Some(k) = if any_null { None } else { first_seen(distinct)? } {
                     part_keys.extend(k);
                     let part = crate::binfn::joined(vals.iter(), "");
@@ -6915,7 +6967,10 @@ impl AggState {
                     }
                 }
             }
-            (AggState::Concat { parts, distinct, keys, .. }, AggState::Concat { parts: more, keys: more_keys, .. }) => {
+            (AggState::Concat { parts, distinct, keys, modes, .. }, AggState::Concat { parts: more, keys: more_keys, modes: by, .. }) => {
+                if modes.is_empty() {
+                    *modes = by;
+                }
                 charge.add(more.iter().map(|(k, p)| row_bytes(k) + row_bytes(std::slice::from_ref(p)) * 2 + 32).sum())?;
                 match distinct {
                     None => parts.extend(more),
@@ -6999,7 +7054,7 @@ impl AggState {
             AggState::Json { parts } => jsonfn::gathered(parts),
             AggState::Bits { op, bytes: Some((w, b)), .. } => Value::Bytes(b.unwrap_or_else(|| vec![if op == "&" { 255 } else { 0 }; w])),
             AggState::Bits { n, .. } => Value::UInt(n),
-            AggState::Concat { mut parts, desc, sep, .. } => {
+            AggState::Concat { mut parts, desc, sep, modes, .. } => {
                 if parts.is_empty() {
                     Value::Null
                 } else {
@@ -7011,11 +7066,7 @@ impl AggState {
                                     (true, true) => std::cmp::Ordering::Equal,
                                     (true, false) => std::cmp::Ordering::Less,
                                     (false, true) => std::cmp::Ordering::Greater,
-                                    // Text as the default collation orders it (case and accents folded).
-                                    _ => match (&a.0[i], &b.0[i]) {
-                                        (Value::Text(x), Value::Text(y)) => crate::value::fold_cmp(x, y),
-                                        (x, y) => compare(x, y).unwrap_or(std::cmp::Ordering::Equal),
-                                    },
+                                    _ => crate::eval::compare_in(&a.0[i], &b.0[i], modes.get(i).copied().flatten()).unwrap_or(std::cmp::Ordering::Equal),
                                 };
                                 let o = if *d { o.reverse() } else { o };
                                 if o != std::cmp::Ordering::Equal {
@@ -7744,10 +7795,7 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
 pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], gate: &policy::Gate, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            let snapshot = vals.clone();
-            let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            let v = generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-            vals[ci] = crate::adjust::generated(v, c, 1, ctx.ignore, ctx)?;
+            vals[ci] = crate::query::generate(e, c, t, &vals, (1, ctx.ignore), ctx)?;
         }
     }
     let changed = vals.iter().zip(old).any(|(a, b)| row_encode(std::slice::from_ref(a)) != row_encode(std::slice::from_ref(b)));

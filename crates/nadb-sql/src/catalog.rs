@@ -223,7 +223,7 @@ pub struct TableDef {
     pub temporary: bool,
 }
 
-pub(crate) fn default_collation(charset: &str) -> String {
+pub fn default_collation(charset: &str) -> String {
     match charset.to_ascii_lowercase().as_str() {
         "utf8mb4" => "utf8mb4_0900_ai_ci".into(),
         "utf8" | "utf8mb3" => "utf8mb3_general_ci".into(),

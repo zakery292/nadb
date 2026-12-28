@@ -49,11 +49,33 @@ pub struct Options {
     pub table_size: u64,
     /// Level 1 holds about this many bytes; each deeper level ten times more.
     pub level_base: u64,
+    /// The number of the order the caller's keys are made in: the store
+    /// keeps it, and opens no other's data.
+    pub order: u32,
+}
+
+/// What stands for the order of data from before it had a number.
+pub const NO_ORDER: u32 = 0;
+
+/// The order of the keys in the store at `dir`; None without a MANIFEST.
+/// Reads only.
+pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
+    let b = match fs::read(dir.join("MANIFEST")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let word = |i: usize| b.get(8 * i..8 * i + 8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+    match word(0) {
+        Some(OLD_MANIFEST_MAGIC | UNNUMBERED_MANIFEST_MAGIC) => Ok(Some(NO_ORDER)),
+        Some(MANIFEST_MAGIC) if b.len() >= 24 && word(b.len() / 8 - 1) == Some(fnv64(&b[..b.len() - 8])) => Ok(word(1).map(|o| o as u32)),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt")),
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20 }
+        Options { mem_limit: 8 << 20, max_tables: 4, history: 100_000, table_size: 32 << 20, level_base: 128 << 20, order: 1 }
     }
 }
 
@@ -205,7 +227,9 @@ impl<I: Iterator<Item = Rec>> Iterator for Gc<I> {
     }
 }
 
-const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN2");
+const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN3");
+/// Before the MANIFEST said how the keys are ordered (Options::order).
+const UNNUMBERED_MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN2");
 const OLD_MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"NADBMAN1");
 
 /// See `Store::view`.
@@ -1227,18 +1251,21 @@ impl Store {
                 if w.first() == Some(&OLD_MANIFEST_MAGIC) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
                 }
-                // magic, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
-                if b.len() % 8 != 0 || w.len() < 6 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
+                if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(s.opts.order)) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", s.opts.order)));
+                }
+                // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
+                if b.len() % 8 != 0 || w.len() < 7 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
                     return Err(bad());
                 }
-                s.checkpoint = w[1];
-                s.horizon = w[2];
-                s.next_file.store(w[3], AtOrd::SeqCst);
-                let nlevels = w[4] as usize;
+                s.checkpoint = w[2];
+                s.horizon = w[3];
+                s.next_file.store(w[4], AtOrd::SeqCst);
+                let nlevels = w[5] as usize;
                 if nlevels == 0 || nlevels > MAX_LEVELS {
                     return Err(bad());
                 }
-                let mut p = 5;
+                let mut p = 6;
                 for lv in 0..nlevels {
                     let n = *w.get(p).ok_or_else(bad)? as usize;
                     let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
@@ -1261,7 +1288,8 @@ impl Store {
                     return Err(bad());
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // (New: it says at once what order its keys are in.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => s.write_manifest()?,
             Err(e) => return Err(e),
         }
         // Anything not named by the manifest is a leftover from a crash.
@@ -1281,7 +1309,7 @@ impl Store {
     fn manifest_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new();
         let next = self.next_file.load(AtOrd::SeqCst);
-        for v in [MANIFEST_MAGIC, self.checkpoint, self.horizon, next, 1 + self.levels.len() as u64] {
+        for v in [MANIFEST_MAGIC, u64::from(self.opts.order), self.checkpoint, self.horizon, next, 1 + self.levels.len() as u64] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         for lv in std::iter::once(&self.l0).chain(self.levels.iter()) {
@@ -1979,6 +2007,57 @@ mod gap_tests {
         drop(st);
         let st = Store::open(&dir, Options::default()).unwrap();
         assert_eq!((st.l0.len(), rows(&st)), (1, before));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever writes the MANIFEST anew keeps the number of the order: a
+    /// flush, a merge down, `tidy`, a rollback, a state taken in whole.
+    #[test]
+    fn the_order_stays_with_the_store() {
+        let dir = std::env::temp_dir().join(format!("nadb-order-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let opts = |order| Options { mem_limit: 1 << 12, history: 0, table_size: 1 << 10, order, ..Default::default() };
+        let mut st = Store::open(&dir, opts(7)).unwrap();
+        let kept = |what: &str| assert_eq!(order_of(&dir).unwrap(), Some(7), "{}", what);
+        kept("new");
+        let mut ver = 0;
+        let mut flush = |st: &mut Store| {
+            for i in 0..60u32 {
+                ver += 1;
+                st.write(format!("k{:03}", i).into_bytes(), ver, Some(vec![b'x'; 100]));
+                st.set_applied(ver);
+            }
+            st.force_flush = true;
+            st.schedule();
+            st.run_jobs_now().unwrap();
+        };
+        while st.levels.first().is_none_or(|l| l.is_empty()) {
+            flush(&mut st);
+            kept("flushed, merged down");
+        }
+        while st.l0.len() < 2 {
+            flush(&mut st);
+        }
+        let before = fs::read(dir.join("MANIFEST")).unwrap();
+        (0..3).for_each(|_| st.tidy());
+        st.run_jobs_now().unwrap();
+        assert_eq!(st.l0.len(), 1);
+        assert_ne!(fs::read(dir.join("MANIFEST")).unwrap(), before, "tidy wrote one");
+        kept("tidied");
+        let all = st.view(st.applied()).ok().unwrap().scan(b"a", b"z", 1000);
+        drop(st);
+        // Another's keys: nothing is opened, nothing changed.
+        let before = fs::read(dir.join("MANIFEST")).unwrap();
+        assert!(Store::open(&dir, opts(8)).is_err());
+        assert_eq!(fs::read(dir.join("MANIFEST")).unwrap(), before);
+        let mut st = Store::open(&dir, opts(7)).unwrap();
+        assert_eq!(st.view(st.applied()).ok().unwrap().scan(b"a", b"z", 1000), all);
+        let at = st.applied();
+        st.write(b"later".to_vec(), at + 1, Some(vec![1]));
+        st.set_applied(at + 1);
+        st.rollback(at).unwrap();
+        kept("rolled back");
+        drop(st);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

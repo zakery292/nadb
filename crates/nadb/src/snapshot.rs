@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use nadb_core::{Index, Term};
 use nadb_store::disk::{self, File};
-use nadb_store::{Options, Store};
+use nadb_store::Store;
 
 use crate::codec::{fnv64, read_frame_max};
 
@@ -32,8 +32,13 @@ pub const PAGE_ROWS: usize = 4_096;
 pub const PAGE_BYTES: usize = 8 << 20;
 pub const MAX_FRAME: usize = 512 << 20;
 
+/// A state's first frame: this, the order of its keys, its index and term.
+/// (0 from a node whose keys had no number.)
+pub const HEADER: u8 = 4;
+
 pub fn header(at: Index, term: Term) -> Vec<u8> {
-    let mut b = vec![0u8];
+    let mut b = vec![HEADER];
+    b.extend_from_slice(&crate::order::OURS.to_le_bytes());
     b.extend_from_slice(&at.to_le_bytes());
     b.extend_from_slice(&term.to_le_bytes());
     b
@@ -217,13 +222,17 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let h = read_frame_max(&mut r, MAX_FRAME)?;
     let mut hb: &[u8] = &h;
     match take(&mut hb, 1)?[0] {
-        0 => {}
+        HEADER => {}
+        0 => return Err(bad(crate::order::ANOTHER)),
         3 => return Err(bad(&format!("sender refused: {}", String::from_utf8_lossy(&h[1..])))),
         _ => return Err(bad("snapshot stream has no header")),
     }
+    if u32_of(&mut hb)? != crate::order::OURS {
+        return Err(bad(crate::order::ANOTHER));
+    }
     let at = u64_of(&mut hb)?;
     let term = u64_of(&mut hb)?;
-    let mut store = Store::open(&inc, Options::default())?;
+    let mut store = Store::open(&inc, crate::order::options())?;
     let (mut rows, mut sum) = (0u64, 0u64);
     loop {
         let f = read_frame_max(&mut r, MAX_FRAME)?;

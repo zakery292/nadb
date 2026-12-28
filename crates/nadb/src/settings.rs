@@ -101,10 +101,29 @@ impl Settings {
     }
 }
 
+/// The number of the collation a connection gets by SET NAMES.
+fn connection(charset: &str, collation: Option<&str>) -> Result<u16, (u16, &'static str, String)> {
+    use nadb_sql::value;
+    let usual = nadb_sql::catalog::default_collation(charset);
+    let c = match collation.filter(|c| *c != "default") {
+        None if charset == "default" => return Ok(0),
+        None => usual.as_str(),
+        Some(c) => c,
+    };
+    let c = c.strip_prefix("utf8_").map_or(c.to_string(), |x| format!("utf8mb3_{}", x));
+    if charset != "default" {
+        value::charset_pair(Some(charset), Some(&c)).map_err(|e| if e.starts_with("COLLATION") { (1253, "42000", e) } else if e.starts_with("Unknown character") { (1115, "42000", e) } else if e.starts_with("Unknown") { (1273, "HY000", e) } else { (1235, "42000", e) })?;
+    } else if !value::known_collation(&c) {
+        return Err((1273, "HY000", format!("Unknown collation: '{}'", c)));
+    }
+    nadb_sql::rare::connection(&c).map(|n| if n == 255 { 0 } else { n }).ok_or_else(|| (1235, "42000", format!("collation {} of a connection is not supported yet", c)))
+}
+
 /// Sets one of `Rare`.
 pub fn set_rare(r: &mut Rare, name: &str, n: u64) {
     match name {
         "lc_time_names" => r.locale = n as u8,
+        "names" => r.names = n as u16,
         "default_week_format" => r.week = n as u8,
         "div_precision_increment" => r.div = (n != 4).then_some(n as u8),
         "cte_max_recursion_depth" => r.depth = (n != 1000).then_some(n as u32),
@@ -230,8 +249,17 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         };
         if let Some(&i) = set {
             if let Tok::Word(c) | Tok::Quoted(c) | Tok::Str(c) = &toks[i].tok {
-                match c.to_ascii_lowercase().as_str() {
-                    "utf8" | "utf8mb3" | "utf8mb4" | "binary" | "ascii" | "default" => {}
+                let c = c.to_ascii_lowercase();
+                match c.as_str() {
+                    // (SET CHARACTER SET: the connection's is the database's.)
+                    _ if set == p.get(2) && matches!(c.as_str(), "utf8" | "utf8mb3" | "utf8mb4" | "binary" | "ascii" | "default") => out.push(Change::Rare("names", 0)),
+                    "utf8" | "utf8mb3" | "utf8mb4" | "binary" | "ascii" | "default" => {
+                        let given = (word(p.get(2)) == "COLLATE").then(|| p.get(3)).flatten().map(|&i| match &toks[i].tok {
+                            Tok::Word(c) | Tok::Quoted(c) | Tok::Str(c) => c.to_ascii_lowercase(),
+                            _ => String::new(),
+                        });
+                        out.push(Change::Rare("names", connection(&c, given.as_deref())?.into()));
+                    }
                     c if nadb_sql::value::known_charset(c) => return Err((1235, "42000", format!("SET NAMES {} is not supported yet: connect with utf8mb4", c))),
                     _ => return Err((1115, "42000", format!("Unknown character set: '{}'", c))),
                 }
@@ -257,7 +285,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
         let rare = RARE.iter().find(|(n, ..)| *n == name);
-        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "lc_time_names" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && rare.is_none() && !matches!(name.as_str(), "collation_connection" | "character_set_connection" | "lc_time_names" | "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_select_limit" | "sql_safe_updates" | "sql_notes" | "max_error_count" | "max_execution_time" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -354,6 +382,8 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::Stamp((secs * 1e6).round() as u64)
             }
             "lc_time_names" => Change::Rare("lc_time_names", if default { 0 } else { nadb_sql::rare::locale(&v).map_err(|e| (1649, "HY000", e))?.into() }),
+            "collation_connection" => Change::Rare("names", if default { 0 } else { connection("default", Some(&shown_value.to_ascii_lowercase()))?.into() }),
+            "character_set_connection" => Change::Rare("names", if default { 0 } else { connection(&shown_value.to_ascii_lowercase(), None)?.into() }),
             "sql_safe_updates" => Change::SafeUpdates(if default { false } else { on()? }),
             "sql_notes" => Change::Notes(if default { true } else { on()? }),
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
@@ -543,8 +573,12 @@ mod tests {
         for (sql, code) in [("SET sql_select_limit = 'x'", 1232), ("SET sql_auto_is_null = 1", 1235), ("SET NAMES latin1", 1235), ("SET CHARACTER SET 'gbk'", 1235), ("SET NAMES nope", 1115)] {
             assert_eq!(set(sql), Err(code), "{}", sql);
         }
-        for sql in ["SET sql_auto_is_null = 0", "SET sql_auto_is_null = OFF", "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci", "SET NAMES 'utf8'", "SET names DEFAULT"] {
+        for sql in ["SET sql_auto_is_null = 0", "SET sql_auto_is_null = OFF"] {
             assert_eq!(set(sql), Ok(vec![]), "{}", sql);
+        }
+        // The connection's collation, by MySQL's number (0: utf8mb4_0900_ai_ci).
+        for (sql, n) in [("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci", 224), ("SET NAMES 'utf8'", 33), ("SET names DEFAULT", 0), ("SET NAMES utf8mb4", 0)] {
+            assert_eq!(set(sql), Ok(vec![Change::Rare("names", n)]), "{}", sql);
         }
     }
 
@@ -567,7 +601,7 @@ mod tests {
         assert_eq!(set("SET SESSION foreign_key_checks='ON'"), Ok(vec![ForeignKeys(true)]));
         assert_eq!(set("/*!40014 SET FOREIGN_KEY_CHECKS=@one */"), Ok(vec![ForeignKeys(true)]));
         assert_eq!(set("SET @note='autocommit=1'"), Ok(vec![]));
-        assert_eq!(set("SET @note='foreign_key_checks=0', NAMES utf8mb4"), Ok(vec![]));
+        assert_eq!(set("SET @note='foreign_key_checks=0', NAMES utf8mb4"), Ok(vec![Rare("names", 0)]));
         assert_eq!(set("SET GLOBAL autocommit=1"), Ok(vec![]));
         assert_eq!(set("SET GLOBAL autocommit=0"), Err(1235));
         for bad in ["SET autocommit=2", "SET autocommit='maybe'", "SET foreign_key_checks=@none", "SET foreign_key_checks='x'"] {

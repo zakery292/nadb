@@ -184,18 +184,18 @@ impl Fast {
     fn new(j: usize, conds: &[Expr], sources: &Sources, ctx: &Ctx) -> Option<Fast> {
         let t = &sources[j].def;
         let before = |e: &Expr| pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < j));
-        let eqs: Vec<(usize, &Expr)> = conds.iter().filter_map(|c| {
+        let eqs: Vec<(usize, &Expr, &Expr)> = conds.iter().filter_map(|c| {
             let Expr::Binary(op, a, b) = c else { return None };
             let mine = |e: &Expr| cell_of(e, sources).filter(|(si, _)| *si == j).map(|(_, c)| c);
             match (mine(a), mine(b)) {
                 _ if op != "=" => None,
-                (Some(c), _) if before(b) => Some((c, &**b)),
-                (_, Some(c)) if before(a) => Some((c, &**a)),
+                (Some(c), _) if before(b) => Some((c, &**b, &**a)),
+                (_, Some(c)) if before(a) => Some((c, &**a, &**b)),
                 _ => None,
             }
         }).collect();
         // (Fixed by constants alone is not a join.)
-        if !eqs.iter().any(|(_, e)| refs(e, sources).is_some_and(|r| !r.is_empty())) {
+        if !eqs.iter().any(|(_, e, _)| refs(e, sources).is_some_and(|r| !r.is_empty())) {
             return None;
         }
         let mut best: Option<Fast> = None;
@@ -207,10 +207,10 @@ impl Fast {
                 if spaces || p.prefix.is_some() || tk == TextKey::Never {
                     break;
                 }
-                let Some((_, e)) = eqs.iter().find(|(c, _)| *c == p.col) else { break };
+                let Some((_, e, mine)) = eqs.iter().find(|x| x.0 == p.col) else { break };
                 // (As in `conditions`: a key of the bytes serves only a
                 // comparison of the bytes.)
-                if tk == TextKey::Exact && matches!(crate::eval::expr_mode(e, ctx), Some(TextMode::Folded { .. })) {
+                if !crate::eval::serves(&t.columns[p.col].kind, &[mine, e], true, ctx) {
                     break;
                 }
                 got.push((p.col, (*e).clone(), cell_of(e, sources)));
@@ -265,7 +265,7 @@ impl Fast {
             }
             let tk = join_text_key(kind);
             if !matches!(tk, TextKey::No | TextKey::Exact) {
-                let Some(f) = text_form(v, None) else { return Key::Unfit };
+                let Some(f) = text_form(v, kind, None) else { return Key::Unfit };
                 k.extend(turned(f, p.desc));
                 if tk == TextKey::Same {
                     k.extend(turned(vec![0, 1], p.desc));

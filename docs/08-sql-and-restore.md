@@ -134,18 +134,15 @@ thousands per second; the log batches them). Concurrent transactions with
 MVCC and locks (doc 04) come after the restore works. Explicit
 `BEGIN ... COMMIT` is accepted in stage 1 and executed as one batch at `COMMIT`.
 
-## 5. Text comparison (collations): parity of behaviour, not of tables
+## 5. Text comparison (collations)
 
 Two thirds of the reference application's text columns compare case- and accent-insensitively.
-What matters for parity is the behaviour the reference application relies on: `Bob@x.com` and
-`bob@x.com` are the same for `=` and for unique keys. nadb has two text
-comparison modes, named its own way:
-
-- `exact` (from `*_bin`): byte / code point order.
-- `folded` (from every `*_ci`): Unicode case folding plus accent removal.
-
-Exact UCA weight tables (identical sort order to MySQL for every
-character) are not a goal; the parity report notes the mapping.
+`Bob@x.com` and `bob@x.com` are the same for `=` and for unique keys, and
+every character sorts where MySQL puts it: nadb has the weights of the
+collations it takes (`crates/nadb-sql/src/collate.rs`; which they are is in doc
+10, "Collations"). An index holds a text in a form whose bytes are in the
+collation's order. That order has a version, and data of another version is
+refused (doc 11 section 7).
 
 ## 6. SQL, stage 1
 

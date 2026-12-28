@@ -72,3 +72,8 @@ SELECT TIME 'zz';
 UPDATE va SET m=ROUND(COALESCE(m,2.5e0),1), d=DATE '2026-05-01' WHERE id=1;
 INSERT INTO va(id,m,d) VALUES (8,ROUND(COALESCE(1.25,2.5e0),1),DATE '2026-05-02');
 SELECT id, m, d FROM va WHERE id IN (1,8) ORDER BY id;
+-- Open (known.js, parameter-in-coalesce).
+PREPARE pco FROM 'SELECT COALESCE(?, 5) x';
+SET @a = 'x';
+EXECUTE pco USING @a;
+DROP PREPARE pco;

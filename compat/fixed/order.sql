@@ -44,3 +44,11 @@ SELECT id q FROM ov WHERE x IN (?,?) ORDER BY id,? -- with [10,20,1];
 SELECT id q FROM ov ORDER BY x*?,id -- with [-1];
 SELECT id q FROM ov ORDER BY id LIMIT ? -- with ["2"];
 DROP TABLE ov;
+-- Open (known.js, order-by-a-using-column).
+CREATE TABLE oua (id INT PRIMARY KEY);
+CREATE TABLE oub (id INT PRIMARY KEY, v INT);
+INSERT INTO oua VALUES (3), (4);
+INSERT INTO oub VALUES (1, 1), (2, 2), (3, 3), (4, 0);
+SELECT oua.id a, oub.v FROM oua RIGHT JOIN oub USING (id) ORDER BY id DESC, oub.v;
+SELECT oua.id a, oub.id b FROM oua JOIN oub USING (id) ORDER BY id;
+DROP TABLE oua, oub;

@@ -7,12 +7,38 @@ use crate::ast::{Default as Dflt, Expr, Lit, SelItem, Select};
 use crate::catalog::{default_collation, Catalog, ColDef};
 use crate::eval::Ctx;
 use crate::exec::Session;
-use crate::value::{Kind, Value};
+use crate::value::{Charset, Kind, TextMode, Value};
 
 pub(crate) const DEFAULT: &str = "default";
 
 pub(crate) fn of_text(name: &str) -> bool {
     matches!(name, "charset" | "collation" | "coercibility")
+}
+
+/// Must the collations that meet in `e` be looked at (mixes)? Not where all
+/// its columns have one, that of the connection too if there is a text of
+/// no column but a constant.
+fn meets(e: &Expr, sources: &Sources) -> bool {
+    let own = (Charset::Full, crate::rare::texts());
+    let (mut seen, mut look, mut other, mut wide) = (None, false, crate::rare::names().starts_with("utf8mb3"), false);
+    walk(e, &mut |x| match x {
+        Expr::Lit(Lit::Str(t)) => wide |= !t.is_ascii(),
+        Expr::Col(_, n) if n.starts_with('@') => other = true,
+        Expr::Col(q, n) => {
+            if let Some((i, c)) = locate(sources, q.as_deref(), n) {
+                if let Kind::Text { mode, cs, .. } = sources[i].def.columns[c].kind {
+                    look |= seen.replace((cs, mode)).is_some_and(|x| x != (cs, mode));
+                }
+            }
+        }
+        Expr::Func(n, _) if n == crate::eval::INTRODUCED || n == "collate" => look = true,
+        Expr::Subquery(_) => look = true,
+        // (CONVERT(x USING latin1): bytes of its own.)
+        Expr::Cast { ty, .. } if ty.contains("char") || ty.starts_with("using ") && ty != "using utf8mb4" => look = true,
+        Expr::Func(..) | Expr::Cast { .. } | Expr::Keyword(..) => other = true,
+        _ => {}
+    });
+    look || other && (own.1 != TextMode::default() || seen.is_some_and(|x| x != own)) || wide && seen.is_some_and(|x| x.0 != Charset::Full)
 }
 
 fn asks(e: &Expr) -> bool {
@@ -44,7 +70,7 @@ pub(crate) fn column(e: &Expr) -> &Expr {
 /// value, for its type).
 pub(crate) fn answered(e: &Expr, sources: &Sources, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<Expr, String> {
     if !asks(e) {
-        return Ok(e.clone());
+        return if meets(e, sources) { mixes(e, &Around { sources, cat, s }) } else { Ok(e.clone()) };
     }
     let (mut wrong, ctx) = (None, std::cell::RefCell::new(ctx));
     let failed = std::cell::RefCell::new(&mut wrong);
@@ -86,12 +112,15 @@ pub(crate) fn answered(e: &Expr, sources: &Sources, cat: &Catalog, ctx: &mut Ctx
         }
         _ => None,
     });
+    if wrong.is_none() && meets(&done, sources) {
+        return mixes(&done, &Around { sources, cat, s });
+    }
     wrong.map_or(Ok(done), Err)
 }
 
 /// All of a SELECT's own expressions, or None if it asks nothing.
 pub(super) fn select(sel: &Select, sources: &Sources, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<Option<Select>, String> {
-    if !super::select_exprs(sel).into_iter().any(asks) {
+    if !super::select_exprs(sel).into_iter().any(|e| asks(e) || meets(e, sources)) {
         return Ok(None);
     }
     let mut wrong = None;
@@ -106,7 +135,7 @@ pub(super) fn select(sel: &Select, sources: &Sources, cat: &Catalog, ctx: &mut C
 
 /// The same of what the tables are joined by.
 pub(super) fn ons(sources: &mut Sources, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<(), String> {
-    let all = |x: &super::Source| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref())).chain(&x.narrow).any(asks);
+    let all = |x: &super::Source| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref())).chain(&x.narrow).any(|e| asks(e) || meets(e, sources));
     if !sources.iter().any(all) {
         return Ok(());
     }
@@ -191,9 +220,9 @@ fn made(name: &str, level: u8, ascii: bool) -> Option<Coll> {
     Some(Coll { name: name.into(), level, ascii })
 }
 
-/// (The connection's: SET NAMES ... COLLATE is not kept.)
+/// The connection's.
 fn own(level: u8, ascii: bool) -> Option<Coll> {
-    made("utf8mb4_0900_ai_ci", level, ascii)
+    made(crate::rare::names(), level, ascii)
 }
 
 /// Is every text of `a` one of `b`'s character set?
@@ -202,7 +231,7 @@ fn holds(a: &Coll, b: &Coll) -> bool {
     let wide = |c: &str| matches!(c, "utf8mb4" | "utf8mb3" | "ucs2" | "utf16" | "utf16le" | "utf32");
     let nearer = a.level < b.level;
     let level = a.level == b.level;
-    wide(x) && (nearer || level && (!wide(y) || (x, y) == ("utf8mb4", "utf8mb3"))) || b.ascii && (nearer || level && !a.ascii)
+    wide(x) && (nearer || level && (!wide(y) || (x, y) == ("utf8mb4", "utf8mb3"))) || b.ascii && (nearer || level && !a.ascii && !wide(y))
 }
 
 /// Two texts put together, as MySQL's DTCollation::aggregate.
@@ -222,18 +251,158 @@ fn both(a: Coll, b: Coll) -> Option<Coll> {
         } else {
             return None;
         }
+    } else if a.level == 0 && b.level == 0 && a.name != b.name {
+        return None;
     } else if a.level != b.level {
         if a.level < b.level { a } else { b }
-    } else if a.name == b.name || bin(&a) {
+    } else if a.name == b.name || bin(&a) && !bin(&b) {
         a
-    } else if a.level == 0 {
-        return None;
-    } else if bin(&b) {
+    } else if bin(&b) && !bin(&a) {
         b
     } else {
         Coll { name: format!("{}_bin", x), level: 1, ascii }
     };
     Some(Coll { ascii, ..won })
+}
+
+const LEVELS: [&str; 7] = ["EXPLICIT", "NONE", "IMPLICIT", "SYSCONST", "COERCIBLE", "NUMERIC", "IGNORABLE"];
+
+/// The collation a comparison of `args` follows: MySQL's error if none can,
+/// None if it is not one of texts or not known here.
+fn meet(args: &[&Expr], op: &str, at: &Around) -> Result<Option<Coll>, String> {
+    let mut colls = Vec::new();
+    let mut none = None;
+    for x in args {
+        match collation(x, at) {
+            Some(c) if c.level == 6 => none = Some((*x, c)),
+            Some(c) if c.level != 5 && !is_json(x, at.sources) => colls.push((*x, c)),
+            _ => return Ok(None),
+        }
+    }
+    // (What has no collation is refused next to NULL too.)
+    if colls.len() == 1 && colls[0].1.level == 1 {
+        colls.extend(none);
+    }
+    let illegal = || {
+        let told = |c: &Coll| format!("({},{})", c.name, LEVELS[usize::from(c.level.min(6))]);
+        Err(match colls.as_slice() {
+            [(_, a), (_, b)] => format!("Illegal mix of collations {} and {} for operation '{}'", told(a), told(b), op),
+            [(_, a), (_, b), (_, c)] => format!("Illegal mix of collations {}, {}, {} for operation '{}'", told(a), told(b), told(c), op),
+            _ => format!("Illegal mix of collations for operation '{}'", op),
+        })
+    };
+    let mut list = colls.iter().map(|x| x.1.clone());
+    let Some(first) = list.next() else { return Ok(None) };
+    let mut won = first;
+    for c in list {
+        won = match both(won, c) {
+            Some(c) => c,
+            None => return illegal(),
+        };
+    }
+    if won.level == 1 && colls.len() > 1 {
+        return illegal();
+    }
+    // What has another character set is converted, a constant if it can be.
+    let to = Charset::of(charset_of(&won.name));
+    for (x, c) in &colls {
+        let from = charset_of(&c.name);
+        if from == charset_of(&won.name) || won.name == "binary" || from == "binary" || c.ascii {
+            continue;
+        }
+        let text = match x {
+            Expr::Lit(Lit::Str(t)) => Some(t),
+            Expr::Func(n, a) if n == crate::eval::INTRODUCED => if let Some(Expr::Lit(Lit::Str(t))) = a.first() { Some(t) } else { None },
+            _ => None,
+        };
+        let fits = match text {
+            Some(t) => to.first_bad(t).is_none() && Charset::of(from).first_bad(t).is_none(),
+            None => matches!(to, Charset::Full | Charset::Utf16 | Charset::Utf16le | Charset::Utf32) || c.level >= 3 || from == "latin1" && matches!(to, Charset::Mb3 | Charset::Ucs2),
+        };
+        if !fits {
+            return illegal();
+        }
+    }
+    Ok(Some(won))
+}
+
+/// Functions of the bytes of their first argument.
+const OF_BYTES: [&str; 14] = ["hex", "length", "octet_length", "bit_length", "md5", "sha", "sha1", "sha2", "crc32", "ascii", "ord", "to_base64", "compress", "aes_encrypt"];
+
+/// A text whose bytes are not those of UTF-8, as its bytes.
+fn in_charset(x: &Expr, at: &Around) -> Option<Expr> {
+    let c = collation(x, at).filter(|c| matches!(charset_of(&c.name), "latin1" | "ucs2" | "utf16" | "utf16le" | "utf32") && c.level < 5)?;
+    Some(Expr::Func(crate::eval::IN_CHARSET.into(), vec![x.clone(), Expr::Lit(Lit::Str(charset_of(&c.name).into()))]))
+}
+
+/// `e` with each comparison of texts under the collation MySQL compares
+/// them by, where eval::mode_all would not find it; an error where they do
+/// not go together.
+fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
+    let ctx = Ctx { modes: super::modes_for(at.sources), ..Ctx::default() };
+    let wrong = std::cell::RefCell::new(None);
+    let under = |args: &[&Expr], op: &str| -> Option<Vec<Expr>> {
+        let won = meet(args, op, at).unwrap_or_else(|e| {
+            wrong.borrow_mut().get_or_insert(e);
+            None
+        })?;
+        let mode = TextMode::from_collation(&won.name);
+        if crate::eval::mode_all(args, op, &ctx).is_ok_and(|m| m.unwrap_or_else(crate::rare::texts) == mode) {
+            return None;
+        }
+        let mark = |x: &Expr| Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str(won.name.clone()))]);
+        let mut done: Vec<Expr> = args.iter().map(|x| if crate::eval::expr_mode(x, &ctx).is_some_and(|m| m != mode) { mark(x) } else { (*x).clone() }).collect();
+        if crate::eval::mode_all(&done.iter().collect::<Vec<_>>(), op, &ctx) != Ok(Some(mode)) {
+            done[0] = mark(args[0]);
+        }
+        Some(done)
+    };
+    let done = super::map_all(e, &|x| match x {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "<=>") => {
+            let [a, b] = under(&[a, b], if o == "!=" { "<>" } else { o })?.try_into().ok()?;
+            Some(Expr::Binary(o.clone(), Box::new(a), Box::new(b)))
+        }
+        Expr::In { e, list, not } => {
+            let mut all = under(&std::iter::once(&**e).chain(list).collect::<Vec<_>>(), if list.len() == 1 { "=" } else { " IN " })?;
+            Some(Expr::In { e: Box::new(all.remove(0)), list: all, not: *not })
+        }
+        Expr::Between { e, lo, hi, not } => {
+            let [e, lo, hi] = under(&[e, lo, hi], "between")?.try_into().ok()?;
+            Some(Expr::Between { e: Box::new(e), lo: Box::new(lo), hi: Box::new(hi), not: *not })
+        }
+        Expr::Like { e, pat, not } => {
+            let [e, pat] = under(&[e, pat], "like")?.try_into().ok()?;
+            Some(Expr::Like { e: Box::new(e), pat: Box::new(pat), not: *not })
+        }
+        Expr::Case { operand: Some(o), arms, otherwise } => {
+            let mut all = under(&std::iter::once(&**o).chain(arms.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
+            let o = all.remove(0);
+            Some(Expr::Case { operand: Some(Box::new(o)), arms: all.into_iter().zip(arms).map(|(w, (_, v))| (w, v.clone())).collect(), otherwise: otherwise.clone() })
+        }
+        Expr::Func(n, a) if matches!((n.as_str(), a.len()), ("nullif" | "strcmp" | "find_in_set", 2)) => Some(Expr::Func(n.clone(), under(&a.iter().collect::<Vec<_>>(), n)?)),
+        // (Of their two texts; what follows is told apart by eval.)
+        Expr::Func(n, a) if matches!((n.as_str(), a.len()), ("regexp_like" | "regexp_instr" | "regexp_replace" | "regexp_substr", 2..)) => {
+            let mut two = under(&[&a[0], &a[1]], n)?;
+            two.extend(a[2..].iter().cloned());
+            Some(Expr::Func(n.clone(), two))
+        }
+        // (Of its own set only; a number is text of the connection's.)
+        Expr::Func(n, a) if n == "collate" => {
+            let (Some(of), Some(Expr::Lit(Lit::Str(c)))) = (collation(a.first()?, at), a.get(1)) else { return None };
+            let set = if of.level == 5 { crate::rare::names().split('_').next()? } else { charset_of(&of.name) };
+            if let Err(e) = crate::value::charset_pair(Some(set), Some(c)) {
+                wrong.borrow_mut().get_or_insert(e);
+            }
+            None
+        }
+        Expr::Func(n, a) if OF_BYTES.contains(&n.as_str()) => {
+            let x = in_charset(a.first()?, at)?;
+            Some(Expr::Func(n.clone(), std::iter::once(x).chain(a[1..].iter().cloned()).collect()))
+        }
+        Expr::Cast { e, ty } if ty.starts_with("binary") => Some(Expr::Cast { e: Box::new(in_charset(e, at)?), ty: ty.clone() }),
+        _ => None,
+    });
+    wrong.into_inner().map_or(Ok(done), Err)
 }
 
 /// None: not known here.
@@ -278,12 +447,18 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
             let (i, c) = locate(at.sources, q.as_deref(), n)?;
             let t = &at.sources[i].def;
             return match t.columns[c].kind {
-                Kind::Text { .. } => {
-                    let shown = at.cat.create_sql.contains_key(&t.name).then(|| crate::describe::columns(at.cat, t).0)?;
-                    let name = shown.into_iter().nth(c)?.collation?;
-                    let ascii = charset_of(&name) == "ascii";
-                    made(&name, 2, ascii)
-                }
+                // (Of a derived table: how strong it is there is not known.)
+                Kind::Text { .. } if at.sources[i].db == super::DERIVED_DB => None,
+                Kind::Text { mode, cs, .. } => match (mode, cs) {
+                    (_, Charset::Full) => made(mode.collation(), 2, false),
+                    (_, Charset::Latin1) => made(if mode.cased() { "latin1_bin" } else { "latin1_swedish_ci" }, 2, false),
+                    (_, Charset::Ascii) => made(if mode.cased() { "ascii_bin" } else { "ascii_general_ci" }, 2, true),
+                    (_, Charset::Mb3) => made(&mode.collation().replace("utf8mb4", "utf8mb3"), 2, false),
+                    _ => {
+                        let shown = at.cat.create_sql.contains_key(&t.name).then(|| crate::describe::columns(at.cat, t).0)?;
+                        made(&shown.into_iter().nth(c)?.collation?, 2, false)
+                    }
+                },
                 Kind::Bytes { .. } => binary(2),
                 Kind::Json => made("utf8mb4_bin", 2, false),
                 _ => binary(5),
@@ -306,6 +481,7 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
         }
         Expr::Exists(_) => return binary(5),
         Expr::Json { unquote, .. } => return made("utf8mb4_bin", if *unquote { 4 } else { 2 }, false),
+        Expr::Cast { ty, .. } if ty == crate::eval::LITERAL_BYTES => return binary(4),
         Expr::Cast { ty, .. } => {
             let cs = ty.strip_prefix("using ").or_else(|| ty.split_once("character set ").map(|x| x.1)).or_else(|| ty.split_once("charset ").map(|x| x.1));
             let word = ty.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
@@ -325,6 +501,9 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
     if let Expr::Func(n, a) = e {
         let args: Vec<&Expr> = a.iter().collect();
         match (n.as_str(), args.as_slice()) {
+            (crate::eval::INTRODUCED, [Expr::Lit(Lit::Str(t)), Expr::Lit(Lit::Str(c))]) => return made(c, 4, t.is_ascii()),
+            // (A value of a query around this one, or one marked before.)
+            (crate::eval::OF_COLLATION, [_, Expr::Lit(Lit::Str(c))]) => return made(c, 2, false),
             ("collate", [x, Expr::Lit(Lit::Str(c))]) => return on(x).and_then(|x| made(&c.to_ascii_lowercase(), 0, x.ascii)),
             (super::window::OVER, [x, ..]) => return on(x),
             ("lag" | "lead" | "first_value" | "last_value" | "nth_value", [x]) | ("lag" | "lead" | "nth_value", [x, _]) => return on(x),
@@ -405,6 +584,34 @@ mod tests {
             assert_eq!(d.q(&format!("SELECT CONCAT(CHARSET({0}), ' ', COLLATION({0}), ' ', COERCIBILITY({0})) FROM c", e)), want, "{}", e);
         }
         assert!(d.q("SELECT COLLATION(@x)").contains("not supported yet"));
-        assert!(crate::parse_script("SELECT COLLATION(_latin1'a')").is_err_and(|e| e.msg.contains("not supported yet")));
+    }
+
+    // (Answers of MySQL 8.0.45.)
+    #[test]
+    fn collations_that_meet() {
+        let d = Db::new();
+        d.ok("CREATE TABLE c (id INT PRIMARY KEY, a VARCHAR(9), u VARCHAR(9) COLLATE utf8mb4_unicode_ci, b VARCHAR(9) COLLATE utf8mb4_bin, l VARCHAR(9) CHARACTER SET latin1, k VARCHAR(9) CHARACTER SET latin1 COLLATE latin1_bin, x VARCHAR(9) CHARACTER SET ascii)");
+        d.ok("INSERT INTO c VALUES (1, 'a', 'A', 'a', 'é', 'É', 'A')");
+        for (e, want) in [
+            ("N'a' = 'A'", "1"), ("_utf8mb3'é' = 'E'", "1"), ("_latin1 x'E9' = 'É'", "1"), ("COLLATION(N'a')", "utf8mb3_general_ci"), ("COLLATION(_latin1'a')", "latin1_swedish_ci"),
+            ("COERCIBILITY(N'a')", "4"), ("HEX(_latin1 x'E9')", "E9"), ("a = b", "1"), ("u = b", "0"), ("a = x", "1"), ("l = k", "0"), ("HEX(l)", "E9"), ("LENGTH(l)", "1"),
+            ("INSTR(b, 'A')", "0"), ("INSTR(u, 'a')", "1"), ("'a' COLLATE utf8mb4_bin = 'A'", "0"), ("a COLLATE utf8mb4_bin = 'A'", "0"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT {} FROM c", e)), want, "{}", e);
+        }
+        for (e, want) in [
+            ("N'😀' = '😀'", "Illegal mix of collations (utf8mb3_general_ci,COERCIBLE) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation '='"),
+            ("a = u", "Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '='"),
+            ("a IN (u, 'x')", "Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT), (utf8mb4_unicode_ci,IMPLICIT), (utf8mb4_0900_ai_ci,COERCIBLE) for operation ' IN '"),
+            ("_latin1'a' COLLATE utf8mb4_bin", "COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'"),
+            ("x'41' COLLATE utf8mb4_bin", "COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'binary'"),
+            ("a COLLATE latin1_bin", "COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'"),
+        ] {
+            let err = d.q(&format!("SELECT {} FROM c", e));
+            assert!(err.contains(want), "{}: {}", e, err);
+        }
+        // Two of UNION, and a _bin one that decides.
+        assert!(d.q("SELECT a FROM c UNION SELECT u FROM c").contains("Illegal mix of collations for operation 'UNION'"));
+        assert_eq!(d.q("SELECT COUNT(*) FROM (SELECT l t FROM c UNION SELECT k FROM c) q"), "2");
     }
 }

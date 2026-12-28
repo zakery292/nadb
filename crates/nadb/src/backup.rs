@@ -7,7 +7,7 @@
 //!
 //! Taking one: a data node sends its frozen view as it does to a node that
 //! was left behind (snapshot.rs), on the line `BACKUP`; this side writes the
-//! file. File: the line `NADB BACKUP 1`, then parts
+//! file. File: the line `NADB BACKUP 2`, then parts
 //! `[kind u8][stored u32][raw u32][sum u64][stored bytes]`, little-endian:
 //! - 0 header, as JSON; first
 //! - 1 rows, LZ4: `[n u32]` then n times `[klen u32][key][vlen u32][value]`
@@ -35,7 +35,7 @@ use crate::link::{connect, Role, Stream};
 use crate::{die, field};
 
 const MAGIC: &str = "NADB BACKUP ";
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 const PART_HEAD: usize = 17;
 
 fn bad(m: impl Into<String>) -> io::Error {
@@ -282,6 +282,10 @@ fn read_file(r: &mut impl BufRead, size: u64, mut f: impl FnMut(&[u8]) -> io::Re
     let mut first = Vec::new();
     r.by_ref().take(32).read_until(b'\n', &mut first)?;
     let version = std::str::from_utf8(&first).ok().and_then(|l| l.strip_prefix(MAGIC)).ok_or_else(|| bad("this is not a nadb backup"))?;
+    if version == "1\n" {
+        // (It holds keys, as they were.)
+        return Err(bad(format!("a backup of format 1 has its texts in another order: restore it with the nadb that made it, and {}", crate::order::WAY)));
+    }
     if version != format!("{}\n", FORMAT) {
         return Err(bad(format!("backup format {:?} is not known to this version of nadb (it reads format {})", version.trim_end(), FORMAT)));
     }
@@ -363,7 +367,10 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
         let h = read_frame_max(&mut r, crate::snapshot::MAX_FRAME)?;
         let mut d = Dec::new(&h);
         let why = match d.u8()? {
-            0 => {
+            crate::snapshot::HEADER => {
+                if d.u32()? != crate::order::OURS {
+                    return Err(bad(crate::order::ANOTHER));
+                }
                 let (at, term) = (d.u64()?, d.u64()?);
                 if at >= want {
                     head(at, term)?;
@@ -372,6 +379,7 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
                 format!("it is at index {}, behind {}", at, want)
             }
             3 => String::from_utf8_lossy(&h[1..]).into_owned(),
+            0 => return Err(bad(crate::order::ANOTHER)),
             _ => return Err(bad("the answer is not a state (another version of nadb?)")),
         };
         if Instant::now() >= until {

@@ -40,3 +40,36 @@ SELECT id FROM tcr r WHERE EXISTS (SELECT 1 FROM tcq q WHERE q.k=r.s) ORDER BY i
 SELECT id FROM tcr r WHERE EXISTS (SELECT 1 FROM tcq q WHERE q.id=1 AND r.s=q.k) ORDER BY id;
 SELECT id FROM tcq q WHERE EXISTS (SELECT 1 FROM tcr r WHERE r.id=2 AND r.s=q.k) ORDER BY id;
 SELECT id FROM tcq q WHERE NOT EXISTS (SELECT 1 FROM tcr r WHERE r.id=2 AND UPPER(r.s)=UPPER(q.k)) ORDER BY id;
+-- Texts with a character set of their own, and COLLATE.
+SELECT N'😀' = '😀';
+SELECT N'abc' = 'ABC', _utf8mb3'abc' = 'ABC', _latin1'abc' = 'ABC', _latin1 x'E9' = 'É', _binary'a' = 'A';
+SELECT COLLATION(N'abc'), COLLATION(_utf8mb3'abc'), COLLATION(_latin1'a'), COLLATION(_latin1 x'E9'), COERCIBILITY(N'a'), COERCIBILITY(_latin1'a');
+SELECT HEX(_latin1 x'E9'), LENGTH(_latin1 x'E9'), HEX(CONVERT('é' USING latin1)), LENGTH(CONVERT('é' USING latin1)), MD5(CONVERT('é' USING latin1)), HEX(CONVERT('é' USING ucs2));
+SELECT _latin1'a' COLLATE utf8mb4_bin;
+SELECT N'a' COLLATE utf8mb4_bin;
+SELECT 'a' COLLATE utf8mb3_bin;
+SELECT x'41' COLLATE utf8mb4_bin;
+SELECT NULL COLLATE utf8mb4_bin;
+SELECT 'a' COLLATE utf8mb4_bin = 'A', 'a' COLLATE utf8mb4_general_ci = 'A', _latin1'a' COLLATE latin1_bin = 'A', ('a' COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci = 'A';
+SELECT 'a' COLLATE utf8mb4_bin = 'A' COLLATE utf8mb4_general_ci;
+SELECT 'ß' = 'ss', 'ß' = 'ss' COLLATE utf8mb4_general_ci, 'ß' = 's' COLLATE utf8mb4_general_ci, 'æ' = 'ae', 'æ' = 'ae' COLLATE utf8mb4_unicode_ci, 'a ' = 'a', 'a ' = 'a' COLLATE utf8mb4_unicode_ci;
+SELECT '😀' = '🐘' a, '😀' = '🐘' COLLATE utf8mb4_unicode_ci b, '😀' LIKE '🐘' COLLATE utf8mb4_unicode_ci c, '😀' = '🐘' COLLATE utf8mb4_unicode_520_ci d, '😀' LIKE '🐘' COLLATE utf8mb4_general_ci e;
+CREATE TABLE tcc (id INT PRIMARY KEY, a VARCHAR(9) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(9) COLLATE utf8mb4_unicode_ci, b VARCHAR(9) COLLATE utf8mb4_bin, n VARCHAR(9) CHARACTER SET utf8mb3, x VARCHAR(9) CHARACTER SET ascii, l VARCHAR(9) CHARACTER SET latin1, k VARCHAR(9) CHARACTER SET latin1 COLLATE latin1_bin);
+INSERT INTO tcc VALUES (1,'é','É','e','é','e','é','é'), (2,'a','A','a','A','a','A','a');
+SELECT id FROM tcc WHERE a = u;
+SELECT id, a = b, u = b, a = x, n = x, l = x, l = k, n = l FROM tcc ORDER BY id;
+SELECT id FROM tcc WHERE CONCAT(a, u) = 'x';
+SELECT id FROM tcc WHERE a IN (u, 'x');
+SELECT id, HEX(l), LENGTH(l), INSTR(a, 'E'), INSTR(b, 'E'), FIELD(k, 'A', 'a') FROM tcc ORDER BY id;
+SELECT COUNT(*) FROM (SELECT l t FROM tcc UNION SELECT k FROM tcc) q;
+SELECT a FROM tcc UNION SELECT u FROM tcc;
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
+SELECT 'a ' = 'A', COLLATION('a'), @@collation_connection;
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+SELECT 'a ' = 'a', 'a' = 'A', 'b' IN ('B', 'c'), GREATEST('a', 'B');
+SET NAMES utf8mb4;
+SELECT x.id AS a, COUNT(*) FROM tcc x JOIN tcc y ON y.id >= x.id GROUP BY a ORDER BY a;
+DROP TABLE tcc;
+-- Open (known.js, variable-with-a-collation).
+SET @vb = 'a' COLLATE utf8mb4_bin;
+SELECT 'A' = @vb x;

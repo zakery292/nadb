@@ -683,7 +683,7 @@ mod tests {
             (seed >> 33) % n
         };
         let texts = ["a", "A", "a ", "b", "é", "e", "1", "1.5", "01", "", "x1"];
-        let modes = [None, Some(TextMode::Exact { pad: true }), Some(TextMode::Exact { pad: false }), Some(TextMode::Folded { pad: false }), Some(TextMode::Folded { pad: true })];
+        let modes = [None, Some(TextMode::Exact { pad: true }), Some(TextMode::Exact { pad: false }), Some(TextMode::default()), Some(TextMode::from_collation("utf8mb4_unicode_ci"))];
         let (mut told, mut asked) = (0, 0);
         for _ in 0..6000 {
             let n = 1 + below(3) as usize;

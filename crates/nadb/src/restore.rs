@@ -487,7 +487,13 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
                 e.unsure += 1;
             } else {
                 e.errors += 1;
-                e.first_error.get_or_insert(detail(&r));
+                if e.first_error.is_none() {
+                    let mut why = detail(&r);
+                    if let (Stmt::Insert(ins), true) = (&parsed, why.contains("Duplicate entry")) {
+                        why += &crate::equal_rows::told(conn, &format!("{}.{}", db, t), ins, &e.content.all, &e.content.kinds, &e.keys).unwrap_or_default();
+                    }
+                    e.first_error = Some(why);
+                }
             }
         }
         (None, _) if !ok => other_errors.push(detail(&r)),
@@ -792,7 +798,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             num(&i, "foreign_keys"),
             num(&i, "generated"),
             if field(&i, "auto_increment") == Some("true") { "yes" } else { "" },
-            note.chars().take(110).collect::<String>()
+            note.chars().take(if note.contains(" are equal under ") { 600 } else { 110 }).collect::<String>()
         );
         created += t.created as u64;
         shape_matched += shape_ok as u64;
@@ -816,7 +822,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             matched,
             t.errors,
             t.unsure,
-            esc(&note.chars().take(300).collect::<String>())
+            esc(&note.chars().take(600).collect::<String>())
         ));
     }
     println!();
@@ -1132,7 +1138,7 @@ fn progress_row(conn: &mut SqlConn, id: u64, p: Progress, prev: &mut Option<(Ins
 }
 
 /// A SQL string literal's body: backslashes and quotes escaped.
-fn sql_str(s: &str) -> String {
+pub(crate) fn sql_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "''")
 }
 

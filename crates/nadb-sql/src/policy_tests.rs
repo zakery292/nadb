@@ -1049,3 +1049,21 @@ fn large_joins_and_kept_parts_hold_allowed_rows_only() {
         }
     }
 }
+
+#[test]
+fn the_end_of_what_begins_with_a_text() {
+    for mode in TextMode::ALL.into_iter().filter(|m| !m.pads()) {
+        for last in b' '..=b'~' {
+            let start = format!("a/{}", char::from(last));
+            let Some(to) = after(start.as_bytes(), mode) else { continue };
+            let to = String::from_utf8(to).unwrap();
+            for more in ["", " ", "\t", "a", "Z", "~", "9", "é", "\u{301}", "😀", "\u{10FFFF}"] {
+                let t = format!("{start}{more}");
+                assert!(mode.compare(&start, &t).is_le() && mode.compare(&t, &to).is_lt(), "{mode:?} {t:?} {to:?}");
+            }
+        }
+        assert!(["org:", "org-", "org9", "org/"].iter().filter(|s| after(s.as_bytes(), mode).is_some()).count() >= 3, "{mode:?}");
+    }
+    assert_eq!(after("é".as_bytes(), TextMode::default()), None);
+    assert_eq!(after(b"", TextMode::default()), None);
+}

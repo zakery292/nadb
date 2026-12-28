@@ -146,7 +146,9 @@ pub fn random<const N: usize>() -> io::Result<[u8; N]> {
 
 // ---------- the handshake ----------
 
-const MAGIC: [u8; 5] = [0xDB, b'n', b'a', b'd', 1];
+/// (The last byte: 1, and one more for each order of texts, so that nodes with
+/// keys in different orders never copy from each other.)
+const MAGIC: [u8; 5] = [0xDB, b'n', b'a', b'd', 1 + crate::order::OURS as u8];
 const HELLO: usize = 5 + 1 + 4 + 32 + 1;
 const CHALLENGE: usize = 5 + 4 + 32;
 /// How long either side gives the other for all of it.
@@ -192,7 +194,7 @@ fn call(s: &mut (impl Read + Write), key: &Key, role: Role, from: NodeId, want: 
     hello.push(b'\n');
     s.write_all(&hello)?;
     let mut c = [0u8; CHALLENGE];
-    s.read_exact(&mut c[..1]).map_err(|e| if e.kind() == ErrorKind::UnexpectedEof { io::Error::new(e.kind(), "it closed the connection at the start of the handshake (does it run without --key-file?)") } else { e })?;
+    s.read_exact(&mut c[..1]).map_err(|e| if e.kind() == ErrorKind::UnexpectedEof { io::Error::new(e.kind(), "it closed the connection at the start of the handshake (does it run without --key-file, or is it an older version of nadb?)") } else { e })?;
     if c[0] == b'{' {
         // Too busy to start, said in a line.
         let mut line = vec![b'{'];
@@ -202,6 +204,9 @@ fn call(s: &mut (impl Read + Write), key: &Key, role: Role, from: NodeId, want: 
         return Err(if crate::field(&line, "error") == Some("key") { refused(why) } else { io::Error::other(why) });
     }
     s.read_exact(&mut c[1..])?;
+    if c[..4] == MAGIC[..4] && c[4] != MAGIC[4] {
+        return Err(refused(crate::order::ANOTHER));
+    }
     if c[..5] != MAGIC {
         return Err(refused("it does not speak this handshake (another version of nadb?)"));
     }
@@ -233,6 +238,13 @@ fn answer(s: &mut (impl Read + Write), keys: &[Key], role: Role, me: NodeId, cha
         return Err(refused("no cluster key"));
     }
     s.read_exact(&mut h[1..])?;
+    if h[..4] == MAGIC[..4] && h[4] != MAGIC[4] {
+        // Told by the version of ours, which it reads before anything else.
+        let mut c = MAGIC.to_vec();
+        c.resize(CHALLENGE, 0);
+        let _ = s.write_all(&c);
+        return Err(refused(crate::order::ANOTHER));
+    }
     if h[..5] != MAGIC || h[5] != role as u8 || h[HELLO - 1] != b'\n' {
         return Err(refused("not this port's handshake"));
     }

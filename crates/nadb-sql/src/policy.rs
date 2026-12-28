@@ -455,18 +455,29 @@ impl Pred {
             Pred::Starts { col: c, bytes, not: false } => {
                 // As a range: only where a longer text never comes before a
                 // shorter one it starts with (a padded one may).
-                let Kind::Text { mode: TextMode::Exact { pad: false } | TextMode::Folded { pad: false }, .. } = t.columns[*c].kind else { return };
+                let Kind::Text { mode, .. } = t.columns[*c].kind else { return };
+                if mode.pads() {
+                    return;
+                }
                 out.push(bin(">=", *c, text(*c, bytes)));
-                // (Up to its last byte's next one, where folding keeps that order.)
-                let mut to = bytes.clone();
-                if bytes.is_ascii() && to.last().is_some_and(|b| (b' '..b'~').contains(b) && !b.is_ascii_alphabetic() && *b != b'@') {
-                    *to.last_mut().unwrap() += 1;
+                if let Some(to) = after(bytes, mode) {
                     out.push(bin("<", *c, text(*c, &to)));
                 }
             }
             _ => {}
         }
     }
+}
+
+/// A text that comes after all that begin with these ASCII bytes: with a last
+/// character that the collation puts later (`-` is before `,`, `:` before `9`).
+fn after(bytes: &[u8], mode: TextMode) -> Option<Vec<u8>> {
+    let (last, start) = bytes.split_last().filter(|_| bytes.is_ascii())?;
+    let one = |b: u8| char::from(b).to_string();
+    // (Later by the letter itself, not by its accent or case only.)
+    let by = if matches!(mode, TextMode::Exact { .. }) { mode } else { TextMode::default() };
+    let next = (b' '..=b'~').filter(|b| by.compare(&one(*last), &one(*b)).is_lt()).min_by(|a, b| by.compare(&one(*a), &one(*b)))?;
+    Some([start, &[next]].concat())
 }
 
 // ---------- a table under policies ----------

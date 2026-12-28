@@ -24,7 +24,7 @@ pub fn compare(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Ordering>
     let both = match (a, b) {
         (Value::Bytes(_), Value::Bytes(_)) => true,
         (Value::Bytes(x), Value::Text(_)) | (Value::Text(_), Value::Bytes(x)) => {
-            if matches!(mode, Some(TextMode::Folded { .. })) && std::str::from_utf8(x).is_ok() {
+            if matches!(mode, Some(TextMode::Folded(_))) && std::str::from_utf8(x).is_ok() {
                 return None;
             }
             false

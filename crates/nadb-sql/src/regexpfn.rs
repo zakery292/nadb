@@ -29,7 +29,7 @@ struct Flags {
 }
 
 fn flags(mode: Option<TextMode>, match_type: Option<&str>) -> Result<Flags, String> {
-    let mut f = Flags { fold: !matches!(mode, Some(TextMode::Exact { .. })), multi: false, dot_nl: false, unix: false };
+    let mut f = Flags { fold: !mode.unwrap_or_else(crate::rare::texts).cased(), multi: false, dot_nl: false, unix: false };
     for c in match_type.unwrap_or("").chars() {
         match c {
             'c' => f.fold = false,

@@ -5,6 +5,7 @@ use crate::big::{Num, DIGITS};
 use std::cmp::Ordering;
 
 use crate::ast::{Base, Type};
+use crate::collate::{self, Coll};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -28,8 +29,15 @@ pub enum Value {
 pub enum TextMode {
     /// Code point order (from *_bin).
     Exact { pad: bool },
-    /// Case folded and accents removed (from every *_ci).
-    Folded { pad: bool },
+    /// By weights, as MySQL (collate.rs).
+    Folded(Coll),
+}
+
+/// utf8mb4_0900_ai_ci: MySQL's default.
+impl Default for TextMode {
+    fn default() -> TextMode {
+        TextMode::Folded(Coll::Ai)
+    }
 }
 
 /// Collations a query may name: what MySQL 8.0 has for these character sets.
@@ -47,17 +55,36 @@ pub fn known_charset(c: &str) -> bool {
     !c.contains(' ') && CHARSETS.contains(&format!(" {} ", c))
 }
 
+/// Does nadb order texts as this collation of MySQL's does? (Those of a
+/// language each move some letters, those of other character sets have
+/// orders of their own.)
+pub fn ordered(c: &str) -> bool {
+    let c = c.to_ascii_lowercase();
+    let wide = matches!(c.split('_').next().unwrap_or(""), "utf8mb4" | "utf8mb3" | "utf8" | "ascii" | "ucs2" | "utf16" | "utf16le" | "utf32");
+    c == "binary" || wide && c.ends_with("_bin") || Coll::of(&c).is_some()
+}
+
+pub fn not_ordered(c: &str) -> String {
+    let like = if c.contains("_cs") { "utf8mb4_0900_as_cs" } else if c.contains("0900") { "utf8mb4_0900_ai_ci" } else if c.contains("_bin") { "utf8mb4_bin" } else { "utf8mb4_unicode_ci" };
+    format!("collation {} is not supported yet by nadb: it would order texts in another way. Use {}", c, like)
+}
+
 /// A character set and a collation as a column or table is given them: do
 /// they exist, and do they belong together (P231)? The collations of the
 /// character sets known_collation does not list go by their name.
-pub(crate) fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), String> {
+pub fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), String> {
     let known = |c: &str| !c.is_empty() && !c.contains(' ') && CHARSETS.contains(&format!(" {} ", c));
     let same = |c: &str| if c == "utf8" { "utf8mb3".to_string() } else { c.to_string() };
     let cs = cs.map(str::to_ascii_lowercase).filter(|c| c != "default");
     if let Some(c) = cs.as_deref().filter(|c| !known(c)) {
         return Err(format!("Unknown character set: '{}'", c));
     }
-    let Some(co) = co.map(str::to_ascii_lowercase).filter(|c| c != "default") else { return Ok(()) };
+    let Some(co) = co.map(str::to_ascii_lowercase).filter(|c| c != "default") else {
+        return match cs.map(|c| crate::catalog::default_collation(&c)).filter(|c| !ordered(c)) {
+            Some(c) => Err(not_ordered(&c)),
+            None => Ok(()),
+        };
+    };
     let of = co.split('_').next().unwrap_or("");
     let listed = matches!(of, "ascii" | "binary" | "latin1" | "utf8" | "utf8mb3" | "utf8mb4");
     if !known(of) || (listed && !known_collation(&co)) || (!listed && !(co.ends_with("_ci") || co.ends_with("_bin") || co.ends_with("_cs"))) {
@@ -65,6 +92,7 @@ pub(crate) fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), Str
     }
     match cs {
         Some(cs) if same(&cs) != same(of) => Err(format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", co, cs)),
+        _ if !ordered(&co) => Err(not_ordered(&co)),
         _ => Ok(()),
     }
 }
@@ -89,6 +117,20 @@ pub enum Charset {
     Ascii,
 }
 
+/// The bytes of 0x...
+pub(crate) fn hex_bytes(n: &str) -> Vec<u8> {
+    let h = format!("{}{}", if n.len() % 2 == 1 { "0" } else { "" }, n.get(2..).unwrap_or(""));
+    (0..h.len() / 2).filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
+/// The character of a byte of latin1.
+pub(crate) fn latin1_char(b: u8) -> char {
+    match CP1252_AT.iter().position(|x| 0x80 + x == b) {
+        Some(i) => CP1252[i],
+        None => b as char,
+    }
+}
+
 impl Charset {
     pub fn of(name: &str) -> Charset {
         match name.to_ascii_lowercase().as_str() {
@@ -101,6 +143,24 @@ impl Charset {
             "utf32" => Charset::Utf32,
             _ => Charset::Full,
         }
+    }
+    /// The constant that bytes are after _latin1 and the like.
+    pub(crate) fn decode(cs: &str, b: Vec<u8>) -> Result<crate::ast::Lit, String> {
+        use crate::ast::Lit;
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{:02X}", x)).collect::<String>();
+        Ok(Lit::Str(match cs {
+            "latin1" => b.iter().map(|b| latin1_char(*b)).collect(),
+            "ascii" if !b.is_ascii() => return Err("a text of _ascii with other characters is not supported yet".into()),
+            "ascii" | "utf8mb3" | "utf8mb4" => String::from_utf8(b).map_err(|e| {
+                let bad = &e.as_bytes()[e.utf8_error().valid_up_to()..];
+                format!("Invalid {} character string: '{}'", cs, hex(&bad[..bad.len().min(6)]))
+            })?,
+            "binary" => match String::from_utf8(b) {
+                Ok(t) => t,
+                Err(e) => return Ok(Lit::Num(format!("0x{}", hex(e.as_bytes())))),
+            },
+            _ => return Err(format!("a text of the character set {} is not supported yet", cs)),
+        }))
     }
     pub fn holds(self, c: char) -> bool {
         let u = c as u32;
@@ -161,33 +221,69 @@ pub fn printable(b: &[u8]) -> String {
 }
 
 impl TextMode {
+    /// (One that nadb does not order texts by is refused before: charset_pair.)
     pub fn from_collation(c: &str) -> TextMode {
         let c = c.to_ascii_lowercase();
         // MySQL's 0900 collations do not ignore trailing spaces; the older ones do.
-        let pad = !c.contains("0900");
-        if c.ends_with("_bin") {
-            TextMode::Exact { pad }
-        } else if c.contains("_ci") || c.contains("_ai") {
-            TextMode::Folded { pad }
-        } else {
-            TextMode::Exact { pad }
+        let new = c.contains("0900");
+        match Coll::of(&c) {
+            Some(c) => TextMode::Folded(c),
+            None if c.contains("_ci") => TextMode::Folded(if new { Coll::Ai } else { Coll::Unicode }),
+            None => TextMode::Exact { pad: !new && c != "binary" },
         }
     }
-    /// For messages: what kind of comparison it is.
-    pub fn describe(&self) -> &'static str {
+    /// The collation (that of utf8mb4 for all character sets).
+    pub fn collation(self) -> &'static str {
         match self {
-            TextMode::Exact { pad: true } => "binary, pad space",
-            TextMode::Exact { pad: false } => "binary, no pad",
-            TextMode::Folded { pad: true } => "case-insensitive, pad space",
-            TextMode::Folded { pad: false } => "case-insensitive, no pad",
+            TextMode::Exact { pad: true } => "utf8mb4_bin",
+            TextMode::Exact { pad: false } => "utf8mb4_0900_bin",
+            TextMode::Folded(c) => c.name(),
         }
     }
-    pub fn name(&self) -> &'static str {
+    /// Are texts of other lengths compared as if spaces followed?
+    pub fn pads(self) -> bool {
         match self {
-            TextMode::Exact { .. } => "exact",
-            TextMode::Folded { .. } => "folded",
+            TextMode::Exact { pad } => pad,
+            TextMode::Folded(c) => c.pad(),
         }
     }
+    /// One of MySQL's `_bin` collations?
+    pub fn is_bin(self) -> bool {
+        matches!(self, TextMode::Exact { .. } | TextMode::Folded(Coll::Latin1Bin))
+    }
+    /// Is `a` another text than `A`?
+    pub fn cased(self) -> bool {
+        matches!(self, TextMode::Exact { .. } | TextMode::Folded(Coll::AsCs | Coll::Latin1Bin))
+    }
+    /// What stands for a text in a key: bytes in the order of the texts, the
+    /// same for equal ones.
+    pub fn form(self, t: &str) -> String {
+        match self {
+            TextMode::Exact { pad: true } => collate::padded(t),
+            TextMode::Exact { pad: false } => t.to_string(),
+            TextMode::Folded(c) => c.form(t),
+        }
+    }
+    /// What the form of every text begins with that begins like `t`.
+    pub fn form_start(self, t: &str) -> String {
+        match self {
+            TextMode::Exact { pad: true } => collate::padded_start(t),
+            TextMode::Exact { pad: false } => t.to_string(),
+            TextMode::Folded(c) => c.form_start(t),
+        }
+    }
+    pub fn compare(self, a: &str, b: &str) -> std::cmp::Ordering {
+        match self {
+            TextMode::Exact { pad: true } => collate::compare_padded(a, b),
+            TextMode::Exact { pad: false } => a.cmp(b),
+            TextMode::Folded(c) => c.compare(a, b),
+        }
+    }
+    /// Every one there is.
+    pub const ALL: [TextMode; 10] = [
+        TextMode::Folded(Coll::Ai), TextMode::Folded(Coll::AsCi), TextMode::Folded(Coll::AsCs), TextMode::Folded(Coll::Unicode), TextMode::Folded(Coll::Unicode520),
+        TextMode::Folded(Coll::General), TextMode::Folded(Coll::Latin1), TextMode::Folded(Coll::Latin1Bin), TextMode::Exact { pad: true }, TextMode::Exact { pad: false },
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,7 +427,7 @@ impl Kind {
             Kind::Dec { precision, scale, .. } => format!("decimal({},{})", precision, scale),
             Kind::Float { single, .. } => if *single { "float32".into() } else { "float64".into() },
             Kind::Text { members: Some(m), .. } => format!("choice of {}", m.len()),
-            Kind::Text { mode, .. } => format!("text/{}", mode.name()),
+            Kind::Text { mode, .. } => format!("text/{}", mode.collation()),
             Kind::Bytes { .. } => "bytes".into(),
             Kind::Json => "json".into(),
             Kind::Date => "date".into(),
@@ -757,100 +853,6 @@ pub(crate) fn year_of(n: i128, text: Option<&str>) -> Option<u64> {
     (y == 0 || (1901..=2155).contains(&y)).then_some(y as u64)
 }
 
-/// A character without its case and accent (Latin ranges): up to three.
-fn fold_char(ch: char) -> ([char; 3], usize) {
-    let one = |c: char| ([c, '\0', '\0'], 1);
-    if ch.is_ascii() {
-        return one(ch.to_ascii_lowercase());
-    }
-    one(match ch {
-        'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => 'a',
-        'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
-        'Ð' | 'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
-        'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
-        'Ì'..='Ï' | 'ì'..='ï' | 'Ī' | 'ī' | 'Į' | 'į' | 'İ' => 'i',
-        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
-        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ő' | 'ő' => 'o',
-        'Ù'..='Ü' | 'ù'..='ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű' => 'u',
-        'Ý' | 'ý' | 'ÿ' => 'y',
-        'Ś' | 'ś' | 'Š' | 'š' => 's',
-        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
-        'Ł' | 'ł' => 'l',
-        'Ř' | 'ř' => 'r',
-        'Ť' | 'ť' => 't',
-        'ß' => return (['s', 's', '\0'], 2),
-        c => {
-            let (mut to, mut n) = (['\0'; 3], 0);
-            for l in c.to_lowercase() {
-                to[n] = l;
-                n += 1;
-            }
-            return (to, n);
-        }
-    })
-}
-
-/// Case folding plus removal of accents (Latin ranges), for `folded` text.
-pub fn fold(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let (to, n) = fold_char(ch);
-        o.extend(&to[..n]);
-    }
-    o
-}
-
-/// The characters of `fold(s)`, one by one.
-#[derive(Clone)]
-pub struct Folded<'a> {
-    rest: std::str::Chars<'a>,
-    more: [char; 3],
-    at: usize,
-    n: usize,
-}
-
-pub fn folded(s: &str) -> Folded<'_> {
-    Folded { rest: s.chars(), more: ['\0'; 3], at: 0, n: 0 }
-}
-
-impl Iterator for Folded<'_> {
-    type Item = char;
-    #[inline]
-    fn next(&mut self) -> Option<char> {
-        if self.at < self.n {
-            self.at += 1;
-            return Some(self.more[self.at - 1]);
-        }
-        let c = self.rest.next()?;
-        if c.is_ascii() {
-            return Some(c.to_ascii_lowercase());
-        }
-        (self.more, self.n) = fold_char(c);
-        self.at = 1;
-        Some(self.more[0])
-    }
-}
-
-/// The order of `fold(a)` and `fold(b)`, without making them: only as far as
-/// they are the same is read (sorting eight texts of 4 MiB took 24 s: P201).
-pub fn fold_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let (x, y) = (a.as_bytes(), b.as_bytes());
-    let mut at = x.chunks(64).zip(y.chunks(64)).take_while(|(x, y)| x == y).count() * 64;
-    at = at.min(x.len()).min(y.len());
-    while at < x.len() && at < y.len() && (x[at] == y[at] || x[at].is_ascii() && y[at].is_ascii()) {
-        let o = x[at].to_ascii_lowercase().cmp(&y[at].to_ascii_lowercase());
-        // (Next to a longer character this may be the middle of one: below.)
-        if o.is_ne() {
-            break;
-        }
-        at += 1;
-    }
-    while !a.is_char_boundary(at) || !b.is_char_boundary(at) {
-        at -= 1;
-    }
-    folded(&a[at..]).cmp(folded(&b[at..]))
-}
-
 fn push_escaped(out: &mut Vec<u8>, b: &[u8]) {
     for &x in b {
         out.push(x);
@@ -894,13 +896,10 @@ pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>
                         owned = t.chars().take(p as usize).collect::<String>();
                         t = &owned;
                     }
-                    let (form, pad) = match kind {
-                        Kind::Text { mode: TextMode::Folded { pad }, .. } => (fold(t), *pad),
-                        Kind::Text { mode: TextMode::Exact { pad }, .. } => (t.to_string(), *pad),
-                        _ => (t.to_string(), false),
-                    };
-                    let form = if pad { form.trim_end_matches(' ').to_string() } else { form };
-                    push_escaped(out, form.as_bytes());
+                    match kind {
+                        Kind::Text { mode, .. } => push_escaped(out, mode.form(t).as_bytes()),
+                        _ => push_escaped(out, t.as_bytes()),
+                    }
                 }
                 Value::Bytes(b) => {
                     let b = match prefix {
@@ -1205,22 +1204,6 @@ pub fn row_decode_into(b: &[u8], ncols: usize, need: Option<&[bool]>, vals: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn folded_order_without_folding() {
-        let parts = ["a", "A", "b", " ", "é", "E", "ß", "s", "SS", "İ", "i", "日", "本", "~", "Å", "z", "\u{1F600}", "x".repeat(70).leak(), "X".repeat(64).leak()];
-        let mut seed = 3u64;
-        let mut r = |n: usize| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as usize % n
-        };
-        for _ in 0..200_000 {
-            let start: String = (0..r(3)).map(|_| parts[r(parts.len())]).collect();
-            let mut text = || start.clone() + &(0..r(4)).map(|_| parts[r(parts.len())]).collect::<String>();
-            let (a, b) = (text(), text());
-            assert_eq!(fold_cmp(&a, &b), fold(&a).cmp(&fold(&b)), "{:?} {:?}", a, b);
-        }
-    }
 
     fn key(v: &Value, k: &Kind) -> Vec<u8> {
         let mut o = Vec::new();

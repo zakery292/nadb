@@ -139,7 +139,7 @@ fn shown(def: &ColDef, c: Option<&Column>, table: &str) -> Shown {
     let short = full.split(['(', ' ']).next().unwrap_or("").to_string();
     let collation = matches!(def.kind, Kind::Text { .. }).then(|| match (c, &def.kind) {
         (Some(c), _) => column_collation(c, table),
-        (None, Kind::Text { mode: crate::value::TextMode::Folded { .. }, .. }) => default_collation("utf8mb4"),
+        (None, Kind::Text { mode, .. }) => mode.collation().into(),
         _ => "utf8mb4_bin".into(),
     });
     let charset = collation.as_deref().map(charset_of);

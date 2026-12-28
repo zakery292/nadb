@@ -51,7 +51,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
 | Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Making one takes CREATE TEMPORARY TABLES on the database; after that it needs no right (Grants). Differences: it can be joined with itself (MySQL's 1137 refuses) |
-| Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
+| Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set; `HEX`, `LENGTH`, `MD5` and others that ask for the bytes get those of the set. `N'x'`, `_utf8mb3'x'`, `_latin1'x'` and the like are of their set and its collation (see "Collations"); `_ucs2'x'` and `_utf16'x'` are 1235. `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
 | Too large | Whole numbers past 64 bits, and decimals past 81 digits (nine groups of nine, as MySQL reckons; a column has up to 65, 30 of them behind the point), are error 1690, never a wrong number. Where MySQL puts an answer into a type without room for it (`MAX(a * b)`, a `UNION` of `DECIMAL(65,0)` and `DECIMAL(65,30)`) it gives that type's largest number, nadb the answer |
@@ -60,7 +60,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: every row gets the values from before the statement, as standard SQL. MySQL writes the first table of its plan at once and the later rows read the new value, so its answer turns on the plan it picks |
 | ONLY_FULL_GROUP_BY | On in the default sql_mode, as MySQL 8.0: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected (every mode). An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
-| `COLLATE` in a query | Decides the comparison or the order; no index then |
+| `COLLATE` in a query | Decides the comparison or the order; no index then. A collation of another character set than the text's is 1253 |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
 | `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected (by its title or its column). A column that is not grouped is not refused (no 1140 / 1055) |
@@ -753,13 +753,59 @@ not look again.) To mend a table:
 - Tables tied by a foreign key on such a column: with `SET foreign_key_checks = 0`,
   each in turn.
 
+## Collations
+
+Texts compare, sort, group and are unique as in MySQL 8.0, for every character,
+under these collations:
+
+| Collation | Spaces at the end |
+|---|---|
+| `utf8mb4_0900_ai_ci` (the default), `_0900_as_ci`, `_0900_as_cs`, `_0900_bin` | count (NO PAD) |
+| `utf8mb4_unicode_ci`, `_unicode_520_ci`, `_general_ci`, `_bin`, and the same of utf8mb3 (`utf8_...` too) | do not (PAD SPACE) |
+| `ascii_general_ci`, `ascii_bin`, `latin1_swedish_ci`, `latin1_bin` | do not |
+
+**Any other one is refused**, 1235, with the one to use instead: the collations
+of a language (`utf8mb4_de_pb_0900_ai_ci`, `utf8mb4_swedish_ci`, ...) and the
+other latin1 ones would be ordered wrongly. `nadb check` finds them in a dump.
+
+- **Which collation decides** where several meet is MySQL's rule: COLLATE
+  before a column, a column before a constant, a `_bin` one before another of
+  its set, a Unicode text before one of latin1 or ascii. Where MySQL
+  finds none it is 1267 (two texts), 1270 (three) or 1271, in its words.
+- **The connection's collation** is that of the statement's own texts: from the
+  client's handshake, `SET NAMES cs [COLLATE c]`, `SET CHARACTER SET`,
+  `collation_connection`. Generated columns, CHECK and DEFAULT always use
+  `utf8mb4_0900_ai_ci`, whoever writes.
+- **Keys** hold a text in a form of its own (`crates/nadb-sql/src/collate.rs`):
+  as long as the text for plain ASCII, one byte more under PAD SPACE, longer
+  with accents, or with capitals under `_as_cs`. The order has a version for the
+  whole cluster: see doc 11 section 7 before changing to another nadb.
+
+Other than MySQL:
+
+- A user variable has no collation of its own: after `SET @v = 'a' COLLATE
+  utf8mb4_bin`, `'A' = @v` is 1 (MySQL: 0), and `u = @v` is answered under the
+  column's where MySQL says 1267.
+- A view's own constants take the collation of the connection that reads it
+  (MySQL: of the one that made it).
+- What a column of a derived table, or a function nadb does not know the collation
+  of, meets is not refused with 1267; the column's collation decides.
+- A number with COLLATE stays a number.
+- **A key on the first characters** (`KEY (t(2))`) misses a text with a character
+  without weight (a zero-width joiner, a control character) among them: `t = 'ab'` does not find
+  'a', joiner, 'b', though they are equal. MySQL does the same when it uses the
+  key, and finds the row when it reads the table. A key on the whole column finds
+  it in both.
+- MySQL itself misses rows by a key where a text ends in a tab or a space
+  (`LIKE 'x%'`, a range), and counts texts that are equal apart in the temporary table of a
+  UNION or GROUP BY if they hold characters without weight. nadb gives what
+  MySQL gives without the key or the table.
+
 ## Known gaps (open)
 
-- CHAR: a unique key on a prefix of a CHAR, `UNIQUE (c(2))`, takes 'a' and 'a b',
-  which MySQL calls equal ('a ' both). A foreign key between a CHAR and a VARCHAR
+- CHAR: a foreign key between a CHAR and a VARCHAR
   compares the two values; MySQL finds no parent for some that are equal, and
-  finds one for `'b'` in `'b '`. In a PAD SPACE collation a tab or another
-  control character sorts after the end of a text, not before it.
+  finds one for `'b'` in `'b '`.
 - An aggregate in the list, HAVING or ORDER BY of a subquery that names only
   columns of the query around it, `SELECT (SELECT SUM(t.a) FROM u) FROM t`, is
   refused (1235): MySQL makes it an aggregate of that outer query. Not seen when
@@ -769,9 +815,8 @@ not look again.) To mend a table:
   is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
   are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.
 - `CHARSET`, `COLLATION` and `COERCIBILITY` of what nadb can't place (a few
-  functions, a text with an introducer `_latin1'a'`, a variable that holds a
-  number) are 1235. A text of the statement always has the connection's
-  utf8mb4_0900_ai_ci. `DEFAULT(column)` of a column of a view or derived table, in a
+  functions, a variable that holds a
+  number) are 1235. `DEFAULT(column)` of a column of a view or derived table, in a
   window query or of a query around is 1235 too.
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
   list): `SET` of anything but the settings above.
@@ -832,23 +877,9 @@ not look again.) To mend a table:
   by text.
   A `SET` has at most 64 members (1097).
 - Joins without an index build a table of the joined rows in memory and look
-  the keys up there (so do joins over most of a long table, doc 08). Compared with MySQL over every pair of column types, 163
-  of 30,629 joins differ: 106 are an illegal mix of collations (1267) nadb
-  allows, the rest compare whole numbers above 2^53 with a `DOUBLE`, or a
+  the keys up there (so do joins over most of a long table, doc 08). Compared with MySQL over every pair of column types, 57
+  of 30,629 joins differ: they compare whole numbers above 2^53 with a `DOUBLE`, or a
   `_bin` with a `_0900_` column where only trailing spaces differ.
-
-- **Comparisons follow the column's collation** in `=`, `<>`, `<`, `<=`,
-  `>`, `>=`, `<=>`, `IN` and `BETWEEN` when one side is a column: exact for
-  `*_bin`, folded otherwise, trailing spaces ignored only by PAD collations
-  (not the 0900 ones). Two columns of different collations compared
-  directly are refused, 1267 "Illegal mix of collations", as MySQL.
-  `ORDER BY`, `GROUP BY`, `DISTINCT`, aggregate `DISTINCT` and `LIKE` on a
-  column follow its collation too (binary: case-sensitive, upper case
-  sorts first). Still folded and padded: literals and expressions such as
-  `LOWER(col)` or `CONCAT(...)` (MySQL carries the column's collation
-  through them), and `expr COLLATE name` is not parsed. (Fixed after reviews of
-  36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
-  `'alice'` too.)
 - Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
   stands for `CREATE VIEW`. The internal client port takes the cluster key
   instead of a login; the HTTP API takes these accounts (doc 06 §6).

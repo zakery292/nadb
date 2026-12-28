@@ -158,6 +158,7 @@ pub(crate) fn with_view_checks<T>(cat: &crate::catalog::Catalog, list: Vec<crate
 
 pub(crate) fn check_some(t: &TableDef, checks: &[&CheckDef], vals: &[Value], ctx: &mut Ctx) -> Result<(), String> {
     let look = |_: Option<&str>, n: &str| t.column(n).map(|i| vals[i].clone());
+    let _usual = crate::rare::Digits::usual();
     for c in checks {
         let Ok((e, modes)) = &c.ready else { continue };
         let before = std::mem::replace(&mut ctx.modes, modes.clone());

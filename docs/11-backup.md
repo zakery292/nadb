@@ -56,7 +56,7 @@ is that same stream (line `BACKUP` on the client port), written to a file by the
 
 ## 3. The file
 
-The line `NADB BACKUP 1` (the format's version; another one is refused), then
+The line `NADB BACKUP 2` (the format's version; another one is refused), then
 parts: a header (index, term, node, time, version of nadb), pages of rows (LZ4),
 an end. Each part has a checksum over its place in the file, its kind, its sizes
 and its bytes. The end holds the number of parts and rows, a checksum of all
@@ -155,3 +155,42 @@ MySQL too when it is given one.
   that error. Dump such a table in pieces: `mysqldump ... db table --where "id
   BETWEEN 1 AND 1000000"`, the later ones with `--no-create-info`. Pieces are
   separate moments.
+
+## 7. Data with its texts in another order
+
+An index holds texts in the order of their collation. That order has a number,
+one for the whole cluster (`collate::VERSION`). Read with another order, an
+index would miss rows without an error, so nadb refuses, and changes nothing:
+
+- to **start** on a directory of another number, or of a version from before
+  there was a number (`crates/nadb/src/order.rs`; a node that was stopped
+  before it wrote its first tables has only a log: that is refused too);
+- to **talk to a node** of another number, with or without a cluster key, or
+  to take its state. Such a cluster is changed all at once, not node by node;
+- to **restore a backup** of another format: it holds keys as they were.
+  Nothing is written then.
+
+The way over is SQL, through the nadb that wrote the data:
+
+1. Start the old nadb on its directories. (A refused start changed nothing.)
+2. Dump the databases with mysqldump, as in section 6. A table larger than the
+   answer budget (1/8 of the node's memory, 256 MiB at most) is refused with an
+   error, and **mysqldump then ends there: look at how it ended**. Dump such a
+   table by itself in ranges of its primary key, with nobody writing meanwhile:
+
+   ```bash
+   mysqldump ... --ignore-table=app.big --databases app > app.sql
+   mysqldump ... app big --where "id < 1000000" > big-1.sql
+   mysqldump ... app big --no-create-info --where "id >= 1000000 AND id < 2000000" > big-2.sql
+   mysqldump ... app big --no-create-info --where "id >= 2000000" > big-3.sql
+   ```
+
+   The first range has no lower end and the last no upper one. A primary key
+   that is a text goes the same way (`--where "code < 'm'"`).
+3. Start the new nadb on **empty** directories, load the files, and make the
+   accounts anew. Compare the number of rows of each table.
+4. Keep the old directories until then.
+
+Two values that were different before may be equal now (a UNIQUE key then
+refuses the second with 1062, as MySQL does): one of them has to be changed in
+the old data first.

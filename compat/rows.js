@@ -328,6 +328,19 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     is('after CONVERT TO', (await get(c, 'SELECT DISTINCT owner FROM k', ann))[0], ['ann']);
   }
 
+  // --- starts_with(): the rows by a key are those without one, whatever sign ends the text ('-' is before ',' and ':' before '9' in a collation)
+  for (const coll of ['utf8mb4_0900_ai_ci', 'utf8mb4_0900_as_cs', 'utf8mb4_unicode_ci', 'utf8mb4_bin', 'utf8mb4_0900_bin']) {
+    const signs = ['-', ':', ',', '/', '9', '_', '.', '~', ' ', 'z', 'Z', '@'], all = signs.flatMap((x) => [`org${x}`, `org${x}a`, `org${x}~~`, `org${x}\t`, `org${x}é`, `org${x}😀`]);
+    await R(`DROP TABLE IF EXISTS ${DB}.sw`, `CREATE TABLE ${DB}.sw (id INT PRIMARY KEY, o VARCHAR(20) COLLATE ${coll}, KEY (o))`);
+    await root.query(`INSERT INTO ${DB}.sw VALUES ?`, [all.map((x, i) => [i, x])]);
+    // (More rows, so that the key is worth taking.)
+    await R(`INSERT INTO ${DB}.sw SELECT 1000 + a.id * 100 + b.id, CONCAT('q', b.o) FROM ${DB}.sw a JOIN ${DB}.sw b`, `ALTER TABLE ${DB}.sw ENABLE ROW SECURITY`, `CREATE POLICY own ON ${DB}.sw USING (starts_with(o, session('user_id')))`);
+    for (const x of signs) {
+      const t = hint(token({ sub: `org${x}` })), want = all.map((v, i) => [v, i]).filter(([v]) => v.startsWith(`org${x}`)).map((v) => v[1]);
+      is(`starts_with, ${coll}, '${x}'`, [await col(c, `${t}SELECT id FROM sw ORDER BY id`), await col(c, `${t}SELECT COUNT(*) FROM sw WHERE o > 'a'`)], [want, [want.length]]);
+    }
+  }
+
   // --- warnings, CHECK TABLE, KILL
   await R(`DROP TABLE IF EXISTS ${DB}.said, ${DB}.q`, `CREATE TABLE ${DB}.said (id INT PRIMARY KEY, owner VARCHAR(20), v VARCHAR(20), k INT, KEY (k))`, `INSERT INTO ${DB}.said VALUES (1,'ann','mine1x',1),(2,'bob','hidden2x',2),(3,'ann','3',3)`, `ALTER TABLE ${DB}.said ENABLE ROW SECURITY`, `CREATE POLICY own ON ${DB}.said USING (owner = session('user_id'))`);
   {

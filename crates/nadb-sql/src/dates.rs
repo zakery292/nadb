@@ -332,7 +332,7 @@ const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
 
 fn format(x: &Dt, f: &str, locale: u8) -> Option<String> {
     // (Months from 1, in short from 13, days from Monday at 25 and 32.)
-    let words = crate::rare::names(locale);
+    let words = crate::rare::words(locale);
     let mut o = String::new();
     let mut it = f.chars();
     let (h, mi, s) = (x.t / 3_600_000_000, x.t / 60_000_000 % 60, x.t / 1_000_000 % 60);
@@ -926,8 +926,8 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "dayofweek" => int(dt().and_then(|x| Some((x.weekday()? + 1) % 7 + 1))),
         "weekday" => int(dt().and_then(|x| x.weekday())),
         "dayofyear" => int(dt().and_then(|x| x.day_of_year())),
-        "dayname" => txt(dt().and_then(|x| Some(crate::rare::names(rare.locale)[25 + x.weekday()? as usize].to_string()))),
-        "monthname" => txt(dt().and_then(|x| Some(crate::rare::names(rare.locale)[usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?].to_string()))),
+        "dayname" => txt(dt().and_then(|x| Some(crate::rare::words(rare.locale)[25 + x.weekday()? as usize].to_string()))),
+        "monthname" => txt(dt().and_then(|x| Some(crate::rare::words(rare.locale)[usize::try_from(x.m).ok().filter(|m| (1..=12).contains(m))?].to_string()))),
         "week" | "yearweek" if a.len() == 2 && arg(1).is_null() => Value::Null,
         "week" if a.len() == 1 => int(dt().and_then(|x| week(&x, rare.week.into(), false)).map(|w| w.0)),
         "week" => int(dt().and_then(|x| week(&x, arg(1).as_i128().unwrap_or(0) as i64, false)).map(|w| w.0)),

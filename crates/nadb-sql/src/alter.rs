@@ -1039,10 +1039,7 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
     }
     for (ci, c) in new.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            let snapshot = vals.clone();
-            let lookup = |_: Option<&str>, n: &str| new.column(n).map(|i| snapshot[i].clone());
-            let v = crate::query::generated_value(e, new).and_then(|e| crate::eval::eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-            vals[ci] = crate::adjust::generated(v, c, 1, false, ctx)?;
+            vals[ci] = crate::query::generate(e, c, new, &vals, (1, false), ctx)?;
         }
     }
     for (ci, c) in new.columns.iter().enumerate() {
@@ -1704,9 +1701,14 @@ mod like_tests {
             ("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE nope", "Unknown collation: 'nope'"),
             ("ALTER TABLE t DEFAULT CHARSET=madeup", "Unknown character set: 'madeup'"),
             ("ALTER TABLE t ADD w TEXT COLLATE nope", "Unknown collation: 'nope'"),
+            // (Orders that nadb does not have.)
+            ("CREATE TABLE x (a VARCHAR(5) CHARACTER SET gbk COLLATE gbk_chinese_ci)", "collation gbk_chinese_ci is not supported yet by nadb: it would order texts in another way. Use utf8mb4_unicode_ci"),
+            ("CREATE TABLE x (a VARCHAR(5)) CHARSET=utf8mb4 COLLATE=utf8mb4_sv_0900_ai_ci", "collation utf8mb4_sv_0900_ai_ci is not supported yet by nadb: it would order texts in another way. Use utf8mb4_0900_ai_ci"),
+            ("CREATE TABLE x (a VARCHAR(5) CHARACTER SET latin1 COLLATE latin1_general_cs)", "collation latin1_general_cs is not supported yet by nadb: it would order texts in another way. Use utf8mb4_0900_as_cs"),
+            ("ALTER TABLE t MODIFY v VARCHAR(5) CHARACTER SET latin2", "collation latin2_general_ci is not supported yet by nadb: it would order texts in another way. Use utf8mb4_unicode_ci"),
         ] {
             assert_eq!(d.err(sql), want, "{}", sql);
         }
-        d.ok("CREATE TABLE y (a VARCHAR(5) CHARACTER SET gbk COLLATE gbk_chinese_ci, b TEXT CHARACTER SET utf8 COLLATE utf8mb3_bin) DEFAULT CHARACTER SET = utf8 COLLATE = utf8_general_ci");
+        d.ok("CREATE TABLE y (a VARCHAR(5) CHARACTER SET latin1, b TEXT CHARACTER SET utf8 COLLATE utf8mb3_bin) DEFAULT CHARACTER SET = utf8 COLLATE = utf8_general_ci");
     }
 }

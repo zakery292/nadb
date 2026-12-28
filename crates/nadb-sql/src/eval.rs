@@ -8,7 +8,7 @@ use crate::ast::{Expr, Lit};
 use crate::big::Num;
 use crate::parser::rows;
 use crate::query::members::{Answer, From};
-use crate::value::{Kind, fold, fold_cmp, parse_number, small, TextMode, Value};
+use crate::value::{Kind, parse_number, small, TextMode, Value};
 
 /// Per-statement context, decided on the Peacekeeper and shipped in the
 /// change batch, so every node holds the same bytes (doc 08 §4).
@@ -78,6 +78,14 @@ pub const AS_COLUMN: &str = "as column";
 /// collation). It is the subquery's value, compared under that collation
 /// as a column's would be (query::mark_subqueries).
 pub const OF_COLLATION: &str = "of collation";
+/// (text, character set): the bytes a text has in its character set, for
+/// functions of bytes (HEX, LENGTH, MD5).
+pub const IN_CHARSET: &str = "in character set";
+/// The type _binary'x' is cast to: bytes, but a constant, which takes the
+/// collation of what it meets.
+pub const LITERAL_BYTES: &str = "binary ";
+/// (text, collation): a constant with its character set, _utf8mb4'x'.
+pub const INTRODUCED: &str = "introduced";
 
 /// The collation a comparison follows: that of a column on either side
 /// (review of 1104ecb: `user = 'Alice'` on a utf8mb4_bin column matched
@@ -103,7 +111,7 @@ pub(crate) fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextM
     let mut named = es.iter().filter_map(|e| if explicit(e) { expr_mode(e, ctx) } else { None });
     if let Some(m) = named.next() {
         return match named.find(|x| *x != m) {
-            Some(x) => Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", m.describe(), x.describe(), op)),
+            Some(x) => Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", m.collation(), x.collation(), op)),
             None => Ok(Some(m)),
         };
     }
@@ -117,9 +125,9 @@ pub(crate) fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextM
                     // one without padding (a BINARY or VARBINARY against a
                     // _bin column compares bytes: P186, 'a ' <> 'a').
                     Some(TextMode::Exact { pad: true }) if m == (TextMode::Exact { pad: false }) => got = Some(m),
-                    Some(TextMode::Exact { .. }) => {}
-                    Some(_) if matches!(m, TextMode::Exact { .. }) => got = Some(m),
-                    Some(g) if g != m => return Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", g.describe(), m.describe(), op)),
+                    Some(g) if g.is_bin() => {}
+                    Some(_) if m.is_bin() => got = Some(m),
+                    Some(g) if g != m => return Err(format!("Illegal mix of collations ({}) and ({}) for operation '{}'", g.collation(), m.collation(), op)),
                     _ => got = Some(m),
                 }
             }
@@ -127,6 +135,16 @@ pub(crate) fn mode_all(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextM
     }
     // A text from JSON is exact, but among columns theirs decides.
     Ok(got.or_else(|| es.iter().find(|e| json_text(e)).and_then(|e| expr_mode(e, ctx))))
+}
+
+/// The same where two collations are no error (INSTR, FIELD): the first
+/// text's is taken.
+fn mode_first(es: &[&Expr], op: &str, ctx: &Ctx) -> Result<Option<TextMode>, String> {
+    let explicit: Vec<&Expr> = es.iter().filter(|e| matches!(e, Expr::Func(n, _) if n == "collate")).copied().collect();
+    if !explicit.is_empty() {
+        return mode_all(&explicit, op, ctx);
+    }
+    Ok(es.iter().find_map(|e| expr_mode(e, ctx)))
 }
 
 fn mode_by(ctx: &Ctx) -> impl Fn(Option<&str>, &str) -> Option<TextMode> + '_ {
@@ -152,7 +170,7 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
     let of = |es: &mut dyn Iterator<Item = &Expr>| {
         let mut got = None;
         for m in es.filter_map(|e| column_mode(e, f)) {
-            if matches!(m, TextMode::Exact { .. }) {
+            if m.is_bin() {
                 return Some(m);
             }
             got = got.or(Some(m));
@@ -166,6 +184,7 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
             _ => None,
         },
         // BINARY x and CAST(x AS BINARY): byte by byte.
+        Expr::Cast { ty, .. } if ty == LITERAL_BYTES => None,
         Expr::Cast { ty, .. } if ty.split('(').next().is_some_and(|h| h.trim() == "binary") => Some(TextMode::Exact { pad: false }),
         Expr::Func(n, a) if n == OF_COLLATION => match a.get(1) {
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
@@ -188,12 +207,28 @@ pub fn expr_mode(e: &Expr, ctx: &Ctx) -> Option<TextMode> {
 
 /// Does it compare exactly whatever column it meets (a _bin collation)?
 pub fn always_exact(e: &Expr, ctx: &Ctx) -> bool {
-    !json_text(e) && matches!(expr_mode(e, ctx), Some(TextMode::Exact { .. }))
+    !json_text(e) && expr_mode(e, ctx).is_some_and(TextMode::is_bin)
+}
+
+/// Does a key of a column of `kind` find the rows for which it compares with
+/// the others of `es` (it is one of them)? Only under its own collation; an
+/// equality of the bytes also finds them by a key of weights.
+pub(crate) fn serves(kind: &Kind, es: &[&Expr], equal: bool, ctx: &Ctx) -> bool {
+    let own = match kind {
+        Kind::Text { mode, .. } => *mode,
+        Kind::Bytes { .. } => TextMode::Exact { pad: false },
+        _ => return true,
+    };
+    match mode_all(es, "=", ctx) {
+        Ok(Some(m)) => m == own || equal && matches!(m, TextMode::Exact { pad } if !pad || own.pads()),
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 /// Is this a text that comes from JSON? Those compare exactly (MySQL gives
 /// them utf8mb4_bin), but not with a column, whose collation decides.
-fn json_text(e: &Expr) -> bool {
+pub(crate) fn json_text(e: &Expr) -> bool {
     let sub = |e: &Expr| json_text(e);
     match e {
         Expr::Json { .. } => true,
@@ -212,12 +247,7 @@ fn json_text(e: &Expr) -> bool {
 /// A text value as the key it groups and deduplicates under: equal keys =
 /// equal under the collation (None: folded, trailing spaces ignored).
 pub fn text_key(t: &str, mode: Option<TextMode>) -> String {
-    match mode {
-        Some(TextMode::Exact { pad: true }) => t.trim_end_matches(' ').to_string(),
-        Some(TextMode::Exact { pad: false }) => t.to_string(),
-        Some(TextMode::Folded { pad: false }) => fold(t),
-        Some(TextMode::Folded { pad: true }) | None => fold(t.trim_end_matches(' ')),
-    }
+    mode.unwrap_or_else(crate::rare::texts).form(t)
 }
 
 /// `compare` under a collation: exact (code points) or folded, with or
@@ -230,19 +260,13 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
     if a.is_null() || b.is_null() || is_numeric(a) || is_numeric(b) {
         return compare(a, b);
     }
-    if let (TextMode::Exact { pad }, Value::Text(x), Value::Text(y)) = (mode, a, b) {
-        let t = |s: &'_ str| if pad { s.trim_end_matches(' ').len() } else { s.len() };
-        return Some(x[..t(x)].cmp(&y[..t(y)]));
+    if let (Value::Text(x), Value::Text(y)) = (a, b) {
+        return Some(mode.compare(x, y));
     }
     if let Some(o) = crate::binfn::compare(a, b, Some(mode)) {
         return Some(o);
     }
-    let (x, y) = (text_of(a)?, text_of(b)?);
-    let end = |s: &'_ str, p: bool| if p { s.trim_end_matches(' ').len() } else { s.len() };
-    Some(match mode {
-        TextMode::Exact { pad: p } => x[..end(&x, p)].cmp(&y[..end(&y, p)]),
-        TextMode::Folded { pad: p } => fold_cmp(&x[..end(&x, p)], &y[..end(&y, p)]),
-    })
+    Some(mode.compare(&text_of(a)?, &text_of(b)?))
 }
 
 impl Ctx {
@@ -419,7 +443,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         return Some(o);
     }
     let (x, y) = (text_of(a)?, text_of(b)?);
-    Some(fold_cmp(x.trim_end_matches(' '), y.trim_end_matches(' ')))
+    Some(crate::rare::texts().compare(&x, &y))
 }
 
 /// `to_text` without a copy of a text.
@@ -563,18 +587,18 @@ fn rounded_big(n: &Num, places: i32, cut: bool) -> Result<Value, String> {
     n.round(places, cut).map(Num::value).ok_or_else(|| format!("DECIMAL value is out of range in '{}({}, {})'", if cut { "truncate" } else { "round" }, n.text(), places))
 }
 
-pub(crate) fn like(text: &str, pat: &str, exact: bool) -> bool {
-    // % = any run, _ = one character, \ escapes; folded unless the column's
-    // collation is binary. The text is read only as far as it takes (folded
-    // whole first, 'y%' over 130 texts of 4 MiB took 4 s: P207).
-    if exact {
-        like_chars(text.chars(), &pat.chars().collect::<Vec<_>>())
-    } else {
-        like_chars(crate::value::folded(text), &fold(pat).chars().collect::<Vec<_>>())
+pub(crate) fn like(text: &str, pat: &str, mode: TextMode) -> bool {
+    // % = any run, _ = one character, \ escapes; the others by the
+    // collation, each by itself. The text is read only as far as it takes
+    // (folded whole first, 'y%' over 130 texts of 4 MiB took 4 s: P207).
+    let p: Vec<char> = pat.chars().collect();
+    match mode {
+        TextMode::Exact { .. } => like_chars(text.chars(), &p, |a, b| a == b),
+        TextMode::Folded(c) => like_chars(text.chars(), &p, |a, b| c.same(a, b)),
     }
 }
 
-fn like_chars<I: Iterator<Item = char> + Clone>(mut t: I, p: &[char]) -> bool {
+fn like_chars(mut t: std::str::Chars<'_>, p: &[char], same: impl Fn(char, char) -> bool) -> bool {
     // A loop, not recursion: a text can be megabytes long. On a mismatch
     // only the last % takes one more character (an earlier one never needs to).
     let (mut j, mut any) = (0, None);
@@ -591,8 +615,8 @@ fn like_chars<I: Iterator<Item = char> + Clone>(mut t: I, p: &[char]) -> bool {
         let Some(c) = next.next() else { return j == p.len() };
         let used = match p.get(j) {
             Some('_') => 1,
-            Some('\\') if j + 1 < p.len() => 2 * usize::from(c == p[j + 1]),
-            Some(x) => usize::from(c == *x),
+            Some('\\') if j + 1 < p.len() => 2 * usize::from(same(c, p[j + 1])),
+            Some(x) => usize::from(same(c, *x)),
             None => 0,
         };
         if used > 0 {
@@ -606,7 +630,7 @@ fn like_chars<I: Iterator<Item = char> + Clone>(mut t: I, p: &[char]) -> bool {
                 loop {
                     match ahead.next() {
                         None => return false,
-                        Some(c) if c == first => break,
+                        Some(c) if same(c, first) => break,
                         _ => from.clone_from(&ahead),
                     }
                 }
@@ -1038,7 +1062,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             boolv(r.map(|r| r != *not))
         }
         Expr::Like { e, pat, not } => {
-            let exact = matches!(mode_of(e, pat, "LIKE", ctx)?, Some(TextMode::Exact { .. }));
+            let mode = mode_of(e, pat, "LIKE", ctx)?.unwrap_or_else(crate::rare::texts);
             let (v, p) = (ev(e, ctx)?, ev(pat, ctx)?);
             // A binary string matches byte by byte: '_' is one byte (P186:
             // vb LIKE '_' matched the two bytes of 'é').
@@ -1049,7 +1073,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             let binary = matches!(v, Value::Bytes(_)) || matches!(p, Value::Bytes(_));
             let (t, p) = if binary { (bytes(&v).map(Into::into), bytes(&p).map(Into::into)) } else { (text_of(&v), text_of(&p)) };
             match (t, p) {
-                (Some(t), Some(p)) => Value::Int((like(&t, &p, exact || binary) != *not) as i64),
+                (Some(t), Some(p)) => Value::Int((like(&t, &p, if binary { TextMode::Exact { pad: false } } else { mode }) != *not) as i64),
                 _ => Value::Null,
             }
         }
@@ -1133,8 +1157,41 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             }
             Value::Int(0)
         }
+        Expr::Func(name, args) if name == "strcmp" && args.len() == 2 => {
+            let mode = mode_all(&[&args[0], &args[1]], name, ctx)?.unwrap_or_else(crate::rare::texts);
+            let (x, y) = (ev(&args[0], ctx)?, ev(&args[1], ctx)?);
+            if matches!(x, Value::Bytes(_)) || matches!(y, Value::Bytes(_)) {
+                return func(name, vec![x, y], ctx);
+            }
+            match (x.to_text(), y.to_text()) {
+                (Some(x), Some(y)) => Value::Int(mode.compare(&x, &y) as i64),
+                _ => Value::Null,
+            }
+        }
+        // LOCATE(sub, s [, pos]), INSTR(s, sub): 1-based, 0 if absent.
+        Expr::Func(name, args) if matches!((name.as_str(), args.len()), ("instr", 2) | ("locate" | "position", 2 | 3)) => {
+            let vals = args.iter().map(|x| ev(x, ctx)).collect::<Result<Vec<_>, _>>()?;
+            if vals.iter().any(Value::is_null) || vals[..2].iter().any(|v| matches!(v, Value::Bytes(_))) {
+                return func(name, vals, ctx);
+            }
+            let (s, sub) = if name == "instr" { (0, 1) } else { (1, 0) };
+            let mode = mode_first(&[&args[s], &args[sub]], name, ctx)?.unwrap_or_else(crate::rare::texts);
+            let (s, sub) = (vals[s].to_text().unwrap_or_default(), vals[sub].to_text().unwrap_or_default());
+            let from = vals.get(2).map_or(1, |v| as_float(v).unwrap_or(0.0).round() as i64);
+            if from < 1 {
+                return Ok(Value::Int(0));
+            }
+            let Some(start) = s.char_indices().map(|x| x.0).chain([s.len()]).nth(from as usize - 1) else { return Ok(Value::Int(0)) };
+            let found = match mode {
+                _ if sub.is_empty() => Some(0),
+                TextMode::Exact { .. } => s[start..].find(&*sub).map(|i| s[start..start + i].chars().count()),
+                TextMode::Folded(c) => c.find(&s[start..], &sub),
+            };
+            Value::Int(found.map_or(0, |i| i as i64 + from))
+        }
         Expr::Func(name, args) if name == "field" || name == "find_in_set" => {
-            let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
+            let all: Vec<&Expr> = args.iter().collect();
+            let mode = if name == "field" { mode_first(&all, name, ctx)? } else { mode_all(&all, name, ctx)? };
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(ev(a, ctx)?);
@@ -1146,11 +1203,13 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         // Texts are compared under the collation of the columns among them.
         Expr::Func(name, args) if matches!(name.as_str(), "greatest" | "least") && args.len() > 1 => {
             let mut vals = args.iter().map(|x| ev(x, ctx)).collect::<Result<Vec<_>, _>>()?;
-            let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
+            // (Of two collations without COLLATE: by the bytes.)
+            let all: Vec<&Expr> = args.iter().collect();
+            let mode = mode_all(&all, name, ctx).or_else(|e| if mode_first(&all, name, ctx).is_ok() { Ok(Some(TextMode::Exact { pad: true })) } else { Err(e) })?;
             if !vals.iter().all(|v| matches!(v, Value::Text(_) | Value::Bytes(_))) {
                 return func(name, vals, ctx);
             }
-            let (want, mode) = (if name == "greatest" { Ordering::Greater } else { Ordering::Less }, mode.or(Some(TextMode::Folded { pad: false })));
+            let (want, mode) = (if name == "greatest" { Ordering::Greater } else { Ordering::Less }, mode);
             let mut best = 0;
             for i in 1..vals.len() {
                 // (Of equal ones GREATEST gives the last.)
@@ -1578,7 +1637,20 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         // (query/about.rs answers these where the column is known.)
         "default" if a.len() == 2 => arg(1),
         "default" | "charset" | "collation" | "coercibility" => return Err(format!("{}() here is not supported yet", name.to_uppercase())),
+        // (text, character set): its bytes there.
+        IN_CHARSET => match arg(0) {
+            Value::Text(t) => match crate::value::Charset::of(&arg(1).to_text().unwrap_or_default()).encode(&t) {
+                Some(b) => Value::Bytes(b),
+                None => Value::Text(t),
+            },
+            v => v,
+        },
         OF_MEMBERS | AS_COLUMN | OF_COLLATION => arg(0),
+        INTRODUCED => match (arg(0), arg(1)) {
+            // (Four bytes that utf8mb3 cannot read.)
+            (Value::Text(t), Value::Text(c)) if c.starts_with("utf8mb3") && t.chars().any(|c| c > '\u{ffff}') => Value::Text(t.chars().map(|c| if c > '\u{ffff}' { "????".into() } else { c.to_string() }).collect()),
+            (v, _) => v,
+        },
         ENUM_NUMBER | SET_NUMBER => match arg(0) {
             Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),
             v => v,
@@ -1682,13 +1754,14 @@ mod tests {
     #[test]
     fn like_as_a_plain_search_finds_it() {
         // The plain way: every length for every %.
-        fn slow(t: &[char], p: &[char]) -> bool {
+        fn slow(t: &[char], p: &[char], m: TextMode) -> bool {
+            let same = |c: &char| t.first().is_some_and(|x| m.compare(&x.to_string(), &c.to_string()).is_eq());
             match p {
                 [] => t.is_empty(),
-                ['%', rest @ ..] => (0..=t.len()).any(|i| slow(&t[i..], rest)),
-                ['_', rest @ ..] => !t.is_empty() && slow(&t[1..], rest),
-                ['\\', c, rest @ ..] => t.first() == Some(c) && slow(&t[1..], rest),
-                [c, rest @ ..] => t.first() == Some(c) && slow(&t[1..], rest),
+                ['%', rest @ ..] => (0..=t.len()).any(|i| slow(&t[i..], rest, m)),
+                ['_', rest @ ..] => !t.is_empty() && slow(&t[1..], rest, m),
+                ['\\', c, rest @ ..] => same(c) && slow(&t[1..], rest, m),
+                [c, rest @ ..] => same(c) && slow(&t[1..], rest, m),
             }
         }
         let mut seed = 7u64;
@@ -1701,8 +1774,8 @@ mod tests {
             let t: String = (0..r(8)).map(|_| texts[r(texts.len())]).collect();
             let p: String = (0..r(7)).map(|_| pats[r(pats.len())]).collect();
             let c = |s: &str| s.chars().collect::<Vec<_>>();
-            assert_eq!(like(&t, &p, true), slow(&c(&t), &c(&p)), "{:?} {:?}", t, p);
-            assert_eq!(like(&t, &p, false), slow(&c(&fold(&t)), &c(&fold(&p))), "{:?} {:?} folded", t, p);
+            let m = TextMode::ALL[r(TextMode::ALL.len())];
+            assert_eq!(like(&t, &p, m), slow(&c(&t), &c(&p), m), "{:?} {:?} {:?}", t, p, m);
         }
     }
     use crate::Parser;
@@ -1823,26 +1896,6 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             }
             t(" ".repeat(n))
         }
-        // LOCATE(sub, s [, pos]), INSTR(s, sub): 1-based, 0 if absent; case
-        // as the comparison (folded).
-        "locate" | "position" | "instr" => {
-            let (sub, s) = if name == "instr" { (text(1), text(0)) } else { (text(0), text(1)) };
-            let from = if name == "locate" && a.len() > 2 { int(2) } else { 1 };
-            if from < 1 {
-                return Ok(Value::Int(0));
-            }
-            // Case folded, accents kept, one character at a time so positions
-            // stay the same (as MySQL 8.0 answers: LOCATE('É','xcafé') = 5,
-            // LOCATE('e','café') = 0; STRCMP folds accents too).
-            let fc = |x: &str| x.chars().map(|c| c.to_lowercase().collect::<String>()).collect::<Vec<String>>();
-            let (sub, s) = (fc(&sub), fc(&s));
-            let start = (from - 1) as usize;
-            if sub.is_empty() {
-                return Ok(Value::Int(if start <= s.len() { from } else { 0 }));
-            }
-            let found = (start..=s.len().saturating_sub(sub.len())).find(|&i| i + sub.len() <= s.len() && s[i..i + sub.len()] == sub[..]);
-            Value::Int(found.map_or(0, |i| i as i64 + 1))
-        }
         "replace" => {
             let (s, from, to) = (text(0), text(1), text(2));
             if from.is_empty() {
@@ -1888,12 +1941,7 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
         // (nadb's own, for row policies: byte for byte.)
         "starts_with" => Value::Int(i64::from(text(0).starts_with(&text(1)))),
         "strcmp" => {
-            let (x, y) = (fold(&text(0)), fold(&text(1)));
-            Value::Int(match x.cmp(&y) {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            })
+            Value::Int(crate::rare::texts().compare(&text(0), &text(1)) as i64)
         }
         _ => unreachable!(),
     })

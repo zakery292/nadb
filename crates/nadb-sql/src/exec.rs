@@ -369,7 +369,10 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
                 Ok(if c.stamp { crate::zone::present(v) } else { v })
             }
         }
-        Some(Dflt::Expr(e)) => eval(crate::query::for_values(e, &c.kind, &Session::default())?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind),
+        Some(Dflt::Expr(e)) => {
+            let _usual = crate::rare::Digits::usual();
+            eval(crate::query::for_values(e, &c.kind, &Session::default())?.as_ref(), &|_, _| None, ctx)?.coerce(&c.kind)
+        }
         Some(Dflt::None) => Err(format!("Field '{}' doesn't have a default value", c.name)),
         // (An ENUM's is its first member.)
         None if !c.nullable && crate::describe::is_enum(&c.kind) => crate::adjust::implicit(c),
@@ -711,10 +714,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
         for (ci, c) in t.columns.iter().enumerate() {
             if let Some((e, _)) = &c.generated {
-                let snapshot = vals.clone();
-                let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                let v = crate::query::generated_value(e, &t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-                vals[ci] = crate::adjust::generated(v, c, rn + 1, ins.ignore || s.lax, ctx)?;
+                vals[ci] = crate::query::generate(e, c, &t, &vals, (rn + 1, ins.ignore || s.lax), ctx)?;
             }
         }
         for (ci, c) in t.columns.iter().enumerate() {
@@ -996,7 +996,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .map(|(ci, rows)| {
                 let targets = &targets;
                 let prepare = move || -> ChunkOut {
-                    let _zone = crate::zone::Zone::new(s.offset);
+                    let (_zone, _digits) = (crate::zone::Zone::new(s.offset), crate::rare::Digits::of(s));
                     let div0 = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), row_salt: Some(salt), ..Ctx::default() };
                     let mut out = Vec::with_capacity(rows.len());
@@ -1097,10 +1097,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
     let mut vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
-            let snapshot = vals.clone();
-            let lookup = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-            let v = crate::query::generated_value(e, t).and_then(|e| eval(&e, &lookup, ctx)).map_err(|e| crate::value::generated_error(&c.name, e))?;
-            vals[ci] = crate::adjust::generated(v, c, rn + 1, loose, ctx)?;
+            vals[ci] = crate::query::generate(e, c, t, &vals, (rn + 1, loose), ctx)?;
         }
     }
     // (A generated value clamped said so too.)
@@ -1384,13 +1381,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
 /// A column type as CREATE TABLE writes it, collation and SET included
 /// (value::type_name is for drivers: it gives neither).
 pub(crate) fn ddl_type(k: &Kind) -> String {
-    use crate::value::TextMode;
-    let coll = |m: &TextMode| match m {
-        TextMode::Exact { pad: true } => " COLLATE utf8mb4_bin",
-        TextMode::Exact { pad: false } => " COLLATE utf8mb4_0900_bin",
-        TextMode::Folded { pad: true } => " COLLATE utf8mb4_general_ci",
-        TextMode::Folded { pad: false } => " COLLATE utf8mb4_0900_ai_ci",
-    };
+    let coll = |m: &crate::value::TextMode| format!(" COLLATE {}", m.collation());
     match k {
         Kind::Text { members: Some(m), mode, .. } => {
             let list = m.iter().map(|x| format!("'{}'", x.replace('\\', "\\\\").replace('\'', "''"))).collect::<Vec<_>>().join(",");

@@ -63,6 +63,8 @@ mod warnings;
 mod power_tests;
 mod limits;
 mod locks;
+mod order;
+mod equal_rows;
 mod overlay;
 mod rowlocks;
 mod prio;

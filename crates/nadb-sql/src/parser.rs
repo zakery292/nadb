@@ -2522,6 +2522,21 @@ impl<'a> Parser<'a> {
     }
 
     fn literal(&mut self) -> R<Lit> {
+        if let Some(cs) = self.introduced() {
+            self.bump();
+            let bytes = match self.literal()? {
+                Lit::Str(t) => t.into_bytes(),
+                Lit::Num(n) => crate::value::hex_bytes(&n),
+                _ => Vec::new(),
+            };
+            return match crate::value::Charset::decode(&cs, bytes) {
+                Ok(l) => Ok(l),
+                Err(e) => {
+                    self.p -= 1;
+                    self.err(&e)
+                }
+            };
+        }
         let neg = self.eat_sym("-");
         if !neg {
             self.eat_sym("+");
@@ -2533,8 +2548,8 @@ impl<'a> Parser<'a> {
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("TRUE") => Lit::Bool(true),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("FALSE") => Lit::Bool(false),
-            // _utf8mb4'text', X'0A0B', b'0101'
-            Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && (w.starts_with('_') || ["x", "b", "n"].iter().any(|k| w.eq_ignore_ascii_case(k))) => {
+            // X'0A0B', b'0101'
+            Tok::Word(w) if !neg && matches!(self.peek(), Tok::Str(_)) && ["x", "b"].iter().any(|k| w.eq_ignore_ascii_case(k)) => {
                 let s = self.string()?;
                 if w.eq_ignore_ascii_case("x") {
                     // Bytes, like 0x...: as a string, bytes that are not
@@ -2544,15 +2559,13 @@ impl<'a> Parser<'a> {
                         return self.err("X'...' holds only hexadecimal digits");
                     }
                     Lit::Num(format!("0x{}", h))
-                } else if w.eq_ignore_ascii_case("b") {
+                } else {
                     // (It was the text '0101'.)
                     if !s.bytes().all(|c| matches!(c, b'0' | b'1')) {
                         return self.err("b'...' holds only 0 and 1");
                     }
                     let bits = format!("{}{}", "0".repeat((8 - s.len() % 8) % 8), s);
                     Lit::Num(format!("0x{}", bits.as_bytes().chunks(4).map(|c| char::from_digit(c.iter().fold(0, |n, b| n * 2 + u32::from(b - b'0')), 16).unwrap()).collect::<String>()))
-                } else {
-                    Lit::Str(s)
                 }
             }
             _ => {
@@ -2627,6 +2640,9 @@ impl<'a> Parser<'a> {
                 loop {
                     row.push(match self.plain_value() {
                         Some(v) => v,
+                        // (A value alone: its character set says no more. Dumps
+                        // write _binary'...' for each.)
+                        None if self.introduced().is_some() && matches!(self.peek_at(1), Tok::Str(_)) && matches!(self.peek_at(2), Tok::Sym("," | ")")) => Expr::Lit(self.literal()?),
                         None => self.expr()?,
                     });
                     if !self.eat_sym(",") {
@@ -2974,6 +2990,9 @@ impl<'a> Parser<'a> {
                     if !crate::value::known_collation(&c) {
                         return self.err(format!("Unknown collation: '{}'", c));
                     }
+                    if !crate::value::ordered(&c) {
+                        return self.err(crate::value::not_ordered(&c));
+                    }
                     Expr::Func("collate".into(), vec![e, Expr::Lit(Lit::Str(c))])
                 };
             } else {
@@ -3063,7 +3082,15 @@ impl<'a> Parser<'a> {
                 let u = w.to_ascii_uppercase();
                 match u.as_str() {
                     "NULL" | "TRUE" | "FALSE" => return Ok(Expr::Lit(self.literal()?)),
-                    _ if (w.starts_with('_') || u == "X" || u == "B" || u == "N") && matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
+                    "X" | "B" if matches!(self.peek_at(1), Tok::Str(_)) => return Ok(Expr::Lit(self.literal()?)),
+                    _ if self.introduced().is_some() => {
+                        let cs = self.introduced().unwrap_or_default();
+                        let l = self.literal()?;
+                        return Ok(match cs.as_str() {
+                            "binary" => Expr::Cast { e: Box::new(Expr::Lit(l)), ty: crate::eval::LITERAL_BYTES.into() },
+                            _ => Expr::Func(crate::eval::INTRODUCED.into(), vec![Expr::Lit(l), Expr::Lit(Lit::Str(crate::catalog::default_collation(&cs)))]),
+                        });
+                    }
                     "CASE" => return self.case_expr(),
                     "DATE" | "TIME" | "TIMESTAMP" if matches!(self.peek_at(1), Tok::Str(_)) => {
                         self.bump();
@@ -3169,9 +3196,6 @@ impl<'a> Parser<'a> {
                         }
                         args.push(Expr::Lit(Lit::Str(what)));
                         self.expect_sym(",")?;
-                    }
-                    if crate::query::about::of_text(&name) && self.introduced() {
-                        return self.err(&format!("{}() of a text with its character set is not supported yet", name.to_uppercase()));
                     }
                     if self.eat_kw("DISTINCT") {
                         args.push(Expr::Keyword("DISTINCT".into(), None));
@@ -3370,16 +3394,18 @@ impl<'a> Parser<'a> {
     }
 
     /// The type in CAST(... AS type), as written, up to the closing bracket.
-    /// Is there a _latin1'text' or N'text' before the next bracket closes?
-    fn introduced(&self) -> bool {
-        let mut n = 0;
-        while !matches!(self.peek_at(n), Tok::Sym(")") | Tok::End) {
-            if matches!((self.peek_at(n), self.peek_at(n + 1)), (Tok::Word(w), Tok::Str(_)) if (w.starts_with('_') || w.eq_ignore_ascii_case("n")) && !w.eq_ignore_ascii_case("_utf8mb4")) {
-                return true;
-            }
-            n += 1;
+    /// The character set of the _latin1'text', _utf8mb4 0x41 or N'text' that
+    /// comes next.
+    fn introduced(&self) -> Option<String> {
+        let Tok::Word(w) = self.peek() else { return None };
+        let bits = |n: usize| matches!((self.peek_at(n), self.peek_at(n + 1)), (Tok::Word(w), Tok::Str(_)) if w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("b"));
+        let text = matches!(self.peek_at(1), Tok::Str(_));
+        if w.eq_ignore_ascii_case("n") {
+            return text.then(|| "utf8mb3".into());
         }
-        false
+        let cs = w.strip_prefix('_')?.to_ascii_lowercase();
+        let hex = matches!(self.peek_at(1), Tok::Num(n) if n.starts_with("0x") || n.starts_with("0b"));
+        ((text || hex || bits(1)) && crate::value::known_charset(&cs)).then(|| if cs == "utf8" { "utf8mb3".into() } else { cs })
     }
 
     fn cast_type(&mut self) -> R<String> {
@@ -3545,7 +3571,7 @@ UNLOCK TABLES;";
         // X'..' is bytes (as 0x..), so binary data survives; a text column
         // still stores it as text.
         assert_eq!(i.rows[1][2], Expr::Lit(Lit::Num("0x41".into())));
-        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::Folded { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false }).unwrap(), crate::value::Value::Text("A".into()));
+        assert_eq!(crate::eval::lit_value(&Lit::Num("0x41".into())).coerce(&crate::value::Kind::Text { max_chars: Some(5), max_bytes: None, mode: crate::value::TextMode::default(), members: None, cs: crate::value::Charset::Full, fixed: false }).unwrap(), crate::value::Value::Text("A".into()));
     }
 
     #[test]
