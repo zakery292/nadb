@@ -492,8 +492,22 @@ first of the two. A time in the hour that is missing in spring is refused (1292;
 with IGNORE the moment of the jump, warning 1299). All as in MySQL
 (`crates/nadb-sql/src/tz.rs`, `zone.rs`; compared by `compat/parts/zones.js`).
 
-`CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
-which every connection saw and which stayed.
+In that hour MySQL finds other rows by a key than without one. nadb has one
+answer for a join and for a group, whatever plan it takes (`moments.rs`,
+compared by `compat/parts/moments.js`):
+
+- **Two TIMESTAMP columns** that WHERE or ON finds equal (`=`, `<=>`, also of
+  TIMESTAMP and TIMESTAMP(3)), and a TIMESTAMP that `IN`, `ANY`, a row or
+  `EXISTS` looks for in a subquery, are equal if they are the same moment.
+  That is what MySQL finds by a key; without one it also joins 01:30 with the
+  01:30 an hour later.
+- **All else is what the clock says**, as in MySQL without a key: `<` and `<>`,
+  a DATETIME next to a TIMESTAMP, the column of a derived table or view,
+  `GROUP BY`, `DISTINCT`, `UNION`, `COUNT(DISTINCT ts)`, `PARTITION BY`,
+  `MIN` and `MAX`. (By a key, or when it sorts, MySQL gives two groups that
+  both read 01:30.)
+- **A time in the statement**, `ts = '2026-10-25 01:30:00'`, finds by a key the
+  first of the two and without one both, as in MySQL.
 
 ## CHECK constraints
 
@@ -610,9 +624,9 @@ not look again.) To mend a table:
   list): `SET` of anything but the settings above.
 - Named time zones, in the hour that is twice: MySQL's own answer depends on
   whether it reads by an index (then a time is the first moment that reads so)
-  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants,
-  and as MySQL without an index for joins, subqueries and `<=>`; which index is
-  read may differ. `COUNT(DISTINCT ts)` counts what is read, MySQL the moments.
+  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants;
+  which index is read may differ. Joins, subqueries and groups have one answer:
+  see "Named time zones".
   A parameter with an offset of its own (`+00:00`) keeps its moment (MySQL: only a
   literal). `=` a time that is missing finds nothing (MySQL by an index: the moment of the
   jump). Zones that count leap seconds (`right/...`) are refused.
