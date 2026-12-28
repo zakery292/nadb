@@ -1378,6 +1378,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     r.out.affected += o.affected;
                                     r.out.matched += o.matched.max(o.affected);
                                     r.out.said_id = o.said_id;
+                                    r.out.refused += o.refused;
                                     r.out.warned.append(o.warned);
                                     if o.insert_id > 0 {
                                         r.out.insert_id = o.insert_id;

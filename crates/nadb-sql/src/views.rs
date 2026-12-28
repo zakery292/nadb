@@ -971,7 +971,7 @@ pub(crate) fn update_through(u: &Update, cat: &Catalog, s: &Session) -> Result<O
         joins.push(j);
     }
     let filter = targets.iter().fold(u.filter.as_ref().map(put), |f, (_, t)| and(t.filter.clone(), f));
-    let new = Update { table: swap(&u.table), joins, sets, filter, order_by: u.order_by.iter().map(|(e, d)| (put(e), *d)).collect(), limit: u.limit };
+    let new = Update { table: swap(&u.table), joins, sets, filter, order_by: u.order_by.iter().map(|(e, d)| (put(e), *d)).collect(), limit: u.limit, ignore: u.ignore };
     Ok(Some((new, targets.iter().flat_map(|(_, t)| checks_of(t, s)).collect())))
 }
 
@@ -1021,7 +1021,7 @@ pub(crate) fn delete_through(d: &Delete, cat: &Catalog, s: &Session) -> Result<O
         })
         .collect();
     let filter = targets.iter().fold(d.filter.as_ref().map(put), |f, (_, t)| and(t.filter.clone(), f));
-    Ok(Some(Delete { table: swap(&d.table), targets: targets_named, joins, filter, order_by: d.order_by.iter().map(|(e, x)| (put(e), *x)).collect(), limit: d.limit }))
+    Ok(Some(Delete { table: swap(&d.table), targets: targets_named, joins, filter, order_by: d.order_by.iter().map(|(e, x)| (put(e), *x)).collect(), limit: d.limit, ignore: d.ignore }))
 }
 
 /// INSERT through a view: into its table, the view's columns its columns

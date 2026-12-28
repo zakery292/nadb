@@ -395,9 +395,9 @@ pub(crate) fn holds(v: &Value) -> bool {
 }
 
 /// A reader with a batch on top.
-struct Over<'a> {
-    rd: &'a dyn Reader,
-    batch: &'a Batch,
+pub(crate) struct Over<'a> {
+    pub(crate) rd: &'a dyn Reader,
+    pub(crate) batch: &'a Batch,
 }
 
 impl Reader for Over<'_> {

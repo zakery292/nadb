@@ -76,13 +76,20 @@ impl Side {
 fn names(ins: &Insert) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     for (_, e) in &ins.on_duplicate {
-        let item = Select { distinct: false, items: vec![SelItem::Expr(e.clone(), None)], from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
         walk(e, &mut |x| if let Expr::Col(q, n) = x {
             out.push((q.clone(), n.clone()));
         });
-        nested_cols(&item, &mut out);
+        inner_names(e, &mut out);
     }
     out
+}
+
+/// The columns that the subqueries of `e` name.
+pub(crate) fn inner_names(e: &Expr, out: &mut Vec<(Option<String>, String)>) {
+    if has_subquery(e) {
+        let item = Select { distinct: false, items: vec![SelItem::Expr(e.clone(), None)], from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
+        nested_cols(&item, out);
+    }
 }
 
 /// A view of the FROM as a derived table: its columns are named, too.
@@ -299,7 +306,7 @@ impl Upsert {
     /// `new`, the row that is there, after the assignments; each sees those
     /// before it. `proposed`: the row that was to go in; `beside`: what was
     /// read of the SELECT's tables for it.
-    pub fn assign(&self, new: &mut [Value], proposed: &[Value], beside: &[Value], ctx: &mut Ctx, s: &Session) -> Result<(), String> {
+    pub fn assign(&self, new: &mut [Value], proposed: &[Value], beside: &[Value], ctx: &mut Ctx, s: &Session, at: crate::adjust::At) -> Result<(), String> {
         let saved = std::mem::replace(&mut ctx.modes, self.modes.clone());
         let r = self.sets.iter().try_for_each(|(ci, e)| {
             let e = map_funcs(e, &|n, args| match (n, args) {
@@ -323,7 +330,7 @@ impl Upsert {
                     (1, c) if self.row.is_some() => self.row.as_ref()?.get(c).map(|&c| proposed[c].clone()),
                     at => self.cols.iter().position(|x| *x == at).and_then(|i| beside.get(i).cloned()),
                 }
-            }, ctx, s);
+            }, ctx, s, at);
             if let Some(x) = two.into_inner() {
                 return Err(x);
             }

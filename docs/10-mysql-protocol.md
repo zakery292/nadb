@@ -369,7 +369,7 @@ packets tell of the last statement; every other statement begins a new list.
 1024 are kept, the others counted; `sql_notes = 0` leaves notes out.
 There is a warning, with MySQL's code and words, for:
 
-- what a write did not do: rows left out by `INSERT IGNORE`, tables that
+- what a write with `IGNORE` left out or changed (below), tables that
   `IF EXISTS` did not find and `IF NOT EXISTS` found;
 - `/`, `%`, `DIV` by 0 and the logarithm of 0 or less in a query;
 - a text that is no number or date where one is asked for: in `+ - * / %`,
@@ -387,6 +387,26 @@ rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
 DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
 or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused.
+
+## IGNORE
+
+`INSERT IGNORE`, `UPDATE IGNORE` and `DELETE IGNORE` go on where the statement
+would fail, with a warning for each (`crates/nadb-sql/src/adjust.rs`):
+
+- a row that would be there twice (1062), break a foreign key (1451, 1452), a
+  CHECK (3819) or a view's CHECK OPTION (1369) is left as it was, with all that its
+  foreign keys would have changed;
+- a value that a column cannot hold becomes the nearest one it can: the end of a
+  number's range (1264), the number a text begins with (1265), 0 (1366), a text
+  that is cut (1265) or has `?` for what the character set has not (1366), the
+  zero date (1264, 1265), `''` for no member of an ENUM (1265); NULL and no
+  value at all in a NOT NULL column become the type's 0 (1048, 1364).
+
+Still an error with IGNORE: a subquery that gives several rows (1242: MySQL goes
+on), a date or time given to a number column, bytes given to a number column or to
+one of another character set than UTF-8, a DOUBLE that is too long for a text column, and
+a text in JSON given to a number column. In a joined UPDATE the warnings of all values
+come before those of all rows.
 
 ## ANALYZE, OPTIMIZE, CHECK, REPAIR TABLE
 
@@ -454,8 +474,7 @@ has `ADD CHECK`, `DROP CHECK | CONSTRAINT` and `ALTER CHECK | CONSTRAINT name
 [NOT] ENFORCED`; the rows there are checked before one takes effect. Names,
 and what MySQL refuses (3812 to 3823, 3959), are as in MySQL.
 `information_schema.CHECK_CONSTRAINTS` gives the condition as it was written;
-MySQL writes it out anew (`` (`a` > 0) ``). `UPDATE IGNORE` fails on a row that
-MySQL would leave as it was.
+MySQL writes it out anew (`` (`a` > 0) ``).
 
 **Tables of an older nadb**, which kept a `CHECK` and did not ask it, open as
 before. From then on it holds for every row written. Rows there already are not

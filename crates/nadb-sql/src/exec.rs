@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::adjust::At;
 use crate::ast::{self, Default as Dflt, Expr, Stmt};
 use crate::query::upsert::{Side, Upsert};
 use crate::catalog::*;
@@ -119,6 +120,8 @@ pub struct Outcome {
     /// What LAST_INSERT_ID(n) said: the session's from now on.
     pub said_id: Option<u64>,
     pub note: Option<String>,
+    /// Rows IGNORE left out for a CHECK: no records in MySQL's count.
+    pub refused: u64,
     /// The connection's temporary tables changed (temporary.rs).
     pub temporary_changed: bool,
     pub warned: crate::warn::Warned,
@@ -261,7 +264,7 @@ pub(crate) fn check_default(c: &ColDef) -> Result<(), String> {
 }
 
 /// A NOT NULL column with no DEFAULT that an INSERT leaves out: 1364, as
-/// MySQL in strict mode (it was 1048, "cannot be NULL").
+/// MySQL in strict mode (it was 1048).
 /// The columns of the row itself that a value of INSERT names (`SET a = 1,
 /// b = a + 1`): what they were given before it, or their default.
 fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) -> Result<Option<Vec<(usize, Value)>>, String> {
@@ -275,10 +278,14 @@ fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) ->
             named.push(i);
         }
     });
-    if named.is_empty() {
+    // (In a subquery: perhaps a column of its own tables.)
+    let mut inner = Vec::new();
+    crate::query::upsert::inner_names(e, &mut inner);
+    let inner: Vec<usize> = inner.iter().filter(|(q, _)| q.as_ref().is_none_or(|q| q.eq_ignore_ascii_case(short))).filter_map(|(_, n)| t.column(n)).filter(|i| !named.contains(i)).collect();
+    if named.is_empty() && inner.is_empty() {
         return Ok(None);
     }
-    let of = |i: usize| -> Result<(usize, Value), String> {
+    let mut of = |i: usize| -> Result<(usize, Value), String> {
         let c = &t.columns[i];
         Ok((i, match (&vals[i], &c.default) {
             (Some(v), _) => v.clone(),
@@ -288,7 +295,9 @@ fn row_columns(e: &Expr, t: &TableDef, vals: &[Option<Value>], ctx: &mut Ctx) ->
             _ => return Err(format!("a value that names column {} before it has one is not supported yet", c.name)),
         }))
     };
-    Ok(Some(named.into_iter().map(of).collect::<Result<_, _>>()?))
+    let mut out = named.into_iter().map(&mut of).collect::<Result<Vec<_>, _>>()?;
+    out.extend(inner.into_iter().filter_map(|i| of(i).ok()));
+    Ok(Some(out))
 }
 
 fn omitted_required(c: &ColDef) -> Result<(), String> {
@@ -328,7 +337,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     }
     crate::query::refuse_lock_in_write(stmt)?;
     ctx.more.begin(s);
-    let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
+    let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
     let (batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
@@ -566,9 +575,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
                 None => eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?,
             };
-            let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
-            crate::session::check_date(c, &v, s, ins.ignore)?;
-            vals[ci] = Some(v);
+            vals[ci] = Some(if ins.ignore {
+                crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
+            } else {
+                let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
+                crate::session::check_date(c, &v, s, false)?;
+                v
+            });
         }
         // Defaults, auto-increment.
         for (ci, c) in t.columns.iter().enumerate() {
@@ -579,7 +592,16 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 vals[ci] = Some(Value::Bytes(ctx.hidden_row_id(rn)));
                 continue;
             }
-            omitted_required(c)?;
+            if let Err(e) = omitted_required(c) {
+                if !ins.ignore {
+                    return Err(e);
+                }
+                if rn == 0 {
+                    ctx.more.warn(1364, e);
+                }
+                vals[ci] = Some(crate::adjust::implicit(c)?);
+                continue;
+            }
             vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
         }
         let mut own_id = None;
@@ -611,12 +633,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
         }
         for (ci, c) in t.columns.iter().enumerate() {
             if !c.nullable && vals[ci].is_null() {
-                return Err(format!("column {} cannot be NULL", c.name));
+                return Err(format!("Column '{}' cannot be null", c.name));
             }
         }
         if let Err(e) = crate::checks::check_row(&t, &vals, ctx) {
             if ins.ignore && crate::checks::is_violation(&e) {
                 ctx.more.warn(0, e);
+                out.refused += 1;
                 // Left out before it takes an AUTO_INCREMENT value, as MySQL.
                 (counter, out.last_insert_id) = before;
                 continue;
@@ -644,22 +667,22 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
                 let mut new = old.clone();
-                upsert.assign(&mut new, &vals, side.rows.get(rn).map_or(&[], |r| r), ctx, s)?;
+                upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
-                let written = match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx) {
-                    Err(e) if ins.ignore && crate::checks::is_violation(&e) => {
-                        ctx.more.warn(0, e);
-                        out.matched += 1; // (as a row that stays as it was)
-                        continue;
+                let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
+                    let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx)?;
+                    if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
+                        crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
+                        crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
                     }
-                    r => r?,
+                    Ok(written)
+                })?;
+                let Some(written) = written else {
+                    out.matched += 1; // (as a row that stays as it was)
+                    continue;
                 };
                 match written {
                     Some(written) => {
-                        if !s.no_fk_checks {
-                            crate::fk::check_child(cat, &t, &written, Some(&old), rd, batch)?;
-                            crate::fk::parent_changes(cat, &t, &old, Some(&written), rd, batch, ctx, 0)?;
-                        }
                         out.affected += 2;
                         out.matched += 2;
                         if let Some(ai) = ai_col {
@@ -724,7 +747,13 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
         }
         if !s.no_fk_checks {
-            crate::fk::check_child(cat, &t, &vals, None, rd, batch)?;
+            match crate::fk::check_child(cat, &t, &vals, None, rd, batch) {
+                Err(e) if ins.ignore && crate::adjust::skippable(&e) => {
+                    ctx.more.warn(0, e);
+                    continue;
+                }
+                r => r?,
+            }
         }
         batch.put(rk, row_encode(&vals));
         for (k, v, _, _) in entries {
@@ -779,7 +808,7 @@ pub fn insert_note(ins: &ast::Insert, rows: usize, out: &Outcome) -> Option<Stri
     if ins.select.is_none() && rows < 2 {
         return None;
     }
-    let n = rows as u64;
+    let n = (rows as u64).saturating_sub(out.refused);
     // (A changed row counts twice in both, one left as it is in `matched` only.)
     let same = out.matched.saturating_sub(out.affected);
     let changed = out.affected.saturating_sub(n.saturating_sub(same));
@@ -929,9 +958,13 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             continue;
         }
         let v = eval(&crate::query::for_values(expr, s), &|_, _| None, ctx)?;
-        let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
-        crate::session::check_date(c, &v, s, ins_ignore)?;
-        vals[ci] = Some(v);
+        vals[ci] = Some(if ins_ignore {
+            crate::adjust::adjusted(v, c, At { row: rn + 1, ignore: true, insert: true }, ctx, s)?
+        } else {
+            let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, rn + 1))?;
+            crate::session::check_date(c, &v, s, false)?;
+            v
+        });
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if vals[ci].is_some() || c.generated.is_some() {
@@ -941,8 +974,14 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
             vals[ci] = Some(Value::Bytes(ctx.hidden_row_id(rn)));
             continue;
         }
-        omitted_required(c)?;
+        if let Err(e) = omitted_required(c) {
+            return if ins_ignore { Ok(None) } else { Err(e) };
+        }
         vals[ci] = Some(default_value(c, ctx).map_err(|e| format!("column {}: {}", c.name, e))?);
+    }
+    // (What there is to say, the serial path says in the order of the rows.)
+    if ins_ignore && ctx.more.warned().n > 0 {
+        return Ok(None);
     }
     let mut ai = None;
     if let Some(a) = ai_col {
@@ -962,7 +1001,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if !c.nullable && vals[ci].is_null() {
-            return Err(format!("column {} cannot be NULL", c.name));
+            return Err(format!("Column '{}' cannot be null", c.name));
         }
     }
     if let Err(e) = crate::checks::check_row(t, &vals, ctx) {
@@ -1683,7 +1722,7 @@ mod tests {
         assert!(e.contains("Duplicate entry") && e.contains("uq_email"), "{}", e);
         run(&db, "INSERT IGNORE INTO users (email) VALUES ('BOB@x.com'),('cat@x.com')").unwrap();
         let e = run(&db, "INSERT INTO users (id, email) VALUES (100, NULL)").unwrap_err();
-        assert!(e.contains("cannot be NULL"), "{}", e);
+        assert!(e.contains("cannot be null"), "{}", e);
         let cat = Catalog::load(&db).unwrap();
         let t = cat.get("app.users").unwrap();
         assert_eq!(count_rows(t, &db), 3);

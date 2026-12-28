@@ -616,6 +616,7 @@ pub struct Update {
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
+    pub ignore: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -628,6 +629,7 @@ pub struct Delete {
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
+    pub ignore: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -766,7 +766,7 @@ impl Work {
 
 /// A NOT NULL column added to rows that have no value for it: MySQL's
 /// implicit default for the type.
-fn implicit_default(k: &Kind) -> Option<Value> {
+pub(crate) fn implicit_default(k: &Kind) -> Option<Value> {
     Some(match k {
         Kind::Int { .. } | Kind::Bit { .. } | Kind::Year => Value::Int(0),
         Kind::Dec { .. } => Value::Dec(0, 0),

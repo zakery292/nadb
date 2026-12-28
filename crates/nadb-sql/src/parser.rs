@@ -1075,7 +1075,7 @@ impl<'a> Parser<'a> {
     fn update(&mut self) -> R<Update> {
         self.expect_kw("UPDATE")?;
         self.eat_kw("LOW_PRIORITY");
-        self.eat_kw("IGNORE");
+        let ignore = self.eat_kw("IGNORE");
         let (table, joins) = self.write_tables()?;
         self.expect_kw("SET")?;
         let mut sets = Vec::new();
@@ -1102,7 +1102,7 @@ impl<'a> Parser<'a> {
         if !joins.is_empty() && (limit.is_some() || !order_by.is_empty()) {
             return self.err(format!("Incorrect usage of UPDATE and {}", if order_by.is_empty() { "LIMIT" } else { "ORDER BY" }));
         }
-        Ok(Update { table, joins, sets, filter, order_by, limit })
+        Ok(Update { table, joins, sets, filter, order_by, limit, ignore })
     }
 
     /// `a, db.b, c.*`: the tables a DELETE takes rows from.
@@ -1126,7 +1126,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("DELETE")?;
         self.eat_kw("LOW_PRIORITY");
         self.eat_kw("QUICK");
-        self.eat_kw("IGNORE");
+        let ignore = self.eat_kw("IGNORE");
         let mut targets = Vec::new();
         if self.eat_kw("FROM") {
             // DELETE FROM a, b USING a JOIN b ...
@@ -1142,7 +1142,7 @@ impl<'a> Parser<'a> {
         if !targets.is_empty() {
             let (table, joins) = self.write_tables()?;
             let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
-            return Ok(Delete { table, targets, joins, filter, order_by: Vec::new(), limit: None });
+            return Ok(Delete { table, targets, joins, filter, order_by: Vec::new(), limit: None, ignore });
         }
         let table = self.table_ref(true)?;
         let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
@@ -1151,7 +1151,7 @@ impl<'a> Parser<'a> {
         if off > 0 {
             return self.err("DELETE takes LIMIT n without an offset");
         }
-        Ok(Delete { table, targets, joins: Vec::new(), filter, order_by, limit })
+        Ok(Delete { table, targets, joins: Vec::new(), filter, order_by, limit, ignore })
     }
 
     fn show(&mut self) -> R<Show> {

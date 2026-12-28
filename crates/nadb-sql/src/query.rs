@@ -22,6 +22,7 @@ use crate::jsonfn;
 use crate::ast::*;
 use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unite, Sort};
 use crate::catalog::*;
+use crate::adjust::At;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
@@ -5665,7 +5666,7 @@ pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 }
 
 fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new() };
+    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new(), ignore: u.ignore };
     if !u.joins.is_empty() || u.table.sub.is_some() {
         return update_joined(u, &mut w, ctx).map(|()| w.finish());
     }
@@ -5678,7 +5679,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
-    for (old_pk, old) in rows {
+    for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let mut vals = old.clone();
         for (ci, e) in &targets {
             // Later assignments see earlier ones (MySQL's single-table rule).
@@ -5691,7 +5692,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx, s)?;
+            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false })?;
             vals[*ci] = v;
         }
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
@@ -5707,12 +5708,15 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 }
 
 /// The value `SET column = e` gives.
-fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
         _ => eval(e, &look, ctx)?,
     };
-    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, 1))?;
+    if at.ignore {
+        return crate::adjust::adjusted(v, &t.columns[ci], at, ctx, s);
+    }
+    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, at.row))?;
     crate::session::check_date(&t.columns[ci], &v, s, false)?;
     Ok(v)
 }
@@ -5726,6 +5730,7 @@ struct Rewrites<'a> {
     out: Outcome,
     /// Largest value given to an AUTO_INCREMENT column, by table id.
     ai: Vec<(u32, u64)>,
+    ignore: bool,
 }
 
 impl Rewrites<'_> {
@@ -5745,11 +5750,22 @@ impl Rewrites<'_> {
                 vals = v;
             }
         }
-        let Some(vals) = rewrite_row(t, old_pk, &old, vals, set, self.rd, &mut self.batch, ctx)? else { return Ok(()) };
-        if !self.s.no_fk_checks {
-            crate::fk::check_child(self.cat, t, &vals, Some(&old), self.rd, &self.batch)?;
-            crate::fk::parent_changes(self.cat, t, &old, Some(&vals), self.rd, &mut self.batch, ctx, 0)?;
-        }
+        let (cat, checked) = (self.cat, !self.s.no_fk_checks);
+        let written = crate::adjust::attempt(self.ignore, self.rd, &mut self.batch, ctx, |rd, batch, ctx| {
+            let keyed = checked && set.iter().any(|c| t.pk.iter().any(|p| p.col == *c));
+            let asked = keyed.then(|| vals.clone());
+            let written = rewrite_row(t, old_pk, &old, vals, set, rd, batch, ctx).map_err(|e| {
+                // That others point at the row is told first, as in MySQL.
+                let Some(vals) = asked.filter(|_| e.starts_with("Duplicate entry '")) else { return e };
+                crate::fk::parent_changes(cat, t, &old, Some(&vals), rd, &mut Batch::default(), ctx, 0).err().unwrap_or(e)
+            })?;
+            if let Some(vals) = written.as_ref().filter(|_| checked) {
+                crate::fk::check_child(cat, t, vals, Some(&old), rd, batch)?;
+                crate::fk::parent_changes(cat, t, &old, Some(vals), rd, batch, ctx, 0)?;
+            }
+            Ok(written)
+        })?;
+        let Some(vals) = written.flatten() else { return Ok(()) };
         if let Some(i) = t.auto_inc_column().and_then(|ai| vals[ai].as_i128()).filter(|&i| i > 0) {
             match self.ai.iter_mut().find(|(id, _)| *id == t.id) {
                 Some((_, max)) => *max = (*max).max(i as u64),
@@ -5930,7 +5946,9 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             }
         }
         let mut c2 = ctx.clone();
+        let mut n = 0;
         join_rows(&sources, &conds, true, rd, ctx, &mut |row| {
+            n += 1;
             // The row to write, by table: its key if it is new here.
             let mut fresh: Vec<Option<Vec<u8>>> = Vec::with_capacity(found.len());
             let mut work: Option<Row> = None;
@@ -5954,7 +5972,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut work = work.unwrap_or_else(|| row.clone());
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s)?;
+                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false })?;
                     work[*si].as_mut().unwrap().own()[*ci] = v;
                 }
             }
@@ -6006,14 +6024,19 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     while !found.is_empty() {
+        // (With IGNORE the order shows: MySQL takes the tables as they are
+        // joined, so the rows of a parent stay.)
         let is_parent = |f: &Found| {
+            if d.ignore {
+                return found.iter().any(|o| o.si < f.si);
+            }
             let children = crate::fk::children(cat, &sources[f.si].def);
             found.iter().any(|o| o.si != f.si && children.contains(&sources[o.si].def.id))
         };
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
         for (pk, vals, _) in f.rows {
-            out.affected += delete_row(cat, &sources[f.si].def, &pk, &vals, rd, &mut batch, ctx, s)?;
+            out.affected += delete_row(cat, &sources[f.si].def, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
         }
     }
     Ok((batch, out))
@@ -6104,7 +6127,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if !c.nullable && vals[ci].is_null() {
-            return Err(format!("column {} cannot be NULL", c.name));
+            return Err(format!("Column '{}' cannot be null", c.name));
         }
     }
     crate::checks::check_row(t, &vals, ctx)?;
@@ -6155,16 +6178,18 @@ pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 /// Delete one row unless it is gone already (a cascade from an earlier row
 /// of this statement); how many went.
 #[allow(clippy::too_many_arguments)]
-fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session) -> Result<u64, String> {
+fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session, ignore: bool) -> Result<u64, String> {
     let rk = row_key(t, pk);
     if (Layered { base: rd, batch }).get(&rk).is_none() {
         return Ok(0);
     }
-    if !s.no_fk_checks {
-        crate::fk::parent_changes(cat, t, vals, None, rd, batch, ctx, 0)?;
-    }
-    remove_row(t, &rk, rd, batch)?;
-    Ok(1)
+    let gone = crate::adjust::attempt(ignore, rd, batch, ctx, |rd, batch, ctx| {
+        if !s.no_fk_checks {
+            crate::fk::parent_changes(cat, t, vals, None, rd, batch, ctx, 0)?;
+        }
+        remove_row(t, &rk, rd, batch)
+    })?;
+    Ok(gone.is_some() as u64)
 }
 
 fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -6175,7 +6200,7 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     for (pk, vals) in rows {
-        out.affected += delete_row(cat, &t, &pk, &vals, rd, &mut batch, ctx, s)?;
+        out.affected += delete_row(cat, &t, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
     }
     Ok((batch, out))
 }
@@ -7912,7 +7937,7 @@ mod tests {
         let o = run(&db, "DELETE FROM users ORDER BY id DESC LIMIT 2").unwrap();
         assert_eq!(o.affected, 2);
         assert_eq!(q(&db, "SELECT id FROM users ORDER BY id"), vec![vec!["1"], vec!["3"], vec!["4"]]);
-        assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be NULL"));
+        assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be null"));
     }
 
     #[test]
