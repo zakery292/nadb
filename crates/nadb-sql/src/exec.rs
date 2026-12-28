@@ -2401,4 +2401,51 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         run(&db, "ALTER TABLE g CONVERT TO CHARACTER SET utf8mb4").unwrap();
         assert!(ddl("g").contains("DEFAULT 'é'") && ddl("g").contains("COLLATE utf8mb4_bin"), "{}", ddl("g"));
     }
+
+    /// M5.3: keys on expressions (KEY ((LOWER(v)))), as MySQL 8.0.45:
+    /// a hidden column of the expression, kept by every write, read by a
+    /// query that names the expression.
+    #[test]
+    fn expression_indexes() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        let ddl = |t: &str| {
+            let cat = Catalog::load(&db).unwrap();
+            crate::describe::create_table(&cat, cat.get(&format!("app.{}", t)).unwrap())
+        };
+        run(&db, "CREATE TABLE fx (id INT PRIMARY KEY, v VARCHAR(20), j JSON, n INT, KEY lv ((LOWER(v))), UNIQUE KEY un ((n * 2)), KEY jc ((CAST(j->>'$.a' AS CHAR(10))), id))").unwrap();
+        run(&db, "INSERT INTO fx VALUES (1, 'Abc', '{\"a\":\"x\"}', 1), (2, 'abc', '{\"a\":\"y\"}', 2), (3, 'Q', '{\"a\":\"x\"}', 3)").unwrap();
+        assert!(run(&db, "INSERT INTO fx VALUES (4, 'z', NULL, 1)").unwrap_err().to_ascii_lowercase().starts_with("duplicate entry '2' for key"));
+        assert_eq!(r("SELECT * FROM fx WHERE id = 1"), vec!["1,Abc,{\"a\": \"x\"},1"], "no hidden column in *");
+        assert_eq!(r("SELECT id FROM fx WHERE LOWER(v) = 'abc' ORDER BY id"), vec!["1", "2"]);
+        assert_eq!(r("SELECT id FROM fx WHERE fx.n * 2 = 4"), vec!["2"]);
+        assert_eq!(r("SELECT id FROM fx WHERE CAST(j->>'$.a' AS CHAR(10)) = 'x' ORDER BY id"), vec!["1", "3"]);
+        let cat = Catalog::load(&db).unwrap();
+        let t = cat.get("app.fx").unwrap();
+        assert_eq!(t.shown().len(), 4);
+        assert!(run(&db, "UPDATE fx SET n = 2 WHERE id = 3").unwrap_err().to_ascii_lowercase().starts_with("duplicate entry '4'"));
+        run(&db, "UPDATE fx SET n = 10, v = 'QQ' WHERE id = 3").unwrap();
+        assert_eq!(r("SELECT id FROM fx WHERE LOWER(v) = 'qq'"), vec!["3"], "the key follows an UPDATE");
+        assert_eq!(r("SELECT id FROM fx WHERE n * 2 = 20"), vec!["3"]);
+        // MySQL's refusals.
+        assert!(run(&db, "CREATE TABLE b1 (id INT PRIMARY KEY, v INT, KEY ((v)))").unwrap_err().starts_with("Functional index on a column"));
+        assert!(run(&db, "CREATE TABLE b2 (id INT PRIMARY KEY, v INT, KEY ((v + RAND())))").unwrap_err().contains("contains a disallowed function"));
+        assert_eq!(run(&db, "CREATE TABLE b3 (a INT, b INT, PRIMARY KEY ((a + b)))").unwrap_err(), "The primary key cannot be a functional index");
+        // ALTER: added keys fill from the rows there are; columns read stay.
+        run(&db, "CREATE INDEX ix2 ON fx ((UPPER(v)))").unwrap();
+        run(&db, "ALTER TABLE fx ADD INDEX ix3 ((n + 1)), ADD COLUMN w INT").unwrap();
+        assert_eq!(r("SELECT id FROM fx WHERE UPPER(v) = 'ABC' ORDER BY id"), vec!["1", "2"]);
+        assert_eq!(r("SELECT id FROM fx WHERE n + 1 = 11"), vec!["3"]);
+        assert!(run(&db, "ALTER TABLE fx DROP COLUMN n").unwrap_err().contains("has a functional index dependency"));
+        assert!(run(&db, "ALTER TABLE fx RENAME COLUMN v TO vv").unwrap_err().contains("has a functional index dependency"));
+        run(&db, "ALTER TABLE fx DROP INDEX lv, DROP INDEX ix2").unwrap();
+        assert_eq!(r("SELECT id FROM fx WHERE LOWER(v) = 'abc' ORDER BY id"), vec!["1", "2"]);
+        let d = ddl("fx");
+        assert!(d.contains("UNIQUE KEY `un` ((n * 2))") && d.contains("KEY `ix3` ((n + 1))") && d.contains("`w` int DEFAULT NULL") && !d.contains("lv"), "{}", d);
+        // Without a primary key: the row id stays the hidden key.
+        run(&db, "CREATE TABLE k (v INT, KEY ((v + 1)))").unwrap();
+        run(&db, "INSERT INTO k VALUES (1), (2), (2)").unwrap();
+        assert_eq!(r("SELECT * FROM k WHERE v + 1 = 3"), vec!["2", "2"]);
+        assert!(ddl("k").contains("KEY `functional_index` ((v + 1))"), "{}", ddl("k"));
+    }
 }

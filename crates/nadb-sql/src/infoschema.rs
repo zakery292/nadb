@@ -199,11 +199,13 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             }
             for (i, p) in parts.iter().enumerate() {
                 let c = &t.columns[p.col];
+                // (A key on an expression: no column, the expression.)
+                let fx = t.key_expr(p.col);
                 data.entry("statistics").or_default().push(vec![
-                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), s(&c.name), s(if p.desc { "D" } else { "A" }), n(0),
-                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), null.clone(),
+                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), n(0),
+                    p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), fx.as_deref().map(s).unwrap_or(null.clone()),
                 ]);
-                if *unique {
+                if *unique && fx.is_none() {
                     data.entry("key_column_usage").or_default().push(vec![
                         s("def"), s(db), s(kname), s("def"), s(db), s(name), s(&c.name), n(i as u64 + 1), null.clone(), null.clone(), null.clone(), null.clone(),
                     ]);

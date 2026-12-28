@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::ast::{self, CreateTable, Expr, IndexKind, Stmt};
+use crate::ast::{self, CreateTable, Expr, IndexKind, Lit, Stmt};
 use crate::value::{Kind, TextMode};
 
 pub fn prefix(table: u32, index: u16) -> Vec<u8> {
@@ -60,6 +60,93 @@ pub fn catalog_altering_prefix() -> Vec<u8> {
 /// The name of the hidden row id of a table without a primary key: no
 /// statement can name it.
 pub const HIDDEN_ROW: &str = "\u{0}row";
+
+/// The start of the name of a hidden column a key on an expression reads
+/// (then the expression, see expr_col).
+pub const HIDDEN_EXPR: &str = "\u{0}fx";
+
+/// The hidden column of a key part on an expression: its name carries the
+/// expression as written (after a \u{1}).
+fn expr_col(p: &ast::IndexPart) -> String {
+    format!("{}\u{1}{}", HIDDEN_EXPR, p.src.clone().unwrap_or_else(|| p.expr.as_ref().map(crate::query::expr_text).unwrap_or_default()))
+}
+
+/// Is a function in it one whose value changes from call to call?
+fn volatile(e: &Expr) -> bool {
+    let mut bad = false;
+    crate::query::walk(e, &mut |x| {
+        if let Expr::Func(n, _) = x {
+            bad |= matches!(n.to_ascii_lowercase().as_str(), "rand" | "uuid" | "uuid_short" | "now" | "sysdate" | "current_timestamp" | "curdate" | "current_date" | "curtime" | "current_time" | "localtime" | "localtimestamp" | "unix_timestamp" | "utc_date" | "utc_time" | "utc_timestamp" | "connection_id" | "user" | "current_user" | "database" | "schema" | "last_insert_id" | "found_rows" | "row_count" | "sleep" | "get_lock" | "version");
+        }
+    });
+    bad
+}
+
+/// The type of a key's expression, from what it is made of; None: not
+/// one nadb can tell (a CAST says it).
+fn expr_kind(e: &Expr, cols: &[ColDef], table: TextMode) -> Option<Kind> {
+    let of = |x: &Expr| expr_kind(x, cols, table);
+    let text = |m: TextMode| Kind::Text { max_chars: Some(768), max_bytes: None, mode: m, members: None };
+    let mode_of = |x: &Expr| match of(x) {
+        Some(Kind::Text { mode, .. }) => mode,
+        _ => table,
+    };
+    let int = Kind::Int { bits: 64, unsigned: false };
+    Some(match e {
+        Expr::Col(_, n) => cols.iter().find(|c| c.name.eq_ignore_ascii_case(n))?.kind.clone(),
+        Expr::Lit(Lit::Num(n)) if !n.contains(['.', 'e', 'E']) => int,
+        Expr::Lit(Lit::Str(_)) => text(table),
+        Expr::Cast { ty, .. } => {
+            let t = ty.to_ascii_lowercase();
+            let t = t.trim();
+            if t.contains("array") {
+                return None;
+            }
+            match t {
+                "signed" | "signed integer" => int,
+                "unsigned" | "unsigned integer" => Kind::Int { bits: 64, unsigned: true },
+                "date" => Kind::Date,
+                "double" | "real" | "float" => Kind::Float { single: t == "float", unsigned: false },
+                "json" => return None,
+                _ => {
+                    let stmt = crate::parse_script(&format!("CREATE TABLE x (a {})", t)).ok()?.into_iter().next()?.stmt;
+                    let ast::Stmt::CreateTable(ct) = stmt else { return None };
+                    let c = ct.columns.first()?;
+                    if matches!(c.ty.base, ast::Base::Binary) {
+                        Kind::Bytes { max: c.ty.args.first().map(|n| *n as u64), fixed: false }
+                    } else {
+                        Kind::from_type(&c.ty, table)
+                    }
+                }
+            }
+        }
+        Expr::Json { unquote: true, .. } => text(TextMode::Exact { pad: false }),
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "+" | "-" | "*" | "DIV" | "div" | "%" | "MOD" | "mod") => match (of(a)?, of(b)?) {
+            (Kind::Int { .. }, Kind::Int { .. }) => int,
+            _ => Kind::Float { single: false, unsigned: false },
+        },
+        Expr::Binary(o, _, _) if o == "/" => Kind::Float { single: false, unsigned: false },
+        Expr::Unary("-", a) => of(a)?,
+        Expr::Func(n, a) => match n.to_ascii_lowercase().as_str() {
+            "lower" | "upper" | "lcase" | "ucase" | "trim" | "ltrim" | "rtrim" | "substring" | "substr" | "left" | "right" | "replace" | "lpad" | "rpad" | "reverse" | "concat" | "concat_ws" | "soundex" | "substring_index" => text(a.first().map(mode_of).unwrap_or(table)),
+            "md5" | "sha1" | "sha" | "sha2" | "hex" | "date_format" | "json_unquote" => text(table),
+            "collate" => match a.get(1) {
+                Some(Expr::Lit(Lit::Str(c))) => text(TextMode::from_collation(c)),
+                _ => return None,
+            },
+            "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "dayofweek" | "dayofyear" | "weekday" | "quarter" | "week" | "yearweek" | "to_days" | "datediff" | "crc32" | "ascii" | "ord" | "sign" | "locate" | "instr" | "find_in_set" => int,
+            "abs" | "ifnull" | "coalesce" => of(a.first()?)?,
+            "date" => Kind::Date,
+            "floor" | "ceil" | "ceiling" => match of(a.first()?)? {
+                Kind::Int { .. } => int,
+                _ => Kind::Int { bits: 64, unsigned: false },
+            },
+            "round" | "truncate" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "power" | "pow" => Kind::Float { single: false, unsigned: false },
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
 
 /// Smallest key above every key that starts with `p`.
 pub fn prefix_end(p: &[u8]) -> Vec<u8> {
@@ -202,13 +289,40 @@ impl TableDef {
                 auto_increment: c.auto_increment,
             });
         }
+        // A key on an expression (KEY ((LOWER(v)))): a hidden generated
+        // column of it, after the table's own (M5.3, as MySQL's hidden
+        // functional columns); queries that name the expression use it.
+        // (In the order of their names: SHOW CREATE TABLE lists the keys in
+        // another order, and must make the same table again.)
+        let first = columns.len();
+        for ix in &ct.indexes {
+            for p in &ix.parts {
+                let Some(e) = p.expr.as_ref().filter(|_| p.column.is_none()) else { continue };
+                if ix.kind == IndexKind::Primary {
+                    return Err("The primary key cannot be a functional index".into());
+                }
+                // (Two keys on one expression read one column.)
+                if columns.iter().any(|c| c.name == expr_col(p)) {
+                    continue;
+                }
+                if matches!(e, Expr::Col(..)) {
+                    return Err("Functional index on a column is not supported. Consider using a regular index instead.".into());
+                }
+                if crate::query::has_subquery(e) || volatile(e) {
+                    return Err(format!("Expression of functional index '{}' contains a disallowed function.", ix.name.as_deref().unwrap_or("functional_index")));
+                }
+                let kind = expr_kind(e, &columns, TextMode::from_collation(&table_coll)).ok_or_else(|| format!("a key on {} is not supported yet: CAST it to a type", crate::query::expr_text(e)))?;
+                columns.push(ColDef { name: expr_col(p), kind, stamp: false, nullable: true, default: None, generated: Some((e.clone(), false)), on_update_now: false, auto_increment: false });
+            }
+        }
+        columns[first..].sort_by(|a, b| a.name.cmp(&b.name));
         let col = |n: &str| columns.iter().position(|c| c.name.eq_ignore_ascii_case(n)).ok_or(format!("Key column '{}' doesn't exist in table", n));
         let parts = |ix: &ast::Index| -> Result<Vec<Part>, String> {
             ix.parts
                 .iter()
                 .map(|p| match &p.column {
                     Some(n) => Ok(Part { col: col(n)?, prefix: p.prefix, desc: p.desc }),
-                    None => Err("indexes on expressions are not supported yet".to_string()),
+                    None => Ok(Part { col: col(&expr_col(p))?, prefix: None, desc: p.desc }),
                 })
                 .collect()
         };
@@ -221,7 +335,8 @@ impl TableDef {
                     let id = indexes.len() as u16 + 1;
                     // Unnamed: MySQL's name, the first column (then _2, _3...).
                     let name = ix.name.clone().unwrap_or_else(|| {
-                        let base = ix.parts.first().and_then(|p| p.column.clone()).unwrap_or_else(|| format!("index_{}", id));
+                        // (A key on an expression: functional_index, as MySQL.)
+                        let base = ix.parts.first().map(|p| p.column.clone().unwrap_or_else(|| "functional_index".into())).unwrap_or_else(|| format!("index_{}", id));
                         let mut n = base.clone();
                         let mut k = 2;
                         while indexes.iter().any(|d: &IdxDef| d.name.eq_ignore_ascii_case(&n)) || ct.indexes.iter().any(|o| o.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&n))) {
@@ -281,12 +396,22 @@ impl TableDef {
     }
     /// Has the table no primary key of its own (its last column is the
     /// hidden row id)?
+    /// The expression a hidden column of a key on an expression holds, as
+    /// SHOW INDEX and information_schema.STATISTICS give it.
+    pub fn key_expr(&self, col: usize) -> Option<String> {
+        let c = self.columns.get(col)?;
+        if !c.name.starts_with(HIDDEN_EXPR) {
+            return None;
+        }
+        c.name.split_once('\u{1}').map(|(_, s)| s.to_string())
+    }
     pub fn hidden_key(&self) -> bool {
         self.columns.last().is_some_and(|c| c.name == HIDDEN_ROW)
     }
-    /// The columns a user sees: all but a hidden row id.
+    /// The columns a user sees: all but the hidden ones (a key's
+    /// expression, the row id), which come after them.
     pub fn shown(&self) -> &[ColDef] {
-        &self.columns[..self.columns.len() - self.hidden_key() as usize]
+        &self.columns[..self.columns.iter().position(|c| c.name.starts_with('\u{0}')).unwrap_or(self.columns.len())]
     }
     pub fn auto_inc_column(&self) -> Option<usize> {
         self.columns.iter().position(|c| c.auto_increment)

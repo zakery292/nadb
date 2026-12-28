@@ -1727,13 +1727,33 @@ fn exact(v: &Value, kind: &Kind) -> Option<Value> {
 
 /// Conditions per column of table `si`, from `col op value` with the value
 /// known now.
+/// Is `e` (a query's) the expression `g` (a key's, its columns unqualified)?
+/// `col(qualifier, name of e, name of g)` says whether two columns are one.
+fn same_expr(e: &Expr, g: &Expr, col: &dyn Fn(Option<&str>, &str, &str) -> bool) -> bool {
+    let s = |a: &Expr, b: &Expr| same_expr(a, b, col);
+    let all = |a: &[Expr], b: &[Expr]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| s(x, y));
+    match (e, g) {
+        (Expr::Col(q, n), Expr::Col(_, m)) => col(q.as_deref(), n, m),
+        (Expr::Unary(o, a), Expr::Unary(p, b)) => o == p && s(a, b),
+        (Expr::Binary(o, a1, a2), Expr::Binary(p, b1, b2)) => o.eq_ignore_ascii_case(p) && s(a1, b1) && s(a2, b2),
+        (Expr::Func(f, a), Expr::Func(h, b)) => f.eq_ignore_ascii_case(h) && all(a, b),
+        (Expr::Cast { e: a, ty: t }, Expr::Cast { e: b, ty: u }) => t.eq_ignore_ascii_case(u) && s(a, b),
+        (Expr::Json { e: a, path: p, unquote: u }, Expr::Json { e: b, path: q, unquote: v }) => p == q && u == v && s(a, b),
+        (a, b) => a == b,
+    }
+}
+
 fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> HashMap<usize, Vec<Cond>> {
     let mut by_col: HashMap<usize, Vec<Cond>> = HashMap::new();
     // (RAND() and UUID() have another value for each row: no key.)
     let known = |e: &Expr| join::pure(e) && refs(e, sources).is_some_and(|r| r.iter().all(|&x| x < si));
+    // A column, or the expression a key on an expression holds
+    // (WHERE LOWER(v) = 'a' reads KEY ((LOWER(v)))).
     let colof = |e: &Expr| match e {
         Expr::Col(q, n) => locate(sources, q.as_deref(), n).filter(|(s, _)| *s == si).map(|(_, c)| c),
-        _ => None,
+        _ => sources[si].def.columns.iter().position(|c| {
+            c.name.starts_with(crate::catalog::HIDDEN_EXPR) && c.generated.as_ref().is_some_and(|(g, _)| same_expr(e, g, &|q, n, m| n.eq_ignore_ascii_case(m) && locate(sources, q, n).is_some_and(|(s, _)| s == si)))
+        }),
     };
     let val = |e: &Expr, ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx).ok();
     for c in conds {
@@ -5919,12 +5939,13 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             let mut push = |name: &str, unique: bool, parts: &[Part]| {
                 for (i, p) in parts.iter().enumerate() {
                     let c = &t.columns[p.col];
+                    let fx = t.key_expr(p.col);
                     rows.push(vec![
                         text(short.clone()),
                         Value::Int(if unique { 0 } else { 1 }),
                         text(name),
                         Value::Int(i as i64 + 1),
-                        text(c.name.clone()),
+                        if fx.is_some() { Value::Null } else { text(c.name.clone()) },
                         text(if p.desc { "D" } else { "A" }),
                         Value::Int(0),
                         p.prefix.map(|x| Value::Int(x as i64)).unwrap_or(Value::Null),
@@ -5934,7 +5955,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                         text(""),
                         text(""),
                         text("YES"),
-                        Value::Null,
+                        fx.map(text).unwrap_or(Value::Null),
                     ]);
                 }
             };

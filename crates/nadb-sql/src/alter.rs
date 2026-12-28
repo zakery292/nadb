@@ -202,7 +202,7 @@ fn set_default(src: &str, value: Option<&str>) -> Result<String, String> {
 }
 
 fn single(kind: IndexKind, col: &str) -> Index {
-    Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, prefix: None, desc: false }], using: None, comment: None, invisible: false }
+    Index { kind, name: None, parts: vec![IndexPart { column: Some(col.to_string()), expr: None, src: None, prefix: None, desc: false }], using: None, comment: None, invisible: false }
 }
 
 fn index_sql(name: Option<&str>, ix: &Index) -> String {
@@ -210,7 +210,11 @@ fn index_sql(name: Option<&str>, ix: &Index) -> String {
         .parts
         .iter()
         .map(|p| {
-            let mut s = qi(p.column.as_deref().unwrap_or(""));
+            // (A key on an expression: the expression, in brackets.)
+            let mut s = match (&p.column, &p.expr) {
+                (None, Some(e)) => format!("({})", p.src.clone().unwrap_or_else(|| crate::query::expr_text(e))),
+                (c, _) => qi(c.as_deref().unwrap_or("")),
+            };
             if let Some(n) = p.prefix {
                 s.push_str(&format!("({})", n));
             }
@@ -286,9 +290,6 @@ impl Work {
                 Elem::Primary => w.primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary).cloned(),
                 Elem::Index(i) => {
                     let ix = ct.indexes[*i].clone();
-                    if ix.parts.iter().any(|p| p.expr.is_some()) {
-                        return Err("ALTER TABLE on a table with an expression index is not supported yet".into());
-                    }
                     let name = old.indexes.get(k).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
                     k += 1;
                     if src.contains(FK_MADE) {
@@ -345,7 +346,7 @@ impl Work {
             if find(before, &n).is_some() || all(self, None).iter().any(|ix| serves(ix, &fk)) {
                 continue;
             }
-            let ix = Index { kind: IndexKind::Plain, name: None, parts: fk.columns.iter().map(|c| IndexPart { column: Some(c.clone()), expr: None, prefix: None, desc: false }).collect(), using: None, comment: None, invisible: false };
+            let ix = Index { kind: IndexKind::Plain, name: None, parts: fk.columns.iter().map(|c| IndexPart { column: Some(c.clone()), expr: None, src: None, prefix: None, desc: false }).collect(), using: None, comment: None, invisible: false };
             let name = match &fk.name {
                 Some(c) if find(&self.indexes, c).is_some() || c.eq_ignore_ascii_case("PRIMARY") => return Err(format!("Duplicate key name '{}'", c)),
                 Some(c) => c.clone(),
@@ -378,6 +379,11 @@ impl Work {
             s.push_str(&self.options);
         }
         s
+    }
+
+    /// Does a key on an expression read the column?
+    fn key_expr_uses(&self, n: &str) -> bool {
+        self.primary.iter().chain(self.indexes.iter().map(|(_, ix)| ix)).flat_map(|ix| &ix.parts).any(|p| p.expr.as_ref().is_some_and(|e| mentions(e, n)))
     }
 
     /// The table options, as CREATE TABLE parses them.
@@ -500,6 +506,9 @@ impl Work {
         self.checks_allow(from, false)?;
         if let Some((what, _)) = exprs.iter().find(|(_, e)| mentions(e, from)) {
             return Err(format!("renaming column '{}' named by {} is not supported yet", from, what));
+        }
+        if self.key_expr_uses(from) {
+            return Err(format!("Column '{}' has a functional index dependency and cannot be dropped or renamed.", from));
         }
         let fix = |ix: &mut Index| {
             for p in &mut ix.parts {
@@ -640,6 +649,9 @@ impl Work {
                 if let Some((fk, _)) = self.fks.iter().find(|(_, f)| f.columns.iter().any(|c| c.eq_ignore_ascii_case(n))) {
                     return Err(format!("Cannot drop column '{}': needed in a foreign key constraint '{}'", n, fk));
                 }
+                if self.key_expr_uses(n) {
+                    return Err(format!("Column '{}' has a functional index dependency and cannot be dropped or renamed.", n));
+                }
                 let used = |ix: &Index| ix.parts.iter().any(|p| p.column.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(n)));
                 if self.primary.as_ref().is_some_and(used) {
                     return Err(format!("dropping primary key column '{}' is not supported yet: change the primary key first", n));
@@ -705,9 +717,6 @@ impl Work {
                 }
                 Some((Elem::Index(i), _)) => {
                     let ix = def.indexes[*i].clone();
-                    if ix.parts.iter().any(|p| p.expr.is_some()) {
-                        return Err("expression indexes are not supported by ALTER TABLE yet".into());
-                    }
                     let name = match &ix.name {
                         Some(n) if find(&self.indexes, n).is_some() || n.eq_ignore_ascii_case("PRIMARY") => return Err(format!("Duplicate key name '{}'", n)),
                         Some(n) => n.clone(),

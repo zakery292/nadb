@@ -1831,9 +1831,11 @@ impl<'a> Parser<'a> {
             }
             self.expect_sym("(")?;
             loop {
-                let mut part = IndexPart { column: None, expr: None, prefix: None, desc: false };
+                let mut part = IndexPart { column: None, expr: None, src: None, prefix: None, desc: false };
                 if self.eat_sym("(") {
+                    let from = self.toks[self.p].start;
                     part.expr = Some(self.expr()?);
+                    part.src = Some(self.src[from..self.toks[self.p - 1].end].to_string());
                     self.expect_sym(")")?;
                 } else {
                     part.column = Some(self.ident()?);

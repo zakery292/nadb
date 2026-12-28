@@ -301,7 +301,7 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
         }
         lines.push(l);
     }
-    let parts = |ps: &[Part]| ps.iter().map(|p| format!("{}{}{}", name(&t.columns[p.col].name), p.prefix.map(|n| format!("({})", n)).unwrap_or_default(), if p.desc { " DESC" } else { "" })).collect::<Vec<_>>().join(",");
+    let parts = |ps: &[Part]| ps.iter().map(|p| format!("{}{}{}", t.key_expr(p.col).map(|e| format!("({})", e)).unwrap_or_else(|| name(&t.columns[p.col].name)), p.prefix.map(|n| format!("({})", n)).unwrap_or_default(), if p.desc { " DESC" } else { "" })).collect::<Vec<_>>().join(",");
     // (A table without one has none to show: its rows' key is hidden.)
     if !t.hidden_key() {
         lines.push(format!("PRIMARY KEY ({})", parts(&t.pk)));

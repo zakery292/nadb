@@ -135,6 +135,8 @@ pub struct IndexPart {
     /// Column name, or None for a functional part.
     pub column: Option<String>,
     pub expr: Option<Expr>,
+    /// The expression as written (SHOW CREATE TABLE, an ALTER's rebuild).
+    pub src: Option<String>,
     pub prefix: Option<u32>,
     pub desc: bool,
 }
