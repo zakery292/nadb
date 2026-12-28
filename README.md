@@ -16,11 +16,13 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-- **A damaged log can lose confirmed writes.** A node whose log file was damaged in the middle (a
-  flipped bit, pieces in the wrong place) cuts the log there and goes on as if it had never had
-  the rest. With all other nodes healthy they bring it back. With three data nodes, the damage on
-  one and another one down, confirmed writes were lost in our test; with two data nodes and a
-  witness the cluster stopped instead. Being fixed: such a node must refuse (roadmap R10).
+- **Damaged or emptied files on a node can lose confirmed writes, without an error.** A node whose log
+  was damaged in the middle cuts it there and goes on as if it had never had the rest; one whose
+  directory was emptied starts as a new node. If the other data node is healthy and up to date, it
+  brings them back. If the other data node was behind and both start together, the shortened data was
+  served as if it were everything: seen in our tests with three data nodes **and with two and a
+  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Never
+  empty a node's directory while another node is down. Being fixed: such a node must refuse (R10).
 - **With two data nodes and a witness, a confirmed write can be on one data disk only.** The witness
   keeps no rows, only that a write happened. If the other data node is down or behind, the
   Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
