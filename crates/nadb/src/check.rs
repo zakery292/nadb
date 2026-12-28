@@ -1566,7 +1566,7 @@ impl Check {
             o += &format!("  {}\n", ran.iter().map(|(v, n)| format!("{} {}", n, v)).collect::<Vec<_>>().join(", "));
         }
         if self.begins {
-            o += &format!("\nTransactions\n  nadb's isolation level is {} unless the application sets one; MySQL's is REPEATABLE-READ. {}\n", nadb_sql::session::Isolation::default().name(), "At SERIALIZABLE a COMMIT can be refused with 1213: run the transaction again, or set REPEATABLE READ.");
+            o += &format!("\nTransactions\n  The isolation level is {} unless the application sets one, as in MySQL. At SERIALIZABLE a COMMIT can be refused with 1213: run the transaction again.\n", nadb_sql::session::Isolation::default().name());
         }
         if let Some(s) = &self.source {
             o += &format!("\nSource\n  {}\n", s.told());

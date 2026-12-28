@@ -129,10 +129,10 @@ impl Isolation {
     }
 }
 
-/// Of a connection that does not say.
+/// Of a connection that does not say: MySQL's (P206).
 impl std::default::Default for Isolation {
     fn default() -> Isolation {
-        Isolation::Serializable
+        Isolation::RepeatableRead
     }
 }
 

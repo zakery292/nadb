@@ -32,7 +32,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B2 | Storage engine: levels, compression, bloom filters, block cache, history reads | 07 |
 | ✅ B3 | Restore of a mysqldump with row counts and content checksums | 08 |
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
-| ✅ B5 | MySQL protocol, prepared statements, serializable transactions, `ALTER TABLE` (main forms) | 10 |
+| ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
 | ✅ B8 | Web console, `nadb top`, driver check (`compat/check.js`) | 10 |
