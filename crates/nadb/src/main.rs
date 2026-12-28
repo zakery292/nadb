@@ -52,6 +52,7 @@ mod mysql;
 mod accounts;
 mod console;
 mod hosts;
+mod room;
 mod rowsec;
 mod tokens;
 mod auth;
@@ -119,7 +120,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -129,7 +130,7 @@ fn real_main() {
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
             Some("zones") => &["--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -214,7 +215,8 @@ fn real_main() {
             if let Some(mb) = get("--cache-mb") {
                 nadb_store::cache::global().set_capacity(cache_bytes(&mb, limits::memory()).unwrap_or_else(|e| die(&e)));
             }
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            let min_free = get("--min-free-mb").map(|n| n.parse::<u64>().ok().filter(|n| *n < 1 << 30).unwrap_or_else(|| die("--min-free-mb takes a number of MiB (0: no limit)")) << 20);
+            server::serve(server::ServeOpts { id, min_free, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
             ["new", file] => {

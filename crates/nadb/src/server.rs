@@ -121,6 +121,8 @@ pub struct ServeOpts {
     pub tls_files: Option<(String, String)>,
     /// Pages from other places that may use the HTTP API (`--http-origin`).
     pub http_origin: Vec<String>,
+    /// Bytes of the disk that stay free (`--min-free-mb`, room.rs).
+    pub min_free: Option<u64>,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
     pub election_ms: u64,
     /// When an SQL write is confirmed.
@@ -176,6 +178,7 @@ pub fn serve(opts: ServeOpts) -> ! {
         let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
+    crate::room::watch(&opts.dir, opts.min_free);
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
@@ -673,6 +676,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let payload = kv::encode(&op);
                         if payload.len() > crate::codec::MAX_ENTRY {
                             let _ = reply.send(entry_too_large(payload.len()));
+                        } else if crate::room::low() && matches!(op, kv::Op::Put(..)) {
+                            let _ = reply.send(denied(&Denied { code: 1021, text: crate::room::full() }));
                         } else {
                             let req = next_req;
                             next_req += 1;
@@ -966,7 +971,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                 }
-            } else if copying && Instant::now() >= next_step && sql_queue.len() < 1024 {
+            } else if copying && !crate::room::low() && Instant::now() >= next_step && sql_queue.len() < 1024 {
                 let (reply, back) = crate::answer::channel();
                 sql_queue.push_back(("main".into(), String::new(), Stmt::AlterStep, None, reply, SqlOpts { conn: u64::MAX - 1, ..Default::default() }));
                 stepping = Some(back);
@@ -1269,7 +1274,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let cat = mine.as_deref().or(catalog.as_ref());
                     if let Some(cat) = cat {
                         let gen = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
-                        let no = refused(&stmt, cat).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)));
+                        let no = refused(&stmt, cat).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)))
+                            .or_else(|| crate::room::refuses(&stmt).map(|text| denied(&Denied { code: 1021, text })));
                         if let Some(no) = no {
                             let _ = reply.send(no);
                             continue;

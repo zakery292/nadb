@@ -93,6 +93,13 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
 
 ## 4a. Elections and shortages
 
+- `--min-free-mb` sets how much of the disk stays free: a twentieth of it, at
+  most 1024 MiB, without the option (0: no limit). With less on the
+  Peacekeeper's disk, statements that make the data grow (INSERT, UPDATE,
+  CREATE and ALTER TABLE, a restore) fail with 1021 and an ALTER that copies
+  its table waits; reads, DELETE, TRUNCATE and DROP go on. It ends by itself
+  once a tenth more, at most 128 MiB, is free. A follower whose disk is full stops, and the
+  others go on without it.
 - `--cache-mb` sets how much memory a data node keeps table blocks in
   (InnoDB's buffer pool). Without it: a quarter of the machine's or the
   container's memory, at most 4096. It is no limit for the whole process.
