@@ -890,15 +890,30 @@ fn patience(s: &Stream, stop: nadb_store::cpu::Stop, due: Option<std::time::Inst
     }))
 }
 
+/// The statement from its first word (or bracket) on: comments before it are
+/// passed over. (`/*! ... */` is none: what is in it is run.)
+pub(crate) fn past_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        sql = if let Some(r) = sql.strip_prefix("/*").filter(|r| !r.starts_with('!')) {
+            r.split_once("*/").map_or("", |(_, r)| r)
+        } else if sql.starts_with('#') || sql.strip_prefix("--").is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c.is_control())) {
+            sql.split_once('\n').map_or("", |(_, r)| r)
+        } else {
+            return sql;
+        }
+    }
+}
+
 /// How many milliseconds the client's statement `sql` may run: a SELECT
 /// (also FOR UPDATE, WITH, TABLE, a bracketed one), by its own
 /// `/*+ MAX_EXECUTION_TIME(n) */` or else the session's max_execution_time
 /// (0: as long as it takes). Also: is that hint somewhere else (where MySQL
 /// passes it over with a warning)?
 fn statement_due(sql: &str, session: u64) -> (Option<u64>, bool) {
-    let t = sql.trim_start();
+    let t = past_comments(sql);
     let first = t.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
-    let query = matches!(first.as_str(), "SELECT" | "WITH" | "TABLE") || t.starts_with('(');
+    let query = matches!(first.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES") || t.starts_with('(');
     let hint = |h: &str| -> Option<u64> {
         let h = h.to_ascii_uppercase();
         // (The hint's whole name: NO_MAX_EXECUTION_TIME is none of it.)
@@ -1985,6 +2000,7 @@ impl Conn {
     fn err(&mut self, code: u16, state: &str, msg: &str) {
         self.row_count = -1;
         self.warned.add(Level::Error, code, msg);
+        crate::metrics::failed(code);
         let mut p = vec![0xff];
         p.extend_from_slice(&code.to_le_bytes());
         p.push(b'#');
@@ -3690,6 +3706,14 @@ mod tests {
         assert_eq!(statement_due("INSERT /*+ MAX_EXECUTION_TIME(200) */ INTO t SELECT 1", 0), (None, true));
         assert_eq!(statement_due("SELECT * FROM (SELECT /*+ MAX_EXECUTION_TIME(200) */ 1) d", 0), (None, true));
         assert_eq!(statement_due("SELECT /*+ NO_ICP(t) */ 1", 0), (None, false));
+        // (P329: a comment before it does not free it.)
+        for q in ["/*+ BKA(b) */ SELECT 1", "/* a */ /*b*/ select 1", "-- x\n# y\n SELECT 1", "/**/(SELECT 1)", "--\nWITH q AS (SELECT 1) TABLE q"] {
+            assert_eq!(statement_due(q, 300), (Some(300), false), "{}", q);
+        }
+        assert_eq!(statement_due("/* a */ SELECT /*+ MAX_EXECUTION_TIME(5) */ 1", 300), (Some(5), false));
+        for q in ["/* SELECT */ INSERT INTO t SELECT 1", "/* never ends SELECT", "-- SELECT 1", "#", "--1"] {
+            assert_eq!(statement_due(q, 300), (None, false), "{}", q);
+        }
         // (P306: another hint's name that holds it is not it.)
         assert_eq!(statement_due("SELECT /*+ NO_MAX_EXECUTION_TIME(1) */ SLEEP(0.03)", 0), (None, false));
         assert_eq!(statement_due("SELECT /*+ MAX_EXECUTION_TIME_X(1) */ 1", 300), (Some(300), false));

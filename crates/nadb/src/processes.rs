@@ -49,6 +49,12 @@ pub fn find(id: u32) -> Option<Target> {
     Some(Target { user: p.user.clone(), account_host: p.account_host.clone(), runs: p.info.clone().filter(|_| p.command != "Sleep"), reach: p.reach.clone() })
 }
 
+/// How many there are, and how many of them run a statement.
+pub fn count() -> (usize, usize) {
+    let all: Vec<_> = lock(&ALL).values().cloned().collect();
+    (all.len(), all.iter().filter(|p| lock(p).info.is_some()).count())
+}
+
 /// KILL QUERY: tell the statement it runs, if it runs one.
 pub fn stop(id: u32) -> bool {
     let Some(p) = lock(&ALL).get(&id).cloned() else { return false };
@@ -116,7 +122,11 @@ impl Entry {
             // (A KILL QUERY was for the statement before.)
             p.reach.stop.store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        (p.command, p.since, p.info) = (command, Instant::now(), info);
+        let now = Instant::now();
+        if let Some(sql) = &p.info {
+            crate::metrics::ran(sql, now - p.since);
+        }
+        (p.command, p.since, p.info) = (command, now, info);
     }
 }
 

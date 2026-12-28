@@ -533,6 +533,9 @@ account first.)
 gives a token for `Authorization: Bearer`. It is good for an hour, on every
 node, because one page shows them all. No cookie, so no other page can use
 it. Only `/api/health`, the login and the console's files work without one.
+`/metrics` (for Prometheus, `monitoring/README.md`) also takes an account's name
+and password with each request (HTTP Basic); nothing else does, as a browser
+sends those by itself.
 
     nadb1.<expires, unix seconds>.<user>.<host>.<stamp>.<mac>
 

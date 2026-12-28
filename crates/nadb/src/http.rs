@@ -87,6 +87,8 @@ struct Head {
     host: String,
     origin: Option<String>,
     bearer: Option<String>,
+    /// `Authorization: Basic`, as it was sent (for /metrics only).
+    basic: Option<String>,
     length: usize,
     json: bool,
 }
@@ -110,7 +112,11 @@ fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
         match k.to_ascii_lowercase().as_str() {
             "host" => h.host = v.into(),
             "origin" => h.origin = Some(v.into()),
-            "authorization" => h.bearer = v.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim().into()),
+            "authorization" => match v.split_once(' ') {
+                Some((k, t)) if k.eq_ignore_ascii_case("bearer") => h.bearer = Some(t.trim().into()),
+                Some((k, t)) if k.eq_ignore_ascii_case("basic") => h.basic = Some(t.trim().into()),
+                _ => {}
+            },
             "content-length" => h.length = v.parse().unwrap_or(usize::MAX),
             "content-type" => h.json = v.to_ascii_lowercase().starts_with("application/json"),
             _ => {}
@@ -164,10 +170,16 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
     if path == "/api/health" {
         return w.json(200, r#"{"ok":true}"#);
     }
-    if !path.starts_with("/api/") {
+    if !path.starts_with("/api/") && path != "/metrics" {
         return static_file(&mut w, ui, path);
     }
-    let who = match door.who(ip_of(stream.sock()), h.bearer.as_deref()) {
+    // (Prometheus knows no logins that end; a browser sends Basic by itself,
+    // so nothing else takes it.)
+    let who = match h.basic.as_deref().filter(|_| path == "/metrics") {
+        Some(b) => door.basic(ip_of(stream.sock()), b),
+        None => door.who(ip_of(stream.sock()), h.bearer.as_deref()),
+    };
+    let who = match who {
         Ok(w) => w,
         Err(no) => return w.no(no),
     };
@@ -191,7 +203,7 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
         return w.json(403, &format!("{{\"ok\":false,\"error\":\"denied\",\"detail\":\"this account has no SELECT on {}\"}}", esc(t)));
     }
     let line = match path {
-        "/api/status" => "STATUS".to_string(),
+        "/api/status" | "/metrics" => "STATUS".to_string(),
         _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
         "/api/tables" => "TABLES".to_string(),
         "/api/count" => match table {
@@ -215,6 +227,10 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
     }
     // Counts run on their own thread over a frozen view: a big table may take minutes.
     match rx.recv_timeout(Duration::from_secs(600)) {
+        Ok(body) if path == "/metrics" => match parse_json(body.as_str()) {
+            Some(j) => w.send(200, "text/plain; version=0.0.4; charset=utf-8", crate::metrics::page(&j, crate::processes::count()).as_bytes()),
+            None => w.json(503, r#"{"ok":false,"error":"status"}"#),
+        },
         Ok(body) => {
             let body = match path {
                 "/api/status" => with_access(body.as_str(), &who),
@@ -396,7 +412,7 @@ mod tests {
         let read = |t: &str| read_head(&mut BufReader::new(t.as_bytes()));
         let h = read("POST /api/login HTTP/1.1\r\nHost: a:1\r\nORIGIN: http://b\r\nauthorization: bearer  abc \r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 12\r\n\r\nbody").unwrap();
         assert_eq!((h.method.as_str(), h.target.as_str(), h.host.as_str(), h.origin.as_deref(), h.bearer.as_deref(), h.length, h.json), ("POST", "/api/login", "a:1", Some("http://b"), Some("abc"), 12, true));
-        assert_eq!(read("GET / HTTP/1.1\r\nAuthorization: Basic abc\r\nContent-Length: x\r\n\r\n").map(|h| (h.bearer, h.length)).unwrap(), (None, usize::MAX));
+        assert_eq!(read("GET / HTTP/1.1\r\nAuthorization: Basic abc\r\nContent-Length: x\r\n\r\n").map(|h| (h.bearer, h.basic.as_deref() == Some("abc"), h.length)).unwrap(), (None, true, usize::MAX));
         assert!(read("GET / HTTP/1.1\r\nHost: a").is_err() && read(&"x".repeat(1 << 20)).is_err() && read(&format!("GET / HTTP/1.1\r\n{}\r\n", "A: b\r\n".repeat(9999))).is_err());
     }
 

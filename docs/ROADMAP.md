@@ -136,6 +136,7 @@ is refused with a clear error, never answered wrongly.
 | ✅ A2 | TLS: between nodes and for nadb's commands (tied to the cluster key, no certificates to hand out), on the MySQL port and the console (a certificate each node makes, or your own; `--tls require`) | 06 |
 | ✅ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
 | ✅ A4 | Row policies (`CREATE POLICY`, `ENABLE ROW SECURITY`) and signed tokens per statement, transaction or session, on the MySQL port; `/api/rows` and `/api/count` are held to them too (no app token over HTTP yet) | 06, 10 |
+| ✅ A6 | `/metrics` for Prometheus on every node, and a Grafana dashboard (`monitoring/`) | 06 |
 | ⬜ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
 
 ## R — Survive real life

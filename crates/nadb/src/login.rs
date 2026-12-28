@@ -123,6 +123,8 @@ pub struct Door {
     /// over a connection that proved the cluster key, and when it was asked.
     consoles: Mutex<HashMap<NodeId, (Instant, Option<u16>)>>,
     asking: Mutex<()>,
+    /// The tokens of `basic`, by the blinded name and password.
+    basics: Mutex<HashMap<Vec<u8>, String>>,
     /// Compares password hashes (and is in the place of one that is not there).
     blind: hmac::Key,
 }
@@ -130,7 +132,7 @@ pub struct Door {
 impl Door {
     pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String) -> Door {
         let secret = crate::link::random::<32>().unwrap_or_else(|e| crate::die(&e.to_string()));
-        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, consoles: Mutex::default(), asking: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
+        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, consoles: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
     }
 
     fn look(&self) -> MutexGuard<'_, Look> {
@@ -237,6 +239,34 @@ impl Door {
                 Err(DENIED)
             }
         }
+    }
+
+    /// Who asks with a name and a password on every request (/metrics). One
+    /// login serves until its token ends: then it goes on, with the status
+    /// alone, while there is no Peacekeeper to read the accounts from.
+    pub fn basic(&self, ip: IpAddr, given: &str) -> Result<Who, No> {
+        if crate::link::keys().is_empty() {
+            return self.who(ip, None);
+        }
+        let basics = || self.basics.lock().unwrap_or_else(|p| p.into_inner());
+        let id = hmac::sign(&self.blind, given.as_bytes()).as_ref().to_vec();
+        let had = basics().get(&id).cloned();
+        if let Some(t) = had {
+            if let Ok(w) = self.who(ip, Some(&t)) {
+                return Ok(w);
+            }
+            basics().remove(&id);
+        }
+        let text = nadb_sql::hashfn::from_base64(given).and_then(|b| String::from_utf8(b).ok());
+        let Some((user, password)) = text.as_deref().and_then(|t| t.split_once(':')) else { return Err(DENIED) };
+        let t = self.login(ip, user, password)?;
+        let who = self.who(ip, Some(&t))?;
+        let mut b = basics();
+        if b.len() >= 16 {
+            b.clear();
+        }
+        b.insert(id, t);
+        Ok(who)
     }
 
     fn tries(&self) -> MutexGuard<'_, Tries> {
