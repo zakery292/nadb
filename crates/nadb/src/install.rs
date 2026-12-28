@@ -557,6 +557,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         (true, true) => KeyFrom::Later,
         (true, false) => KeyFrom::Given(crate::link::key_from(std::io::stdin().lock()).map_err(|e| format!("--key-stdin: {}", e))?),
     };
+    let one = if ask.dry { None } else { Some(alone(LOCK, Duration::from_secs(90))?) };
     let p = plan(&m, ask.id.as_deref(), file, key, &program()?)?;
     if let Some(at) = busy(&p).filter(|_| !p.again) {
         return Err(format!("{} is in use on this machine: choose another for {} in {}, or stop what uses it. Nothing was changed", at.1, at.0, file));
@@ -572,6 +573,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         return Ok((out, node(vec![("steps".into(), p.steps.iter().map(json_of).collect::<Vec<_>>().into())])));
     }
     m.carry_out(&p.steps)?;
+    drop(one);
     let role = answers(&p)?;
     let _ = writeln!(out, "Node {} ({}) runs as the service nadb and starts with the machine. It is: {}.", p.me.id, kind(&p.me), role);
     if ask.run.is_none() {
@@ -585,6 +587,22 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
     }
     Ok((out, node(vec![("role".into(), role.into())])))
 }
+
+/// One install or uninstall at a time: one whose ssh was cut off still runs,
+/// and its undo has to come after it. Until this is dropped.
+fn alone(at: &str, wait: Duration) -> Result<std::fs::File, String> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(at).map_err(|e| format!("{}: {}", at, e))?;
+    let until = Instant::now() + wait;
+    while f.try_lock().is_err() {
+        if Instant::now() > until {
+            return Err("another nadb install or uninstall is still at work on this machine. Nothing was changed; try again".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(f)
+}
+
+const LOCK: &str = "/run/nadb-install.lock";
 
 fn program() -> Result<PathBuf, String> {
     std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())
@@ -860,6 +878,7 @@ pub fn uninstall(data: bool, undo: Option<&str>, dry: bool, sure: bool) -> Resul
     if !dry {
         able("uninstall")?;
     }
+    let _one = if dry { None } else { Some(alone(LOCK, Duration::from_secs(90))?) };
     let m = here(None);
     let steps = match undo {
         Some(run) => {
@@ -893,6 +912,17 @@ pub fn uninstall(data: bool, undo: Option<&str>, dry: bool, sure: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_at_a_time() {
+        let at = std::env::temp_dir().join(format!("nadb-install-lock-{}", std::process::id()));
+        let at = at.to_str().unwrap();
+        let one = alone(at, Duration::ZERO).unwrap();
+        assert!(alone(at, Duration::from_millis(60)).unwrap_err().contains("still at work"));
+        drop(one);
+        assert!(alone(at, Duration::ZERO).is_ok());
+        std::fs::remove_file(at).unwrap();
+    }
 
     const SHARED: &str = "# Our cluster\nnode.0 = data 10.0.0.1:7100:7200\nnode.1 = data 10.0.0.2:7100:7200\nnode.2 = witness 10.0.0.3:7100:7200\nmysql = 0.0.0.0:3306  # for the shop\n";
 
