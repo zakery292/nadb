@@ -20,36 +20,36 @@ const V = {
 const COLS = Object.keys(V);
 const ID = (r) => 1 + r.below(12);
 module.exports = {
-  name: 'lax', about: "writes without STRICT (sql_mode '' and a dump's 'NO_AUTO_VALUE_ON_ZERO')", perRound: 8, tables: ['lx', 'ly'],
+  name: 'lax', about: "writes without STRICT (sql_mode '' and a dump's 'NO_AUTO_VALUE_ON_ZERO')", perRound: 8, tables: ['laxt', 'ly'],
   setup(r) {
     const rows = [];
     for (let i = 1; i < 7; i++) rows.push(`(${i},${i},'${r.pick(['a', 'b'])}','2020-01-0${i}')`);
     return [
       `SET SESSION sql_mode = '${r.pick(['', 'NO_AUTO_VALUE_ON_ZERO'])}'`,
-      "CREATE TABLE lx (id INT PRIMARY KEY, i TINYINT NOT NULL, u TINYINT UNSIGNED, de DECIMAL(5,2) NOT NULL DEFAULT 0, f FLOAT, vc VARCHAR(4) NOT NULL, ch CHAR(2), d DATE NOT NULL, dt DATETIME, t TIME, y YEAR, e ENUM('a','b') NOT NULL, n ENUM('a','b'), st SET('p','q') NOT NULL, KEY (e), KEY (d))",
+      "CREATE TABLE laxt (id INT PRIMARY KEY, i TINYINT NOT NULL, u TINYINT UNSIGNED, de DECIMAL(5,2) NOT NULL DEFAULT 0, f FLOAT, vc VARCHAR(4) NOT NULL, ch CHAR(2), d DATE NOT NULL, dt DATETIME, t TIME, y YEAR, e ENUM('a','b') NOT NULL, n ENUM('a','b'), st SET('p','q') NOT NULL, KEY (e), KEY (d))",
       "CREATE TABLE ly (id INT PRIMARY KEY, e ENUM('a','b') NOT NULL, d DATE NOT NULL)",
-      `INSERT INTO lx (id, i, vc, d) VALUES ${rows}`,
+      `INSERT INTO laxt (id, i, vc, d) VALUES ${rows}`,
     ];
   },
   next(r) {
-    const look = ['SHOW WARNINGS', 'SELECT * FROM lx ORDER BY id'];
+    const look = ['SHOW WARNINGS', 'SELECT * FROM laxt ORDER BY id'];
     const c = r.pick(COLS), b = r.pick(COLS.filter((x) => x !== c));
     const row = () => `(${ID(r)},${r.pick(V[c])},${r.pick(V[b])})`;
     return r.one(
       // One row: a NULL into NOT NULL is still 1048 there.
-      () => ({ sql: `INSERT INTO lx (id,${c},${b}) VALUES ${row()}`, after: look }),
-      () => ({ sql: `INSERT INTO lx (id,${c},${b}) VALUES ${row()},${row()}`, after: look }),
+      () => ({ sql: `INSERT INTO laxt (id,${c},${b}) VALUES ${row()}`, after: look }),
+      () => ({ sql: `INSERT INTO laxt (id,${c},${b}) VALUES ${row()},${row()}`, after: look }),
       // Left out: a NOT NULL column without a default.
-      () => ({ sql: `INSERT INTO lx (id,${c}) VALUES (${ID(r)},${r.pick(V[c])})`, after: look }),
-      () => ({ sql: `REPLACE INTO lx (id,i,vc,d,${c}) VALUES (${ID(r)},1,'r','2021-01-01',${r.pick(V[c])})`, after: look }),
-      () => ({ sql: `INSERT INTO lx (id,i,vc,d) VALUES (${ID(r)},1,'k','2021-01-01') ON DUPLICATE KEY UPDATE ${c}=${r.pick(V[c])}`, after: look }),
-      () => ({ sql: `UPDATE lx SET ${c}=${r.pick(V[c])}${r.pick(['', `, ${b}=${r.pick(V[b])}`])} WHERE id<${ID(r)}`, after: look }),
-      () => ({ sql: `INSERT INTO ly SELECT id, e, d FROM lx WHERE id < ${ID(r)} ORDER BY id`, after: ['SHOW WARNINGS', 'SELECT id, e, e+0, d FROM ly ORDER BY id'] }),
+      () => ({ sql: `INSERT INTO laxt (id,${c}) VALUES (${ID(r)},${r.pick(V[c])})`, after: look }),
+      () => ({ sql: `REPLACE INTO laxt (id,i,vc,d,${c}) VALUES (${ID(r)},1,'r','2021-01-01',${r.pick(V[c])})`, after: look }),
+      () => ({ sql: `INSERT INTO laxt (id,i,vc,d) VALUES (${ID(r)},1,'k','2021-01-01') ON DUPLICATE KEY UPDATE ${c}=${r.pick(V[c])}`, after: look }),
+      () => ({ sql: `UPDATE laxt SET ${c}=${r.pick(V[c])}${r.pick(['', `, ${b}=${r.pick(V[b])}`])} WHERE id<${ID(r)}`, after: look }),
+      () => ({ sql: `INSERT INTO ly SELECT id, e, d FROM laxt WHERE id < ${ID(r)} ORDER BY id`, after: ['SHOW WARNINGS', 'SELECT id, e, e+0, d FROM ly ORDER BY id'] }),
       () => r.pick([
-        'SELECT id, e, e+0, n, n+0, st, st+0 FROM lx ORDER BY id',
-        'SELECT id FROM lx ORDER BY e, id', 'SELECT e, COUNT(*) FROM lx GROUP BY e ORDER BY e',
-        "SELECT id FROM lx WHERE e = '' ORDER BY id", 'SELECT id FROM lx WHERE e = 0 ORDER BY id',
-        "SELECT id FROM lx WHERE d = '0000-00-00' ORDER BY id", 'SELECT MIN(e), MAX(e), MIN(d) FROM lx',
+        'SELECT id, e, e+0, n, n+0, st, st+0 FROM laxt ORDER BY id',
+        'SELECT id FROM laxt ORDER BY e, id', 'SELECT e, COUNT(*) FROM laxt GROUP BY e ORDER BY e',
+        "SELECT id FROM laxt WHERE e = '' ORDER BY id", 'SELECT id FROM laxt WHERE e = 0 ORDER BY id',
+        "SELECT id FROM laxt WHERE d = '0000-00-00' ORDER BY id", 'SELECT MIN(e), MAX(e), MIN(d) FROM laxt',
       ]));
   },
 };
