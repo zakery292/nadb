@@ -11,8 +11,8 @@ use crate::rowlocks::Ranges;
 
 #[derive(Default)]
 pub struct Overlay {
-    /// Key -> the entry that wrote it last, and what.
-    top: BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)>,
+    /// Key -> the entry that wrote it last (its value is in that entry's batch).
+    top: BTreeMap<Vec<u8>, u64>,
     entries: VecDeque<Entry>,
     bytes: usize,
     /// How many of them no statement may run over: they change the catalog
@@ -22,44 +22,78 @@ pub struct Overlay {
 
 struct Entry {
     index: u64,
+    /// The term it was proposed in: with the index, the log entry it is.
+    term: u64,
     conn: u64,
-    keys: Vec<Vec<u8>>,
+    /// Its writes, until the store holds them: the leader applies these
+    /// and does not decode the log entry again (None once taken).
+    batch: Option<Batch>,
     bytes: usize,
     catalog: bool,
-    /// Its keys are not kept: laying out 100,000 would hold up the loop.
+    /// Its keys are not in `top`: laying out 100,000 would hold up the loop.
     large: bool,
 }
 
 const LARGE: usize = 10_000;
 
 impl Overlay {
-    pub fn push(&mut self, index: u64, conn: u64, b: Batch) {
+    pub fn push(&mut self, index: u64, term: u64, conn: u64, b: Batch) {
         let catalog = b.touches_catalog();
         if b.changes.len() > LARGE {
             self.closed += 1;
-            self.entries.push_back(Entry { index, conn, keys: Vec::new(), bytes: 0, catalog, large: true });
+            self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes: 0, catalog, large: true });
             return;
         }
         let bytes = b.changes.iter().map(|(k, v)| 2 * k.len() + v.as_ref().map_or(0, |v| v.len()) + 96).sum();
-        let keys = b.changes.keys().cloned().collect();
-        b.changes.into_iter().for_each(|(k, v)| drop(self.top.insert(k, (index, v))));
+        for k in b.changes.keys() {
+            self.top.insert(k.clone(), index);
+        }
         self.bytes += bytes;
         self.closed += usize::from(catalog);
-        self.entries.push_back(Entry { index, conn, keys, bytes, catalog, large: false });
+        self.entries.push_back(Entry { index, term, conn, batch: Some(b), bytes, catalog, large: false });
+    }
+
+    /// The writes of the entry at `index` of `term`, for the store: they
+    /// leave the overlay as the store takes them (`applied` must follow).
+    /// None when it holds no such entry.
+    pub fn take(&mut self, index: u64, term: u64) -> Option<Batch> {
+        let e = self.entries.iter_mut().find(|e| e.index == index && e.term == term)?;
+        let b = e.batch.take()?;
+        if !e.large {
+            for k in b.changes.keys() {
+                if self.top.get(k) == Some(&index) {
+                    self.top.remove(k);
+                }
+            }
+        }
+        Some(b)
     }
 
     /// The store holds everything up to `index` now.
     pub fn applied(&mut self, index: u64) {
         while self.entries.front().is_some_and(|e| e.index <= index) {
             let e = self.entries.pop_front().unwrap();
-            for k in e.keys {
-                if self.top.get(&k).is_some_and(|t| t.0 == e.index) {
-                    self.top.remove(&k);
+            if let (Some(b), false) = (&e.batch, e.large) {
+                for k in b.changes.keys() {
+                    if self.top.get(k) == Some(&e.index) {
+                        self.top.remove(k);
+                    }
                 }
             }
             self.bytes -= e.bytes;
             self.closed -= usize::from(e.catalog || e.large);
         }
+    }
+
+    /// What the entry at `index` wrote to `key`.
+    fn value(&self, key: &[u8], index: u64) -> Option<&Vec<u8>> {
+        let i = self.entries.partition_point(|e| e.index < index);
+        self.entries.get(i).and_then(|e| e.batch.as_ref()).and_then(|b| b.changes.get(key)).and_then(|v| v.as_ref())
+    }
+
+    /// The waiting writes from `start` on (None: deleted), in key order.
+    fn waiting<'a>(&'a self, range: impl std::ops::RangeBounds<Vec<u8>>) -> impl Iterator<Item = (&'a Vec<u8>, Option<&'a Vec<u8>>)> + 'a {
+        self.top.range(range).map(move |(k, &i)| (k, self.value(k, i)))
     }
 
     pub fn clear(&mut self) {
@@ -92,8 +126,8 @@ impl Overlay {
     }
 
     /// What each entry past `at` wrote (None: not kept).
-    pub fn since(&self, at: u64) -> impl Iterator<Item = (u64, Option<&[Vec<u8>]>)> {
-        self.entries.iter().filter(move |e| e.index > at).map(|e| (e.index, (!e.large).then_some(e.keys.as_slice())))
+    pub fn since(&self, at: u64) -> impl Iterator<Item = (u64, Option<Vec<&[u8]>>)> {
+        self.entries.iter().filter(move |e| e.index > at).map(|e| (e.index, e.batch.as_ref().filter(|_| !e.large).map(|b| b.changes.keys().map(|k| k.as_slice()).collect())))
     }
 
     /// Did connection `conn` send one of them?
@@ -110,7 +144,7 @@ pub struct OverlayReader<'a> {
 impl Reader for OverlayReader<'_> {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         match self.overlay.top.get(key) {
-            Some((_, v)) => v.clone(),
+            Some(&i) => self.overlay.value(key, i).cloned(),
             None => self.base.get(key),
         }
     }
@@ -140,7 +174,7 @@ impl Reader for OverlayReader<'_> {
             return self.base.visit(start, end, f);
         }
         let waiting = self.overlay.top.range::<[u8], _>((std::ops::Bound::Included(start), std::ops::Bound::Excluded(end)));
-        visit_over(self.base, waiting.map(|(k, (_, v))| (k.as_slice(), v.as_deref())), start, end, &mut |_, _| (), f);
+        visit_over(self.base, waiting.map(|(k, &i)| (k.as_slice(), self.overlay.value(k, i).map(|v| v.as_slice()))), start, end, &mut |_, _| (), f);
     }
 }
 
@@ -164,17 +198,17 @@ impl OverlayReader<'_> {
                 Some((k, _)) if full => [k.as_slice(), &[0]].concat(),
                 _ => end.to_vec(),
             };
-            let mut over = self.overlay.top.range(from..to.clone()).peekable();
+            let mut over = self.overlay.waiting(from..to.clone()).peekable();
             for (k, v) in page {
-                while let Some((ok, (_, ov))) = over.next_if(|o| *o.0 < k) {
-                    out.extend(ov.clone().map(|v| (ok.clone(), v)));
+                while let Some((ok, ov)) = over.next_if(|o| *o.0 < k) {
+                    out.extend(ov.cloned().map(|v| (ok.clone(), v)));
                 }
                 match over.next_if(|o| *o.0 == k) {
-                    Some((ok, (_, ov))) => out.extend(ov.clone().map(|v| (ok.clone(), v))),
+                    Some((ok, ov)) => out.extend(ov.cloned().map(|v| (ok.clone(), v))),
                     None => out.push((k, v)),
                 }
             }
-            over.for_each(|(ok, (_, ov))| out.extend(ov.clone().map(|v| (ok.clone(), v))));
+            over.for_each(|(ok, ov)| out.extend(ov.cloned().map(|v| (ok.clone(), v))));
             if !full {
                 more = out.len() > limit;
                 break;
@@ -202,7 +236,7 @@ pub struct Recent {
 impl Recent {
     const KEYS: usize = 50_000;
 
-    pub fn note(&mut self, index: u64, keys: Option<&[Vec<u8>]>) {
+    pub fn note(&mut self, index: u64, keys: Option<Vec<&[u8]>>) {
         if self.lost >= index || self.entries.back().is_some_and(|e| e.0 >= index) {
             return;
         }
@@ -211,7 +245,7 @@ impl Recent {
             return;
         };
         self.keys += keys.len();
-        self.entries.push_back((index, keys.to_vec()));
+        self.entries.push_back((index, keys.into_iter().map(|k| k.to_vec()).collect()));
     }
 
     pub fn clear(&mut self) {
@@ -371,10 +405,17 @@ mod tests {
                 };
                 put(&mut all, &b);
                 waiting.push_back((i, b.clone()));
-                over.push(i, i, b);
+                over.push(i, 1, i, b);
                 while !waiting.is_empty() && rnd(3) == 0 {
                     let (i, b) = waiting.pop_front().unwrap();
+                    // (Taken by the leader, or applied from the log.)
+                    assert!(over.take(i, 2).is_none(), "another term's entry");
+                    let b = if rnd(2) == 0 { over.take(i, 1).inspect(|t| assert_eq!(t.changes, b.changes)).expect("its writes") } else { b };
                     put(&mut store, &b);
+                    let (s, e) = (vec![1, rnd(24) as u8], vec![1, 30]);
+                    let r = OverlayReader { base: &store, overlay: &over };
+                    assert_eq!(r.scan(&s, &e, 30), all.scan(&s, &e, 30), "taken, not yet applied");
+                    assert_eq!(r.get(&s), all.get(&s));
                     over.applied(i);
                 }
                 let r = OverlayReader { base: &store, overlay: &over };
@@ -398,7 +439,7 @@ mod tests {
                 let before = read(&w, how);
                 let (k, v) = (vec![1, rnd(24) as u8], (rnd(2) > 0).then(|| vec![200]));
                 let mut recent = Recent::default();
-                recent.note(100, Some(&[k.clone()]));
+                recent.note(100, Some(vec![k.as_slice()]));
                 let clash = recent.changed(99, &w.seen.borrow(), &Batch::default());
                 assert!(!recent.changed(100, &w.seen.borrow(), &Batch::default()));
                 match v {

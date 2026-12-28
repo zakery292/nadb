@@ -217,7 +217,15 @@ fn time_all(v: &Value) -> Option<(i64, usize, bool)> {
     if digits >= 12 || (2..=4).contains(&digits) && b.get(digits).is_some_and(|c| c.is_ascii_punctuation() && !matches!(c, b':' | b'.')) && body.contains(' ') {
         return Dt::parse_all(s).map(|(x, all)| (x.t, x.fsp, all));
     }
-    if matches!(v, Value::Int(n) if n.abs() > 8_385_959) {
+    // A number past 838:59:59 is none (a text says the most there is).
+    let past = |n: f64| n.abs() >= 8_385_960.0;
+    if match v {
+        Value::Int(n) => n.unsigned_abs() > 8_385_959,
+        Value::UInt(n) => *n > 8_385_959,
+        Value::Dec(n, scale) => past(*n as f64 / 10f64.powi(i32::from(*scale))),
+        Value::Float(f) => past(*f),
+        _ => false,
+    } {
         return None;
     }
     let (mut n, mut r) = number(b, 9)?;
