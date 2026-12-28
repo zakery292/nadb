@@ -77,6 +77,7 @@ export function mountImports(root, cluster) {
     st.busy = false;
     try { st.drivers = cleanDrivers(drv); } catch { st.drivers = { at: '', compared_with_mysql: false, results: [], groups: Object.create(null) }; }
     if (!imp.ok && imp.error === 'no_table') { st.data = { imports: [], progress: [] }; st.error = null; }
+    else if (imp.code === 'denied') { st.denied = true; st.error = 'You may not see the imports: it takes SELECT on nadb_system.imports and nadb_system.import_progress. Somebody who administers the accounts can give it.'; }
     else if (!imp.ok) { st.error = `Could not read the imports from ${node.label}: ${imp.error}.`; }
     else {
       st.data = { imports: imp.rows, progress: prog.ok ? prog.rows : [] };
@@ -88,7 +89,7 @@ export function mountImports(root, cluster) {
 
   function schedule() {
     clearTimeout(st.timer);
-    if (!st.visible) return;
+    if (!st.visible || st.denied) return; // (asked again when the page is opened again)
     st.timer = setTimeout(async () => { await load(); schedule(); }, POLL_MS);
   }
 
@@ -145,9 +146,9 @@ export function mountImports(root, cluster) {
   }
 
   return {
-    show() { st.visible = true; load(); schedule(); },
+    show() { st.visible = true; st.denied = false; load(); schedule(); },
     hide() { st.visible = false; clearTimeout(st.timer); },
-    onCluster() { if (st.visible && !st.data && !st.busy) load(); },
+    onCluster() { if (st.visible && !st.data && !st.busy && !st.denied) load(); },
   };
 }
 

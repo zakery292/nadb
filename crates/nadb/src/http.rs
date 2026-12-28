@@ -5,6 +5,8 @@
 //!   GET /api/tables                              every table the account may read, and what it uses
 //!   GET /api/count?table=db.t                    exact row count (paged on the node, never stalls it)
 //!   GET /api/rows?table=db.t&limit=50&after=HEX  one page of rows in key order; `next` continues
+//!   GET /api/access                              who the account is, what it may do; accounts, roles, policies as far as it may see them (console.rs)
+//!   POST /api/access {"sql":..,"password":..}    one statement about accounts, roles, grants or policies, as the account
 //!   GET /api/health                              {"ok":true} while the process answers
 //!   GET /...                                     static files from --ui DIR (index.html at /)
 //!
@@ -13,8 +15,9 @@
 //! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
 //! apart by the first byte; with `--tls require` only health is answered over
 //! HTTP. A console served by one node may read the
-//! others (CORS). Nothing here writes. Each request is turned into the same
-//! line command the TCP client protocol uses and answered by the event loop.
+//! others (CORS). Nothing but POST /api/access writes. Each other request is
+//! turned into the same line command the TCP client protocol uses and answered
+//! by the event loop.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -33,6 +36,10 @@ use crate::tls::{self, Stream};
 /// The request line and headers, and a login's body.
 const MAX_HEAD: u64 = 16 << 10;
 const MAX_BODY: usize = 1 << 10;
+/// A statement about accounts or policies.
+const MAX_STATEMENT: usize = 32 << 10;
+/// A body refused unread is still taken in up to this size.
+const MAX_LEFT: usize = 64 << 10;
 /// Requests being answered at once (a count may take minutes).
 const MOST: usize = 256;
 static BUSY: AtomicUsize = AtomicUsize::new(0);
@@ -128,6 +135,20 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
     let mut r = BufReader::new(Timed { s: stream, until: Instant::now() + Duration::from_secs(10) });
     let h = read_head(&mut r)?;
     stream.sock().set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
+    let (mut pass, mut left) = (Some(pass), h.length);
+    let out = answer(stream, &mut r, &h, &mut left, &mut pass, ev, ui, door);
+    // Closing with a body unread resets the connection, and the answer is lost
+    // with it: read what is left of a small one.
+    if out.is_ok() && (1..=MAX_LEFT).contains(&left) {
+        r.get_mut().until = Instant::now() + Duration::from_secs(1);
+        let _ = std::io::copy(&mut r.by_ref().take(left as u64), &mut std::io::sink());
+    }
+    out
+}
+
+/// `left`: how much of the body was not read. `pass` is given back once it is known who asks.
+#[allow(clippy::too_many_arguments)]
+fn answer(stream: &Stream, r: &mut impl Read, h: &Head, left: &mut usize, pass: &mut Option<Pass>, ev: &SyncSender<Ev>, ui: Option<&Path>, door: &Door) -> std::io::Result<()> {
     let ours = h.origin.as_deref().filter(|o| door.origin_ok(o, &h.host));
     let mut w = Out { s: stream, origin: ours };
     let (path, query) = h.target.split_once('?').unwrap_or((&h.target, ""));
@@ -146,6 +167,7 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
             }
             let mut body = vec![0u8; h.length];
             r.read_exact(&mut body)?;
+            *left = 0;
             let j = parse_json(&String::from_utf8_lossy(&body));
             let text = |k: &str| match j.as_ref().and_then(|j| j.get(k)) {
                 Some(J::Str(s)) => Some(s.clone()),
@@ -162,6 +184,32 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
                     w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{},\"consoles\":[{}]}}", t, esc(&user), TOKEN_SECS, at))
                 }
                 Err(no) => w.no(no),
+            };
+        }
+        ("POST", "/api/access") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not change anything here (--http-origin)"}"#),
+        ("POST", "/api/access") => {
+            // (Nothing of it is read before the login was looked at.)
+            let ip = ip_of(stream.sock());
+            let (who, born) = match door.who_now(ip, h.bearer.as_deref()) {
+                Ok(w) => w,
+                Err(no) => return w.no(no),
+            };
+            *pass = None;
+            let slot = Slot;
+            if BUSY.fetch_add(1, Ordering::AcqRel) >= MOST {
+                return w.json(503, r#"{"ok":false,"error":"busy","detail":"too many requests at once; try again"}"#);
+            }
+            let _slot = slot;
+            if !h.json || !query.is_empty() || h.length > MAX_STATEMENT {
+                return w.json(400, r#"{"ok":false,"error":"statement","detail":"need a JSON body of at most 32 KiB: {\"sql\":\"...\",\"password\":\"...\"}, and nothing in the address"}"#);
+            }
+            let mut body = vec![0u8; h.length];
+            r.read_exact(&mut body)?;
+            *left = 0;
+            let Ok(body) = String::from_utf8(body) else { return w.json(400, r#"{"ok":false,"error":"statement","detail":"the body is not UTF-8"}"#) };
+            return match crate::console::run(door, &who.who, &born, ip, &body) {
+                Ok(note) => w.json(200, &format!("{{\"ok\":true,\"note\":{}}}", note.map_or("null".into(), |n| format!("\"{}\"", esc(&n))))),
+                Err((status, word, code, why)) => w.json(status, &format!("{{\"ok\":false,\"error\":\"{}\",\"mysql\":{},\"detail\":\"{}\"}}", word, code, esc(&why))),
             };
         }
         ("GET" | "HEAD", _) => {}
@@ -187,7 +235,7 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
         return w.json(403, r#"{"ok":false,"error":"host","detail":"this cluster takes no login yet, so it answers only to its address, not to another name (--http-origin)"}"#);
     }
     // Known by now: it no longer waits among those who are not.
-    drop(pass);
+    *pass = None;
     let slot = Slot;
     if BUSY.fetch_add(1, Ordering::AcqRel) >= MOST {
         return w.json(503, r#"{"ok":false,"error":"busy","detail":"too many requests at once; try again"}"#);
@@ -205,6 +253,14 @@ fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, d
     let line = match path {
         "/api/status" | "/metrics" => "STATUS".to_string(),
         _ if matches!(who, Who::StatusOnly) => return w.json(503, r#"{"ok":false,"error":"accounts","detail":"the accounts cannot be read now (no Peacekeeper to ask), and until then this node shows only its status"}"#),
+        "/api/access" => {
+            let Some((acl, made)) = door.all() else { return w.no(crate::login::UNKNOWN) };
+            let me = match &who {
+                Who::Account(a) => Some(&**a),
+                _ => None,
+            };
+            return w.json(200, &crate::console::page(me, &made, &acl, &door.nodes()));
+        }
         "/api/tables" => "TABLES".to_string(),
         "/api/count" => match table {
             Some(t) => format!("COUNT {}", t),
@@ -347,6 +403,7 @@ impl Out<'_> {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            409 => "Conflict",
             429 => "Too Many Requests",
             503 => "Service Unavailable",
             504 => "Gateway Timeout",

@@ -1,6 +1,7 @@
 // Databases and tables: the catalogue from /api/tables, row counts on
 // demand (one at a time), and a paged row browser over /api/rows.
 import { el, getJson, num, indentJson, took } from './util.js';
+import { user } from './login.js';
 
 const TABLES_TIMEOUT = 10000;
 const ROWS_TIMEOUT = 20000;
@@ -25,7 +26,7 @@ const FEATURES = [
 export function mountTables(root, cluster) {
   const st = {
     tables: null, error: null, loadingList: false, source: null,
-    filter: '', selected: null,
+    filter: '', selected: null, held: [],
     counts: new Map(),   // name -> {state:'queued'|'running'|'done'|'error', rows, at, error, started}
     queue: [], running: 0,
     readPref: null,
@@ -52,7 +53,8 @@ export function mountTables(root, cluster) {
     if (!node && cluster.round === 0) return; // first poll not back yet; onCluster() retries
     if (!node) { st.error = 'No data node is answering. The table list is read from a data node.'; renderList(); return; }
     st.loadingList = true; st.error = null; renderList();
-    const r = await getJson(node.base + '/api/tables', TABLES_TIMEOUT);
+    const [r, a] = await Promise.all([getJson(node.base + '/api/tables', TABLES_TIMEOUT), user() ? getJson(node.base + '/api/access', TABLES_TIMEOUT) : {}]);
+    st.held = (a.me && a.me.held) || [];
     st.loadingList = false;
     if (r.ok) { st.tables = r.tables; st.source = node.label; }
     else { st.error = `Could not read tables from ${node.label}: ${r.error}.`; st.errorAt = Date.now(); }
@@ -80,7 +82,7 @@ export function mountTables(root, cluster) {
     const gs = groups();
     const dbCount = new Set(st.tables.map((t) => t.name.split('.')[0])).size;
     listMeta.textContent = `${dbCount} databases, ${st.tables.length} tables. Open a database to see its tables. Read from ${st.source}.`;
-    if (!st.tables.length) { list.replaceChildren(el('p', { class: 'muted', text: 'This node holds no tables yet.' })); return; }
+    if (!st.tables.length) { list.replaceChildren(el('p', { class: 'muted' }, user() ? 'No table that you may read.' : 'This node holds no tables yet.')); return; }
     if (!gs.length) { list.replaceChildren(el('p', { class: 'muted', text: 'No table matches the filter.' })); return; }
     const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
     const scroll = list.scrollTop;
@@ -137,7 +139,7 @@ export function mountTables(root, cluster) {
     const name = st.selected;
     if (!name) {
       built = { name: null, tables: null };
-      detail.replaceChildren(el('h2', { text: 'Databases' }), el('p', { class: 'muted', text: 'Open a database on the left and choose a table to see its columns and browse its rows.' }));
+      detail.replaceChildren(el('h2', { text: 'Databases' }), st.tables && !st.tables.length && user() ? el('p', {}, 'There is no table that you may read. Somebody who administers the accounts can give you the right. ', el('a', { href: '#/access/me', text: 'What you may do' })) : el('p', { class: 'muted', text: 'Open a database on the left and choose a table to see its columns and browse its rows.' }));
       return;
     }
     const t = (st.tables || []).find((x) => x.name === name);
@@ -145,7 +147,7 @@ export function mountTables(root, cluster) {
     const head = el('h2', { class: 'table-title' }, el('span', { class: 'muted', text: name.slice(0, dot + 1) }), name.slice(dot + 1));
     if (!st.tables || !t) built = { name: null, tables: null };
     if (!st.tables) { detail.replaceChildren(head, el('p', { class: 'muted', text: 'Reading the table list…' })); return; }
-    if (!t) { detail.replaceChildren(head, el('p', { text: 'No table with this name on the node. It may have been dropped; reload the list.' })); return; }
+    if (!t) { detail.replaceChildren(head, el('p', { text: user() ? 'No table with this name that you may read. It may have been dropped, or your rights changed: reload the list, or see what you may do on the Access page.' : 'No table with this name on the node. It may have been dropped; reload the list.' })); return; }
     const facts = el('dl', { class: 'facts' }, FEATURES.map(([k, label]) => {
       const v = t[k];
       const val = typeof v === 'boolean' ? (v ? 'Yes' : 'No') : num(v);
@@ -155,7 +157,7 @@ export function mountTables(root, cluster) {
     if (built.name !== name || built.tables !== st.tables) {
       const tableChanged = built.name !== name;
       countBox = el('div', { class: 'count-box' });
-      detail.replaceChildren(head, el('div', { class: 'detail-top' }, facts, countBox), browser.root);
+      detail.replaceChildren(head, st.held.includes(name) ? el('p', { class: 'notice', text: 'Row policies hold for you here: you see and count only the rows they let you, and there may be more.' }) : '', el('div', { class: 'detail-top' }, facts, countBox), browser.root);
       built = { name, tables: st.tables };
       if (tableChanged) browser.open(name);
     }

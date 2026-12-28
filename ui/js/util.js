@@ -14,7 +14,7 @@ export function el(tag, props = {}, ...children) {
     else if (k === 'ref') v(e); // (styles are set this way: the page allows none in attributes)
     else e[k] = v;
   }
-  for (const c of children.flat()) {
+  for (const c of children.flat(Infinity)) {
     if (c == null || c === false) continue;
     e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
@@ -79,7 +79,12 @@ export function shortAddr(base) {
  * not answer. A refusal has its word in `code` and says why in `error`.
  * Never rejects.
  */
-export async function getJson(url, timeoutMs, signal) {
+export const getJson = (url, timeoutMs, signal) => request(url, timeoutMs, signal);
+
+/** POST `body` as JSON; the same otherwise. */
+export const sendJson = (url, body, timeoutMs) => request(url, timeoutMs, null, { method: 'POST', body: JSON.stringify(body) });
+
+async function request(url, timeoutMs, signal, more = {}) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort('timeout'), timeoutMs);
   const onOuter = () => ctl.abort('cancelled');
@@ -87,13 +92,13 @@ export async function getJson(url, timeoutMs, signal) {
   try {
     const t0 = performance.now();
     const token = tokenFor(url);
-    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store', redirect: 'error', headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const res = await fetch(url, { signal: ctl.signal, cache: 'no-store', redirect: 'error', ...more, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(more.body ? { 'Content-Type': 'application/json' } : {}) } });
     const text = await res.text();
     try {
       const body = JSON.parse(text);
       if (body && typeof body === 'object') {
         body.wall_ms = Math.round(performance.now() - t0);
-        if ((res.status === 401 || res.status === 403 || res.status === 503) && body.detail) {
+        if (!res.ok && body.detail) {
           body.code = body.error;
           body.error = body.detail;
           if (token && res.status === 401) refused(url, body.code, body.detail);
@@ -104,11 +109,25 @@ export async function getJson(url, timeoutMs, signal) {
     return { ok: false, error: `HTTP ${res.status}: not JSON` };
   } catch (e) {
     const why = ctl.signal.aborted ? (signal && signal.aborted ? 'cancelled' : 'no reply in time') : `cannot connect${/^https:/.test(url) && !url.startsWith(location.origin + '/') ? ' (if it runs, open its address once: this browser may not trust its certificate)' : ''}`;
-    return { ok: false, error: why, unreachable: true };
+    return { ok: false, error: why, unreachable: true, late: ctl.signal.aborted };
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onOuter);
   }
+}
+
+/**
+ * Is anything there? A browser gives the same error for a node that is down,
+ * one that does not let this page read its answers (CORS), and one whose
+ * certificate it does not trust. A request whose answer the page does not ask
+ * to see gets through in the second case only. No login goes with it: here a
+ * browser follows redirects, whatever the page says.
+ */
+export async function reachable(base, timeoutMs) {
+  try {
+    await fetch(base + '/api/health', { mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(timeoutMs) });
+    return true;
+  } catch { return false; }
 }
 
 /**

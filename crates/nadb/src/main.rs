@@ -50,6 +50,7 @@ mod restore;
 mod http;
 mod mysql;
 mod accounts;
+mod console;
 mod hosts;
 mod rowsec;
 mod tokens;

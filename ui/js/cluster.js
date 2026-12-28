@@ -1,10 +1,11 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
-import { SCHEME, getJson, shortAddr } from './util.js';
+import { SCHEME, getJson, reachable, shortAddr } from './util.js';
 import { logOut, stranger } from './login.js';
 
 const POLL_MS = 1000;
 const TIMEOUT_MS = 1500;
+const PROBE_MS = 5000; // how often to look again why a node cannot be read
 const HISTORY = 300;   // samples kept for the write-rate graph (about five minutes)
 const MAX_EVENTS = 300;
 const NODE_HISTORY = 120; // per-node samples for the health sparklines (about two minutes)
@@ -32,6 +33,8 @@ export class Cluster {
       status: null,     // last good /api/status body
       up: null,         // null = not asked yet, true/false afterwards
       error: null,
+      why: null,        // not up: 'down', 'refused' (it is there, but this page may not read it) or 'unsure'
+      probedAt: 0,
       changedAt: null,  // when up/down last flipped
       lastSeen: null,
       samples: [],      // per-node health readings, oldest first (see sample())
@@ -59,7 +62,7 @@ export class Cluster {
 
   async pollOnce() {
     const nodes = this.nodes;
-    const results = await Promise.all(nodes.map((n) => getJson(n.base + '/api/status', TIMEOUT_MS)));
+    const results = await Promise.all(nodes.map((n) => this.ask(n)));
     if (nodes !== this.nodes) return; // node list changed while we waited
     const now = Date.now();
     this.round++;
@@ -68,6 +71,19 @@ export class Cluster {
     if (nodes !== this.nodes) return this.emit(); // the list was changed: asked again next round
     this.derive(now);
     this.emit();
+  }
+
+  /** A node's status; if there is none, why, as far as a page can know. */
+  async ask(n) {
+    const r = await getJson(n.base + '/api/status', TIMEOUT_MS);
+    if (!r.unreachable) { n.why = r.ok ? null : 'down'; n.probedAt = 0; return r; }
+    if (Date.now() - n.probedAt > PROBE_MS) {
+      n.why = await reachable(n.base, TIMEOUT_MS) ? (r.late ? 'down' : 'refused') : n.base.startsWith('https:') && !r.late ? 'unsure' : 'down';
+      n.probedAt = Date.now();
+    }
+    if (n.why === 'refused') r.error = `it answers, but does not let a page from ${location.origin === 'null' ? 'a file' : location.origin} read that`;
+    if (n.why === 'unsure') r.error = 'not reachable, or its certificate is not trusted by this browser';
+    return r;
   }
 
   /**
@@ -118,7 +134,7 @@ export class Cluster {
     } else {
       if (r.code === 'login' && n.status && n.status.open) return logOut('This cluster takes logins now.');
       n.up = false; n.error = r.error || 'error';
-      if (wasUp !== false) this.log(now, 'bad', `${this.name(n)} is down: ${n.error}.`);
+      if (wasUp !== false) this.log(now, n.why === 'down' ? 'bad' : 'warn', `${this.name(n)} ${n.why === 'down' ? 'is down' : 'cannot be read'}: ${n.error}.`);
     }
     if (wasUp !== n.up) n.changedAt = now;
   }
@@ -167,6 +183,13 @@ export class Cluster {
     return best;
   }
 
+  /** The Peacekeeper by what the others say, if it may be a node that this page cannot read: {node, term}. */
+  hiddenKeeper() {
+    if (this.peacekeeper() || !this.nodes.some((n) => n.why === 'refused' || n.why === 'unsure')) return null;
+    const by = this.nodes.filter((n) => n.up && n.status.leader != null).sort((a, b) => b.status.term - a.status.term)[0];
+    return by && !this.nodes.some((n) => n.up && n.status.node === by.status.leader) ? { node: by.status.leader, term: by.status.term } : null;
+  }
+
   derive(now) {
     const up = this.nodes.filter((n) => n.up);
     // Terms.
@@ -179,8 +202,9 @@ export class Cluster {
 
     // Peacekeeper.
     const pkNode = this.peacekeeper();
-    const pk = pkNode ? pkNode.status.node : null;
-    const pkTerm = pkNode ? pkNode.status.term : null;
+    const unread = this.hiddenKeeper();
+    const pk = pkNode ? pkNode.status.node : unread ? unread.node : null;
+    const pkTerm = pkNode ? pkNode.status.term : unread ? unread.term : null;
     if (up.length === 0) {
       // Nothing answers: say nothing about the Peacekeeper beyond the down events.
     } else if (this.pk === undefined) {
@@ -223,13 +247,15 @@ export class Cluster {
     const up = this.nodes.filter((n) => n.up).length;
     const asked = this.nodes.some((n) => n.up !== null);
     const pkNode = this.peacekeeper();
+    const unread = this.hiddenKeeper();
     let state;
     if (!asked) state = 'wait';
     else if (up === 0) state = 'bad';
-    else if (!pkNode) state = 'bad';
+    else if (!pkNode && !unread) state = 'bad';
     else if (up < total || this.nodes.some((n) => n.up && n.status.role === 'recovering')) state = 'warn';
     else state = 'good';
-    return { total, up, pk: pkNode ? pkNode.status : null, state, asked };
+    const why = up ? null : ['refused', 'unsure'].find((w) => this.nodes.some((n) => n.why === w)) || null;
+    return { total, up, why, unread, pk: pkNode ? pkNode.status : null, state, asked };
   }
 
   /** A reachable data node to read tables from: a follower if there is one, so the Peacekeeper is spared. */
@@ -242,6 +268,9 @@ export class Cluster {
     return data.find((n) => n.status.role !== 'peacekeeper') || data[0] || null;
   }
 }
+
+/** What stands in place of the role of a node that shows nothing. */
+export const WHY = { down: 'Down', refused: 'Refused', unsure: 'No answer' };
 
 function formatTook(ms) {
   if (ms < 1000) return `${Math.round(ms)} ms`;

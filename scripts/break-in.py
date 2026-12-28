@@ -6,7 +6,8 @@
 Starts its own three nodes on 127.0.0.1 with a cluster key: wrong, replayed
 and reflected handshakes (without TLS, to see what is said), then with TLS:
 somebody on the path, hundreds of half-open connections on every port under load, forged and
-outdated tokens, accounts without grants, a change of keys without a stop, a
+outdated tokens, accounts without grants, statements sent to the console's
+POST /api/access by all who may not, a change of keys without a stop, a
 killed Peacekeeper. Needs the mysql client and openssl.
 NADB_BIN: the binary; DRILL_PORT: first of the ports it uses (default 18150);
 DRILL_DIR: where (default: a new directory, removed at the end); DRILL_OTHER:
@@ -129,7 +130,7 @@ class Stay(urllib.request.HTTPRedirectHandler):
 def web(path, tok=None, node=0, body=None, headers={}, plain=False, host="127.0.0.1"):
     """(status, JSON, headers); over HTTPS, trusting that node's certificate only, once TLS is on"""
     s = TLS != "off" and not plain
-    h = dict(headers) | ({"Authorization": "Bearer " + tok} if tok else {}) | ({"Content-Type": "application/json"} if body is not None else {})
+    h = ({"Content-Type": "application/json"} if body is not None else {}) | ({"Authorization": "Bearer " + tok} if tok else {}) | headers
     q = urllib.request.Request(f"http{'s' if s else ''}://{host}:{HTTP[node]}{path}", data=None if body is None else json.dumps(body).encode(), headers=h)
     o = urllib.request.build_opener(Stay, *([urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cert(node)))] if s else []))
     try: r = o.open(q, timeout=15)
@@ -480,6 +481,62 @@ for node in (0, 1):
     ok(f"a look at the accounts is not in a client's transaction: that sees what is there at its first SELECT (node {node})", seen == "2", seen)
     r.ask("SET max_execution_time = 1"); r.ask("SELECT 1"); sql("DROP USER passer; DELETE FROM shop.items WHERE id = 201", password="root-pw", node=node); time.sleep(0.2)
     seen = r.ask("SET @x = 1"); ok("... nor within the time its SELECTs may take", seen == "", seen); r.p.stdin.close(); r.p.wait()
+
+step("changing accounts from the console")
+def change(text, tok, password=None, node=0, **more):
+    s, j, _ = web("/api/access", tok, node, {"sql": text} | ({} if password is None else {"password": password}), **more)
+    return s, j.get("error") if isinstance(j, dict) else j, j.get("mysql") if isinstance(j, dict) else None
+def all_accounts(): return sql("SELECT * FROM nadb_system.users ORDER BY user, host; SELECT * FROM nadb_system.grants ORDER BY user, host, db, tbl; SELECT * FROM nadb_system.role_grants ORDER BY user; SELECT * FROM nadb_system.account_options ORDER BY user, name", password="root-pw")[1]
+root, app, reader = login("root", "root-pw"), login("app", "app-pw"), login("reader", "reader-pw", node=1)
+before = all_accounts(); evil = {"Origin": "http://evil.example"}
+ok("nothing without a login, or with a bad one", [change("DROP USER app", t)[0] for t in (None, "x", app[:-2])] == [401] * 3)
+ok("nor with name and password in the header (a browser may send that by itself)", change("DROP USER app", None, headers={"Authorization": "Basic " + __import__("base64").b64encode(b"root:root-pw").decode()})[0] == 401)
+ok("nor from a page elsewhere, with a good login", change("DROP USER app", root, headers=evil)[:2] == (403, "origin"))
+o = http.client.HTTPSConnection("127.0.0.1", HTTP[0], context=ssl.create_default_context(cafile=cert(0))); o.request("OPTIONS", "/api/access", headers=evil | {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization"}); r = o.getresponse()
+ok("which its browser is told before", r.headers["Access-Control-Allow-Origin"] is None)
+ok("nor as a form or as text (what a page may send without asking)", [change("DROP USER app", root, headers={"Content-Type": t})[0] for t in ("application/x-www-form-urlencoded", "text/plain", "multipart/form-data")] == [400] * 3)
+ok("nor with the statement in the address", web("/api/access?sql=DROP%20USER%20app", root)[0] == 200 and web("/api/access?sql=DROP%20USER%20app", root, body={"sql": "DROP USER app"})[0] == 400)
+def method(m): o = http.client.HTTPSConnection("127.0.0.1", HTTP[0], context=ssl.create_default_context(cafile=cert(0))); o.request(m, "/api/access", json.dumps({"sql": "DROP USER app"}), {"Authorization": "Bearer " + root, "Content-Type": "application/json"}); return o.getresponse().status
+ok("nor by another method", [method(m) for m in ("PUT", "DELETE", "PATCH")] == [405] * 3)
+def big():
+    try: return change("DROP USER app" + " " * (1 << 20), root)[0]
+    except OSError: return "cut"  # (answered, and hung up on, before all of it was sent)
+ok("nor with a body of 1 MiB", big() in (400, "cut"))
+ok("nor what is no text", [web("/api/access", root, body=b)[0] for b in ([], {}, {"sql": 1}, {"sql": ["DROP USER app"]}, {"sql": "DROP USER app", "password": 1}, "DROP USER app")] == [400] * 6)
+KIND = ["SELECT 1", "DROP TABLE shop.items", "DROP DATABASE shop", "INSERT INTO nadb_system.users (user) VALUES ('x')", "UPDATE nadb_system.users SET auth_string = ''", "DELETE FROM nadb_system.grants", "SET GLOBAL mandatory_roles = 'x'", "SET ROLE NONE", "SHOW GRANTS FOR app", "SHOW TOKEN MAPPINGS", "CREATE TOKEN MAPPING m ISSUER 'i' AUDIENCE 'a' ALGORITHM HS256 KEY 'k'", "CREATE TABLE shop.x (a INT)", "ALTER TABLE shop.items ADD x INT", "KILL 1", "BEGIN", "", ";",
+        "DROP USER app; DROP TABLE shop.items", "DROP USER app; DROP USER reader", "DROP USER app -- x", "/* x */ DROP USER app", "DROP USER app\nSELECT 1", "GRANT SELECT ON shop.* TO app; SELECT 1"]
+ok(f"{len(KIND)} other statements, or two at once", [k for k in KIND if change(k, root)[:2] != (400, "statement")] == [])
+ok("a password in the statement, two places for it, none, or an empty one", [change(*a)[:2] for a in (("ALTER USER app IDENTIFIED BY 'seen'", root), ("ALTER USER app IDENTIFIED BY 'seen'", root, "seen"), ("CREATE USER x", root), ("ALTER USER app IDENTIFIED BY ?", root), ("ALTER USER app IDENTIFIED BY ?", root, ""), ("CREATE USER ? IDENTIFIED BY ?", root, "p"), ("DROP USER ?", root, "app"), ("ALTER USER app IDENTIFIED BY ?'x'", root, "p"))] == [(400, "statement")] * 8)
+MAY_NOT = ["CREATE USER x IDENTIFIED BY ?", "ALTER USER root IDENTIFIED BY ?", "SET PASSWORD FOR root = ?", "DROP USER root", "ALTER USER root ACCOUNT LOCK", "ALTER USER CURRENT_USER() ACCOUNT UNLOCK", "CREATE ROLE x", "GRANT ALL ON *.* TO reader", "GRANT SELECT ON shop.wages TO reader", "GRANT SELECT ON shop.items TO app", "GRANT root TO reader", "REVOKE SELECT ON shop.items FROM reader", "REVOKE ALL PRIVILEGES, GRANT OPTION FROM root", "SET DEFAULT ROLE NONE TO root", "ALTER TABLE shop.items DISABLE ROW SECURITY", "ALTER TABLE shop.items ENABLE ROW SECURITY", "CREATE POLICY p ON shop.items USING (1 = 1)", "DROP POLICY p ON shop.items", "ALTER USER reader BYPASS ROW SECURITY"]
+for who, t in (("one without grants", app), ("one that may read a table", reader)):
+    got = {k: change(k, t, "x-pw" if "?" in k else None)[:2] for k in MAY_NOT}
+    ok(f"{len(MAY_NOT)} statements by {who}", set(got.values()) == {(409, "refused")}, {k: v for k, v in got.items() if v != (409, "refused")} or "409")
+ok("all of that changed nothing", all_accounts() == before)
+j = web("/api/access", reader)[1]; r = web("/api/access", root)[1]; hashes = re.findall(r"\*[0-9A-F]{40}", before)
+ok("who may not see other accounts is told of himself only", "accounts" not in j and "security" not in j and "tokens" not in j and "root" not in json.dumps(j) and j["me"]["user"] == "reader")
+ok("no password's hash is told to anybody", len(hashes) > 2 and not any(h in json.dumps(x) for h in hashes for x in (j, r)) and any(a["user"] == "app" for a in r["accounts"]))
+odd = "it's \\' OR ''='; DROP USER app; -- ?"
+ok("a password that looks like SQL is a password", change("CREATE USER odd IDENTIFIED BY ?", root, odd)[0] == 200 and isinstance(login("odd", odd), str) and sql("SELECT 1", "odd", odd)[0] and sql("SELECT COUNT(*) FROM nadb_system.users WHERE user = 'app'", password="root-pw")[1] == "1")
+logs = "".join(open(f"{DIR}/{i}.log", errors="replace").read() for i in range(3))
+ok("it is in no log, and what ran is", "OR ''=" not in logs and "CREATE USER odd IDENTIFIED BY ?" in logs)
+ok("the last who can administer cannot be dropped, locked or stripped", [change(k, root)[:2] for k in ("DROP USER root", "DROP USER CURRENT_USER()", "ALTER USER root ACCOUNT LOCK", "REVOKE ALL PRIVILEGES, GRANT OPTION FROM root", "REVOKE CREATE USER ON *.* FROM root", "REVOKE GRANT OPTION ON *.* FROM root", "DROP USER odd, root")] == [(409, "last_administrator")] * 7)
+change("GRANT ALL ON *.* TO odd WITH GRANT OPTION", root); change("ALTER USER odd ACCOUNT LOCK", root)
+ok("nor if the other one is locked", change("DROP USER root", root)[1] == "last_administrator" and login("odd", odd) == (403, "locked"))
+both = []
+for i in range(20):  # (each locks the other, on two nodes at the same moment)
+    sql("ALTER USER odd ACCOUNT UNLOCK; ALTER USER root ACCOUNT UNLOCK", password="root-pw") if i == 0 or both[-1][1] != 200 else sql("ALTER USER odd ACCOUNT UNLOCK; ALTER USER root ACCOUNT UNLOCK", "odd", odd)
+    a, b = login("root", "root-pw"), login("odd", odd, node=1); got = [None, None]
+    def lock(k, t, name): got[k] = change(f"ALTER USER {name} ACCOUNT LOCK", t, node=k)[0]
+    ts = [threading.Thread(target=lock, args=x) for x in ((0, a, "odd"), (1, b, "root"))]; [t.start() for t in ts]; [t.join() for t in ts]
+    both.append(got)
+ok("two that lock each other at the same moment: one of them is left", all(sorted(g)[0] == 200 and sorted(g)[1] in (401, 409) for g in both), both)
+left = ("root", "root-pw") if both[-1][0] == 200 else ("odd", odd)
+sql("ALTER USER root ACCOUNT UNLOCK; ALTER USER odd ACCOUNT UNLOCK", *left); root, t = login("root", "root-pw"), login("odd", odd, node=1)
+ok("a login counts with its rights of now, on both nodes", isinstance(t, str) and change("CREATE ROLE r1", t, node=1)[0] == 200 and change("REVOKE ALL PRIVILEGES, GRANT OPTION FROM odd", root)[0] == 200 and change("CREATE ROLE r2", t, node=1)[1:] == ("refused", 1227) and change("CREATE ROLE r2", t)[1:] == ("refused", 1227))
+ok("and ends with the lock", change("ALTER USER odd ACCOUNT LOCK", root)[0] == 200 and [change("DROP ROLE r1", t, node=n)[:2] for n in (0, 1)] == [(401, "ended")] * 2 and "3118" in sql("SELECT 1", "odd", odd)[1])
+change("DROP USER odd", root); change("CREATE USER odd IDENTIFIED BY ?", root, odd)
+ok("an account made again with the same password is another one", change("SET PASSWORD = ?", t, "x")[:2] == (401, "ended"))
+ok("what was there is there again", [change(k, root)[0] for k in ("DROP USER odd", "DROP ROLE r1")] == [200, 200] and re.sub(r"\S+\t%\tchanged.*\n?", "", all_accounts()).strip() == re.sub(r"\S+\t%\tchanged.*\n?", "", before).strip())
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):

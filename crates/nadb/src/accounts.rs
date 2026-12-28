@@ -5,6 +5,7 @@
 //! just taken away.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use nadb_sql::access::{global, Denied};
 use nadb_sql::acl::{self, quoted, role_list, Access, Acl, ColumnGrant, Who, PRIVS, SYSTEM_DB};
@@ -102,7 +103,7 @@ pub struct Plan<'a> {
     /// The columns of the table a GRANT names; None: there is no such table.
     pub columns: Option<Vec<String>>,
     /// The table a statement about row security names, as it is.
-    pub table: Option<std::sync::Arc<nadb_sql::catalog::TableDef>>,
+    pub table: Option<Arc<nadb_sql::catalog::TableDef>>,
 }
 
 impl Plan<'_> {
@@ -159,7 +160,7 @@ impl Plan<'_> {
             out.extend(self.acl.accounts.iter().filter(|(_, a)| a.exists).map(|(w, _)| Plan::put_grant(w, "*", "*", &all)));
         }
         match st {
-            UserStmt::Create { user, host, password, if_not_exists } => {
+            UserStmt::Create { user, host, password, lock, if_not_exists } => {
                 self.admin("CREATE USER")?;
                 let w = (user.clone(), host.clone());
                 if self.exists(&w) {
@@ -171,19 +172,30 @@ impl Plan<'_> {
                 // the right to grant it.
                 let first = !self.acl.accounts.iter().any(|(w, a)| a.exists && !self.acl.is_role(w));
                 out.push(new_user(&w, &native_hash(password))?);
+                if *lock {
+                    out.push(option(&w, acl::LOCK, "1"));
+                }
                 if first {
                     out.push(Plan::put_grant(&w, "*", "*", &PRIVS.iter().map(|p| p.to_string()).collect::<Vec<_>>()));
                 }
             }
-            UserStmt::Alter { user, host, password, if_exists } => {
+            UserStmt::Alter { user, host, password, lock, if_exists } => {
                 let w = (user.clone(), host.clone());
-                if w != self.me.who {
+                if w != self.me.who || lock.is_some() {
                     self.admin("CREATE USER")?;
                 }
                 if !self.exists(&w) {
                     return if *if_exists { Ok(out) } else { Err(failed("ALTER USER", &[&w])) };
                 }
-                out.push(self.set_password(&w, password)?);
+                if let Some(password) = password {
+                    out.push(self.set_password(&w, password)?);
+                }
+                match lock {
+                    Some(_) if self.acl.is_role(&w) => return no(1235, format!("nadb does not lock or unlock {} yet: it is a role, which cannot log in", at(&w))),
+                    Some(true) => out.push(option(&w, acl::LOCK, "1")),
+                    Some(false) => out.push(format!("DELETE FROM {} WHERE {} AND name = {}", acl::OPTIONS, of(&w), lit(acl::LOCK))),
+                    None => {}
+                }
             }
             UserStmt::SetPassword { user, password } => {
                 let w = user.clone().unwrap_or_else(|| self.me.who.clone());
@@ -316,6 +328,24 @@ impl Plan<'_> {
             UserStmt::SetRole(_) | UserStmt::ShowGrants(..) => {}
         }
         Ok(out)
+    }
+
+    /// When the accounts `st` changes were changed last: now.
+    fn marks(&self, st: &UserStmt) -> Vec<String> {
+        let me = &self.me.who;
+        let one = |u: &str, h: &str| vec![(u.to_string(), h.to_string())];
+        let of: Vec<Who> = match st {
+            UserStmt::Create { user, host, .. } | UserStmt::Alter { user, host, .. } => one(user, host),
+            UserStmt::SetPassword { user, .. } => vec![user.clone().unwrap_or_else(|| me.clone())],
+            UserStmt::CreateRole { roles, .. } => roles.clone(),
+            UserStmt::Grant { users, .. } | UserStmt::Revoke { users, .. } | UserStmt::GrantRoles { users, .. } | UserStmt::RevokeRoles { users, .. } | UserStmt::SetDefaultRole { users, .. } => users.clone(),
+            UserStmt::Row(r) => match &**r {
+                crate::rowsec::RowStmt::Option { who, .. } => vec![who.clone()],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        of.iter().map(|w| format!("INSERT INTO account_options (user, host, name, value) VALUES ({}, {}, {}, CURRENT_TIMESTAMP) ON DUPLICATE KEY UPDATE value = VALUES(value)", lit(&w.0), lit(&w.1), lit(acl::CHANGED))).collect()
     }
 
     fn level(&self, db: &Option<String>) -> R<String> {
@@ -503,6 +533,178 @@ impl Plan<'_> {
     }
 }
 
+/// The statements that change accounts: the reads they rest on and
+/// their writes are one transaction, made again if another change came
+/// between them. `who`: what the one who asks may do by these accounts, or
+/// that he is none of them any more. `db`: his database. `careful`: not if
+/// nobody could then administer as much as somebody can now.
+pub fn change(sql: &mut crate::SqlConn, conn: u32, db: &str, st: &UserStmt, who: &dyn Fn(&Acl) -> Result<Arc<Access>, (u16, String)>, careful: bool) -> Result<(), (u16, String)> {
+    let run = |c: &mut crate::SqlConn, sql: &str| -> Result<J, (String, String)> {
+        let ans = c.run(SYSTEM_DB, sql);
+        let j = parse_json(&ans).ok_or_else(|| ("unreadable".to_string(), "unreadable answer".to_string()))?;
+        if j.get("ok") == Some(&J::Bool(true)) {
+            return Ok(j);
+        }
+        let t = |k: &str| j.get(k).and_then(|d| d.str()).unwrap_or("").to_string();
+        Err((t("error"), if t("detail").is_empty() { t("error") } else { t("detail") }))
+    };
+    // The tables first. (Until there is one for grants, every account
+    // may do everything; that is written out below.)
+    let mut missing = Vec::new();
+    let before = read(sql, &mut missing).map_err(|e| (1105, e))?;
+    let was = who(&before)?;
+    let row = if let UserStmt::Row(r) = st { Some(&**r) } else { None };
+    // (Making accounts and changing row security are apart: neither
+    // makes the tables of the other.)
+    missing.retain(|t| crate::rowsec::TABLES.iter().any(|x| x.0 == *t) == row.is_some());
+    let before_grants = !before.limited && row.is_none();
+    let new = matches!(st, UserStmt::Create { .. } | UserStmt::Alter { lock: Some(_), .. } | UserStmt::CreateRole { .. } | UserStmt::Grant { .. } | UserStmt::Revoke { .. } | UserStmt::GrantRoles { .. } | UserStmt::SetDefaultRole { .. } | UserStmt::SetGlobal { .. } | UserStmt::Row(_));
+    let marks = !missing.contains(&acl::OPTIONS) || new;
+    if new && !missing.is_empty() {
+        if row.is_some() {
+            if !was.allows("CREATE USER", "*", None) {
+                return Err((1227, nadb_sql::access::global("CREATE USER").text));
+            }
+            if !before.limited {
+                return crate::rowsec::writes(row.unwrap(), &before, db, None).map(drop).map_err(|d| (d.code, d.text));
+            }
+        } else if !before_grants && !was.allows("CREATE USER", "*", None) && !was.allows("GRANT OPTION", "*", None) {
+            // (Refused below as far as it is: nothing is made for it.)
+            let plan = Plan { acl: &before, me: &was, db: db, before_grants, columns: None, table: None };
+            plan.writes(st).map_err(|d| (d.code, d.text))?;
+        }
+        // (Before there is a table that says those rows are of now.)
+        if missing.contains(&acl::COLUMN_GRANTS) {
+            for stmt in brought_up(&before) {
+                run(sql, &stmt).map_err(|e| (1105, e.1))?;
+            }
+        }
+        for (_, create) in TABLES.iter().chain(&crate::rowsec::TABLES).filter(|t| missing.contains(&t.0)) {
+            run(sql, create).map_err(|e| (1105, e.1))?;
+        }
+    }
+    let session_db = db;
+    let columns = match st {
+        UserStmt::Grant { db, tbl, .. } if tbl != "*" => {
+            let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+            let db = db.clone().unwrap_or_else(|| session_db.to_string());
+            match run(sql, &format!("SHOW COLUMNS FROM {}.{}", q(&db), q(tbl))) {
+                Ok(j) => match j.get("rows") {
+                    Some(J::Arr(rows)) => Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { c.first()?.str().map(String::from) } else { None }).collect()),
+                    _ => Some(Vec::new()),
+                },
+                Err((_, d)) if d.contains("does not exist") => None,
+                Err((_, d)) => return Err((1105, d)),
+            }
+        }
+        _ => None,
+    };
+    let table = match row.and_then(|r| r.table()) {
+        Some((d, t)) if d.is_some() || !db.is_empty() => table_def(sql, d.as_deref().unwrap_or(db), t)?,
+        _ => None,
+    };
+    let mut last = String::new();
+    // SERIALIZABLE: whether this may be done depends on rows that another change
+    // may be writing (two administrators that lock each other would leave none).
+    // One at a time on this node, so that only the other node's are in the way.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..20 {
+        (sql.tx, sql.begin, sql.begun) = (Some(crate::mysql::new_tx_id(conn)), Some(nadb_sql::session::Isolation::Serializable.name()), false);
+        let res = (|| {
+            let acl = read(sql, &mut Vec::new()).map_err(|e| ("retry".to_string(), e))?;
+            let me = match who(&acl) {
+                Err(no) => return Ok(Err(no)),
+                Ok(_) if before_grants => was.clone(),
+                Ok(a) => a,
+            };
+            let plan = Plan { acl: &acl, me: &me, db: db, before_grants, columns: columns.clone(), table: table.clone() };
+            let mut writes = match plan.writes(st) {
+                Ok(w) => w,
+                Err(d) => return Ok(Err((d.code, d.text))),
+            };
+            if marks && !writes.is_empty() {
+                writes.extend(plan.marks(st));
+            }
+            for w in &writes {
+                match run(sql, w) {
+                    // (DROP USER clears all, there or not.)
+                    Err((_, d)) if d.contains("does not exist") && w.starts_with("DELETE") => {}
+                    r => drop(r?),
+                }
+            }
+            if careful {
+                let then = read(sql, &mut Vec::new()).map_err(|e| ("retry".to_string(), e))?;
+                if administered(&then) < administered(&acl) {
+                    return Ok(Err((LAST, "nobody could administer the accounts of this cluster after this: give another account that can log in all rights (GRANT ALL ON *.* ... WITH GRANT OPTION) first".into())));
+                }
+            }
+            run(sql, "COMMIT").map(|_| Ok(()))
+        })();
+        let sent = matches!(res, Ok(Ok(())));
+        if !sent {
+            let _ = run(sql, "ROLLBACK");
+        }
+        (sql.tx, sql.begin) = (None, None);
+        match res {
+            Ok(r) => {
+                // (Another node may be the Peacekeeper: this one learns
+                // of it here, before its client does.)
+                changed();
+                return r;
+            }
+            Err((kind, d)) if matches!(kind.as_str(), "conflict" | "transaction_lost" | "retry" | "busy") => last = d,
+            Err((_, d)) if crate::auth::no_id(&d) && last != d => {
+                // A users table from before `id`: it gets it first. (The
+                // answer does not matter: another node may have been first.)
+                let _ = run(sql, crate::auth::ADD_ID);
+                last = d;
+            }
+            Err((_, d)) => return Err((1105, d)),
+        }
+        // (Not in step with the other node.)
+        std::thread::sleep(std::time::Duration::from_millis(5 + crate::mysql::new_tx_id(conn) % (10 * (i + 1))));
+    }
+    Err((1205, last))
+}
+
+/// `change` was told to be careful (no number of MySQL's).
+pub const LAST: u16 = 1;
+
+/// How much somebody who can log in can do to accounts: 2 everything, 1 make
+/// them and give what he has himself, 0 less.
+fn administered(acl: &Acl) -> u8 {
+    let who = acl.accounts.iter().filter(|(w, a)| a.exists && !a.locked() && !acl.is_role(w) && !crate::hosts::never(&w.1));
+    who.map(|(w, _)| {
+        let may = acl.with(w, acl.granted(w));
+        let has = |p: &str| may.allows(p, "*", None);
+        if PRIVS.iter().all(|p| has(p)) { 2 } else { u8::from(has("CREATE USER") && has("GRANT OPTION")) }
+    }).max().unwrap_or(0)
+}
+
+/// A table as it is now; None: there is none of that name.
+fn table_def(sql: &mut crate::SqlConn, db: &str, name: &str) -> Result<Option<Arc<nadb_sql::catalog::TableDef>>, (u16, String)> {
+    let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+    let ans = sql.run(SYSTEM_DB, &format!("SHOW CREATE TABLE {}.{}", q(db), q(name)));
+    let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
+    if j.get("ok") != Some(&J::Bool(true)) {
+        let d = j.get("detail").and_then(|d| d.str()).unwrap_or("failed").to_string();
+        return if d.contains("does not exist") { Ok(None) } else { Err((1105, d)) };
+    }
+    let text = match j.get("rows") {
+        Some(J::Arr(r)) => match r.first() {
+            Some(J::Arr(c)) => c.get(1).and_then(|t| t.str()).unwrap_or("").to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    let read = nadb_sql::parse_script(&text).ok().and_then(|mut l| l.pop()).map(|p| p.stmt);
+    match read {
+        Some(nadb_sql::ast::Stmt::CreateTable(ct)) => nadb_sql::catalog::TableDef::new(&ct, 0, &format!("{}.{}", db, name)).map(|t| Some(Arc::new(t))).map_err(|e| (1105, e)),
+        _ => Err((1347, format!("'{}.{}' is not BASE TABLE", db, name))),
+    }
+}
+
 fn of(w: &Who) -> String {
     format!("user = {} AND host = {}", lit(&w.0), lit(&w.1))
 }
@@ -579,6 +781,10 @@ mod tests {
             ("ann", "ALTER USER root IDENTIFIED BY 'p'", 1227),
             ("ann", "ALTER USER ann IDENTIFIED BY 'p'", 0),
             ("ann", "SET PASSWORD FOR bob = 'p'", 1227),
+            ("ann", "ALTER USER ann ACCOUNT UNLOCK", 1227),
+            ("ann", "ALTER USER ann IDENTIFIED BY 'p' ACCOUNT UNLOCK", 1227),
+            ("root", "ALTER USER ann ACCOUNT LOCK", 0),
+            ("root", "ALTER USER nobody ACCOUNT LOCK", 1396),
             ("ann", "GRANT SELECT ON app.* TO bob", 0),
             ("ann", "GRANT SELECT (a) ON t TO bob", 0),
             ("ann", "GRANT INSERT ON app.* TO bob", 1044),
@@ -645,6 +851,33 @@ mod tests {
             assert_eq!(of_policies(sql), ["DELETE FROM row_policies WHERE db = 'app' AND tbl = 't' AND name = 'gone'"]);
         }
         assert_eq!(plan("root", "DROP ROLE r3"), Err(3628), "the role of a token mapping");
+    }
+
+    #[test]
+    fn locks_and_who_still_administers() {
+        assert_eq!(plan("root", "ALTER USER ann ACCOUNT UNLOCK").unwrap(), ["DELETE FROM account_options WHERE user = 'ann' AND host = '%' AND name = 'locked'"]);
+        assert_eq!(plan("root", "CREATE USER x IDENTIFIED BY 'p' ACCOUNT LOCK").unwrap().len(), 2);
+        let all = PRIVS.join(",");
+        // The accounts, each with its rights on everything, an option and a role.
+        let of = |rows: &[(&str, &str, &str, &str, &str)]| {
+            let acl = Acl::build(&mut |t, _| {
+                let r = |v: Vec<Vec<&str>>| Ok(Some(v.into_iter().map(|r| r.into_iter().map(String::from).collect()).collect()));
+                match t {
+                    acl::USERS => r(rows.iter().map(|x| vec![x.0, x.1, "", "", ""]).collect()),
+                    acl::GRANTS => r(rows.iter().map(|x| vec![x.0, x.1, "*", "*", x.2]).collect()),
+                    acl::OPTIONS => r(rows.iter().filter(|x| !x.3.is_empty()).map(|x| vec![x.0, x.1, x.3, "1"]).collect()),
+                    acl::ROLE_GRANTS => r(rows.iter().filter(|x| !x.4.is_empty()).map(|x| vec![x.0, x.1, x.4, "%", "0"]).collect()),
+                    _ => Ok(None),
+                }
+            });
+            administered(&acl.unwrap())
+        };
+        assert_eq!(of(&[("a", "%", &all, "", "")]), 2);
+        assert_eq!(of(&[("a", "%", &all, acl::LOCK, ""), ("b", "%", "SELECT", "", "")]), 0);
+        assert_eq!(of(&[("a", "%", &all, acl::IS_ROLE, "")]), 0, "a role logs in nowhere");
+        assert_eq!(of(&[("a", "%", &all, acl::IS_ROLE, ""), ("b", "%", "", "", "a")]), 2, "but gives it");
+        assert_eq!(of(&[("a", "app.example.org", &all, "", "")]), 0, "no address fits");
+        assert_eq!(of(&[("a", "localhost", "CREATE USER,GRANT OPTION", "", "")]), 1);
     }
 
     #[test]

@@ -149,8 +149,9 @@ pub fn salt() -> [u8; 20] {
 /// An account statement, parsed by hand (they are outside nadb's SQL).
 #[derive(Debug, PartialEq)]
 pub enum UserStmt {
-    Create { user: String, host: String, password: String, if_not_exists: bool },
-    Alter { user: String, host: String, password: String, if_exists: bool },
+    Create { user: String, host: String, password: String, lock: bool, if_not_exists: bool },
+    /// IDENTIFIED BY and ACCOUNT LOCK | UNLOCK, one or both.
+    Alter { user: String, host: String, password: Option<String>, lock: Option<bool>, if_exists: bool },
     Drop { users: Vec<(String, String)>, if_exists: bool },
     /// SET PASSWORD [FOR user] = 'pw'; None = the connected user.
     SetPassword { user: Option<(String, String)>, password: String },
@@ -340,6 +341,20 @@ fn plugin_ok(p: &mut Scan) -> Result<(), String> {
     Ok(())
 }
 
+/// ACCOUNT LOCK | UNLOCK; of several the last (as MySQL).
+fn locks(p: &mut Scan) -> Option<bool> {
+    let mut on = None;
+    loop {
+        let at = p.i;
+        let said = p.kw("ACCOUNT").then(|| if p.kw("LOCK") { Some(true) } else { p.kw("UNLOCK").then_some(false) }).flatten();
+        if said.is_none() {
+            p.i = at;
+            return on;
+        }
+        on = said;
+    }
+}
+
 /// None when `sql` is not an account statement; Some(Err) when it is one
 /// nadb does not run (or cannot read).
 pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
@@ -376,10 +391,11 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
         } else {
             String::new()
         };
+        let lock = locks(&mut p) == Some(true);
         if !p.end() {
             return unsupported("CREATE USER options (several accounts, REQUIRE, WITH, PASSWORD EXPIRE...)");
         }
-        return Some(Ok(UserStmt::Create { user, host, password, if_not_exists }));
+        return Some(Ok(UserStmt::Create { user, host, password, lock, if_not_exists }));
     }
     if p.kw("ALTER") {
         if !p.kw("USER") {
@@ -393,8 +409,11 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
                 None => bad("DEFAULT ROLE takes NONE, ALL or names"),
             };
         }
+        if let Some(on) = locks(&mut p) {
+            return if p.end() { Some(Ok(UserStmt::Alter { user, host, password: None, lock: Some(on), if_exists })) } else { unsupported("ALTER USER options") };
+        }
         if !p.kw("IDENTIFIED") {
-            return unsupported("ALTER USER other than IDENTIFIED BY");
+            return unsupported("ALTER USER other than IDENTIFIED BY and ACCOUNT LOCK");
         }
         // Review of 431126e: the plugin name was read and ignored here.
         if let Err(e) = plugin_ok(&mut p) {
@@ -404,10 +423,11 @@ pub fn parse(sql: &str) -> Option<Result<UserStmt, String>> {
             return unsupported("ALTER USER other than IDENTIFIED BY");
         }
         let Some(password) = p.text() else { return Some(Err("You have an error in your SQL syntax: ALTER USER takes the password in quotes".into())) };
+        let lock = locks(&mut p);
         if !p.end() {
             return unsupported("ALTER USER options");
         }
-        return Some(Ok(UserStmt::Alter { user, host, password, if_exists }));
+        return Some(Ok(UserStmt::Alter { user, host, password: Some(password), lock, if_exists }));
     }
     if p.kw("DROP") {
         if p.kw("ROLE") {
@@ -755,19 +775,25 @@ mod tests {
 
     #[test]
     fn account_statements() {
-        assert_eq!(parse("CREATE USER 'app'@'%' IDENTIFIED BY 'it''s'"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "it's".into(), if_not_exists: false })));
-        assert_eq!(parse("create user if not exists app identified with mysql_native_password by \"p\\\"w\";"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "p\"w".into(), if_not_exists: true })));
-        assert_eq!(parse("ALTER USER `app`@`10.%` IDENTIFIED BY 'n'"), Some(Ok(UserStmt::Alter { user: "app".into(), host: "10.%".into(), password: "n".into(), if_exists: false })));
+        assert_eq!(parse("CREATE USER 'app'@'%' IDENTIFIED BY 'it''s'"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "it's".into(), lock: false, if_not_exists: false })));
+        assert_eq!(parse("create user if not exists app identified with mysql_native_password by \"p\\\"w\";"), Some(Ok(UserStmt::Create { user: "app".into(), host: "%".into(), password: "p\"w".into(), lock: false, if_not_exists: true })));
+        assert_eq!(parse("ALTER USER `app`@`10.%` IDENTIFIED BY 'n'"), Some(Ok(UserStmt::Alter { user: "app".into(), host: "10.%".into(), password: Some("n".into()), lock: None, if_exists: false })));
         // (A host has no case; CURRENT_USER is who asks, also in a policy.)
-        assert_eq!(parse("CREATE USER a@' LocalHost '").unwrap().unwrap(), UserStmt::Create { user: "a".into(), host: "localhost".into(), password: String::new(), if_not_exists: false });
+        assert_eq!(parse("CREATE USER a@' LocalHost '").unwrap().unwrap(), UserStmt::Create { user: "a".into(), host: "localhost".into(), password: String::new(), lock: false, if_not_exists: false });
         let me = ("ann".to_string(), "192.0.2.%".to_string());
         for sql in ["ALTER USER CURRENT_USER() IDENTIFIED BY 'x'", "ALTER USER current_user IDENTIFIED BY 'x'", "ALTER USER USER() IDENTIFIED BY 'x'"] {
-            assert_eq!(parse(sql).unwrap().unwrap().for_me(&me), UserStmt::Alter { user: me.0.clone(), host: me.1.clone(), password: "x".into(), if_exists: false }, "{}", sql);
+            assert_eq!(parse(sql).unwrap().unwrap().for_me(&me), UserStmt::Alter { user: me.0.clone(), host: me.1.clone(), password: Some("x".into()), lock: None, if_exists: false }, "{}", sql);
         }
         assert_eq!(parse("SET PASSWORD FOR CURRENT_USER() = 'x'").unwrap().unwrap().for_me(&me), UserStmt::SetPassword { user: Some(me.clone()), password: "x".into() });
         assert_eq!(parse("DROP USER `current_user`, user").unwrap().unwrap().for_me(&me), UserStmt::Drop { users: vec![("current_user".into(), "%".into()), ("user".into(), "%".into())], if_exists: false });
         assert!(format!("{:?}", parse("CREATE POLICY p ON t TO CURRENT_USER USING (a = 1)").unwrap().unwrap().for_me(&me)).contains("192.0.2.%"));
         assert_eq!(parse("DROP USER IF EXISTS a, 'b'@'h'"), Some(Ok(UserStmt::Drop { users: vec![("a".into(), "%".into()), ("b".into(), "h".into())], if_exists: true })));
+        let lock = |sql: &str| match parse(sql) { Some(Ok(UserStmt::Alter { password, lock, .. })) => (password, lock), x => panic!("{}: {:?}", sql, x) };
+        assert_eq!(lock("ALTER USER a ACCOUNT LOCK"), (None, Some(true)));
+        assert_eq!(lock("alter user if exists a account lock account unlock;"), (None, Some(false)));
+        assert_eq!(lock("ALTER USER a IDENTIFIED BY 'x' ACCOUNT UNLOCK"), (Some("x".into()), Some(false)));
+        assert!(matches!(parse("CREATE USER a IDENTIFIED BY 'x' ACCOUNT LOCK"), Some(Ok(UserStmt::Create { lock: true, .. }))));
+        assert!(matches!(parse("ALTER USER a ACCOUNT LOCKED"), Some(Err(_))) && matches!(parse("ALTER USER a ACCOUNT LOCK x"), Some(Err(_))));
         assert_eq!(parse("SET PASSWORD = 'z'"), Some(Ok(UserStmt::SetPassword { user: None, password: "z".into() })));
         assert!(matches!(parse("CREATE USER a IDENTIFIED BY 'x' PASSWORD EXPIRE"), Some(Err(_))));
         // A password stands in quotes, and an error does not repeat it.

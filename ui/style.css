@@ -319,6 +319,68 @@ td pre.full {
   max-height: 24rem; overflow: auto; background: var(--paper); padding: .4rem .5rem; border-radius: var(--r-sm);
 }
 
+/* Access screen ----------------------------------------------------------- */
+
+#screen-access { max-width: 1200px; }
+.who a { color: inherit; }
+.subtabs { display: flex; flex-wrap: wrap; gap: .25rem 1.1rem; margin-bottom: .8rem; }
+.subtabs a { color: var(--muted); text-decoration: none; padding: .2rem 0; border-bottom: 2px solid transparent; }
+.subtabs a:hover { color: var(--ink); }
+.subtabs a[aria-current="page"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--keeper); }
+.block { display: block; }
+.news { color: var(--good); font-weight: 600; }
+.news[hidden], .notice[hidden] { display: none; }
+.panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; margin-bottom: .5rem; }
+.panel-head h2, .panel-head h3 { margin: 0 auto 0 0; }
+.details h3 { margin-top: .6rem; }
+.details h4 { font-size: .93rem; font-weight: 600; color: var(--muted); margin: .6rem 0 .2rem; }
+.through { border-left: 2px solid var(--rule); padding-left: .8rem; }
+.plain { margin: .3rem 0; padding-left: 1.2rem; }
+.rights { list-style: none; margin: 0; padding: 0; }
+.rights li { display: flex; align-items: baseline; gap: .4rem .6rem; padding: .35rem 0; border-top: 1px solid var(--rule); }
+.rights li:first-child { border-top: 0; }
+.rights li > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rights button { white-space: nowrap; font-size: .87rem; padding: .12rem .5rem; }
+code { font-family: var(--mono); font-size: .82em; }
+.accounts tr.is-open > * { background: var(--paper); }
+.accounts tr.detail-row > td { background: var(--paper); border-top: 0; padding: 0 .9rem .9rem; }
+.stack th[scope="row"] { font-weight: 600; }
+.stack td { overflow-wrap: anywhere; }
+tr.unsafe > * { background: var(--down-wash); }
+tr.unsafe > th:first-child { box-shadow: inset 4px 0 0 var(--down); }
+.policy-table { border-top: 1px solid var(--rule); padding: .7rem 0 .4rem; }
+.denied { border-left: 3px solid var(--rule-strong); padding: .2rem 0 .2rem .9rem; }
+.denied { margin-bottom: .8rem; }
+.denied p:last-child { margin: 0; }
+button.link { border: 0; background: none; padding: 0; color: var(--keeper); text-align: left; overflow-wrap: anywhere; }
+button.link::before { content: '\25B8'; color: var(--muted); font-weight: 400; margin-right: .4em; }
+button.link[aria-expanded="true"]::before { content: '\25BE'; }
+button.primary { background: var(--keeper); border-color: var(--keeper); color: var(--surface); }
+button.danger { background: var(--down); border-color: var(--down); color: var(--surface); }
+button.danger.quiet { background: var(--surface); color: var(--down); }
+.buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-top: .8rem; }
+.buttons.left { justify-content: flex-start; }
+
+dialog.ask {
+  width: min(38rem, calc(100vw - 1.5rem)); max-height: calc(100dvh - 2rem); overflow-y: auto; overscroll-behavior: contain;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--rule-strong); border-radius: var(--r-md); padding: 1rem 1.2rem 1.1rem;
+}
+dialog.ask::backdrop { background: rgb(10 16 24 / .5); overflow: hidden; overscroll-behavior: contain; }
+.ask h1 { font-size: 1.15rem; font-weight: 600; margin: 0 0 .6rem; overflow-wrap: anywhere; }
+.ask h2 { font-size: .87rem; color: var(--muted); margin: 1rem 0 .3rem; }
+.ask .field { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: .15rem .8rem; align-items: center; margin: .5rem 0; }
+.ask .field[hidden], .checks label[hidden], .checks[hidden] { display: none; }
+.ask .field .help { grid-column: 2; }
+.ask .field.check { grid-template-columns: auto minmax(0, 1fr); gap: .15rem .5rem; justify-content: start; }
+.ask textarea { font-size: .87rem; resize: vertical; color: inherit; background: var(--surface); border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: .35rem .6rem; }
+.checks { border: 1px solid var(--rule); border-radius: var(--r-sm); margin: .7rem 0; padding: .4rem .8rem .6rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .2rem .8rem; }
+.checks legend { padding: 0 .3rem; color: var(--muted); }
+.checks label { display: flex; gap: .5rem; align-items: baseline; }
+.sql { font-family: var(--mono); font-size: .84rem; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--r-sm); padding: .55rem .7rem; margin: 0 0 .5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.lost { background: var(--down-wash); border: 1px solid var(--down); border-radius: var(--r-sm); padding: .5rem .8rem; }
+.lost p { margin: 0 0 .2rem; color: var(--down); }
+.lost ul { margin: 0; padding-left: 1.1rem; max-height: 12rem; overflow-y: auto; }
+
 /* Narrow screens ---------------------------------------------------------- */
 
 @media (max-width: 1100px) {
@@ -330,6 +392,21 @@ td pre.full {
   .tables-layout { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: static; max-height: 22rem; }
   main { padding: .75rem; }
+  /* A row is a block, each cell with its heading before it. */
+  .stack thead { display: none; }
+  .stack, .stack tbody, .stack tr, .stack th, .stack td { display: block; width: 100%; }
+  .stack tbody tr + tr > * { border-top: 0; }
+  .stack tbody tr:not(.detail-row) { border-top: 1px solid var(--rule); padding: .45rem 0; }
+  .accounts tr.is-open { background: var(--paper); }
+  .stack td, .stack th { padding: .12rem .3rem; }
+  .stack td[data-label] { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .5rem; }
+  .stack td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: .87rem; }
+  .stack td > .state { justify-self: start; }
+  .accounts tr.detail-row > td { padding: .1rem .5rem .6rem; }
+  .ask .field { grid-template-columns: minmax(0, 1fr); }
+  .ask .field .help { grid-column: 1; }
+  .ask .field.check .help { grid-column: 1 / -1; }
+  .rights li { flex-wrap: wrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -169,11 +169,13 @@ holder may still be at work outside the database for that moment.
 
 `crates/nadb/src/auth.rs`. `CREATE USER [IF NOT EXISTS] 'u'[@'h'] IDENTIFIED
 [WITH mysql_native_password] BY 'pw'`, `ALTER USER ... IDENTIFIED BY`,
+`ACCOUNT LOCK | UNLOCK` at the end of either (3118 at a login),
 `DROP USER [IF EXISTS] a, b`, `SET PASSWORD [FOR u] = 'pw'`, and
 `CURRENT_USER()`. Accounts are rows of `nadb_system.users`, replicated like
 any table; the password is stored as MySQL stores it for
 mysql_native_password (`*` + hex SHA1(SHA1(pw))), hashed on the protocol
-thread, so the password never reaches the log.
+thread, so the password never reaches the log. `IF EXISTS` for an account
+that is not there gives no note (MySQL: 3162).
 
 Which account a name stands for depends on where the client is (doc 06
 section 2.1).

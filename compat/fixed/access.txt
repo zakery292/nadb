@@ -901,3 +901,25 @@ root> CREATE USER w_h@'Some.Example.ORG' IDENTIFIED BY 'p'
 root> CREATE USER w_h@'some.example.org' IDENTIFIED BY 'p'
 root> SHOW GRANTS FOR w_h@'some.example.org'
 h3+ w_h p
+# A locked account
+root> CREATE USER w_l IDENTIFIED BY 'Pw_1x' ACCOUNT LOCK
+h1+ w_l Pw_1x
+h1+ w_l other
+root> ALTER USER w_l ACCOUNT UNLOCK
+h1+ w_l Pw_1x
+h1> SELECT CURRENT_USER()
+h1> ALTER USER CURRENT_USER() ACCOUNT LOCK
+h1> ALTER USER w_l ACCOUNT UNLOCK
+root> ALTER USER w_l ACCOUNT LOCK
+h1> SELECT CURRENT_USER()
+h2+ w_l Pw_1x
+h2+ w_l other
+root> ALTER USER w_l IDENTIFIED BY 'Pw_2x'
+h2+ w_l Pw_2x
+root> ALTER USER w_l IDENTIFIED BY 'Pw_3x' ACCOUNT UNLOCK
+h2+ w_l Pw_3x
+root> ALTER USER w_l ACCOUNT LOCK ACCOUNT UNLOCK
+h2+ w_l Pw_3x
+root> ALTER USER w_nosuch ACCOUNT LOCK
+root> ALTER USER IF EXISTS w_nosuch ACCOUNT LOCK
+root> DROP USER w_l

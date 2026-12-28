@@ -99,12 +99,49 @@ async function browser() {
   ok('no token', got.length > 0 && stolen().length === 0, `${got.length} requests, ${stolen().length} with it`);
   ok('still the nodes and nobody else', [...sent].sort().join() === [me, other].sort().join(), [...sent].join(' '));
 
+  step('changing accounts on the Access page');
+  got.length = 0; sent.clear();
+  const posts = [];
+  b.on['Network.requestWillBeSent'] = ({ request: r }) => { if (r.method === 'POST') posts.push(r); };
+  const click = async (t, ms = 500) => { const y = await b.ev(`(()=>{const x=[...(document.querySelector('dialog')||document).querySelectorAll('button')].filter((x)=>x.textContent.startsWith(${JSON.stringify(t)})&&x.offsetParent).pop();if(!x)return false;x.click();return true})()`); await sleep(ms); return y; };
+  const fill = (label, v) => b.ev(`(()=>{const l=[...document.querySelectorAll('dialog label')].find((x)=>x.textContent.startsWith(${JSON.stringify(label)}));const i=document.getElementById(l.htmlFor);i.value=${JSON.stringify(v)};i.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+  const shown = () => b.ev("document.querySelector('dialog pre.sql')?.textContent");
+  await b.go(`${link}#/access/accounts`, 5000);
+  await click('New account'); await fill('Name', "o'dd"); await fill('Password', 'a secret of its own');
+  const said = await shown();
+  ok('the statement is shown, without the password', said === "CREATE USER 'o''dd'@'%' IDENTIFIED BY ?;" && !(await b.text()).includes('a secret of its own'), said);
+  await click('Create the account', 2500);
+  ok('and is what runs, on a node', posts.length === 1 && posts[0].url.endsWith('/api/access') && [me, other].includes(new URL(posts[0].url).host) && `${JSON.parse(posts[0].postData).sql};` === said, posts.map((p) => p.url).join(' '));
+  ok('it is there', (await b.text()).includes("o'dd") && sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
+  await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent===\"o'dd\").click()"); await click('Drop');
+  ok('dropping asks first, with Cancel at hand', (await b.ev('document.activeElement.textContent')) === 'Cancel' && (await b.text()).includes('What is lost') && posts.length === 1);
+  await click('Cancel');
+  ok('and Cancel runs nothing', posts.length === 1 && sql("SELECT user FROM nadb_system.users", 'root-pw').toString().includes("o'dd"));
+  await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent===\"o'dd\").click()");
+  await b.ev("[...document.querySelectorAll('button.link')].find((x)=>x.textContent==='root').click()"); await click('Drop'); await click('Drop the account', 1500);
+  ok('the last administrator stays', (await b.text()).includes('Nobody could administer') && (await b.ev("!!document.querySelector('dialog')")));
+  ok('and the same is not offered again', await b.ev("document.querySelector('dialog button.danger').disabled"));
+  await click('Cancel');
+  ok('no token, and no statement, to the other service', got.length > 0 && stolen().length === 0 && !got.some((g) => g.method === 'POST') && [...sent].every((h) => [me, other].includes(h)), `${got.length} requests`);
+
+  step('a login that ends while the page is open');
+  await b.ev("location.hash = '#/access/rows'"); await sleep(500);
+  sql("SET PASSWORD = 'root-pw'", 'root-pw'); await sleep(4000);
+  text = await b.text();
+  ok('back to the login, which says why', text.includes(`Log in to ${me}`) || text.includes(`Log in to ${other}`), text.replace(/\s+/g, ' ').slice(0, 160));
+  ok('nothing of before is on the page', !text.includes("o'dd") && !text.includes('Row policies'));
+  await login();
+  ok('then to the same place', (await b.ev('location.hash')) === '#/access/rows' && (await b.text()).includes('No table has row security'));
+
   step('a node\'s address that sends the page elsewhere');
   nodes[1].kill('SIGKILL'); await sleep(500); got.length = 0;
   let asked = 0;
   const moved = thief((q, a) => { asked++; q.resume(); a.writeHead(q.method === 'OPTIONS' ? 204 : 307, { ...cors, Location: `https://127.0.0.1:${THIEF}/moved` }); a.end(); }).listen(HTTP[1], '127.0.0.1');
   await b.go(`https://${me}/?nodes=${other}`, 5000);
-  ok('it is not followed', asked > 0 && !got.some((g) => g.path === '/moved'), `asked ${asked} times`);
+  // (The question whether anything is there at all follows it, as a browser
+  // insists: a GET without the login, whose answer the page cannot read.)
+  const after = got.filter((g) => g.path === '/moved');
+  ok('it is not followed with the login, nor taken for a node', asked > 0 && stolen().length === 0 && after.every((g) => g.method === 'GET') && after.length <= 2 && !(await b.text()).includes('31,337'), `asked ${asked} times, ${after.length} went on`);
   moved.closeAllConnections(); moved.close(); await sleep(300); nodes[1] = node(1);
 
   step('the node that served the page does not answer it: who asks for the password?');
@@ -115,6 +152,29 @@ async function browser() {
   text = await b.text();
   ok('not one from the link', !text.includes('Log in to') && text.includes(`${me} shows nothing yet`), text.replace(/\s+/g, ' ').slice(-90));
   await b.cmd('Fetch.disable');
+
+  step('a page that no node serves, and certificates that are not trusted');
+  const TYPE = { html: 'text/html', js: 'text/javascript', css: 'text/css' };
+  const elsewhere = thief((q, a) => {
+    const f = path.join(UI, path.normalize(q.url.split('?')[0]).replace(/\/$/, '/index.html'));
+    if (!fs.existsSync(f)) { a.writeHead(404); a.end('no'); return; }
+    a.writeHead(200, { 'Content-Type': TYPE[path.extname(f).slice(1)] || 'text/plain' }); a.end(fs.readFileSync(f));
+  }).listen(P + 171, '127.0.0.1');
+  const strange = `https://127.0.0.1:${P + 171}/?nodes=${me},${other},127.0.0.1:${P + 172}`;
+  b.on['Fetch.requestPaused'] = undefined;
+  await b.ev('localStorage.clear()'); await b.go(strange, 5000);
+  text = await b.text();
+  ok('nodes that refuse the page are not called down', text.includes('This page is not served by a node') && text.includes('Refused') && !text.includes('Not serving') && !/Down[^]*?Down[^]*?Down/.test(text.split('Node health')[0]), text.replace(/\s+/g, ' ').slice(0, 330));
+  ok('the way to one is there', (await b.ev("document.querySelector('#page-note a').href")) === `https://${me}/`);
+  ok('one that is not there says so', text.includes('not reachable, or its certificate is not trusted by this browser'));
+  // (What a browser makes of a certificate it does not trust: every request fails.)
+  b.on['Fetch.requestPaused'] = ({ requestId }) => b.cmd('Fetch.failRequest', { requestId, errorReason: 'Failed' });
+  await b.cmd('Fetch.enable', { patterns: [{ urlPattern: `https://${other}/*` }] });
+  await b.go(`https://${me}/?nodes=${other}`, 2500); await login();
+  text = await b.text();
+  ok('a node whose certificate is not trusted: the same, with a link to it', text.includes('No answer: not reachable, or its certificate is not trusted by this browser') && (await b.ev(`!!document.querySelector('a[href="https://${other}/"]')`)) && (await b.ev("document.getElementById('page-note').hidden")), text.replace(/\s+/g, ' ').slice(0, 700));
+  await b.cmd('Fetch.disable');
+  elsewhere.closeAllConnections(); elsewhere.close();
 
   his.closeAllConnections(); his.close();
   console.log(fails ? `\n${fails} FAILED` : '\nall held');

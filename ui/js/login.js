@@ -35,7 +35,7 @@ export const stranger = (base) => !!session && !tokenFor(base);
 
 /** A node refused `token`: is the login over? (Not when another cluster's node just does not know it.) */
 export function refused(url, code, detail) {
-  if (code === 'expired' || code === 'ended' || (code === 'login' && new URL(url).origin === new URL(session.base).origin)) logOut(sentence(detail));
+  if (code === 'expired' || code === 'ended' || code === 'elsewhere' || (code === 'login' && new URL(url).origin === new URL(session.base).origin)) logOut(sentence(detail));
 }
 
 /** Forget the login and all that was read with it, and start again. */
@@ -65,7 +65,7 @@ export function mountLogin(root, base, said) {
   const message = store.get(SAID);
   store.drop(SAID);
   const at = shortAddr(base);
-  if (!['login', 'expired', 'ended'].includes(said.code)) {
+  if (!['login', 'expired', 'ended', 'elsewhere'].includes(said.code)) {
     root.append(el('section', { class: 'panel login', attrs: { 'aria-labelledby': 'h-login' } },
       el('h2', { id: 'h-login', text: `${at} shows nothing yet` }),
       el('p', { text: sentence(said.error) }),

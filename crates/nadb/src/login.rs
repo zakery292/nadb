@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nadb_core::NodeId;
 use ring::hmac;
 
-use nadb_sql::acl::Access;
+use nadb_sql::acl::{Access, Acl};
 
 use crate::auth::{native_hash, LOCKED, SYSTEM_DB};
 use crate::cluster::Member;
@@ -49,6 +49,8 @@ struct Account {
     /// Random, of its CREATE USER or last new password; empty if that was
     /// before there were ids.
     id: String,
+    /// ACCOUNT LOCK.
+    locked: bool,
     /// What it may do, with the roles of a login.
     access: Arc<Access>,
 }
@@ -59,6 +61,8 @@ type Known = Arc<Vec<Account>>;
 #[derive(Default)]
 struct Look {
     known: Option<Known>,
+    /// All about accounts, read with it.
+    acl: Arc<Acl>,
     /// When the reading that gave `known` began, and accounts::changes then.
     at: Option<Instant>,
     changes: u64,
@@ -103,12 +107,34 @@ const LOGIN: No = (401, "login", "log in first (POST /api/login)");
 const EXPIRED: No = (401, "expired", "this login has expired: log in again");
 const ENDED: No = (401, "ended", "this login has ended (the account or its password was changed): log in again");
 const ELSEWHERE: No = (401, "elsewhere", "this login is of an account that may not log in from here: log in again");
+const LOCKED_NOW: No = (401, "ended", "this login has ended (the account was locked)");
+const IS_LOCKED: No = (403, "locked", "this account is locked: somebody who administers the accounts has to unlock it");
 const BAD: No = (401, "login", "this node does not know this login: log in again");
 const NOBODY: No = (403, "no_accounts", "there are no accounts yet, and until then only this node's own machine may look: create the first account there (CREATE USER on the MySQL port)");
-const UNKNOWN: No = (503, "accounts", "the accounts cannot be read now (no Peacekeeper to ask): try again");
+pub const UNKNOWN: No = (503, "accounts", "the accounts cannot be read now (no Peacekeeper to ask): try again");
 const DENIED: No = (401, "denied", "the user name or the password is wrong");
 const OFTEN: No = (429, "too_often", "too many failed logins: wait a minute");
 const OPEN: No = (400, "open", "this cluster takes no login: it has no accounts, or this node no cluster key");
+
+#[derive(Clone, Default)]
+struct Said {
+    /// It answered (once).
+    up: bool,
+    /// Its console port, if it has one.
+    port: Option<u16>,
+    keys: Option<usize>,
+    tls: Option<String>,
+}
+
+/// How a member keeps others out: how many cluster keys it takes, `--tls`.
+/// None: not known (it does not answer, or is of an older version).
+pub struct Node {
+    pub id: NodeId,
+    pub addr: String,
+    pub data: bool,
+    pub keys: Option<usize>,
+    pub tls: Option<String>,
+}
 
 pub struct Door {
     me: NodeId,
@@ -119,9 +145,9 @@ pub struct Door {
     tries: Mutex<Tries>,
     /// `--http` of this node.
     http: String,
-    /// The console port of each other member that has one, as it said itself
-    /// over a connection that proved the cluster key, and when it was asked.
-    consoles: Mutex<HashMap<NodeId, (Instant, Option<u16>)>>,
+    /// What each other member said of itself, over a connection that proved
+    /// the cluster key, and when it was asked.
+    said: Mutex<HashMap<NodeId, (Instant, Said)>>,
     asking: Mutex<()>,
     /// The tokens of `basic`, by the blinded name and password.
     basics: Mutex<HashMap<Vec<u8>, String>>,
@@ -132,7 +158,7 @@ pub struct Door {
 impl Door {
     pub fn new(members: Vec<Member>, me: NodeId, origins: Vec<String>, http: String) -> Door {
         let secret = crate::link::random::<32>().unwrap_or_else(|e| crate::die(&e.to_string()));
-        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, consoles: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
+        Door { me, members, origins, look: Mutex::default(), turn: Condvar::new(), tries: Mutex::default(), http, said: Mutex::default(), asking: Mutex::default(), basics: Mutex::default(), blind: hmac::Key::new(hmac::HMAC_SHA256, &secret) }
     }
 
     fn look(&self) -> MutexGuard<'_, Look> {
@@ -154,11 +180,14 @@ impl Door {
             let got = read_accounts(&mut sql);
             let mut l = self.look();
             match got {
-                Ok(k) => (l.known, l.at, l.changes) = (Some(Arc::new(k)), Some(began), changes),
+                Ok((k, acl)) => (l.known, l.acl, l.at, l.changes) = (Some(Arc::new(k)), acl, Some(began), changes),
                 Err(e) => {
                     drop(l);
                     crate::link::say("accounts", &format!("the console's logins cannot be checked now: {}", e));
                     std::thread::sleep(Duration::from_millis(200));
+                    // (Who asked still waits. The first try after a failover
+                    // fails: its connection was to the Peacekeeper before.)
+                    self.look().asked = true;
                     continue;
                 }
             }
@@ -230,6 +259,10 @@ impl Door {
         let want = hmac::sign(&self.blind, found.map_or("nobody", |a| &a.hash).as_bytes());
         let right = hmac::verify(&self.blind, native_hash(password).as_bytes(), want.as_ref()).is_ok();
         match found {
+            Some(a) if right && a.locked => {
+                self.tries().forgive(&names);
+                Err(IS_LOCKED)
+            }
             Some(a) if right => {
                 self.tries().forgive(&names);
                 Ok(token(key, a, unix_now() + TOKEN_SECS))
@@ -300,8 +333,8 @@ impl Door {
 
     /// Where the members' consoles are: what a page may send a login to.
     pub fn consoles(&self) -> Vec<(String, u16)> {
-        let c = self.consoles.lock().unwrap_or_else(|p| p.into_inner());
-        self.members.iter().filter_map(|m| Some((m.host.clone(), if m.id == self.me { console_port(&self.http, &m.host)? } else { c.get(&m.id)?.1? }))).collect()
+        let c = self.said.lock().unwrap_or_else(|p| p.into_inner());
+        self.members.iter().filter_map(|m| Some((m.host.clone(), if m.id == self.me { console_port(&self.http, &m.host)? } else { c.get(&m.id)?.1.port? }))).collect()
     }
 
     /// Ask the members that were not asked lately. `wait`: also if somebody
@@ -312,18 +345,65 @@ impl Door {
             Err(_) if !wait => return,
             Err(_) => self.asking.lock().unwrap_or_else(|p| p.into_inner()),
         };
-        let had = |id: &NodeId| self.consoles.lock().unwrap_or_else(|p| p.into_inner()).get(id).copied();
+        let had = |id: &NodeId| self.said.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned();
         for m in self.members.iter().filter(|m| m.id != self.me) {
             let last = had(&m.id);
-            if last.is_some_and(|(at, port)| at.elapsed() < Duration::from_secs(if port.is_some() { 60 } else { 5 })) {
+            if last.as_ref().is_some_and(|(at, said)| at.elapsed() < Duration::from_secs(if said.up { 60 } else { 5 })) {
                 continue;
             }
-            let port = match crate::request_wait(&m.client_addr(), "STATUS", Duration::from_secs(1)) {
-                Ok(s) => crate::field(&s, "http").and_then(|h| console_port(h, &m.host)),
-                Err(_) => last.and_then(|l| l.1), // (down: it comes back where it was)
+            let said = match crate::request_wait(&m.client_addr(), "STATUS", Duration::from_secs(1)) {
+                Ok(s) => Said { up: true, port: crate::field(&s, "http").and_then(|h| console_port(h, &m.host)), keys: crate::field(&s, "keys").and_then(|k| k.parse().ok()), tls: crate::field(&s, "tls").map(String::from) },
+                // (Down: it comes back where it was.)
+                Err(_) => Said { up: false, ..last.map(|l| l.1).unwrap_or_default() },
             };
-            self.consoles.lock().unwrap_or_else(|p| p.into_inner()).insert(m.id, (Instant::now(), port));
+            self.said.lock().unwrap_or_else(|p| p.into_inner()).insert(m.id, (Instant::now(), said));
         }
+    }
+
+    /// Every member, as it said when it was asked last.
+    pub fn nodes(&self) -> Vec<Node> {
+        self.ask_consoles(true);
+        let c = self.said.lock().unwrap_or_else(|p| p.into_inner());
+        let of = |m: &Member| match c.get(&m.id) {
+            _ if m.id == self.me => (Some(crate::link::keys().len()), Some(crate::tls::mode().name().to_string())),
+            Some((_, s)) => (s.keys, s.tls.clone()),
+            None => (None, None),
+        };
+        self.members.iter().map(|m| {
+            let (keys, tls) = of(m);
+            Node { id: m.id, addr: m.client_addr(), data: m.kind == nadb_core::NodeKind::Data, keys, tls }
+        }).collect()
+    }
+
+    /// Accounts as they are now, and when each was made.
+    pub fn all(&self) -> Option<(Arc<Acl>, Vec<(nadb_sql::acl::Who, String)>)> {
+        let known = self.accounts(None, Duration::from_secs(2)).0?;
+        Some((self.look().acl.clone(), known.iter().map(|a| ((a.user.clone(), a.host.clone()), a.created.clone())).collect()))
+    }
+
+    /// For a request that changes something: who asks, by the accounts as
+    /// read since it came, and which account of that name (acl::born).
+    pub fn who_now(&self, ip: IpAddr, bearer: Option<&str>) -> Result<(Arc<Access>, String), No> {
+        let keys = crate::link::keys();
+        if keys.is_empty() {
+            return Err(OPEN);
+        }
+        // (A bad token costs no reading.)
+        self.who(ip, bearer)?;
+        let (Some(known), true) = self.accounts(Some(Instant::now()), Duration::from_secs(3)) else { return Err(UNKNOWN) };
+        match judge(keys, Some(&known), false, bearer, ip, unix_now())? {
+            Who::Account(a) => {
+                let of = known.iter().find(|k| (&k.user, &k.host) == (&a.who.0, &a.who.1)).ok_or(ENDED)?;
+                let born = nadb_sql::acl::born(&of.created, &of.id);
+                Ok((a, born))
+            }
+            _ => Err(OPEN),
+        }
+    }
+
+    /// A connection for what an account asks to be changed.
+    pub fn sql(&self) -> SqlConn {
+        SqlConn::of_node(self.members.clone(), self.me)
     }
 
     /// Without logins a node answers only to its address: a page elsewhere
@@ -388,6 +468,9 @@ fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&st
     let Some(known) = known else { return Ok(Who::StatusOnly) };
     let a = known.iter().find(|a| a.user == t.user && a.host == t.host && a.hash != LOCKED).ok_or(ENDED)?;
     hmac::verify(&key.token, account_bytes(a).as_bytes(), &t.stamp).map_err(|_| ENDED)?;
+    if a.locked {
+        return Err(LOCKED_NOW);
+    }
     // (... nor to where another account of that name is the one: a role too,
     // which lets nobody in.)
     if !crate::hosts::choose(known, |a| (&a.user, &a.host), &t.user, ip).is_some_and(|c| std::ptr::eq(c, a)) {
@@ -433,7 +516,7 @@ fn read_token<'a>(keys: &'a [Key], t: &str) -> Option<(&'a Key, Token)> {
     Some((key, Token { expires: expires.parse().ok()?, user: text(user)?, host: text(host)?, stamp: unhex(stamp)? }))
 }
 
-fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
+fn read_accounts(sql: &mut SqlConn) -> Result<(Vec<Account>, Arc<Acl>), String> {
     // None: there is no such table.
     let mut ask = |q: &str| -> Result<Option<Vec<Vec<String>>>, String> {
         let ans = sql.run(SYSTEM_DB, q);
@@ -454,10 +537,10 @@ fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
     // (Roles alone close nothing: as the MySQL port. They do not log in, but
     // may be the account that a name stands for.)
     if users.iter().all(|u| at(u, 2) == LOCKED) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
-    let acl = crate::accounts::read(sql, &mut Vec::new())?;
-    Ok(users
+    let acl = Arc::new(crate::accounts::read(sql, &mut Vec::new())?);
+    let all = users
         .iter()
         .map(|u| Account {
             user: at(u, 0),
@@ -465,9 +548,11 @@ fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
             hash: at(u, 2),
             created: at(u, 3),
             id: at(u, 4),
+            locked: acl.account(&(at(u, 0), at(u, 1))).is_some_and(|a| a.locked()),
             access: acl.access(&(at(u, 0), at(u, 1)), None),
         })
-        .collect())
+        .collect();
+    Ok((all, acl))
 }
 
 /// Failed logins, by address and by user name, in windows of a minute.
@@ -535,7 +620,7 @@ mod tests {
     }
 
     fn account(user: &str, password: &str) -> Account {
-        Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), id: String::new(), access: may(user, &[]) }
+        Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), id: String::new(), locked: false, access: may(user, &[]) }
     }
 
     fn word(r: Result<Who, No>) -> &'static str {
@@ -557,6 +642,7 @@ mod tests {
         assert_eq!(see(&keys, vec![app("a")], &t, 1000), "expired");
         assert_eq!(see(&keys, vec![app("b")], &t, 999), "ended", "another password");
         assert_eq!(see(&keys, vec![account("root", "a")], &t, 999), "ended", "dropped");
+        assert_eq!(see(&keys, vec![Account { locked: true, ..app("a") }], &t, 999), "ended");
         let again = Account { created: "2026-01-02 00:00:00".into(), ..app("a") };
         assert_eq!(see(&keys, vec![again], &t, 999), "ended", "dropped and made again with the same password");
         let made = |id: &str| Account { id: id.into(), ..app("a") };
@@ -648,7 +734,7 @@ mod tests {
         let members = crate::cluster::parse("0=D@192.0.2.1:1:2,1=D@db2.example:1:2").unwrap();
         let d = Door::new(members, 0, vec!["https://ops.example".into()], "0.0.0.0:7300".into());
         // What node 1 said; and just now, so it is not asked again.
-        d.consoles.lock().unwrap().insert(1, (Instant::now(), Some(7301)));
+        d.said.lock().unwrap().insert(1, (Instant::now(), Said { up: true, port: Some(7301), ..Said::default() }));
         assert_eq!(d.consoles(), [("192.0.2.1".to_string(), 7300), ("db2.example".to_string(), 7301)]);
         let ok = |o: &str| d.origin_ok(o, "192.0.2.7:7300");
         assert!(ok("http://192.0.2.1:7300") && ok("http://DB2.example:7301") && ok("http://192.0.2.7:7300") && ok("https://ops.example"));

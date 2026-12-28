@@ -1,16 +1,17 @@
 // Entry point: which nodes to watch, header health line, and the screens.
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
-import { SCHEME, baseUrl, getJson, num } from './util.js';
+import { SCHEME, baseUrl, el, getJson, num } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
 import { mountImports } from './imports.js';
+import { mountAccess } from './access.js';
 import { logOut, mountLogin, user } from './login.js';
 
 const STORE_KEY = 'nadb.console.nodes';
 
-const REFUSED = ['login', 'expired', 'ended', 'no_accounts', 'accounts', 'host'];
+const REFUSED = ['login', 'expired', 'ended', 'no_accounts', 'accounts', 'host', 'elsewhere'];
 const served = location.protocol.startsWith('http') && location.host ? await getJson(location.origin + '/api/status', 3000) : {};
 // (A node that is slow or busy is still a node: only a page from a server that
 // has no such API takes its nodes from the link, or a link could choose who
@@ -35,7 +36,7 @@ const nodesInput = document.getElementById('nodes');
 const nodesForm = document.getElementById('nodes-form');
 const health = document.getElementById('health');
 const healthText = document.getElementById('health-text');
-const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports') };
+const screens = { cluster: document.getElementById('screen-cluster'), tables: document.getElementById('screen-tables'), imports: document.getElementById('screen-imports'), access: document.getElementById('screen-access') };
 const tabs = [...document.querySelectorAll('[data-screen-link]')];
 
 let text = initialNodes();
@@ -90,6 +91,7 @@ function watch() {
   mountOverview(screens.cluster, cluster);
   const tables = mountTables(screens.tables, cluster);
   const imports = mountImports(screens.imports, cluster);
+  const access = mountAccess(screens.access, cluster);
 
   const STATE_WORD = { good: 'Healthy', warn: 'Degraded', bad: 'Not serving', wait: 'Connecting' };
   const OPEN = {
@@ -97,36 +99,56 @@ function watch() {
     no_key: 'This cluster is open: it runs without a cluster key, so nobody is asked to log in here, and whoever reaches the nodes\' own ports can change everything. Give every node --key-file to close it.',
   };
   const openNote = document.getElementById('open-note');
+  const pageNote = document.getElementById('page-note');
+  let noted = '';
+  /** No node can be read, and that may be due to this page or browser and not to them. */
+  function notePage(why) {
+    const n = why && cluster.nodes.find((x) => x.why === why);
+    const now = n ? `${why} ${n.base}` : '';
+    if (now === noted) return;
+    noted = now;
+    pageNote.hidden = !n;
+    if (!n) return;
+    const there = el('a', { href: `${n.base}/`, text: `${n.base}/` });
+    pageNote.replaceChildren(...(why === 'refused'
+      ? [el('strong', { text: fromNode ? 'The nodes do not know this page\u2019s address. ' : 'This page is not served by a node. ' }), `The nodes therefore do not let it read their answers, and whether they are well cannot be seen here. Open the console from a node: `, there, `. (Or start the nodes with --http-origin ${location.origin}.)`]
+      : [el('strong', { text: 'No node can be read. ' }), 'They are not reachable, or this browser does not trust their certificates. Open one, and accept its certificate if the browser asks: ', there, '. Each node has a certificate of its own, so do that for each.']));
+  }
   cluster.on(() => {
     const open = cluster.nodes.find((n) => n.up && n.status.open);
     openNote.hidden = !open;
     if (open && openNote.textContent !== OPEN[open.status.open]) openNote.textContent = OPEN[open.status.open] || '';
     const s = cluster.summary();
-    health.dataset.state = s.state;
+    health.dataset.state = s.why ? 'warn' : s.state;
     let line;
     if (!s.total) line = 'Add node addresses to start watching.';
     else if (!s.asked) line = `Asking ${s.total} nodes…`;
     else {
       const parts = [`${s.up}/${s.total} nodes`];
       if (s.pk) parts.push(`Peacekeeper node ${s.pk.node}`, `term ${num(s.pk.term)}`, `commit ${num(s.pk.commit)}`);
-      else parts.push(s.up ? 'no Peacekeeper' : 'none answering');
+      else if (s.unread) parts.push(`Peacekeeper node ${s.unread.node}, which this browser cannot read`);
+      else parts.push(s.up ? 'no Peacekeeper' : s.why === 'refused' ? 'they refuse this page' : s.why ? 'no answer that this browser takes' : 'none answering');
       line = parts.join(', ');
     }
-    health.querySelector('.state-word').textContent = STATE_WORD[s.state];
+    notePage(s.why);
+    const word = s.why ? 'Not known' : s.unread ? 'Partly seen' : STATE_WORD[s.state];
+    health.querySelector('.state-word').textContent = word;
     healthText.textContent = line;
-    document.title = s.asked && s.total ? `nadb: ${STATE_WORD[s.state].toLowerCase()}, ${line}` : 'nadb console';
+    document.title = s.asked && s.total ? `nadb: ${word.toLowerCase()}, ${line}` : 'nadb console';
     tables.onCluster();
     imports.onCluster();
+    access.onCluster();
   });
 
   function route() {
     const h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
     const [screen, ...rest] = h.split('/');
-    const name = screen === 'tables' || screen === 'imports' ? screen : 'cluster';
+    const name = Object.hasOwn(screens, screen) ? screen : 'cluster';
     for (const [k, node] of Object.entries(screens)) node.hidden = k !== name;
     for (const t of tabs) t.setAttribute('aria-current', t.dataset.screenLink === name ? 'page' : 'false');
     if (name === 'tables') tables.show(rest.join('/') || null);
     if (name === 'imports') imports.show(); else imports.hide();
+    if (name === 'access') access.show(rest[0]); else access.hide();
   }
   addEventListener('hashchange', route);
   route();

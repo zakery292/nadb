@@ -59,6 +59,12 @@ REVOKE DELETE ON app.orders FROM 'orders_rw';
 SHOW GRANTS FOR 'plants_svc';
 ```
 
+`ALTER USER 'plants_svc' ACCOUNT LOCK` (`UNLOCK`; also at the end of `CREATE
+USER`) keeps an account and lets nobody log in as it: 3118 with the right
+password, 1045 with a wrong one. As in MySQL, connections that are open go on;
+its logins on the console end. Every node has to run a version that knows
+this: an older one ignores the lock.
+
 Levels: global, database, table, column. Privileges: `SELECT`, `INSERT`,
 `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`,
 `CREATE TEMPORARY TABLES` (global or database), `CREATE USER`, `GRANT OPTION`. Not built: the nadb-only `SUBSCRIBE` (may open
@@ -585,6 +591,50 @@ out makes the browser forget its own.
   and port, and those in `--http-origin URL[,URL]`. That option is also needed
   if you open the console by a DNS name that is not in `--cluster`: the other
   nodes refuse that page otherwise.
+
+#### Seeing and changing accounts over HTTP
+
+`GET /api/access` is what the console's Access page shows: who the login is and
+what it may do, and the rest as far as the same account could ask for it on the
+MySQL port.
+
+| Part | Who gets it |
+|---|---|
+| `me`: account, active roles, rights, the tables whose policies hold for it | everybody, about himself |
+| `nodes`: whether each has a cluster key, and its TLS | everybody (as `/api/status`) |
+| `accounts`: accounts and roles with rights, lock, last change | SELECT on `nadb_system`, as `SHOW GRANTS FOR` |
+| `security`, `tokens`: policies; the names, issuers and algorithms of token keys | CREATE USER, as `SHOW POLICIES` |
+
+No password hash, key or token is in it. (SELECT on `nadb_system.users` itself
+does show the hashes, as MySQL's `mysql.user`.)
+
+`POST /api/access` with `{"sql": ..., "password": ...}` runs one statement, as
+the account that is logged in, with the rights it has at that moment and by the
+same code as the MySQL port. It writes, so it takes less than that port:
+
+- JSON only, 32 KiB at most, and the origin rule of `/api/login`. The login is
+  looked at before the statement is read.
+- One statement of these kinds, by what the parser makes of it: `CREATE`, `ALTER`
+  and `DROP USER`, `CREATE` and `DROP ROLE`, `SET PASSWORD`, `GRANT`, `REVOKE`,
+  `SET DEFAULT ROLE`, `CREATE`, `ALTER` and `DROP POLICY`, and `ALTER TABLE ...
+  ROW SECURITY`. Not token mappings: those hold keys.
+- A password stands as `?` in the statement and goes apart, in `password`. One
+  written in the text is refused. So the statement can be shown, and is written
+  to the node's log with the account that ran it; the password is in neither.
+- What would leave nobody who can log in and administer accounts is refused
+  (409 `last_administrator`): dropping, locking or stripping the last one. Only
+  here: the MySQL port does what MySQL does.
+- Changes of accounts are SERIALIZABLE transactions, on this port and the other:
+  two administrators who lock each other at the same moment leave one of them.
+
+| Answer | Meaning |
+|---|---|
+| 400 `statement` | not one statement of these kinds, or a password in the text |
+| 401 | no login, or it ended |
+| 403 `origin` | a page from elsewhere |
+| 409 `refused` | what the MySQL port would answer: its number in `mysql`, its text in `detail` |
+| 409 `last_administrator` | see above |
+| 503 `busy` | no Peacekeeper, or the outcome is not known: look before trying again |
 
 ### 6.5 TLS
 

@@ -1,7 +1,8 @@
 // Cluster screen: node table with a log ruler per node, the Peacekeeper's
 // peer progress, a write-rate graph and the event log.
 import { el, svg, bytes, num, clock, duration } from './util.js';
-import { mountHealth } from './health.js';
+import { WHY } from './cluster.js';
+import { mountHealth, openIt } from './health.js';
 
 const ROLE_TEXT = {
   peacekeeper: 'Peacekeeper', follower: 'Follower', witness: 'Witness',
@@ -130,13 +131,13 @@ function td(text, cls) { return el('td', { class: cls, text }); }
 function nodeRow(n, pk, lo, hi, commit) {
   const s = n.status;
   if (!n.up) {
-    const label = n.up === null ? 'Asking…' : 'Down';
-    const since = n.up === false && n.changedAt ? ` since ${clock(n.changedAt)}` : '';
+    const label = n.up === null ? 'Asking…' : WHY[n.why] || 'Down';
+    const since = n.up === false && n.changedAt ? ` (since ${clock(n.changedAt)})` : '';
     const last = s ? ` Last seen as node ${s.node}, ${s.role}, term ${s.term}.` : '';
-    return el('tr', { class: n.up === null ? 'node pending' : 'node down' },
+    return el('tr', { class: n.up === null ? 'node pending' : n.why === 'down' ? 'node down' : 'node' },
       el('th', { attrs: { scope: 'row' } }, s ? `Node ${s.node}` : '—', el('span', { class: 'addr', text: n.label })),
-      el('td', {}, el('span', { class: 'role ' + (n.up === null ? 'pending' : 'down'), text: label })),
-      el('td', { attrs: { colspan: 12 }, class: 'muted' }, n.up === false ? `${n.error}${since}.${last}` : ''));
+      el('td', {}, el('span', { class: 'role ' + (n.up === null ? 'pending' : n.why === 'down' ? 'down' : 'candidate'), text: label })),
+      el('td', { attrs: { colspan: 12 }, class: 'muted' }, n.up === false ? [`${n.error}${since}.${last}`, openIt(n)] : ''));
   }
   const isPk = s.role === 'peacekeeper' && pk && pk.node === s.node;
   const behind = pk ? pk.last - s.applied : null;

@@ -1,6 +1,7 @@
 # nadb console
 
-A read-only web console for a nadb cluster. It is plain HTML, CSS and JavaScript
+The web console of a nadb cluster. It reads, and on the Access page changes who may do
+what. It is plain HTML, CSS and JavaScript
 modules: there is no build step, and it loads nothing from the internet, so it works
 on an offline LAN.
 
@@ -28,12 +29,18 @@ password (docs/06-access-control.md, section 6). The login is good for an hour o
 node, and ends when the password changes. It is kept for this tab only
 (`sessionStorage`) and sent only to the node that gave it and the consoles its answer names
 (scheme, host and port), never to other addresses in `?nodes=`; what those say is not
-shown. `scripts/console-test.js` tries that in a browser. Tables, rows and imports show
+shown. `scripts/console-test.js` tries that in a browser. A login that ends goes back to the
+login page, and from there to the same place. Tables, rows and imports show
 what the account may read. A cluster without accounts or without a key is open: the page then
 says so, and works only on the node's own machine (or with `--insecure-lan`).
 Open the page over HTTPS, or passwords and tokens travel in the clear: the same port
 takes both (`--tls require`: only HTTPS). The browser has to trust the certificate of
 **every** node, also of those the page only asks (docs/06-access-control.md, section 6.5).
+
+A browser does not tell a page why a node cannot be read. The page finds out as far as it can:
+*Refused* is a node that answers but does not let a page from this address read it
+(`--http-origin`); *No answer* is one that is not reachable or whose certificate the browser does
+not trust, with a link to open it; *Down* is one that is not there.
 
 ## Query string and storage
 
@@ -81,6 +88,13 @@ takes both (`--tls require`: only HTTPS). The browser has to trust the certifica
   `/api/rows` with the `next` cursor. By default it reads from a follower, so the
   Peacekeeper is spared.
 
+- **Access**: from `/api/access` (docs/06-access-control.md, section 6.4). *You*: who is logged in
+  and what that account may do. *Accounts*, *Roles*, *Row policies* (and the keys tokens are signed
+  with, by name) and *Nodes* (cluster key and TLS); a warning stands on every one of these pages
+  while a node runs without either. A page that the account may not see says which right it takes.
+  Every change opens a dialog with the SQL statement as it will run; it runs as the account that is
+  logged in. A password goes apart and is shown as `?`. What takes something away names what is lost.
+
 Values are shown exactly as the API sends them. Large integers and decimals arrive as
 strings and are never converted to JavaScript numbers. JSON is re-indented as text, so
 no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
@@ -94,6 +108,8 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 - `js/overview.js`: the Cluster screen
 - `js/health.js`: the node health cards on the Cluster screen
 - `js/imports.js`: the Imports screen
+- `js/access.js`: the Access screen
+- `js/statement.js`: rights in plain words, quoting, and the dialog that shows and runs a statement
 - `js/tables.js`: the Tables screen, the count queue and the row browser
 - `check.html`, `check.css`, `js/check.js`, `js/check-report.js`: the page of `nadb check --page` and
   its report (doc 12). They are built into the program and no part of the console

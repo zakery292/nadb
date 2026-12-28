@@ -4,6 +4,7 @@
 // Host figures come from STATUS "sys" (Linux /proc on the node; null where
 // the node cannot read them). Rates are worked out by this page between polls.
 import { el, svg, bytes, num, duration } from './util.js';
+import { WHY } from './cluster.js';
 
 const ROLE_TEXT = {
   peacekeeper: 'Peacekeeper', follower: 'Follower', witness: 'Witness',
@@ -24,13 +25,16 @@ export function mountHealth(section, cluster) {
   render();
 }
 
+/** For a node this page cannot read, but its own page may: the way there. */
+export const openIt = (n) => (n.why === 'refused' || n.why === 'unsure' ? [' ', el('a', { href: `${n.base}/`, target: '_blank', rel: 'noopener', text: `Open ${n.label}` })] : null);
+
 function card(n, pk) {
   const s = n.status;
   const title = el('h3', { class: 'hc-title' }, s ? `Node ${s.node}` : n.label,
     el('span', { class: 'addr', text: n.label }));
   if (!n.up) {
-    return el('article', { class: 'health-card ' + (n.up === null ? 'pending' : 'down') }, title,
-      el('p', { class: n.up === null ? 'muted' : 'error', text: n.up === null ? 'Asking\u2026' : `Down: ${n.error}.` }));
+    return el('article', { class: 'health-card ' + (n.up === null ? 'pending' : n.why === 'down' ? 'down' : 'unread') }, title,
+      el('p', { class: n.up === null ? 'muted' : n.why === 'down' ? 'error' : 'lagging' }, n.up === null ? 'Asking\u2026' : [`${WHY[n.why] || 'Down'}: ${n.error}.`, openIt(n)]));
   }
   const sys = s.sys || {};
   const h = n.samples || [];

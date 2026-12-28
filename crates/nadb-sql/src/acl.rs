@@ -27,6 +27,10 @@ const TABLES: [&str; 9] = [USERS, GRANTS, COLUMN_GRANTS, ROLE_GRANTS, DEFAULT_RO
 
 /// Options of an account (OPTIONS), and of all.
 pub const IS_ROLE: &str = "role";
+/// ACCOUNT LOCK: no login.
+pub const LOCK: &str = "locked";
+/// When it was made, or what it is and may do was changed last.
+pub const CHANGED: &str = "changed";
 pub const ACTIVATE_ALL: &str = "activate_all_roles_on_login";
 pub const MANDATORY: &str = "mandatory_roles";
 /// It is not held to row policies.
@@ -74,6 +78,12 @@ pub struct Account {
     pub roles: Vec<(Who, bool)>,
     pub defaults: Vec<Who>,
     pub options: BTreeMap<String, String>,
+}
+
+impl Account {
+    pub fn locked(&self) -> bool {
+        self.options.get(LOCK).is_some_and(|v| v == "1")
+    }
 }
 
 #[derive(Default)]

@@ -364,6 +364,17 @@ pub enum Mode {
     Require = 2,
 }
 
+impl Mode {
+    /// As `--tls` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::On => "on",
+            Mode::Require => "require",
+        }
+    }
+}
+
 static MODE: AtomicU8 = AtomicU8::new(Mode::On as u8);
 
 pub fn set_mode(given: Option<&str>) -> Result<(), String> {

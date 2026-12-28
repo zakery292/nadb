@@ -1267,6 +1267,23 @@ struct Named {
     born: String,
 }
 
+/// Is the account of a connection still the one for its address? (`open`: it
+/// came without one, while there was none.)
+fn still(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, born: &str, ip: std::net::IpAddr) -> Result<(), (u16, String)> {
+    if open {
+        return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
+    }
+    crate::hosts::still(acl, me, Some(born), ip).map_err(|e| (1045, e))
+}
+
+/// What a connection may do, by `acl`.
+fn access(acl: &nadb_sql::acl::Acl, open: bool, me: &nadb_sql::acl::Who, roles: &str) -> Arc<nadb_sql::acl::Access> {
+    if open {
+        return Arc::new(nadb_sql::acl::Access { who: me.clone(), all: true, ..Default::default() });
+    }
+    acl.access(me, Some(roles))
+}
+
 struct Conn {
     io: Io,
     sql: SqlConn,
@@ -1381,7 +1398,7 @@ pub fn parse_login(r: &[u8]) -> Result<Login, String> {
     Ok(Login { user, response, db, plugin })
 }
 
-fn new_tx_id(conn: u32) -> u64 {
+pub(crate) fn new_tx_id(conn: u32) -> u64 {
     static N: AtomicU32 = AtomicU32::new(0);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     (t ^ ((conn as u64) << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ N.fetch_add(1, Ordering::Relaxed) as u64
@@ -2332,7 +2349,11 @@ impl Conn {
         self.roles = "NONE".into();
         if !self.open_login {
             let acl = self.read_accounts(&mut Vec::new()).map_err(|e| (1105, format!("accounts cannot be read now ({}); try again", e)))?;
-            self.roles = nadb_sql::acl::role_list(&acl.at_login(&(self.user.clone(), self.host.clone())));
+            let me = (self.user.clone(), self.host.clone());
+            if acl.account(&me).is_some_and(|a| a.locked()) {
+                return Err((3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.user, self.from)));
+            }
+            self.roles = nadb_sql::acl::role_list(&acl.at_login(&me));
         }
         Ok(())
     }
@@ -2401,19 +2422,12 @@ impl Conn {
 
     /// Is its account still the one for its address?
     fn still(&self, acl: &nadb_sql::acl::Acl) -> Result<(), (u16, String)> {
-        if self.open_login {
-            return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
-        }
-        crate::hosts::still(acl, &(self.user.clone(), self.host.clone()), Some(&self.born), self.ip).map_err(|e| (1045, e))
+        still(acl, self.open_login, &(self.user.clone(), self.host.clone()), &self.born, self.ip)
     }
 
     /// What this connection may do, by `acl`.
     fn my_access(&self, acl: &nadb_sql::acl::Acl) -> std::sync::Arc<nadb_sql::acl::Access> {
-        let who = (self.user.clone(), self.host.clone());
-        if self.open_login {
-            return std::sync::Arc::new(nadb_sql::acl::Access { who, all: true, ..Default::default() });
-        }
-        acl.access(&who, Some(&self.roles))
+        access(acl, self.open_login, &(self.user.clone(), self.host.clone()), &self.roles)
     }
 
     /// SHOW GRANTS and SET ROLE.
@@ -2451,145 +2465,16 @@ impl Conn {
         }
     }
 
-    /// A table as it is now; None: there is none of that name.
-    fn table_def(&mut self, db: &str, name: &str) -> Result<Option<std::sync::Arc<nadb_sql::catalog::TableDef>>, (u16, String)> {
-        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
-        let ans = self.sql.run(crate::auth::SYSTEM_DB, &format!("SHOW CREATE TABLE {}.{}", q(db), q(name)));
-        let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
-        if j.get("ok") != Some(&J::Bool(true)) {
-            let d = j.get("detail").and_then(|d| d.str()).unwrap_or("failed").to_string();
-            return if d.contains("does not exist") { Ok(None) } else { Err((1105, d)) };
-        }
-        let text = match j.get("rows") {
-            Some(J::Arr(r)) => match r.first() {
-                Some(J::Arr(c)) => c.get(1).and_then(|t| t.str()).unwrap_or("").to_string(),
-                _ => String::new(),
-            },
-            _ => String::new(),
-        };
-        let read = nadb_sql::parse_script(&text).ok().and_then(|mut l| l.pop()).map(|p| p.stmt);
-        match read {
-            Some(nadb_sql::ast::Stmt::CreateTable(ct)) => nadb_sql::catalog::TableDef::new(&ct, 0, &format!("{}.{}", db, name)).map(|t| Some(std::sync::Arc::new(t))).map_err(|e| (1105, e)),
-            _ => Err((1347, format!("'{}.{}' is not BASE TABLE", db, name))),
-        }
-    }
-
-    /// The statements that change accounts: the reads they rest on and
-    /// their writes are one transaction, made again if another change came
-    /// between them.
+    /// The statements that change accounts.
     fn change_accounts(&mut self, st: &crate::auth::UserStmt) -> Result<(), (u16, String)> {
-        use crate::auth::{UserStmt, SYSTEM_DB};
-        let run = |c: &mut SqlConn, sql: &str| -> Result<J, (String, String)> {
-            let ans = c.run(SYSTEM_DB, sql);
-            let j = parse_json(&ans).ok_or_else(|| ("unreadable".to_string(), "unreadable answer".to_string()))?;
-            if j.get("ok") == Some(&J::Bool(true)) {
-                return Ok(j);
-            }
-            let t = |k: &str| j.get(k).and_then(|d| d.str()).unwrap_or("").to_string();
-            Err((t("error"), if t("detail").is_empty() { t("error") } else { t("detail") }))
+        let (user, host, born, roles) = (self.user.clone(), self.host.clone(), self.born.clone(), self.roles.clone());
+        let me = (user, host);
+        let (open, ip) = (self.open_login, self.ip);
+        let who = |acl: &nadb_sql::acl::Acl| {
+            still(acl, open, &me, &born, ip)?;
+            Ok(access(acl, open, &me, &roles))
         };
-        // The tables first. (Until there is one for grants, every account
-        // may do everything; that is written out below.)
-        let mut missing = Vec::new();
-        let before = self.read_accounts(&mut missing).map_err(|e| (1105, e))?;
-        self.still(&before)?;
-        let was = self.my_access(&before);
-        let row = if let UserStmt::Row(r) = st { Some(&**r) } else { None };
-        // (Making accounts and changing row security are apart: neither
-        // makes the tables of the other.)
-        missing.retain(|t| crate::rowsec::TABLES.iter().any(|x| x.0 == *t) == row.is_some());
-        let before_grants = !before.limited && row.is_none();
-        let new = matches!(st, UserStmt::Create { .. } | UserStmt::CreateRole { .. } | UserStmt::Grant { .. } | UserStmt::Revoke { .. } | UserStmt::GrantRoles { .. } | UserStmt::SetDefaultRole { .. } | UserStmt::SetGlobal { .. } | UserStmt::Row(_));
-        if new && !missing.is_empty() {
-            if row.is_some() {
-                if !was.allows("CREATE USER", "*", None) {
-                    return Err((1227, nadb_sql::access::global("CREATE USER").text));
-                }
-                if !before.limited {
-                    return crate::rowsec::writes(row.unwrap(), &before, &self.db, None).map(drop).map_err(|d| (d.code, d.text));
-                }
-            } else if !before_grants && !was.allows("CREATE USER", "*", None) && !was.allows("GRANT OPTION", "*", None) {
-                // (Refused below as far as it is: nothing is made for it.)
-                let plan = crate::accounts::Plan { acl: &before, me: &was, db: &self.db, before_grants, columns: None, table: None };
-                plan.writes(st).map_err(|d| (d.code, d.text))?;
-            }
-            // (Before there is a table that says those rows are of now.)
-            if missing.contains(&nadb_sql::acl::COLUMN_GRANTS) {
-                for sql in crate::accounts::brought_up(&before) {
-                    run(&mut self.sql, &sql).map_err(|e| (1105, e.1))?;
-                }
-            }
-            for (_, create) in crate::accounts::TABLES.iter().chain(&crate::rowsec::TABLES).filter(|t| missing.contains(&t.0)) {
-                run(&mut self.sql, create).map_err(|e| (1105, e.1))?;
-            }
-        }
-        let columns = match st {
-            UserStmt::Grant { db, tbl, .. } if tbl != "*" => {
-                let q = |s: &str| format!("`{}`", s.replace('`', "``"));
-                let db = db.clone().unwrap_or_else(|| self.db.clone());
-                match run(&mut self.sql, &format!("SHOW COLUMNS FROM {}.{}", q(&db), q(tbl))) {
-                    Ok(j) => match j.get("rows") {
-                        Some(J::Arr(rows)) => Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { c.first()?.str().map(String::from) } else { None }).collect()),
-                        _ => Some(Vec::new()),
-                    },
-                    Err((_, d)) if d.contains("does not exist") => None,
-                    Err((_, d)) => return Err((1105, d)),
-                }
-            }
-            _ => None,
-        };
-        let table = match row.and_then(|r| r.table()) {
-            Some((d, t)) if d.is_some() || !self.db.is_empty() => self.table_def(d.as_deref().unwrap_or(&self.db.clone()), t)?,
-            _ => None,
-        };
-        let mut last = String::new();
-        for _ in 0..10 {
-            self.sql.tx = Some(new_tx_id(self.id));
-            let res = (|| {
-                run(&mut self.sql, "BEGIN")?;
-                let acl = self.read_accounts(&mut Vec::new()).map_err(|e| ("retry".to_string(), e))?;
-                if let Err(no) = self.still(&acl) {
-                    return Ok(Err(no));
-                }
-                let me = if before_grants { was.clone() } else { self.my_access(&acl) };
-                let plan = crate::accounts::Plan { acl: &acl, me: &me, db: &self.db, before_grants, columns: columns.clone(), table: table.clone() };
-                let writes = match plan.writes(st) {
-                    Ok(w) => w,
-                    Err(d) => return Ok(Err((d.code, d.text))),
-                };
-                for w in &writes {
-                    match run(&mut self.sql, w) {
-                        // (DROP USER clears all, there or not.)
-                        Err((_, d)) if d.contains("does not exist") && w.starts_with("DELETE") => {}
-                        r => drop(r?),
-                    }
-                }
-                run(&mut self.sql, "COMMIT").map(|_| Ok(()))
-            })();
-            let sent = matches!(res, Ok(Ok(())));
-            if !sent {
-                let _ = run(&mut self.sql, "ROLLBACK");
-            }
-            self.sql.tx = None;
-            match res {
-                Ok(r) => {
-                    // (Another node may be the Peacekeeper: this one learns
-                    // of it here, before its client does.)
-                    crate::accounts::changed();
-                    return r;
-                }
-                Err((kind, d)) if matches!(kind.as_str(), "conflict" | "transaction_lost" | "retry" | "busy") => last = d,
-                Err((_, d)) if crate::auth::no_id(&d) && last != d => {
-                    // A users table from before `id`: it gets it first. (The
-                    // answer does not matter: another node may have been first.)
-                    let _ = run(&mut self.sql, crate::auth::ADD_ID);
-                    last = d;
-                }
-                Err((_, d)) => return Err((1105, d)),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        Err((1205, last))
+        crate::accounts::change(&mut self.sql, self.id, &self.db, st, &who, false)
     }
 
     fn serve(&mut self) -> std::io::Result<()> {
