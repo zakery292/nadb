@@ -94,10 +94,17 @@ pub(crate) fn generated(v: Value, c: &ColDef, row: usize, ignore: bool, ctx: &mu
         return Err(crate::value::generated_error(&c.name, e));
     }
     let told = format!("Out of range value for column '{}' at row {}", c.name, row);
-    let Kind::Int { bits, unsigned } = c.kind else { return Err(told) };
     if !ignore {
         return Err(told);
     }
+    // A DECIMAL or FLOAT: its nearest value too, as for a column given one
+    // (999.99 for DECIMAL(5,2), 3.40282e38 for FLOAT; P361).
+    if matches!(c.kind, Kind::Dec { .. } | Kind::Float { .. }) {
+        let (near, _) = nearest(v, c, &Session::default())?;
+        ctx.more.warn(1264, told);
+        return Ok(near);
+    }
+    let Kind::Int { bits, unsigned } = c.kind else { return Err(told) };
     let (lo, hi): (i128, i128) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
     let n = v.as_i128().or_else(|| v.as_f64().map(|f| if f < 0.0 { i128::MIN } else { i128::MAX })).unwrap_or(0).clamp(lo, hi);
     ctx.more.warn(1264, told);

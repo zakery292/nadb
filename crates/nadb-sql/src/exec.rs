@@ -3321,6 +3321,21 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(d.err("UPDATE g SET s = 'whole' WHERE id = 5"), "Out of range value for column 'h' at row 1");
     }
 
+    /// P361: a generated DECIMAL or FLOAT out of range is its nearest value
+    /// with IGNORE or without STRICT, as MySQL 8.0 (999.99, 3.40282e38).
+    #[test]
+    fn a_generated_decimal_or_float_out_of_range() {
+        let mut d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, x DECIMAL(5,2) GENERATED ALWAYS AS (id * 1000) STORED, f FLOAT GENERATED ALWAYS AS (id * 1e40) STORED)");
+        assert_eq!(d.err("INSERT INTO g (id) VALUES (1)"), "Out of range value for column 'x' at row 1");
+        let o = d.ok("INSERT IGNORE INTO g (id) VALUES (1)");
+        let said: Vec<String> = o.warned.list.iter().map(|w| format!("{} {}", w.code, w.text)).collect();
+        assert_eq!(said, ["1264 Out of range value for column 'x' at row 1", "1264 Out of range value for column 'f' at row 1"]);
+        d.s.lax = true;
+        d.ok("INSERT INTO g (id) VALUES (-2)");
+        assert_eq!(d.q("SELECT id, x, f > 3.4e38, f < -3.4e38 FROM g ORDER BY id"), "-2|-999.99|0|1, 1|999.99|1|0");
+    }
+
     /// Without STRICT (a dump sets SQL_MODE='NO_AUTO_VALUE_ON_ZERO'): as
     /// IGNORE, but a duplicate stays an error, and so does a NULL into NOT NULL
     /// in a one-row INSERT. An ENUM's '' is kept, through copies too.
