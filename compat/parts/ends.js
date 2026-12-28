@@ -1,0 +1,37 @@
+// MIN, MAX and DISTINCT by a key: both servers go from one group to the next
+// in the index instead of reading all rows, with conditions, NULLs, texts
+// that are equal but for case, and descending keys.
+const KEYS = [['g'], ['s'], ['g', 's'], ['s', 'g'], ['d'], ['b'], ['g', 'd'], ['g', 'h'], ['h', 'g']];
+// (Which of equal texts a group shows is a matter of luck.)
+const SHOW = { s: "REPLACE(LOWER(s), 'é', 'e')" };
+module.exports = {
+  name: 'ends', about: 'MIN, MAX and DISTINCT by a key, group by group', perRound: 200,
+  tables: ['en'],
+  setup: (r) => {
+    const few = 2 + r.below(12), rows = 300 + r.below(500);
+    return [
+      `CREATE TABLE en (id INT PRIMARY KEY, g INT, h INT NOT NULL, s VARCHAR(12), b VARCHAR(8) COLLATE utf8mb4_bin, d DATE, v ${r.pick(['INT', 'DECIMAL(8,2)', 'DATETIME', 'BIGINT UNSIGNED'].slice(0, 2))}, w INT,`
+        + ` KEY gv (g${r.pick(['', ' DESC'])}, v${r.pick(['', ' DESC'])}), KEY sv (s, v), KEY gsv (g, s, v), KEY dv (d, v${r.pick(['', ' DESC'])}), KEY bv (b, v), KEY ghv (g, h, v), ${r.pick(['KEY gd (g, d)', 'UNIQUE KEY gd (g, d, id)'])})`,
+      `INSERT INTO en VALUES ${r.times(rows, (i) => `(${i},${[r.below(few), r.below(4), r.pick(["'dev'", "'DEV'", "'dév'", "'dev1'", "'a'", "'a b'", "'B'"]), r.pick(["'x'", "'X'", "'y'", "''"]), `'2026-01-0${1 + r.below(9)}'`, r.below(200) - 60, r.below(9)].map((x, k) => (k !== 1 && !r.below(12) ? 'NULL' : x))})`)}`,
+    ];
+  },
+  next(r) {
+    const by = r.pick(KEYS), shown = by.map((c, i) => `${SHOW[c] || c} k${i}`);
+    const cond = () => r.pick([() => `v < ${r.below(200) - 60}`, () => `v BETWEEN ${r.below(60) - 60} AND ${r.below(140)}`, () => `v IN (${r.below(100)}, ${r.below(100)}, -5)`, () => 'v IS NULL', () => 'v IS NOT NULL',
+      () => `g = ${r.below(8)}`, () => `g IN (${r.below(14)}, ${r.below(14)}, 1)`, () => `g > ${r.below(8)}`, () => 'g IS NULL', () => `s = '${r.pick(['DEV', 'dev', 'a', 'zz'])}'`, () => "s LIKE 'd%'",
+      () => `w <> ${r.below(9)}`, () => `w = ${r.below(9)}`, () => `d >= '2026-01-0${1 + r.below(9)}'`, () => "b = 'X'", () => `h = ${r.below(5)}`, () => `id < ${r.below(700)}`])();
+    const where = r.pick(['', '', () => ` WHERE ${cond()}`, () => ` WHERE ${cond()} AND ${cond()}`, () => ` WHERE (${cond()} OR ${cond()})`]);
+    const w = typeof where === 'string' ? where : where();
+    const aggs = r.pick([['MAX(v)'], ['MIN(v)'], ['MIN(v)', 'MAX(v)'], ['MAX(v)', 'MAX(v) + 1'], [], ['COUNT(DISTINCT v)'], ['COUNT(DISTINCT s)'], ['COUNT(DISTINCT g)', 'SUM(DISTINCT g)'], ['MAX(v)', 'COUNT(*)']]);
+    const items = [...shown, ...aggs.map((a, i) => `${a} a${i}`)], order = `ORDER BY ${shown.map((_, i) => `k${i}${r.pick(['', ' DESC'])}`)}`;
+    const grouped = `SELECT ${items} FROM en${w} GROUP BY ${by}`;
+    return r.one(
+      () => `${grouped} ${order}${r.pick(['', ` LIMIT ${1 + r.below(5)}`])}`,
+      () => `${grouped}${aggs.length ? r.pick([' HAVING a0 > 3', ' HAVING MAX(v) > 50', '']) : ''} ${order}`,
+      () => `SELECT DISTINCT ${shown.filter((x) => !/LOWER/.test(x)).concat(by.includes('s') ? `${SHOW.s} t` : [])} FROM en${w} ORDER BY 1, ${by.length}`,
+      () => `SELECT COUNT(*) n FROM (SELECT DISTINCT ${by} FROM en${w}) q`,
+      () => `SELECT COUNT(DISTINCT ${by}) n, COUNT(DISTINCT ${by}) m FROM en${w}`,
+      () => `SELECT e.id, e.v FROM en e JOIN (SELECT ${by.map((c) => `${c} k_${c}`)}, ${r.pick(['MIN', 'MAX'])}(v) m FROM en${w} GROUP BY ${by}) q ON ${by.map((c) => `q.k_${c} = e.${c}`).join(' AND ')} AND q.m = e.v ORDER BY 1`,
+    );
+  },
+};
