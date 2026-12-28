@@ -70,6 +70,18 @@ struct Work {
 /// TABLE (a comment, so SHOW CREATE TABLE and the parser do not see it).
 const FK_MADE: &str = "/*nadb:fk*/";
 
+/// A user's CREATE TABLE as it is kept: without comments that are that mark.
+pub(crate) fn unmarked(sql: &str) -> std::borrow::Cow<'_, str> {
+    let Some(toks) = sql.contains(FK_MADE).then(|| crate::lexer::tokenize(sql).ok()).flatten() else { return sql.into() };
+    let (mut out, mut at) = (String::with_capacity(sql.len()), 0);
+    for t in &toks {
+        out.push_str(&sql[at..t.start].replace(FK_MADE, "/**/"));
+        out.push_str(&sql[t.start..t.end]);
+        at = t.end;
+    }
+    out.into()
+}
+
 /// Can this index serve the foreign key: its first columns are the key's,
 /// in order and whole?
 fn serves(ix: &Index, fk: &ForeignKey) -> bool {
@@ -1724,6 +1736,8 @@ pub(crate) fn with_fk_indexes(ct: &CreateTable, def: &TableDef) -> Result<Option
         return Ok(None);
     }
     let Ok(mut w) = Work::from(ct, def) else { return Ok(None) };
+    // (A comment that says so is the user's.)
+    w.made.clear();
     w.fk_indexes(&[], &[])?;
     if w.made.is_empty() {
         return Ok(None);

@@ -485,7 +485,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 crate::fk::check_create(cat, &def)?;
             }
             let mut v = id.to_be_bytes().to_vec();
-            v.extend_from_slice(fk_sql.as_deref().unwrap_or(sql.trim()).as_bytes());
+            v.extend_from_slice(fk_sql.as_deref().unwrap_or(&crate::alter::unmarked(sql.trim())).as_bytes());
             batch.put(catalog_table_key(&name), v);
             batch.put(catalog_next_id_key(), (id + 1).to_le_bytes().to_vec());
             if let Some(start) = def.auto_increment_start {
@@ -2931,6 +2931,11 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         db.ok("CREATE TABLE ch (id INT PRIMARY KEY, p INT, q INT, KEY kp (p) COMMENT '/*nadb:fk*/', FOREIGN KEY (p) REFERENCES pa (id))");
         db.ok("ALTER TABLE ch ADD KEY kpq (p, q)");
         assert!(db.q("SHOW CREATE TABLE ch").contains("KEY `kp` "));
+        for (t, more) in [("c1", ""), ("c2", ", FOREIGN KEY (q) REFERENCES pa (id)")] {
+            db.ok(&format!("CREATE TABLE {} (id INT PRIMARY KEY, p INT, q INT, KEY /*nadb:fk*/ kp (p), FOREIGN KEY (p) REFERENCES pa (id){})", t, more));
+            db.ok(&format!("ALTER TABLE {} ADD KEY kpq (p, q)", t));
+            assert!(db.q(&format!("SHOW CREATE TABLE {}", t)).contains("KEY `kp` "));
+        }
     }
 
     #[test]

@@ -663,8 +663,12 @@ until then. `query()` of mysql2 writes values into the text itself, and
 
 A parameter is known by where its `?` stands, never by what a text says
 (`parser::parse_marked`; part `marks` of `compat` writes such texts). For the same reason
-a name in backticks cannot hold the characters 1 to 3 (1064; MySQL takes
-them): names of nadb's own have them.
+a name in backticks cannot begin with the characters 1 to 3, and that of a table or
+database not hold them (1064; MySQL takes them): names of nadb's own have them.
+What a select item with a `?` or a user variable is called goes into the text as `AS
+'...'` after the value; no comment means anything to nadb but the hints.
+A column whose name begins with `@` is still taken for a variable and read as NULL: give
+`@x` in a derived table a name (`SELECT q.x FROM (SELECT @x AS x) q`).
 
 Measured against MySQL 8.0.45 with 60,000 random statements (`compat`, part
 `params`). Not the same:

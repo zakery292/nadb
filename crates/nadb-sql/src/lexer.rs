@@ -96,8 +96,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     // No name holds a NUL, as MySQL (1064): the hidden
                     // columns' names start with one (P228).
                     Some(0) => return Err(LexError { pos: i, msg: "a name cannot hold a NUL character".into() }),
-                    // (These are in the names that nadb gives inside.)
-                    Some(1..=3) => return Err(LexError { pos: i, msg: "a name cannot hold the characters 1 to 3".into() }),
+                    // (The names that nadb gives inside begin with these, and
+                    // no title does. Between a database and its table
+                    // they stand too: `Parser::table`, and before a dot.)
+                    Some(1..=3) if s.is_empty() || b[i..].iter().position(|c| *c == b'`').is_some_and(|n| b[i + n + 1..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'.')) => return Err(LexError { pos: i, msg: "a name cannot begin with the characters 1 to 3, nor a table's hold them".into() }),
                     Some(&x) => {
                         s.push(x);
                         i += 1;
@@ -273,7 +275,11 @@ mod tests {
         for c in 0..4u8 {
             assert!(tokenize(&format!("SELECT `{}agg`.`0`", c as char)).is_err());
         }
-        assert!(tokenize("SELECT `\u{4}a`, '\u{1}a'").is_ok());
+        assert!(tokenize("SELECT `x\u{1}t` . id").is_err());
+        assert!(tokenize("SELECT `\u{4}a`, '\u{1}a', q.`CONCAT('\u{1}', a)` FROM q").is_ok());
+        for sql in ["SELECT 1 FROM `a\u{1}b`", "SELECT 1 FROM a `b\u{2}`", "SELECT 1 FROM a AS `b\u{3}`", "SELECT 1 FROM (SELECT 1) `b\u{1}`", "WITH `b\u{1}` AS (SELECT 1) SELECT 1", "CREATE TABLE d.`a\u{1}b` (a INT)", "INSERT INTO t (a) VALUES (1) AS `n\u{1}`"] {
+            assert!(crate::parse_script(sql).is_err(), "{}", sql);
+        }
     }
 
     #[test]

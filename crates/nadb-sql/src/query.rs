@@ -46,7 +46,7 @@ mod years;
 mod behind;
 #[path = "about.rs"]
 pub(crate) mod about;
-pub use about::{named, titled as variable_titled, VARIABLE};
+pub use about::{named, VARIABLE};
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]

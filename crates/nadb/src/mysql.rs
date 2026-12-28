@@ -912,16 +912,34 @@ fn fit(lit: &str, place: Place) -> std::borrow::Cow<'_, str> {
     })
 }
 
-/// The SQL with each `?` replaced by its literal.
-pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> String {
-    let mut out = String::with_capacity(sql.len() + lits.iter().map(|l| l.len()).sum::<usize>());
-    let mut last = 0;
-    for (i, (p, l)) in at.iter().zip(lits).enumerate() {
-        out.push_str(&sql[last..*p]);
-        out.push_str(&fit(l, places.get(i).copied().unwrap_or(Place::Plain)));
-        last = p + 1;
+/// The SQL with each `?` replaced by its literal, and the `titles` of its
+/// select items after them (`typed::Typed`).
+pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String], titles: &[(usize, String)]) -> String {
+    let puts: Vec<_> = at.iter().zip(lits).enumerate().map(|(i, (p, l))| (*p, p + 1, fit(l, places.get(i).copied().unwrap_or(Place::Plain)))).collect();
+    put(sql, &puts, titles)
+}
+
+/// `sql` with other text at some places (from, to, text), and names for the
+/// select items that end at `titles`. (Nothing in the text says that a name
+/// was given: what a comment says is the user's, P443.)
+fn put<T: AsRef<str>>(sql: &str, puts: &[(usize, usize, T)], titles: &[(usize, String)]) -> String {
+    let mut out = String::with_capacity(sql.len() + puts.iter().map(|p| p.2.as_ref().len()).sum::<usize>() + titles.iter().map(|t| t.1.len() + 8).sum::<usize>());
+    let (mut last, mut titles) = (0, titles.iter().peekable());
+    let upto = |out: &mut String, titles: &mut std::iter::Peekable<std::slice::Iter<(usize, String)>>, mut last: usize, end: usize| {
+        while let Some((at, t)) = titles.next_if(|t| t.0 <= end) {
+            out.push_str(&sql[last..*at]);
+            out.push_str(" AS ");
+            out.push_str(&quote(t.as_bytes()));
+            last = *at;
+        }
+        out.push_str(&sql[last..end]);
+    };
+    for (from, end, text) in puts {
+        upto(&mut out, &mut titles, last, *from);
+        out.push_str(text.as_ref());
+        last = *end;
     }
-    out.push_str(&sql[last..]);
+    upto(&mut out, &mut titles, last, sql.len());
     out
 }
 
@@ -1915,7 +1933,7 @@ impl Conn {
                 self.named.remove(&key);
                 // Read with a value in each place, as EXECUTE will send it.
                 let at = placeholders(&text);
-                let filled = bind(&text, &at, &[], &vec!["1".to_string(); at.len()]);
+                let filled = bind(&text, &at, &[], &vec!["1".to_string(); at.len()], &[]);
                 let first = filled.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
                 if matches!(first.as_str(), "PREPARE" | "EXECUTE" | "DEALLOCATE" | "USE" | "BEGIN" | "START" | "LOCK" | "UNLOCK") {
                     return Err((1295, "HY000", "This command is not supported in the prepared statement protocol yet".into()));
@@ -1964,7 +1982,7 @@ impl Conn {
                     let lits = vals.iter().map(|v| as_sent(v)).collect();
                     vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits));
                 }
-                Ok(Some(Some(bind(text, &at, &places, &vals))))
+                Ok(Some(Some(bind(text, &at, &places, &vals, &typed.titles))))
             }
             _ => {
                 if t.next().is_some() {
@@ -2791,7 +2809,7 @@ impl Conn {
                                     Ok(l) => {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
                                         let l = if n == 0 { l } else { kept(&st.places, &sent, st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l)) };
-                                        let sql = bind(&st.sql, &st.at, &st.places, &l);
+                                        let sql = bind(&st.sql, &st.at, &st.places, &l, &st.typed.titles);
                                         self.query(&sql, Some(()));
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),
@@ -3902,7 +3920,7 @@ mod tests {
         let q = "SELECT ? FROM t WHERE a = ? ORDER BY ?, b LIMIT ?, ?";
         let at = placeholders(q);
         let lits: Vec<String> = ["1", "2", "3", "'4'", "5"].iter().map(|x| x.to_string()).collect();
-        assert_eq!(bind(q, &at, &places(q, &at), &lits), "SELECT 1 FROM t WHERE a = 2 ORDER BY NULL, b LIMIT 4, 5");
+        assert_eq!(bind(q, &at, &places(q, &at), &lits, &[]), "SELECT 1 FROM t WHERE a = 2 ORDER BY NULL, b LIMIT 4, 5");
     }
 
     #[test]
@@ -3921,11 +3939,11 @@ mod tests {
         assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(CAST((1) AS BINARY)) b, (1) + 1 c");
         let null = HashMap::from([("@b".to_string(), crate::uservars::after(Some(&"0x61".to_string()), "NULL".into()))]);
         assert_eq!(put_vars("SELECT s IN (@b, 'b')", &null).unwrap(), "SELECT s IN (CAST(NULL AS BINARY), 'b')");
-        assert_eq!(put_vars("SELECT @b", &HashMap::from([("@b".to_string(), "0x".to_string())])).unwrap(), "SELECT CAST('' AS BINARY) AS `@b`");
+        assert_eq!(put_vars("SELECT @b", &HashMap::from([("@b".to_string(), "0x".to_string())])).unwrap(), "SELECT CAST('' AS BINARY) AS '@b'");
         assert_eq!(put_vars("SELECT COLLATION(@none)", &vars).unwrap(), "SELECT COLLATION(CAST(NULL AS BINARY))");
         let vars = HashMap::from([("@b".to_string(), crate::uservars::tagged("'a'".into(), "utf8mb4_bin"))]);
         assert_eq!(put_vars("SELECT 'A' = @b", &vars).unwrap(), "SELECT 'A' = CAST('a' AS nadb variable utf8mb4_bin)");
-        assert_eq!(put_named("SELECT UPPER(@B)", &vars, true).unwrap(), "SELECT UPPER(/*nadb @B*/CAST('a' AS nadb variable utf8mb4_bin)/*nadb*/)");
+        assert_eq!(put_named("SELECT UPPER(@B)", &vars, true).unwrap(), "SELECT UPPER(CAST('a' AS nadb variable utf8mb4_bin)) AS 'UPPER(@B)'");
     }
 
     #[test]
@@ -3933,7 +3951,7 @@ mod tests {
         let sql = "SELECT '?', `a?`, \"?\" -- ?\n, ? /* ? */ FROM t WHERE x = ? AND y = 'it\\'s ?'";
         let at = placeholders(sql);
         assert_eq!(at.len(), 2);
-        assert_eq!(bind(sql, &at, &places(sql, &at), &["1".into(), quote(b"o'k")]), "SELECT '?', `a?`, \"?\" -- ?\n, 1 /* ? */ FROM t WHERE x = 'o\\'k' AND y = 'it\\'s ?'");
+        assert_eq!(bind(sql, &at, &places(sql, &at), &["1".into(), quote(b"o'k")], &[]), "SELECT '?', `a?`, \"?\" -- ?\n, 1 /* ? */ FROM t WHERE x = 'o\\'k' AND y = 'it\\'s ?'");
         assert_eq!(quote(&[0xff, 0]), "X'ff00'");
     }
 
@@ -4148,14 +4166,12 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
     if !sql.contains('@') || vars.is_empty() && !["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|f| contains_ci(sql, f)) {
         return None;
     }
-    // (No comment within one.)
-    let titles = titles && !sql.contains("/*!");
     let toks = nadb_sql::lexer::tokenize(sql).ok()?;
     // (SET names the variables themselves, also in a dump's /*!40014 SET ...*/.)
     if matches!(&toks[0].tok, Tok::Word(w) if w.eq_ignore_ascii_case("SET")) {
         return None;
     }
-    let (mut out, mut at, mut depth) = (String::with_capacity(sql.len()), 0, 0i32);
+    let (mut puts, mut names, mut depth) = (Vec::new(), Vec::new(), 0i32);
     for (i, t) in toks.iter().enumerate() {
         match &t.tok {
             Tok::Sym("(") => depth += 1,
@@ -4168,7 +4184,6 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                 let first = i > 0 && word(&toks[i - 1].tok, "SELECT");
                 let item = depth == 0 && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
-                out.push_str(&sql[at..t.start]);
                 // (Not a LIMIT: MySQL takes no variable there.)
                 let value = match place(&toks, i) {
                     Place::Item => "NULL".into(),
@@ -4182,16 +4197,23 @@ fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<
                     _ if v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
                     _ => v.to_string(),
                 };
-                out.push_str(&if titles && !(item && last) { nadb_sql::query::variable_titled(&sql[t.start..t.end], &value) } else { value });
                 if item && last {
-                    out.push_str(&format!(" AS `{}`", w));
+                    names.push((t.end, w.clone()));
                 }
-                at = t.end;
+                puts.push((t.start, t.end, value));
             }
             _ => {}
         }
     }
-    (at > 0).then(|| out + &sql[at..])
+    if puts.is_empty() {
+        return None;
+    }
+    if titles && contains_ci(sql, "SELECT") {
+        // (Where it cannot be read, the variables that stand alone at least.)
+        let all = nadb_sql::parser::titles(sql, &puts.iter().map(|p| p.0).collect::<Vec<_>>());
+        names = if all.is_empty() { names } else { all };
+    }
+    Some(put(sql, &puts, &names))
 }
 
 /// `SET @a = <text>, ...`: the user variables and what each is set to.

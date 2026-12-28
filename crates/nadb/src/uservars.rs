@@ -270,8 +270,12 @@ pub fn reads(sql: &str, vars: &std::collections::HashSet<String>) -> bool {
     !vars.is_empty() && tokenize(sql).is_ok_and(|l| l.iter().any(|t| variable(&t.tok).is_some_and(|v| vars.contains(&v))))
 }
 
-/// A name in backticks.
+/// A name after AS: in backticks, or as a text where it holds what a name
+/// cannot (lexer.rs).
 pub fn quoted(name: &str) -> String {
+    if name.bytes().any(|b| b < 4) {
+        return crate::mysql::quote(name.as_bytes());
+    }
     format!("`{}`", name.replace('`', "``"))
 }
 

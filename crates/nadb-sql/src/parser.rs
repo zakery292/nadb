@@ -5,8 +5,6 @@
 use crate::ast::*;
 use crate::fullname;
 use crate::lexer::{tokenize, Tok, Token};
-use crate::query::params::{CLOSE, OPEN};
-use crate::query::about::{CLOSES, OPENS};
 
 #[path = "rows.rs"]
 pub(crate) mod rows;
@@ -77,25 +75,16 @@ pub struct Parser<'a> {
     said_id: bool,
     /// Where the parameters stand (`parse_marked`), in order.
     params: &'a [usize],
+    /// Where user variables stand that a front end puts values for, in
+    /// order, and the names of the select items that this or a parameter
+    /// changes: where each ends.
+    variables: &'a [usize],
+    titles: Vec<(usize, String)>,
 }
 
 /// What MySQL leaves out at the front of a column's name.
 fn unseen(c: char) -> bool {
     c == ' ' || c.is_ascii_control()
-}
-
-/// The `/* */` comments in what stands between two tokens.
-fn comments(gap: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let mut at = 0;
-    std::iter::from_fn(move || loop {
-        let rest = &gap[at..];
-        let from = at + rest.find(['/', '#', '-'])?;
-        if gap[from..].starts_with("/*") && !gap[from..].starts_with("/*!") {
-            at = gap[from + 2..].find("*/").map_or(gap.len(), |n| from + n + 4);
-            return Some(from..at);
-        }
-        at = if gap[from..].starts_with('/') { from + 1 } else { gap[from..].find('\n').map_or(gap.len(), |n| from + n) };
-    })
 }
 
 /// An interval (`INTERVAL 1 DAY`) where it is read: what follows it says
@@ -171,7 +160,7 @@ type R<T> = Result<T, ParseError>;
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false, params: &[] })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, db: None, three: false, told_db: false, own: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false, params: &[], variables: &[], titles: Vec::new() })
     }
 
     /// Its statements are read for a session whose database is `db` ("": none).
@@ -321,12 +310,20 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    /// The name of a table, its alias or a database: without what nadb puts
+    /// between two of them (`upsert::OF_DB`, fullname.rs).
+    fn table(&mut self) -> R<String> {
+        if matches!(self.peek(), Tok::Quoted(n) if n.bytes().any(|b| b < 4)) {
+            return self.err("a table's name cannot hold the characters 1 to 3");
+        }
+        self.ident()
+    }
     /// `name` or `db`.`name` (kept as "db.name": the statement then
     /// names that database, whatever the session's is).
     fn table_name(&mut self) -> R<String> {
-        let n = self.ident()?;
+        let n = self.table()?;
         if self.eat_sym(".") {
-            return Ok(format!("{}.{}", n, self.ident()?));
+            return Ok(format!("{}.{}", n, self.table()?));
         }
         Ok(n)
     }
@@ -357,21 +354,18 @@ impl<'a> Parser<'a> {
     /// `name`, `db`.`name`, with an optional alias (`AS a` or a bare name).
     fn table_ref(&mut self, alias: bool) -> R<TableRef> {
         let mut db = None;
-        let mut name = self.ident()?;
+        let mut name = self.table()?;
         if self.eat_sym(".") {
             db = Some(name);
-            name = self.ident()?;
+            name = self.table()?;
         }
         let alias = if !alias {
             None
         } else if self.eat_kw("AS") {
-            Some(self.ident()?)
+            Some(self.table()?)
         } else {
             match self.peek().clone() {
-                Tok::Quoted(a) => {
-                    self.bump();
-                    Some(a)
-                }
+                Tok::Quoted(_) => Some(self.table()?),
                 Tok::Word(a) if !is_clause_word(&a) => {
                     self.bump();
                     Some(a)
@@ -573,12 +567,11 @@ impl<'a> Parser<'a> {
             let sub = self.select()?;
             self.expect_sym(")")?;
             self.eat_kw("AS");
-            let name = match self.peek().clone() {
-                Tok::Quoted(a) => a,
-                Tok::Word(a) if !is_clause_word(&a) => a,
+            let name = match self.peek() {
+                Tok::Quoted(_) => self.table()?,
+                Tok::Word(a) if !is_clause_word(a) => self.table()?,
                 _ => return self.err("Every derived table must have its own alias".to_string()),
             };
-            self.bump();
             let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
             return Ok(TableRef { db: None, name: name.clone(), alias: Some(name), sub: Some(Box::new(sub)), cols, shared: None, lateral, hints: Vec::new() });
         }
@@ -630,7 +623,7 @@ impl<'a> Parser<'a> {
         let base = self.ctes.len();
         let r = (|| {
             loop {
-                let name = self.ident()?;
+                let name = self.table()?;
                 if self.ctes[base..].iter().any(|c| c.name == name) {
                     return self.err(format!("Not unique table/alias: '{}'", name));
                 }
@@ -921,42 +914,21 @@ impl<'a> Parser<'a> {
     }
 
     /// The title of the select item from token `first` up to here: as it was
-    /// written, with `?` and the names of variables where a front end put
-    /// their values between two comments. (Only a comment is one: a text
-    /// that holds the same is the user's.)
+    /// written.
     fn written(&self, first: usize) -> String {
-        let mut out = String::new();
-        let mut skips: Option<&str> = None; // ... up to this comment
-        for i in first..self.p {
-            let t = &self.toks[i];
-            let mut gap = &self.src[if i == 0 { 0 } else { self.toks[i - 1].end }..t.start];
-            if i == first {
-                // (Only a value's own comment is a part of the item.)
-                let last = comments(gap).last().filter(|c| c.end == gap.len() && (&gap[c.clone()] == OPEN || gap[c.clone()].starts_with(OPENS)));
-                gap = last.map_or("", |c| &gap[c.start..]);
-            }
-            let mut at = 0;
-            for c in comments(gap) {
-                let text = &gap[c.clone()];
-                if skips.is_none() && (text == OPEN || text.starts_with(OPENS)) {
-                    out.push_str(&gap[at..c.start]);
-                    out.push_str(if text == OPEN { "?" } else { &text[OPENS.len()..text.len() - 2] });
-                    skips = Some(if text == OPEN { CLOSE } else { CLOSES });
-                } else if skips == Some(text) {
-                    (skips, at) = (None, c.end);
-                }
-            }
-            if skips.is_none() {
-                out.push_str(&gap[at..]);
-                out.push_str(if t.tok == Tok::Sym("|\u{1}") { "||" } else { &self.src[t.start..t.end] });
-            }
-        }
         // (MySQL looks one word ahead after a name: the blanks there are in the title.)
         let (last, next) = (&self.toks[self.p - 1], &self.toks[self.p]);
-        if skips.is_none() && matches!(&last.tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";")) {
-            out.push_str(self.src.get(last.end..next.start).filter(|t| t.bytes().all(|c| c.is_ascii_whitespace())).unwrap_or(""));
+        let name = matches!(&last.tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";"));
+        let blanks = self.src.get(last.end..next.start).filter(|t| name && t.bytes().all(|c| c.is_ascii_whitespace())).map_or(0, str::len);
+        let (mut out, mut at) = (String::new(), self.toks[first].start);
+        for i in first..self.p {
+            let t = &self.toks[i];
+            let as_written = if self.param(i).is_some() { "?" } else if t.tok == Tok::Sym("|\u{1}") { "||" } else { continue };
+            out.push_str(&self.src[at..t.start]);
+            out.push_str(as_written);
+            at = t.end;
         }
-        out
+        out + &self.src[at..last.end + blanks]
     }
 
     /// Of 'a' 'b' the first names the column.
@@ -1027,12 +999,9 @@ impl<'a> Parser<'a> {
                 let (from, before) = (self.toks[self.p].start, std::mem::take(&mut self.windows));
                 let e = self.expr()?;
                 // (Titled as written.)
-                // (A parameter's literal: `?`, params.rs.)
-                let first = self.toks.partition_point(|t| t.start < from);
-                let of_param = self.src[..from].ends_with(OPEN);
-                let raw = (self.windows || of_param || matches!(self.toks[self.p - 1].tok, Tok::Num(_)) && self.src[from..].starts_with("0b") || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| self.written(first))
-                    // (`infer` asks which items have no name of their own.)
-                    .filter(|_| self.params.is_empty() || (first..self.p).all(|i| self.param(i).is_none()))
+                let (first, end) = (self.toks.partition_point(|t| t.start < from), self.p);
+                let put = !(self.params.is_empty() && self.variables.is_empty()) && self.toks[first..end].iter().any(|t| [self.params, self.variables].iter().any(|l| l.binary_search(&t.start).is_ok()));
+                let raw = (self.windows || put || matches!(self.toks[self.p - 1].tok, Tok::Num(_)) && self.src[from..].starts_with("0b") || matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Func(..) | Expr::Case { .. } | Expr::Cast { .. } | Expr::Json { .. } | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Is { .. } | Expr::Subquery(..) | Expr::Exists(..))).then(|| self.written(first))
                     .or_else(|| self.first_text(from))
                     // (A text is named by itself, `query::expr_text`.)
                     .or_else(|| if let Expr::Lit(Lit::Str(t)) = &e { t.starts_with(unseen).then(|| t.clone()) } else { None });
@@ -1059,6 +1028,9 @@ impl<'a> Parser<'a> {
                 let named = if let Expr::Func(n, a) = &e { if let ("name_const", Some(Expr::Lit(Lit::Str(t)))) = (n.as_str(), a.first()) { Some(t.clone()) } else { None } } else { None };
                 // (MySQL leaves out what is not printed at the front of a
                 // name. So none is one of nadb's own, `\u{0}row`.)
+                if let (true, None, None, Some(t)) = (put, &alias, &named, &raw) {
+                    self.titles.push((self.toks[end - 1].end, t.clone()));
+                }
                 items.push(SelItem::Expr(e, alias.or(named).or(raw).map(|a| if a.starts_with(unseen) { a.trim_start_matches(unseen).to_string() } else { a })));
             }
             if !self.eat_sym(",") {
@@ -1458,7 +1430,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            Stmt::DropDatabase { name: self.ident()?, if_exists }
+            Stmt::DropDatabase { name: self.table()?, if_exists }
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "TABLE") {
             let at = self.p;
             self.bump();
@@ -2726,7 +2698,7 @@ impl<'a> Parser<'a> {
         // being inserted, read as VALUES(col) (which it replaces).
         let mut alias: Option<(String, Option<Vec<String>>)> = None;
         if select.is_none() && self.eat_kw("AS") {
-            let name = self.ident()?;
+            let name = self.table()?;
             let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
             alias = Some((name, cols));
         }
@@ -3548,18 +3520,35 @@ pub fn parse_script(src: &str) -> Result<Vec<Parsed>, ParseError> {
 
 /// The same for a session whose database is `db`.
 pub fn parse_in(src: &str, db: &str) -> Result<Vec<Parsed>, ParseError> {
-    parse_marked(src, db, &[])
+    marked(src, db, &[], &[]).map(|x| x.0)
 }
 
 /// The same of a statement with parameters: a text (`params::MARK`) stands at
-/// each byte offset of `params`, and is read as `Lit::Param`.
-pub fn parse_marked(src: &str, db: &str, params: &[usize]) -> Result<Vec<Parsed>, ParseError> {
-    let mut p = Parser { params, ..Parser::new(src)?.in_db(db) };
+/// each byte offset of `params`, and is read as `Lit::Param`. Also what the
+/// select items are called that have one and no name of their own, by where
+/// they end: values are to be put there, and the names after them.
+pub fn parse_marked(src: &str, db: &str, params: &[usize]) -> Result<(Vec<Parsed>, Titles), ParseError> {
+    marked(src, db, params, &[])
+}
+
+/// What the select items are called that have a user variable of those that
+/// stand at `variables`, as in `parse_marked`. (Nothing: not to be read.)
+pub fn titles(src: &str, variables: &[usize]) -> Titles {
+    marked(src, "", &[], variables).map_or(Vec::new(), |x| x.1)
+}
+
+pub type Titles = Vec<(usize, String)>;
+
+fn marked(src: &str, db: &str, params: &[usize], variables: &[usize]) -> Result<(Vec<Parsed>, Titles), ParseError> {
+    let mut p = Parser { params, variables, ..Parser::new(src)?.in_db(db) };
     let mut out = Vec::new();
     while let Some(s) = p.next_stmt()? {
         out.push(s);
     }
-    Ok(out)
+    // (What is read twice is one item.)
+    p.titles.sort();
+    p.titles.dedup_by_key(|t| t.0);
+    Ok((out, p.titles))
 }
 
 #[cfg(test)]

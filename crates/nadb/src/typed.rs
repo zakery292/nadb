@@ -3,6 +3,7 @@
 //! statement while the tables stay as they are, so each execution only
 //! writes its values as literals of their types.
 
+use nadb_sql::parser::Titles;
 use nadb_sql::query::params::{infer, write, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
@@ -18,6 +19,9 @@ pub struct Typed {
     /// Their types since a value was of another kind, or a table changed
     /// (MySQL prepares again).
     held: Option<Vec<Ty>>,
+    /// What the select items with a parameter are called, by where they end
+    /// in the statement.
+    pub titles: Titles,
 }
 
 /// What a parameter of the protocol's type `t` was sent as, by its literal.
@@ -110,6 +114,7 @@ impl Typed {
             // (Known by where it stands: never by its text, which can also be
             // the user's, P443.)
             let (mut text, mut marks, mut last) = (String::with_capacity(sql.len() + 2 * at.len()), Vec::with_capacity(at.len()), 0);
+            let mut written = Vec::with_capacity(at.len());
             for (i, p) in at.iter().enumerate() {
                 text.push_str(&sql[last..*p]);
                 marks.push(text.len());
@@ -118,14 +123,21 @@ impl Typed {
                     Some(super::Place::Item) => "NULL",
                     _ => MARK,
                 });
+                written.push(text.len() - marks[i]);
                 last = p + 1;
             }
             text.push_str(&sql[last..]);
             let s = nadb_sql::exec::Session { database: db.to_string(), ..Default::default() };
-            let types = nadb_sql::parser::parse_marked(&text, db, &marks).ok().and_then(|p| match p.as_slice() {
+            let (parsed, titles) = nadb_sql::parser::parse_marked(&text, db, &marks).unwrap_or_default();
+            // (Each place there is as long as what stands there, here it is one `?`.)
+            self.titles = titles.into_iter().map(|(end, t)| {
+                let before = marks.partition_point(|m| *m < end);
+                (at[before - 1] + 1 + (end - marks[before - 1] - written[before - 1]), t)
+            }).collect();
+            let types = match parsed.as_slice() {
                 [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
                 _ => None,
-            });
+            };
             // (Tables changed since: the parameters keep the types they have,
             // as in MySQL.)
             if let Some((_, _, _, Some(p))) = &self.of {

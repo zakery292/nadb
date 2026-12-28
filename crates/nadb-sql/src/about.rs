@@ -69,15 +69,6 @@ fn bare(e: &Expr) -> Expr {
     })
 }
 
-/// What a front end puts around the value of the user variable `name`, so
-/// that a title has the name: `/*nadb @x*/'a'/*nadb*/`.
-pub fn titled(name: &str, value: &str) -> String {
-    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_$.".contains(&b)) { format!("{}{}*/{}{}", OPENS, name, value, CLOSES) } else { value.to_string() }
-}
-
-pub(crate) const OPENS: &str = "/*nadb ";
-pub(crate) const CLOSES: &str = "/*nadb*/";
-
 fn has_variable(e: &Expr) -> bool {
     let mut any = false;
     walk(e, &mut |x| any |= variable(x).is_some());
@@ -697,21 +688,6 @@ mod tests {
         d.ok("INSERT INTO p VALUES (3, 5, 1, NULL, NULL, NULL, 'M')");
         d.ok("INSERT INTO q VALUES (1, 'x'), (3, 'x')");
         assert_eq!(d.q("SELECT p.i AS s, COUNT(*) FROM p JOIN q USING (id) GROUP BY s ORDER BY s"), "5|1, 9|1");
-    }
-
-    // (Answers of MySQL 8.0.45.)
-    #[test]
-    fn titles_name_the_variables() {
-        let v = super::titled;
-        let title = |item: String| match crate::parse_script(&format!("SELECT {}, 2", item)).unwrap().pop().unwrap().stmt {
-            crate::ast::Stmt::Select(s) => crate::views::title(&s.items[0]),
-            _ => unreachable!(),
-        };
-        assert_eq!(title(format!("UPPER({}) + {}", v("@x", "'a*/b'"), v("@n", "(5)"))), "UPPER(@x) + @n");
-        assert_eq!(title(format!("{} = 1", v("@x", "'a'"))), "@x = 1");
-        assert_eq!(title(format!("1 + {}", v("@n", "(5)"))), "1 + @n");
-        assert_eq!(title("/* a */ UPPER(b)".into()), "UPPER(b)");
-        assert_eq!(v("@a*/b", "1"), "1");
     }
 
     /// (Measured on MySQL 8.0.45: a variable is as strong as a column.)

@@ -67,8 +67,6 @@ pub struct Param {
     /// Of the type of what stands beside it or of a function's argument, and
     /// stays one: a number sent for a text is not what the next value is.
     pub beside: bool,
-    /// In a select item that is titled as written.
-    pub titled: bool,
 }
 
 /// What a value was sent as.
@@ -89,11 +87,6 @@ fn marked(e: &Expr) -> Option<usize> {
     if let Expr::Lit(Lit::Param(i)) = e { Some(*i) } else { None }
 }
 
-/// Around the literal of a parameter whose select item is titled as
-/// written: the title says `?` (`parser::Parser::written`).
-pub const OPEN: &str = "/*?*/";
-pub const CLOSE: &str = "/*;*/";
-
 /// Written where a parameter stands, for `parse_marked`.
 pub const MARK: &str = "'?'";
 
@@ -110,7 +103,6 @@ struct Infer<'a> {
     ctx: Ctx,
     out: Vec<Param>,
     told: Vec<bool>,
-    titled: bool,
     unsigned: bool,
     beside: bool,
 }
@@ -118,7 +110,7 @@ struct Infer<'a> {
 /// The parameters of `st`, which has `n` of them, read by `parse_marked`.
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false, titled: false }; n], told: vec![false; n], titled: false, unsigned: false, beside: false };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false }; n], told: vec![false; n], unsigned: false, beside: false };
     // (A view is a table of its columns here.)
     for (name, v) in cat.views.iter() {
         Arc::make_mut(&mut i.cat.to_mut().tables).entry(name.clone()).or_insert_with(|| v.def.clone());
@@ -366,9 +358,7 @@ impl Infer<'_> {
         for (k, it) in out.items.iter_mut().enumerate() {
             match it {
                 SelItem::Expr(e, alias) => {
-                    let before = std::mem::replace(&mut self.titled, alias.is_none());
                     *e = self.settle(e, want.get(k).copied().flatten(), if want.is_empty() { At::Value } else { At::Column }, &of);
-                    self.titled = before;
                     let name = alias.clone().unwrap_or_else(|| if let Expr::Col(_, n) = &*e { n.clone() } else { expr_text(e) });
                     let kind = match &*e {
                         Expr::Col(q, n) if !n.starts_with('@') => locate(&of, q.as_deref(), n).map(|(s, c)| of[s].def.columns[c].kind.clone()),
@@ -428,7 +418,7 @@ impl Infer<'_> {
 
     fn ty(&self, e: &Expr, of: &Sources) -> Ty {
         if let Expr::Subquery(sub) = e {
-            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), titled: false, unsigned: false, beside: false };
+            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, beside: false };
             return i.select(sub, &[of], &[], None).and_then(|(_, c)| Some(column_ty(&c.first()?.kind))).unwrap_or(Ty::Text);
         }
         if let Expr::Lit(Lit::Null) = e {
@@ -533,7 +523,7 @@ impl Infer<'_> {
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside, titled: self.titled };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, beside: self.beside };
             }
             return null_of(ty);
         }
@@ -793,11 +783,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
     let types = if kept { types } else { held.insert(now).clone() };
     (0..lits.len())
         .map(|i| {
-            let l = literal(types[i], &params[i], sent[i], &lits[i], &vals[i]);
-            if !params[i].titled {
-                return l;
-            }
-            format!("{}{}{}", OPEN, l, CLOSE)
+            literal(types[i], &params[i], sent[i], &lits[i], &vals[i])
         })
         .collect()
 }
@@ -1049,7 +1035,7 @@ mod tests {
                     text.replace_range(p..p + 1, t);
                     at.iter_mut().filter(|a| **a > p).for_each(|a| *a += t.len() - 1);
                 }
-                let st = crate::parser::parse_marked(&text, "", &at).unwrap().pop().unwrap().stmt;
+                let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
                 let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().iter().map(|p| p.ty).collect();
                 assert_eq!(got, want, "{:?}", text);
             }
@@ -1093,7 +1079,7 @@ mod tests {
 
     fn told(cat: &Catalog, sql: &str, temps: &Temps) -> Option<Vec<Param>> {
         let (text, at) = marked_text(sql);
-        let st = crate::parser::parse_marked(&text, "", &at).unwrap().pop().unwrap().stmt;
+        let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
         infer(&st, at.len(), cat, &Db::new().s, temps)
     }
 
@@ -1181,31 +1167,63 @@ mod tests {
         let title = |item: &str| {
             let Stmt::Select(s) = crate::parse_script(&format!("SELECT {} FROM pt", item)).unwrap().pop().unwrap().stmt else { panic!() };
             let SelItem::Expr(_, t) = s.items[0].clone() else { panic!() };
-            t.unwrap_or_default()
+            t
         };
-        let p = |v: &str| format!("{}{}{}", OPEN, v, CLOSE);
-        let var = |v: &str| crate::query::variable_titled("@n", v);
         for (item, want) in [
-            (format!("{} + {}", p("'a'"), p("2")), "? + ?"),
-            (p("5"), "?"),
-            (format!("CONCAT({}, 'b')", p("'a/*;*/ /*?*/'")), "CONCAT(?, 'b')"),
-            (format!("CONCAT({}, 'b')", var("CAST('a/*nadb*/b' AS CHAR)")), "CONCAT(@n, 'b')"),
-            (format!("{} + 1", var("(5)")), "@n + 1"),
-            // A text that says the same is a text.
-            ("CONCAT('/*?*/x/*;*/', 'b')".into(), "CONCAT('/*?*/x/*;*/', 'b')"),
-            ("CONCAT('/*nadb @x*/y/*nadb*/', 'b')".into(), "CONCAT('/*nadb @x*/y/*nadb*/', 'b')"),
-            ("CONCAT('/*nadb ', '*/')".into(), "CONCAT('/*nadb ', '*/')"),
-            ("CONCAT('|\u{1}', a |\u{1} b)".into(), "CONCAT('|\u{1}', a || b)"),
-            ("1 /* c */ + /* /*?*/ 2".into(), "1 /* c */ + /* /*?*/ 2"),
-            ("a + 1".into(), "a + 1"),
+            // Comments and texts of the user's, also those that were nadb's.
+            ("/*?*/ 1", None),
+            ("/*?*/1/*;*/", None),
+            ("/*nadb @x*/1/*nadb*/", None),
+            ("/*?*/ i + 1", Some("i + 1")),
+            ("/*?*/i/*;*/ + 1", Some("i/*;*/ + 1")),
+            ("/*nadb @x*/i/*nadb*/ + 1", Some("i/*nadb*/ + 1")),
+            ("CONCAT(/*?*/'a'/*;*/, 'b')", Some("CONCAT(/*?*/'a'/*;*/, 'b')")),
+            ("CONCAT('/*?*/x/*;*/', 'b')", Some("CONCAT('/*?*/x/*;*/', 'b')")),
+            ("CONCAT('/*nadb ', '*/')", Some("CONCAT('/*nadb ', '*/')")),
+            ("CONCAT('|\u{1}', a |\u{1} b)", Some("CONCAT('|\u{1}', a || b)")),
             // The front of what is not printed is not in a name (as MySQL).
-            ("'\u{1} \n a\u{1}b '".into(), "a\u{1}b "),
-            ("1 AS '\\0row'".into(), "row"),
-            ("1 '\u{1}'".into(), ""),
-            ("1 ` a`".into(), "a"),
+            ("'\u{1} \n a\u{1}b '", Some("a\u{1}b ")),
+            ("1 AS '\\0row'", Some("row")),
+            ("1 '\u{1}'", Some("")),
+            ("1 ` a`", Some("a")),
         ] {
-            assert_eq!(title(&item), want, "{}", item);
+            assert_eq!(title(item).as_deref(), want, "{}", item);
         }
+    }
+
+    /// What goes after an item that a value is put into, and where.
+    #[test]
+    fn items_with_a_parameter_or_a_variable_are_named() {
+        let named = |sql: &str| {
+            let (text, at) = marked_text(sql);
+            let (_, mut titles) = crate::parser::parse_marked(&text, "", &at).unwrap();
+            let mut out = text;
+            while let Some((at, t)) = titles.pop() {
+                out.insert_str(at, &format!(" AS <{}>", t));
+            }
+            out
+        };
+        for (sql, want) in [
+            ("SELECT ?, ? x, i, /*?*/ 1, /*?*/ ? /*;*/ FROM pt", "SELECT '?' AS <?>, '?' x, i, /*?*/ 1, /*?*/ '?' AS <?> /*;*/ FROM pt"),
+            ("SELECT CONCAT(?, '?1', /*?*/ 'a'), ? + 1", "SELECT CONCAT('?', '?1', /*?*/ 'a') AS <CONCAT(?, '?1', /*?*/ 'a')>, '?' + 1 AS <? + 1>"),
+            ("SELECT * FROM (SELECT ? UNION SELECT ?) q WHERE i IN (SELECT ? + 1)", "SELECT * FROM (SELECT '?' AS <?> UNION SELECT '?' AS <?>) q WHERE i IN (SELECT '?' + 1 AS <? + 1>)"),
+            ("SELECT (SELECT ?), EXISTS(SELECT ?)", "SELECT (SELECT '?' AS <?>) AS <(SELECT ?)>, EXISTS(SELECT '?' AS <?>) AS <EXISTS(SELECT ?)>"),
+            ("INSERT INTO pt (id, s) SELECT ?, s FROM pt WHERE id = ?", "INSERT INTO pt (id, s) SELECT '?' AS <?>, s FROM pt WHERE id = '?'"),
+            ("UPDATE pt SET s = ? WHERE id = ?", "UPDATE pt SET s = '?' WHERE id = '?'"),
+        ] {
+            // (`marked_text` takes the ? of a text and a comment too: not told apart there.)
+            let hidden = |t: &str| t.replace("/*?*/", "/*\u{5}*/").replace("'?1'", "'\u{5}1'");
+            let shown = named(&hidden(sql));
+            assert_eq!(shown.replace('\u{5}', "?"), want, "{}", sql);
+        }
+        let sql = "SELECT UPPER(@a), @a, /*nadb @a*/ @a = 1 x, @b FROM (SELECT @a) q";
+        let at: Vec<usize> = sql.match_indices("@a").map(|x| x.0).filter(|i| !sql[..*i].ends_with("nadb ")).collect();
+        let titles = crate::parser::titles(sql, &at);
+        assert_eq!(titles.iter().map(|t| (&sql[..t.0], &*t.1)).collect::<Vec<_>>(), [
+            ("SELECT UPPER(@a)", "UPPER(@a)"),
+            ("SELECT UPPER(@a), @a", "@a"),
+            ("SELECT UPPER(@a), @a, /*nadb @a*/ @a = 1 x, @b FROM (SELECT @a", "@a"),
+        ]);
     }
 
     #[test]

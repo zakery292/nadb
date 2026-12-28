@@ -22,10 +22,17 @@ module.exports = {
     const beside = () => r.one(() => `(1 = 1 OR v = ${mark()})`, () => `(d IS NOT NULL OR m > ${mark()})`, () => `NOT (1 = 0 AND v = ${mark()})`, () => `s <> ${mark()}`, () => `${mark()} = ${mark()}`, () => `COALESCE(s, ${mark()}) <> 'zz'`, () => `s NOT IN (${mark()}, 'zz')`);
     const test = () => r.one(() => `s ${cmp()} ${given()}`, () => `v ${cmp()} ${number()}`, () => `m > ${number()}`, () => `s IN (${given()}, ${given()})`, () => `d > DATE_ADD('2024-10-20', INTERVAL ${number()} DAY)`, () => `s = @q`);
     const both = () => (r.chance(0.5) ? `${beside()} AND ${test()}` : `${test()} AND ${beside()}`);
-    const item = () => r.one(() => mark(), given, () => `CONCAT(${mark()}, ${given()})`, () => `CONCAT(@q, ${mark()})`, () => `IF(v = ${number()}, ${mark()}, s)`, () => `UPPER(${given()})`, () => `m + ${number()}`, () => `HEX(CONCAT(s, ${mark()}))`, () => `/* ${r.pick(['c', '?', 'x /*?'])} */ LENGTH(${mark()})`,
+    const note = () => r.pick(NOTES);
+    const item = () => r.one(() => `${note()}${r.below(9)}${note()}`, () => `${note()} CONCAT(${note()}${given()}${note()}, ${note()}${mark()})${note()}`, () => `UPPER(${note()}@q${note()})`, () => `${note()}${given()}${note()}`, () => mark(), given, () => `CONCAT(${mark()}, ${given()})`, () => `CONCAT(@q, ${mark()})`, () => `IF(v = ${number()}, ${mark()}, s)`, () => `UPPER(${given()})`, () => `m + ${number()}`, () => `HEX(CONCAT(s, ${mark()}))`, () => `/* ${r.pick(['c', '?', 'x /*?'])} */ LENGTH(${mark()})`,
       () => `1 AS ${lit(text())}`, () => `ADDTIME('10:00:00', ${lit('\x01' + '2024-10-2' + r.below(9))})`);
     return r.one(
+      // (A name as MySQL gives it, outside a derived table.)
+      () => { const n = r.below(9); return { sql: `SELECT q.\`${n}\` FROM (SELECT ${note()}${n}${note()}, id FROM ma WHERE ${both()}) q ORDER BY id`, params: p }; },
+      () => ({ sql: `PREPARE pm FROM ${lit(`SELECT id, ${note()}?${note()}, ${note()} ${r.below(9)} FROM ma WHERE ${beside()} AND s = ? ORDER BY id`)}`, after: ['EXECUTE pm USING @q, @q'] }),
+      () => ({ sql: `CREATE OR REPLACE VIEW mv AS SELECT id, ${note()}${r.below(9)}${note()}, CONCAT(${note()}s, ${mark()}${note()}) FROM ma WHERE ${beside()}`, after: ['SELECT * FROM mv ORDER BY id', 'DROP VIEW mv'] }),
       () => ({ sql: `SELECT id FROM ma WHERE ${both()} ORDER BY id`, params: p }),
+      // (Not in a derived table: a column called @q is read as the variable, docs/10.)
+      () => ({ sql: `SELECT id, ${note()}@q${note()}, ${item()} FROM ma WHERE ${both()} ORDER BY id`, params: p }),
       () => ({ sql: `SELECT id, ${item()}, ${item()} FROM ma WHERE ${both()} ORDER BY id`, params: p }),
       () => ({ sql: `SELECT q.* FROM (SELECT id, ${item()}, s FROM ma WHERE ${both()}) q ORDER BY id`, params: p }),
       () => ({ sql: `SELECT ${mark()} x, COUNT(*) FROM ma WHERE ${both()} GROUP BY x HAVING COUNT(*) > 0`, params: p }),
@@ -35,4 +42,5 @@ module.exports = {
   },
 };
 const MARKS = ['\x01?0', '\x01?1', '?0', '?', '\x01', '\x02', "'?'", '/*?*/a/*;*/', '/*;*/', '/*nadb @q*/a/*nadb*/', '/*nadb ', '*/', '|\x01', '\x01agg', '\x01w0', '\x01c0', '\x00row', '\x00fx', '\x01 a', ' a', '2024-10-27\x1f01:30:00'];
+const NOTES = ['', '', '/*?*/', '/*;*/', '/*nadb @q*/', '/*nadb*/', '/*nadb x*/', '/* c */', '/*nadb:fk*/', '/*?0*/'];
 const lit = (t) => `'${t.replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\0/g, '\\0')}'`;

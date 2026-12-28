@@ -14,6 +14,10 @@ pub fn read<'a>(sql: &'a str, mode: Option<&str>) -> Result<Cow<'a, str>, String
     if !(quotes || pipes || real) {
         return Ok(sql.into());
     }
+    // (What is written for || cannot be the user's.)
+    if sql.contains("|\u{1}") && nadb_sql::lexer::tokenize(sql).is_ok_and(|t| t.iter().any(|t| sql[t.start..t.end] == *"|\u{1}")) {
+        return Err("a character 1 after | is no operator".into());
+    }
     let b = sql.as_bytes();
     let (mut out, mut i, mut joined) = (Vec::with_capacity(b.len()), 0, false);
     let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'@' | b'.') || c >= 0x80;
