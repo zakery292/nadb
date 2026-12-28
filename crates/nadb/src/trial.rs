@@ -39,6 +39,7 @@ pub fn run(ask: Ask) -> Result<(), String> {
         return Err(format!("{} is not empty and not from nadb try; nothing was changed. Name another folder with --dir", dir.display()));
     }
     folder(&dir)?;
+    all_own(&dir)?;
     let mut lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("pid")).map_err(|e| format!("{}: {}", at("pid"), e))?;
     if lock.try_lock().is_err() {
         return Err(format!("it runs already with {} (nadb try --stop --dir {} ends it)", dir.display(), dir.display()));
@@ -106,15 +107,39 @@ Ctrl-C stops it. The data stays in {}; the same command goes on with it.", base,
 
 /// The folder and what is in it is for its owner only (key, password, data).
 fn folder(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(err)?;
+    let me = std::fs::metadata("/proc/self").map_err(err)?.uid();
+    let owner = std::fs::metadata(dir).map_err(err)?.uid();
+    if owner != me {
+        return Err(format!("{} belongs to another user; nothing was changed. Name another folder with --dir", dir.display()));
+    }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(err)
 }
 
+/// (Asked once others cannot get in.) A link in the folder would carry the
+/// password to where somebody else reads it (review of 8b1be8c).
+fn all_own(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
+    let me = std::fs::metadata("/proc/self").map_err(err)?.uid();
+    for f in std::fs::read_dir(dir).map_err(err)? {
+        let f = f.map_err(err)?;
+        let m = std::fs::symlink_metadata(f.path()).map_err(err)?;
+        if !(m.is_dir() || m.is_file() && m.nlink() == 1) || m.uid() != me {
+            return Err(format!("{} is not a file of nadb try's own (a link, or another user's); nothing was started. Remove it or name another folder with --dir", f.path().display()));
+        }
+    }
+    Ok(())
+}
+
+/// Always a new file: never into one that is there, whoever can read that.
 fn write(to: &Path, text: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(to).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("{}: {}", to.display(), e))
+    let new = to.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&new).and_then(|mut f| f.write_all(text.as_bytes())).and_then(|_| std::fs::rename(&new, to)).map_err(|e| format!("{}: {}", to.display(), e))
 }
 
 fn conf_text(base: u16, key: &Path) -> String {
@@ -272,6 +297,38 @@ mod tests {
         assert!(!free(p));
         assert_ne!(free_from(p), Some(p));
         assert!(!free(u16::MAX));
+    }
+
+    #[test]
+    fn a_link_in_the_folder_carries_nothing_out() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("nadb-try-link-{}", std::process::id()));
+        let out = d.with_extension("public");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&out, "mine").unwrap();
+        std::fs::write(d.join(CONF), "").unwrap();
+        for name in ["client.cnf", "cluster.key", "pid", CONF, "0.log", "1"] {
+            let at = d.join(name);
+            for hard in [false, true] {
+                let _ = std::fs::remove_file(&at);
+                if hard { std::fs::hard_link(&out, &at).unwrap() } else { symlink(&out, &at).unwrap() }
+                let e = run(Ask { dir: Some(d.to_str().unwrap().into()), port: None, stop: false }).unwrap_err();
+                assert!(e.contains("not a file of nadb try's own"), "{}", e);
+                assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+            }
+            std::fs::remove_file(&at).unwrap();
+            if name == CONF {
+                break;
+            }
+        }
+        // `write` by itself: the file that is there, whatever its mode, goes.
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&out, d.join("client.cnf")).unwrap();
+        write(&d.join("client.cnf"), "secret").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+        assert_eq!(std::fs::symlink_metadata(d.join("client.cnf")).unwrap().permissions().mode() & 0o7777, 0o600);
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_file(&out).unwrap();
     }
 
     #[test]

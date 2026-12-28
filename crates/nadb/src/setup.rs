@@ -617,6 +617,9 @@ pub fn run(a: Ask) -> Result<(), String> {
         }
         return Ok(());
     }
+    if a.json && w.get("mysql").is_some() && a.password_file.is_none() {
+        return Err("--json needs --password-file FILE for the account it makes: a password in the output would end up in logs. Nothing was changed".into());
+    }
     let user = a.user.as_deref().unwrap_or("root");
     let mut made_up = false;
     let mut fresh = || -> Result<String, String> {
@@ -660,7 +663,7 @@ pub fn run(a: Ask) -> Result<(), String> {
     let console = port("http").map(|p| format!("http://{}:{}/", first.host, p));
     let mysql = port("mysql").map(|p| format!("mysql -h {} -P {} -u {} -p", first.host, p, user));
     let shown = made_up.then(|| password.clone());
-    tell(event("end", None, obj([("ok", true.into()), ("seconds", J::Num(secs)), ("console", console.clone().into()), ("mysql", mysql.clone().into()), ("user", account.map(|a| a.0).into()), ("password", shown.clone().into())])));
+    tell(event("end", None, obj([("ok", true.into()), ("seconds", J::Num(secs)), ("console", console.clone().into()), ("mysql", mysql.clone().into()), ("user", account.map(|a| a.0).into())])));
     if !a.json {
         println!("\nThe cluster runs, after {:.0} s.\n", secs);
         for (n, v) in [("Console", console), ("MySQL", mysql), ("Password", shown.map(|p| format!("{}   (shown this once)", p))), ("Status", Some(format!("sudo nadb status --config {}   on any of its machines", CONF)))] {
@@ -676,16 +679,16 @@ pub fn run(a: Ask) -> Result<(), String> {
 fn undo_all(w: &Wanted, a: &Ask, tell: Tell) -> Result<(), String> {
     let programs = programs();
     let found: Vec<Reached> = each(&w.nodes, |n| reach(w, n, &programs).map_err(|c| seen(tell, Some(n.m.id), &c)).ok()).into_iter().flatten().collect();
-    if found.is_empty() {
-        return Err("no machine could be reached. Nothing was changed".into());
+    // One that does not answer may be set up already, and in use: the others
+    // are its cluster (P410).
+    if found.len() < w.nodes.len() {
+        let gone: Vec<String> = w.nodes.iter().filter(|n| found.iter().all(|r| r.id() != n.m.id)).map(|n| format!("node {} ({})", n.m.id, n.host.0)).collect();
+        return Err(format!("not reached: {}. It may be in use already, so nothing was changed on any machine. If it is gone for good, undo each of the others by itself, on that machine: sudo nadb uninstall --undo {}", gone.join(", "), w.run));
     }
     if !a.yes && ask("This takes away what this setup made on these machines, and nothing else. Do it? (yes or no)", "")? != "yes" {
         return Err("nothing was changed".into());
     }
     undo(w, &found, tell)?;
-    if found.len() < w.nodes.len() {
-        return Err("the machines that could not be reached are not undone".into());
-    }
     tell(event("end", None, obj([("ok", true.into())])));
     Ok(())
 }

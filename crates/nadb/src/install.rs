@@ -118,6 +118,25 @@ impl Machine {
         Some((get("id")?, get("dir")?))
     }
 
+    /// No part of the way to a folder may be a link: what root makes, gives
+    /// away or deletes there would be somewhere else (P407).
+    fn no_link(&self, dir: &str) -> Result<(), String> {
+        let mut way = String::new();
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
+            way = format!("{}/{}", way, part);
+            match std::fs::symlink_metadata(self.at(&way)) {
+                Ok(m) if m.is_symlink() => {
+                    let real = std::fs::canonicalize(self.at(dir)).ok().filter(|_| self.real).map_or(String::new(), |p| format!(" ({})", p.display()));
+                    return Err(format!("dir = {}: {} is a link; write the folder it leads to{}", dir, way, real));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("{}: {}", way, e)),
+            }
+        }
+        Ok(())
+    }
+
     /// Is there something in this folder? (What mkfs leaves does not count.)
     fn used(&self, dir: &str) -> Result<bool, String> {
         match std::fs::read_dir(self.at(dir)) {
@@ -185,6 +204,7 @@ impl Machine {
         match s {
             Step::Folder { at, mode, owner } => {
                 let p = self.at(at);
+                self.no_link(at)?;
                 std::fs::create_dir_all(&p).and_then(|_| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(*mode))).map_err(|e| err(at, e))?;
                 self.give(&p, *owner)
             }
@@ -221,6 +241,7 @@ impl Machine {
             Step::Run(_) => Ok(()),
             Step::Remove(at) => gone(std::fs::remove_file(self.at(at))).map_err(|e| err(at, e)),
             Step::RemoveAll(at) => {
+                self.no_link(at)?;
                 let r = gone(std::fs::remove_dir_all(self.at(at)));
                 // (A disk mounted there: empty is all it can be.)
                 if r.is_err() && std::fs::read_dir(self.at(at)).is_ok_and(|mut l| l.next().is_none()) { Ok(()) } else { r.map_err(|e| err(at, e)) }
@@ -254,7 +275,7 @@ impl Machine {
             Owner::Group => (0, id("-g")?),
             Owner::Nadb => (id("-u")?, id("-g")?),
         };
-        std::os::unix::fs::chown(p, Some(uid), Some(gid)).map_err(|e| format!("{}: {}", p.display(), e))
+        std::os::unix::fs::lchown(p, Some(uid), Some(gid)).map_err(|e| format!("{}: {}", p.display(), e))
     }
 }
 
@@ -385,6 +406,7 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key: KeyFrom, program: &Path)
     let me = members.iter().find(|n| n.id.to_string() == id).cloned().ok_or_else(|| format!("there is no node.{} in {}", id, file))?;
     let dir = get("dir").unwrap_or(DATA);
     good_dir(dir)?;
+    m.no_link(dir)?;
     for n in ["tls-cert", "tls-key", "ui"] {
         if let Some(p) = get(n).filter(|p| !p.starts_with('/') || hidden(p)) {
             return Err(format!("{} = {}: the service cannot see that; put it into {} (readable for the group nadb) and write its path in full", n, p, ETC));
@@ -774,6 +796,7 @@ fn unplan(m: &Machine, data: bool) -> Result<Vec<Step>, String> {
     if data {
         let (_, dir) = m.node().ok_or_else(|| format!("{} does not say where the data is. Nothing was changed", CONF))?;
         good_dir(&dir)?;
+        m.no_link(&dir)?;
         if !is_data(m, &dir) {
             return Err(format!("{} does not look like the data of a node. Nothing was changed; delete it yourself if you are sure", dir));
         }
@@ -811,6 +834,7 @@ fn unrun(m: &Machine, run: &str) -> Result<Vec<Step>, String> {
             }
             ["data", dir, how @ ("new" | "there")] => {
                 good_dir(dir)?;
+                m.no_link(dir)?;
                 if !is_data(m, dir) {
                     return Err(format!("{} does not look like the data of a node any more. Nothing was changed", dir));
                 }
@@ -963,6 +987,28 @@ mod tests {
         b.key("k2", "cd");
         let e = no(b.plan("0", "k2"));
         assert!(e.contains("another cluster key") && !e.contains("cdcd") && !e.contains("abab"));
+    }
+
+    #[test]
+    fn a_link_on_the_way_to_the_data_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let b = Box_::new("link");
+        let theirs = b.dir.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(b.m.at("/srv")).unwrap();
+        symlink(&theirs, b.m.at("/srv/nadb")).unwrap();
+        for dir in ["/srv/nadb", "/srv/nadb/data"] {
+            b.conf(&format!("dir = {}\n", dir));
+            assert!(no(b.plan("0", "k")).contains("/srv/nadb is a link"));
+        }
+        // Made between the look and the work.
+        std::fs::remove_file(b.m.at("/srv/nadb")).unwrap();
+        b.conf("dir = /srv/nadb\n");
+        let p = b.plan("0", "k").unwrap();
+        symlink(&theirs, b.m.at("/srv/nadb")).unwrap();
+        assert!(b.m.carry_out(&p.steps).unwrap_err().contains("is a link"));
+        assert_eq!(theirs.metadata().unwrap().permissions().mode() & 0o777, 0o755);
     }
 
     #[test]

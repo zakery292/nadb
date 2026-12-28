@@ -64,6 +64,8 @@ first account. A machine that has a node or data on it is never touched.
   was made there (`/etc/nadb/run-...`); nothing is kept where setup runs but your answers,
   in `nadb-setup.conf`.
 - **Undo:** `nadb setup --undo` takes away what this setup made, and nothing else.
+  It starts only when every machine of the plan answers: one that does not may be
+  in use already.
   Once the cluster is finished it refuses, as there may be data in it: then it is
   `nadb uninstall --data` on each machine.
 - **The key** is made by setup, goes through ssh into `/etc/nadb/cluster.key` of each machine and is in no other
@@ -87,7 +89,8 @@ to get there:
     http = 0.0.0.0:7300
 
 `--check` only looks and shows the plan. `--user NAME` names the account (`root`
-without it). Without `--password-file` a password is made up and shown once.
+without it). Without `--password-file` a password is made up and shown once;
+with `--json` the file is needed: what a program prints ends up in logs.
 Machines with another processor need the file of that kind from the same release beside
 this one.
 
@@ -98,7 +101,7 @@ this one.
 | `check` | `node` (null: the cluster), `what`, `light` (`green`, `amber`, `red`), `said`, `fix` |
 | `plan` | `node`, `kind`, `machine`, `ports`, `steps` (as `nadb install --dry-run --json`) |
 | `do` | `node`, `state` (`doing`, `done`, `failed`), `said` |
-| `end` | `ok`, `error`; when it is done `seconds`, `console`, `mysql`, `user`, and `password` if one was made up |
+| `end` | `ok`, `error`; when it is done `seconds`, `console`, `mysql`, `user` |
 
 ## 3. The same by hand
 
