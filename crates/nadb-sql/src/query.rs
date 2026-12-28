@@ -592,14 +592,421 @@ pub(crate) fn has_agg(e: &Expr) -> bool {
     found
 }
 
-/// Replace aggregate calls by references to computed slots.
+/// Replace aggregate calls by references to computed slots (also those of
+/// this query in its subqueries, marked OUTER_AGG by outer_aggs).
 fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
-    window::replace(e, &mut |x| {
-        is_agg(x).then(|| {
+    window::replace(e, &mut |x| match x {
+        _ if is_agg(x) => {
             aggs.push(x.clone());
-            Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string())
-        })
+            Some(Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string()))
+        }
+        Expr::Subquery(sub) if has_outer_agg(x) => Some(Expr::Subquery(Box::new(map_select(sub, &mut |e| {
+            window::replace(e, &mut |y| match y {
+                Expr::Func(f, a) if f == OUTER_AGG && a.len() == 1 => {
+                    aggs.push(a[0].clone());
+                    Some(Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string()))
+                }
+                _ => None,
+            })
+        })))),
+        _ => None,
     })
+}
+
+/// ONLY_FULL_GROUP_BY (in the default sql_mode) and DISTINCT with ORDER BY,
+/// checked as MySQL 8.0: in a query that groups, what the select list and
+/// ORDER BY show must be grouped, aggregated, or fixed by the groups (a
+/// column of GROUP BY, one WHERE sets to a constant or makes equal to
+/// one, all columns of a table whose primary key, or unique key of NOT
+/// NULL columns, is fixed; through a LEFT JOIN's ON only towards its inner
+/// table): 1140 without GROUP BY, 1055 with it; HAVING names nothing else
+/// (1054). A subquery's columns of this query count, but for an aggregate
+/// of this query in it (outer_aggs). Where it cannot tell (window
+/// functions, deeper subqueries) it lets the query run.
+fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String> {
+    let Some(from) = &sel.from else { return Ok(()) };
+    let on = s.modes & crate::session::LOOSE_GROUP_BY == 0;
+    if !on && !sel.distinct {
+        return Ok(());
+    }
+    let Ok(sources) = resolve_sources(from, &sel.joins, cat, s) else { return Ok(()) };
+    let marked = outer_aggs(sel, &sources, cat, s);
+    let sel = marked.as_ref().unwrap_or(sel);
+    let mut items: Vec<Expr> = Vec::new();
+    let mut aliases: Vec<Option<String>> = Vec::new();
+    for it in unjoined(&sel.items, &sources) {
+        match it {
+            SelItem::Expr(e, a) => {
+                items.push(e);
+                aliases.push(a);
+            }
+            SelItem::Wild(q) => {
+                for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| x.binding.eq_ignore_ascii_case(q))) {
+                    for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
+                        items.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
+                        aliases.push(None);
+                    }
+                }
+            }
+            SelItem::Joined(_) => return Ok(()),
+        }
+    }
+    let named = |e: &Expr| -> Option<String> {
+        let Expr::Col(q, n) = e else { return None };
+        let (si, ci) = locate(&sources, q.as_deref(), n)?;
+        let src = &sources[si];
+        let c = &src.def.columns[ci].name;
+        Some(if src.db == DERIVED_DB { format!("{}.{}", src.binding, c) } else { format!("{}.{}.{}", src.db, src.binding, c) })
+    };
+    // An ORDER BY item that is a select item (by number, alias or as written).
+    let of_select = |e: &Expr| -> bool {
+        match e {
+            Expr::Lit(Lit::Num(_)) => true,
+            // (ORDER BY reads a select alias before a column: MySQL.)
+            Expr::Col(None, n) if aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))) => true,
+            _ => items.contains(e),
+        }
+    };
+    // DISTINCT: what ORDER BY names must be selected (3065, in every mode).
+    if sel.distinct {
+        let shown: Vec<(usize, usize)> = items.iter().filter_map(|e| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n) } else { None }).collect();
+        for (k, (e, _)) in sel.order_by.iter().enumerate() {
+            if of_select(e) || has_agg(e) {
+                continue;
+            }
+            let mut bad = None;
+            walk(e, &mut |x| {
+                if let Expr::Col(q, n) = x {
+                    if locate(&sources, q.as_deref(), n).is_some_and(|c| !shown.contains(&c)) {
+                        bad = bad.take().or_else(|| named(x));
+                    }
+                }
+            });
+            if let Some(c) = bad {
+                return Err(format!("Expression #{} of ORDER BY clause is not in SELECT list, references column '{}' which is not in SELECT list; this is incompatible with DISTINCT", k + 1, c));
+            }
+        }
+    }
+    // (COUNT(*) OVER () is a window, not an aggregate of the query.)
+    let aggs = |e: &Expr| {
+        let e = window::replace(e, &mut |x| matches!(x, Expr::Func(f, _) if f == window::OVER).then(|| Expr::Lit(Lit::Null)));
+        has_agg(&e) || has_outer_agg(&e)
+    };
+    let aggregated = !sel.group_by.is_empty() || items.iter().any(aggs) || sel.having.iter().chain(sel.order_by.iter().map(|(e, _)| e)).any(aggs);
+    if !on || !aggregated {
+        return Ok(());
+    }
+    // (A name GROUP BY does not know is its own error, first: 1054.)
+    let mut unknown = false;
+    for g in &sel.group_by {
+        walk(g, &mut |x| {
+            if let Expr::Col(q, n) = x {
+                unknown |= !n.starts_with('@') && locate(&sources, q.as_deref(), n).is_none() && !(q.is_none() && aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))));
+            }
+        });
+    }
+    if unknown {
+        return Ok(());
+    }
+    // GROUP BY's expressions: by number, a column, or a select alias.
+    let groups: Vec<Expr> = sel
+        .group_by
+        .iter()
+        .map(|g| match g {
+            Expr::Lit(Lit::Num(n)) => n.parse::<usize>().ok().and_then(|i| items.get(i.wrapping_sub(1)).cloned()).unwrap_or_else(|| g.clone()),
+            // (A column first, but for one that two tables have: the alias.)
+            Expr::Col(None, n) if sources.iter().filter(|x| x.def.column(n).is_some()).count() != 1 => aliases.iter().position(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))).map_or_else(|| g.clone(), |i| items[i].clone()),
+            _ => g.clone(),
+        })
+        .collect();
+    // What the groups fix.
+    let mut fixed: Vec<(usize, usize)> = groups.iter().filter_map(|g| if let Expr::Col(q, n) = g { locate(&sources, q.as_deref(), n) } else { None }).collect();
+    let col = |e: &Expr| if let Expr::Col(q, n) = e { if n.starts_with('@') { None } else { locate(&sources, q.as_deref(), n) } } else { None };
+    let constant = |e: &Expr| matches!(e, Expr::Lit(l) if !matches!(l, Lit::Null)) || matches!(e, Expr::Unary("-", x) if matches!(**x, Expr::Lit(Lit::Num(_))));
+    // (a, b, both ways)
+    let mut equal: Vec<((usize, usize), (usize, usize), bool)> = Vec::new();
+    // Columns an equality of WHERE or ON fixes: never NULL in a row that
+    // passes (a nullable unique key fixed so fixes its row: WHERE u = 10).
+    let mut sure: Vec<(usize, usize)> = Vec::new();
+    let take = |e: &Expr, inner: Option<usize>, fixed: &mut Vec<(usize, usize)>, equal: &mut Vec<_>, sure: &mut Vec<(usize, usize)>| {
+        let mut parts = Vec::new();
+        conjuncts(e, &mut parts);
+        for p in parts {
+            let Expr::Binary(o, a, b) = &p else { continue };
+            if o != "=" {
+                continue;
+            }
+            match (col(a), col(b)) {
+                (Some(x), None) if constant(b) => {
+                    sure.push(x);
+                    if inner.is_none_or(|i| x.0 == i) {
+                        fixed.push(x);
+                    }
+                }
+                (None, Some(y)) if constant(a) => {
+                    sure.push(y);
+                    if inner.is_none_or(|i| y.0 == i) {
+                        fixed.push(y);
+                    }
+                }
+                (Some(x), Some(y)) if { sure.extend([x, y]); false } => {}
+                (Some(x), None) if constant(b) && inner.is_none_or(|i| x.0 == i) => fixed.push(x),
+                (None, Some(y)) if constant(a) && inner.is_none_or(|i| y.0 == i) => fixed.push(y),
+                (Some(x), Some(y)) => match inner {
+                    None => equal.push((x, y, true)),
+                    // (Into the LEFT JOIN's own table only.)
+                    Some(i) if y.0 == i && x.0 != i => equal.push((x, y, false)),
+                    Some(i) if x.0 == i && y.0 != i => equal.push((y, x, false)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    };
+    if let Some(w) = &sel.filter {
+        take(w, None, &mut fixed, &mut equal, &mut sure);
+    }
+    for (i, src) in sources.iter().enumerate() {
+        if let Some(o) = &src.on {
+            take(o, if src.left { Some(i) } else { None }, &mut fixed, &mut equal, &mut sure);
+        }
+    }
+    loop {
+        let before = fixed.len();
+        for (a, b, both) in &equal {
+            if fixed.contains(a) && !fixed.contains(b) {
+                fixed.push(*b);
+            }
+            if *both && fixed.contains(b) && !fixed.contains(a) {
+                fixed.push(*a);
+            }
+        }
+        for (si, src) in sources.iter().enumerate() {
+            let all = |cols: Vec<usize>| cols.iter().all(|c| fixed.contains(&(si, *c)));
+            let keyed = if src.db == DERIVED_DB {
+                // (A merged derived table keeps its table's keys: MySQL.)
+                DERIVED_FLAGS.with(|d| d.borrow().get(&src.short).is_some_and(|f| f.iter().any(|(n, fl)| fl & (2 | 4) != 0 && src.def.column(n).is_some_and(|c| fixed.contains(&(si, c))))))
+            } else {
+                (!src.def.hidden_key() && !src.def.pk.is_empty() && all(src.def.pk.iter().map(|p| p.col).collect()))
+                    || src.def.indexes.iter().any(|ix| ix.unique && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
+            };
+            if keyed {
+                for c in 0..src.def.columns.len() {
+                    if !fixed.contains(&(si, c)) {
+                        fixed.push((si, c));
+                    }
+                }
+            }
+        }
+        if fixed.len() == before {
+            break;
+        }
+    }
+    // The first column of `e` that is neither grouped nor fixed.
+    fn loose(e: &Expr, groups: &[Expr], ours: &Sources, fixed: &[(usize, usize)], cat: &Catalog, s: &Session) -> Option<Expr> {
+        if groups.contains(e) {
+            return None;
+        }
+        match e {
+            _ if is_agg(e) => None,
+            // (GROUPING() of what is not grouped is its own error: 3602.)
+            Expr::Func(f, _) if f == "any_value" || f == "grouping" || f == OUTER_AGG => None,
+            // A window function: what it reads must be grouped (SUM(id)
+            // OVER (): 1055), SUM(SUM(id)) OVER () may be; its PARTITION BY
+            // and ORDER BY are checked apart (their own message).
+            Expr::Func(f, a) if f == window::OVER => match a.first() {
+                Some(Expr::Func(_, args)) => args.iter().find_map(|x| loose(x, groups, ours, fixed, cat, s)),
+                _ => None,
+            },
+            Expr::Col(q, n) if !n.starts_with('@') => locate(ours, q.as_deref(), n).filter(|c| !fixed.contains(c)).map(|_| e.clone()),
+            Expr::Subquery(sub) | Expr::Exists(sub) => {
+                let inner = match &sub.from {
+                    Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+                    None => Sources::default(),
+                };
+                let mut bad = None;
+                let mut look = |x: &Expr| {
+                    walk(x, &mut |y| {
+                        if bad.is_none() {
+                            if let Expr::Col(q, n) = y {
+                                if !n.starts_with('@') && locate(&inner, q.as_deref(), n).is_none() && locate(ours, q.as_deref(), n).is_some_and(|c| !fixed.contains(&c)) {
+                                    bad = Some(y.clone());
+                                }
+                            }
+                        }
+                    })
+                };
+                // (Without what is marked as this query's aggregate.)
+                let plain = map_select(sub, &mut |x| window::replace(x, &mut |y| matches!(y, Expr::Func(f, _) if f == OUTER_AGG).then(|| Expr::Lit(Lit::Null))));
+                plain.items.iter().for_each(|i| if let SelItem::Expr(x, _) = i { look(x) });
+                plain.filter.iter().chain(plain.having.iter()).chain(plain.order_by.iter().map(|(x, _)| x)).for_each(&mut look);
+                plain.joins.iter().filter_map(|j| j.on.as_ref()).for_each(&mut look);
+                bad
+            }
+            _ => {
+                let mut found = None;
+                window::replace(e, &mut |x| {
+                    if std::ptr::eq(x, e) || found.is_some() {
+                        return None;
+                    }
+                    found = loose(x, groups, ours, fixed, cat, s);
+                    Some(x.clone())
+                });
+                found
+            }
+        }
+    }
+    let message = |at: &str, k: usize, c: &str| {
+        if sel.group_by.is_empty() {
+            format!("In aggregated query without GROUP BY, expression #{} of {} contains nonaggregated column '{}'; this is incompatible with sql_mode=only_full_group_by", k + 1, at, c)
+        } else {
+            format!("Expression #{} of {} is not in GROUP BY clause and contains nonaggregated column '{}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by", k + 1, at, c)
+        }
+    };
+    let text = |x: &Expr| named(x).unwrap_or_else(|| expr_text(x));
+    // Windows' PARTITION BY and ORDER BY.
+    for e in items.iter().chain(sel.order_by.iter().map(|(e, _)| e)) {
+        let mut bad = None;
+        walk(e, &mut |x| {
+            let Expr::Func(f, a) = x else { return };
+            let (true, Some(Expr::Func(sp, parts))) = (f == window::OVER && bad.is_none(), a.get(1)) else { return };
+            if sp != window::SPEC || !matches!(parts.first(), Some(Expr::Lit(Lit::Null)) | None) {
+                return;
+            }
+            let mut k = 0;
+            for p in parts.iter().skip(1) {
+                let Expr::Func(w, xs) = p else { continue };
+                let keys: Vec<&Expr> = if w == window::PART { xs.iter().collect() } else if w == window::ORDER { xs.iter().step_by(2).collect() } else { continue };
+                for key in keys {
+                    k += 1;
+                    if bad.is_none() {
+                        bad = loose(key, &groups, &sources, &fixed, cat, s).map(|c| (k, c));
+                    }
+                }
+            }
+        });
+        if let Some((k, c)) = bad {
+            return Err(message("PARTITION BY or ORDER BY clause of window '<unnamed window>'", k - 1, &text(&c)));
+        }
+    }
+    for (k, e) in items.iter().enumerate() {
+        if let Some(x) = loose(e, &groups, &sources, &fixed, cat, s) {
+            return Err(message("SELECT list", k, &text(&x)));
+        }
+    }
+    // HAVING: a select item's name, or what is grouped or fixed.
+    if let Some(h) = &sel.having {
+        let mut bad = None;
+        let named_item = |n: &str| aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))) || items.iter().any(|i| matches!(i, Expr::Col(_, m) if m.eq_ignore_ascii_case(n)));
+        let h = window::replace(h, &mut |x| match x {
+            Expr::Col(None, n) if named_item(n) => Some(Expr::Lit(Lit::Null)),
+            _ => None,
+        });
+        if let Some(Expr::Col(_, n)) = loose(&h, &groups, &sources, &fixed, cat, s) {
+            bad = Some(n);
+        }
+        if let Some(n) = bad {
+            return Err(format!("Unknown column '{}' in 'having clause'", n));
+        }
+    }
+    // (Without GROUP BY, one row: MySQL leaves ORDER BY be.)
+    if !sel.group_by.is_empty() {
+        for (k, (e, _)) in sel.order_by.iter().enumerate() {
+            if of_select(e) {
+                continue;
+            }
+            if let Some(x) = loose(e, &groups, &sources, &fixed, cat, s) {
+                return Err(message("ORDER BY clause", k, &text(&x)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An aggregate of the outer query, inside a subquery (outer_aggs).
+const OUTER_AGG: &str = "\u{1}outer_agg";
+
+/// Does `e` hold a subquery with an aggregate of this query?
+fn has_outer_agg(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if let Expr::Subquery(sub) = x {
+            let mut look = |e: &Expr| walk(e, &mut |y| found |= matches!(y, Expr::Func(f, _) if f == OUTER_AGG));
+            sub.items.iter().for_each(|i| if let SelItem::Expr(e, _) = i { look(e) });
+            sub.filter.iter().chain(sub.having.iter()).chain(sub.order_by.iter().map(|(e, _)| e)).for_each(&mut look);
+        }
+    });
+    found
+}
+
+/// `sel` with `f` applied to each expression of its own (not of its
+/// derived tables).
+fn map_select(sel: &Select, f: &mut dyn FnMut(&Expr) -> Expr) -> Select {
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = f(e);
+        }
+    }
+    for j in b.joins.iter_mut() {
+        j.ons_mut().for_each(|e| *e = f(e));
+    }
+    b.filter = b.filter.as_ref().map(&mut *f);
+    b.having = b.having.as_ref().map(&mut *f);
+    b.order_by = b.order_by.iter().map(|(e, d)| (f(e), *d)).collect();
+    b
+}
+
+/// `sel` with each aggregate in a subquery of its select list, HAVING or
+/// ORDER BY that names columns of `ours` only (none of the subquery's own)
+/// marked OUTER_AGG: it is this query's, as MySQL's. None: there is none.
+fn outer_aggs(sel: &Select, ours: &Sources, cat: &Catalog, s: &Session) -> Option<Select> {
+    if ours.is_empty() {
+        return None;
+    }
+    let mut any = false;
+    let mut mark = |e: &Expr| -> Expr {
+        window::replace(e, &mut |x| {
+            let Expr::Subquery(sub) = x else { return None };
+            let inner = match &sub.from {
+                Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+                None => Sources::default(),
+            };
+            let mut here = false;
+            let done = map_select(sub, &mut |e| {
+                window::replace(e, &mut |y| {
+                    if !is_agg(y) {
+                        return None;
+                    }
+                    let (mut cols, mut mine) = (0, true);
+                    walk(y, &mut |z| {
+                        if let Expr::Col(q, n) = z {
+                            if !n.starts_with('@') {
+                                cols += 1;
+                                mine &= locate(&inner, q.as_deref(), n).is_none() && locate(ours, q.as_deref(), n).is_some();
+                            }
+                        }
+                        mine &= !matches!(z, Expr::Subquery(_) | Expr::Exists(_));
+                    });
+                    (cols > 0 && mine).then(|| {
+                        here = true;
+                        Expr::Func(OUTER_AGG.into(), vec![y.clone()])
+                    })
+                })
+            });
+            any |= here;
+            here.then(|| Expr::Subquery(Box::new(done)))
+        })
+    };
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = mark(e);
+        }
+    }
+    b.having = b.having.as_ref().map(&mut mark);
+    b.order_by = b.order_by.iter().map(|(e, d)| (mark(e), *d)).collect();
+    any.then_some(b)
 }
 
 /// What a sort compares for `x`: times as times, not as their texts, and
@@ -3472,7 +3879,7 @@ fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Col
 /// The column of a scalar subquery's one item, worked out without running
 /// it (a value of the outer query it names is of no known type: as any
 /// other computed one). None: a UNION, a star, or tables not found.
-fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Column> {
+fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sources) -> Option<Column> {
     let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
     if !sub.union.is_empty() {
         return None;
@@ -3492,7 +3899,7 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Col
                     _ => expr_text(e),
                 });
                 let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..(*inner).clone() };
-                let col = sub_column(&one, &c, s, ctx)?;
+                let col = sub_column(&one, &c, s, ctx, outer)?;
                 columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
             }
             let name = format!("{}.{}", DERIVED_DB, t.name);
@@ -3516,7 +3923,9 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Col
             let c = &sources[si].def.columns[ci];
             Column { kind: Some(c.kind.clone()), ..Column::computed(String::new()) }
         }
-        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx)?,
+        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx, outer)?,
+        // (An aggregate of the outer query: of its columns.)
+        Expr::Func(f, a) if f == OUTER_AGG && a.len() == 1 => computed_column(&a[0], outer, ctx, String::new()),
         _ => computed_column(&item, &sources, ctx, String::new()),
     })
 }
@@ -4629,6 +5038,7 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
 }
 
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    full_group_by(sel, cat, s)?;
     // Session settings read the connection's values (review of dee7926:
     // @@autocommit was always 1).
     let owned;
@@ -4694,6 +5104,17 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
         None => Sources::default(),
     };
+    // An aggregate in a subquery of the select list, HAVING or ORDER BY
+    // that names only this query's columns is this query's (MySQL: SELECT
+    // (SELECT SUM(c.g) FROM d LIMIT 1) FROM c is one row, the sum of c.g).
+    let marked;
+    let sel = match outer_aggs(sel, &sources, cat, s) {
+        Some(m) => {
+            marked = m;
+            &marked
+        }
+        None => sel,
+    };
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
@@ -4739,7 +5160,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                             // A scalar subquery is of its column's type (MIN(id)
                             // an INT, NOW() a DATETIME), as MySQL: it was sent
                             // as a text or a BIGINT.
-                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
+                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx, &sources).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
                             _ => computed_column(e, &sources, ctx, title),
                         }
                     }
@@ -4754,7 +5175,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     }
     // HAVING may name select aliases; without groups it filters rows, and
     // names nothing but what is selected.
-    let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
+    let grouped = !sel.group_by.is_empty() || exprs.iter().any(|e| has_agg(e) || has_outer_agg(e)) || sel.having.as_ref().is_some_and(has_outer_agg) || sel.order_by.iter().any(|(e, _)| has_outer_agg(e)) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
     let mut unknown = None;
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
@@ -6629,7 +7050,9 @@ mod tests {
     }
 
     fn sess() -> Session {
-        Session { database: "app".into(), ..std::default::Default::default() }
+        // (Without ONLY_FULL_GROUP_BY: the tests read columns that are not
+        // grouped, as MySQL does in that mode.)
+        Session { database: "app".into(), modes: crate::session::LOOSE_GROUP_BY, ..std::default::Default::default() }
     }
 
     fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
