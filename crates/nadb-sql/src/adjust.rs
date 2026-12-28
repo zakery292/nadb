@@ -6,7 +6,7 @@ use crate::catalog::{ColDef, Reader};
 use crate::dates::Lost;
 use crate::eval::Ctx;
 use crate::exec::{Batch, Session};
-use crate::value::{parse_number, printable, Kind, Value};
+use crate::value::{parse_number, printable, year_of, Kind, Value};
 
 /// Is this an error IGNORE makes a warning of: the row is left as it was?
 pub(crate) fn skippable(e: &str) -> bool {
@@ -54,6 +54,17 @@ pub(crate) struct At {
     pub insert: bool,
 }
 
+/// `v` as column `c` holds it, in a statement without IGNORE.
+pub(crate) fn strict(v: Value, c: &ColDef, row: usize, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+    let cut = matches!(&v, Value::Text(t) if matches!(c.kind, Kind::Text { fixed: false, .. }) && crate::value::spaces_from(t, &c.kind).is_some());
+    let v = v.into_column(&c.kind).map_err(|e| crate::value::column_error(&c.name, e, row))?;
+    crate::session::check_date(c, &v, s, false)?;
+    if cut {
+        ctx.more.note(1265, format!("Data truncated for column '{}' at row {}", c.name, row));
+    }
+    Ok(v)
+}
+
 /// `v` as column `c` holds it, in a statement with IGNORE.
 pub(crate) fn adjusted(v: Value, c: &ColDef, at: At, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
     if v.is_null() {
@@ -83,7 +94,7 @@ enum Told {
 }
 
 /// The number a text begins with, and whether there is more after it.
-fn leading_number(t: &str) -> (Option<&str>, bool) {
+pub(crate) fn leading_number(t: &str) -> (Option<&str>, bool) {
     let t = t.trim_matches(|c: char| c.is_ascii_whitespace());
     let b = t.as_bytes();
     let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
@@ -111,7 +122,7 @@ fn leading_number(t: &str) -> (Option<&str>, bool) {
 }
 
 /// Is all of `t` a date or a time?
-fn a_moment(t: &str) -> bool {
+pub(crate) fn a_moment(t: &str) -> bool {
     t.get(1..).is_some_and(|x| x.contains(['-', ':'])) && (crate::dates::store_date(t, Some(6)).is_ok() || t.contains(':') && crate::dates::store_time(&Value::Text(t.into()), 6).is_ok())
 }
 
@@ -138,7 +149,8 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
     match kind {
         Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. } | Kind::Year => {
             let mut told = None;
-            let (v, written) = match v {
+            let text = if let (Value::Text(t), Kind::Year) = (&v, kind) { Some(t.clone()) } else { None };
+            let v = match v {
                 // (Strictly no number either; MySQL reads x'41' as one and
                 // the text of a BINARY column as another.)
                 Value::Bytes(_) => return v.coerce(kind).map(|v| (v, None)),
@@ -155,25 +167,21 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                         if more {
                             told = lost(if matches!(kind, Kind::Dec { .. }) { Part } else { Text });
                         }
-                        (number(n), true)
+                        number(n)
                     }
                 },
                 // (A text in it that is no number is an error here too.)
                 Value::Json(t) => match crate::jsonfn::strict_number(&t) {
-                    Some(n) => (n, false),
+                    Some(n) => n,
                     None => return Value::Json(t).coerce(kind).map(|v| (v, None)),
                 },
-                v => (v, false),
+                v => v,
             };
             if matches!(kind, Kind::Year) {
-                let n = v.as_i128().unwrap_or(-1);
-                let y = match n {
-                    0 if written => 2000,
-                    1..=69 => n + 2000,
-                    70..=99 => n + 1900,
-                    _ => n,
-                };
-                return Ok(if y == 0 || (1901..=2155).contains(&y) { (Value::UInt(y as u64), told) } else { (Value::UInt(0), lost(Range)) });
+                return Ok(match year_of(v.as_i128().unwrap_or(-1), text.as_deref()) {
+                    Some(y) => (Value::UInt(y), told),
+                    None => (Value::UInt(0), lost(Range)),
+                });
             }
             if let Ok(r) = v.clone().coerce(kind) {
                 // A DECIMAL tells also of digits that it rounds away.
@@ -221,7 +229,7 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 Err(_) => (Value::Text(part), lost(Text)),
             })
         }
-        Kind::Text { max_chars, max_bytes, cs, .. } => {
+        Kind::Text { max_chars, max_bytes, cs, fixed, .. } => {
             let double = matches!(v, Value::Float(_));
             let t = match v {
                 // (Bytes are in the column's set: only UTF-8's are read.)
@@ -245,6 +253,7 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                     (kept, Some(Told::Words(1366, format!("Incorrect string value: '{}'", printable(&t.as_bytes()[at..])))))
                 }
             };
+            let t = if *fixed { t.trim_end_matches(' ').to_string() } else { t };
             let mut end = max_chars.and_then(|n| t.char_indices().nth(n as usize)).map_or(t.len(), |x| x.0);
             if let Some(n) = max_bytes.filter(|n| end as u64 > *n) {
                 end = n as usize;
@@ -364,6 +373,6 @@ mod tests {
         assert_eq!(said(d.ok("INSERT IGNORE INTO p VALUES (20,60) ON DUPLICATE KEY UPDATE w = 1")), "");
         assert_eq!(said(d.ok("INSERT IGNORE INTO p VALUES (20,60) ON DUPLICATE KEY UPDATE w = 5")), "0 Duplicate entry '5' for key 'p.w'");
         // Without IGNORE, the row an error is in (MySQL counts it from 1).
-        assert_eq!(d.err("UPDATE p SET w = 5, id = IF(id > 2, 99999999999, id) WHERE id > 7 ORDER BY id").contains("99999999999"), true);
+        assert_eq!(d.err("UPDATE p SET w = 5, id = IF(id > 2, 99999999999, id) WHERE id > 7 ORDER BY id"), "Out of range value for column 'id' at row 1");
     }
 }

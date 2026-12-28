@@ -285,7 +285,9 @@ pub enum AlterAction {
     Default { column: String, value: Option<String> },
     /// RENAME [TO | AS] name: only alone in its statement.
     RenameTable(String),
-    /// ALGORITHM=, LOCK=, FORCE: how MySQL would do it; nadb picks its own
+    /// FORCE: every row and key written again.
+    Force,
+    /// ALGORITHM=, LOCK=: how MySQL would do it; nadb picks its own
     /// way (one entry, or chunks), so nothing to do. Some: a value MySQL
     /// does not know (1800, 1801), refused when the statement runs.
     Hint(Option<String>),

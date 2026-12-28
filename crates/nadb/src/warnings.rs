@@ -64,7 +64,7 @@ pub fn answer(ask: &Ask, of: &Warned, shown: u64) -> ResultSet {
             vec![vec![Value::UInt(if *errors { of.errors } else { of.n })]],
         ),
         Ask::Rows { errors, skip, take } => {
-            let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: Charset::Full };
+            let text = |n: u32| Kind::Text { max_chars: Some(n), max_bytes: None, mode: TextMode::Folded { pad: false }, members: None, cs: Charset::Full, fixed: false };
             let rows = of.list.iter().take(shown as usize).filter(|w| !errors || w.level == Level::Error).skip((*skip).min(SHOWN) as usize).take((*take).min(SHOWN) as usize);
             crate::warnings::set(
                 vec![col("Level", text(7)), col("Code", Kind::Int { bits: 32, unsigned: true }), col("Message", text(512))],

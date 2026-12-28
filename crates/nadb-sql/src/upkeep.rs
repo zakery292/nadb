@@ -7,7 +7,7 @@ use crate::catalog::{prefix, Catalog, Reader, TableDef};
 use crate::eval::Ctx;
 use crate::exec::{index_entry, Session};
 use crate::query::ResultSet;
-use crate::value::{row_decode, Value};
+use crate::value::{row_decode, Kind, Value};
 
 pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     let mut rows = Vec::new();
@@ -63,7 +63,10 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
             }
             Upkeep::Repair => say("note", "The storage engine for the table doesn't support repair".into()),
             Upkeep::Check => {
-                let wrong = check(def, rd, ctx)?;
+                let (wrong, old) = check(def, rd, ctx)?;
+                if old > 0 {
+                    say("warning", spaces_told(def, old));
+                }
                 if wrong.is_empty() {
                     say("status", "OK".into());
                 } else {
@@ -76,8 +79,36 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
     Ok(crate::query::simple(&["Table", "Op", "Msg_type", "Msg_text"], rows))
 }
 
+/// Is this value as only versions before CHAR(n) dropped its trailing spaces
+/// wrote it? (The same for the members of an ENUM or a SET.) Such a row is
+/// read as it is, so `c = 'a'` does not find its 'a '; its keys agree with
+/// it, and an UPDATE of the column or ALTER TABLE ... FORCE mends it.
+fn old_spaces(v: &Value, k: &Kind) -> bool {
+    match (v, k) {
+        (Value::Text(t), Kind::Text { fixed: true, .. }) => t.ends_with(' '),
+        (Value::Text(t), Kind::Text { members: Some(_), .. }) => t.ends_with(' ') || t.contains(" ,"),
+        _ => false,
+    }
+}
+
+/// Can `t` hold rows with such values, and has this one any?
+pub fn may_hold_spaces(t: &TableDef) -> bool {
+    t.columns.iter().any(|c| matches!(c.kind, Kind::Text { fixed: true, .. } | Kind::Text { members: Some(_), .. }))
+}
+
+pub fn holds_spaces(t: &TableDef, row: &[u8]) -> bool {
+    row_decode(row, t.columns.len()).is_ok_and(|v| v.iter().zip(&t.columns).any(|(v, c)| old_spaces(v, &c.kind)))
+}
+
+/// What the log and CHECK TABLE say of them.
+pub fn spaces_told(t: &TableDef, rows: u64) -> String {
+    let name = t.name.split('.').map(|p| format!("`{}`", p.replace('`', "``"))).collect::<Vec<_>>().join(".");
+    format!("{} rows hold CHAR, ENUM or SET values with spaces at the end, written by an older version of nadb: ALTER TABLE {} FORCE writes them again as MySQL has them", rows, name)
+}
+
 /// Every row can be read and has its entry in each index; no index has more.
-fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Vec<String>, String> {
+fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<(Vec<String>, u64), String> {
+    let mut old = 0;
     let (mut rows, mut bad, mut missing) = (0u64, 0u64, vec![0u64; t.indexes.len()]);
     let mut stopped = Ok(());
     rd.visit(&prefix(t.id, 0), &prefix(t.id, 1), &mut |k, v| {
@@ -88,6 +119,7 @@ fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Vec<String>, String
         match row_decode(v, t.columns.len()) {
             Err(_) => bad += 1,
             Ok(vals) => {
+                old += vals.iter().zip(&t.columns).any(|(v, c)| old_spaces(v, &c.kind)) as u64;
                 for (ix, n) in t.indexes.iter().zip(&mut missing) {
                     let (key, value, _) = index_entry(t, ix, &vals, &k[6..]);
                     *n += (rd.get(&key) != Some(value)) as u64;
@@ -111,7 +143,7 @@ fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Vec<String>, String
             out.push(format!("index '{}' has {} entries without a row", ix.name, n + missing - rows));
         }
     }
-    Ok(out)
+    Ok((out, old))
 }
 
 #[cfg(test)]
@@ -124,7 +156,7 @@ mod tests {
         d.ok("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), n INT, KEY kv (v), UNIQUE KEY kn (n))");
         d.ok("INSERT INTO t VALUES (1,'a',1),(2,'a',NULL),(3,NULL,NULL)");
         let t = d.cat().get(&crate::exec::qualify(&d.s, "t")).unwrap().clone();
-        let check = |d: &Db| super::check(&t, d, &Default::default()).unwrap();
+        let check = |d: &Db| super::check(&t, d, &Default::default()).unwrap().0;
         assert!(check(&d).is_empty());
         let kv = t.indexes.iter().find(|i| i.name == "kv").unwrap().id;
         let entry = crate::catalog::Reader::scan(&d, &crate::catalog::prefix(t.id, kv), &crate::catalog::prefix(t.id, kv + 1), 1).remove(0);
