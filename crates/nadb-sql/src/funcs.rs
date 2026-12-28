@@ -30,6 +30,12 @@ pub struct Extra {
     pub rare: crate::rare::Rare,
     /// When a SELECT must end (max_execution_time).
     pub due: Option<std::time::Instant>,
+    /// sql_mode without ERROR_FOR_DIVISION_BY_ZERO: 1/0 is NULL and says
+    /// nothing (P309).
+    pub quiet_division: bool,
+    /// Which statement this is (`next_serial`), for what `eval` remembers;
+    /// 0: none, nothing is remembered.
+    pub serial: u64,
     kept: Arc<Mutex<Kept>>,
 }
 
@@ -79,6 +85,7 @@ impl Extra {
         self.cipher = crate::session::cipher(s.modes);
         self.concat_max = s.concat_max;
         self.rare = s.rare;
+        self.quiet_division = s.modes & crate::session::DIVIDE_BY_ZERO != 0;
     }
     pub fn warn(&self, code: u16, text: impl Into<String>) {
         self.kept().warned.add(crate::warn::Level::Warning, code, text);
@@ -99,6 +106,9 @@ impl Extra {
     pub fn warned(&self) -> crate::warn::Warned {
         std::mem::take(&mut self.kept().warned)
     }
+    pub(crate) fn warn_at(&self, level: crate::warn::Level, code: u16, text: impl Into<String>) {
+        self.kept().warned.add(level, code, text);
+    }
     /// A warning of a value worked out ahead: once for the statement.
     pub(crate) fn warn_ahead(&self, w: crate::warn::Warning) {
         let mut k = self.kept();
@@ -114,6 +124,9 @@ impl Extra {
     pub fn begin(&mut self, s: &crate::exec::Session) {
         self.session(s);
         self.kept = Arc::default();
+        if self.serial != 0 {
+            self.serial = next_serial();
+        }
     }
     /// What it warned of so far, to go back to where a plan is given up and
     /// all is read again.
@@ -535,6 +548,12 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
         }
         _ => return None,
     }))
+}
+
+/// A number no statement before had (`Extra::serial`).
+pub fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub const NOT_HERE: &str = "{} in a statement that writes is not supported yet (it would hold up every other write)";

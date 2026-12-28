@@ -2719,13 +2719,15 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(index) = all(ix.id).filter(|&n| n >= WIDE_FROM) else { return false };
     let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
     // Measured: a row by the index costs as much as some 20 on the way
-    // through the table, at 100 bytes a row as at 1,000 (MySQL turns at 10
-    // to 15 %, its scan has one thread). Larger ones, more than 100 times
-    // their index entry, take their time to read.
-    let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
-    // (A text is folded to be compared: that way through costs more, P307.)
+    // through the table when that has all threads for itself, 8 when it has
+    // one (MySQL turns at 10 to 15 %): in between, so that a plan does not
+    // depend on who else is there. A text is folded to be compared, which
+    // makes that way dearer (P307), and so do large rows: more than 40 times
+    // their index entry, some 600 bytes (P310).
     let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
-    read * (if texts { 10 } else { 16 } / large).max(2) > index
+    let worth = if texts { 8.0 } else { 12.0 };
+    let part = read as f64 / index as f64;
+    part * worth > 1.0 && (part * 2.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3122,18 +3124,26 @@ const PLAIN_TEXT: &[&str] = &[
 /// before: not for an empty table) and where a write's is NULL (1/0, an
 /// error for each row in strict mode). Its warnings are said once, as
 /// MySQL's for a condition.
-fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Value> {
-    let (mut steady, mut plain) = (true, true);
+/// Does `e` read no row and give the same all through a statement?
+pub(crate) fn is_steady(e: &Expr) -> bool {
+    let mut steady = true;
     walk(e, &mut |x| match x {
         Expr::Col(..) | Expr::Subquery(_) | Expr::Exists(_) | Expr::Star => steady = false,
-        Expr::Func(n, _) => {
-            steady &= !UNSTEADY.contains(&n.as_str()) && !is_agg(x) && n != window::OVER;
-            plain &= PLAIN_TEXT.contains(&n.as_str());
-        }
+        // (Also nadb's own, whose names begin with a control character.)
+        Expr::Func(n, _) => steady &= !UNSTEADY.contains(&n.as_str()) && !is_agg(x) && !n.starts_with(|c: char| c.is_control()),
+        _ => {}
+    });
+    steady
+}
+
+fn fixed(e: &Expr, kind: &Kind, sources: &Sources, ctx: &mut Ctx) -> Option<Value> {
+    let mut plain = true;
+    walk(e, &mut |x| match x {
+        Expr::Func(n, _) => plain &= PLAIN_TEXT.contains(&n.as_str()),
         Expr::Lit(_) | Expr::Binary(..) | Expr::Unary(..) => {}
         _ => plain = false,
     });
-    if !steady || crate::binfn::is_hex(e) {
+    if !is_steady(e) || crate::binfn::is_hex(e) {
         return None;
     }
     // (A division by 0 that a write would refuse goes with it.)
@@ -3274,6 +3284,8 @@ const PAGE: usize = 1000;
 /// And of a long read of an index: the more rows are looked up in one go,
 /// the nearer they are to each other.
 const WIDEST: usize = 32_000;
+/// Fewer are far from each other: one by one (P308).
+const TOGETHER: usize = 200;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
@@ -3331,18 +3343,23 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
             let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
             keys.push((row_key(t, &pk), pk));
         }
-        // Looked up in the order of the rows, where one is near the last,
-        // and given in the order of the index.
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
-        let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
-        let mut found: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
-        if let Some(rows) = rd.get_sorted(&sorted) {
-            for (n, row) in order.into_iter().zip(rows) {
-                found[n] = row;
-            }
+        let mut found: Vec<Option<Option<Vec<u8>>>> = Vec::new();
+        if now.len() < TOGETHER {
+            found.resize(now.len(), None);
         } else {
-            *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+            // Looked up in the order of the rows, where one is near the last,
+            // and given in the order of the index.
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
+            let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
+            found.resize(keys.len(), None);
+            if let Some(rows) = rd.get_sorted(&sorted) {
+                for (n, row) in order.into_iter().zip(rows) {
+                    found[n] = row;
+                }
+            } else {
+                *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+            }
         }
         for ((key, pk), row) in keys.iter().zip(found) {
             let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };
@@ -9017,6 +9034,45 @@ mod tests {
             select(&sel, &cat, &db, &mut ctx, &sess()).unwrap();
             assert_eq!(ctx.more.warned().n, 1, "{}", w);
         }
+    }
+
+    #[test]
+    fn steady_parts_are_worked_out_once_and_answer_the_same() {
+        let db = Mem::default();
+        for sql in [
+            "CREATE TABLE c (id INT PRIMARY KEY, v INT, ts DATETIME, s VARCHAR(10))",
+            "INSERT INTO c VALUES (1,5,'2026-01-01 10:00:00','a'),(2,-3,'2026-03-01 00:00:00','b'),(3,NULL,NULL,NULL),(4,100,'2026-01-01 00:00:00','c')",
+        ] {
+            run(&db, sql).unwrap();
+        }
+        let cat = Catalog::load(&db).unwrap();
+        // (A statement's own number, as a node's: what eval remembers.)
+        let run_q = |sql: &str| {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let mut ctx = Ctx::new(1_767_225_600_000_000, 7);
+            let rs = select(&sel, &cat, &db, &mut ctx, &sess()).unwrap();
+            let rows = rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(" ");
+            (rows, ctx.more.warned().n)
+        };
+        for (sql, want) in [
+            ("SELECT id, v + (2*3), CASE WHEN ts < TIMESTAMP '2026-01-01 00:00:00' + INTERVAL 1 DAY THEN 'y' ELSE 'n' END, CONCAT(s, LOWER('X')) FROM c ORDER BY id", "1,11,y,ax 2,3,n,bx 3,NULL,n,NULL 4,106,y,cx"),
+            ("SELECT id FROM c WHERE v + 0 < 1000 + 3000 AND ts + INTERVAL 0 SECOND < TIMESTAMP '2026-01-02 00:00:00' ORDER BY id", "1 4"),
+            ("SELECT SUM(v < 10 * 10), MAX(s = UPPER('b') COLLATE utf8mb4_bin) FROM c", "2,0"),
+            ("SELECT id, RAND() < 2, v + (SELECT 1) FROM c WHERE id < 3 ORDER BY id", "1,1,6 2,1,-2"),
+        ] {
+            assert_eq!(run_q(sql).0, want, "{}", sql);
+        }
+        // (P309) Without ERROR_FOR_DIVISION_BY_ZERO 1/0 is NULL, no warning.
+        let quiet = Session { modes: crate::session::mode_bits("STRICT_TRANS_TABLES"), ..sess() };
+        for sql in ["SELECT 1/0, v/0, v % 0 FROM c", "SELECT id FROM c WHERE v = 1/0", "SELECT id FROM c WHERE v + 0 = 1/0", "SELECT LN(0) IS NULL"] {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let mut ctx = Ctx::new(1_767_225_600_000_000, 7);
+            select(&sel, &cat, &db, &mut ctx, &quiet).unwrap();
+            assert_eq!(ctx.more.warned().n, (sql == "SELECT LN(0) IS NULL") as u64, "{}", sql);
+        }
+        // A part that warns says it for each row, as MySQL's select list.
+        assert_eq!(run_q("SELECT v + ('4x' + 0) FROM c"), ("9 1 NULL 104".into(), 4));
+        assert_eq!(run_q("SELECT v + 1/0 FROM c"), ("NULL NULL NULL NULL".into(), 4));
     }
 
     #[test]
