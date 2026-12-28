@@ -211,6 +211,14 @@ fn quoted(s: &str) -> String {
 /// SHOW CREATE TABLE as MySQL writes it; as it was written if that would not
 /// make the same table again.
 pub fn create_table(cat: &Catalog, t: &TableDef) -> String {
+    let o = create_table_of(cat, t);
+    match o.strip_prefix("CREATE TABLE ") {
+        Some(rest) if cat.temporary.contains_key(&t.name) => format!("CREATE TEMPORARY TABLE {}", rest),
+        _ => o,
+    }
+}
+
+fn create_table_of(cat: &Catalog, t: &TableDef) -> String {
     let kept = cat.create_sql.get(&t.name).cloned().unwrap_or_default();
     let text = declaration(cat, t).and_then(|ct| written(t, &ct));
     let same = |s: &String| match crate::parse_script(s).ok().and_then(|mut l| l.pop()).map(|p| p.stmt) {

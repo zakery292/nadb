@@ -1250,12 +1250,14 @@ impl<'a> Parser<'a> {
         let start = self.pos();
         let stmt = if let Some(a) = self.index_stmt()? {
             Stmt::AlterTable(a)
-        } else if self.is_kw("CREATE") && self.is_kw_at(1, "TABLE") {
+        } else if self.is_kw("CREATE") && (self.is_kw_at(1, "TABLE") || (self.is_kw_at(1, "TEMPORARY") && self.is_kw_at(2, "TABLE"))) {
             self.bump();
+            let temporary = self.eat_kw("TEMPORARY");
             self.expect_kw("TABLE")?;
-            Stmt::CreateTable(self.create_table()?)
-        } else if self.is_kw("DROP") && self.is_kw_at(1, "TABLE") {
+            Stmt::CreateTable(CreateTable { temporary, ..self.create_table()? })
+        } else if self.is_kw("DROP") && (self.is_kw_at(1, "TABLE") || (self.is_kw_at(1, "TEMPORARY") && self.is_kw_at(2, "TABLE"))) {
             self.bump();
+            let temporary = self.eat_kw("TEMPORARY");
             self.bump();
             let if_exists = if self.eat_kw("IF") {
                 self.expect_kw("EXISTS")?;
@@ -1267,7 +1269,7 @@ impl<'a> Parser<'a> {
             while self.eat_sym(",") {
                 names.push(self.table_name()?);
             }
-            Stmt::DropTable { names, if_exists }
+            Stmt::DropTable { names, if_exists, temporary }
         } else if (self.is_kw("CREATE") || self.is_kw("ALTER")) && self.view_next() {
             Stmt::CreateView(self.create_view()?)
         } else if self.is_kw("DROP") && self.is_kw_at(1, "VIEW") {

@@ -30,6 +30,7 @@ pub mod regexpfn;
 pub mod showstatus;
 pub mod session;
 pub mod split;
+pub mod temporary;
 #[cfg(test)]
 mod testkit;
 pub mod value;

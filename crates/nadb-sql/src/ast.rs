@@ -228,6 +228,8 @@ pub struct CreateTable {
     pub select: Option<Box<Select>>,
     /// CREATE TABLE t LIKE u (or (LIKE u)): u's definition, not its rows.
     pub like: Option<String>,
+    /// CREATE TEMPORARY TABLE: of this connection (temporary.rs).
+    pub temporary: bool,
 }
 
 /// What an element of a CREATE TABLE body is.
@@ -297,7 +299,7 @@ pub enum AlterAction {
 
 impl CreateTable {
     pub fn empty(name: String) -> CreateTable {
-        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None, like: None }
+        CreateTable { name, if_not_exists: false, columns: vec![], indexes: vec![], foreign_keys: vec![], checks: vec![], options: vec![], elements: vec![], options_src: String::new(), select: None, like: None, temporary: false }
     }
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| match v {
@@ -330,7 +332,8 @@ pub enum Stmt {
     CreateTable(CreateTable),
     AlterTable(AlterTable),
     Insert(Insert),
-    DropTable { names: Vec<String>, if_exists: bool },
+    /// DROP [TEMPORARY] TABLE.
+    DropTable { names: Vec<String>, if_exists: bool, temporary: bool },
     Select(Select),
     Update(Update),
     Delete(Delete),
@@ -369,6 +372,11 @@ pub enum Stmt {
 impl Stmt {
     /// Does it change what tables or views there are?
     pub fn is_ddl(&self) -> bool {
+        // (A temporary table is no DDL: of one connection, no implicit
+        // commit, as MySQL.)
+        if matches!(self, Stmt::CreateTable(c) if c.temporary) || matches!(self, Stmt::DropTable { temporary: true, .. }) {
+            return false;
+        }
         matches!(self, Stmt::CreateTable(_) | Stmt::DropTable { .. } | Stmt::AlterTable(_) | Stmt::CreateView(_) | Stmt::DropView { .. } | Stmt::Truncate(_) | Stmt::RenameTable(_) | Stmt::DropDatabase { .. }) || matches!(self, Stmt::Load(l) if l.alone())
     }
 }
