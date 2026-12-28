@@ -1887,9 +1887,9 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
                 if wrong || e.kind() == std::io::ErrorKind::UnexpectedEof {
                     crate::link::say(&addr, &format!("cannot talk to the node at {}: {}", addr_label(&addr), e));
                 }
-            while rx.try_recv().is_ok() {} // drop what queued while the peer was away
+                while rx.try_recv().is_ok() {} // drop what queued while the peer was away
                 thread::sleep(Duration::from_millis(if wrong { 1000 } else { 100 }));
-            continue;
+                continue;
             }
         };
         let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
@@ -2083,64 +2083,64 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 
 /// One connection to the peer port, on a thread of its own.
 fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
-        let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
+    let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
         let _ = stream.sock().set_nodelay(true);
         if crate::link::wants_handshake(&stream) {
             return;
         }
-            let mut r = BufReader::with_capacity(256 * 1024, stream);
-            let Ok(hello) = read_frame(&mut r) else { return };
-            if hello.len() != 4 {
-                return;
-            }
-            let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
+        let mut r = BufReader::with_capacity(256 * 1024, stream);
+        let Ok(hello) = read_frame(&mut r) else { return };
+        if hello.len() != 4 {
+            return;
+        }
+        let from = u32::from_le_bytes(hello[..4].try_into().unwrap());
         if !ids.contains(&from) || proven.is_some_and(|p| p != from) {
-                return;
-            }
-            loop {
-                let frame = match read_frame(&mut r) {
-                    Ok(f) => f,
-                    // Said, not a silent reconnect: a frame this node will not
-                    // read leaves it behind for as long as it is resent.
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
+            return;
+        }
+        loop {
+            let frame = match read_frame(&mut r) {
+                Ok(f) => f,
+                // Said, not a silent reconnect: a frame this node will not
+                // read leaves it behind for as long as it is resent.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!("nadb: refusing a message from node {}: {} (over {} MiB); this node stays behind until it is sent smaller", from, e, crate::codec::MAX_PEER_FRAME >> 20);
+                    return;
+                }
+                Err(_) => return,
+            };
+            match decode_message(&frame) {
+                Ok(msg) => {
+                    // A higher term ends this node's heartbeat repeats at
+                    // once, before the loop has read the message.
+                    let real = match &msg {
+                        Message::PreVote { .. } => 0, // proposes a term, changes none
+                        Message::PreVoteResp { current, .. } => *current,
+                        m => m.term(),
+                    };
+                    keep.heard_term.fetch_max(real, Ordering::Relaxed);
+                    if let Some(at) = keep.heard.get(&from) {
+                        at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
                         return;
                     }
-                    Err(_) => return,
-                };
-                match decode_message(&frame) {
-                    Ok(msg) => {
-                        // A higher term ends this node's heartbeat repeats at
-                        // once, before the loop has read the message.
-                        let real = match &msg {
-                            Message::PreVote { .. } => 0, // proposes a term, changes none
-                            Message::PreVoteResp { current, .. } => *current,
-                            m => m.term(),
-                        };
-                        keep.heard_term.fetch_max(real, Ordering::Relaxed);
-                        if let Some(at) = keep.heard.get(&from) {
-                            at.store(keep.since.elapsed().as_millis() as u64, Ordering::Relaxed);
-                        }
-                        if ev.send(Ev::Peer { from, msg, at: Instant::now() }).is_err() {
-                            return;
-                        }
-                        if keep.asleep.swap(false, Ordering::SeqCst) {
-                            let _ = wake.try_send(Ev::Wake);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("nadb: dropping connection from node {}: {}", from, e);
-                        return;
+                    if keep.asleep.swap(false, Ordering::SeqCst) {
+                        let _ = wake.try_send(Ev::Wake);
                     }
                 }
+                Err(e) => {
+                    eprintln!("nadb: dropping connection from node {}: {}", from, e);
+                    return;
+                }
             }
-        });
-        if let Err(e) = started {
-            // The peer connects again; this thread must outlive the shortage.
-            no_thread("peer", &e);
-            thread::sleep(Duration::from_millis(50));
         }
+    });
+    if let Err(e) = started {
+        // The peer connects again; this thread must outlive the shortage.
+        no_thread("peer", &e);
+        thread::sleep(Duration::from_millis(50));
     }
+}
 
 /// A peer message no peer would read (over codec::MAX_PEER_FRAME): not sent,
 /// so the connection stays up for the rest, and said every 10 s. Writes are

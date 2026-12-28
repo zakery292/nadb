@@ -211,23 +211,23 @@ struct Io {
 
 /// One packet, and the number the next one has.
 fn read_packet(r: &mut impl Read, seq: &mut u8, most: usize) -> std::io::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        loop {
-            let mut h = [0u8; 4];
+    let mut body = Vec::new();
+    loop {
+        let mut h = [0u8; 4];
         r.read_exact(&mut h)?;
-            let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
+        let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
         *seq = h[3].wrapping_add(1);
-            let st = body.len();
+        let st = body.len();
         if st + n > most {
             return Err(std::io::Error::other("packet too large"));
         }
-            body.resize(st + n, 0);
+        body.resize(st + n, 0);
         r.read_exact(&mut body[st..])?;
-            if n < 0xff_ffff {
-                return Ok(body);
-            }
+        if n < 0xff_ffff {
+            return Ok(body);
         }
     }
+}
 
 impl Io {
     fn read(&mut self) -> std::io::Result<Vec<u8>> {
@@ -1743,10 +1743,11 @@ impl Conn {
         if caps(&r)? & SSL != 0 {
             let Some(t) = tls::server() else {
                 self.err(1045, "28000", "this node runs with --tls off: connect without SSL");
-            self.io.flush()?;
-            return Err(std::io::Error::other("client wanted TLS"));
+                self.io.flush()?;
+                return Err(std::io::Error::other("client wanted TLS"));
             };
             self.io.encrypt(&t.others, until)?;
+            self.sql.client = Some(self.io.w.clone());
             // Now the same again, with the user name.
             r = self.io.read_login(until)?;
         } else if tls::mode() == tls::Mode::Require {

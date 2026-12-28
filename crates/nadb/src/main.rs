@@ -715,7 +715,7 @@ impl SqlConn {
                     had = line.len();
                     if looks >= self.looks {
                         return Err(e);
-                    }
+        }
                     if self.client.as_ref().is_some_and(|c| c.gone()) {
                         return Err(std::io::Error::other("the client is gone"));
                     }
@@ -751,12 +751,12 @@ impl SqlConn {
                 self.looks = LOOKS;
                 if let Ok(r) = r {
                     if !matches!(field(&r, "error"), Some("not_leader" | "timeout")) {
-                        self.spoilt = false;
-                        return r;
+                            self.spoilt = false;
+                            return r;
+                        }
                     }
-                }
-                self.conn = None;
-                links::forget(&self.at);
+                    self.conn = None;
+                    links::forget(&self.at);
             }
         }
         self.run(db, text)
