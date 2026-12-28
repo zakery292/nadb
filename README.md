@@ -16,11 +16,18 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-- **A damaged log can lose confirmed writes.** A node whose log file was damaged in the middle (a
-  flipped bit, pieces in the wrong place) cuts the log there and goes on as if it had never had
-  the rest. With all other nodes healthy they bring it back. With three data nodes, the damage on
-  one and another one down, confirmed writes were lost in our test; with two data nodes and a
-  witness the cluster stopped instead. Being fixed: such a node must refuse (roadmap R10).
+- **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
+  damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
+  help to go on without confirmed writes. One case looks like a write that was simply cut short: the
+  power goes, and the disk has lost or damaged something from the last moment before, although it
+  had said that it was safe. If other nodes are down or damaged as well then, confirmed writes can
+  be lost (docs/02, part 5).
+- **Two data nodes and a witness can lose confirmed writes to one broken disk.** The witness keeps
+  no rows. While one data node is down or behind, new writes are on the other one only. If that disk
+  breaks then, nobody has them, and the cluster stops. Three data nodes do not have this gap.
+- **A node whose directory was emptied votes at once**, although it has forgotten what it had
+  confirmed: with another node behind or down, confirmed writes can be lost. Do that only while all
+  other nodes are up. Being fixed (roadmap R10).
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a

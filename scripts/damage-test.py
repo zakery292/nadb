@@ -12,6 +12,11 @@ none at all. A damaged log must also stay as it is (what was cut cannot be
 looked at or repaired) and its node must not run with it. "none" does no
 damage: the control.
 
+What nadb does not see (docs/02, 5): the power goes, AND the disk has lost or
+damaged what it had confirmed as synced, AND that is in the last batch. It
+looks like a write that was torn, or like a log that ends there. "known-miss"
+plays it; its rows are lost, and it is not counted as bad.
+
 NADB_BIN: the binary; PORT: the first of 9 it uses (default 18700); SEED.
 Needs the mysql client.
 """
@@ -148,7 +153,22 @@ def damage(d, how, rng):
     b = bytearray(open(path, "rb").read())
     used = len(b.rstrip(b"\0"))  # zeros after it are only room
     pages = used // PAGE
-    if how == "torn":  # the end of its last write
+    if how == "known-miss":  # the last record gone, and a mark file from before it
+        at = next_ = 0
+        while next_ < used:
+            at, next_ = next_, next_ + 12 + int.from_bytes(b[next_:next_ + 4], "little")
+        term, index = (int.from_bytes(b[at + n:at + n + 8], "little") for n in (4, 12))
+        del b[at:]
+        if os.path.exists(d + "/flushed"):
+            mark = bytearray(open(d + "/flushed", "rb").read())
+            mark[:16] = (index - 1).to_bytes(8, "little") + term.to_bytes(8, "little")
+            h = 0xCBF29CE484222325
+            for x in mark[:24]:
+                h = (h ^ x) * 0x100000001B3 % 2**64
+            mark[24:32] = h.to_bytes(8, "little")
+            with open(d + "/flushed", "wb") as f:
+                f.write(mark)
+    elif how == "torn":  # the end of its last write
         b[used - 30:] = bytes(len(b) - used + 30)
     else:
         assert pages > 20, "a small log"
@@ -168,7 +188,7 @@ def damage(d, how, rng):
         f.write(b)
 
 
-cases = []
+cases = [Case("DDD", "instant", "known-miss", 2, "killed")]
 for level in ("instant", "default"):
     for how in ("none", "flip", "swap", "zero", "cut", "no-wal", "wipe", "wipe-all", "wipe+torn"):
         # Who is behind, and how it went down. In step: nobody is, all are killed at once.
@@ -187,6 +207,9 @@ for n, c in enumerate(cases):
         for i in list(procs):
             c.stop(i, signal.SIGKILL)
         shutil.rmtree(c.dir, ignore_errors=True)
+    if c.how == "known-miss" and "DID NOT GET THAT FAR" not in bad:
+        print(f"{'miss' if bad else 'ok  '} {c.name}: {'; '.join(saw)}", flush=True)
+        continue
     failed += bool(bad)
     print(f"{'FAIL' if bad else 'ok  '} {c.name}: {', '.join(dict.fromkeys(bad)) + '; ' if bad else ''}{'; '.join(saw)}", flush=True)
 print(f"{count - failed} of {count} cases are good")

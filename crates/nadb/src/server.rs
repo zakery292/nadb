@@ -2174,7 +2174,19 @@ fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
 }
 
 fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
-    while let Ok(op) = rx.recv() {
+    // The mark of how far the log is synced is itself synced only once
+    // nothing comes for a while. (Else the next records carry it.)
+    let quiet = Duration::from_millis(100);
+    loop {
+        let next = if wal.mark_waits() { rx.recv_timeout(quiet) } else { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) };
+        let op = match next {
+            Ok(op) => op,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                wal.sync_mark().unwrap_or_else(|e| die(&format!("disk error: {}", e)));
+                continue;
+            }
+            Err(_) => return,
+        };
         let r = match op {
             DiskOp::Append(es) => wal.append(&es),
             DiskOp::Truncate(from) => wal.truncate(from),
@@ -2185,7 +2197,7 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
             DiskOp::Flush(seq) => wal.sync().map(|_| {
                 let _ = ev.send(Ev::Flushed { seq });
             }),
-            DiskOp::Stop(done) => wal.sync().map(|_| {
+            DiskOp::Stop(done) => wal.sync().and_then(|_| wal.sync_mark()).map(|_| {
                 let _ = done.send(());
             }),
         };

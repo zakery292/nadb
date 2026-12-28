@@ -134,6 +134,13 @@ impl File {
         }
         Ok(())
     }
+
+    /// The same inside one sector: the kernel takes it whole, and a power cut
+    /// leaves the old sector or the new one.
+    pub fn write_sector_at(&self, data: &[u8], at: u64) -> io::Result<()> {
+        assert!(at % 512 + data.len() as u64 <= 512);
+        self.change(Change::Write { file: self.id, at, data }, || self.f.write_all_at(data, at))
+    }
 }
 
 impl Write for File {

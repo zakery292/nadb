@@ -1,11 +1,25 @@
 //! Write-ahead log on a real disk, plus the hard state and log base files.
 //!
 //! The log is a directory of segment files `wal/seg-<first index>`, each a
-//! sequence of records `[u32 len][entry bytes][u64 fnv64(entry bytes)]`. A new
-//! segment starts once the current one passes `SEGMENT_BYTES`. On open,
-//! records are read until the first short or bad one (a torn write from a
-//! crash); the log is cut back to that point. Truncating a conflicting tail
-//! cuts the segment holding that entry and removes later ones.
+//! sequence of records `[u32 len][body][u64 fnv64(body)]`, a body being the
+//! entry and then, as two u64, up to which index the log was synced when it
+//! was written, and how often it had been cut back until then. (Older versions
+//! wrote no such mark and pass over it.) A new
+//! segment starts once the current one passes `SEGMENT_BYTES`. Truncating a
+//! conflicting tail cuts the segment holding that entry and removes later ones.
+//!
+//! On open, records are read until the first short or bad one. Above what was
+//! synced that is a torn write from a crash, whatever good records follow it,
+//! and the log is cut back to there. Below it, it is damage: what this node
+//! had confirmed is gone, and it must not go on as if it had never had it
+//! (docs/02, 5). Then nothing is changed and the log does not open. What was
+//! synced is known from the marks in the records found after the bad place,
+//! and from the file `flushed`, written after every sync of the log and not
+//! synced itself: exact after a kill, and after a power cut perhaps older
+//! than the last sync, never newer. (Before synced entries are cut off, that
+//! file says so, durably, and counts the cut: then records from before it say
+//! nothing any more. Parts of them may be left when the power goes.) So damage to the last batch is seen as a
+//! torn end if the power went too and the mark had not reached the disk.
 //!
 //! Log compaction: entries up to the *log base* (index, term) live in the
 //! storage engine instead. The base is kept in its own small file, written
@@ -66,41 +80,114 @@ pub struct Wal {
     room: u64,
     /// Where its records ended at the last sync.
     synced: u64,
+    /// The first index of each stretch of entries of one term, from the base on.
+    terms: Vec<(Index, Term)>,
+    /// Everything up to here is on the disk; new records say so.
+    flushed: Index,
+    /// Cuts of synced entries, ever.
+    cuts: u64,
+    mark: File,
+    /// What the mark file says, and whether that is synced.
+    marked: Mark,
+    mark_synced: bool,
 }
 
 fn seg_path(wdir: &Path, first: Index) -> PathBuf {
     wdir.join(format!("seg-{:020}", first))
 }
 
-/// Read one segment's records; returns the entries and their offsets, and
-/// the byte length that held good records.
-fn read_segment(buf: &[u8], first: Index) -> (Vec<Entry>, Vec<u64>, usize) {
-    let mut entries = Vec::new();
-    let mut offsets = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= buf.len() {
-        let n = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-        let start = pos + 4;
-        if start + n + 8 > buf.len() {
-            break; // torn at the end
-        }
-        let body = &buf[start..start + n];
-        let sum = u64::from_le_bytes(buf[start + n..start + n + 8].try_into().unwrap());
-        if fnv64(body) != sum {
-            break;
-        }
-        let e = match Dec::new(body).entry() {
-            Ok(e) => e,
-            Err(_) => break,
-        };
+/// What the file `flushed` says: the log is on the disk up to this entry,
+/// and so many times synced entries were cut off it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Mark {
+    index: Index,
+    term: Term,
+    cuts: u64,
+}
+
+/// The record at `pos`: its entry, the mark in it (index, cuts), and where it ends.
+fn record(buf: &[u8], pos: usize) -> Option<(Entry, Option<(Index, u64)>, usize)> {
+    let n = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().unwrap()) as usize;
+    let start = pos + 4;
+    let body = buf.get(start..start + n)?;
+    let sum = u64::from_le_bytes(buf.get(start + n..start + n + 8)?.try_into().unwrap());
+    if fnv64(body) != sum {
+        return None;
+    }
+    let mut d = Dec::new(body);
+    let e = d.entry().ok()?;
+    let mark = d.u64().ok().zip(d.u64().ok());
+    Some((e, mark, start + n + 8))
+}
+
+/// Read one segment's records; returns the entries and their offsets, the
+/// byte length that held good records, and whether the last has a mark.
+fn read_segment(buf: &[u8], first: Index) -> (Vec<Entry>, Vec<u64>, usize, Option<bool>) {
+    let (mut entries, mut offsets, mut pos, mut marks) = (Vec::new(), Vec::new(), 0, None);
+    while let Some((e, mark, end)) = record(buf, pos) {
         if e.index != first + entries.len() as Index {
             break;
         }
         offsets.push(pos as u64);
         entries.push(e);
-        pos = start + n + 8;
+        marks = Some(mark.is_some());
+        pos = end;
     }
-    (entries, offsets, pos)
+    (entries, offsets, pos, marks)
+}
+
+/// After a bad place, where entry `lost` should be: up to where the good
+/// records that are found from `pos` on say that the log was synced; not
+/// those from before the last cut. (One without a mark, from an older
+/// version, cannot tell: taken for damage.)
+fn synced_after(buf: &[u8], mut pos: usize, lost: Index, cuts: u64) -> Index {
+    let mut most = 0;
+    // (term, index, checksum, a flag; and no more entries than there is room for)
+    let far = lost + (buf.len() / 37) as Index + (1 << 24);
+    while let Some(head) = buf.get(pos..pos + 20) {
+        let n = u32::from_le_bytes(head[..4].try_into().unwrap());
+        let index = Index::from_le_bytes(head[12..].try_into().unwrap());
+        match record(buf, pos).filter(|_| n >= 25 && (lost..far).contains(&index)) {
+            Some((_, mark, end)) => {
+                most = most.max(mark.map_or(lost, |(i, c)| if c < cuts { 0 } else { i }));
+                pos = end;
+            }
+            None => pos += 1,
+        }
+    }
+    most
+}
+
+fn mark_path(dir: &Path) -> PathBuf {
+    dir.join("flushed")
+}
+
+impl Mark {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = [self.index.to_le_bytes(), self.term.to_le_bytes(), self.cuts.to_le_bytes()].concat();
+        b.extend_from_slice(&fnv64(&b).to_le_bytes());
+        b
+    }
+}
+
+/// The mark file; None: there is none.
+fn load_mark(dir: &Path) -> io::Result<Option<Mark>> {
+    let b = match fs::read(mark_path(dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let word = |i: usize| b.get(8 * i..8 * i + 8).map_or(0, |w| u64::from_le_bytes(w.try_into().unwrap()));
+    let m = Mark { index: word(0), term: word(1), cuts: word(2) };
+    if !b.starts_with(&m.bytes()) {
+        return Err(damaged(format!("{} is damaged", mark_path(dir).display())));
+    }
+    Ok(Some(m))
+}
+
+/// Before anything was changed or said.
+fn damaged(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{what}. Nothing was changed, and this node does not start: others may rely on what it no longer has. Keep its directory as it is, and do not start it with an empty one while another node is down (docs/02-write-path.md, 5)"))
 }
 
 impl Wal {
@@ -121,6 +208,9 @@ impl Wal {
         }
         let base = load_base(dir)?.unwrap_or((0, 0));
         sync_if_there(&base_path(dir))?;
+        // (Its name too, before a segment below it goes: after a kill in the
+        // middle of its first save and then a power cut there was neither.)
+        disk::sync_dir(dir)?;
         let mut firsts: Vec<Index> = Vec::new();
         for ent in fs::read_dir(&wdir)? {
             let name = ent?.file_name().to_string_lossy().into_owned();
@@ -129,33 +219,39 @@ impl Wal {
             }
         }
         firsts.sort_unstable();
+        // Read all of it first; nothing is changed before it is known to be whole.
+        let mark = load_mark(dir)?;
+        let cuts = mark.map_or(0, |m| m.cuts);
         let mut segs: Vec<Segment> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut expect = base.0 + 1; // next index the log must continue with
-        let mut cut = false;
+        let mut bad: Option<(PathBuf, usize, Index)> = None;
+        let mut torn = 0; // bytes to cut off the last of `segs`
+        let mut remove = Vec::new();
+        let mut synced = 0;
+        let mut marks = None; // has the last record one?
         for (i, &first) in firsts.iter().enumerate() {
             let path = seg_path(&wdir, first);
-            let below_base = firsts.get(i + 1).is_some_and(|&nf| nf <= base.0 + 1);
-            if cut || below_base {
-                // After a cut, or every entry in it is at or below the base.
-                disk::remove_file(&path)?;
+            if firsts.get(i + 1).is_some_and(|&nf| nf <= base.0 + 1) {
+                remove.push(path); // every entry in it is at or below the base
                 continue;
             }
-            if first > expect {
-                // A gap: nothing from here on can be used.
-                eprintln!("nadb: log segment {} starts after index {}; dropping it and later ones", first, expect - 1);
-                disk::remove_file(&path)?;
-                cut = true;
-                continue;
-            }
-            let f = File::open(&path)?;
             let buf = fs::read(&path)?;
-            let (es, offs, good) = read_segment(&buf, first);
-            if good < buf.len() && buf[good..].iter().any(|b| *b != 0) {
-                eprintln!("nadb: log segment {} had {} bytes of torn or corrupt tail; cut back", first, buf.len() - good);
-                f.set_len(good as u64)?;
-                f.sync_data()?;
-                cut = true;
+            if first > expect && bad.is_none() {
+                bad = Some((path.clone(), 0, expect)); // a gap
+            }
+            if let Some((_, _, lost)) = bad {
+                synced = synced.max(synced_after(&buf, 0, lost, cuts));
+                remove.push(path);
+                continue;
+            }
+            let (es, offs, good, has) = read_segment(&buf, first);
+            marks = has.or(marks);
+            if buf[good..].iter().any(|b| *b != 0) {
+                let lost = first + es.len() as Index;
+                synced = synced.max(synced_after(&buf, good + 1, lost, cuts));
+                bad = Some((path.clone(), good, lost));
+                torn = buf.len() - good;
             }
             for e in es {
                 if e.index == expect {
@@ -164,6 +260,37 @@ impl Wal {
                 }
             }
             segs.push(Segment { first, path, offsets: offs, end: good as u64 });
+        }
+        let last = expect - 1;
+        // (No mark in the last record: an older version wrote on, and the
+        // file says nothing about that.)
+        let mark = mark.filter(|_| marks != Some(false));
+        let synced = synced.max(mark.map_or(0, |m| m.index)).max(clean_mark(dir).unwrap_or(0));
+        if synced > last {
+            let (path, at, lost) = bad.unwrap_or_else(|| match segs.last() {
+                Some(s) if s.last() >= base.0 => (s.path.clone(), s.end as usize, last + 1),
+                _ => (wdir.clone(), 0, last + 1),
+            });
+            return Err(damaged(format!("the log is damaged: {}, byte {at}, where entry {lost} should be. Entries up to {synced} were on this disk", path.display())));
+        }
+        let term_of = |i: Index| if i == base.0 { Some(base.1) } else { i.checked_sub(base.0 + 1).and_then(|i| entries.get(i as usize)).map(|e| e.term) };
+        if let Some((i, was, is)) = mark.and_then(|m| Some((m.index, m.term, term_of(m.index)?))).filter(|(_, was, is)| was != is) {
+            return Err(damaged(format!("the log is damaged: entry {i} is of term {is}, and the one that was on this disk of term {was}")));
+        }
+        if mark.is_none() && marks == Some(true) {
+            return Err(damaged(format!("{} is missing", mark_path(dir).display())));
+        }
+        if let Some((path, at, lost)) = &bad {
+            eprintln!("nadb: the log ends at entry {}: what is after it ({}, byte {at}) had not been synced yet; cut off", lost - 1, path.display());
+        }
+        for path in remove {
+            disk::remove_file(&path)?;
+        }
+        if torn > 0 {
+            let s = segs.last().unwrap();
+            let f = File::open(&s.path)?;
+            f.set_len(s.end)?;
+            f.sync_data()?;
         }
         // Drop leading segments that hold nothing above the base.
         while segs.len() > 1 && segs[0].last() <= base.0 {
@@ -193,8 +320,30 @@ impl Wal {
         let mut f = File::open(&active.path)?;
         f.seek(SeekFrom::Start(active.end))?;
         let (room, synced) = (f.len()?, active.end);
-        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced };
-        debug_assert_eq!(w.last_index(), base.0 + entries.len() as Index);
+        let mut terms = vec![base];
+        for e in &entries {
+            if terms.last().unwrap().1 != e.term {
+                terms.push((e.index, e.term));
+            }
+        }
+        // All of that is on the disk now, and the first new record says so.
+        let marked = Mark { index: last, term: terms.last().unwrap().1, cuts };
+        let p = mark_path(dir);
+        if !p.exists() {
+            let mut whole = marked.bytes();
+            whole.resize(SLOT as usize, 0);
+            let tmp = dir.join("flushed.tmp");
+            let mut f = File::create(&tmp)?;
+            f.write_all(&whole)?;
+            f.sync_all()?;
+            disk::rename(&tmp, &p)?;
+            disk::sync_dir(dir)?;
+        }
+        let file = File::open(&p)?;
+        file.write_sector_at(&marked.bytes(), 0)?;
+        file.sync_data()?;
+        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, mark: file, marked, mark_synced: true };
+        debug_assert_eq!(w.last_index(), last);
         Ok((w, base, entries))
     }
 
@@ -204,6 +353,34 @@ impl Wal {
 
     pub fn last_index(&self) -> Index {
         self.segs.last().unwrap().last()
+    }
+
+    fn term_at(&self, i: Index) -> Term {
+        self.terms.iter().rev().find(|t| t.0 <= i).map_or(self.base.1, |t| t.1)
+    }
+
+    /// Say in the mark file that the log is on the disk up to `flushed`.
+    fn write_mark(&mut self) -> io::Result<()> {
+        let now = Mark { index: self.flushed, term: self.term_at(self.flushed), cuts: self.cuts };
+        if now != self.marked {
+            self.mark.write_sector_at(&now.bytes(), 0)?;
+            (self.marked, self.mark_synced) = (now, false);
+        }
+        Ok(())
+    }
+
+    /// The mark file is not synced with the log: then it is behind after a
+    /// power cut. Does it have to be?
+    pub fn mark_waits(&self) -> bool {
+        !self.mark_synced
+    }
+
+    pub fn sync_mark(&mut self) -> io::Result<()> {
+        if !self.mark_synced {
+            self.mark.sync_data()?;
+            self.mark_synced = true;
+        }
+        Ok(())
     }
 
     fn roll(&mut self) -> io::Result<()> {
@@ -234,8 +411,11 @@ impl Wal {
                 self.roll()?;
             }
             let mut enc = Enc::new();
-            enc.entry(e);
+            enc.entry(e).u64(self.flushed).u64(self.cuts);
             let body = enc.0;
+            if self.terms.last().unwrap().1 != e.term {
+                self.terms.push((e.index, e.term));
+            }
             let seg = self.segs.last_mut().unwrap();
             seg.offsets.push(seg.end);
             self.file.write_all(&(body.len() as u32).to_le_bytes())?;
@@ -252,11 +432,22 @@ impl Wal {
             return Ok(());
         }
         self.file.flush()?;
-        // Remove whole segments after the one holding `from`.
+        // First of all the mark, durably: it must never name what is cut, or
+        // the cut looks like damage. New records say no more than it does.
+        if self.flushed >= from {
+            (self.flushed, self.cuts) = (from - 1, self.cuts + 1);
+            self.write_mark()?;
+            self.sync_mark()?;
+        }
+        while self.terms.len() > 1 && self.terms.last().unwrap().0 >= from {
+            self.terms.pop();
+        }
+        // Remove whole segments after the one holding `from`, the last one
+        // first: a power cut must not leave a gap.
         while self.segs.len() > 1 && self.segs.last().unwrap().first > from {
             let s = self.segs.pop().unwrap();
             disk::remove_file(&s.path)?;
-            self.dir_dirty = true;
+            disk::sync_dir(&self.wdir())?;
         }
         let seg = self.segs.last_mut().unwrap();
         let cut = if from >= seg.first { seg.offsets[(from - seg.first) as usize] } else { 0 };
@@ -290,6 +481,12 @@ impl Wal {
         let past_end = base.0 > self.last_index();
         save_base(&self.dir, base)?;
         self.base = base;
+        if past_end {
+            self.terms = vec![base];
+        }
+        while self.terms.get(1).is_some_and(|t| t.0 <= base.0) {
+            self.terms.remove(0);
+        }
         if past_end {
             // Start the active segment right after the base.
             self.file.flush()?;
@@ -349,7 +546,9 @@ impl Wal {
             disk::sync_dir(&self.wdir())?;
             self.dir_dirty = false;
         }
-        Ok(())
+        // Not before all of it is there, and before anybody is told.
+        self.flushed = self.last_index();
+        self.write_mark()
     }
 }
 
@@ -484,6 +683,11 @@ pub fn mark_clean(dir: &Path, last: (Index, Term)) -> io::Result<()> {
     disk::sync_dir(dir)
 }
 
+/// Where such a stop says that the log ends, if it was the last one.
+fn clean_mark(dir: &Path) -> Option<Index> {
+    fs::read_to_string(clean_path(dir)).ok()?.split_once(' ')?.0.parse().ok()
+}
+
 /// Whether the last stop was such a one. Asked once: the mark is gone, on the
 /// disk too, before this node says anything again.
 pub fn take_clean(dir: &Path, last: (Index, Term)) -> io::Result<bool> {
@@ -616,8 +820,7 @@ mod tests {
         assert_eq!((got.len(), got[19].term), (20, 2));
         // Records that never reached the disk, later ones that did.
         w.append(&[Entry::new(2, 21, vec![9; 100]), Entry::new(2, 22, vec![9; 100])]).unwrap();
-        w.sync().unwrap();
-        drop(w);
+        drop(w); // (writes them, without a sync)
         let end = records_end(&p);
         OpenOptions::new().write(true).open(&p).unwrap().write_all_at(&[0; 150], end - 260).unwrap();
         assert_eq!(Wal::open(&d).unwrap().2.len(), 20);
@@ -630,8 +833,9 @@ mod tests {
         let d = tmpdir("torn");
         {
             let (mut w, _, _) = Wal::open(&d).unwrap();
-            w.append(&es(1, 3, 1)).unwrap();
+            w.append(&es(1, 2, 1)).unwrap();
             w.sync().unwrap();
+            w.append(&es(3, 3, 1)).unwrap(); // not synced
         }
         // Chop the last record in half, as a crash mid-write would.
         let p = d.join("wal").join(&segs(&d)[0]);
@@ -755,8 +959,7 @@ mod tests {
         let d = tmpdir("tornmid");
         {
             let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
-            w.append(&es(1, 40, 1)).unwrap();
-            w.sync().unwrap();
+            w.append(&es(1, 40, 1)).unwrap(); // not synced
         }
         let names = segs(&d);
         assert!(names.len() >= 3);
@@ -802,6 +1005,14 @@ mod tests {
         d
     }
 
+    /// The file with entry `i`, and where in it.
+    fn place(d: &Path, i: Index) -> (PathBuf, usize) {
+        let first = segs(d).iter().map(|n| n[4..].parse::<Index>().unwrap()).filter(|f| *f <= i).max().unwrap();
+        let p = seg_path(&d.join("wal"), first);
+        let at = read_segment(&fs::read(&p).unwrap(), first).1[(i - first) as usize] as usize;
+        (p, at)
+    }
+
     /// `what` has to be refused with nothing changed; what happened if not.
     fn went_on(d: &Path, what: &str) -> Option<String> {
         let found = image(d);
@@ -814,7 +1025,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "R10: damage is still cut off as if it were a torn end"]
     fn damage_below_the_last_sync_is_refused() {
         let d = synced_log("damage");
         let whole = image(&d);
@@ -855,7 +1065,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "R10: a missing segment is taken for the end of the log"]
     fn a_missing_segment_is_refused() {
         let d = synced_log("missing");
         let whole = image(&d);
@@ -873,7 +1082,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "R10: a lost log base makes the log after it look like a gap, and it is deleted"]
     fn a_damaged_log_base_is_refused() {
         let d = synced_log("lostbase");
         {
@@ -912,6 +1120,116 @@ mod tests {
         let got = load_hard_state(&d);
         let _ = fs::remove_dir_all(&d);
         assert!(got.is_err(), "node 2 had the vote of term 7, and now it says {got:?}");
+    }
+
+    /// The mark file: below a whole log it is only old, above it or of
+    /// another term something is gone. Without it the records tell.
+    #[test]
+    fn the_mark_file() {
+        let d = synced_log("mark");
+        let whole = image(&d);
+        let p = mark_path(&d);
+        let at = |index, term| Mark { index, term, cuts: 0 };
+        assert_eq!(load_mark(&d).unwrap(), Some(at(24, 1)));
+        let with = |b: Vec<u8>| {
+            put_back(&d, &whole);
+            fs::write(&p, b).unwrap();
+            Wal::open_with(&d, 1_000).map(|(_, _, es)| es.len()).map_err(|e| e.to_string())
+        };
+        assert_eq!(with(at(20, 1).bytes()), Ok(24));
+        assert_eq!(load_mark(&d).unwrap(), Some(at(24, 1)));
+        assert!(with(at(25, 1).bytes()).unwrap_err().contains("where entry 25 should be. Entries up to 25"));
+        assert!(with(at(24, 2).bytes()).unwrap_err().contains("entry 24 is of term 1"));
+        assert!(with(vec![7; 24]).unwrap_err().contains("flushed is damaged"));
+        put_back(&d, &whole);
+        fs::remove_file(&p).unwrap();
+        assert!(went_on(&d, "no mark file").is_none());
+        // An old one, after a power cut: only the last batch is not covered.
+        for lost in 1..=24 {
+            put_back(&d, &whole);
+            fs::write(&p, at(18, 1).bytes()).unwrap();
+            let (p, from) = place(&d, lost);
+            let mut b = fs::read(&p).unwrap();
+            b[from + 60] ^= 1;
+            fs::write(&p, b).unwrap();
+            assert_eq!(went_on(&d, "").is_none(), lost < 22, "entry {lost}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Another leader's entries in the place of synced ones: whatever of that
+    /// reached the disk, it is no damage.
+    #[test]
+    fn the_mark_goes_down_before_the_log() {
+        let d = synced_log("lower");
+        let whole = image(&d);
+        let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+        w.truncate(12).unwrap();
+        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1 }));
+        w.append(&es(12, 13, 2)).unwrap();
+        w.file.flush().unwrap();
+        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1 }));
+        let b = fs::read(&w.segs.last().unwrap().path).unwrap();
+        let at = *w.segs.last().unwrap().offsets.last().unwrap() as usize;
+        assert_eq!(record(&b, at).unwrap().1, Some((11, 1)));
+        w.sync().unwrap();
+        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 13, term: 2, cuts: 1 }));
+        // The power went after the mark: the old log is still there.
+        put_back(&d, &whole);
+        let low = Mark { index: 11, term: 1, cuts: 1 }.bytes();
+        fs::write(mark_path(&d), &low).unwrap();
+        assert_eq!(Wal::open_with(&d, 1_000).unwrap().2.len(), 24);
+        // Or parts of it: here the first entry cut is, and later ones are not.
+        put_back(&d, &whole);
+        fs::write(mark_path(&d), &low).unwrap();
+        let (p, from) = place(&d, 12);
+        let mut b = fs::read(&p).unwrap();
+        let end = record(&b, from).unwrap().2;
+        b[from..end].fill(0);
+        fs::write(&p, b).unwrap();
+        assert_eq!(Wal::open_with(&d, 1_000).unwrap().2.len(), 11);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Records of an older version have no mark, and it left the file alone.
+    #[test]
+    fn a_log_of_an_older_version() {
+        let old = |entries: &[Entry]| {
+            let mut raw = Vec::new();
+            for e in entries {
+                let mut enc = Enc::new();
+                enc.entry(e);
+                raw.extend_from_slice(&(enc.0.len() as u32).to_le_bytes());
+                raw.extend_from_slice(&enc.0);
+                raw.extend_from_slice(&fnv64(&enc.0).to_le_bytes());
+            }
+            raw
+        };
+        let d = tmpdir("older");
+        let p = seg_path(&d.join("wal"), 1);
+        let write = |b: &[u8]| {
+            let _ = fs::remove_dir_all(d.join("wal"));
+            fs::create_dir_all(d.join("wal")).unwrap();
+            fs::write(&p, b).unwrap();
+        };
+        let raw = old(&es(1, 9, 1));
+        write(&raw);
+        assert_eq!(Wal::open(&d).unwrap().2.len(), 9);
+        // It cut back what we had, and wrote less than our mark says.
+        write(&old(&es(1, 5, 2)));
+        assert_eq!(Wal::open(&d).unwrap().2.len(), 5);
+        // A torn end; and good records after a bad one, which it cannot explain.
+        write(&raw[..raw.len() - 9]);
+        assert_eq!(Wal::open(&d).unwrap().2.len(), 8);
+        let mut b = raw.clone();
+        b[raw.len() / 2] ^= 1;
+        write(&b);
+        assert!(went_on(&d, "").is_none());
+        // It was stopped cleanly, and something is missing.
+        write(&raw[..raw.len() - 9]);
+        mark_clean(&d, (9, 1)).unwrap();
+        assert!(went_on(&d, "").is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// Of writes that were not synced, any may be on the disk: that is a torn

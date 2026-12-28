@@ -20,6 +20,22 @@ PY
   cp "$keep/f" "$4"
 }
 # The log, the hard state and the log base.
+try "mark: the mark is raised before the log is synced" nadb power_cut_log $W "        self.file.flush()?;
+        self.make_room();" "        self.file.flush()?;
+        self.flushed = self.last_index();
+        self.write_mark()?;
+        self.make_room();"
+try "mark: a cut does not lower the mark" nadb power_cut_log $W "        if self.flushed >= from {" "        if false {"
+try "mark: a lowered mark is not synced" nadb power_cut_log $W "            self.write_mark()?;
+            self.sync_mark()?;" "            self.write_mark()?;"
+try "mark: records from before a cut count" nadb power_cut_log $W "if c < cuts { 0 } else { i }" "{ let _ = c; i }"
+try "mark: segments cut off go in any order" nadb power_cut_log $W "            disk::sync_dir(&self.wdir())?;
+        }
+        let seg" "            self.dir_dirty = true;
+        }
+        let seg"
+try "mark: the base's name is not synced at a start" nadb power_cut_log $W "        // middle of its first save and then a power cut there was neither.)
+        disk::sync_dir(dir)?;" ""
 try "log: a sync does not sync the segment" nadb power_cut_log $W "        self.file.get_ref().sync_data()?;
 " ""
 try "log: a sync forgets the segments before" nadb power_cut_log $W "        for f in self.unsynced.drain(..) {
