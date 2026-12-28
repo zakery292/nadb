@@ -7,9 +7,9 @@
 //!
 //! User, host, stamp and mac are in hex; the mac is an HMAC-SHA-256 over all
 //! before it, with a key made from the cluster key. The stamp is one over
-//! the account, its password hash and when it was created, as the cluster
-//! has them now: another password or DROP USER ends every token given
-//! before. Nodes keep no list of tokens.
+//! the account, its password hash, when it was created and the random id it
+//! was given then, as the cluster has them now: another password or DROP
+//! USER ends every token given before. Nodes keep no list of tokens.
 //!
 //! Accounts and grants are read from the Peacekeeper at most once a second
 //! and only while somebody asks. While there is none to ask, what was last
@@ -40,6 +40,8 @@ struct Account {
     host: String,
     hash: String,
     created: String,
+    /// Random, of this CREATE USER; empty if that was before there were ids.
+    id: String,
     /// None: there is no grants table, so everybody may do everything (as
     /// on the MySQL port).
     grants: Option<Vec<GrantRow>>,
@@ -264,7 +266,10 @@ fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&st
 
 /// What a token is bound to. (Hex, so that no name can look like two.)
 fn account_bytes(a: &Account) -> String {
-    format!("account.{}.{}.{}.{}", hex(a.user.as_bytes()), hex(a.host.as_bytes()), hex(a.hash.as_bytes()), hex(a.created.as_bytes()))
+    // The id is what tells an account from one made again with the same
+    // password: the hash has no salt, and `created` counts whole seconds.
+    let id = if a.id.is_empty() { String::new() } else { format!(".{}", hex(a.id.as_bytes())) };
+    format!("account.{}.{}.{}.{}{}", hex(a.user.as_bytes()), hex(a.host.as_bytes()), hex(a.hash.as_bytes()), hex(a.created.as_bytes()), id)
 }
 
 fn token(key: &Key, a: &Account, expires: u64) -> String {
@@ -309,7 +314,11 @@ fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
         Ok(Some(rows.iter().map(|r| if let J::Arr(c) = r { c.iter().map(|v| v.str().unwrap_or("").to_string()).collect() } else { Vec::new() }).collect()))
     };
     let at = |r: &[String], i: usize| r.get(i).cloned().unwrap_or_default();
-    let users = ask("SELECT user, host, auth_string, created FROM users")?.unwrap_or_default();
+    let users = match ask("SELECT user, host, auth_string, created, id FROM users") {
+        Err(e) if crate::auth::no_id(&e) => ask("SELECT user, host, auth_string, created FROM users"),
+        r => r,
+    };
+    let users = users?.unwrap_or_default();
     let grants = if users.is_empty() { None } else { ask("SELECT user, host, db, tbl, privs FROM grants")? };
     Ok(users
         .iter()
@@ -318,6 +327,7 @@ fn read_accounts(sql: &mut SqlConn) -> Result<Vec<Account>, String> {
             host: at(u, 1),
             hash: at(u, 2),
             created: at(u, 3),
+            id: at(u, 4),
             grants: grants.as_ref().map(|g| g.iter().filter(|g| at(g, 0) == at(u, 0) && at(g, 1) == at(u, 1)).map(|g| (at(g, 2), at(g, 3), at(g, 4).split(',').filter(|p| !p.is_empty()).map(String::from).collect())).collect()),
         })
         .collect())
@@ -381,7 +391,7 @@ mod tests {
     }
 
     fn account(user: &str, password: &str, grants: Option<Vec<GrantRow>>) -> Account {
-        Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), grants }
+        Account { user: user.into(), host: "%".into(), hash: native_hash(password), created: "2026-01-01 00:00:00".into(), id: String::new(), grants }
     }
 
     fn word(r: Result<Who, No>) -> &'static str {
@@ -405,6 +415,11 @@ mod tests {
         assert_eq!(see(&keys, vec![account("root", "a", None)], &t, 999), "ended", "dropped");
         let again = Account { created: "2026-01-02 00:00:00".into(), ..app("a") };
         assert_eq!(see(&keys, vec![again], &t, 999), "ended", "dropped and made again with the same password");
+        let made = |id: &str| Account { id: id.into(), ..app("a") };
+        let t1 = token(&keys[0], &made("01"), 1000);
+        assert_eq!(see(&keys, vec![made("01")], &t1, 999), "in");
+        assert_eq!(see(&keys, vec![made("02")], &t1, 999), "ended", "the same, within a second");
+        assert_eq!(see(&keys, vec![made("01")], &t, 999), "ended", "one from before there were ids, made again");
         // Another cluster's; and while keys are changed, both.
         assert_eq!(see(&[key(2)], vec![app("a")], &t, 999), "login");
         assert_eq!(see(&[key(2), key(1)], vec![app("a")], &t, 999), "in");

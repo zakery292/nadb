@@ -8,7 +8,15 @@
 //! connection must log in).
 
 pub const SYSTEM_DB: &str = "nadb_system";
-pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user, host))";
+pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT '', PRIMARY KEY (user, host))";
+/// `id`: random, new with each CREATE USER, so that an account made again is
+/// another one (login.rs). Tables from before it get it with the next account;
+/// those already there keep ''.
+pub const ADD_ID: &str = "ALTER TABLE users ADD COLUMN id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT ''";
+/// Is this the error of a users table from before `id`?
+pub fn no_id(e: &str) -> bool {
+    e.to_lowercase().contains("unknown column id")
+}
 
 /// Grants (doc 06 step 2): one row per account and level; db and tbl are
 /// '*' for "every". Privileges are kept as a comma list of PRIVS names.

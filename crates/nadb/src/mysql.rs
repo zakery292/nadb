@@ -2184,7 +2184,7 @@ impl Conn {
     /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). An open
     /// transaction is committed first, as MySQL does.
     fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
-        use crate::auth::{lit, native_hash, UserStmt, CREATE_GRANTS, CREATE_USERS, PRIVS, SYSTEM_DB};
+        use crate::auth::{lit, native_hash, UserStmt, ADD_ID, CREATE_GRANTS, CREATE_USERS, PRIVS, SYSTEM_DB};
         let st = match st {
             Ok(s) => s,
             Err(e) => {
@@ -2224,8 +2224,15 @@ impl Conn {
                 self.need("CREATE USER", "*", None)?;
                 let first = self.accounts().map_err(|e| (1105, e))?.is_none();
                 run(self, CREATE_USERS).map_err(|e| (1105, e))?;
-                let sql = format!("INSERT INTO users (user, host, plugin, auth_string) VALUES ({}, {}, 'mysql_native_password', {})", lit(user), lit(host), lit(&native_hash(password)));
-                match run(self, &sql) {
+                let id = crate::server::hex(&crate::link::random::<16>().map_err(|e| (1105, e.to_string()))?);
+                let sql = format!("INSERT INTO users (user, host, plugin, auth_string, id) VALUES ({}, {}, 'mysql_native_password', {}, {})", lit(user), lit(host), lit(&native_hash(password)), lit(&id));
+                let mut made = run(self, &sql);
+                if made.as_ref().is_err_and(|e| crate::auth::no_id(e)) {
+                    // (Its answer does not matter: another node may have been first.)
+                    let _ = run(self, ADD_ID);
+                    made = run(self, &sql);
+                }
+                match made {
                     Ok(_) => {}
                     Err(e) if e.to_lowercase().contains("duplicate") => return if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
                     Err(e) => return Err((1105, e)),

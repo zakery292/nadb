@@ -239,8 +239,9 @@ it. Only `/api/health`, the login and the console's files work without one.
 
 User, host, stamp and mac are in hex. The mac is an HMAC-SHA-256 of what is
 before it, with the token key. The stamp is one over the account, its password
-hash and when it was created: a new password or `DROP USER` ends every token
-of the account, within a second. Nodes keep no list of tokens; logging out
+hash, when it was created and a random id that `CREATE USER` gives it (the hash
+has no salt, so it is the same for the same password): a new password or
+`DROP USER` ends every token of the account, within a second. Nodes keep no list of tokens; logging out
 makes the browser forget its own.
 
 - Rows and counts need `SELECT` on the table, and the list of tables shows

@@ -117,9 +117,9 @@ def shake(port, role, file, frm):
 def wrong_port(port, role):
     s = conn(port); s.sendall(hello(role, 0, os.urandom(32))); return take(s, 41) == b""
 
-def token(file, user, password_hash, created, expires, host="%"):
+def token(file, user, password_hash, created, id, expires, host="%"):
     k, h = subkey(file, b"token"), lambda s: s.encode().hex()
-    stamp = hmac.digest(k, f"account.{h(user)}.{h(host)}.{h(password_hash)}.{h(created)}".encode(), "sha256").hex()
+    stamp = hmac.digest(k, f"account.{h(user)}.{h(host)}.{h(password_hash)}.{h(created)}.{h(id)}".encode(), "sha256").hex()
     t = f"nadb1.{expires}.{h(user)}.{h(host)}.{stamp}"
     return t + "." + hmac.digest(k, t.encode(), "sha256").hex()
 
@@ -388,9 +388,9 @@ for odd in ("shop.items%20", "SHOP.wages", "shop.items%0aSTATUS", "%60shop%60.wa
 row = web("/api/rows?table=nadb_system.users", root)[1]; col = [c["name"] for c in row["columns"]]
 me = dict(zip(col, next(r for r in row["rows"] if r[0] == "root"))); made = sql("SELECT created FROM nadb_system.users WHERE user = 'root'", password="root-pw")[1]
 now = int(time.time())
-ok("(a token made here with the key is taken: the next ones are real tries)", web("/api/status", token(A, "root", me["auth_string"], made, now + 60))[0] == 200)
-ok("an expired token", web("/api/status", token(A, "root", me["auth_string"], made, now - 1))[1]["error"] == "expired")
-ok("another cluster's token", web("/api/status", token(B, "root", me["auth_string"], made, now + 60))[0] == 401)
+ok("(a token made here with the key is taken: the next ones are real tries)", web("/api/status", token(A, "root", me["auth_string"], made, me["id"], now + 60))[0] == 200)
+ok("an expired token", web("/api/status", token(A, "root", me["auth_string"], made, me["id"], now - 1))[1]["error"] == "expired")
+ok("another cluster's token", web("/api/status", token(B, "root", me["auth_string"], made, me["id"], now + 60))[0] == 401)
 ok("a changed user name", web("/api/status", app.replace(b"app".hex(), b"root".hex()))[0] == 401)
 ok("a later expiry", web("/api/status", re.sub(r"^nadb1\.\d+", f"nadb1.{now + 10**6}", app))[0] == 401)
 ok("a cut mac", web("/api/status", app[:-2])[0] == 401 and web("/api/status", app[:app.rindex(".") + 1])[0] == 401)
@@ -405,6 +405,17 @@ ok("a token from before a password change", [web("/api/status", app, node=n)[1][
 ok("a token of a dropped account", web("/api/status", reader)[1]["error"] == "ended")
 sql("CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON shop.items TO reader", password="root-pw"); time.sleep(1.3)
 ok("also when it is made again with the same password", web("/api/status", reader)[1]["error"] == "ended")
+for _ in range(20):  # (until all of it falls into one second)
+    drop = "DROP USER IF EXISTS twin; CREATE USER twin IDENTIFIED BY 'twin-pw'; SELECT created FROM nadb_system.users WHERE user = 'twin'"
+    a = sql(drop, password="root-pw")[1]; old = login("twin", "twin-pw"); b = sql(drop, password="root-pw")[1]
+    if a == b: break
+time.sleep(1.3); ok("also when all of that is within the same second", a == b and web("/api/status", old)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str), a)
+sql("ALTER TABLE nadb_system.users DROP COLUMN id", password="root-pw"); time.sleep(1.3)
+old = login("reader", "reader-pw", node=1); good = isinstance(old, str) and web("/api/status", old)[0] == 200
+ok("accounts from before they had ids log in", good and sql("SELECT 1", "reader", "reader-pw")[0])
+for u in ("twin", "reader"): sql(f"DROP USER {u}; CREATE USER {u} IDENTIFIED BY '{u}-pw'", password="root-pw")
+time.sleep(1.3); ok("the next CREATE USER gives them, and an old token ends", web("/api/status", old)[1]["error"] == "ended" and sql("SELECT COUNT(DISTINCT id) FROM nadb_system.users WHERE id <> ''", password="root-pw")[1] == "2")
+root = login("root", "root-pw")
 times = {"root": [], "nobody": []}
 for i in range(4):
     for u in times:
