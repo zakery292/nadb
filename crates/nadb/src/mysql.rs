@@ -12,16 +12,17 @@
 //! markers, and SELECTs with no FROM (they need only the session:
 //! LAST_INSERT_ID(), @@variables, DATABASE()...).
 //!
-//! Not yet: passwords are not checked (users and grants are doc 06), no
-//! TLS, no multi-statement transactions (ROLLBACK after a write in a
-//! transaction is an error, because the write was already committed).
+//! TLS (tls.rs) starts in the middle of the handshake, when the client asks
+//! for it, as in MySQL.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use crate::cluster::Member;
+use crate::tls::{self, Stream};
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -200,8 +201,8 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
 // ---------- packets ----------
 
 struct Io {
-    r: BufReader<TcpStream>,
-    w: TcpStream,
+    r: BufReader<Stream>,
+    w: Stream,
     seq: u8,
     out: Vec<u8>,
 }
@@ -224,6 +225,17 @@ impl Io {
                 return Err(std::io::Error::other("packet too large"));
             }
         }
+    }
+
+    /// The client starts TLS now. It may have sent the start of it already.
+    fn encrypt(&mut self, cfg: &Arc<rustls::ServerConfig>) -> std::io::Result<()> {
+        let Stream::Plain(sock) = &self.w else { return Err(std::io::Error::other("TLS twice")) };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let s = tls::accept(cfg, sock.clone(), self.r.buffer(), until)?;
+        s.sock().set_write_timeout(Some(WRITE_TIMEOUT))?;
+        self.r = BufReader::with_capacity(1 << 16, s.clone());
+        self.w = s;
+        Ok(())
     }
 
     /// Queue a packet (sent by `flush`).
@@ -297,6 +309,8 @@ const ST_IN_TRANS: u16 = 0x0001;
 const ST_AUTOCOMMIT: u16 = 0x0002;
 const ST_MORE_RESULTS: u16 = 0x0008;
 
+/// The client wants TLS (offered unless `--tls off`).
+const SSL: u32 = 0x0000_0800;
 const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     | 0x0000_0002 // FOUND_ROWS
     | 0x0000_0004 // LONG_FLAG
@@ -790,9 +804,9 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
 }
 
 /// SLEEP and BENCHMARK on a connection's own thread: until the client is gone.
-fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
+fn patience(s: &Stream) -> Option<nadb_sql::funcs::PauseFn> {
     use std::time::{Duration, Instant};
-    let s = s.try_clone().ok()?;
+    let s = s.clone();
     let looked = std::sync::Mutex::new(Instant::now());
     Some(std::sync::Arc::new(move |d: Duration| {
         let until = Instant::now().checked_add(d);
@@ -807,7 +821,7 @@ fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
             let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
             if looked.elapsed() >= STEP {
                 *looked = Instant::now();
-                if crate::is_gone(&s) {
+                if s.gone() {
                     return Err("Query execution was interrupted".into());
                 }
             }
@@ -1187,37 +1201,38 @@ impl Drop for Open {
 }
 
 /// ER_CON_COUNT_ERROR, sent in place of the greeting.
-fn refuse(s: &mut TcpStream) {
+fn refuse(mut s: &TcpStream) {
     let mut p = vec![0xff, 0x10, 0x04];
     p.extend_from_slice(b"#08004Too many connections");
     let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
     f.push(0);
     f.extend_from_slice(&p);
-    let _ = std::io::Write::write_all(s, &f);
+    let _ = s.write_all(&f);
 }
 
 pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     let most = crate::limits::connections(MAX_CONNECTIONS);
-    for mut s in l.incoming().flatten() {
+    for s in l.incoming().flatten() {
         if OPEN.fetch_add(1, Ordering::AcqRel) >= most {
             OPEN.fetch_sub(1, Ordering::AcqRel);
-            refuse(&mut s);
+            refuse(&s);
             continue;
         }
         let members = members.clone();
-        let spare = s.try_clone();
+        let s = Arc::new(s);
+        let spare = s.clone();
         let spawned = crate::limits::thread("mysql-conn", crate::STACK, move || {
                 let _open = Open;
                 crate::prio::background();
                 crate::locks::keepalive(&s);
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-                let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default());
-                let client = s.try_clone().ok();
+                let s = Stream::Plain(s);
+                let client = Some(s.clone());
                 let mut c = Conn {
-                    io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
+                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
                     sql: SqlConn { via: Some(me), client, ..SqlConn::new(members) },
                     db: String::new(),
                     user: String::new(),
@@ -1255,9 +1270,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
-            if let Ok(mut s) = spare {
-                refuse(&mut s);
-            }
+            refuse(&spare);
             OPEN.fetch_sub(1, Ordering::AcqRel); // the guard never ran
         }
     }
@@ -1588,8 +1601,7 @@ impl Conn {
             if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
                 return Ok(v);
             }
-            let s = self.io.r.get_ref();
-            if crate::is_gone(s) {
+            if self.io.r.get_ref().gone() {
                 self.closing = true;
                 return Err((1317, "70100", "Query execution was interrupted".into()));
             }
@@ -1649,16 +1661,17 @@ impl Conn {
         // From the kernel: a guessable scramble would let a recorded login
         // be replayed.
         let salt = crate::auth::salt();
+        let offered = CAPS | if tls::server().is_some() { SSL } else { 0 };
         let mut p = vec![10u8];
         p.extend_from_slice(nadb_sql::query::SERVER_VERSION.as_bytes());
         p.push(0);
         p.extend_from_slice(&self.id.to_le_bytes());
         p.extend_from_slice(&salt[..8]);
         p.push(0);
-        p.extend_from_slice(&(CAPS as u16).to_le_bytes());
+        p.extend_from_slice(&(offered as u16).to_le_bytes());
         p.push(255); // utf8mb4_0900_ai_ci
         p.extend_from_slice(&ST_AUTOCOMMIT.to_le_bytes());
-        p.extend_from_slice(&((CAPS >> 16) as u16).to_le_bytes());
+        p.extend_from_slice(&((offered >> 16) as u16).to_le_bytes());
         p.push(21);
         p.extend_from_slice(&[0; 10]);
         p.extend_from_slice(&salt[8..]);
@@ -1669,18 +1682,24 @@ impl Conn {
         self.io.flush()?;
         // One that never answers does not keep its place (MySQL's
         // connect_timeout).
-        self.io.w.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-        let r = self.io.read()?;
-        if r.len() < 32 {
-            return Err(std::io::Error::other("short handshake response"));
-        }
-        let caps = u32::from_le_bytes(r[0..4].try_into().unwrap());
-        self.found_rows = caps & 0x2 != 0;
-        if caps & 0x800 != 0 {
-            self.err(1045, "28000", "nadb does not offer TLS yet: connect without SSL");
+        self.io.w.sock().set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut r = self.io.read()?;
+        let caps = |r: &[u8]| r.get(..4).filter(|_| r.len() >= 32).map(|c| u32::from_le_bytes(c.try_into().unwrap())).ok_or_else(|| std::io::Error::other("short handshake response"));
+        if caps(&r)? & SSL != 0 {
+            let Some(t) = tls::server() else {
+                self.err(1045, "28000", "this node runs with --tls off: connect without SSL");
             self.io.flush()?;
             return Err(std::io::Error::other("client wanted TLS"));
+            };
+            self.io.encrypt(&t.others)?;
+            // Now the same again, with the user name.
+            r = self.io.read()?;
+        } else if tls::mode() == tls::Mode::Require {
+            self.err(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.");
+            self.io.flush()?;
+            return Err(std::io::Error::other("client without TLS"));
         }
+        self.found_rows = caps(&r)? & 0x2 != 0;
         let login = match parse_login(&r) {
             Ok(l) => l,
             Err(e) => {
@@ -1727,14 +1746,14 @@ impl Conn {
                 return Err(std::io::Error::other("access denied"));
             }
             self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
-        } else if !crate::link::open_lan() && !crate::link::ip_of(&self.io.w).is_loopback() {
+        } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
             self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
             self.io.flush()?;
             return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
         }
-        self.io.w.set_read_timeout(None)?;
+        self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
         self.process.sleeps(&self.db);
         self.ok(0, 0, false, "");

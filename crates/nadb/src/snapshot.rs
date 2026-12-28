@@ -209,8 +209,8 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let inc = incoming_dir(dir);
     drop_copy(dir)?;
     let stream = crate::link::connect(addr, crate::link::Role::Client, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut w = BufWriter::new(stream.try_clone()?);
+    stream.sock().set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut w = BufWriter::new(stream.clone());
     w.write_all(b"SNAPSHOT\n")?;
     w.flush()?;
     let mut r = BufReader::with_capacity(1 << 20, stream);

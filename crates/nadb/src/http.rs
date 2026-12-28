@@ -10,12 +10,14 @@
 //!
 //! All but health, login and the files take `Authorization: Bearer <token>`
 //! (never a cookie, so no other page can use a login), unless the cluster is
-//! open (login.rs, `Who::Open`). A console served by one node may read the
+//! open (login.rs, `Who::Open`). HTTPS and HTTP come in on the same port, told
+//! apart by the first byte; with `--tls require` only health is answered over
+//! HTTP. A console served by one node may read the
 //! others (CORS). Nothing here writes. Each request is turned into the same
 //! line command the TCP client protocol uses and answered by the event loop.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -26,6 +28,7 @@ use crate::link::{ip_of, Gate, Pass, Timed};
 use crate::login::{Door, Who, TOKEN_SECS};
 use crate::mysql::{parse_json, J};
 use crate::server::{esc, Ev};
+use crate::tls::{self, Stream};
 
 /// The request line and headers, and a login's body.
 const MAX_HEAD: u64 = 16 << 10;
@@ -47,15 +50,25 @@ pub fn listen(l: TcpListener, ev: SyncSender<Ev>, ui: Option<PathBuf>, door: Arc
         let spare = stream.clone();
         let started = crate::limits::thread("http", crate::server::SMALL_STACK * 2, move || {
             crate::prio::background();
-            let _ = handle(&stream, pass, &ev, ui.as_deref(), &door);
+            let _ = secured(stream).and_then(|s| handle(&s, pass, &ev, ui.as_deref(), &door));
         });
         // No thread (address space short): answer busy instead of dropping
         // the connection silently, as the client and MySQL paths do.
         if let Err(e) = started {
             crate::server::no_thread("http", &e);
             let _ = spare.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = Out { s: &spare, origin: None }.json(503, r#"{"ok":false,"error":"busy","detail":"the server cannot start another thread now; try again"}"#);
+            let _ = Out { s: &Stream::Plain(spare), origin: None }.json(503, r#"{"ok":false,"error":"busy","detail":"the server cannot start another thread now; try again"}"#);
         }
+    }
+}
+
+/// The connection, with TLS if it starts with that.
+fn secured(sock: Arc<std::net::TcpStream>) -> std::io::Result<Stream> {
+    let until = Instant::now() + Duration::from_secs(10);
+    let s = Stream::Plain(sock.clone());
+    match tls::server() {
+        Some(t) if (Timed { s: &s, until }).first()? == tls::HELLO => tls::accept(&t.others, sock, &[], until),
+        _ => Ok(s),
     }
 }
 
@@ -105,13 +118,19 @@ fn read_head(r: &mut impl BufRead) -> std::io::Result<Head> {
     }
 }
 
-fn handle(stream: &TcpStream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, door: &Door) -> std::io::Result<()> {
+fn handle(stream: &Stream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>, door: &Door) -> std::io::Result<()> {
     let mut r = BufReader::new(Timed { s: stream, until: Instant::now() + Duration::from_secs(10) });
     let h = read_head(&mut r)?;
-    stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
+    stream.sock().set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT))?;
     let ours = h.origin.as_deref().filter(|o| door.origin_ok(o, &h.host));
     let mut w = Out { s: stream, origin: ours };
     let (path, query) = h.target.split_once('?').unwrap_or((&h.target, ""));
+    if tls::mode() == tls::Mode::Require && !stream.is_tls() && path != "/api/health" {
+        if path.starts_with("/api/") || h.host.is_empty() || !h.host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) || h.target.contains(char::is_control) {
+            return w.json(403, r#"{"ok":false,"error":"tls","detail":"this node answers only over HTTPS"}"#);
+        }
+        return w.elsewhere(&format!("https://{}{}", h.host, h.target));
+    }
     match (h.method.as_str(), path) {
         ("OPTIONS", _) => return w.send(204, "text/plain", b""),
         ("POST", "/api/login") if h.origin.is_some() && ours.is_none() => return w.json(403, r#"{"ok":false,"error":"origin","detail":"this page may not log in here (--http-origin)"}"#),
@@ -129,7 +148,7 @@ fn handle(stream: &TcpStream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>
             let (Some(user), Some(password)) = (text("user"), text("password")) else {
                 return w.json(400, r#"{"ok":false,"error":"need a small JSON body: {\"user\":...,\"password\":...}"}"#);
             };
-            return match door.login(ip_of(stream), &user, &password) {
+            return match door.login(ip_of(stream.sock()), &user, &password) {
                 Ok(t) => w.json(200, &format!("{{\"ok\":true,\"token\":\"{}\",\"user\":\"{}\",\"expires_in\":{}}}", t, esc(&user), TOKEN_SECS)),
                 Err(no) => w.no(no),
             };
@@ -143,7 +162,7 @@ fn handle(stream: &TcpStream, pass: Pass, ev: &SyncSender<Ev>, ui: Option<&Path>
     if !path.starts_with("/api/") {
         return static_file(&mut w, ui, path);
     }
-    let who = match door.who(ip_of(stream), h.bearer.as_deref()) {
+    let who = match door.who(ip_of(stream.sock()), h.bearer.as_deref()) {
         Ok(w) => w,
         Err(no) => return w.no(no),
     };
@@ -280,7 +299,7 @@ fn content_type(p: &Path) -> &'static str {
 /// Where a request's answer goes, and the page of another place that may
 /// read it.
 struct Out<'a> {
-    s: &'a TcpStream,
+    s: &'a Stream,
     origin: Option<&'a str>,
 }
 
@@ -291,6 +310,11 @@ impl Out<'_> {
 
     fn no(&mut self, (code, error, detail): crate::login::No) -> std::io::Result<()> {
         self.json(code, &format!("{{\"ok\":false,\"error\":\"{}\",\"detail\":\"{}\"}}", error, detail))
+    }
+
+    fn elsewhere(&mut self, url: &str) -> std::io::Result<()> {
+        let mut s = self.s;
+        s.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", url).as_bytes())
     }
 
     fn send(&mut self, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
@@ -319,9 +343,10 @@ impl Out<'_> {
         head += "\r\n";
         let mut out = head.into_bytes();
         out.extend_from_slice(body);
-        self.s.write_all(&out)?;
+        let mut s = self.s;
+        s.write_all(&out)?;
         crate::sysinfo::SENT_CLIENTS.fetch_add(out.len() as u64, Ordering::Relaxed);
-        self.s.flush()
+        Ok(())
     }
 }
 

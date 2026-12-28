@@ -24,12 +24,18 @@
 //! (or $NADB_KEY_FILE). Given twice while keys are changed: the first is used,
 //! both are accepted ($NADB_KEY_FILE=new,old).
 //! A node without one listens on this machine only, unless --insecure-lan.
+//! --tls on|require|off (or $NADB_TLS, the same for every node and command): on
+//! is the default: with a key everything between nodes and from these commands is
+//! encrypted, and MySQL clients and browsers may ask for it; require: they must.
+//! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
+//! of the one the node makes for itself.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
 
 mod cluster;
 mod codec;
 mod kv;
 mod link;
+mod tls;
 mod login;
 mod server;
 mod settings;
@@ -90,16 +96,16 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
-            Some("restore") => &["--cluster", "--key-file", "--db", "--verify-only"],
-            Some("backup") => &["--cluster", "--key-file", "--to", "--node"],
+            Some("restore") => &["--cluster", "--key-file", "--tls", "--db", "--verify-only"],
+            Some("backup") => &["--cluster", "--key-file", "--tls", "--to", "--node"],
             Some("check") => &["--queries", "--db", "--report"],
-            Some("bench") => &["--cluster", "--key-file", "--n", "--conc", "--level", "--size", "--verify"],
-            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--http-origin", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
+            Some("bench") => &["--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
+            Some("serve") => &["--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
         let mut i = 1;
@@ -156,6 +162,7 @@ fn real_main() {
         }
         link::set_keys(&files).unwrap_or_else(|e| die(&e));
         link::set_members(&members);
+        tls::set_mode(get("--tls").or_else(|| std::env::var("NADB_TLS").ok()).as_deref()).unwrap_or_else(|e| die(&e));
         members
     };
     let level = || if flag("--instant") { "instant" } else if flag("--fast") { "fast" } else { "default" };
@@ -164,13 +171,18 @@ fn real_main() {
         Some("serve") => {
             let id = get("--id").and_then(|s| s.parse().ok()).unwrap_or_else(|| die("serve needs --id N"));
             let dir = get("--dir").unwrap_or_else(|| die("serve needs --dir PATH"));
+            let tls_files = match (get("--tls-cert"), get("--tls-key")) {
+                (Some(c), Some(k)) => Some((c, k)),
+                (None, None) => None,
+                _ => die("--tls-cert and --tls-key go together"),
+            };
             #[cfg(feature = "power")]
             if let Ok(to) = std::env::var("NADB_POWER_TRACE") {
                 let fault = std::env::var("NADB_POWER_FAULT").ok();
                 let sync = std::env::var("NADB_POWER_SYNC_MS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
                 nadb_power::trace::Tracer::start(dir.as_ref(), to.as_ref(), fault.as_deref(), Duration::from_millis(sync)).unwrap_or_else(|e| die(&format!("{to}: {e}")));
             }
-            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+            server::serve(server::ServeOpts { id, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
         }
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
             ["new", file] => {
@@ -279,8 +291,8 @@ fn request(addr: &str, line: &str) -> std::io::Result<String> {
 /// table takes minutes; giving up early leaves the server counting anyway).
 fn request_wait(addr: &str, line: &str, wait: Duration) -> std::io::Result<String> {
     let s = connect(addr, Role::Client, Duration::from_millis(500))?;
-    s.set_read_timeout(Some(wait))?;
-    let mut w = s.try_clone()?;
+    s.sock().set_read_timeout(Some(wait))?;
+    let mut w = s.clone();
     w.write_all(format!("{}\n", line).as_bytes())?; // one write: no Nagle stall
     let mut resp = String::new();
     // A connection closed without a reply is a failure, not an empty answer
@@ -404,8 +416,8 @@ fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify
                 // and carry on; the longest gap between acks is the failover stall.
                 let connect = |a: &str| -> Option<(Stream, BufReader<Stream>)> {
                     let s = link::connect(a, Role::Client, Duration::from_secs(3)).ok()?;
-                    s.set_read_timeout(Some(Duration::from_secs(12))).ok();
-                    Some((s.try_clone().ok()?, BufReader::new(s)))
+                    s.sock().set_read_timeout(Some(Duration::from_secs(12))).ok();
+                    Some((s.clone(), BufReader::new(s)))
                 };
                 let mut conn = connect(&addr);
                 let mut lat = Vec::with_capacity(per);
@@ -484,8 +496,8 @@ fn bench(c: &[Member], n: usize, conc: usize, level: String, size: usize, verify
         }
         let leader = leader.unwrap_or_else(|| die("verify: no Peacekeeper within 10 s"));
         let s = connect(&leader.client_addr(), Role::Client, Duration::from_secs(3)).unwrap_or_else(|e| die(&format!("verify: {}", e)));
-        s.set_read_timeout(Some(Duration::from_secs(12))).ok();
-        let mut w = s.try_clone().unwrap();
+        s.sock().set_read_timeout(Some(Duration::from_secs(12))).ok();
+        let mut w = s.clone();
         let mut r = BufReader::new(s);
         let mut missing = 0;
         let mut line = String::new();
@@ -611,24 +623,13 @@ pub struct SqlConn {
     pub dropped: bool,
     /// Who waits for the answers: once gone, the connection is closed, which
     /// ends the statement.
-    pub client: Option<TcpStream>,
+    pub client: Option<Stream>,
 }
 
 /// How often a connection that waits for an answer looks at its client.
 const LOOK: Duration = Duration::from_secs(1);
 
 pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection held (GET_LOCK) are gone, and so is the connection";
-
-/// Has the other end closed it?
-pub fn is_gone(s: &TcpStream) -> bool {
-    let _ = s.set_nonblocking(true);
-    let gone = match s.peek(&mut [0u8]) {
-        Ok(n) => n == 0,
-        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
-    };
-    let _ = s.set_nonblocking(false);
-    gone
-}
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
@@ -639,8 +640,8 @@ impl SqlConn {
         let addr = addr.or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
         self.conn = addr.and_then(|a| {
             let s = link::connect(&a, Role::Client, Duration::from_secs(3)).ok()?;
-            s.set_read_timeout(Some(LOOK)).ok();
-            Some((s.try_clone().ok()?, BufReader::new(s)))
+            s.sock().set_read_timeout(Some(LOOK)).ok();
+            Some((s.clone(), BufReader::new(s)))
         });
     }
 
@@ -684,7 +685,7 @@ impl SqlConn {
                     if looks >= 130 {
                         return Err(e);
                     }
-                    if self.client.as_ref().is_some_and(is_gone) {
+                    if self.client.as_ref().is_some_and(|c| c.gone()) {
                         return Err(std::io::Error::other("the client is gone"));
                     }
                 }
@@ -712,13 +713,7 @@ impl SqlConn {
     /// statement that is answered without the Peacekeeper.
     pub fn lost_locks(&mut self) -> bool {
         if self.pinned {
-            let gone = self.conn.as_ref().is_none_or(|(s, _)| {
-                let _ = s.set_nonblocking(true);
-                let r = s.peek(&mut [0u8]);
-                let _ = s.set_nonblocking(false);
-                !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-            });
-            if gone {
+            if self.conn.as_ref().is_none_or(|(s, _)| s.gone()) {
                 (self.conn, self.pinned, self.dropped) = (None, false, true);
             }
         }

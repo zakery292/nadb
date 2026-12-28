@@ -11,12 +11,14 @@
 //!   node    result     1, HMAC(the same, with 'n' for 'c'), or 0 and zeros
 //!
 //! The direction ('c' or 'n') stops a proof being sent back to who made it,
-//! the ids stop one node's being used at another. `channel` is empty: with
-//! TLS it becomes the value that names the TLS session, which ties the proof
-//! to it. (Until then an attacker on the path can let the two ends prove
-//! themselves and then take the connection over.)
+//! the ids stop one node's being used at another. TLS comes first (tls.rs),
+//! with a certificate that proves nothing; `channel` is a value only the two
+//! ends of that TLS session know. Somebody in between has a session with
+//! each of them, so the proof one end makes is wrong at the other. With
+//! `--tls off` it is empty, and who is on the path can take over a
+//! connection after its handshake.
 //!
-//! Nothing here runs on the event loop, and nothing is done per message.
+//! Nothing here runs on the event loop.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -30,9 +32,8 @@ use ring::rand::SecureRandom;
 use ring::{hkdf, hmac};
 
 use crate::cluster::Member;
-
-/// What carries a connection. (TLS slots in here.)
-pub type Stream = TcpStream;
+use crate::tls;
+pub use crate::tls::Stream;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role {
@@ -151,7 +152,9 @@ const CHALLENGE: usize = 5 + 4 + 32;
 /// How long either side gives the other for all of it.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// For a caller without a key; the line protocol's way to say it.
-const NEEDS_KEY: &[u8] = b"{\"ok\":false,\"error\":\"key\",\"detail\":\"this node talks only to holders of the cluster key (--key-file FILE or $NADB_KEY_FILE)\"}\n";
+const NEEDS_KEY: &str = "{\"ok\":false,\"error\":\"key\",\"detail\":\"this node talks only to holders of the cluster key (--key-file FILE or $NADB_KEY_FILE)\"}\n";
+
+const NEEDS_TLS: &str = "{\"ok\":false,\"error\":\"key\",\"detail\":\"this node speaks only TLS; whoever calls it runs with --tls off\"}\n";
 
 fn refused(why: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, why.into())
@@ -195,7 +198,8 @@ fn call(s: &mut (impl Read + Write), key: &Key, role: Role, from: NodeId, want: 
         let mut line = vec![b'{'];
         let _ = Read::by_ref(s).take(500).read_to_end(&mut line);
         let line = String::from_utf8_lossy(&line).into_owned();
-        return Err(io::Error::other(crate::field(&line, "detail").unwrap_or("refused").to_string()));
+        let why = crate::field(&line, "detail").unwrap_or("refused").to_string();
+        return Err(if crate::field(&line, "error") == Some("key") { refused(why) } else { io::Error::other(why) });
     }
     s.read_exact(&mut c[1..])?;
     if c[..5] != MAGIC {
@@ -224,7 +228,7 @@ fn answer(s: &mut (impl Read + Write), keys: &[Key], role: Role, me: NodeId, cha
             // What it sent is read first: closing with it unread would reset
             // the connection and lose the answer.
             let _ = s.read(&mut [0u8; 4096]);
-            let _ = s.write_all(NEEDS_KEY);
+            let _ = s.write_all(NEEDS_KEY.as_bytes());
         }
         return Err(refused("no cluster key"));
     }
@@ -258,30 +262,35 @@ fn answer(s: &mut (impl Read + Write), keys: &[Key], role: Role, me: NodeId, cha
 /// A stream whose reads and writes must all be done by `until`, however few
 /// bytes the other end sends at a time.
 pub struct Timed<'a> {
-    pub s: &'a TcpStream,
+    pub s: &'a Stream,
     pub until: Instant,
 }
 
 impl Timed<'_> {
-    fn left(&self) -> io::Result<Duration> {
-        self.until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "no answer in time"))
+    /// The first byte that comes, left where it is.
+    pub fn first(&self) -> io::Result<u8> {
+        let (s, mut b) = (self.s.sock(), [0u8]);
+        s.set_read_timeout(Some(tls::left(self.until)?))?;
+        match s.peek(&mut b).map_err(late)? {
+            0 => Err(ErrorKind::UnexpectedEof.into()),
+            _ => Ok(b[0]),
+        }
     }
 }
 
 impl Read for Timed<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        self.s.set_read_timeout(Some(self.left()?))?;
-        self.s.read(b).map_err(late)
+        self.s.read_by(b, Some(self.until)).map_err(late)
     }
 }
 
 impl Write for Timed<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.s.set_write_timeout(Some(self.left()?))?;
-        self.s.write(b).map_err(late)
+        self.s.sock().set_write_timeout(Some(tls::left(self.until)?))?;
+        (&mut &*self.s).write(b).map_err(late)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.s.flush()
+        Ok(())
     }
 }
 
@@ -289,8 +298,8 @@ fn late(e: io::Error) -> io::Error {
     if e.kind() == ErrorKind::WouldBlock { io::Error::new(ErrorKind::TimedOut, "no answer in time") } else { e }
 }
 
-/// Connect to a node's peer or client port and, with a key, prove it both
-/// ways. `wait` is for the TCP connection.
+/// Connect to a node's peer or client port and, with a key, over TLS, prove
+/// it both ways. `wait` is for the TCP connection.
 pub fn connect(addr: &str, role: Role, wait: Duration) -> io::Result<Stream> {
     let mut last = io::Error::other("cannot resolve");
     for sa in addr.to_socket_addrs()? {
@@ -302,16 +311,39 @@ pub fn connect(addr: &str, role: Role, wait: Duration) -> io::Result<Stream> {
             }
         };
         s.set_nodelay(true)?;
+        let mut s = Stream::Plain(Arc::new(s));
         if let Some(key) = keys().first() {
             let want = IDS.get().and_then(|m| m.get(addr)).copied();
-            let mut t = Timed { s: &s, until: Instant::now() + PATIENCE };
-            call(&mut t, key, role, ME.load(Ordering::Relaxed), want, &[])?;
-            s.set_read_timeout(None)?;
-            s.set_write_timeout(None)?;
+            let until = Instant::now() + PATIENCE;
+            if tls::mode() != tls::Mode::Off {
+                let Stream::Plain(sock) = s else { unreachable!() };
+                s = tls::call(sock, addr, until).map_err(no_tls)?;
+            }
+            let channel = s.channel()?;
+            call(&mut Timed { s: &s, until }, key, role, ME.load(Ordering::Relaxed), want, &channel)?;
+            s.sock().set_read_timeout(None)?;
+            s.sock().set_write_timeout(None)?;
         }
         return Ok(s);
     }
     Err(last)
+}
+
+/// TLS did not come about: with whom not, in words that help.
+fn no_tls(e: io::Error) -> io::Error {
+    const MAYBE: &str = "(does it run with --tls off, or without --key-file?)";
+    match e.kind() {
+        ErrorKind::InvalidData => refused(format!("no TLS with it: {} {}", e, MAYBE)),
+        ErrorKind::UnexpectedEof => io::Error::new(e.kind(), format!("it closed the connection at the start of TLS {}", MAYBE)),
+        _ => e,
+    }
+}
+
+/// On a port without a key: does this caller start a handshake? (Then it is
+/// let go at once, not kept waiting for a line or a frame.)
+pub fn wants_handshake(s: &Stream) -> bool {
+    let mut b = [0u8];
+    keys().is_empty() && s.sock().peek(&mut b).is_ok() && (b[0] == tls::HELLO || b[0] == MAGIC[0])
 }
 
 // ---------- who has not proven anything yet ----------
@@ -363,35 +395,54 @@ pub fn ip_of(s: &TcpStream) -> IpAddr {
 /// Let a caller in: `go` gets the connection, and who proved to be there
 /// (None without a key). The handshake runs on a small thread of its own;
 /// the threads and slots of real connections are only for those who passed.
-pub fn admit(gate: &Arc<Gate>, s: TcpStream, role: Role, go: impl FnOnce(TcpStream, Option<NodeId>) + Send + 'static) {
+pub fn admit(gate: &Arc<Gate>, s: TcpStream, role: Role, go: impl FnOnce(Stream, Option<NodeId>) + Send + 'static) {
+    let s = Arc::new(s);
     if keys().is_empty() {
-        return go(s, None);
+        return go(Stream::Plain(s), None);
     }
     let _ = s.set_nodelay(true);
-    let s = Arc::new(s);
+    let ip = ip_of(&s); // (not to be had any more once the caller is gone)
     let pass = gate.enter(&s);
-    let started = crate::limits::thread("handshake", 256 << 10, move || {
-        let mut t = Timed { s: &s, until: Instant::now() + PATIENCE };
-        let r = answer(&mut t, keys(), role, ME.load(Ordering::Relaxed), &[]);
+    let started = crate::limits::thread("handshake", 512 << 10, move || {
+        let r = let_in(&s, role);
         drop(pass);
         match r {
-            Ok(from) => {
-                // (Err: it was pushed out just now.)
-                let Ok(s) = Arc::try_unwrap(s) else { return };
+            Ok((stream, from)) => {
                 if s.set_read_timeout(None).and(s.set_write_timeout(None)).is_ok() {
-                    go(s, Some(from));
+                    go(stream, Some(from));
                 }
             }
             Err(e) => {
                 let port = if role == Role::Peer { "peer" } else { "client" };
                 let why = if e.kind() == ErrorKind::PermissionDenied { e.to_string() } else { "it did not finish the handshake".into() };
-                say(&format!("{} {}", ip_of(&s), port), &format!("refused a connection from {} to the {} port: {}", ip_of(&s), port, why));
+                say(&format!("{} {}", ip, port), &format!("refused a connection from {} to the {} port: {}", ip, port, why));
             }
         }
     });
     if let Err(e) = started {
         crate::server::no_thread("handshake", &e);
     }
+}
+
+/// TLS and the proof, all of it within PATIENCE.
+fn let_in(sock: &Arc<TcpStream>, role: Role) -> io::Result<(Stream, NodeId)> {
+    let until = Instant::now() + PATIENCE;
+    let mut s = Stream::Plain(sock.clone());
+    if let Some(t) = tls::server() {
+        let mut plain = Timed { s: &s, until };
+        let first = plain.first()?;
+        if first != tls::HELLO {
+            // (Read first, as in `answer`.)
+            let _ = plain.read(&mut [0u8; 4096]);
+            let say = if first == MAGIC[0] { NEEDS_TLS } else if role == Role::Client { NEEDS_KEY } else { "" };
+            let _ = plain.write_all(say.as_bytes());
+            return Err(refused(if first == MAGIC[0] { "it calls without TLS (--tls off there?)" } else { "no cluster key" }));
+        }
+        s = tls::accept(&t.nodes, sock.clone(), &[], until)?;
+    }
+    let channel = s.channel()?;
+    let from = answer(&mut Timed { s: &s, until }, keys(), role, ME.load(Ordering::Relaxed), &channel)?;
+    Ok((s, from))
 }
 
 /// Log `what`, at most every 10 s for one `whom`; what was left out is
@@ -532,6 +583,38 @@ mod tests {
         assert!(t.join().unwrap().unwrap_err().to_string().contains("wrong cluster key"));
     }
 
+    /// Somebody on the path, with a TLS session to each end, hands every
+    /// message on. The ends hold the right key and see through it.
+    #[test]
+    fn nobody_in_between() {
+        let ((caller, near), (far, node)) = (tls::tests::meet(), tls::tests::meet());
+        let t = std::thread::spawn(move || {
+            let c = node.channel().unwrap();
+            answer(&mut &node, &[key(1)], Role::Client, 1, &c)
+        });
+        let between = std::thread::spawn(move || {
+            let hand = |mut from: &Stream, mut to: &Stream, n: usize| {
+                let mut b = vec![0; n];
+                from.read_exact(&mut b).unwrap();
+                to.write_all(&b).unwrap();
+            };
+            hand(&near, &far, HELLO);
+            hand(&far, &near, CHALLENGE);
+            hand(&near, &far, 32);
+            hand(&far, &near, 33);
+        });
+        let c = caller.channel().unwrap();
+        assert!(call(&mut &caller, &key(1), Role::Client, 0, None, &c).unwrap_err().to_string().contains("does not accept"));
+        assert!(t.join().unwrap().unwrap_err().to_string().contains("wrong cluster key"));
+        between.join().unwrap();
+        // Without him it works.
+        let (caller, node) = tls::tests::meet();
+        let t = std::thread::spawn(move || answer(&mut &node, &[key(1)], Role::Client, 1, &node.channel().unwrap()).unwrap());
+        let c = caller.channel().unwrap();
+        call(&mut &caller, &key(1), Role::Client, 7, None, &c).unwrap();
+        assert_eq!(t.join().unwrap(), 7);
+    }
+
     #[test]
     fn every_part_of_a_proof_counts() {
         let (n1, n2) = ([1u8; 32], [2u8; 32]);
@@ -555,7 +638,7 @@ mod tests {
         let (mut a, b) = pair();
         let t = std::thread::spawn(move || {
             let began = Instant::now();
-            let r = answer(&mut Timed { s: &b, until: began + Duration::from_millis(300) }, &[key(1)], Role::Peer, 1, &[]);
+            let r = answer(&mut Timed { s: &Stream::Plain(Arc::new(b)), until: began + Duration::from_millis(300) }, &[key(1)], Role::Peer, 1, &[]);
             (r.unwrap_err().kind(), began.elapsed())
         });
         // A byte now and then does not buy more time.

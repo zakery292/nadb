@@ -74,8 +74,10 @@ export NADB_KEY_FILE=cluster.key        # or --key-file cluster.key
 ```
 
 Then create an account over the MySQL port, on the machine of a node; from
-there on that port and the console ask for a login. Changing the key, and what
-is not protected yet: `docs/06-access-control.md`, section 6.
+there on that port and the console ask for a login. With a key everything
+between nodes is encrypted; MySQL clients and browsers can ask for TLS too, and
+`--tls require` makes them. Whose certificate they must trust, and how to change
+the key: `docs/06-access-control.md`, section 6.
 
 First numbers (sim box, one machine, 16 connections, 100 B values):
 fast 27k writes/s (p50 0.53 ms), default 20k/s (p50 0.76 ms),

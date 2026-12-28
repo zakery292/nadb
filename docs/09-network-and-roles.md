@@ -1,22 +1,21 @@
 # 09 — Network, encryption and node roles
 
-Status: design, not built except the cluster key (§1) and §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
+Status: design, not built except the cluster key and TLS (§1) and §7 item 3. Status of the work: `ROADMAP.md`. The owner's question: two local nodes and one on a
 VPS (offsite backup and storage), and the same in the cloud: do we build
 tunnels between them, is data encrypted in flight?
 
 Answer: **no tunnels.** nadb encrypts and authenticates every connection
 itself, so a cluster works the same in a home lab, across a VPS and across
-cloud zones with nothing else to set up. **Today it only authenticates**: both
-ends of a connection prove the cluster key (doc 06 §6), and then everything is
-sent in the clear. Until TLS is there, do use a tunnel on any network where
-others may listen.
+cloud zones with nothing else to set up. With a cluster key that is built
+(doc 06 §6): TLS 1.3, and both ends prove the key inside it.
 
 ## 1. Encryption in flight: mutual TLS everywhere
 
-Built: a shared **cluster key** (doc 06 §6.1) in place of certificates. It says
-"one of ours", not "node 2": whoever holds it can claim any node id, and taking
-it away from one machine means a new key for all. The rest is the plan; TLS
-goes below that handshake, and certificates can then replace the key.
+Built: TLS on every port, and a shared **cluster key** (doc 06 §6.1, §6.5) in
+place of certificates that say who is who. The key says "one of ours", not
+"node 2": whoever holds it can claim any node id, and taking it away from one
+machine means a new key for all. The rest is the plan; an authority's
+certificates can then replace the key.
 
 - `nadb init` creates a **cluster certificate authority** (an Ed25519 key
   and self-signed certificate) and the first node's certificate.
@@ -134,7 +133,7 @@ vault or witness, not a readable copy, where compliance needs that).
 ## 7. Order of work
 
 1. Leader preference (`avoid`): small, core + simulator.
-2. (The cluster key and logins are built: doc 06 §6.) Mutual TLS on peer and client ports, `nadb init` / certificates.
+2. (The cluster key, TLS and logins are built: doc 06 §6.) `nadb init` / certificates that name a node.
 3. ~~Log compaction and snapshot transfer~~ (built, doc 07).
 4. Vault role: encryption on the Peacekeeper, commit-rule changes,
    simulator scenarios (lose both local nodes; restore from the vault).

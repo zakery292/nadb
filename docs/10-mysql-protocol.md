@@ -13,7 +13,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Area | State |
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
-| TLS | not offered; a client that insists is refused with an error |
+| TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
 | COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters are bound into the text as literals, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
@@ -529,7 +529,8 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   account sees every table name); `USE db` needs nothing. The internal
   client port takes the cluster key instead of a login; the HTTP API takes
   these accounts (doc 06 §6).
-- No TLS.
+- `REQUIRE SSL` on an account is not there; `@@have_ssl` says `DISABLED` also
+  when TLS is on.
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
   `ALGORITHM=`/`LOCK=`, `CONVERT TO CHARACTER SET`, table options;

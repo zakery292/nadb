@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
+use crate::tls::Stream;
 use crate::cluster::Member;
 use crate::sysinfo::{Counted, Routed, SENT_PEERS};
 use crate::codec::{decode_message, encode_message, read_frame, write_frame};
@@ -109,6 +110,9 @@ pub struct ServeOpts {
     pub cluster: Vec<Member>,
     /// Without a key: let other machines in all the same (`--insecure-lan`).
     pub insecure_lan: bool,
+    /// The certificate and key files MySQL clients and browsers are shown
+    /// (`--tls-cert`, `--tls-key`); None: one the node makes for itself.
+    pub tls_files: Option<(String, String)>,
     /// Pages from other places that may use the HTTP API (`--http-origin`).
     pub http_origin: Vec<String>,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
@@ -154,6 +158,16 @@ pub fn serve(opts: ServeOpts) -> ! {
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
+    if crate::tls::mode() == crate::tls::Mode::Off {
+        eprintln!("nadb: --tls off: everything is sent in the clear");
+    } else {
+        let named = |a: &Option<String>| a.as_deref().and_then(|a| a.rsplit_once(':')).map(|(h, _)| h.trim_matches(['[', ']']).to_string()).filter(|h| h.parse::<std::net::IpAddr>().map_or(true, |ip| !ip.is_unspecified()));
+        let mut names = vec![me.host.clone()];
+        names.extend([named(&opts.http), named(&opts.mysql)].into_iter().flatten());
+        names.extend(opts.http_origin.iter().filter_map(|o| Some(o.split_once("://")?.1.split(':').next()?.to_string())));
+        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
+        eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
+    }
     let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
     let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
     crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
@@ -222,7 +236,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(addr.as_str()).unwrap_or_else(|e| die(&format!("bind http {}: {}", addr, e)));
-        eprintln!("nadb: HTTP API on http://{}/api/status{}", addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
+        eprintln!("nadb: HTTP API on http{}://{}/api/status{}", if crate::tls::server().is_some() { "s" } else { "" }, addr, opts.ui.as_ref().map(|d| format!(", console files from {}", d.display())).unwrap_or_default());
         let door = Arc::new(crate::login::Door::new(opts.cluster.clone(), me.id, opts.http_origin.clone()));
         let ui = opts.ui.clone();
         thread::Builder::new().name("http-listen".into()).stack_size(SMALL_STACK).spawn(move || crate::http::listen(l, ev_tx, ui, door)).unwrap();
@@ -1877,7 +1891,7 @@ fn outbound(addr: String, my_id: NodeId, rx: Receiver<Outgoing>, keep: Arc<Keepa
             continue;
             }
         };
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.sock().set_write_timeout(Some(Duration::from_secs(2)));
         let mut w = BufWriter::with_capacity(256 * 1024, Counted(stream, &SENT_PEERS));
         if write_frame(&mut w, &my_id.to_le_bytes()).is_err() {
             continue;
@@ -2067,9 +2081,12 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 }
 
 /// One connection to the peer port, on a thread of its own.
-fn peer(stream: TcpStream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
+fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
         let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
-            let _ = stream.set_nodelay(true);
+        let _ = stream.sock().set_nodelay(true);
+        if crate::link::wants_handshake(&stream) {
+            return;
+        }
             let mut r = BufReader::with_capacity(256 * 1024, stream);
             let Ok(hello) = read_frame(&mut r) else { return };
             if hello.len() != 4 {
@@ -2231,21 +2248,24 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
 }
 
 /// One connection to the client port, on a thread of its own.
-fn client(mut stream: TcpStream, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>, locks: Arc<crate::locks::Locks>) {
+fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>, locks: Arc<crate::locks::Locks>) {
     if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
         CLIENTS.fetch_sub(1, Ordering::AcqRel);
         let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
         return;
     }
-    crate::locks::keepalive(&stream);
+    crate::locks::keepalive(stream.sock());
     let slot = ClientSlot;
-    let spare = stream.try_clone();
+    let mut spare = stream.clone();
     let started = crate::limits::thread("client", crate::STACK, move || {
         let _slot = slot;
         crate::prio::background();
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
-        let Ok(write_half) = stream.try_clone() else { return };
+        let _ = stream.sock().set_nodelay(true);
+        let _ = stream.sock().set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
+        if crate::link::wants_handshake(&stream) {
+            return;
+        }
+        let write_half = stream.clone();
         let route = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let mut w = BufWriter::new(Routed(write_half, route.clone()));
         let mut r = BufReader::with_capacity(1 << 20, stream);
@@ -2385,10 +2405,7 @@ fn client(mut stream: TcpStream, ev: SyncSender<Ev>, shared: SharedCatalog, me: 
             // start, nothing has been done that the client is not told of.)
             if writer.is_none() {
                 let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
-                let mut w = std::mem::replace(&mut w, BufWriter::new(match r.get_ref().try_clone() {
-                    Ok(s) => Routed(s, route.clone()),
-                    Err(_) => return,
-                }));
+                let mut w = std::mem::replace(&mut w, BufWriter::new(Routed(r.get_ref().clone(), route.clone())));
                 let owed = owed.clone();
                 let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
                     for (rx, wait, stop) in wrx {
@@ -2402,7 +2419,7 @@ fn client(mut stream: TcpStream, ev: SyncSender<Ev>, shared: SharedCatalog, me: 
                         // A client that stopped reading (write timeout) or went
                         // away: close the connection, which also ends the reader.
                         if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
-                            let _ = w.get_ref().0.shutdown(std::net::Shutdown::Both);
+                            let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
                             return;
                         }
                     }
@@ -2439,13 +2456,13 @@ fn client(mut stream: TcpStream, ev: SyncSender<Ev>, shared: SharedCatalog, me: 
             let _ = h.join();
         }
     });
-    if let (Err(e), Ok(mut s)) = (started, spare) {
+    if let Err(e) = started {
         no_thread("client", &e);
         // The request is read first: closing with it unread would reset
         // the connection and lose the answer.
-        let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
-        let _ = std::io::Read::read(&mut s, &mut [0u8; 4096]);
-        let _ = s.write_all(NO_ROOM);
+        let _ = spare.sock().set_read_timeout(Some(Duration::from_millis(20)));
+        let _ = std::io::Read::read(&mut spare, &mut [0u8; 4096]);
+        let _ = spare.write_all(NO_ROOM);
     }
 }
 

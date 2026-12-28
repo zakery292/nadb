@@ -1,6 +1,6 @@
 // Polls every node's /api/status and keeps a client-side picture of the
 // cluster: per-node state, the write-rate history and an event log.
-import { getJson, shortAddr } from './util.js';
+import { SCHEME, getJson, shortAddr } from './util.js';
 import { logOut, trust } from './login.js';
 
 const POLL_MS = 1000;
@@ -88,7 +88,7 @@ export class Cluster {
     const port = new URL(from.base).port;
     const missing = members.filter((m) => !here(m));
     const found = (await Promise.all(missing.map(async (m) => {
-      const base = `http://${host(m)}${port ? ':' + port : ''}`;
+      const base = `${SCHEME}${host(m)}${port ? ':' + port : ''}`;
       const r = await getJson(base + '/api/status', TIMEOUT_MS);
       return r.ok && r.node === m.id ? base : null;
     }))).filter(Boolean);

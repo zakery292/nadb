@@ -42,7 +42,7 @@ done
 total=$(date +%s)
 for db in "$@"; do
   t=$(date +%s)
-  on_load "NADB_CLUSTER='$NADB_CLUSTER' NADB_KEY_FILE=\"$KEY\" $RBIN restore $dir/$db.sql --db $db > $dir/restore-$db.txt 2>&1"
+  on_load "NADB_CLUSTER='$NADB_CLUSTER' NADB_KEY_FILE=\"$KEY\" NADB_TLS='${NADB_TLS:-}' $RBIN restore $dir/$db.sql --db $db > $dir/restore-$db.txt 2>&1"
   rc=$?
   echo "$db: $(on_load "grep -E 'tables restored' $dir/restore-$db.txt | tail -1") ($(( $(date +%s) - t )) s, exit $rc)"
   [ $rc -eq 0 ] || { echo "stopping: $db is not at parity (see $dir/restore-$db.txt)"; exit 1; }

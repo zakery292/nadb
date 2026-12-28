@@ -57,11 +57,14 @@ export function duration(ms) {
   return `${m} min ${Math.round(s % 60)} s`;
 }
 
+/** For an address without one: as this page came (a page over HTTPS may ask nothing over HTTP). */
+export const SCHEME = location.protocol === 'https:' ? 'https://' : 'http://';
+
 /** Normalise "host:port" or a URL into a base URL with no trailing slash. */
 export function baseUrl(addr) {
   let a = addr.trim();
   if (!a) return null;
-  if (!/^https?:\/\//i.test(a)) a = 'http://' + a;
+  if (!/^https?:\/\//i.test(a)) a = SCHEME + a;
   return a.replace(/\/+$/, '');
 }
 
@@ -100,7 +103,7 @@ export async function getJson(url, timeoutMs, signal) {
     } catch { /* fall through */ }
     return { ok: false, error: `HTTP ${res.status}: not JSON` };
   } catch (e) {
-    const why = ctl.signal.aborted ? (signal && signal.aborted ? 'cancelled' : 'no reply in time') : 'cannot connect';
+    const why = ctl.signal.aborted ? (signal && signal.aborted ? 'cancelled' : 'no reply in time') : `cannot connect${/^https:/.test(url) && !url.startsWith(location.origin + '/') ? ' (if it runs, open its address once: this browser may not trust its certificate)' : ''}`;
     return { ok: false, error: why, unreachable: true };
   } finally {
     clearTimeout(timer);

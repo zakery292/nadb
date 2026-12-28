@@ -1,7 +1,7 @@
 // Entry point: which nodes to watch, header health line, and the screens.
 // Opened from a node, the page asks that node who the members are and shows
 // them all: no list to type. The box is for a page no node serves.
-import { baseUrl, getJson, num } from './util.js';
+import { SCHEME, baseUrl, getJson, num } from './util.js';
 import { Cluster } from './cluster.js';
 import { mountOverview } from './overview.js';
 import { mountTables } from './tables.js';
@@ -59,7 +59,7 @@ function keep(list) {
     history.replaceState(null, '', location.pathname + (q.size ? `?${q}` : '') + location.hash);
     return;
   }
-  const canonical = list.map((b) => b.replace(/^http:\/\//, '')).join(',');
+  const canonical = list.map((b) => (b.startsWith(SCHEME) ? b.slice(SCHEME.length) : b)).join(',');
   try { localStorage.setItem(STORE_KEY, canonical); } catch { /* storage off */ }
   // Written by hand so commas and colons stay readable in the address bar.
   const others = new URLSearchParams(location.search); others.delete('nodes');

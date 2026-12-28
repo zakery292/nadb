@@ -357,7 +357,7 @@ fn stream(addr: &str, want: u64, mut head: impl FnMut(u64, u64) -> io::Result<()
     // It may be a little behind, or busy sending to others.
     let mut r = loop {
         let mut s = connect(addr, Role::Client, Duration::from_secs(3))?;
-        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.sock().set_read_timeout(Some(Duration::from_secs(60)))?;
         s.write_all(b"BACKUP\n")?;
         let mut r = BufReader::with_capacity(1 << 20, s);
         let h = read_frame_max(&mut r, crate::snapshot::MAX_FRAME)?;
@@ -592,8 +592,8 @@ impl Loader<'_> {
     fn connect(&mut self) -> Option<()> {
         let l = crate::find_leader(self.members)?;
         let s = connect(&l.client_addr(), Role::Client, Duration::from_secs(3)).ok()?;
-        s.set_read_timeout(Some(Duration::from_secs(130))).ok()?;
-        let mut w = s.try_clone().ok()?;
+        s.sock().set_read_timeout(Some(Duration::from_secs(130))).ok()?;
+        let mut w = s.clone();
         for f in &self.owed {
             w.write_all(f).ok()?;
         }

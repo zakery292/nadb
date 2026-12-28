@@ -30,7 +30,9 @@ node, and ends when the password changes. It is kept for this tab only
 names, never to other addresses in `?nodes=`. Tables, rows and imports show what the
 account may read. A cluster without accounts or without a key is open: the page then
 says so, and works only on the node's own machine (or with `--insecure-lan`).
-Passwords and tokens travel in the clear until nadb has TLS.
+Open the page over HTTPS, or passwords and tokens travel in the clear: the same port
+takes both (`--tls require`: only HTTPS). The browser has to trust the certificate of
+**every** node, also of those the page only asks (docs/06-access-control.md, section 6.5).
 
 ## Query string and storage
 

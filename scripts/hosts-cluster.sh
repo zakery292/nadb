@@ -9,7 +9,8 @@
 # The cluster key: NADB_KEY_FILE=FILE (nadb key new FILE); deploy copies it to
 # ~/nadb-run/cluster.key on each host, and start uses it. While keys are changed
 # NADB_KEY_FILE=NEW,OLD (docs/06-access-control.md, section 6). Without a key
-# nodes start only with NADB_SERVE_ARGS=--insecure-lan.
+# nodes start only with NADB_SERVE_ARGS=--insecure-lan. NADB_TLS=off|require is
+# passed on to the nodes (section 6.5).
 set -u
 BIN=${NADB_BIN:-"$(dirname "$0")/../target/release/nadb"}
 : "${NADB_CLUSTER:?set NADB_CLUSTER, e.g. 0=D@10.0.0.1:7100:7200,1=D@10.0.0.2:7100:7200,2=W@10.0.0.3:7100:7200}"
@@ -31,7 +32,7 @@ key_args() { local n=0; for _ in $(keys); do echo -n " --key-file cluster.key$([
 start_node() {
   local h; h=$(host_of "$1")
   $SSH "$h" "cd ~/nadb-run && if [ -f node.pid ] && kill -0 \$(cat node.pid) 2>/dev/null; then echo 'node $1 already running'; else
-    NADB_CLUSTER='$NADB_CLUSTER' nohup ./nadb serve --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
+    NADB_CLUSTER='$NADB_CLUSTER' NADB_TLS='${NADB_TLS:-}' nohup ./nadb serve --id $1 --dir data$(key_args) ${NADB_SERVE_ARGS:-} >>node.log 2>&1 & echo \$! > node.pid; echo 'node $1 started on $h'; fi"
 }
 
 stop_node() {

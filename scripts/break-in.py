@@ -4,13 +4,14 @@
   scripts/break-in.py            about two minutes; exits 1 if anything got in
 
 Starts its own three nodes on 127.0.0.1 with a cluster key: wrong, replayed
-and reflected handshakes, hundreds of half-open connections under load, forged
-and outdated tokens, accounts without grants, a change of keys without a stop,
-a killed Peacekeeper. Needs the mysql client.
+and reflected handshakes (without TLS, to see what is said), then with TLS:
+somebody on the path, hundreds of half-open connections under load, forged and
+outdated tokens, accounts without grants, a change of keys without a stop, a
+killed Peacekeeper. Needs the mysql client and openssl.
 NADB_BIN: the binary; DRILL_PORT: first of the ports it uses (default 18150);
 DRILL_DIR: where (default: a new directory, removed at the end).
 """
-import atexit, hashlib, hmac, json, os, re, shutil, socket, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import atexit, hashlib, hmac, json, os, re, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("NADB_BIN", HERE + "/../target/release/nadb")
@@ -37,9 +38,11 @@ def key_file(name):
     subprocess.run([BIN, "key", "new", f], check=True, stdout=subprocess.DEVNULL)
     return f
 
-def start(i, keys):
+TLS = "off"  # until the step that turns it on
+def start(i, keys, more=[]):
     a = [BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
     for k in keys: a += ["--key-file", k]
+    a += [*more, "--tls", TLS] if TLS != "on" else more
     if i < 2: a += ["--mysql", f"127.0.0.1:{MYSQL[i]}", "--http", f"127.0.0.1:{HTTP[i]}", "--ui", HERE + "/../ui"]
     procs[i] = subprocess.Popen(a, env=env, stderr=open(f"{DIR}/{i}.log", "a"))
 
@@ -52,8 +55,8 @@ def finish():
     if not os.environ.get("DRILL_DIR"): shutil.rmtree(DIR, ignore_errors=True)
 atexit.register(finish)
 
-def tool(*a, key=None, timeout=60):
-    r = subprocess.run([BIN, *a], env=env | ({"NADB_KEY_FILE": key} if key else {}), capture_output=True, text=True, timeout=timeout)
+def tool(*a, key=None, timeout=60, e={}):
+    r = subprocess.run([BIN, *a], env=env | {"NADB_TLS": "off" if TLS == "off" else "on"} | ({"NADB_KEY_FILE": key} if key else {}) | e, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout + r.stderr
 
 def state(key):
@@ -69,8 +72,8 @@ def up(key, nodes=3):
         time.sleep(0.2)
     ok("the cluster is up", False, tool("status", key=key)[1]); sys.exit(1)
 
-def sql(text, user="root", password="", node=0, db=None):
-    r = subprocess.run(["mysql", "--no-defaults", "--ssl-mode=DISABLED", "-h127.0.0.1", f"-P{MYSQL[node]}", f"-u{user}", "-N", "-B", *([db] if db else [])], input=text, env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
+def sql(text, user="root", password="", node=0, db=None, tls=("--ssl-mode=DISABLED",)):
+    r = subprocess.run(["mysql", "--no-defaults", *tls, "-h127.0.0.1", f"-P{MYSQL[node]}", f"-u{user}", "-N", "-B", *([db] if db else [])], input=text, env=os.environ | {"MYSQL_PWD": password}, capture_output=True, text=True)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -118,11 +121,16 @@ def token(file, user, password_hash, created, expires, host="%"):
     t = f"nadb1.{expires}.{h(user)}.{h(host)}.{stamp}"
     return t + "." + hmac.digest(k, t.encode(), "sha256").hex()
 
-def web(path, tok=None, node=0, body=None, headers={}):
-    """(status, JSON, headers)"""
+def cert(node): return f"{DIR}/{node}/tls-cert.pem"
+class Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a): return None
+def web(path, tok=None, node=0, body=None, headers={}, plain=False):
+    """(status, JSON, headers); over HTTPS, trusting that node's certificate only, once TLS is on"""
+    s = TLS != "off" and not plain
     h = dict(headers) | ({"Authorization": "Bearer " + tok} if tok else {}) | ({"Content-Type": "application/json"} if body is not None else {})
-    q = urllib.request.Request(f"http://127.0.0.1:{HTTP[node]}{path}", data=None if body is None else json.dumps(body).encode(), headers=h)
-    try: r = urllib.request.urlopen(q, timeout=15)
+    q = urllib.request.Request(f"http{'s' if s else ''}://127.0.0.1:{HTTP[node]}{path}", data=None if body is None else json.dumps(body).encode(), headers=h)
+    o = urllib.request.build_opener(Stay, *([urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cert(node)))] if s else []))
+    try: r = o.open(q, timeout=15)
     except urllib.error.HTTPError as e: r = e
     t = r.read().decode()
     return r.status, (json.loads(t) if t.startswith("{") else t), r.headers
@@ -141,7 +149,7 @@ refused("nor a console or a MySQL port there", "takes a cluster key", "--http", 
 A, B = key_file("a"), key_file("b")
 os.chmod(A, 0o644); refused("a key others can read is not taken", "chmod 600", "--key-file", A); os.chmod(A, 0o600)
 
-step("a cluster with a key, and no accounts yet")
+step("a cluster with a key, without TLS for now, and no accounts yet")
 for i in range(3): start(i, [A])
 lead, term = up(A)
 s, j, _ = web("/api/status"); ok("the console works from this machine and says the cluster is open", s == 200 and j["open"] == "no_accounts")
@@ -186,6 +194,99 @@ c, h = called(); c.sendall(MAGIC + struct.pack("<I", 2) + os.urandom(32)); ok("n
 fake.close(); start(dead, [A]); up(A)
 ok("the node said so", "did not prove that it holds the cluster key" in open(f"{DIR}/{lead}.log").read())
 
+step("TLS: all nodes start again with it")
+for i in range(3): kill(i)
+TLS = "on"
+for i in range(3): start(i, [A])
+up(A); lead, term = state(A)
+def tls_conn(port, first=b""):
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    s = conn(port); s.sendall(first); return c.wrap_socket(s)
+for name, port in (("client", CLIENT[lead]), ("peer", PEER[lead])):
+    s = conn(port); s.sendall(hello(name, 1 - lead, os.urandom(32))); r = take(s, 500); ok(f"{name} port, a handshake without TLS", b"only TLS" in r)
+    s = conn(port); s.sendall(b"STATUS\n"); r = take(s, 500); ok(f"{name} port, no key and no TLS", r == b"" or b'"error":"key"' in r)
+    s = tls_conn(port); s.sendall(b"STATUS\n" if name == "client" else struct.pack("<II", 4, 1 - lead)); r = take(s, 500); ok(f"{name} port, TLS and no key", r == b"" or b'"error":"key"' in r)
+    s, n = tls_conn(port), os.urandom(32); s.sendall(hello(name, 1 - lead, n)); c = take(s, 41)
+    s.sendall(mac(subkey(A, b"link"), b"c", name, 1 - lead, lead, n, c[9:])); ok(f"{name} port, the right key but not tied to this TLS session", take(s, 33) == bytes(33))
+code, out = tool("status", key=A, e={"NADB_TLS": "off"}); ok("a command with TLS off says why", "only TLS" in out)
+
+step("TLS: somebody on the path")
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f"{DIR}/his.key", "-out", f"{DIR}/his.pem", "-subj", "/CN=nadb node 0", "-days", "2"], check=True, capture_output=True)
+MID = P + 90
+def between(port, tls, n=1):
+    """Takes n callers at MID, passes everything on to `port`; `tls`: with a session to each end. Returns what it saw."""
+    l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind(("127.0.0.1", MID)); l.listen(); l.settimeout(10); saw = bytearray()
+    def pump(a, b):  # (one thread for both ways: a TLS session is not for two)
+        other = {a: b, b: a}
+        try:
+            for x in other: x.settimeout(10)
+            while True:
+                for x in [x for x in other if tls and x.pending()] or select.select([a, b], [], [], 10)[0]:
+                    got = x.recv(65536)
+                    if not got: return
+                    saw.extend(got); other[x].sendall(got)
+        except OSError: pass
+        finally: a.close(); b.close()
+    def run():
+        for _ in range(n):
+            try:
+                a = l.accept()[0]
+                if tls:
+                    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(f"{DIR}/his.pem", f"{DIR}/his.key")
+                    a = c.wrap_socket(a, server_side=True)
+                b = tls_conn(port) if tls else conn(port)
+                threading.Thread(target=pump, args=(a, b), daemon=True).start()
+            except OSError: break
+        l.close()
+    threading.Thread(target=run, daemon=True).start(); return saw
+via = {"NADB_CLUSTER": f"{lead}=D@127.0.0.1:{PEER[lead]}:{MID}"}
+saw = between(CLIENT[lead], False, 2); code, out = tool("put", "k", "SEEN-ON-THE-WAY", key=A, e=via); time.sleep(0.3)
+ok("who listens sees nothing", '"ok":true' in out and len(saw) > 1000 and b"SEEN" not in saw and b"STATUS" not in saw and b"put" not in saw.lower(), f"{len(saw)} bytes")
+time.sleep(10.5)  # (a line of the log every 10 s)
+saw = between(CLIENT[lead], True); code, out = tool("sql", "SELECT 1", key=A, e=via); time.sleep(0.3)
+ok("who has a TLS session with each end is found out by the caller", code == 1 and "does not accept this cluster key" in out, out.strip()[-120:])
+ok("and got no further than the proof", len(saw) == 43 + 41 + 32 + 33, f"{len(saw)} bytes")
+ok("and by the node", "client port: wrong cluster key" in open(f"{DIR}/{lead}.log").read())
+
+step("TLS on the MySQL port and the console")
+strict = lambda ca: ("--ssl-mode=VERIFY_IDENTITY", f"--ssl-ca={ca}")
+cipher = "SELECT 1"
+ok("a client that checks the certificate", sql(cipher, password="root-pw", tls=strict(cert(0)))[0])
+good, out = sql(cipher, password="root-pw", tls=strict(cert(1))); ok("refuses another node's", not good and "certificate verify failed" in out)
+def packet(seq, b): return struct.pack("<I", len(b))[:3] + bytes([seq]) + b
+ask = packet(1, struct.pack("<IIB23x", 0x0800 | 0x0200 | 0x8000, 1 << 24, 45))
+def upgrade(after):
+    """Asks for TLS and sends `after(hello)` with it in one piece; the TLS session or None."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO(); t = c.wrap_bio(i, o); s = conn(MYSQL[0]); s.recv(4096)
+    try: t.do_handshake()
+    except ssl.SSLWantReadError: pass
+    s.sendall(ask + after(o.read()))
+    while True:
+        try: t.do_handshake(); s.sendall(o.read()); return t.version()
+        except ssl.SSLWantReadError:
+            s.sendall(o.read()); x = s.recv(65536)
+            if not x: return None
+            i.write(x)
+        except (ssl.SSLError, OSError): return None
+ok("TLS that starts in the same piece as the wish for it", upgrade(lambda h: h) == "TLSv1.3")
+ok("a packet slipped in before TLS ends the connection", upgrade(lambda h: packet(2, b"\0" * 40) + h) is None)
+kill(1); TLS = "require"; start(1, [A]); up(A)
+good, out = sql("SELECT 1", password="root-pw", node=1); ok("--tls require: a MySQL client without", not good and "3159" in out, out)
+ok("one with", sql("SELECT 1", password="root-pw", node=1, tls=("--ssl-mode=REQUIRED",))[0])
+s, j, _ = web("/api/status", node=1, plain=True); ok("the API over HTTP", s == 403 and j["error"] == "tls")
+ok("health is answered", web("/api/health", node=1, plain=True)[0] == 200)
+s, _, h = web("/", node=1, plain=True); ok("the page sends to HTTPS", s == 307 and h["Location"] == f"https://127.0.0.1:{HTTP[1]}/")
+for c in (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=an authority", "-days", "2"],
+          ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "own.key", "-out", "own.csr", "-subj", "/CN=db", "-addext", "subjectAltName=IP:127.0.0.1"],
+          ["x509", "-req", "-in", "own.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "own.pem", "-days", "2", "-copy_extensions", "copy"]):
+    subprocess.run(["openssl", *c], cwd=DIR, check=True, capture_output=True)
+kill(1); start(1, [A], ["--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key"]); up(A)
+ok("a certificate from an authority", sql("SELECT 1", password="root-pw", node=1, tls=strict(f"{DIR}/ca.pem"))[0])
+refused("one with another's key", "", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key")
+os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key")
+kill(1); TLS = "on"; start(1, [A]); up(A)
+
 step("600 half-open connections on each port of the Peacekeeper, for 12 s, under load")
 lead, term = state(A)
 load = subprocess.Popen([BIN, "bench", "--n", "1000000", "--conc", "4"], env=env | {"NADB_KEY_FILE": A}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -198,7 +299,7 @@ def flood(port, first):
             except OSError: pass
         while len(held) > 1800: held.pop(0).close()
         time.sleep(0.2)
-ts = [threading.Thread(target=flood, args=a) for a in ((PEER[lead], MAGIC), (CLIENT[lead], b""), (HTTP[lead], b"GET /api/status HT"))]
+ts = [threading.Thread(target=flood, args=a) for a in ((PEER[lead], b"\x16\x03\x01\x02"), (CLIENT[lead], b""), (HTTP[lead], b"GET /api/status HT"))]
 [t.start() for t in ts]
 def fds(): return len(os.listdir(f"/proc/{procs[lead].pid}/fd")), int(re.search(r"Threads:\s+(\d+)", open(f"/proc/{procs[lead].pid}/status").read())[1]), int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{procs[lead].pid}/status").read())[1]) >> 10
 lat, bad, most = [], 0, (0, 0, 0)
@@ -211,7 +312,7 @@ ok("honest commands and MySQL logins got through", bad <= len(lat) // 20 and len
 ok("the node held a bounded number", most[0] < 1100, f"at most {most[0]} files, {most[1]} threads, {most[2]} MiB")
 ok("the same Peacekeeper and term", state(A) == (lead, term), f"{(lead, term)}")
 for s in held: s.close()
-s = conn(CLIENT[lead]); s.sendall(MAGIC); t = time.time(); take(s, 1); ok("one that says nothing more is dropped", time.time() - t < 7, f"{time.time() - t:.1f} s")
+s = conn(CLIENT[lead]); s.sendall(b"\x16\x03\x01"); t = time.time(); take(s, 1); ok("one that says nothing more is dropped", time.time() - t < 7, f"{time.time() - t:.1f} s")
 
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
@@ -238,7 +339,7 @@ ok("a changed user name", web("/api/status", app.replace(b"app".hex(), b"root".h
 ok("a later expiry", web("/api/status", re.sub(r"^nadb1\.\d+", f"nadb1.{now + 10**6}", app))[0] == 401)
 ok("a cut mac", web("/api/status", app[:-2])[0] == 401 and web("/api/status", app[:app.rindex(".") + 1])[0] == 401)
 h = web("/api/status", root, headers={"Origin": "http://evil.example"})[2]; ok("a page from elsewhere may not read answers", h["Access-Control-Allow-Origin"] is None)
-h = web("/api/status", root, headers={"Origin": f"http://127.0.0.1:{HTTP[1]}"})[2]; ok("another node's page may", h["Access-Control-Allow-Origin"] == f"http://127.0.0.1:{HTTP[1]}")
+h = web("/api/status", root, headers={"Origin": f"https://127.0.0.1:{HTTP[1]}"})[2]; ok("another node's page may", h["Access-Control-Allow-Origin"] == f"https://127.0.0.1:{HTTP[1]}")
 s = conn(HTTP[0]); 
 try: s.sendall(b"GET / HTTP/1.1\r\nX: " + b"x" * (8 << 20))
 except ConnectionError: pass
@@ -264,7 +365,7 @@ for what, keys, tkey in (("both, the old one used", [A, B], A), ("both, the new 
         kill(i); start(i, keys); up(keys[0] if keys != [B] else B, 3)
         good = '"ok":true' in tool("put", "r", what, key=tkey)[1] and web("/api/status", root, node=1)[0] == (200 if len(keys) == 2 or i == 2 else 401)
         ok(f"node {i} with {what}: writes and logins go on", good)
-ok("then the old key opens nothing", shake(CLIENT[0], "client", A, 9)[0] is None and web("/api/status", root)[0] == 401)
+ok("then the old key opens nothing", tool("status", key=A)[1].count("DOWN") == 3 and web("/api/status", root)[0] == 401)
 r = subprocess.Popen([BIN, "bench", "--n", "40000", "--conc", "8", "--verify"], env=env | {"NADB_KEY_FILE": B}, stdout=subprocess.PIPE, text=True)
 time.sleep(1); lead, term = state(B); kill(lead); time.sleep(2); start(lead, [B]); out = r.communicate(timeout=120)[0]
 ok("the Peacekeeper killed under load: nothing lost", " 0 missing" in out, " ".join(l.strip() for l in out.splitlines()[1:]))

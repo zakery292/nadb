@@ -2,8 +2,8 @@
 
 Status: layer 1 is built on the MySQL port (accounts, passwords, table
 grants: doc 10) and on the console and HTTP API; the nodes' own ports take the
-cluster key (§6). Not built: roles, tokens from outside (JWT), row policies,
-TLS. Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
+cluster key, and TLS is under all of them (§6). Not built: roles, tokens from
+outside (JWT), row policies. Status of the work: `ROADMAP.md`. The owner chose the layered approach: MySQL-style
 users and grants first, then Postgres/Supabase-style row policies on top.
 
 ## 0. What nadb does and does not do
@@ -155,17 +155,16 @@ Visibility is defined once, in the database, instead of in app code
 
 ## 6. The network side
 
-Built: the cluster key, the console's logins, and nodes that keep to their own
-machine without a key. Not built: TLS (A2). `scripts/break-in.py` tries to get
-past all of this section.
+Built: the cluster key, TLS, the console's logins, and nodes that keep to
+their own machine without a key. `scripts/break-in.py` tries to get past all
+of this section.
 
-**Not protected until there is TLS.** Nothing is encrypted. Whoever can
-listen on the network between nodes, clients and browsers reads the data, the
-console's passwords and its tokens (a stolen token works until it expires or
-the password changes; the MySQL port never sends the password itself). Whoever
-can change traffic on its way can take over a connection after its handshake
-and then do what its owner could. The key and the logins keep out everybody
-who can only connect. So: a network you trust, or a tunnel.
+**What it does not protect.** With `--tls off`, or without a cluster key,
+connections between nodes are in the clear. A MySQL client or a browser that
+does not ask for TLS talks in the clear unless the node says
+`--tls require`; one that asks for it but does not check the certificate can
+be fooled by somebody on the path (§6.5). Whoever records traffic today and
+has a quantum computer one day could read it: the key exchange is X25519 only.
 
 ### 6.1 The cluster key
 
@@ -183,20 +182,23 @@ sent (`link.rs`):
 |---|---|---|
 | caller | hello, 43 bytes | version, role (peer or client), its node id (all ones: a command), 32 random bytes |
 | node | challenge, 41 | version, its node id, 32 random bytes |
-| caller | proof, 32 | HMAC-SHA-256 over `nadb link 1`, `c`, role, both ids, both random values |
+| caller | proof, 32 | HMAC-SHA-256 over `nadb link 1`, `c`, role, both ids, both random values, the TLS session's value |
 | node | result, 33 | yes or no, and the same HMAC with `n` for `c` |
 
 - Fresh random values on both sides: a recorded handshake is worth nothing.
   The direction, the role and the ids are part of the proof: one cannot be
   sent back to who made it, or used at another port or node.
 - The HMAC keys come from the cluster key with HKDF-SHA-256, a different one
-  for handshakes and for tokens. (Crate: `ring`, which TLS will use too.)
-- The proof has a place for the TLS session's own value, which will tie the
-  two together. TLS goes below the handshake: all connections are made in
-  `link::connect` and taken in `link::admit`.
-- One handshake per connection, on a small thread of its own, two round trips;
-  nothing is added per message.
-- Before the proof a caller gets 5 s in all, at most 43 bytes are read, and
+  for handshakes and for tokens. (Crate: `ring`, which TLS uses too.)
+- This runs inside TLS, and the proof covers a value that only the two ends of
+  that TLS session can work out (32 bytes of its key material, exported under
+  the label `EXPORTER-nadb-link`). Somebody in between has a session with each
+  end and so two different values: the proof he passes on is wrong. That is why
+  the certificate between nodes does not matter and nobody has to hand any out.
+  All connections are made in `link::connect` and taken in `link::admit`.
+- One handshake per connection, on a small thread of its own, two round trips
+  after those of TLS.
+- Before the proof a caller gets 5 s in all, at most 43 bytes are read (after TLS, whose handshake is bounded too), and
   there is room for 256 such connections per port (fewer when files or address
   space are short). One more ends the oldest of the address that has most of
   them, so who floods a port pushes out their own.
@@ -254,6 +256,50 @@ makes the browser forget its own.
   the names in `--cluster`), of this machine, and those in `--http-origin
   URL[,URL]`. That option is also needed if you open the console by a DNS name
   that is not in `--cluster`: the other nodes refuse that page otherwise.
+
+### 6.5 TLS
+
+On by default, TLS 1.3 between nodes, 1.2 or 1.3 for others (crate: `rustls`).
+One setting, `--tls` or `$NADB_TLS`, the same for every node and every command:
+
+| `--tls` | Between nodes, and nadb's commands | MySQL port and console |
+|---|---|---|
+| `on` (default) | encrypted, if there is a cluster key; a caller without TLS is refused | for those who ask for it |
+| `require` | the same | a MySQL client without it gets error 3159, the API answers 403, the page sends the browser to HTTPS; only `/api/health` still answers over HTTP |
+| `off` | in the clear, and the key's proof alone (§6.1): somebody on the path can take a connection over after its handshake | in the clear |
+
+Nothing falls back: a node or command with TLS never goes on without it. So
+changing between `off` and the others needs all nodes stopped at once; between
+`on` and `require` it does not.
+
+HTTPS and HTTP share the console's port, and MySQL clients start TLS inside
+their own handshake, as with MySQL: no other ports to open.
+
+**The certificate.** Each node makes one for itself at its first start and
+keeps it: `tls-cert.pem` and `tls-key.pem` in its data directory, good for ten
+years, made out to its address in `--cluster`, those in `--http`, `--mysql` and
+`--http-origin`, and `localhost`. Its SHA-256 fingerprint is in the log at each
+start. Remove both files and the next start makes new ones (also after a node
+has got another address). Nobody has signed it, so **who connects must be told
+to trust it, or is encrypted but not sure whom he talks to**:
+
+- `mysql`: by default it uses TLS and checks nothing. To check: copy the node's
+  `tls-cert.pem` and give `--ssl-mode=VERIFY_IDENTITY --ssl-ca=tls-cert.pem`.
+  For several nodes put their certificates into one file, one after the other.
+- mysql2 and Sequelize: without an `ssl` option there is no TLS. With
+  `ssl: { ca: fs.readFileSync('tls-cert.pem') }` (Sequelize: in
+  `dialectOptions`) it is checked. `rejectUnauthorized: false` checks nothing.
+- A browser warns at `https://node:7300/`. Compare the fingerprint it shows with
+  the one in the node's log, then accept it, or import `tls-cert.pem` as a
+  trusted certificate. The page asks every node, so this is needed **for each
+  node**: until then the others show as "cannot connect".
+
+**A certificate of your own** ends all of that: `--tls-cert FILE --tls-key FILE`
+(PEM; the certificate first, then those between it and the authority). It is
+for the MySQL port and the console, and is read at start: restart the node when
+it is renewed. The key file may not be open to everybody. One certificate that
+names all nodes can be given to all of them. Between nodes the cluster key
+decides, whatever certificate there is.
 
 ## 7. The reference application migration sketch (later)
 
