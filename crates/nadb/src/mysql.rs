@@ -51,7 +51,7 @@ impl J {
             _ => None,
         }
     }
-    fn u64(&self) -> u64 {
+    pub(crate) fn u64(&self) -> u64 {
         self.str().and_then(|s| s.parse().ok()).unwrap_or(0)
     }
 }

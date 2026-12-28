@@ -11,12 +11,14 @@ MYSQL_PWD=... nadb check shop.sql --queries general.log --beside mysql://root@12
 It starts a nadb of its own in a temporary folder, reachable from this
 machine only, runs every statement on it over the MySQL protocol, prints a
 report and removes the folder. Without `--beside` nothing is sent anywhere, and
-neither your MySQL nor a running nadb is touched. `--report FILE` writes the same as JSON.
+neither your MySQL nor a running nadb is touched. `--report FILE` writes
+the same as JSON, `--html FILE` as a page (below).
 
 | Given | Read as |
 |---|---|
 | `FILE.sql`, a folder (all `.sql` in it, by name) | a dump and migrations, in the order they are run; `DELIMITER` as in the mysql client |
 | `--queries LOG` | MySQL's general log, its slow log, or a file of SQL. Statements that differ only in their values are one; at most 20 of each are run |
+| `--source FOLDER` | the application's source: the SQL that is written in it as text (below) |
 | `--db NAME` | the database of statements that name none (default `app`) |
 
 Leave out `--no-data` when you can: rows that nadb would refuse are found too.
@@ -70,12 +72,63 @@ refused, and what the check made is dropped at the end.
 A difference is told once for statements of one shape. Exit code 3 when only
 answers differ.
 
+## On a page
+
+```
+nadb check --page            # or --page 8099
+```
+
+It prints an address to open in a browser on the same machine. There one drops
+a dump, a folder of migrations, a query log or the application's source, sees
+how far it is, and then what must change. One log at a time; dumps are run
+before migrations, and the order can be changed.
+
+Everything stays on the machine. The page listens on 127.0.0.1 only. The
+address has a token that works once: the page that used it is the only one that
+can ask for anything, also when it is reloaded. Requests under another host
+name or from another site are refused. What is dropped is copied to a folder
+that only you can read, and removed when the check is done or stopped; the
+report is kept in memory until Ctrl-C.
+
+The copy goes straight to the disk, so a dump may be larger than memory. It
+takes its own size there, and the nadb of the check about as much again: set
+`TMPDIR` if `/tmp` is small or in memory.
+
+`--html FILE` writes the report as one file to pass on. It loads nothing from
+anywhere and reads without JavaScript (which adds the filter). It is also made
+from a report that is there: `nadb check report.json --html report.html`. It
+holds statements from your files with their values, so read it before you pass
+it on. More than 500 places of one cause (10,000 in all) are counted but not
+written out: the JSON has them all.
+
+## SQL in the source
+
+`--source FOLDER` reads `.js .ts .py .php .rb .java .go .cs` files, finds the
+strings that begin like SQL, also when they are joined or have values put in,
+and tries them. Each is told with its file and line.
+
+- A value that the program puts in is a `?`: `"... WHERE id = " + id`,
+  `${id}`, `%s`, `:id`. Such a statement is read, not run, and "not known", as
+  in a log. If it fails for what it asks as soon as it has values, that is told.
+- Where the program may put in more than a value (a table's name, a list of
+  columns, a condition), or adds to the text later, the statement is not tried:
+  "not known", with its line.
+- What it changes in rows is undone. `DROP`, `TRUNCATE` and `RENAME` are read,
+  not run: the other statements need the tables.
+- Text in lower case that nadb cannot read is "not known": it may be no SQL.
+
+It reads strings, not programs. SQL that a query builder or an ORM makes is in
+no file, nor is what is put together from pieces in several places. Only a
+query log has what the application really sends, so use both. Folders of
+others' code or of built files (`node_modules`, `vendor`, `dist`, ...), hidden
+ones and files over 4 MiB are left out, and the report says so.
+
 ## What it does not do yet
 
 - Without `--beside`, compare answers: a statement can run and answer
   differently. The known differences are in doc 10.
 - Run two connections of the log at the same moment: locks, waits and retries
   under load are not tried.
-- Read SQL out of an application's source or a migration written in another
-  language: give a query log.
+- Run a program: a migration written in another language is read for its SQL
+  text (`--source`), as above.
 - Say anything about speed or load.

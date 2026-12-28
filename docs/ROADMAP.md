@@ -115,7 +115,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 
 | Id | What |
 |---|---|
-| ✅ M6.1 | `nadb check` (doc 12): runs a dump, migrations and a query log on a nadb of its own and says of each statement whether it runs, runs with less effect, must change (file, line, reason, what to do instead) or is not known. "Not known" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine. To do: SQL in an application's source, a page in the console |
+| ✅ M6.1 | `nadb check` (doc 12): runs a dump, migrations and a query log on a nadb of its own and says of each statement whether it runs, runs with less effect, must change (file, line, reason, what to do instead) or is not known. "Not known" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine. `--page`: drop the files on a page on this machine and see what must change; `--html`: the report as one file to pass on; `--source`: SQL written as text in an application's source (what an ORM makes is only in a query log) |
 | ✅ M6.2 | `nadb check --beside` (doc 12): the same on an empty MySQL; rows, order, types, error numbers and rows changed compared for each statement, and every table whole. Two connections at the same moment (locks, retries) are not tried |
 | ⬜ M6.3 | Sequelize's own MySQL tests against nadb, then those of Prisma, Django, Laravel, Hibernate |
 

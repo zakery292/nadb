@@ -15,6 +15,7 @@
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
+//!   nadb check --page [PORT]                 the same on a page in your browser
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
@@ -48,6 +49,7 @@ mod answer;
 mod backup;
 mod check;
 mod check_beside;
+mod check_page;
 mod uservars;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
@@ -81,18 +83,22 @@ fn main() {
 pub const STACK: usize = 32 << 20;
 
 fn real_main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // (`nadb check --page`: any free port.)
+    if let Some(i) = args.iter().position(|a| a == "--page").filter(|i| args.get(i + 1).is_none_or(|p| p.starts_with("--"))) {
+        args.insert(i + 1, "0".into());
+    }
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--to", "--ui"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--progress"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--html", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("backup") => &["--cluster", "--to", "--node"],
-            Some("check") => &["--queries", "--db", "--report", "--beside"],
+            Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
             Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
@@ -218,7 +224,13 @@ fn real_main() {
         },
         Some("check") => {
             let files: Vec<String> = positional.iter().map(|s| s.to_string()).collect();
-            std::process::exit(check::run(&files, get("--queries").as_deref(), get("--db").as_deref(), get("--report").as_deref(), get("--beside").as_deref()));
+            if let Some(p) = get("--page") {
+                if args.len() != 3 {
+                    die("--page takes a port at most: the rest is given on the page");
+                }
+                std::process::exit(check_page::serve(p.parse().unwrap_or_else(|_| die("--page takes a port"))));
+            }
+            std::process::exit(check::run(&files, &check::Ask { queries: get("--queries"), db: get("--db"), report: get("--report"), html: get("--html"), source: get("--source"), beside: get("--beside"), progress: flag("--progress") }));
         }
         Some("bench") => bench(
             &cluster(),
