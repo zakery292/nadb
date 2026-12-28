@@ -14,7 +14,8 @@ fi
 export NADB_POWER_SEEDS="$1..$2"
 bad=0
 for t in "nadb-store power_cut" "nadb-store disk_errors" "nadb power_cut" "nadb disk_errors"; do
-  cargo test --release $J -q -p $t -- --nocapture 2>&1 | grep -E ': seed [0-9]+:|^test result: F|^error' && bad=1
+  cargo test --release $J -q -p $t -- --nocapture 2>&1 | grep -E ': seed [0-9]+:|^test result: F|^error'
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "$t: failed"; bad=1; }
 done
 [ $bad = 0 ] && echo "seeds $1..$2: nothing found"
 exit $bad
