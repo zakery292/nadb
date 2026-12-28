@@ -263,6 +263,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Open transactions on this Peacekeeper (doc 10): their writes and the
     // shared state their writes read, checked again at COMMIT.
     let mut txs: HashMap<u64, Tx> = HashMap::new();
+    // Small statements in a row that went past an INSERT of many rows.
+    let mut ahead_of_bulk = 0;
+    // When something else than an INSERT of many rows last came.
+    let mut small_at: Option<Instant> = None;
     let mut tx_dropped: HashMap<u64, String> = HashMap::new();
     // Auto-increment values handed out inside open transactions, per
     // counter key, so two transactions never take the same id.
@@ -273,6 +277,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     let mut seen_term = 0u64;
     let mut last_wait_note = Instant::now() - Duration::from_secs(10);
     let mut peer_streak = 0u32;
+    // Taken off its channel for the next turn.
+    let mut peer_next: Option<Ev> = None;
+    // When a write last began.
+    let mut wrote_at = Instant::now();
     let mut tick_deferred = false;
     let mut heard: BTreeMap<NodeId, Instant> = BTreeMap::new();
     // SQL statements proposed and not yet confirmed (req, reply when confirmed,
@@ -386,7 +394,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             // a steady stream of log entries cannot starve them.
             peer_streak = 0;
             Some(ev)
-        } else if let Ok(ev) = peer_rx.try_recv() {
+        } else if let Some(ev) = peer_next.take().or_else(|| peer_rx.try_recv().ok()) {
             peer_streak += 1;
             Some(ev)
         } else {
@@ -566,6 +574,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
+                                if !is_bulk(&stmt) {
+                                    small_at = Some(Instant::now());
+                                }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
                             }
                         }
@@ -848,6 +859,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                 sql_queue.push_back(("main".into(), String::new(), Stmt::AlterStep, None, reply, SqlOpts { conn: u64::MAX - 1, ..Default::default() }));
                 stepping = Some(back);
             }
+            // While small statements come, all that wait are taken in at every
+            // turn: other nodes' messages go first, and behind hundreds of
+            // confirmations, each with rows to apply, a statement waited 100 ms
+            // to be seen at all (P270). (Not for INSERTs of many rows alone:
+            // those are 10 % slower with it.)
+            let small_ones = small_at.is_some_and(|t| t.elapsed() < SMALL_ONES);
+            while small_ones && released.is_empty() && sql_queue.len() < 1024 {
+                match ev_rx.try_recv() {
+                    Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
+                        if !is_bulk(&stmt) {
+                            small_at = Some(Instant::now());
+                        }
+                        sql_queue.push_back((db, text, stmt, prep, reply, tx))
+                    }
+                    Ok(other) => released.push_back(other),
+                    Err(_) => break,
+                }
+            }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {
                 if catalog.is_none() {
@@ -992,9 +1021,17 @@ pub fn serve(opts: ServeOpts) -> ! {
                         drop(slot);
                     }));
             }
-            // Writes, one after another, for some milliseconds.
+            // Writes, one after another, for some milliseconds. What waits to be
+            // taken in goes first, for as long: with a slice after each
+            // message, what the other nodes confirmed waited for dozens of
+            // slices.
+            if peer_next.is_none() {
+                peer_next = peer_rx.try_recv().ok();
+            }
+            let first_in = (peer_next.is_some() || !released.is_empty()) && wrote_at.elapsed() < SLICE;
             let writes = Instant::now();
-            while writes.elapsed() < Duration::from_millis(3) {
+            while !first_in && writes.elapsed() < SLICE {
+                wrote_at = Instant::now();
                 if searching.is_empty() {
                     recent.clear();
                 }
@@ -1032,14 +1069,27 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let at = if sql_running.is_some() {
                     None
                 } else {
-                    sql_queue.iter().position(|q| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && (searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0) || long_commit(&q.2, &q.5, &txs))))
+                    let mut may = |q: &(String, String, Stmt, Option<(u64, exec::Prepared)>, crate::answer::Reply, SqlOpts)| before.insert(q.5.conn) && !is_read(&q.2) && !(no_search && (searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0) || long_commit(&q.2, &q.5, &txs)));
+                    let first = sql_queue.iter().position(&mut may);
+                    // A small one goes past INSERTs of many rows, or it waits for
+                    // those of all other connections at each of its statements
+                    // (P270). Some, then the first.
+                    let small = first.filter(|&i| ahead_of_bulk < AHEAD_OF_BULK && is_bulk(&sql_queue[i].2)).and_then(|i| sql_queue.iter().enumerate().skip(i + 1).take(256).find(|(_, q)| may(q) && !is_bulk(&q.2)).map(|(j, _)| j));
+                    ahead_of_bulk = if small.is_some() { ahead_of_bulk + 1 } else { 0 };
+                    small.or(first)
                 };
+                // What is confirmed is confirmed in order: a small write waits for
+                // every entry before it.
+                let bulk = if small_ones { BULK_BESIDE_SMALL } else { BULK_IN_FLIGHT };
+                if at.is_some_and(|i| is_bulk(&sql_queue[i].2)) && sql_inflight.len() >= bulk {
+                    break;
+                }
                 let (stmt, alone) = match (&sql_running, at) {
                     (Some(r), _) if r.away.is_some() && r.back.is_none() => break,
                     (Some(r), _) => (&r.stmt, false),
                     (None, Some(i)) => {
                         let q = &sql_queue[i];
-                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5.session(&q.0)));
+                        let on_thread = catalog.as_ref().is_some_and(|c| on_a_thread(&q.2, c, &q.5, &q.5.session(&q.0)));
                         let last_try = q.5.tries >= SEARCH_TRIES && long_commit(&q.2, &q.5, &txs);
                         (&q.2, q.2.is_ddl() || q.2.of_temporary() || q.5.temp().is_some() || last_try || on_thread && !searches_beside(&q.2, &q.5, catalog.as_ref(), &q.0))
                     }
@@ -1288,7 +1338,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mine = own_catalog(&mut temps, &shared_catalog, &rd, &r.opts, &r.db).unwrap_or_default();
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
-                if on_a_thread(&r.stmt, cat, &session) {
+                if on_a_thread(&r.stmt, cat, &r.opts, &session) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -1354,7 +1404,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut seen = crate::rowlocks::Ranges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
-                let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !nadb_sql::query::is_point_write(&r.stmt, cat, &session);
+                let most = if trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
+                let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
                 let rd = TxReader { base: &rd, batch: tb, reserved: &ai_reserved, log: note.then_some(&tx_log) };
                 if let Some((res, log, s)) = r.back.take() {
@@ -1424,13 +1476,26 @@ pub fn serve(opts: ServeOpts) -> ! {
                             true
                         })
                     }
+                    other if trial => {
+                        let watched = Watched { base: rd.base, seen: Default::default() };
+                        let res = carry_out(other, &r.text, cat, &TxReader { base: &watched, ..rd }, &mut r.ctx, &session, base.at);
+                        seen = watched.seen.into_inner();
+                        res.map(|done| {
+                            (r.batch, r.out, r.rows) = done;
+                            true
+                        })
+                    }
                     other => carry_out(other, &r.text, cat, &rd, &mut r.ctx, &session, base.at).map(|done| {
                         (r.batch, r.out, r.rows) = done;
                         true
                     }),
                 }
-                })) {
+                }))) {
                     Ok(x) => x,
+                    Err(p) if p.downcast_ref::<&str>() == Some(&nadb_store::cpu::TOO_LONG) => {
+                        sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { long: true, ..r.opts }));
+                        continue;
+                    }
                     Err(p) => Err(panic_detail(p)),
                 };
                 // Read an unconfirmed statement: hold the answer until it is confirmed.
@@ -2438,7 +2503,7 @@ impl Asker {
     }
 
     /// `l`, a line of the client port; `body` gives so many bytes after it.
-    pub(crate) fn ask(&mut self, l: &str, body: &mut dyn FnMut(usize) -> Option<String>, reply: &crate::answer::Reply, stop: &nadb_store::cpu::Stop) -> Asked {
+    pub(crate) fn ask(&mut self, l: &str, body: &mut dyn FnMut(usize) -> Option<String>, given: Option<Stmt>, reply: &crate::answer::Reply, stop: &nadb_store::cpu::Stop) -> Asked {
         // "SQL <bytes> <database> [tx:<id>] ..." then exactly <bytes> of statement text.
         let (ev, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
             let _ = reply.send(lock_request(rest, &self.home.locks, self.conn, &mut self.since, &self.home.keep));
@@ -2516,7 +2581,10 @@ impl Asker {
             if self.lost() {
                 return Asked::Ended;
             }
-            let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+            let stmt = match given {
+                Some(st) => Ok(Some(st)),
+                None => nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string()),
+            };
             let prep = match &stmt {
                 // (Not into a temporary table: the shared catalog has none.
                 // Nor at a time that SET timestamp says.)
@@ -2610,7 +2678,7 @@ fn client_listener(l: TcpListener, home: Home) {
                     std::io::Read::read_exact(&mut r, &mut b).ok()?;
                     Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
                 };
-                let (ev_msg, wait) = match asker.ask(&l, &mut body, &tx_reply, &stop) {
+                let (ev_msg, wait) = match asker.ask(&l, &mut body, None, &tx_reply, &stop) {
                     Asked::This(m, wait) => (m, wait),
                     Asked::Broken => return,
                     Asked::Ended => {
@@ -3004,6 +3072,27 @@ fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, crate::answer::
     }
 }
 
+/// How long writes run before the loop looks at what came in, and how long it
+/// takes that in before they go on.
+const SLICE: Duration = Duration::from_millis(3);
+
+/// Small statements that may go past one INSERT of many rows.
+const AHEAD_OF_BULK: usize = 8;
+
+/// So long after a small statement others are expected.
+const SMALL_ONES: Duration = Duration::from_millis(100);
+
+/// INSERTs of many rows that may be proposed and not confirmed: with more, a
+/// small write waited 170 ms for 125 of them, and the rows not applied yet
+/// were so many that finding one took longer (measured: 16 to 32 is best).
+const BULK_IN_FLIGHT: usize = 24;
+const BULK_BESIDE_SMALL: usize = 8;
+
+/// An INSERT of many rows: it takes the time of dozens of small statements.
+fn is_bulk(st: &Stmt) -> bool {
+    matches!(st, Stmt::Insert(i) if i.rows.len() >= 20) || matches!(st, Stmt::Load(_))
+}
+
 fn is_read(st: &Stmt) -> bool {
     matches!(st, Stmt::Select(_) | Stmt::Show(_)) && !locks_rows(st)
 }
@@ -3035,11 +3124,20 @@ fn sql_may_start(node: &Node, store: &Store, overlay: &Overlay, inflight: usize,
 
 /// Does it look for its rows on a thread while other writes go on?
 fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -> bool {
-    opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, &opts.session(db)))
+    opts.tries < SEARCH_TRIES && opts.temp().is_none() && !st.is_ddl() && !st.of_temporary() && cat.is_some_and(|c| on_a_thread(st, c, opts, &opts.session(db)))
+}
+
+/// Rows that a write of one table may read here, on the loop. Only one that
+/// reads more goes to a thread: another write may take its row meanwhile, and
+/// then it looks again (32 workers of a queue: P273).
+const TRIAL_ROWS: usize = 512;
+
+fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
+    !opts.long && opts.temp().is_none() && nadb_sql::query::is_plain_write(st, cat, session)
 }
 
 /// Does a write look for its rows on a thread (it may take long)?
-fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
+fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
         Stmt::Insert(i) => i.select.is_some() || i.subqueries,
@@ -3047,7 +3145,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
         Stmt::AlterStep => true,
         _ => false,
     };
-    looks && !nadb_sql::query::is_point_write(st, cat, session)
+    looks && !nadb_sql::query::is_point_write(st, cat, session) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
@@ -3260,6 +3358,8 @@ pub(crate) struct SqlOpts {
     /// It waited for a row: since when, and may it go now?
     waits_since: Option<Instant>,
     woken: bool,
+    /// It read more rows than a write may here (`tried_here`).
+    long: bool,
     /// It looked for its rows on a thread this often, and they changed.
     tries: u8,
 }

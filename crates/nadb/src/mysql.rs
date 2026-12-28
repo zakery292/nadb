@@ -1234,6 +1234,9 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
     }
 }
 
+/// A statement of this many bytes takes a turn to be parsed.
+const LARGE_TEXT: usize = 2048;
+
 pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     end_temporary(members.clone(), me);
     let most = crate::limits::connections(MAX_CONNECTIONS);
@@ -1425,7 +1428,7 @@ impl Conn {
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         self.sql.who = self.asks(&sql);
-        let ans = self.run_checked(&db, &sql);
+        let ans = self.run_checked(&db, &sql, None);
         self.sql.who.clear();
         let j = parse_json(&ans).filter(|j| j.get("ok") == Some(&J::Bool(true)));
         let row = j.as_ref().and_then(|j| if let Some(J::Arr(r)) = j.get("rows") { r.first() } else { None });
@@ -1954,14 +1957,19 @@ impl Conn {
     /// Run a statement whose own needs were checked. Views it reads are read
     /// with their definer's rights (or the caller's: SQL SECURITY INVOKER):
     /// the node says what that takes, and runs it once that was checked.
-    fn run_checked(&mut self, db: &str, sql: &str) -> String {
+    /// `given`: what `sql` says, if it was parsed already.
+    fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         match self.my_grants() {
-            Ok(None) => return self.sql.run(db, sql),
+            Ok(None) => {
+                self.sql.given = given;
+                return self.sql.run(db, sql);
+            }
             Ok(Some(_)) => {}
             Err((c, m)) => return refuse(c, &m),
         }
         self.sql.views = Some(String::new());
+        self.sql.given = given;
         let mut ans = self.sql.run(db, sql);
         // (Again only if the views changed in between.)
         for _ in 0..5 {
@@ -2846,7 +2854,7 @@ impl Conn {
             let ans = match local {
                 Some(Ok(ans)) => ans,
                 Some(Err(e)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", crate::server::esc(&e)),
-                None => self.run_checked(&db, &text),
+                None => self.run_checked(&db, &text, None),
             };
             if crate::field(&ans, "ok") == Some("true") {
                 if let Some(j) = parse_json(&ans).filter(|_| ans.contains("\"warned\"")) {
@@ -2872,7 +2880,8 @@ impl Conn {
             }
             return self.account_stmt(st, more);
         }
-        let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
+        let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)));
+        let parsed_text = sql;
         use nadb_sql::ast::Stmt;
         if let Ok(Some(st)) = &parsed {
             if let Err((code, msg)) = self.check_stmt(st) {
@@ -3133,7 +3142,11 @@ impl Conn {
                 self.sql.temp = TOKENS.get().map(|t| t.next.fetch_add(1, Ordering::Relaxed));
             }
         }
-        let ans = self.run_checked(&db, sql);
+        // (Not looked at below, and so not parsed again. Some statements run
+        // as another text than was parsed.)
+        let same = std::ptr::eq(sql, parsed_text);
+        let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
+        let ans = self.run_checked(&db, sql, given);
         match &parsed {
             Ok(Some(Stmt::CreateTable(ct))) if ct.temporary && ans.contains("\"ok\":true") => {
                 self.temps.insert(self.full_name(&ct.name));

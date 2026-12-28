@@ -6309,6 +6309,23 @@ fn few_keys(f: &Expr, sources: &Sources) -> bool {
     plan_for(&sources[0], 0, &conds, sources, &vec![None], &mut ctx).is_some_and(|p| p.score.2 && p.ranges.len() <= 64)
 }
 
+/// A write, or a read that locks, of one table and nothing else: how much it
+/// reads is not known. What waits (SLEEP) is none.
+pub fn is_plain_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    let (table, exprs) = match st {
+        Stmt::Select(sel) => {
+            let Some(from) = &sel.from else { return false };
+            return sel.joins.is_empty() && sel.union.is_empty() && from.sub.is_none() && !uses_subquery(sel) && !waits(sel) && !crate::views::named(sel, cat, s);
+        }
+        Stmt::Update(u) if u.joins.is_empty() => (&u.table, u.sets.iter().map(|x| &x.2).chain(&u.filter).collect::<Vec<_>>()),
+        Stmt::Delete(d) if d.targets.is_empty() => (&d.table, d.filter.iter().collect()),
+        _ => return false,
+    };
+    let mut other = table.sub.is_some();
+    exprs.into_iter().for_each(|e| walk(e, &mut |x| other |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)) || matches!(x, Expr::Func(n, _) if n == "sleep" || n == "benchmark")));
+    !other && resolve_sources(table, &[], cat, s).is_ok_and(|t| crate::fk::children(cat, &t[0].def).is_empty())
+}
+
 /// Does this write find its rows by a few unique keys, with nothing else to
 /// read? (The others take their time on a thread of their own.)
 pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {

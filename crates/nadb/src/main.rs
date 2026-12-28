@@ -610,6 +610,8 @@ pub struct SqlConn {
     /// another when it is lost, but `dropped` (locks.rs).
     pub pinned: bool,
     pub dropped: bool,
+    /// The statement of the next `run`, if it was parsed already.
+    pub given: Option<nadb_sql::ast::Stmt>,
     /// Who waits for the answers: once gone, the connection is closed, which
     /// ends the statement.
     pub client: Option<TcpStream>,
@@ -635,7 +637,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None, key: None }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -659,7 +661,7 @@ impl SqlConn {
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
         let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
         if let Some(d) = &mut self.here {
-            return d.ask(&format!("SQL {} {}{}", text.len(), wire_name(db), tx), text, self.client.as_ref());
+            return d.ask(&format!("SQL {} {}{}", text.len(), wire_name(db), tx), text, self.given.take(), self.client.as_ref());
         }
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
@@ -720,6 +722,7 @@ impl SqlConn {
     /// certainly did not run (sent to a node that is not the Peacekeeper).
     pub fn run(&mut self, db: &str, text: &str) -> String {
         let ans = self.ask(|c| c.once(db, text));
+        self.given = None;
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;
             if !matches!(field(&ans, "error"), Some("statement" | "syntax")) {
@@ -752,7 +755,7 @@ impl SqlConn {
     pub fn line(&mut self, line: &str) -> String {
         self.ask(|c| {
             if let Some(d) = &mut c.here {
-                return d.ask(line, "", c.client.as_ref());
+                return d.ask(line, "", None, c.client.as_ref());
             }
             let (w, _) = c.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
             w.write_all(format!("{}\n", line).as_bytes())?;

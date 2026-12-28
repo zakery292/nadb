@@ -80,6 +80,25 @@ fn gate() -> &'static Gate {
     G.get_or_init(|| Gate::new(slots()))
 }
 
+/// Work on a large text that a client sent, with no wait in it: so many
+/// threads at once. With one for each of 128 connections on four CPUs, a
+/// short statement's thread waited up to 100 ms among them for its turn.
+pub fn in_turn<T>(large: bool, work: impl FnOnce() -> T) -> T {
+    static G: OnceLock<Gate> = OnceLock::new();
+    struct Back(&'static Gate);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            self.0.give();
+        }
+    }
+    let _back = large.then(|| {
+        let g = G.get_or_init(|| Gate::new(slots()));
+        g.take();
+        Back(g)
+    });
+    work()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Exempt,
@@ -93,6 +112,8 @@ thread_local! {
     static ROWS: Cell<usize> = const { Cell::new(0) };
     /// Set by another thread: nobody waits for this one's work any more.
     static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
+    /// Rows this thread may still read (`within`).
+    static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 pub type Stop = Arc<AtomicBool>;
@@ -159,6 +180,13 @@ pub(crate) fn pause() {
 /// This thread read `n` more rows. Once it has read many, and now and then
 /// from there on: have a slot, and let the next in line go first.
 pub fn rows(n: usize) {
+    let left = LEFT.get();
+    if left != usize::MAX {
+        if left < n {
+            too_long();
+        }
+        LEFT.set(left - n);
+    }
     if STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Relaxed))) {
         std::panic::resume_unwind(Box::new(STOPPED));
     }
@@ -169,6 +197,34 @@ pub fn rows(n: usize) {
     ROWS.set(has);
     if (had < LONG && has >= LONG) || had / TURN != has / TURN {
         turn();
+    }
+}
+
+/// What `within` stops a read with.
+pub const TOO_LONG: &str = "it reads more rows than it may here";
+
+fn too_long() -> ! {
+    LEFT.set(usize::MAX);
+    std::panic::resume_unwind(Box::new(TOO_LONG))
+}
+
+/// `work`, which may read about `n` rows: at more it unwinds with TOO_LONG.
+pub fn within<T>(n: usize, work: impl FnOnce() -> T) -> T {
+    struct Whole;
+    impl Drop for Whole {
+        fn drop(&mut self) {
+            LEFT.set(usize::MAX);
+        }
+    }
+    let _whole = Whole;
+    LEFT.set(n);
+    work()
+}
+
+/// A read of a range so long that threads share it.
+pub(crate) fn long() {
+    if LEFT.get() != usize::MAX {
+        too_long();
     }
 }
 
