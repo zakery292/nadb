@@ -1,15 +1,21 @@
 #!/bin/bash
-# Mutation check: each planted bug must be caught by some seed.
+# Plants one bug at a time in the consensus code: the simulator must notice each.
 cd "$(dirname "$0")/.."; source ~/.cargo/env 2>/dev/null || true
-N=${N:-30}
-GOOD=$(mktemp)
-cp crates/nadb-core/src/node.rs $GOOD
+# N seeds for each bug (default 300), J at a time. Exits 1 if a bug was missed, did not compile, or its place in the
+# source is gone: each of these says nothing about the tests. `same`: a change that breaks no promise, 0 expected.
+N=${N:-300}; J=${J:-3}; bad=0
+F=crates/nadb-core/src/node.rs
+GOOD=$(mktemp); cp $F $GOOD; trap 'cp $GOOD $F' EXIT
 try() {
-  python3 -c "import sys;p='crates/nadb-core/src/node.rs';s=open(p).read();assert sys.argv[1] in s;open(p,'w').write(s.replace(sys.argv[1],sys.argv[2],1))" "$2" "$3" || { echo "$1: PATTERN MISSING"; return; }
-  cargo build --release -q 2>&1 | grep -E "^error" -A5
-  caught=0; first=""; for s in $(seq 1 $N); do if timeout 15 ./target/release/nadb-sim --seed $s "${@:4}" 2>/dev/null | grep -q FAILED; then caught=$((caught+1)); [ -z "$first" ] && first=$s; fi; done
-  echo "MUTANT [$1]: caught in $caught/$N seeds (first $first)"
-  cp $GOOD crates/nadb-core/src/node.rs
+  local name=$1 want=caught; shift; [ "$name" = same ] && { want=same; name=$1; shift; }
+  python3 -c "import sys;p='$F';s=open(p).read();sys.exit(1) if sys.argv[1] not in s else open(p,'w').write(s.replace(sys.argv[1],sys.argv[2],1))" "$1" "$2" || { echo "NOT PLANTED, its place in the source is gone: $name"; bad=1; return; }
+  if ! cargo build --release -q -p nadb-sim > $GOOD.out 2>&1; then echo "DOES NOT COMPILE, says nothing: $name"; bad=1; cp $GOOD $F; return; fi
+  local hit; hit=$(for s in $(seq 1 $N); do echo $s; done | xargs -P $J -I{} sh -c 's=$1; shift; timeout 15 ./target/release/nadb-sim --seed $s "$@" 2>/dev/null | grep -q FAILED && echo $s; true' _ {} "${@:3}" | sort -n)
+  local c=$(echo -n "$hit" | grep -c .)
+  if [ $want = same ]; then echo "no promise broken, $c of $N seeds: $name"; [ $c = 0 ] || bad=1
+  elif [ $c = 0 ]; then echo "MISSED in $N seeds: $name"; bad=1
+  else echo "caught in $c of $N seeds, first $(echo "$hit" | head -1): $name"; fi
+  cp $GOOD $F
 }
 try "default acks after leader memory only" "count(&received, i, false) >= maj" "count(&received, i, false) >= 1"
 try "witness gets unflushed entries" "            self.flushed
@@ -18,11 +24,12 @@ try "witness gets unflushed entries" "            self.flushed
         } else {
             self.last_index()"
 try "instant ignores disk" "count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1" "count(&received, i, false) >= maj" --mode chaos
+try "instant ignores disk (3d)" "count(&flushed, i, false) >= maj && count(&flushed, i, true) >= 1" "count(&received, i, false) >= maj" --mode chaos --topology 3d
 try "vote ignores log freshness" "
             && self.up_to_date(last_term, last_index)" ""
-try "recovering node may vote (3d)" "self.recovery.is_none()
+try "recovering node may vote (3d)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 3d
-try "recovering node may vote (4d1w)" "self.recovery.is_none()
+try "recovering node may vote (4d1w)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 4d1w
 try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
                 if self.kind == NodeKind::Data && self.now >= self.election_due {"
@@ -30,9 +37,9 @@ try "no current-term commit rule (3d)" "if self.term_at(i) == Some(self.term) &&
 try "no current-term commit rule (4d1w)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 4d1w
 try "compaction ignores durable commit" ".min(self.flushed).min(self.durable_index())" ".min(self.flushed)" --mode chaos
 # Equivalent (0 expected): compaction is also capped at the applied index, which only ever covers committed, matching entries.
-try "follower trusts durable past its matched log" "self.durable_known.max(durable.min(self.verified.1))" "self.durable_known.max(durable)"
+try same "follower trusts durable past its matched log" "self.durable_known.max(durable.min(self.verified.1))" "self.durable_known.max(durable)"
 # Equivalent for safety (0 expected): the follower then rejects the Append and the Peacekeeper resends from its base; only slower.
-try "old entries before the base not skipped" "            entries.retain(|e| e.index > self.snap_index);
+try same "old entries before the base not skipped" "            entries.retain(|e| e.index > self.snap_index);
 " ""
 try "snapshot install keeps no base" "        self.snap_index = index;
         self.snap_term = term;
@@ -45,4 +52,5 @@ try "leader durable = commit (not instant)" "            self.instant_commit
         } else {
             self.durable_known" --mode chaos
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)
-cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored
+cp $GOOD $F; cargo build --release -q -p nadb-sim
+exit $bad

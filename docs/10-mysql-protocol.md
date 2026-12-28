@@ -155,10 +155,13 @@ eight counters had 5,630 refusals for 1,449 done in 4 s, MySQL 4,966 for
   another one takes over, its next statement goes there, and one that waits is
   answered within a second or so (`scripts/freeze-test.js`).
 
-`compat/bank.js`: 16 connections move money between 20 accounts for 20 s
-(3,103 commits, 4,745 conflicts retried) and, in a second run, with the
-Peacekeeper killed 8 s in and restarted 6 s later (2,234 commits, 5 commits
-with unknown outcome): the total was exact both times.
+`compat/bank.js` moves money between accounts from 16 connections and checks it
+against a ledger written in the same transactions: at SERIALIZABLE, with
+`FOR UPDATE`, and with conditional updates. A fourth run reads plainly at
+REPEATABLE READ, the default level: there MySQL loses updates, nadb does too,
+and the run passes only if the checks notice it. (An earlier form of this test
+checked the sum only, did not say which level it used, and passed when nothing
+at all was moved. The figures that stood here came from it and are withdrawn.)
 
 ## Named locks
 

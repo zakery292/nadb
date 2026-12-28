@@ -5,11 +5,9 @@
 use nadb_sql::ast::Stmt;
 
 #[test]
+#[ignore = "needs NADB_SCHEMA_DIR, a folder of your own table definitions"]
 fn whole_schema_dump_parses() {
-    let Ok(dir) = std::env::var("NADB_SCHEMA_DIR") else {
-        eprintln!("NADB_SCHEMA_DIR not set: skipped");
-        return;
-    };
+    let dir = std::env::var("NADB_SCHEMA_DIR").expect("NADB_SCHEMA_DIR: a folder of .sql files with CREATE TABLE statements");
     let mut tables = 0;
     let mut failures = Vec::new();
     for ent in std::fs::read_dir(&dir).unwrap() {
@@ -31,6 +29,7 @@ fn whole_schema_dump_parses() {
         }
     }
     println!("parsed {} tables", tables);
+    assert!(tables > 0, "no CREATE TABLE in {}", dir);
     assert!(failures.is_empty(), "{:#?}", failures);
     assert!(tables > 0);
 }

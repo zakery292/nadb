@@ -96,6 +96,16 @@ jobs:
       - name: Tests
         run: cargo test --release --locked -p nadb -p nadb-sql -p nadb-store -p nadb-core
 
+      - name: Simulated clusters, 200 seeds for each of four set-ups
+        run: |
+          cargo build --release --locked -p nadb-sim
+          for how in "" "--topology 3d" "--mode chaos" "--mode chaos --topology 3d"; do
+            for s in $(seq 200); do
+              timeout 60 target/release/nadb-sim --seed $s $how > sim.out 2>&1 && grep -q ": OK" sim.out || { echo "seed $s $how"; tail -20 sim.out; exit 1; }
+            done
+            echo "ok: 200 seeds $how"
+          done
+
       - name: Build
         run: cargo build --release --locked -p nadb
 
