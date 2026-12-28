@@ -82,7 +82,7 @@ by counting what the reference application's code uses.
 | Id | What |
 |---|---|
 | ✅ M4.1 | `node compat/compare.js NADB MYSQL`: random and fixed comparisons (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, grouping, writes, row locks), about a minute and a half; differences are new, open (26 causes today, see doc 10) or accepted |
-| ✅ M4.2 | `compat/check.js` also measures 181 features next to MySQL: 154 the same, 3 different, 23 refused, 1 that the reference cannot be asked (doc 10) |
+| ✅ M4.2 | `compat/check.js` also measures 767 features next to MySQL: 620 the same, 10 different, 117 refused, 3 never, 17 that are not or cannot be asked (doc 10) |
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
 
@@ -94,7 +94,7 @@ by counting what the reference application's code uses.
 | When a real database needs it, in the order the checker finds | Triggers; stored procedures and functions; events; following a running MySQL (S3); partitions; full-text search; `JSON_TABLE`; `EXPLAIN FORMAT=JSON` and `ANALYZE` |
 | Never | Spatial types, XA (transactions over several databases), standing in as a MySQL replication source |
 
-`compat/check.js` on 181 features: 154 the same, 3 different, 23 refused.
+`compat/check.js` on 767 features: 620 the same, 10 different, 117 refused.
 What is missing is here or under Known gaps in docs/10; the list itself grows with what it misses (M5.9).
 
 | Id | What |
@@ -110,7 +110,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ✅ | `CHAR(n)` drops trailing spaces (writes, keys, comparisons, ALTER); rows stored before are logged once, `CHECK TABLE` warns of them, `ALTER TABLE t FORCE` mends them. `ENUM ''` is 1265; one- and two-digit years in `YEAR` |
 | ⬜ | `database.table.column` in every statement |
 | ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); `SHOW COLLATION`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
-| ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
+| ✅ M5.9 | `compat/features.js` has a line for every function, statement, type and clause we know of in MySQL 8.0, or a reason why not (`check.js --coverage`): 767, of which 620 the same, 10 different, 117 refused; `nadb check` is right about every refused one |
 
 **M6. Can my database move?**
 
@@ -144,7 +144,7 @@ is refused with a clear error, never answered wrongly.
 | 🔨 R1 | Power loss (`kill -9` keeps the page cache, so it proves nothing here). Done: power cuts and disk errors on recorded real files, for the log, the store, snapshots, three nodes and real servers. To do: cut the power of a virtual machine | 00 |
 | ✅ R2 | Backup of a running cluster at one moment, `verify`, restore into an empty cluster (`nadb backup`), proved by `scripts/backup-drill.sh`; `mysqldump --single-transaction` loads into MySQL and nadb (`scripts/dump-drill.sh`). Open: a table larger than the answer budget (256 MiB at most) must be dumped by mysqldump in pieces | 11 |
 | ⬜ R3 | Add, remove and replace a node while running | 02 |
-| ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version) | 07 |
+| ⬜ R4 | Rolling upgrade between two versions (blocks and log carry a format version; the catalog keeps a `CREATE TABLE` as written, so an older node must not meet a spelling only the newer one knows) | 07 |
 | ✅ R6 | Under a shortage of threads, address space or CPU the leader stays: elections wait 300 ms (`--election-ms`), reads run on threads started with the server and wait their turn, and an address-space limit sets how many threads and connections there are | 09 |
 | ⬜ R5 | Full disk, slow disk and packet loss on the real cluster | 00 |
 
@@ -195,7 +195,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | 🔨 P3 | Done: writes by key start while up to 512 earlier ones wait for confirmation (`overlay.rs`). An `UPDATE` or `DELETE` that searches for its rows does so beside other writes: what it read is compared with what was written meanwhile, it looks again if they meet, and runs alone after three times. A peer's message wakes the event loop at once (one connection: about 890 instead of 510 inserts a second). Log files are filled ahead, so a sync takes about a third of the time. `--durability instant` confirms a write when a majority has it on disk. Open: several whole-table updates of one table at once mostly repeat each other's search; the event loop is one thread |
 | ✅ P4 | Joins on several threads, by a better order and with keys worked out once (08) |
 | ⬜ P6 | Transaction reads on several threads |
-| ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a sixteenth of it, more with large rows) reads the table; rows found by an index are looked up in key order, many at a time, on several threads (08) |
+| ✅ P5 | `GROUP BY` and `DISTINCT` by the start of a key, with `MIN`/`MAX` of the next column, conditions and `LIMIT`: a seek per group; `LIKE 'abc%'`, ranges of `_bin` texts and of descending keys by the index; a range too wide for its index (over a twelfth of it, more with large rows) reads the table; a subquery tied to the outer row by a key asks that key; a joined table met by many rows is held in memory, packed when it is large; rows found by an index are looked up in key order, many at a time, on several threads (08) |
 
 ## Later, not planned
 

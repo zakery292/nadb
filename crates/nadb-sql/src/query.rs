@@ -2708,13 +2708,15 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     let Some(index) = all(ix.id).filter(|&n| n >= WIDE_FROM) else { return false };
     let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
     // Measured: a row by the index costs as much as some 20 on the way
-    // through the table, at 100 bytes a row as at 1,000 (MySQL turns at 10
-    // to 15 %, its scan has one thread). Larger ones, more than 100 times
-    // their index entry, take their time to read.
-    let large = all(0).map_or(1, |rows| rows / index / 100).max(1);
-    // (A text is folded to be compared: that way through costs more, P307.)
+    // through the table when that has all threads for itself, 8 when it has
+    // one (MySQL turns at 10 to 15 %): in between, so that a plan does not
+    // depend on who else is there. A text is folded to be compared, which
+    // makes that way dearer (P307), and so do large rows: more than 40 times
+    // their index entry, some 600 bytes (P310).
     let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
-    read * (if texts { 10 } else { 16 } / large).max(2) > index
+    let worth = if texts { 8.0 } else { 12.0 };
+    let part = read as f64 / index as f64;
+    part * worth > 1.0 && (part * 2.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -3271,6 +3273,8 @@ const PAGE: usize = 1000;
 /// And of a long read of an index: the more rows are looked up in one go,
 /// the nearer they are to each other.
 const WIDEST: usize = 32_000;
+/// Fewer are far from each other: one by one (P308).
+const TOGETHER: usize = 200;
 
 /// Visit the rows of a table in the order of an `ordered_plan`, reading
 /// about `want` entries first and more only as rows are refused.
@@ -3328,18 +3332,23 @@ fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], p
             let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
             keys.push((row_key(t, &pk), pk));
         }
-        // Looked up in the order of the rows, where one is near the last,
-        // and given in the order of the index.
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
-        let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
-        let mut found: Vec<Option<Option<Vec<u8>>>> = vec![None; keys.len()];
-        if let Some(rows) = rd.get_sorted(&sorted) {
-            for (n, row) in order.into_iter().zip(rows) {
-                found[n] = row;
-            }
+        let mut found: Vec<Option<Option<Vec<u8>>>> = Vec::new();
+        if now.len() < TOGETHER {
+            found.resize(now.len(), None);
         } else {
-            *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+            // Looked up in the order of the rows, where one is near the last,
+            // and given in the order of the index.
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_unstable_by(|&a, &b| keys[a].0.cmp(&keys[b].0));
+            let sorted: Vec<&[u8]> = order.iter().map(|&n| keys[n].0.as_slice()).collect();
+            found.resize(keys.len(), None);
+            if let Some(rows) = rd.get_sorted(&sorted) {
+                for (n, row) in order.into_iter().zip(rows) {
+                    found[n] = row;
+                }
+            } else {
+                *ahead = (*ahead).min(PAGE / 4); // nothing is gained by more
+            }
         }
         for ((key, pk), row) in keys.iter().zip(found) {
             let Some(bytes) = row.unwrap_or_else(|| rd.get(key)) else { continue };

@@ -325,8 +325,6 @@ impl View {
     /// first of a long range): read where they lie, without a merge of
     /// everything. None: too much to look at.
     fn short(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> Option<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
-        /// Records looked at in each memtable, table and level.
-        const FEW: usize = 32;
         enum At<'a> {
             Mem(&'a Rec),
             Table(cache::Block, usize),
@@ -343,6 +341,8 @@ impl View {
         if start >= end || limit == 0 {
             return None;
         }
+        // Records looked at in each memtable, table and level.
+        let few = limit.saturating_mul(2).saturating_add(16).min(128);
         let mut found: Vec<At> = Vec::new();
         // What is below this key has been seen in all of them.
         let mut known: Option<Vec<u8>> = None;
@@ -350,10 +350,10 @@ impl View {
         // Is this record to be the last of its place?
         let mut last = |n: &mut usize, key: &[u8]| {
             *n += 1;
-            if *n == FEW && known.as_deref().is_none_or(|k| key < k) {
+            if *n == few && known.as_deref().is_none_or(|k| key < k) {
                 known = Some(key.to_vec());
             }
-            *n == FEW
+            *n == few
         };
         for m in &self.mems {
             let mut n = 0;
