@@ -145,7 +145,7 @@ struct Stamps {
 
 impl Stamps {
     fn new(cat: &Catalog, east: i32) -> Stamps {
-        Stamps { tables: cat.tables.values().filter(|t| has_stamp(t)).map(|t| (t.id, t.clone())).collect(), east }
+        Stamps { tables: cat.all().filter(|t| has_stamp(t)).map(|t| (t.id, t.clone())).collect(), east }
     }
     fn table(&self, key: &[u8]) -> Option<&Arc<TableDef>> {
         self.tables.get(&u32::from_be_bytes(key.get(..4)?.try_into().ok()?))

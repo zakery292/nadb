@@ -580,6 +580,10 @@ pub struct Catalog {
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
     pub create_sql: BTreeMap<String, String>,
     pub views: BTreeMap<String, Arc<crate::views::View>>,
+    /// The connection's temporary tables (temporary::catalog): they hide
+    /// those of their names; SHOW TABLES and information_schema read
+    /// `tables` only, as MySQL.
+    pub temporary: BTreeMap<String, Arc<TableDef>>,
     /// The backup whose restore is not finished (load.rs): then nothing
     /// else of the catalog is read, and every statement is refused.
     pub unfinished: Option<String>,
@@ -628,6 +632,11 @@ impl Catalog {
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<TableDef>> {
-        self.tables.get(name)
+        self.temporary.get(name).or_else(|| self.tables.get(name))
+    }
+
+    /// Every table, temporary ones too.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<TableDef>> {
+        self.temporary.values().chain(self.tables.values())
     }
 }

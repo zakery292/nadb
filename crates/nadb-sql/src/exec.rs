@@ -118,6 +118,8 @@ pub struct Outcome {
     /// What LAST_INSERT_ID(n) said: the session's from now on.
     pub said_id: Option<u64>,
     pub note: Option<String>,
+    /// The connection's temporary tables changed (temporary.rs).
+    pub temporary_changed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,6 +149,9 @@ pub struct Session {
     /// SET SESSION TRANSACTION READ ONLY (@@transaction_read_only).
     pub read_only: bool,
     pub isolation: crate::session::Isolation,
+    /// The connection's token for its temporary tables (temporary.rs);
+    /// None: it has none (CREATE TEMPORARY TABLE is refused).
+    pub temp: Option<u64>,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
@@ -191,7 +196,7 @@ pub(crate) fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) 
 /// stored) under `key` is seen as `new`.
 pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let (Some(id), true) = (key.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)), key.get(4..6) == Some(&[0, 0])) else { return Vec::new() };
-    let Some(t) = cat.tables.values().find(|t| t.id == id).filter(|t| !t.indexes.is_empty() && old != new) else { return Vec::new() };
+    let Some(t) = cat.all().find(|t| t.id == id).filter(|t| !t.indexes.is_empty() && old != new) else { return Vec::new() };
     let of = |row: Option<&[u8]>| -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
         let vals = row.and_then(|r| row_decode(r, t.columns.len()).ok());
         vals.iter().flat_map(|v| t.indexes.iter().map(move |ix| index_entry(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
@@ -280,6 +285,9 @@ pub(crate) fn default_value(c: &ColDef, ctx: &mut Ctx) -> Result<Value, String> 
 
 /// Execute one write statement. Returns the batch to replicate and the result.
 pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
+    if let Some(r) = crate::temporary::execute(stmt, sql, cat, rd, ctx, s) {
+        return r;
+    }
     crate::query::refuse_lock_in_write(stmt)?;
     ctx.more.begin(s.modes);
     let ignore = matches!(stmt, Stmt::Insert(i) if i.ignore);
@@ -361,7 +369,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             }
             Outcome::default()
         }
-        Stmt::DropTable { names, if_exists } => {
+        Stmt::DropTable { names, if_exists, .. } => {
             for n in names {
                 let name = qualify(s, n);
                 let Some(t) = cat.get(&name) else {
@@ -1249,6 +1257,7 @@ mod tests {
         crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(3));
         let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
         let cat = Catalog::load(db)?;
+        let cat = crate::temporary::catalog(&cat, db, s)?;
         // (A seed of its own for each statement, as the server gives.)
         thread_local!(static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(42) });
         let mut ctx = Ctx::new(1_798_329_600_000_000, SEED.with(|x| x.replace(x.get() + 2)));
@@ -2631,5 +2640,77 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         // With checks off it is taken, as MySQL.
         let off = Session { database: "app".into(), no_fk_checks: true, ..std::default::Default::default() };
         run_as(&db, "ALTER TABLE fp CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", &off).unwrap();
+    }
+
+    /// M5.3: a temporary table is of its connection: it hides a table of its
+    /// name there, others never see it, and it goes with the connection.
+    #[test]
+    fn temporary_tables_are_of_their_connection() {
+        let db = Mem::default();
+        let one = Session { database: "app".into(), temp: Some(1), ..Default::default() };
+        let two = Session { database: "app".into(), temp: Some(2), ..Default::default() };
+        let q = |sql: &str, s: &Session| -> Vec<String> {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let cat = Catalog::load(&db).unwrap();
+            let cat = crate::temporary::catalog(&cat, &db, s).unwrap();
+            let rs = crate::query::select(&sel, &cat, &db, &mut Ctx::new(0, 1), s).unwrap();
+            rs.rows.into_iter().map(|r| r.into_iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join(",")).collect()
+        };
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1, 10)").unwrap();
+        run_as(&db, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY, w VARCHAR(5))", &one).unwrap();
+        run_as(&db, "INSERT INTO t VALUES (5, 'x')", &one).unwrap();
+        assert_eq!(q("SELECT * FROM t", &one), ["5,x"]);
+        assert_eq!(q("SELECT * FROM t", &two), ["1,10"]);
+        let base = Catalog::load(&db).unwrap();
+        let cat = crate::temporary::catalog(&base, &db, &one).unwrap();
+        assert_eq!(cat.tables.len(), 1, "SHOW TABLES and information_schema read the tables only");
+        let made = crate::describe::create_table(&cat, cat.get("app.t").unwrap());
+        assert!(made.starts_with("CREATE TEMPORARY TABLE `t` (\n  `id` int NOT NULL,\n  `w` varchar(5)"), "{}", made);
+        assert_eq!(run_as(&db, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)", &one).unwrap_err(), "table app.t already exists");
+        assert!(run_as(&db, "CREATE TEMPORARY TABLE IF NOT EXISTS t (id INT PRIMARY KEY)", &one).unwrap().note.is_some());
+        // Another connection has one of its own of that name.
+        run_as(&db, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)", &two).unwrap();
+        assert!(q("SELECT * FROM t", &two).is_empty());
+        run_as(&db, "DROP TEMPORARY TABLE t", &one).unwrap();
+        assert_eq!(q("SELECT * FROM t", &one), ["1,10"]);
+        assert_eq!(run_as(&db, "DROP TEMPORARY TABLE t", &one).unwrap_err(), "Unknown table 'app.t'");
+        // Writes, keys, AUTO_INCREMENT, joins with tables, TRUNCATE.
+        run_as(&db, "CREATE TEMPORARY TABLE tt (id INT PRIMARY KEY AUTO_INCREMENT, v INT, KEY (v))", &one).unwrap();
+        run_as(&db, "INSERT INTO tt (v) VALUES (1), (2), (3)", &one).unwrap();
+        run_as(&db, "UPDATE tt SET v = v * 10 WHERE id > 1", &one).unwrap();
+        run_as(&db, "DELETE FROM tt WHERE id = 1", &one).unwrap();
+        assert_eq!(q("SELECT tt.id, tt.v, t.v FROM tt JOIN t ON t.id = 1 WHERE tt.v = 30", &one), ["3,30,10"]);
+        run_as(&db, "TRUNCATE tt", &one).unwrap();
+        assert_eq!(q("SELECT COUNT(*) FROM tt", &one), ["0"]);
+        run_as(&db, "INSERT INTO tt (v) VALUES (7)", &one).unwrap();
+        assert_eq!(q("SELECT id FROM tt", &one), ["1"]);
+        // No foreign keys, no views of one; AS SELECT and LIKE.
+        assert_eq!(run_as(&db, "CREATE TEMPORARY TABLE tf (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES t (id))", &one).unwrap_err(), "Cannot add foreign key constraint");
+        assert_eq!(run_as(&db, "CREATE TABLE fx (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES tt (id))", &one).unwrap_err(), "Failed to open the referenced table 'tt'");
+        run_as(&db, "CREATE TEMPORARY TABLE ts AS SELECT id, v FROM t", &one).unwrap();
+        assert_eq!(q("SELECT * FROM ts", &one), ["1,10"]);
+        run_as(&db, "CREATE TEMPORARY TABLE tl LIKE t", &one).unwrap();
+        assert_eq!(run_as(&db, "CREATE VIEW vt AS SELECT * FROM ts", &one).unwrap_err(), "View's SELECT refers to a temporary table 'ts'");
+        // DROP TABLE takes temporary ones first; a table's name in the list too.
+        run(&db, "CREATE TABLE u (id INT PRIMARY KEY)").unwrap();
+        run_as(&db, "DROP TABLE ts, u", &one).unwrap();
+        assert!(Catalog::load(&db).unwrap().get("app.u").is_none());
+        // Nobody else sees them; the connection ends: they go, rows too.
+        assert!(Catalog::load(&db).unwrap().get("app.tt").is_none());
+        let ids = crate::temporary::tokens(&db);
+        assert_eq!(ids.iter().map(|(t, l)| (*t, l.len())).collect::<Vec<_>>(), [(1, 2), (2, 1)]);
+        db.apply(&crate::temporary::drop_all(&db, 1));
+        loop {
+            let (b, o) = crate::ddl::sweep(&db);
+            db.apply(&b);
+            if o.affected == 0 && b.changes.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(crate::temporary::tokens(&db).len(), 1);
+        let rows_of = |id: u32| db.0.borrow().keys().filter(|k| k[..4] == id.to_be_bytes()).count();
+        assert!(ids[0].1.iter().all(|id| rows_of(*id) == 0));
+        assert!(!crate::ast::Stmt::is_ddl(&crate::parse_script("CREATE TEMPORARY TABLE x (id INT)").unwrap().remove(0).stmt));
     }
 }
