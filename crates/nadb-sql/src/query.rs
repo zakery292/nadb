@@ -1508,9 +1508,13 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             if o == "div" {
                 return Some(INT);
             }
-            // (Bytes on the left, or on both sides, give bytes.)
+            // (Bytes on the left, or on both sides, give bytes: X'01' is what
+            // stands beside it, and a number if that is X'02'.)
             if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") {
-                return (part(a).is_some() || matches!(**a, Expr::Lit(_)) || !matches!(o.as_str(), "<<" | ">>") && part(b).is_some()).then_some(INT);
+                let (x, y) = (crate::binfn::is_hex(a), crate::binfn::is_hex(b));
+                let left = !x && (part(a).is_some() || matches!(**a, Expr::Lit(_)));
+                let whole = if matches!(o.as_str(), "<<" | ">>") { left || x } else { left || !y && part(b).is_some() || x && y };
+                return whole.then_some(INT);
             }
             if !matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "mod") {
                 return None;

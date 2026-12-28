@@ -64,7 +64,7 @@ const LIST: &[(&str, &str, &str)] = &[
     ("SET NAMES|SET CHARACTER|SET CHARSET", "another character set for the connection", "Connect with utf8mb4, and turn the text into it before it is sent."),
     ("ANSI_QUOTES|PIPES_AS_CONCAT|NO_BACKSLASH_ESCAPES|IGNORE_SPACE|HIGH_NOT_PRECEDENCE|REAL_AS_FLOAT|ANSI", "this sql_mode", "Write names in `backticks`, texts in 'quotes' and CONCAT() for ||, and leave the mode out."),
     ("EXTRACTVALUE (|UPDATEXML (", "the XML functions", "Read the XML in the application."),
-    ("AES_ENCRYPT (|AES_DECRYPT (", "this form of AES_ENCRYPT()", "Make the key in the application (PBKDF2 or HKDF) and give it as it is."),
+    ("AES_ENCRYPT (|AES_DECRYPT (", "AES_ENCRYPT() with a key derivation function", "Make the key in the application (PBKDF2 or HKDF) and give it as it is."),
     ("CAST ( .. ARRAY )", "an index over the members of an array", "Keep the members as rows of a table of their own, with an index."),
     ("COMPRESS (|ICU_VERSION (|WEIGHT_STRING (|STATEMENT_DIGEST (|STATEMENT_DIGEST_TEXT (|VALIDATE_PASSWORD_STRENGTH (|FORMAT_BYTES (|FORMAT_PICO_TIME (|PS_THREAD_ID (|PS_CURRENT_THREAD_ID (|CHARSET (|COLLATION (|COERCIBILITY (|JSON_SCHEMA_VALID (|JSON_SCHEMA_VALIDATION_REPORT (|MASTER_POS_WAIT (|SOURCE_POS_WAIT (|ASYMMETRIC_ENCRYPT (|ROLES_GRAPHML (", "this function", "Do it in the application."),
     ("DEFAULT (", "DEFAULT(column)", "Write the value, or leave the column out of the INSERT."),
@@ -128,6 +128,8 @@ pub fn of(toks: &[Token]) -> Option<Missing> {
             Some((v, s)) => v == verb && shows(&w, s),
             None => p == verb,
         },
+        // (1 := 2 is no statement of MySQL's either.)
+        None if p == ":=" => w.windows(2).any(|w| w[0].starts_with('@') && w[1] == ":="),
         None => shows(&w, p),
     };
     LIST.iter().find(|(p, ..)| p.split('|').any(by)).map(|(_, name, instead)| Missing { name, instead })
@@ -138,6 +140,10 @@ pub fn of(toks: &[Token]) -> Option<Missing> {
 pub fn unread(sql: &str, error: &str) -> Option<String> {
     if error.contains("is not supported yet") {
         return Some(error.into());
+    }
+    // (That is an error of MySQL's.)
+    if error.to_ascii_lowercase().contains("incorrect parameter count") {
+        return None;
     }
     told(sql).filter(|t| !t.starts_with("EXPLAIN is") && !t.starts_with("DESC") && !t.starts_with("SHOW is"))
 }
@@ -159,6 +165,13 @@ pub fn told(sql: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_of_mysql_stays_one() {
+        assert_eq!(unread("SELECT 1:=2", "syntax"), None);
+        assert!(unread("SELECT @a:=2 FROM t", "syntax").is_some());
+        assert_eq!(unread("SELECT AES_ENCRYPT('a')", "Incorrect parameter count in the call to native function 'AES_ENCRYPT'"), None);
+    }
 
     #[test]
     fn what_is_missing_is_told_by_its_words() {

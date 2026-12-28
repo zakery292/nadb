@@ -566,33 +566,45 @@ the review fixes (the list grew by 6 checks):
 | mysql2 | 31 / 31 (100 %) |
 | Sequelize | 22 / 23 (95.7 %) |
 
-Latest, with `ALTER TABLE`, bracketed joins and dates: mysql2 34 / 34,
+Latest, 2026-12-28, also with `--against` a MySQL 8.0.45: mysql2 37 / 37,
 Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
-With `--against` a MySQL 8.0.45, 32 / 34 of mysql2: a binary parameter given
-back by `SELECT ?` is a Buffer (MySQL: text), and the AUTO_INCREMENT counter
-does not skip a number after a refused insert (MySQL's does).
 
 `check.js` also runs the features of MySQL listed in `compat/features.js`, a
 few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 22 | 0 | 1 |
-| Joins | 9 | 0 | 0 |
-| Subqueries and sets | 12 | 0 | 0 |
-| Window functions | 3 | 0 | 0 |
-| JSON | 10 | 0 | 3 |
-| Numbers | 14 | 0 | 1 |
-| Text | 20 | 0 | 5 |
-| Dates and times | 8 | 1 | 0 |
-| Writes | 16 | 0 | 0 |
-| Transactions and locks | 6 | 0 | 1 |
-| Schema | 18 | 0 | 9 |
-| Session and information | 16 | 2 | 3 |
-| All 181, of which one could not be asked | 154 | 3 | 23 |
+| Queries | 31 | 0 | 4 |
+| Joins | 15 | 0 | 0 |
+| Subqueries and sets | 19 | 0 | 0 |
+| Window functions | 19 | 0 | 0 |
+| JSON | 33 | 0 | 4 |
+| Numbers | 60 | 0 | 1 |
+| Text | 66 | 0 | 12 |
+| Dates and times | 69 | 0 | 1 |
+| Writes | 34 | 0 | 5 |
+| Transactions and locks | 13 | 1 | 0 |
+| Schema | 46 | 4 | 26 |
+| Session and information | 78 | 5 | 46 |
+| Comparing and deciding | 42 | 0 | 0 |
+| Aggregates | 19 | 0 | 0 |
+| Information and others | 35 | 0 | 6 |
+| Types | 39 | 1 | 0 |
+| Partitions | 0 | 0 | 5 |
+| Programs in the server | 0 | 0 | 8 |
+| All 767 | 618 | 11 | 118 |
 
-The list was chosen by hand and its features weigh the same, common or rare,
-so 154 of 181 is no measure of how many applications run.
+Of the other 20, 3 are never to come (spatial, XA, being a replication source),
+16 are not asked (most of them accounts) and 1 is one this MySQL cannot do itself.
+Different: `LOCK TABLES` and `max_execution_time` hold nothing back, every
+`ENGINE` is nadb's own, `FLOAT(7,3)` does not round, a named `CHECK` is shown as it
+was written, `SHOW INDEX` has no `Cardinality`, `SHOW OPEN TABLES` is empty and
+`OPTIMIZE TABLE` words its note differently.
+
+The list has a line for every function, statement, type and clause that we know
+of in MySQL 8.0, or a reason why not (`check.js --coverage` goes through the
+topics of MySQL's own help and names those without a line). They weigh the same, common or rare, so 618 of 767 is no measure of how many applications run:
+for that ask `nadb check` about your own dump and code (`12-check.md`).
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,

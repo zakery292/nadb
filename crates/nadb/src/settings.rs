@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(set("SET GLOBAL sql_mode=''"), Err(1235));
         assert_eq!(set("SET timestamp=1767225600"), Ok(vec![Stamp(1_767_225_600_000_000)]));
         assert_eq!(set("SET timestamp='x'").is_err(), true);
-        assert_eq!(set("SET sql_select_limit=DEFAULT, timestamp=DEFAULT, unique_checks=0"), Ok(vec![Stamp(0)]));
+        assert_eq!(set("SET sql_select_limit=DEFAULT, timestamp=DEFAULT, unique_checks=0"), Ok(vec![SelectLimit(u64::MAX), Stamp(0)]));
         assert_eq!(set("SET time_zone='+2:00'"), Ok(vec![TimeZone("+02:00".into(), 120)]));
         assert_eq!(set("/*!40103 SET TIME_ZONE=@v */"), Ok(vec![TimeZone("+00:00".into(), 0)]));
         assert_eq!(set("SET time_zone='Europe/Paris'"), Ok(vec![TimeZone("Europe/Paris".into(), NAMED)]));
