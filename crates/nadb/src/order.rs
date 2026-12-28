@@ -125,6 +125,31 @@ mod tests {
     }
 
     #[test]
+    fn data_of_a_later_format_is_told_apart_from_damage() {
+        let d = dir("later");
+        claim(&d).unwrap();
+        let file = d.join("store/MANIFEST");
+        let ours = fs::read(&file).unwrap();
+        for (first, says) in [("NADBMAN4", "is in format 4, newer than this nadb can read"), ("NADBMANA", "format A, newer"), ("NADBMAN0", "corrupt"), ("XADBMAN4", "corrupt")] {
+            let mut b = ours.clone();
+            b[..8].copy_from_slice(first.as_bytes());
+            fs::write(&file, &b).unwrap();
+            let before = all(&d);
+            let e = claim(&d).unwrap_err();
+            assert!(e.contains(says), "{}: {}", first, e);
+            let e = Store::open(&d.join("store"), options()).map(drop).unwrap_err().to_string();
+            assert!(e.contains(says), "{}: {}", first, e);
+            assert_eq!(all(&d), before);
+        }
+        // Damage behind our own mark stays damage.
+        let mut b = ours;
+        *b.last_mut().unwrap() ^= 1;
+        fs::write(&file, &b).unwrap();
+        assert!(claim(&d).unwrap_err().contains("MANIFEST is corrupt"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn data_of_another_order_is_refused_and_not_touched() {
         let mut old = b"NADBMAN2".to_vec();
         old.extend_from_slice(&[0; 40]);

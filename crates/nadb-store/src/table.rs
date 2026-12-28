@@ -324,6 +324,9 @@ pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
         if u64::from_le_bytes(m) == OLD_MAGIC {
             return Err(corrupt("table is in store format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
         }
+        if m[..7] == MAGIC.to_le_bytes()[..7] && u64::from_le_bytes(m) != MAGIC {
+            return Err(crate::unknown_format("table", Some(u64::from_le_bytes(m)), MAGIC));
+        }
     }
     if size < FOOTER {
         return Err(corrupt("table shorter than its footer"));

@@ -58,6 +58,19 @@ pub struct Options {
 /// What stands for the order of data from before it had a number.
 pub const NO_ORDER: u32 = 0;
 
+/// The error of a file whose first or last word is `got`, where this nadb
+/// writes `ours`: a word that differs in its last letter only is a format of
+/// a later nadb (the earlier ones are told apart before), else it is damage.
+pub(crate) fn unknown_format(what: &str, got: Option<u64>, ours: u64) -> io::Error {
+    let (ours, n) = (ours.to_le_bytes(), got.map(u64::to_le_bytes));
+    io::Error::new(io::ErrorKind::InvalidData, match n {
+        Some(g) if g[..7] == ours[..7] && g[7] > ours[7] && g[7].is_ascii_alphanumeric() => {
+            format!("{} is in format {}, newer than this nadb can read (it knows up to {}). Nothing was changed. Start it with the version of nadb that wrote it, or a later one", what, g[7] as char, ours[7] as char)
+        }
+        _ => format!("{} is corrupt", what),
+    })
+}
+
 /// The order of the keys in the store at `dir`; None without a MANIFEST.
 /// Reads only.
 pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
@@ -70,7 +83,7 @@ pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
     match word(0) {
         Some(OLD_MANIFEST_MAGIC | UNNUMBERED_MANIFEST_MAGIC) => Ok(Some(NO_ORDER)),
         Some(MANIFEST_MAGIC) if b.len() >= 24 && word(b.len() / 8 - 1) == Some(fnv64(&b[..b.len() - 8])) => Ok(word(1).map(|o| o as u32)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt")),
+        got => Err(unknown_format("MANIFEST", got, MANIFEST_MAGIC)),
     }
 }
 
@@ -1254,6 +1267,9 @@ impl Store {
                 }
                 if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(s.opts.order)) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", s.opts.order)));
+                }
+                if w.first() != Some(&MANIFEST_MAGIC) {
+                    return Err(unknown_format("MANIFEST", w.first().copied(), MANIFEST_MAGIC));
                 }
                 // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
                 if b.len() % 8 != 0 || w.len() < 7 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {

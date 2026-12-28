@@ -170,6 +170,9 @@ index would miss rows without an error, so nadb refuses, and changes nothing:
 - to **restore a backup** of another format: it holds keys as they were.
   Nothing is written then.
 
+A directory whose *file format* is newer than the binary (after going back to an
+older nadb) is refused too, and says so; damage says "is corrupt".
+
 The way over is SQL, through the nadb that wrote the data:
 
 1. Start the old nadb on its directories. (A refused start changed nothing.)
