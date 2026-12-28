@@ -201,32 +201,114 @@ part is stored and shown but not matched against the client address yet
 
 ## Grants
 
-`GRANT priv, ... ON {*.* | db.* | db.tbl | tbl} TO acct, ... [WITH GRANT
-OPTION]`, `REVOKE priv, ... ON level FROM acct`, `REVOKE ALL PRIVILEGES,
-GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct]`. Privileges checked:
-SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES,
-CREATE USER, GRANT OPTION; `ALL [PRIVILEGES]` is all but GRANT OPTION.
-Rows of `nadb_system.grants` (db and tbl `*` = every).
+`GRANT priv [(col, ...)], ... ON {*.* | db.* | db.tbl | tbl} TO acct, ...
+[WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
+`REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
+role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
+ALTER, INDEX, REFERENCES, CREATE USER, GRANT OPTION; `ALL [PRIVILEGES]` is all
+but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
+columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
+`column_grants`.
 
-Each statement is checked on the protocol thread before it is sent, from
-its parse: SELECT on every table read (joins too), INSERT (+DELETE for
-REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT when
-there is a WHERE), CREATE / DROP / ALTER for DDL; CREATE USER for account
-statements other than changing your own password; GRANT OPTION and the
-privileges themselves to grant or revoke them. Refusals are MySQL's 1142,
-1044 and 1227. A foreign key (CREATE TABLE or ALTER ... ADD) needs REFERENCES on
-every parent table: a refused child row says whether a parent row exists,
-and the key blocks deletes there. `ALL` below `*.*` leaves out CREATE USER,
-as MySQL. `nadb_system` (accounts, grants) is reachable only through `*.*`
-grants. A connection reads its grants at most once a second, so a REVOKE
-takes effect within a second for ordinary statements; account and grant
-statements always read grants afresh.
+Each statement is checked on the Peacekeeper (`crates/nadb-sql/src/access.rs`;
+how a change of grants reaches it: doc 06 section 5): SELECT on every table
+read (joins, subqueries at any depth and CTEs too), INSERT (+DELETE for
+REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT on the
+columns they read), UPDATE or DELETE for `FOR UPDATE` and `FOR SHARE`, CREATE /
+DROP / ALTER / INDEX for DDL; CREATE USER for account statements other than
+changing your own password; GRANT OPTION and the privileges themselves to
+grant or revoke them. A view needs SELECT on itself, and its definer (or, with
+`SQL SECURITY INVOKER`, the asker) all that it reads, also when a statement
+uses only some of its columns (MySQL asks for those only): else 1356. A write
+through a view takes the asker's right on the view, or on the columns of it that
+are written, and the same right of that other account on the table's columns
+under them (DELETE: on the table), through each view in between. Refusals are
+MySQL's 1142, 1143 (a column), 1044 and 1227. A foreign key (CREATE TABLE or
+ALTER ... ADD) needs REFERENCES on every parent table or on the columns it
+names: a refused child row says whether a parent row exists, and the key
+blocks deletes there. `ALL` below `*.*` leaves out CREATE USER, as MySQL.
+`CREATE TABLE ... LIKE` needs SELECT on the whole source (MySQL takes one
+column's, and shows the names of the others by it).
+
+With grants on columns, a NATURAL or USING join needs SELECT on the columns it
+compares; MySQL does not ask. A column nadb hides (the row id of a table
+without a primary key, a key on an expression) is never asked for: with every
+other column granted, `SELECT *` and `INSERT` without a list work. MySQL refuses
+both on a table with a key on an expression.
+
+A REVOKE counts from the next statement on, on every node. A transaction that
+wrote with a right that was taken away since fails at COMMIT (1213).
+
+**What is shown**: `SHOW DATABASES`, `SHOW TABLES`, `SHOW TABLE STATUS`, `SHOW
+COLUMNS` and `information_schema` list only what the account has a right on;
+of a table with column grants, only those columns. `SHOW CREATE TABLE` needs a
+right on the whole table, `USE db` and logging in with a database any right in
+it (1044). A view's text is shown to who may SELECT from it: nadb has no SHOW
+VIEW privilege. The tables of rights (`USER_`, `SCHEMA_`, `TABLE_`,
+`COLUMN_PRIVILEGES`, `ENABLED_ROLES`, `APPLICABLE_ROLES`) are there.
+
+**Roles** are MySQL 8.0's: `CREATE ROLE`, `DROP ROLE`, `GRANT role, ... TO acct,
+... [WITH ADMIN OPTION]`, `REVOKE role FROM acct`, `SET ROLE {DEFAULT | NONE |
+ALL [EXCEPT ...] | role, ...}`, `SET DEFAULT ROLE ... TO acct`, `ALTER USER acct
+DEFAULT ROLE ...`, `CURRENT_ROLE()`, and the global settings
+`activate_all_roles_on_login` and `mandatory_roles` (they need CREATE USER on
+`*.*`; `SELECT @@...` does not show them). A role granted is not active until it is
+a default role or set. A role is an account that cannot log in (3118); it can
+be given to another role, not in a circle (4027). After a REVOKE of the role
+`CURRENT_ROLE()` goes on naming it, as in MySQL, but it gives nothing.
+`COM_RESET_CONNECTION` goes back to the default roles.
+
+An account statement reads what it rests on and writes in one transaction, so
+two at the same time do not undo each other, and one that fails for a name
+does nothing for the others.
+
+**During an upgrade** from a version without this: statements of accounts that
+come in on an upgraded node while the Peacekeeper is not upgraded yet fail
+(the connection to it is closed) rather than run unchecked. Views cannot be
+read or written through a node that is not upgraded yet by accounts with limits (1105).
+
+`compat/access.js` runs a script of several accounts, or random grants and
+statements, on nadb and MySQL side by side.
 
 Bootstrap: the first account, created on the open port, gets ALL
 PRIVILEGES ON *.* WITH GRANT OPTION. Accounts created before grants
 existed (older builds) keep doing everything until the first GRANT or
 REVOKE, which writes that out for each of them, so nobody is locked out by
-the change. DROP USER removes the account's grants.
+the change. DROP USER removes the account's grants and roles, and its name
+from row policies (doc 06 section 3.2).
+
+## Row security and tokens
+
+The statements and rules are in doc 06 section 3. On this port:
+
+- The hint `/*+ NADB_TOKEN('...') */` stands before a statement or right after
+  its first word, alone in its comment; one that is malformed, given twice or
+  elsewhere is 1064, not a comment that is passed over. In a text of several
+  statements it counts for its own only. `COM_STMT_PREPARE` keeps it with the
+  text, so prepare without it and use the transaction's token, or send it as a
+  plain query. `EXECUTE` takes one; the text given to `PREPARE` may not (1295).
+- `SET LOCAL nadb.token` and `SET SESSION nadb.token` stand alone; any other
+  `SET` of something called `nadb.` is 1231. (`SET @name` sets the user's own
+  variable, which no policy reads.) A token is checked when it is set. One that
+  is refused leaves none behind, not the one before.
+- `COM_RESET_CONNECTION` and `COMMIT` / `ROLLBACK` clear as doc 06 says. A
+  driver's pool that does not reset (mysql2) keeps a session's token: use the
+  other two there.
+- `session('name')` works in any statement, and is NULL without a token.
+
+| | |
+|---|---|
+| 1227 | a token that was refused, or one that `REQUIRE NADB TOKEN` asks for |
+| 1369 | a row that a policy does not let in, or a hidden row in the way of an upsert or `REPLACE` |
+| 1142 | `ALTER`, `DROP`, `TRUNCATE`, ... of a table whose policies hold the account |
+| 1213 | at `COMMIT`: a policy, right or key it wrote under was changed |
+| 1054, 3819 | a policy names an unknown column, or something it may not contain |
+| 1412 | in a transaction that reads an earlier moment: the view or table was changed or replaced since |
+| 3628 | `DROP ROLE` / `DROP USER` of a role that a token mapping gives |
+| 1210 | a key that does not fit the algorithm |
+| 3959 | a column that a policy uses cannot be dropped or renamed |
+
+`compat/rows.js` runs all of this against a nadb.
 
 ## ALTER TABLE
 
@@ -524,11 +606,9 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
   through them), and `expr COLLATE name` is not parsed. (Fixed after reviews of
   36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
   `'alice'` too.)
-- Grants are per table and coarser than MySQL in places: no column
-  privileges, no roles, no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`...; `SHOW`
-  statements and `information_schema` are not filtered by grants (every
-  account sees every table name); `USE db` needs nothing. The internal
-  client port and the HTTP API take no login at all.
+- Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
+  stands for `CREATE VIEW`. The internal client port and the HTTP API take no
+  login at all.
 - No TLS.
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): `ALTER
   COLUMN ... SET/DROP DEFAULT`, `RENAME TO` (the table), `ADD (a, b)`,
