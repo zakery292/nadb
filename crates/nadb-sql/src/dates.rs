@@ -671,6 +671,79 @@ pub fn store_time(v: &Value, fsp: u8) -> Result<String, String> {
     }
 }
 
+/// What of a value a column cannot hold: in the way of a warning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lost {
+    /// 1265, a note: a part that is not kept (the time in a DATE).
+    Part,
+    /// 1265: there is more than the value, or no value at all.
+    Text,
+    /// 1264.
+    Range,
+}
+
+/// What INSERT IGNORE puts into a DATE (`fsp` None) or DATETIME column for a
+/// value that `store_date` refuses.
+pub(crate) fn nearest_date(v: &Value, fsp: Option<u8>) -> (String, Lost) {
+    let s = v.to_text().unwrap_or_default();
+    let written = matches!(v, Value::Text(_));
+    let Some((x, _)) = Dt::parse_all(&s) else {
+        let low = if written { s.trim() == "0" || no_such_day(&s) } else { s.starts_with('-') || s.trim_matches(['0', '.']).is_empty() };
+        return (zero_date(fsp), if low { Lost::Range } else { Lost::Text });
+    };
+    let kept = if fsp.is_some() { Dt { fsp: 6, ..x }.text() } else { x.date() };
+    match store_date(&kept, fsp).ok().filter(|_| x.days().is_some()) {
+        Some(d) => (d, Lost::Text),
+        // (A day no month has, or a part that is zero.)
+        None => (zero_date(fsp), if written && x.m <= 12 && x.d <= 31 { Lost::Range } else { Lost::Text }),
+    }
+}
+
+/// Is it written as a date, of a day that its month does not have?
+fn no_such_day(s: &str) -> bool {
+    if s.split_whitespace().next().is_none_or(|d| d.chars().filter(|c| c.is_ascii_punctuation()).count() < 2) {
+        return false;
+    }
+    let mut at = [0; 6];
+    let mut parts = s.trim().split(|c: char| !c.is_ascii_digit());
+    for (i, x) in at.iter_mut().enumerate() {
+        match parts.next() {
+            Some(p) if !p.is_empty() && p.len() <= if i == 0 { 4 } else { 2 } => *x = p.parse().unwrap_or(99),
+            None if i > 2 => {}
+            _ => return false,
+        }
+    }
+    at[1] <= 12 && at[2] <= 31 && at[3] < 24 && at[4] < 60 && at[5] < 60
+}
+
+/// Has a value for a DATE column a time, which it loses?
+pub(crate) fn has_time(v: &Value) -> bool {
+    matches!(v, Value::Text(s) if s.len() > 10) && Dt::parse(v).is_some_and(|x| x.t != 0)
+}
+
+/// The same for TIME; also what it loses of a value it takes.
+pub(crate) fn nearest_time(v: &Value, fsp: u8) -> (String, Option<Lost>) {
+    let text = |us: i64| time_text(us, fsp as usize);
+    let s = v.to_text().unwrap_or_default();
+    if s.is_empty() {
+        return (text(0), None);
+    }
+    let unsigned = s.trim().trim_start_matches('-');
+    if let Some((t, _, all)) = time_all(v) {
+        let us = round_us(t, fsp);
+        if us.abs() > MAX_TIME {
+            return (text(us.clamp(-MAX_TIME, MAX_TIME)), Some(Lost::Range));
+        }
+        let dated = unsigned.contains('-');
+        return (text(us), if !all { Some(Lost::Text) } else if dated { Some(Lost::Part) } else { None });
+    }
+    if let Some(n) = v.as_i128().filter(|n| n.abs() > 8_385_959) {
+        return (text(if n < 0 { -MAX_TIME } else { MAX_TIME }), Some(Lost::Range));
+    }
+    let a_time = unsigned.starts_with(|c: char| c.is_ascii_digit()) && !unsigned.contains('-');
+    (text(0), Some(if a_time { Lost::Range } else { Lost::Text }))
+}
+
 /// CAST(v AS DATE / DATETIME(n) / TIME(n)): as stored, but what is no date
 /// answers NULL and text after it is dropped.
 pub fn cast_date(v: &Value, fsp: Option<u8>) -> Value {

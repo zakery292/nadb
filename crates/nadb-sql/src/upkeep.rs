@@ -126,7 +126,8 @@ mod tests {
         let t = d.cat().get(&crate::exec::qualify(&d.s, "t")).unwrap().clone();
         let check = |d: &Db| super::check(&t, d, &Default::default()).unwrap();
         assert!(check(&d).is_empty());
-        let entry = crate::catalog::Reader::scan(&d, &crate::catalog::prefix(t.id, t.indexes[0].id), &crate::catalog::prefix(t.id, t.indexes[0].id + 1), 1).remove(0);
+        let kv = t.indexes.iter().find(|i| i.name == "kv").unwrap().id;
+        let entry = crate::catalog::Reader::scan(&d, &crate::catalog::prefix(t.id, kv), &crate::catalog::prefix(t.id, kv + 1), 1).remove(0);
         d.apply(&crate::exec::Batch { changes: [(entry.0.clone(), None)].into() });
         assert_eq!(check(&d), ["index 'kv' lacks the entries of 1 rows"]);
         let mut stray = entry.0.clone();

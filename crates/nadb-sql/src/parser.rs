@@ -54,6 +54,8 @@ pub struct Parser<'a> {
     rows: isize,
     /// The last union member read is a VALUES statement.
     values: bool,
+    /// Names of three parts are read here.
+    three: bool,
     /// Subqueries whose rows were given places so far (rows.rs).
     places: u64,
     /// The WITH names in scope, innermost last.
@@ -148,7 +150,7 @@ fn fitting(n: &str) -> Option<String> {
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
-        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false })
+        Ok(Parser { src, toks, p: 0, windows: false, depth: 0, height: 0, swapped: false, joined: Joined::Table(String::new()), rows: 0, places: 0, values: false, three: false, ctes: Vec::new(), begin: 0, calc: false, said_id: false })
     }
 
     /// One level further in (an error ends the statement, so only success
@@ -1073,7 +1075,7 @@ impl<'a> Parser<'a> {
     fn update(&mut self) -> R<Update> {
         self.expect_kw("UPDATE")?;
         self.eat_kw("LOW_PRIORITY");
-        self.eat_kw("IGNORE");
+        let ignore = self.eat_kw("IGNORE");
         let (table, joins) = self.write_tables()?;
         self.expect_kw("SET")?;
         let mut sets = Vec::new();
@@ -1100,7 +1102,7 @@ impl<'a> Parser<'a> {
         if !joins.is_empty() && (limit.is_some() || !order_by.is_empty()) {
             return self.err(format!("Incorrect usage of UPDATE and {}", if order_by.is_empty() { "LIMIT" } else { "ORDER BY" }));
         }
-        Ok(Update { table, joins, sets, filter, order_by, limit })
+        Ok(Update { table, joins, sets, filter, order_by, limit, ignore })
     }
 
     /// `a, db.b, c.*`: the tables a DELETE takes rows from.
@@ -1124,7 +1126,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("DELETE")?;
         self.eat_kw("LOW_PRIORITY");
         self.eat_kw("QUICK");
-        self.eat_kw("IGNORE");
+        let ignore = self.eat_kw("IGNORE");
         let mut targets = Vec::new();
         if self.eat_kw("FROM") {
             // DELETE FROM a, b USING a JOIN b ...
@@ -1140,7 +1142,7 @@ impl<'a> Parser<'a> {
         if !targets.is_empty() {
             let (table, joins) = self.write_tables()?;
             let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
-            return Ok(Delete { table, targets, joins, filter, order_by: Vec::new(), limit: None });
+            return Ok(Delete { table, targets, joins, filter, order_by: Vec::new(), limit: None, ignore });
         }
         let table = self.table_ref(true)?;
         let filter = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
@@ -1149,7 +1151,7 @@ impl<'a> Parser<'a> {
         if off > 0 {
             return self.err("DELETE takes LIMIT n without an offset");
         }
-        Ok(Delete { table, targets, joins: Vec::new(), filter, order_by, limit })
+        Ok(Delete { table, targets, joins: Vec::new(), filter, order_by, limit, ignore })
     }
 
     fn show(&mut self) -> R<Show> {
@@ -2424,21 +2426,32 @@ impl<'a> Parser<'a> {
             let cols = if matches!(self.peek(), Tok::Sym("(")) { Some(self.name_list()?) } else { None };
             alias = Some((name, cols));
         }
-        let mut on_duplicate = Vec::new();
+        let (mut on_duplicate, mut named) = (Vec::new(), Vec::new());
         if self.eat_kw("ON") {
             self.expect_kw("DUPLICATE")?;
             self.expect_kw("KEY")?;
             self.expect_kw("UPDATE")?;
             loop {
-                let c = self.ident()?;
+                let mut path = vec![self.ident()?];
+                while path.len() < 3 && self.eat_sym(".") {
+                    path.push(self.ident()?);
+                }
+                let c = path[path.len() - 1].clone();
+                if path.len() > 1 {
+                    named.push(path);
+                }
                 self.expect_sym("=")?;
-                on_duplicate.push((c, self.expr()?));
+                self.three = true;
+                let e = self.expr();
+                self.three = false;
+                on_duplicate.push((c, e?));
                 if !self.eat_sym(",") {
                     break;
                 }
             }
         }
-        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select, row_alias: alias })
+        let subqueries = rows.iter().flatten().chain(on_duplicate.iter().map(|(_, e)| e)).any(crate::query::has_subquery);
+        Ok(Insert { table, columns, rows, replace, ignore, on_duplicate, select, row_alias: alias, named, subqueries })
     }
 
     /// `INSERT ... SET a = 1, b = DEFAULT`: the columns and the row.
@@ -3072,6 +3085,11 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Col(Some(a), "*".into()));
             }
             let b = self.ident()?;
+            // (database.table.column: so far in ON DUPLICATE KEY UPDATE only.)
+            if self.three && self.eat_sym(".") {
+                let c = self.ident()?;
+                return Ok(Expr::Col(Some(format!("{}{}{}", a, crate::query::upsert::OF_DB, b)), c));
+            }
             return Ok(Expr::Col(Some(a), b));
         }
         Ok(Expr::Col(None, a))

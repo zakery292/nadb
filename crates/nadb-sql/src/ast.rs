@@ -325,6 +325,11 @@ pub struct Insert {
     /// inserted, in ON DUPLICATE KEY UPDATE (resolved by exec, which knows
     /// the table's columns).
     pub row_alias: Option<(String, Option<Vec<String>>)>,
+    /// The columns ON DUPLICATE KEY UPDATE assigns that were named with
+    /// their table: [database,] table, column.
+    pub named: Vec<Vec<String>>,
+    /// Its values or assignments have a subquery.
+    pub subqueries: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -611,6 +616,7 @@ pub struct Update {
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
+    pub ignore: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -623,6 +629,7 @@ pub struct Delete {
     pub filter: Option<Expr>,
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<u64>,
+    pub ignore: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -290,7 +290,7 @@ impl Work {
                 Elem::Primary => w.primary = ct.indexes.iter().find(|i| i.kind == IndexKind::Primary).cloned(),
                 Elem::Index(i) => {
                     let ix = ct.indexes[*i].clone();
-                    let name = old.indexes.get(k).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
+                    let name = old.indexes.iter().find(|d| usize::from(d.id) == k + 1).map(|d| d.name.clone()).unwrap_or_else(|| key_name(&ix, &w.indexes));
                     k += 1;
                     if src.contains(FK_MADE) {
                         w.made.push(name.clone());
@@ -766,7 +766,7 @@ impl Work {
 
 /// A NOT NULL column added to rows that have no value for it: MySQL's
 /// implicit default for the type.
-fn implicit_default(k: &Kind) -> Option<Value> {
+pub(crate) fn implicit_default(k: &Kind) -> Option<Value> {
     Some(match k {
         Kind::Int { .. } | Kind::Bit { .. } | Kind::Year => Value::Int(0),
         Kind::Dec { .. } => Value::Dec(0, 0),
@@ -942,7 +942,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for (row, (_, bytes)) in rows.into_iter().enumerate() {
         let vals = convert(&old, &new, &from, bytes, row, ctx)?;
-        put_row(&new, &w.short, &vals, &mut batch, &mut seen, None)?;
+        put_row(&new, &vals, &mut batch, &mut seen, None)?;
         written.push(vals);
     }
     // Rows must satisfy the foreign keys of the new definition (checked once
@@ -1033,18 +1033,18 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
 /// Write a converted row and its index entries, refusing a key already
 /// taken: in this entry (`seen`), or, for a copy in chunks, by an earlier
 /// chunk (`store`).
-fn put_row(new: &TableDef, short: &str, vals: &[Value], batch: &mut Batch, seen: &mut HashSet<Vec<u8>>, store: Option<&dyn Reader>) -> Result<(), String> {
+fn put_row(new: &TableDef, vals: &[Value], batch: &mut Batch, seen: &mut HashSet<Vec<u8>>, store: Option<&dyn Reader>) -> Result<(), String> {
     let taken = |k: &Vec<u8>, seen: &mut HashSet<Vec<u8>>| !seen.insert(k.clone()) || store.is_some_and(|rd| rd.get(k).is_some());
     let pk = pk_bytes(new, vals);
     let rk = row_key(new, &pk);
     if taken(&rk, seen) {
-        return Err(format!("Duplicate entry '{}' for key 'PRIMARY'", show(&new.pk.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>())));
+        return Err(crate::exec::duplicate(new, None, vals));
     }
     batch.put(rk, row_encode(vals));
     for ix in &new.indexes {
         let (k, v, unique) = index_entry(new, ix, vals, &pk);
         if unique && taken(&k, seen) {
-            return Err(format!("Duplicate entry '{}' for key '{}.{}'", show(&ix.parts.iter().map(|p| vals[p.col].clone()).collect::<Vec<_>>()), short, ix.name));
+            return Err(crate::exec::duplicate(new, Some(ix), vals));
         }
         batch.put(k, v);
     }
@@ -1303,7 +1303,6 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
     };
     let mut cat2 = cat.clone();
     cat2.tables.insert(c.name.clone(), new.clone());
-    let short = c.name.rsplit_once('.').map_or(c.name.as_str(), |(_, s)| s).to_string();
     // (New hidden row ids keep one salt through the copy: rows stay in
     // their order from chunk to chunk.)
     let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, row_salt: Some(c.new_id as u64), ..Ctx::default() };
@@ -1319,7 +1318,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 let mut stopped = None;
                 for (k, v) in &page {
                     let vals = convert(&old, &new, &c.from, v, c.rows as usize, &mut ctx)?;
-                    put_row(&new, &short, &vals, &mut batch, &mut seen, Some(rd))?;
+                    put_row(&new, &vals, &mut batch, &mut seen, Some(rd))?;
                     c.rows += 1;
                     bytes += v.len();
                     if bytes >= CHUNK_BYTES || began.elapsed() >= std::time::Duration::from_millis(50) {
@@ -1548,10 +1547,6 @@ fn strip_charsets(src: &str) -> String {
         i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| src.to_string()).trim_end().to_string()
-}
-
-fn show(vals: &[Value]) -> String {
-    vals.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("-")
 }
 
 /// CREATE TABLE's statement with the indexes its foreign keys need (as
