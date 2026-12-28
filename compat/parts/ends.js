@@ -17,8 +17,8 @@ module.exports = {
   },
   next(r) {
     const by = r.pick(KEYS), shown = by.map((c, i) => `${SHOW[c] || c} k${i}`);
-    const cond = () => r.pick([() => `v < ${r.below(200) - 60}`, () => `v BETWEEN ${r.below(60) - 60} AND ${r.below(140)}`, () => `v IN (${r.below(100)}, ${r.below(100)}, -5)`, () => 'v IS NULL', () => 'v IS NOT NULL',
-      () => `g = ${r.below(8)}`, () => `g IN (${r.below(14)}, ${r.below(14)}, 1)`, () => `g > ${r.below(8)}`, () => 'g IS NULL', () => `s = '${r.pick(['DEV', 'dev', 'a', 'zz'])}'`, () => "s LIKE 'd%'",
+    const cond = () => r.pick([() => `v < ${r.below(200) - 60}`, () => `v BETWEEN ${r.below(60) - 60} AND ${r.below(140)}`, () => `v IN (${r.below(100)}, ${r.below(100)}, -5)`, () => `v > ${r.below(200) - 60}`, () => `v >= ${r.below(200) - 60}`, () => `v > ${r.below(60) - 60} AND v <= ${r.below(140)}`, () => `v <=> ${r.below(140)}`, () => `v <> ${r.below(140)}`, () => `NOT v < ${r.below(140)}`, () => `${r.below(140)} <= v`, () => `v > 9999`, () => 'v IS NULL', () => 'v IS NOT NULL',
+      () => `g = ${r.below(8)}`, () => `g IN (${r.below(14)}, ${r.below(14)}, 1)`, () => `g > ${r.below(8)}`, () => `g <= ${r.below(8)}`, () => `g <> ${r.below(8)}`, () => `g BETWEEN ${r.below(4)} AND ${r.below(9)}`, () => `s > 'b'`, () => `s <= 'dev'`, () => 'g IS NULL', () => `s = '${r.pick(['DEV', 'dev', 'a', 'zz'])}'`, () => "s LIKE 'd%'",
       () => `w <> ${r.below(9)}`, () => `w = ${r.below(9)}`, () => `d >= '2026-01-0${1 + r.below(9)}'`, () => "b = 'X'", () => `h = ${r.below(5)}`, () => `id < ${r.below(700)}`])();
     const where = r.pick(['', '', () => ` WHERE ${cond()}`, () => ` WHERE ${cond()} AND ${cond()}`, () => ` WHERE (${cond()} OR ${cond()})`]);
     const w = typeof where === 'string' ? where : where();

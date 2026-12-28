@@ -268,9 +268,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     // When something else than an INSERT of many rows last came.
     let mut small_at: Option<Instant> = None;
     // How many INSERTs of many rows may be in flight beside small statements
-    // (BULK_BESIDE_SMALL), if one was held back by that, and when this last
-    // went down.
-    let (mut bulk_room, mut held_back, mut room_at) = (BULK_BESIDE_SMALL, false, Instant::now());
+    // (BULK_BESIDE_SMALL), if one was held back by that, how long the loop was
+    // idle meanwhile, and since when that is counted.
+    let (mut bulk_room, mut held_back, mut idled, mut room_at) = (BULK_BESIDE_SMALL, false, Duration::ZERO, Instant::now());
     let mut tx_dropped: HashMap<u64, String> = HashMap::new();
     // Auto-increment values handed out inside open transactions, per
     // counter key, so two transactions never take the same id.
@@ -414,11 +414,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 Err(RecvTimeoutError::Disconnected) => die("event channel closed"),
             });
             keep.asleep.store(false, Ordering::SeqCst);
-            // Idle with INSERTs held back: what confirms them is slow (a disk
-            // that is flushed for each: P279), and more fit on the way.
-            if held_back && idle.elapsed() > Duration::from_micros(50) {
-                bulk_room = (bulk_room + bulk_room / 8).min(IN_FLIGHT / 4);
-                room_at = Instant::now();
+            if held_back {
+                idled += idle.elapsed();
             }
             ev
         };
@@ -1091,9 +1088,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // What is confirmed is confirmed in order: a small write waits for
                 // every entry before it.
-                if room_at.elapsed() > Duration::from_millis(20) {
-                    bulk_room = (bulk_room - bulk_room.div_ceil(16)).max(BULK_BESIDE_SMALL);
-                    room_at = Instant::now();
+                // Idle for half of the time with INSERTs held back: what confirms
+                // them is slow (a disk that is flushed for each: P279), and
+                // more fit on the way. (Not for every pause: P287.)
+                if room_at.elapsed() > ROOM_FOR {
+                    bulk_room = if idled > room_at.elapsed() / 2 { (bulk_room * 2).min(IN_FLIGHT / 4) } else { (bulk_room - bulk_room.div_ceil(8)).max(BULK_BESIDE_SMALL) };
+                    (idled, room_at) = (Duration::ZERO, Instant::now());
                 }
                 held_back = small_ones && sql_inflight.len() >= bulk_room && at.is_some_and(|i| is_bulk(&sql_queue[i].2));
                 if held_back {
@@ -3102,6 +3102,8 @@ const SMALL_ONES: Duration = Duration::from_millis(100);
 /// statements come: a small write waited 170 ms for 125 of them. (More where
 /// the loop would be idle.)
 const BULK_BESIDE_SMALL: usize = 8;
+/// So often that number is looked at again.
+const ROOM_FOR: Duration = Duration::from_millis(20);
 
 /// An INSERT of many rows: it takes the time of dozens of small statements.
 fn is_bulk(st: &Stmt) -> bool {

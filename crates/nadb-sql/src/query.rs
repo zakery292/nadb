@@ -2621,7 +2621,7 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 }
                 continue;
             }
-            if p.desc || p.prefix.is_some() {
+            if p.prefix.is_some() {
                 break;
             }
             // Range: the tightest bounds given.
@@ -2649,12 +2649,19 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                         Some((v, incl)) => {
                             let v = exact(v, kind)?;
                             let mut k = Vec::new();
-                            key_encode(&mut k, &v, kind, None, false);
+                            key_encode(&mut k, &v, kind, None, p.desc);
                             Some(Some((k, *incl)))
                         }
                     }
                 };
-                if let (Some(l), Some(h)) = (enc(&lo), enc(&hi)) {
+                if let (true, Some(l), Some(h)) = (p.desc, enc(&lo), enc(&hi)) {
+                    // Every byte is the complement: the greatest comes first,
+                    // from 0xFE on, and NULLs (0xFF) last.
+                    range = Some((
+                        Some(h.map_or(vec![0xFE], |(k, incl)| if incl { k } else { prefix_end(&k) })),
+                        Some(l.map_or(vec![0xFF], |(k, incl)| if incl { prefix_end(&k) } else { k })),
+                    ));
+                } else if let (Some(l), Some(h)) = (enc(&lo), enc(&hi)) {
                     range = Some((
                         // No lower bound: skip NULLs (they compare false), which encode as 0.
                         Some(match l {
@@ -3383,9 +3390,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         one.indexes.clear();
         let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
         let plan = plan_from(&one, &only)?;
-        let cut = prefix(t.id, 0).len();
-        let lo = plan.ranges.iter().map(|r| &r.0).min()?.get(cut..)?.to_vec();
-        let hi = plan.ranges.iter().map(|r| &r.1).max()?.get(cut..)?.to_vec();
+        let of = prefix(t.id, 0);
+        let lo = plan.ranges.iter().map(|r| &r.0).min()?.strip_prefix(&of[..])?.to_vec();
+        // (None: open, up to the end of the group.)
+        let hi = plan.ranges.iter().map(|r| &r.1).max()?.strip_prefix(&of[..]).map(<[u8]>::to_vec);
         Some((lo, hi))
     });
     let (mut walked, mut refused) = (0, 0);
@@ -3473,7 +3481,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
             let nonnull = join(&[1 ^ mask]);
             let (mut a, mut b) = (nonnull.clone(), prefix_end(&nonnull));
             if let Some((l, h)) = &within {
-                (a, b) = (a.max(join(l)), b.min(join(h)));
+                a = a.max(join(l));
+                if let Some(h) = h {
+                    b = b.min(join(h));
+                }
             }
             let (a, b) = (a.max(from.clone()), b.min(to.clone()));
             // (Of texts that are equal the first is shown.)
@@ -3491,7 +3502,8 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
                     feed(row)?;
                 }
             }
-            if !found {
+            let nulls = within.as_ref().is_none_or(|(l, h)| l[..] <= [mask][..] && h.as_ref().is_none_or(|h| h[..] > [mask][..]));
+            if !found && nulls {
                 // All NULL: this group must still appear exactly once.
                 let null = join(&[mask]);
                 if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, &had, &mut refused, kept)? {
@@ -5759,8 +5771,8 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         if sources.is_empty() {
             groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
-            // (SKIP LOCKED reads the rows themselves.)
-            let endpoints = if !subquery && !sel.lock.is_some_and(|l| l.skip) {
+            // (FOR UPDATE locks the rows of the groups, so it reads them: P288.)
+            let endpoints = if !subquery && sel.lock.is_none() {
                 let shown: Vec<&Expr> = lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).collect();
                 // (The last group may not be whole: one more than asked for.)
                 let whole = having.is_none() && !rollup && sel.order_by.is_empty() && !aggs.iter().any(|a| matches!(a, Expr::Func(_, x) if matches!(x.first(), Some(Expr::Keyword(..)))));
@@ -8192,6 +8204,19 @@ mod tests {
     }
 
     #[test]
+    fn ranges_of_a_descending_key() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, v INT, n DECIMAL(6,2), KEY v(v DESC), KEY gn(g, n DESC))").unwrap();
+        let rows = (0..500).map(|i| format!("({},{},{},{})", i, i % 5, if i % 50 == 0 { "NULL".into() } else { (i - 250).to_string() }, if i % 40 == 0 { "NULL".into() } else { format!("{}.5", i - 250) })).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+        for c in ["v > 240", "v >= 240", "v < -240", "v <= -240", "v > 10 AND v <= 20", "v BETWEEN -3 AND 3", "g = 2 AND n > 230", "g = 2 AND n <= -230.5", "g = 3 AND n >= 0 AND n < 20", "v > 900", "v < 5 AND v > 7"] {
+            let sql = format!("SELECT id, v, n FROM x WHERE {} ORDER BY id", c);
+            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" ORDER", " AND RAND() < 2 ORDER").replace("WHERE ", "WHERE id + 0 >= 0 AND ").replace("v ", "v + 0 ").replace("n ", "n + 0 ").replace("SELECT id, v + 0", "SELECT id, v")), "{}", c);
+            assert!(reads(&db, &sql) < 60, "{}: {}", c, reads(&db, &sql));
+        }
+    }
+
+    #[test]
     fn groups_are_walked_with_conditions_texts_and_distinct() {
         let db = Mem::default();
         run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, s VARCHAR(20), v INT, w INT, KEY gv(g,v), KEY sv(s,v DESC), KEY gs(g,s,v))").unwrap();
@@ -8206,6 +8231,10 @@ mod tests {
             ("SELECT g, MAX(v) FROM x GROUP BY g", 40),
             ("SELECT MAX(v) m FROM x GROUP BY g HAVING m > 5 ORDER BY m DESC", 40),
             ("SELECT g + 1, MIN(v), MAX(v) FROM x WHERE v < 500 GROUP BY g", 80),
+            ("SELECT g, MIN(v), MAX(v) FROM x WHERE v >= 500 GROUP BY g", 80),
+            ("SELECT s, MIN(v), MAX(v) FROM x WHERE v > 500 GROUP BY s", 80),
+            ("SELECT s, MIN(v), MAX(v) FROM x WHERE v < 500 GROUP BY s", 80),
+            ("SELECT g, MAX(v) FROM x WHERE v > 5000 GROUP BY g", 80),
             ("SELECT g, MAX(v) FROM x WHERE v BETWEEN 100 AND 300 AND g IN (1, 3, 99) GROUP BY g", 40),
             ("SELECT g, MAX(v) FROM x WHERE g > 3 AND w <> 2 GROUP BY g", 200),
             ("SELECT g, MIN(v) FROM x WHERE v IS NULL GROUP BY g", 9999),
