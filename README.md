@@ -30,7 +30,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   this. In every setup, keep backups.
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
-  old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
+  old state. That includes `SELECT ... FOR UPDATE`. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
   test of ours, and 19 in two Jepsen runs that freeze the Peacekeeper. A fix is being built
   (roadmap R9).
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
