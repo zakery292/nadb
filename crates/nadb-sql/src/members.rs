@@ -292,6 +292,8 @@ pub struct Linked {
 }
 
 enum Way {
+    /// EXISTS of an aggregate: true.
+    Always,
     /// To be tried at this many calls.
     At(u32),
     Never,
@@ -323,6 +325,9 @@ impl Linked {
             if matches!(self.way, Way::At(_)) {
                 self.way = Way::At(self.calls * 2);
             }
+        }
+        if matches!(self.way, Way::Always) {
+            return Some(Answer::new(0, vec![Vec::new()]));
         }
         let Way::Held(all, cols, outer, none) = &self.way else { return None };
         let x = outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
@@ -371,8 +376,13 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         });
         ok
     };
+    // Without GROUP BY and HAVING they are one row, whatever there is to read:
+    // EXISTS of it is true (P265: each row outside read the whole table).
+    if sums && exists && of.group_by.is_empty() && of.having.is_none() && of.limit.is_none_or(|l| l > 0) && of.offset == 0 && of.union.is_empty() {
+        return Some(Way::Always);
+    }
     if sums && (exists || !of.items.iter().all(|i| matches!(i, SelItem::Expr(e, _) if grouped(e)))) {
-        return None; // (EXISTS of them is true without any row.)
+        return None;
     }
     let mut items = if exists { Vec::new() } else { of.items.clone() };
     if !sums && !items.iter().all(|i| match i {

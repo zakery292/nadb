@@ -1057,7 +1057,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
+                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session),
                             _ => unreachable!(),
                         }))
                         .unwrap_or_else(|p| Err(panic_detail(p)));
@@ -1473,6 +1473,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     r.out.affected += o.affected;
                                     r.out.matched += o.matched.max(o.affected);
                                     r.out.said_id = o.said_id;
+                                    r.out.refused += o.refused;
                                     r.out.warned.append(o.warned);
                                     if o.insert_id > 0 {
                                         r.out.insert_id = o.insert_id;
@@ -2596,6 +2597,7 @@ fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: Nod
                             Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                             Some(("temp", v)) => who.temp = v.parse().ok(),
                             Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
+                            Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
                             Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
                             Some(("wc", v)) => {
                                 let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -2642,8 +2644,9 @@ fn client(mut stream: Stream, ev: SyncSender<Ev>, shared: SharedCatalog, me: Nod
                     }
                 }
                 let prep = match &stmt {
-                    // (Not into a temporary table: the shared catalog has none.)
-                    Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
+                    // (Not into a temporary table: the shared catalog has none.
+                    // Nor at a time that SET timestamp says.)
+                    Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &shared, &tx.session(&db)),
                     _ => None,
                 };
                 // (To copy a large table takes as long as it takes.)
@@ -2960,11 +2963,14 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
     let cols: Vec<String> = rs
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             format!(
-                "{{\"name\":\"{}\",\"table\":\"{}\",\"type\":{}}}",
+                "{{\"name\":\"{}\",\"table\":\"{}\",{}\"type\":{}}}",
                 esc(&c.name),
                 esc(&c.table),
+                // MySQL's flags (P250): both protocols' column definitions.
+                rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
                 match (&c.kind, c.sort) {
                     // (PI() is shown with 6 digits.)
                     (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"double({})\"", d),
@@ -3065,7 +3071,7 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
 fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
-        Stmt::Insert(i) => i.select.is_some(),
+        Stmt::Insert(i) => i.select.is_some() || i.subqueries,
         Stmt::CreateTable(c) => c.select.is_some(),
         Stmt::AlterStep => true,
         _ => false,

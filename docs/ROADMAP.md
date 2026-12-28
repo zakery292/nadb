@@ -106,16 +106,17 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |
 | ⬜ M5.6 | Decimals of 39 to 65 digits, named time zones |
 | ✅ M5.7 | ✅ A subquery without outer columns runs once and is looked up (`IN`, `ANY`/`ALL`, rows), one correlated by equality reads its table once when many rows ask, aggregates too (100,000 rows: 0.4 to 0.7 s); ✅ a statement whose client is gone, or past 120 s, stops. ✅ `SKIP LOCKED`, `KILL [QUERY]` on the node asked (not of a running `ALTER`), `SHOW WARNINGS` / `ERRORS` and their count in the packets, `group_concat_max_len`; ✅ isolation levels that have their effect |
-| ⬜ | `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` with columns of the SELECT, and subqueries there; `UPDATE IGNORE` |
-| ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); `SHOW COLLATION`; `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
+| ✅ | `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` with columns of the SELECT, and subqueries there and in `VALUES`; `INSERT` / `UPDATE` / `DELETE IGNORE`: rows skipped and values adjusted with MySQL's warnings; 1062, 1451 and 1452 in MySQL's words, of the unique key it meets first |
+| ⬜ | `CHAR(n)` drops trailing spaces; `database.table.column` in every statement |
+| ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; ✅ `ANALYZE`, `OPTIMIZE`, `CHECK` and `REPAIR TABLE` (no histograms); `SHOW COLLATION`; ✅ `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
 | ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
 
 **M6. Can my database move?**
 
 | Id | What |
 |---|---|
-| ✅ M6.1 | `nadb check` (doc 12): runs a dump, migrations and a query log on a nadb of its own and says of each statement whether it runs, runs with less effect, must change (file, line, reason, what to do instead) or is not known. "Not known" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine. To do: SQL in an application's source, a page in the console |
-| ⬜ M6.2 | The same queries on a MySQL beside it: the answers compared, with locks, retries and time zones |
+| ✅ M6.1 | `nadb check` (doc 12): runs a dump, migrations and a query log on a nadb of its own and says of each statement whether it runs, runs with less effect, must change (file, line, reason, what to do instead) or is not known. "Not known" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine. `--page`: drop the files on a page on this machine and see what must change; `--html`: the report as one file to pass on; `--source`: SQL written as text in an application's source (what an ORM makes is only in a query log) |
+| ✅ M6.2 | `nadb check --beside` (doc 12): the same on an empty MySQL; rows, order, types, error numbers and rows changed compared for each statement, and every table whole. Two connections at the same moment (locks, retries) are not tried |
 | ⬜ M6.3 | Sequelize's own MySQL tests against nadb, then those of Prisma, Django, Laravel, Hibernate |
 
 **Sequelize and other ORMs** use their normal MySQL dialect: nothing to

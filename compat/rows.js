@@ -104,7 +104,7 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   is('bulk insert, own', (await c.query(`${hint(ann)}INSERT INTO t VALUES ${Array.from({ length: 600 }, (_, i) => `(${100 + i},'ann',1,'')`)}`))[0].affectedRows, 600);
   is('bulk replace of another', await err(c.query(`${hint(ann)}REPLACE INTO t VALUES ${Array.from({ length: 600 }, (_, i) => `(${i === 0 ? 2 : 100 + i},'ann',1,'')`)}`)), 1369);
   is('delete', (await c.query(`${hint(ann)}DELETE FROM t WHERE id >= 0 AND id <> 1 AND id <> 3`))[0].affectedRows, 600);
-  is('duplicate', await text(c.query(`${hint(ann)}INSERT INTO t VALUES (2,'ann',1,'mine')`)), "Duplicate entry '2' for the primary key");
+  is('duplicate', await text(c.query(`${hint(ann)}INSERT INTO t VALUES (2,'ann',1,'mine')`)), "Duplicate entry '2' for key 't.PRIMARY'");
   is('upsert of another', await err(c.query(`${hint(ann)}INSERT INTO t VALUES (2,'ann',1,'') ON DUPLICATE KEY UPDATE s = 'mine'`)), 1369);
   is('for update', await col(c, `${hint(token({ sub: 'ann', role: 'w_rs_admin' }))}SELECT id FROM t ORDER BY id FOR UPDATE`), [1, 3]);
   for (const q of ['ALTER TABLE t ADD z INT', 'TRUNCATE t', 'DROP TABLE t', 'CREATE INDEX i ON t (s)', `DROP DATABASE ${DB}`]) is(q, await err(p.query(q)), 1142);

@@ -402,7 +402,8 @@ impl<'c> Check<'c> {
         if n.starts_with('@') {
             return Ok(());
         }
-        let q = q.filter(|q| !q.starts_with(USING_LEFT));
+        // (Of a name of three parts, the table's: that may ask one too many.)
+        let q = q.filter(|q| !q.starts_with(USING_LEFT)).map(|q| q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q));
         let mut lacks = None;
         for scope in scopes.iter().rev() {
             let (mut found, mut maybe) = (false, false);

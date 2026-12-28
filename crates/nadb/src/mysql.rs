@@ -67,7 +67,7 @@ impl J {
             _ => None,
         }
     }
-    fn u64(&self) -> u64 {
+    pub(crate) fn u64(&self) -> u64 {
         self.str().and_then(|s| s.parse().ok()).unwrap_or(0)
     }
 }
@@ -872,6 +872,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     for (text, code, state) in [
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
+        ("you can't specify target table '", 1093, "HY000"),
         ("invalid data type for json data in argument", 3146, "22032"),
         ("in this situation, path expressions may not", 3149, "42000"),
         ("the path expression '$' is not allowed", 3153, "42000"),
@@ -995,7 +996,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d == "division by 0" => (1365, "22012"),
         _ if d == "invalid argument for logarithm" => (3020, "2201E"),
         _ if d.starts_with("unknown or incorrect time zone") => (1298, "HY000"),
-        _ if d.contains("duplicate entry") => (1062, "23000"),
+        _ if d.starts_with("duplicate entry '") => (1062, "23000"),
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
@@ -1091,8 +1092,6 @@ fn state_of(code: u16) -> &'static str {
     }
 }
 
-/// Error text as MySQL writes it where drivers parse it (Sequelize reads
-/// the value and key out of "Duplicate entry 'v' for key 'k'").
 /// What the words of a statement make MySQL warn of (if it can be read).
 fn said_by_words(sql: &str) -> Warned {
     if !crate::warnings::may_warn(sql) {
@@ -1101,13 +1100,6 @@ fn said_by_words(sql: &str) -> Warned {
     match nadb_sql::lexer::tokenize(sql) {
         Ok(t) => nadb_sql::deprecated::notes(&t),
         Err(_) => Warned::default(),
-    }
-}
-
-fn mysql_message(detail: &str) -> String {
-    match detail.strip_prefix("duplicate entry") {
-        Some(rest) => format!("Duplicate entry{}", rest),
-        None => detail.to_string(),
     }
 }
 
@@ -1811,7 +1803,7 @@ impl Conn {
                 continue;
             }
             let code = if x.code == 0 { error_code("statement", &x.text).0 } else { x.code };
-            left.add(x.level, code, mysql_message(&x.text));
+            left.add(x.level, code, x.text);
         }
         left.n = n;
         self.warned.append(left);
@@ -2975,6 +2967,7 @@ impl Conn {
                         }
                         Change::Cipher(m) => self.set.cipher = m,
                         Change::ConcatMax(n) => self.set.concat_max = if n == nadb_sql::session::CONCAT_MAX { 0 } else { n },
+                        Change::Stamp(n) => self.set.stamp = n,
                         Change::Notes(on) => self.set.no_notes = !on,
                         Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
                         Change::Adjusted(name, v) => self.warned.add(Level::Warning, 1292, format!("Truncated incorrect {} value: '{}'", name, v)),
@@ -3210,7 +3203,7 @@ impl Conn {
                 Some(c) if c > 0 => (c as u16, state_of(c as u16)),
                 _ => error_code(&kind, &detail),
             };
-            self.err(code, state, &mysql_message(&detail));
+            self.err(code, state, &detail);
             return false;
         }
         self.hear_json(&j);
@@ -3231,11 +3224,13 @@ impl Conn {
             let info = j.get("note").and_then(|n| n.str()).unwrap_or("");
             // (Other notes are nadb's own: they are not for the packet.)
             let mut info = info.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
-            // (Rows left as they are count as duplicates with CLIENT_FOUND_ROWS only.)
-            let same = j.get("matched").map_or(0, |v| v.u64()).saturating_sub(affected);
-            if let Some((head, tail)) = info.split_once("Duplicates: ").filter(|_| !self.found_rows && same > 0) {
+            // (Rows left as they are, "+n", count as duplicates with
+            // CLIENT_FOUND_ROWS only.)
+            if let Some((head, tail)) = info.split_once("Duplicates: ") {
                 let (n, rest) = tail.split_once(' ').unwrap_or((tail, ""));
-                info = format!("{}Duplicates: {} {}", head, n.parse::<u64>().unwrap_or(0).saturating_sub(same), rest);
+                if let Some((changed, same)) = n.split_once('+').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+                    info = format!("{}Duplicates: {} {}", head, changed + if self.found_rows { same } else { 0 }, rest);
+                }
             }
             self.ok(affected, packet_id, more, &info);
             return true;
@@ -3275,8 +3270,15 @@ impl Conn {
                 let sample: Vec<&J> = rows.iter().filter_map(|r| r.get(ci)).filter(|v| **v != J::Null).take(64).collect();
                 // (An assigned date or JSON is a text, as every variable.)
                 let kind = c.get("type").and_then(|t| t.str()).map(|t| if assigned.contains(&ci) && (t.starts_with("date") || t.starts_with("time") || t.starts_with("json")) { "text" } else { t });
-                let t = col_type(kind, &sample);
-                computed_long(t, c.get("table").and_then(|v| v.str()).unwrap_or(""))
+                let t = computed_long(col_type(kind, &sample), c.get("table").and_then(|v| v.str()).unwrap_or(""));
+                // The flags MySQL gives the column (keys, NOT NULL, ...: P250);
+                // without them, its type's but NUM, which MySQL never sends.
+                match c.get("flags").map(|f| f.u64()) {
+                    // (Unsigned is the type's to say, of a computed column
+                    // too: a driver reads 2^63 and up as negative without.)
+                    Some(f) => ColType { flags: f as u16 | t.flags & UNSIGNED_FLAG, ..t },
+                    None => ColType { flags: t.flags & !NUM_FLAG, ..t },
+                }
             })
             .collect();
         let mut p = Vec::new();
@@ -3491,8 +3493,7 @@ mod tests {
         assert_eq!(computed_long(col_type(Some("longtext"), &[]), "").code, 251);
         assert_eq!(computed_long(col_type(Some("longtext"), &[]), "t").code, 252);
         assert_eq!(computed_long(col_type(Some("text"), &[]), "").code, 252);
-        assert_eq!(error_code("statement", "duplicate entry 'a' for key 'ue'").0, 1062);
-        assert_eq!(mysql_message("duplicate entry 'a' for key 'ue'"), "Duplicate entry 'a' for key 'ue'");
+        assert_eq!(error_code("statement", "Duplicate entry 'a' for key 't.ue'").0, 1062);
         assert_eq!(error_code("syntax", "x").0, 1064);
         let mut out = Vec::new();
         binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));

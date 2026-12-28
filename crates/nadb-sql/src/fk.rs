@@ -33,6 +33,23 @@ struct Link {
     on_update: FkAction,
 }
 
+impl Link {
+    /// As MySQL's messages have it (applications read the names out of them).
+    fn sql(&self) -> String {
+        let name = |t: &TableDef| t.name.split_once('.').map_or(("", &*t.name), |x| x).1.to_string();
+        let cols = |t: &TableDef, l: &[usize]| l.iter().map(|&c| format!("`{}`", t.columns[c].name)).collect::<Vec<_>>().join(", ");
+        let (db, of) = (table_db(&self.child), table_db(&self.parent));
+        let parent = if db == of { format!("`{}`", name(&self.parent)) } else { format!("`{}`.`{}`", of, name(&self.parent)) };
+        let mut o = format!("`{}`.`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES {} ({})", db, name(&self.child), self.name, cols(&self.child, &self.cols), parent, cols(&self.parent, &self.ref_cols));
+        for (what, a) in [("DELETE", &self.on_delete), ("UPDATE", &self.on_update)] {
+            if !matches!(a, FkAction::NoAction) {
+                o += &format!(" ON {} {}", what, a.sql());
+            }
+        }
+        o
+    }
+}
+
 fn table_db(t: &TableDef) -> &str {
     t.name.split_once('.').map(|(d, _)| d).unwrap_or("")
 }
@@ -295,10 +312,6 @@ pub(crate) fn merged_scan(rd: &dyn Reader, batch: &Batch, start: &[u8], end: &[u
     m.into_iter().collect()
 }
 
-fn show_vals(vals: &[Value]) -> String {
-    vals.iter().map(|v| v.to_text().unwrap_or("NULL".into())).collect::<Vec<_>>().join("-")
-}
-
 /// A child row about to be written: each of its keys must find a parent.
 /// `old`: the row it replaces (UPDATE), so unchanged keys are not checked.
 pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: Option<&[Value]>, rd: &dyn Reader, batch: &Batch) -> Result<(), String> {
@@ -314,14 +327,7 @@ pub(crate) fn check_child(cat: &Catalog, t: &Arc<TableDef>, row: &[Value], old: 
             }
         }
         if rows_with(&l.parent, &l.ref_cols, &vals, &rule, rd, batch, 1)?.is_empty() {
-            return Err(format!(
-                "Cannot add or update a child row: a foreign key constraint fails ({} `{}` FOREIGN KEY ({}) REFERENCES {} ({}), value {})",
-                l.child.name, l.name,
-                l.cols.iter().map(|c| l.child.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
-                l.parent.name,
-                l.ref_cols.iter().map(|c| l.parent.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
-                show_vals(&vals)
-            ));
+            return Err(format!("Cannot add or update a child row: a foreign key constraint fails ({})", l.sql()));
         }
     }
     Ok(())
@@ -359,12 +365,7 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
             continue;
         }
         if restrict {
-            return Err(format!(
-                "Cannot delete or update a parent row: a foreign key constraint fails ({} `{}` FOREIGN KEY ({}) REFERENCES {})",
-                l.child.name, l.name,
-                l.cols.iter().map(|c| l.child.columns[*c].name.clone()).collect::<Vec<_>>().join(", "),
-                l.parent.name
-            ));
+            return Err(format!("Cannot delete or update a parent row: a foreign key constraint fails ({})", l.sql()));
         }
         for (pk, row) in children {
             match (action, &after) {

@@ -95,4 +95,6 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 - `js/health.js`: the node health cards on the Cluster screen
 - `js/imports.js`: the Imports screen
 - `js/tables.js`: the Tables screen, the count queue and the row browser
+- `check.html`, `check.css`, `js/check.js`, `js/check-report.js`: the page of `nadb check --page` and
+  its report (doc 12). They are built into the program and no part of the console
 - `js/util.js`: DOM helpers, formatting, fetch with timeout, the JSON re-indenter

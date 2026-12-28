@@ -77,7 +77,7 @@ fn who_sees_and_writes_what() {
         assert!(d.run_as(w, &ann(&d)).unwrap_err().starts_with("new row violates row policy for table 't'"), "{}", w);
     }
     // Another's row under the key.
-    assert!(d.run_as("INSERT INTO t VALUES (2, 'ann', 9)", &ann(&d)).unwrap_err().contains("duplicate entry '2'"));
+    assert!(d.run_as("INSERT INTO t VALUES (2, 'ann', 9)", &ann(&d)).unwrap_err().starts_with("Duplicate entry '2'"));
     assert_eq!(d.run_as("INSERT IGNORE INTO t VALUES (2, 'ann', 9)", &ann(&d)).unwrap().affected, 0);
     for w in ["REPLACE INTO t VALUES (2, 'ann', 9)", "REPLACE INTO t VALUES (9, 'ann', 20)", "INSERT INTO t VALUES (2, 'ann', 9) ON DUPLICATE KEY UPDATE n = 0", "INSERT INTO t VALUES (9, 'ann', 20) ON DUPLICATE KEY UPDATE n = 0"] {
         assert!(d.run_as(w, &ann(&d)).unwrap_err().contains("a row with this key is there"), "{}", w);
@@ -98,6 +98,82 @@ fn who_sees_and_writes_what() {
     assert!(ids(&d, &who(&d, "u", None, &[])).starts_with("ERR Access denied; table 't' has row security"));
     assert_eq!(ids(&d, &who(&d, "u", None, &[("user_id", "bob")])), "2");
     assert_eq!(d.ask("SELECT 1", &who(&d, "u", None, &[])), "1");
+}
+
+/// ON DUPLICATE KEY UPDATE, subqueries in an INSERT, and IGNORE.
+#[test]
+fn upserts_and_ignore() {
+    let d = db();
+    d.ok("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, owner VARCHAR(20) NOT NULL, n INT, UNIQUE KEY un (n))");
+    d.ok("CREATE TABLE src (id INT PRIMARY KEY, owner VARCHAR(20), z INT)");
+    d.ok("CREATE TABLE kid (id INT PRIMARY KEY, t_id INT, FOREIGN KEY (t_id) REFERENCES t (id))");
+    d.ok("INSERT INTO t VALUES (1, 'ann', 10), (2, 'bob', 20), (3, 'ann', 30), (4, 'ann', 40)");
+    d.ok("INSERT INTO src VALUES (1, 'ann', 100), (2, 'bob', 200), (3, 'bob', 777)");
+    d.ok("INSERT INTO kid VALUES (1, 4)");
+    d.ok("CREATE VIEW vs AS SELECT * FROM src");
+    for t in ["t", "src"] {
+        protect(&d, t, false);
+        policy(&d, t, ("own", Cmd::All, false, "", "owner = session('user_id')", ""));
+    }
+    let ann = who(&d, "u", None, &[("user_id", "ann")]);
+    let run = |q: &str| d.run_as(q, &ann);
+    let all = || d.q("SELECT id, owner, n FROM t ORDER BY id");
+    let was = all();
+
+    // Its SELECT, and what the assignments read of it and beside it, is of her rows.
+    for (q, want) in [
+        ("INSERT INTO t SELECT id, 'ann', 5 FROM src ON DUPLICATE KEY UPDATE n = src.z", "1|ann|100"),
+        ("INSERT INTO t SELECT id, 'ann', 5 FROM vs ON DUPLICATE KEY UPDATE n = vs.z + 1", "1|ann|101"),
+        ("INSERT INTO t SELECT x.id, 'ann', 5 FROM (SELECT * FROM src) x ON DUPLICATE KEY UPDATE n = x.z + 2", "1|ann|102"),
+        ("INSERT INTO t VALUES (1, 'ann', 5) ON DUPLICATE KEY UPDATE n = (SELECT SUM(z) FROM src) + 3", "1|ann|103"),
+        ("INSERT INTO t VALUES (1, 'ann', 5) AS new ON DUPLICATE KEY UPDATE n = (SELECT COUNT(*) FROM src WHERE src.id <> new.id) + 104", "1|ann|104"),
+        ("INSERT INTO t VALUES (1, 'ann', (SELECT MAX(z) FROM vs) + 5) ON DUPLICATE KEY UPDATE n = VALUES(n)", "1|ann|105"),
+    ] {
+        run(q).unwrap_or_else(|e| panic!("{}: {}", q, e));
+        assert_eq!(d.q("SELECT * FROM t WHERE id = 1"), want, "{}", q);
+        assert_eq!(all(), was.replacen("1|ann|10", want, 1), "{}", q);
+    }
+    d.ok("UPDATE t SET n = 10 WHERE id = 1");
+
+    // The row that is there, the one given, and the one it becomes.
+    for ignore in ["", "IGNORE "] {
+        for (q, want) in [
+            ("INTO t VALUES (2, 'ann', 5) ON DUPLICATE KEY UPDATE n = 6", "a row with this key is there"),
+            ("INTO t VALUES (9, 'ann', 20) ON DUPLICATE KEY UPDATE owner = 'ann'", "a row with this key is there"),
+            ("INTO t SELECT 2, 'ann', z FROM src ON DUPLICATE KEY UPDATE n = src.z", "a row with this key is there"),
+            ("INTO t VALUES (1, 'bob', 5) ON DUPLICATE KEY UPDATE n = 6", "new row violates row policy"),
+            ("INTO t VALUES (1, 'ann', 5) ON DUPLICATE KEY UPDATE owner = 'bob'", "new row violates row policy"),
+            ("INTO t VALUES (1, 'ann', 5) ON DUPLICATE KEY UPDATE owner = (SELECT 'eve')", "new row violates row policy"),
+        ] {
+            let q = format!("INSERT {}{}", ignore, q);
+            let e = run(&q).unwrap_err();
+            assert!(e.contains(want) && !e.contains("bob") && !e.contains("20"), "{}: {}", q, e);
+        }
+    }
+    for q in ["UPDATE IGNORE t SET owner = 'bob'", "UPDATE IGNORE t SET owner = 'bob', n = 20 WHERE id = 1"] {
+        assert!(run(q).unwrap_err().contains("new row violates row policy"), "{}", q);
+    }
+    assert_eq!(all(), was);
+
+    // With IGNORE, a key that a hidden row has: the value sent is all that is said.
+    let said = |q: &str| {
+        let o = run(q).unwrap_or_else(|e| panic!("{}: {}", q, e));
+        (o.affected, o.warned.list.iter().map(|w| w.text.clone()).collect::<Vec<_>>().join("; "))
+    };
+    assert_eq!(said("INSERT IGNORE INTO t VALUES (2, 'ann', 5)"), (0, "Duplicate entry '2' for key 't.PRIMARY'".into()));
+    assert_eq!(said("UPDATE IGNORE t SET n = 20 WHERE id < 4"), (0, "Duplicate entry '20' for key 't.un'; Duplicate entry '20' for key 't.un'".into()));
+    assert_eq!(said("UPDATE IGNORE t SET id = 2 WHERE id = 1"), (0, "Duplicate entry '2' for key 't.PRIMARY'".into()));
+    assert_eq!(said("INSERT IGNORE INTO t VALUES (1, 'ann', 5) ON DUPLICATE KEY UPDATE n = 20"), (0, "Duplicate entry '20' for key 't.un'".into()));
+    assert_eq!(all(), was);
+    assert_eq!(said("DELETE IGNORE FROM t").0, 2);
+    assert_eq!(all(), "2|bob|20, 4|ann|40");
+
+    // The counter counts hidden rows.
+    let made = |s: &Session| d.ask("SHOW CREATE TABLE t", s).contains("AUTO_INCREMENT=");
+    let next = |s: &Session| d.ask("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_NAME = 't'", s);
+    let boss = who(&d, "boss", None, &[]);
+    assert_eq!((made(&ann), next(&ann)), (false, "NULL".into()));
+    assert!(made(&boss) && next(&boss) != "NULL");
 }
 
 #[test]
@@ -506,7 +582,7 @@ fn query(r: &mut Dice) -> String {
         12 => format!("SELECT x.id, (SELECT {} FROM b y WHERE y.n = x.n) FROM {} x{}", r.of(&["COUNT(*)", "MAX(y.id)", "MIN(y.s)"]), t, w),
         13 => format!("WITH q AS (SELECT n, COUNT(*) c FROM {} GROUP BY n) SELECT q.n, q.c, x.id FROM q JOIN {} x ON x.n = q.n{}", r.of(&["a", "b", "v"]), t, w),
         14 => format!("SELECT x.id FROM {} x{} UNION {}SELECT y.n FROM b y WHERE {}", t, w, r.of(&["", "ALL "]), cond(r, "y", 1)),
-        15 => format!("SELECT x.id, ROW_NUMBER() OVER (PARTITION BY x.n ORDER BY x.id), COUNT(*) OVER (PARTITION BY x.owner) FROM {} x{}", t, w),
+        15 => format!("SELECT x.id, ROW_NUMBER() OVER (PARTITION BY x.n ORDER BY x.id, x.owner), COUNT(*) OVER (PARTITION BY x.owner) FROM {} x{}", t, w),
         // LATERAL: its rows are held for the outer values it has seen.
         16 | 17 => format!("SELECT x.id, q.id, q.n FROM {} x {} JOIN LATERAL (SELECT y.id, y.n FROM {} y WHERE y.{} = x.n AND {} ORDER BY y.id LIMIT {}) q ON TRUE{}", t, r.of(&["", "LEFT"]), r.of(&["a", "b", "v"]), r.of(&["n", "id"]), cond(r, "y", 1), 1 + r.n(4), w),
         18 => format!("SELECT x.n, q.c, q.m FROM {} x, LATERAL (SELECT COUNT(*) c, MAX(y.id) m FROM {} y WHERE y.owner = x.owner AND y.n < x.n) q{}", t, r.of(&["a", "b", "v"]), w),
@@ -538,7 +614,7 @@ fn write(r: &mut Dice, k: usize) -> String {
     let row = |r: &mut Dice, id: usize| format!("({}, '{}', '{}', {}, 's{}', '2026-01-0{} 10:00:00', 1.5)", id, r.of(&["ann", "ann", "bob"]), r.of(&["O/A/q", "O/B/"]), r.n(12), r.n(9), 1 + r.n(9));
     // (Ids the hidden rows do not have: those are looked at elsewhere.)
     let id = |r: &mut Dice| if r.n(2) == 0 { 10_000 + r.n(30) } else { 1000 + k };
-    match r.n(18) {
+    match r.n(23) {
         // Through views (vw: WITH CHECK OPTION; vj: a join).
         11 => format!("UPDATE v x SET {}{}", set, w),
         12 => format!("UPDATE vw SET num = num + {}, who = '{}' WHERE id {} {}", r.n(4), r.of(&["ann", "bob"]), r.of(&["<", ">"]), r.n(140)),
@@ -547,6 +623,11 @@ fn write(r: &mut Dice, k: usize) -> String {
         15 => format!("DELETE FROM {} WHERE id > {} AND id NOT IN (SELECT id FROM b WHERE n = {})", r.of(&["v", "vw"]), 60 + r.n(1000), r.n(12)),
         16 => format!("{} INTO vw (id, who, num) VALUES ({}, '{}', {}), ({}, 'ann', {})", r.of(&["INSERT", "INSERT IGNORE", "REPLACE"]), id(r), r.of(&["ann", "bob"]), r.n(12), id(r), r.n(12)),
         17 => format!("INSERT INTO vw (id, who, num) SELECT x.id + {}, x.owner, x.n FROM b x{} ORDER BY x.id LIMIT 3{}", 20_000 + 1000 * k, w, r.of(&["", " ON DUPLICATE KEY UPDATE num = num + 1"])),
+        // What an upsert reads beside its row, and IGNORE.
+        18 | 19 => format!("INSERT {}INTO {} (id, owner, path, n) SELECT {}, y.owner, 'O/A/u', y.n FROM {} y WHERE {} ORDER BY y.id LIMIT 3 ON DUPLICATE KEY UPDATE {}", r.of(&["", "IGNORE "]), t, id(r), r.of(&["b", "v"]), cond(r, "y", 1), r.of(&["f = y.f + 1", "n = y.n", "f = (SELECT COUNT(*) FROM b z WHERE z.n = y.n)", "s = CONCAT('k', y.id)"]).replace("b z", if t == "a" { "b z" } else { "a z" })),
+        20 => format!("INSERT INTO {} (id, owner, path, n, f) VALUES ({}, 'ann', 'O/A/s', (SELECT MAX(y.n) FROM {} y WHERE {}), (SELECT COUNT(*) FROM {2} y))", t, id(r), if t == "a" { "b" } else { "v" }, cond(r, "y", 1)),
+        21 => format!("UPDATE IGNORE {} x SET {}, x.id = x.id + {}{}", t, set, r.of(&["0", "0", "0 * x.n"]), w).replace(", x.id = x.id + 0 * x.n", ""),
+        22 => format!("DELETE IGNORE FROM {} WHERE id > 60 AND n = {}", r.of(&["a", "b", "v"]), r.n(12)),
         9 => format!("INSERT INTO {} SET id = {}, owner = '{}', n = {}, s = 's{}', ts = NULL, path = 'O/A/z', f = 2", t, id(r), r.of(&["ann", "ann", "bob"]), r.n(12), r.n(9)),
         10 => format!("UPDATE {} x SET x.f = x.f + 1 WHERE {}", t, r.of(&["UPPER(x.s) = 'A3'", "x.n + 1 = 4", "UPPER(x.s) LIKE 'S%'", "x.n = ANY (SELECT q.n FROM (SELECT n FROM b WHERE id < 20) q)"])),
         0 | 1 => format!("UPDATE {} x SET {}{}", t, set, w),

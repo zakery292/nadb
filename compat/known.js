@@ -72,6 +72,22 @@ module.exports = [
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
     reason: 'a primary key compared with the AVG of a subquery: MySQL cuts it to a whole number and finds id 1 for 1.3333' },
+  { id: 'json-equal-through-folded-join', part: 'jointypes', kind: 'wrong', sql: /\bJOIN \w+ (\w+) ON (\w+)\.(g|s)=(\w+)\.\3 (LEFT )?JOIN \w+ (\w+) ON \6\.j=(\2|\4)\.\3\b/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
+    reason: 'a JSON column = a text column that is joined to a third by a _ci collation: MySQL puts the third column (ß, á) in place of the named one (a) and compares it as JSON, bytes, so rows go missing (the same rows match with p.id IN (2,3) and do not with p.id = 3); nadb compares the column named' },
+  { id: 'joined-update-reads-own-write', part: 'joinwrites', kind: 'wrong',
+    sql: /^UPDATE (\w+) (INNER )?JOIN (\w+) ON [^;]* SET (?=[^;]*\b(\1\.\w+=[^;,]*\b\3\.(\w+)\b[^;]*\b\3\.\5=|\3\.\w+=[^;,]*\b\1\.(\w+)\b[^;]*\b\1\.\6=))/,
+    // (Only the values of the column set from the other table, the rows as
+    // many, and MySQL's the one the other SET writes: T.c=N, or T.c=T.c+N.)
+    when: (d, sql) => {
+      const u = sql.split(';')[0];
+      const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=\w+\.\w+(?=,| WHERE|$)/g)].map((m) => m[1]);
+      const writes = [...u.matchAll(/(?:SET |, ?)(\w+\.\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
+      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number'
+        && writes.some((w) => (w.step ? c.mysql - c.nadb === w.n : c.mysql === w.n)));
+    },
+    reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, and several rows join one: MySQL writes the first table of its plan at once (the smaller, by cost) and the later rows read the new value (12, 13, 13); nadb gives every row the values from before the statement, as standard SQL. MySQL leaves the order to its optimizer' },
+  { id: 'min-of-key-above-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+\.)(id|x)\) FROM \w+ \w+ WHERE \1\2 > \(SELECT AVG\(/, when: (d) => every(d, (c) => c.nadb !== null && (c.mysql === null || Number(c.mysql) > Number(c.nadb))),
+    reason: 'the smallest key (or whole number x) above the AVG of a subquery: MySQL rounds the average to a whole number first (5.5 to 6) and finds 7 where 6 is above 5.5' },
   { id: 'max-of-key-below-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MAX\((\w+\.)id\) FROM \w+ \w+ WHERE \1id < \(SELECT AVG\(/, when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
     reason: 'MAX of the primary key below the AVG of a subquery: MySQL cuts 1.14 to 1 and misses id 1; MAX(id + 0), and 1.14 written out, give 1' },
   { id: 'unique-value-of-two-rows', part: 'locks', kind: 'wrong', sql: /REPEATABLE READ: a unique value .*(SELECT id(, u)? FROM ru WHERE u(=10| IN \(10,20,30\)) ORDER BY (u, )?id|JOIN ru y ON y\.u=x\.u ORDER BY 1, 2)$/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1] && d.lengths[0] <= d.lengths[1] + 2,
@@ -103,8 +119,6 @@ module.exports = [
   // ---------- open: found by compare.js, not fixed ----------
   { id: 'type-without-values', open: true, kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text' },
-  { id: 'type-of-subquery', open: true, part: 'nesting', kind: 'type', when: (d) => typesAll(d, (x, y) => /^v text/.test(x) && /^v decimal/.test(y)),
-    reason: 'SUM or AVG from a subquery used as a value is typed as text, not DECIMAL' },
   { id: 'type-loses-unsigned', open: true, part: ['windows', 'fixed-windows', 'fixed-text', 'fixed-json', 'fixed-bytes'], kind: 'type',
     when: (d) => typesAll(d, (x, y) => (/ int$/.test(x) && / int unsigned$/.test(y)) || / text, no values$/.test(x)),
     reason: 'a computed column of unsigned numbers is typed as signed' },

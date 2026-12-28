@@ -204,6 +204,7 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "sql_notes" => Value::Int(!s.no_notes as i64),
         "max_error_count" => Value::UInt(s.errors_kept.unwrap_or(crate::warn::SHOWN as u64)),
         "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
+        "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         _ => return None,
     })
@@ -314,6 +315,6 @@ mod tests {
         d.s.modes = mode_bits("NO_AUTO_VALUE_ON_ZERO");
         d.ok("INSERT INTO t VALUES (0, 1/0, '2026-00-01', '0000-00-00')");
         assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "0|NULL|2026-00-01|0000-00-00 00:00:00, 1|1|NULL|NULL, 7|NULL|NULL|NULL");
-        assert!(d.err("INSERT INTO t (id) VALUES (0)").contains("duplicate entry '0'"));
+        assert!(d.err("INSERT INTO t (id) VALUES (0)").contains("Duplicate entry '0'"));
     }
 }

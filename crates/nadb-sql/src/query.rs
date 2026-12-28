@@ -22,8 +22,9 @@ use crate::jsonfn;
 use crate::ast::*;
 use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unite, Sort};
 use crate::catalog::*;
+use crate::adjust::At;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
-use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, show, Batch, Layered, Outcome, Session};
+use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
 #[path = "window.rs"]
@@ -34,6 +35,8 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "upsert.rs"]
+pub(crate) mod upsert;
 #[path = "members.rs"]
 pub(crate) mod members;
 use members::Answer;
@@ -85,6 +88,8 @@ pub struct ResultSet {
     pub charge: Option<std::sync::Arc<Charge>>,
     /// SQL_CALC_FOUND_ROWS: the rows there are without LIMIT.
     pub found: Option<u64>,
+    /// MySQL's flags of each column (field_flags); empty: not worked out.
+    pub flags: Vec<u16>,
 }
 
 /// Bytes of results being built or held, all queries of this node
@@ -3473,11 +3478,193 @@ pub fn uses_subquery(sel: &Select) -> bool {
     found
 }
 
+/// The column a computed item gives.
+fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
+    Column {
+        nullable: maybe_null(e, sources),
+        kind: made_kind(e, sources),
+        mode: crate::eval::expr_mode(e, ctx),
+        sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
+        whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
+        ..Column::computed(title)
+    }
+}
+
+/// The column of a scalar subquery's one item, worked out without running
+/// it (a value of the outer query it names is of no known type: as any
+/// other computed one). None: a UNION, a star, or tables not found.
+fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Column> {
+    let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
+    if !sub.union.is_empty() {
+        return None;
+    }
+    // Its derived tables, by the types of their items (not run).
+    let held;
+    let (cat, sub) = if sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_some()) {
+        let mut c = cat.clone();
+        let mut out = sub.clone();
+        for t in out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)) {
+            let Some(inner) = t.sub.take() else { continue };
+            let mut columns = Vec::new();
+            for (i, it) in inner.items.iter().enumerate() {
+                let SelItem::Expr(e, alias) = it else { return None };
+                let name = t.cols.as_ref().and_then(|n| n.get(i).cloned()).or_else(|| alias.clone()).unwrap_or_else(|| match e {
+                    Expr::Col(_, n) => n.clone(),
+                    _ => expr_text(e),
+                });
+                let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..(*inner).clone() };
+                let col = sub_column(&one, &c, s, ctx)?;
+                columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            }
+            let name = format!("{}.{}", DERIVED_DB, t.name);
+            Arc::make_mut(&mut c.tables).insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false }));
+            t.db = Some(DERIVED_DB.to_string());
+            t.cols = None;
+        }
+        held = (c, out);
+        (&held.0, &held.1)
+    } else {
+        (cat, sub)
+    };
+    let sources = match &sub.from {
+        Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+        None => Sources { list: Vec::new(), found: Vec::new().into() },
+    };
+    let item = with_session(item, s);
+    Some(match &item {
+        Expr::Col(q, n) if !n.starts_with('@') => {
+            let (si, ci) = locate(&sources, q.as_deref(), n)?;
+            let c = &sources[si].def.columns[ci];
+            Column { kind: Some(c.kind.clone()), ..Column::computed(String::new()) }
+        }
+        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx)?,
+        _ => computed_column(&item, &sources, ctx, String::new()),
+    })
+}
+
+/// Can a computed value be NULL, as MySQL tells (NOT_NULL_FLAG)? Literals,
+/// arithmetic of values that cannot, COUNT, NOW() and the like cannot; a
+/// division can (by zero), and so can any function not known here.
+pub(crate) fn maybe_null(e: &Expr, sources: &Sources) -> bool {
+    let on = |x: &Expr| maybe_null(x, sources);
+    match e {
+        Expr::Lit(Lit::Null) => true,
+        Expr::Lit(_) => false,
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_none_or(|(s, c)| sources[s].def.columns[c].nullable || sources[s].outer),
+        Expr::Unary("-" | "~", a) => on(a),
+        Expr::Binary(o, a, b) => match o.as_str() {
+            "<=>" => false,
+            "+" | "-" | "*" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "and" | "or" | "xor" | "&" | "|" | "^" | "<<" | ">>" => on(a) || on(b),
+            _ => true,
+        },
+        Expr::Cast { e: x, ty } => !matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || on(x),
+        Expr::Case { arms, otherwise, .. } => otherwise.as_deref().is_none_or(on) || arms.iter().any(|(_, v)| on(v)),
+        Expr::Keyword(..) => false,
+        Expr::Func(n, a) => match n.as_str() {
+            n if n == window::OVER => !matches!(a.first(), Some(Expr::Func(f, _)) if matches!(f.as_str(), "count" | "row_number" | "rank" | "dense_rank" | "ntile" | "percent_rank" | "cume_dist")),
+            "count" => false,
+            "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" | "curdate" | "current_date" | "utc_date" | "curtime" | "current_time" | "utc_time" | "pi" | "rand" | "uuid" | "version" | "connection_id" | "user" | "current_user" | "session_user" | "system_user" => false,
+            "abs" | "sign" | "floor" | "ceil" | "ceiling" | "round" | "truncate" | "greatest" | "least" => a.iter().any(on),
+            "if" => a.iter().skip(1).any(on),
+            "ifnull" => a.get(1).is_none_or(on),
+            "coalesce" => a.iter().all(on),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// MySQL's flags of a result's column (the column definition of both
+/// protocols, P250), as MySQL 8.0 sends them: of a table's column (also
+/// through an alias, a view or a derived table) its keys (PRI_KEY,
+/// UNIQUE_KEY for a key of it alone, MULTIPLE_KEY for the first of another,
+/// PART_KEY for all of a key), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP
+/// and ON_UPDATE_NOW, and its type's (BLOB, BINARY, ENUM, SET, UNSIGNED,
+/// ZEROFILL of YEAR); of a computed one its type's only (BINARY for numbers,
+/// dates and bytes). NOT_NULL as the result has it (the columns of a LEFT
+/// JOIN's other side can be NULL). Never NUM_FLAG: MySQL does not send it.
+pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
+    use crate::ast::Default as D;
+    const NOT_NULL: u16 = 1;
+    const PRI_KEY: u16 = 2;
+    const UNIQUE_KEY: u16 = 4;
+    const MULTIPLE_KEY: u16 = 8;
+    const BLOB: u16 = 16;
+    const UNSIGNED: u16 = 32;
+    const ZEROFILL: u16 = 64;
+    const BINARY: u16 = 128;
+    const ENUM: u16 = 256;
+    const AUTO_INCREMENT: u16 = 512;
+    const TIMESTAMP: u16 = 1024;
+    const SET: u16 = 2048;
+    const NO_DEFAULT: u16 = 4096;
+    const ON_UPDATE_NOW: u16 = 8192;
+    const PART_KEY: u16 = 16384;
+    let mut f = if c.nullable { 0 } else { NOT_NULL };
+    if c.db == DERIVED_DB {
+        if let Some(held) = DERIVED_FLAGS.with(|d| d.borrow().get(&c.org_table).and_then(|v| v.iter().find(|(n, _)| n.eq_ignore_ascii_case(&c.org_name)).map(|(_, f)| *f))) {
+            return held & !NOT_NULL | f;
+        }
+    }
+    let def = (!c.org_table.is_empty() && !c.org_name.is_empty()).then(|| cat.get(&format!("{}.{}", c.db, c.org_table))).flatten();
+    let Some((t, i)) = def.and_then(|t| t.column(&c.org_name).map(|i| (t, i))) else {
+        // Computed.
+        return f | match c.kind.as_ref() {
+            Some(Kind::Text { .. }) => 0,
+            None if c.whole.is_none() && c.sort != crate::commontype::Sort::Null => 0,
+            _ => BINARY,
+        };
+    };
+    let col = &t.columns[i];
+    let name = crate::exec::ddl_type(&col.kind);
+    let blob = ["tinyblob", "blob", "mediumblob", "longblob", "tinytext", "text", "mediumtext", "longtext", "json"].iter().any(|b| name == *b || name.starts_with(&format!("{} ", b)));
+    f |= match &col.kind {
+        Kind::Int { unsigned: true, .. } | Kind::Dec { unsigned: true, .. } | Kind::Float { unsigned: true, .. } | Kind::Bit { .. } => UNSIGNED,
+        Kind::Year => UNSIGNED | ZEROFILL,
+        Kind::Bytes { .. } | Kind::Json | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. } => BINARY,
+        Kind::Text { members: Some(m), .. } => if m.set { SET } else { ENUM },
+        Kind::Text { mode: crate::value::TextMode::Exact { .. }, .. } => BINARY,
+        _ => 0,
+    };
+    if blob {
+        f |= BLOB;
+    }
+    if col.auto_increment {
+        f |= AUTO_INCREMENT;
+    }
+    if col.stamp && (col.on_update_now || matches!(col.default, Some(D::Keyword(..)))) {
+        f |= TIMESTAMP;
+    }
+    if col.on_update_now {
+        f |= ON_UPDATE_NOW;
+    }
+    if !col.nullable && !col.auto_increment && col.generated.is_none() && matches!(col.default, None | Some(D::None)) {
+        f |= NO_DEFAULT;
+    }
+    // Keys: the primary key (not nadb's own of a table without one), then
+    // the others.
+    let pk = (!t.hidden_key()).then_some(&t.pk);
+    for (parts, primary, unique) in pk.into_iter().map(|p| (p, true, true)).chain(t.indexes.iter().map(|ix| (&ix.parts, false, ix.unique))) {
+        let Some(at) = parts.iter().position(|p| p.col == i) else { continue };
+        f |= PART_KEY;
+        if primary {
+            f |= PRI_KEY;
+        } else if at == 0 {
+            f |= if unique && parts.len() == 1 { UNIQUE_KEY } else { MULTIPLE_KEY };
+        }
+    }
+    f
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     ctx.more.session(s);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
-    policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
+    let top = CTES.with(|c| c.borrow().0 == 1);
+    if top {
+        DERIVED_FLAGS.with(|d| d.borrow_mut().clear());
+    }
+    let mut r = policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         if !sel.calc {
             return select_here(sel, cat, rd, ctx, s);
         }
@@ -3486,7 +3673,39 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         r.rows.drain(..r.rows.len().min(sel.offset as usize));
         r.rows.truncate(sel.limit.map_or(usize::MAX, |l| l as usize));
         Ok(r)
-    }))
+    }))?;
+    // (A UNION's columns are NOT NULL or nothing, as MySQL's.)
+    r.flags = if sel.union.is_empty() { r.columns.iter().map(|c| field_flags(c, cat)).collect() } else { r.columns.iter().map(|c| u16::from(!c.nullable)).collect() };
+    // A window function's query goes through MySQL's temporary table: a
+    // table's column keeps NOT_NULL and NO_DEFAULT_VALUE, anything else
+    // read from a row NOT_NULL; a constant keeps its own.
+    let over = |e: &Expr| {
+        let mut found = false;
+        walk(e, &mut |x| found |= matches!(x, Expr::Func(f, _) if f == window::OVER));
+        found
+    };
+    if sel.union.is_empty() && sel.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if over(e))) {
+        let items: Vec<Option<&Expr>> = if sel.items.iter().all(|i| matches!(i, SelItem::Expr(..))) { sel.items.iter().map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None }).collect() } else { vec![None; r.columns.len()] };
+        for ((f, c), e) in r.flags.iter_mut().zip(&r.columns).zip(items) {
+            let constant = e.is_some_and(|e| {
+                let mut row = false;
+                walk(e, &mut |x| row |= matches!(x, Expr::Col(_, n) if !n.starts_with('@')) || matches!(x, Expr::Func(g, _) if g == window::OVER));
+                !row
+            });
+            if !constant {
+                // (Keys, AUTO_INCREMENT and the TIMESTAMP flags are gone;
+                // a computed one keeps NOT_NULL and UNSIGNED.)
+                *f &= if c.org_name.is_empty() { 1 } else { !(2 | 4 | 8 | 512 | 1024 | 8192 | 16384) };
+                if c.org_name.is_empty() && (c.whole == Some(true) || matches!(c.kind, Some(Kind::Int { unsigned: true, .. }))) {
+                    *f |= 32;
+                }
+            }
+        }
+    }
+    if top {
+        DERIVED_FLAGS.with(|d| d.borrow_mut().clear());
+    }
+    Ok(r)
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
@@ -3560,7 +3779,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         explain::counts(&src, &from);
         vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
     };
-    Some(Ok(ResultSet { columns: vec![col], rows, charge: None, found: None }))
+    Some(Ok(ResultSet { columns: vec![col], rows, charge: None, found: None, flags: Vec::new() }))
 }
 
 // ---------- UNION ----------
@@ -3757,7 +3976,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             at > distinct || seen.insert(distinct_key_in(r, &modes))
         });
     }
-    Ok(ResultSet { columns, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 fn text_mode(c: &Column) -> Option<TextMode> {
@@ -3903,6 +4122,11 @@ impl Reader for Derived<'_> {
 type HeldCte = (Vec<ColDef>, Vec<Vec<Value>>, Option<Arc<Charge>>);
 
 thread_local! {
+    /// The flags (field_flags) of the columns of each derived table held,
+    /// by its name: the outer query's columns read from it show them, as
+    /// MySQL's. (A nested table of the same name is held first and
+    /// replaced when the outer one is.)
+    static DERIVED_FLAGS: std::cell::RefCell<HashMap<String, Vec<(String, u16)>>> = std::cell::RefCell::new(HashMap::new());
     static CTES: std::cell::RefCell<(usize, HashMap<u64, Rc<HeldCte>>)> = std::cell::RefCell::new((0, HashMap::new()));
 }
 
@@ -3977,6 +4201,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             }
             seen.push(l);
         }
+        // MySQL merges a plain derived table (its columns keep the table's
+        // flags); one it must work out first keeps only NOT_NULL and
+        // NO_DEFAULT_VALUE (LIMIT, GROUP BY, DISTINCT, UNION).
+        let worked = sub.limit.is_some() || !sub.group_by.is_empty() || sub.distinct || !sub.union.is_empty();
+        let flags = rs.columns.iter().zip(rs.flags.iter().chain(std::iter::repeat(&0))).map(|(c, f)| (c.name.to_ascii_lowercase(), if worked { f & (1 | 4096) } else { *f })).collect();
+        DERIVED_FLAGS.with(|d| d.borrow_mut().insert(t.name.clone(), flags));
         let mut columns = held_columns(&rs.columns, &rs.rows);
         if let Some(keys) = keys {
             let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
@@ -4021,7 +4251,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
                 (Some(k), _) => k,
                 (None, _) => if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) },
             },
-            nullable: true,
+            nullable: c.nullable,
             default: None,
             generated: None,
             on_update_now: false,
@@ -4185,7 +4415,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             }
         }
     }
-    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 /// A column type for a computed derived-table column, from its values.
@@ -4524,16 +4754,19 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
                     }
                     // Titled as written, before session values were put in.
-                    _ => Column {
-                        kind: made_kind(e, &sources),
-                        mode: crate::eval::expr_mode(e, ctx),
-                        sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, &sources).is_none() && is_text(e, &sources) { Sort::Text } else { shown_digits(e, &sources).map_or(Sort::Unknown, Sort::Digits) },
-                        whole: matches!(num_kind(e, &sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, &sources).is_some()),
-                        ..Column::computed(match written {
+                    _ => {
+                        let title = match written {
                             SelItem::Expr(w, _) => expr_text(w),
                             _ => expr_text(e),
-                        })
-                    },
+                        };
+                        match e {
+                            // A scalar subquery is of its column's type (MIN(id)
+                            // an INT, NOW() a DATETIME), as MySQL: it was sent
+                            // as a text or a BIGINT.
+                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
+                            _ => computed_column(e, &sources, ctx, title),
+                        }
+                    }
                 };
                 if let Some(a) = alias {
                     col.name = a.clone();
@@ -4665,7 +4898,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         // (A function or subquery is evaluated all the same: it may be an
         // error. Review of 0f28e78.)
         explain::nothing("Zero limit");
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
@@ -4714,7 +4947,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let reorder = !subquery && sel.lock.is_none() && calm_write;
     if explain::block(sel, &sources, &exprs, &filter, ordered.as_ref().map(|(p, back, _)| (p, *back)), grouped, ctx)? {
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     if !grouped {
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
@@ -4965,7 +5198,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             rows.iter_mut().for_each(|r| as_text(&mut r[i]));
         }
     }
-    Ok(ResultSet { columns: cols, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns: cols, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 /// GROUP BY ... WITH ROLLUP: the groups sorted by their keys, each prefix
@@ -5689,7 +5922,7 @@ pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 }
 
 fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
-    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new() };
+    let mut w = Rewrites { cat, rd, s, batch: Batch::default(), out: Outcome::default(), ai: Vec::new(), ignore: u.ignore };
     if !u.joins.is_empty() || u.table.sub.is_some() {
         return update_joined(u, &mut w, ctx).map(|()| w.finish());
     }
@@ -5703,7 +5936,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
-    for (old_pk, old) in rows {
+    for (n, (old_pk, old)) in rows.into_iter().enumerate() {
         let mut vals = old.clone();
         for (ci, e) in &targets {
             // Later assignments see earlier ones (MySQL's single-table rule).
@@ -5716,7 +5949,7 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
                 }
                 t.column(n).map(|i| vals[i].clone())
             };
-            let v = assigned(&t, *ci, e, &look, ctx, s)?;
+            let v = assigned(&t, *ci, e, &look, ctx, s, At { row: n + 1, ignore: u.ignore, insert: false })?;
             vals[*ci] = v;
         }
         w.row(&t, &set, &old_pk, old, vals, ctx)?;
@@ -5732,12 +5965,15 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 }
 
 /// The value `SET column = e` gives.
-fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session) -> Result<Value, String> {
+fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
         _ => eval(e, &look, ctx)?,
     };
-    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, 1))?;
+    if at.ignore {
+        return crate::adjust::adjusted(v, &t.columns[ci], at, ctx, s);
+    }
+    let v = v.into_column(&t.columns[ci].kind).map_err(|e| crate::value::column_error(&t.columns[ci].name, e, at.row))?;
     crate::session::check_date(&t.columns[ci], &v, s, false)?;
     Ok(v)
 }
@@ -5751,6 +5987,7 @@ struct Rewrites<'a> {
     out: Outcome,
     /// Largest value given to an AUTO_INCREMENT column, by table id.
     ai: Vec<(u32, u64)>,
+    ignore: bool,
 }
 
 impl Rewrites<'_> {
@@ -5771,11 +6008,22 @@ impl Rewrites<'_> {
             }
         }
         let gate = policy::Gate::new(t, policy::Use::Updated, self.cat, self.s)?;
-        let Some(vals) = rewrite_row(t, old_pk, &old, vals, set, &gate, self.rd, &mut self.batch, ctx)? else { return Ok(()) };
-        if !self.s.no_fk_checks {
-            crate::fk::check_child(self.cat, t, &vals, Some(&old), self.rd, &self.batch)?;
-            crate::fk::parent_changes(self.cat, t, &old, Some(&vals), self.rd, &mut self.batch, ctx, 0)?;
-        }
+        let (cat, checked) = (self.cat, !self.s.no_fk_checks);
+        let written = crate::adjust::attempt(self.ignore, self.rd, &mut self.batch, ctx, |rd, batch, ctx| {
+            let keyed = checked && set.iter().any(|c| t.pk.iter().any(|p| p.col == *c));
+            let asked = keyed.then(|| vals.clone());
+            let written = rewrite_row(t, old_pk, &old, vals, set, &gate, rd, batch, ctx).map_err(|e| {
+                // That others point at the row is told first, as in MySQL.
+                let Some(vals) = asked.filter(|_| e.starts_with("Duplicate entry '")) else { return e };
+                crate::fk::parent_changes(cat, t, &old, Some(&vals), rd, &mut Batch::default(), ctx, 0).err().unwrap_or(e)
+            })?;
+            if let Some(vals) = written.as_ref().filter(|_| checked) {
+                crate::fk::check_child(cat, t, vals, Some(&old), rd, batch)?;
+                crate::fk::parent_changes(cat, t, &old, Some(vals), rd, batch, ctx, 0)?;
+            }
+            Ok(written)
+        })?;
+        let Some(vals) = written.flatten() else { return Ok(()) };
         if let Some(i) = t.auto_inc_column().and_then(|ai| vals[ai].as_i128()).filter(|&i| i > 0) {
             match self.ai.iter_mut().find(|(id, _)| *id == t.id) {
                 Some((_, max)) => *max = (*max).max(i as u64),
@@ -5959,7 +6207,9 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             }
         }
         let mut c2 = ctx.clone();
+        let mut n = 0;
         join_rows(&sources, &conds, true, rd, ctx, &mut |row| {
+            n += 1;
             // The row to write, by table: its key if it is new here.
             let mut fresh: Vec<Option<Vec<u8>>> = Vec::with_capacity(found.len());
             let mut work: Option<Row> = None;
@@ -5983,7 +6233,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut work = work.unwrap_or_else(|| row.clone());
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
-                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s)?;
+                    let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false })?;
                     work[*si].as_mut().unwrap().own()[*ci] = v;
                 }
             }
@@ -6038,14 +6288,19 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     while !found.is_empty() {
+        // (With IGNORE the order shows: MySQL takes the tables as they are
+        // joined, so the rows of a parent stay.)
         let is_parent = |f: &Found| {
+            if d.ignore {
+                return found.iter().any(|o| o.si < f.si);
+            }
             let children = crate::fk::children(cat, &whole[&f.si]);
             found.iter().any(|o| o.si != f.si && children.contains(&whole[&o.si].id))
         };
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
         for (pk, vals, _) in f.rows {
-            out.affected += delete_row(cat, &whole[&f.si], &pk, &vals, rd, &mut batch, ctx, s)?;
+            out.affected += delete_row(cat, &whole[&f.si], &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
         }
     }
     Ok((batch, out))
@@ -6138,7 +6393,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if !c.nullable && vals[ci].is_null() {
-            return Err(format!("column {} cannot be NULL", c.name));
+            return Err(format!("Column '{}' cannot be null", c.name));
         }
     }
     crate::checks::check_row(t, &vals, ctx)?;
@@ -6150,7 +6405,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     remove_row(t, &old_rk, rd, batch)?;
     let l = Layered { base: rd, batch };
     if new_pk != old_pk && l.get(&new_rk).is_some() {
-        return Err(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)));
+        return Err(crate::exec::duplicate(t, None, &vals));
     }
     let entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)> = t
         .indexes
@@ -6162,8 +6417,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         })
         .collect();
     if let Some((_, _, _, i)) = entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()) {
-        let ix = &t.indexes[*i];
-        return Err(format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name));
+        return Err(crate::exec::duplicate(t, Some(&t.indexes[*i]), &vals));
     }
     batch.put(new_rk, row_encode(&vals));
     for (k, v, _, _) in entries {
@@ -6192,16 +6446,18 @@ pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Ses
 /// Delete one row unless it is gone already (a cascade from an earlier row
 /// of this statement); how many went.
 #[allow(clippy::too_many_arguments)]
-fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session) -> Result<u64, String> {
+fn delete_row(cat: &Catalog, t: &TableDef, pk: &[u8], vals: &[Value], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, s: &Session, ignore: bool) -> Result<u64, String> {
     let rk = row_key(t, pk);
     if (Layered { base: rd, batch }).get(&rk).is_none() {
         return Ok(0);
     }
-    if !s.no_fk_checks {
-        crate::fk::parent_changes(cat, t, vals, None, rd, batch, ctx, 0)?;
-    }
-    remove_row(t, &rk, rd, batch)?;
-    Ok(1)
+    let gone = crate::adjust::attempt(ignore, rd, batch, ctx, |rd, batch, ctx| {
+        if !s.no_fk_checks {
+            crate::fk::parent_changes(cat, t, vals, None, rd, batch, ctx, 0)?;
+        }
+        remove_row(t, &rk, rd, batch)
+    })?;
+    Ok(gone.is_some() as u64)
 }
 
 fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -6213,7 +6469,7 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     for (pk, vals) in rows {
-        out.affected += delete_row(cat, &t, &pk, &vals, rd, &mut batch, ctx, s)?;
+        out.affected += delete_row(cat, &t, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
     }
     Ok((batch, out))
 }
@@ -6225,7 +6481,7 @@ fn text(s: impl Into<String>) -> Value {
 }
 
 pub(crate) fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
-    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None }
+    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None, flags: Vec::new() }
 }
 
 fn like_match(pat: &Option<String>, name: &str) -> bool {
@@ -6234,7 +6490,7 @@ fn like_match(pat: &Option<String>, name: &str) -> bool {
     eval(&e, &|_, _| None, &mut Ctx::default()).map(|v| truthy(&v)).unwrap_or(false)
 }
 
-pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, String> {
+pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Result<ResultSet, String> {
     // (That it may ask was checked: access.rs. What is listed is what it may see.)
     let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let rights = |t: &TableDef, c: &str| match (&s.access, t.name.split_once('.')) {
@@ -6275,9 +6531,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             names.sort();
             if *full {
                 let kind = |n: &str| text(if cat.views.contains_key(&format!("{}.{}", db, n)) { "VIEW" } else { "BASE TABLE" });
-                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None, found: None }
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None, found: None, flags: Vec::new() }
             } else {
-                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None, found: None }
+                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None, found: None, flags: Vec::new() }
             }
         }
         Show::Columns { table, full } => {
@@ -6315,7 +6571,8 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             if matches!(sh, Show::CreateView(_)) {
                 return Err(format!("'{}' is not VIEW", t.name));
             }
-            let sql = crate::describe::create_table(cat, &t);
+            // (The counter counts rows that a policy hides.)
+            let sql = if policy::held(&t, cat, s) { crate::describe::create_table(cat, &t) } else { crate::describe::create_table_now(cat, &t, rd) };
             simple(&["Table", "Create Table"], vec![vec![text(tr.name.clone()), text(sql)]])
         }
         Show::Index(tr) => {
@@ -6366,7 +6623,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
-            let mut rs = show_stmt(show, cat, s)?;
+            let mut rs = show_stmt(show, cat, rd, s)?;
             let names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
             // With no row, the condition is still looked at: an unknown column
             // is an error then too.
@@ -6477,7 +6734,7 @@ mod tests {
         let cat = Catalog::load(db).unwrap();
         let rs = match crate::parse_script(sql).unwrap().remove(0).stmt {
             Stmt::Select(sel) => select(&sel, &cat, db, &mut Ctx::default(), &sess()),
-            Stmt::Show(sh) => show_stmt(&sh, &cat, &sess()),
+            Stmt::Show(sh) => show_stmt(&sh, &cat, db, &sess()),
             _ => panic!("not a select: {}", sql),
         }
         .unwrap_or_else(|e| panic!("{}: {}", sql, e));
@@ -7663,7 +7920,7 @@ mod tests {
         run(&db, "INSERT INTO users (id, email) VALUES (2, 'zz@x') ON DUPLICATE KEY UPDATE age = 50, name = CONCAT(name, age)").unwrap();
         assert_eq!(q(&db, "SELECT name, age, email FROM users WHERE id = 2"), vec![vec!["Bob50", "50", "b@x"]]);
         // An update that collides with another row's unique key is refused.
-        assert!(run(&db, "INSERT INTO users (id, email) VALUES (2, 'q@x') ON DUPLICATE KEY UPDATE email = 'c@x'").unwrap_err().contains("duplicate"));
+        assert!(run(&db, "INSERT INTO users (id, email) VALUES (2, 'q@x') ON DUPLICATE KEY UPDATE email = 'c@x'").unwrap_err().contains("Duplicate"));
         // Several rows, some new, some not, one statement.
         let o = run(&db, "INSERT INTO users (email, age) VALUES ('f@x', 1), ('b@x', 2), ('f@x', 3) ON DUPLICATE KEY UPDATE age = VALUES(age)").unwrap();
         assert_eq!(o.affected, 1 + 2 + 2);
@@ -7819,7 +8076,7 @@ mod tests {
         run(&db, "UPDATE u SET email = 'c@x' WHERE id = 3").unwrap();
         run(&db, "ALTER TABLE u ADD UNIQUE INDEX ue (email)").unwrap();
         let r = run(&db, "INSERT INTO u (email, score, n) VALUES ('a@x', 0, 9)");
-        assert!(r.is_err_and(|e| e.to_lowercase().contains("duplicate entry")));
+        assert!(r.is_err_and(|e| e.contains("Duplicate entry")));
         // The new index is used and agrees with the data.
         assert_eq!(q(&db, "SELECT id FROM u WHERE email = 'c@x'"), vec![vec!["3"]]);
         // MODIFY / CHANGE: type change keeps the values; rename follows into keys.
@@ -7866,11 +8123,11 @@ mod tests {
         run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap();
         let keys: Vec<(String, String)> = q(&db, "SHOW INDEX FROM p").into_iter().map(|r| (r[2].clone(), r[4].clone())).collect();
         assert_eq!(keys, vec![("PRIMARY".to_string(), "code".to_string()), ("tag".to_string(), "tag".to_string())]);
-        assert!(run(&db, "INSERT INTO p VALUES ('x', 1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        assert!(run(&db, "INSERT INTO p VALUES ('x', 1)").unwrap_err().contains("Duplicate entry"));
         run(&db, "CREATE TABLE app.solo (code INT PRIMARY KEY)").unwrap();
         run(&db, "INSERT INTO solo VALUES (1)").unwrap();
         run(&db, "ALTER TABLE solo CHANGE code newcode BIGINT").unwrap();
-        assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().contains("Duplicate entry"));
         assert!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").is_ok(), "restating the same inline key is fine");
         // Review (cf94b03): quoted text keeps its spacing through a rebuild.
         run(&db, "CREATE TABLE app.spaces (id INT PRIMARY KEY, txt VARCHAR(40) DEFAULT 'hello   world' COMMENT 'keep   gaps', u INT  UNIQUE  DEFAULT 7 COMMENT 'a  b')").unwrap();
@@ -7950,8 +8207,8 @@ mod tests {
         assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE age = 30"), vec![vec!["0"]], "old index entries are gone");
         let o = run(&db, "UPDATE users SET name = 'Bob' WHERE id = 2").unwrap();
         assert_eq!((o.matched, o.affected), (1, 0), "unchanged rows match but do not change");
-        assert!(run(&db, "UPDATE users SET email = 'a@x' WHERE id = 2").unwrap_err().contains("duplicate"), "unique key");
-        assert!(run(&db, "UPDATE users SET id = 1 WHERE id = 2").unwrap_err().contains("duplicate"), "primary key");
+        assert!(run(&db, "UPDATE users SET email = 'a@x' WHERE id = 2").unwrap_err().contains("Duplicate"), "unique key");
+        assert!(run(&db, "UPDATE users SET id = 1 WHERE id = 2").unwrap_err().contains("Duplicate"), "primary key");
         run(&db, "UPDATE users SET id = 10 WHERE id = 2").unwrap();
         assert_eq!(q(&db, "SELECT name, email FROM users WHERE id = 10"), vec![vec!["Bob", "b@x"]]);
         assert_eq!(q(&db, "SELECT id FROM users WHERE email = 'b@x'"), vec![vec!["10"]], "unique entry follows the new key");
@@ -7963,7 +8220,7 @@ mod tests {
         let o = run(&db, "DELETE FROM users ORDER BY id DESC LIMIT 2").unwrap();
         assert_eq!(o.affected, 2);
         assert_eq!(q(&db, "SELECT id FROM users ORDER BY id"), vec![vec!["1"], vec!["3"], vec!["4"]]);
-        assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be NULL"));
+        assert!(run(&db, "UPDATE users SET name = NULL, email = NULL WHERE id = 1").unwrap_err().contains("cannot be null"));
     }
 
     #[test]
@@ -8044,20 +8301,20 @@ mod tests {
     fn show_and_describe() {
         let db = setup();
         let cat = Catalog::load(&db).unwrap();
-        let rs = show_stmt(&Show::Tables { db: None, like: None, full: false }, &cat, &sess()).unwrap();
+        let rs = show_stmt(&Show::Tables { db: None, like: None, full: false }, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.columns[0].name, "Tables_in_app");
         assert_eq!(rs.rows.len(), 2);
         let Stmt::Show(sh) = crate::parse_script("SHOW FULL COLUMNS FROM users").unwrap().remove(0).stmt else { panic!() };
-        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        let rs = show_stmt(&sh, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.rows[0][0].to_text().unwrap(), "id");
         assert_eq!(rs.rows[0][1].to_text().unwrap(), "int");
         assert_eq!(rs.rows[0][4].to_text().unwrap(), "PRI");
         assert_eq!(rs.rows[0][6].to_text().unwrap(), "auto_increment");
         let Stmt::Show(sh) = crate::parse_script("SHOW INDEX FROM users").unwrap().remove(0).stmt else { panic!() };
-        let rs = show_stmt(&sh, &cat, &sess()).unwrap();
+        let rs = show_stmt(&sh, &cat, &db, &sess()).unwrap();
         assert_eq!(rs.rows.iter().map(|r| r[2].to_text().unwrap()).collect::<Vec<_>>(), vec!["PRIMARY", "ue", "ka"]);
         let Stmt::Show(sh) = crate::parse_script("SHOW CREATE TABLE users").unwrap().remove(0).stmt else { panic!() };
-        assert!(show_stmt(&sh, &cat, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
+        assert!(show_stmt(&sh, &cat, &db, &sess()).unwrap().rows[0][1].to_text().unwrap().starts_with("CREATE TABLE"));
     }
 
     /// ROADMAP M3.4: the math, string and hash functions and the variance
@@ -8333,7 +8590,7 @@ mod tests {
         run(&db, "CREATE UNIQUE INDEX u_name ON u (name(4), age DESC) ALGORITHM=INPLACE").unwrap();
         let show = |q: &str| -> Result<Vec<String>, String> {
             let Stmt::Show(sh) = crate::parse_script(q).unwrap().remove(0).stmt else { panic!() };
-            Ok(show_stmt(&sh, &Catalog::load(&db).unwrap(), &sess())?.rows.into_iter().map(|r| r[0].to_text().unwrap()).collect())
+            Ok(show_stmt(&sh, &Catalog::load(&db).unwrap(), &db, &sess())?.rows.into_iter().map(|r| r[0].to_text().unwrap()).collect())
         };
         for (q, want) in [
             ("SHOW COLUMNS FROM u LIKE 'nope'", vec![]),

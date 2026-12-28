@@ -769,7 +769,7 @@ fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Se
     lines.sort_by_key(|l| l.id);
     let several = lines.iter().any(|l| l.id != 1);
     lines.iter_mut().filter(|l| several && l.kind == "SIMPLE").for_each(|l| l.kind = "PRIMARY".into());
-    Ok(ResultSet { columns: columns(), rows: lines.into_iter().map(values).collect(), charge: None, found: None })
+    Ok(ResultSet { columns: columns(), rows: lines.into_iter().map(values).collect(), charge: None, found: None, flags: Vec::new() })
 }
 
 fn insert(i: &Insert, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(), String> {

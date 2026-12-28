@@ -236,6 +236,20 @@ impl Members {
         Some(on.into_iter().map(|i| self.names[i].as_str()).collect::<Vec<_>>().join(","))
     }
 
+    /// What of a value a SET can hold: the members among those named, the
+    /// bits of a number that stand for one.
+    pub(crate) fn part(&self, v: &Value) -> String {
+        if !self.set {
+            return String::new();
+        }
+        if let (Some(n), false) = (v.as_i128(), matches!(v, Value::Text(_) | Value::Bytes(_))) {
+            let all = if self.len() >= 64 { u64::MAX } else { (1 << self.len()) - 1 };
+            return self.named((n as u64 & all) as i128).unwrap_or_default();
+        }
+        let t = v.to_text().unwrap_or_default();
+        self.find(&t.split(',').filter(|x| self.at(x).is_some()).collect::<Vec<_>>().join(",")).unwrap_or_default()
+    }
+
     /// The value with this number: its place from 1 (ENUM), a bit for each
     /// member (SET).
     fn named(&self, n: i128) -> Option<String> {

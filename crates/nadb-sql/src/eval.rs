@@ -15,6 +15,8 @@ use crate::value::{Kind, fold, fold_cmp, parse_number, TextMode, Value};
 pub struct Ctx {
     /// UTC "YYYY-MM-DD HH:MM:SS.ffffff"
     pub now: String,
+    /// The time it is, where SET timestamp says another (SYSDATE, row ids).
+    pub wall: Option<String>,
     pub rng: u64,
     /// How a named column's text compares (its collation), set by the query
     /// layer for the tables a statement reads. Not part of what is shipped.
@@ -255,7 +257,7 @@ impl Ctx {
                 s
             }
         };
-        let mut id: Vec<u8> = self.now.bytes().filter(u8::is_ascii_digit).collect();
+        let mut id: Vec<u8> = self.wall.as_ref().unwrap_or(&self.now).bytes().filter(u8::is_ascii_digit).collect();
         id.extend_from_slice(&salt.to_be_bytes());
         id.extend_from_slice(&(row as u64).to_be_bytes());
         id
@@ -1311,6 +1313,11 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             Value::Text(t) => Value::Int(crate::value::Members { set: name == SET_NUMBER, names: a[1..].iter().filter_map(|v| v.to_text()).collect() }.number(&t) as i64),
             v => v,
         },
+        "sysdate" if ctx.wall.is_some() => {
+            let now = crate::zone::shifted(ctx.wall.as_ref().unwrap(), crate::zone::offset());
+            let fsp = arg(0).as_i128().unwrap_or(0).clamp(0, 6) as usize;
+            Value::Text(now[..if fsp == 0 { 19 } else { 20 + fsp }].to_string())
+        }
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" => {
             let now = ctx.now_at(arg(0).as_i128().unwrap_or(0).clamp(0, 6) as u8);
             Value::Text(if name == "utc_timestamp" { crate::zone::shifted(&now, -crate::zone::offset()) } else { now })

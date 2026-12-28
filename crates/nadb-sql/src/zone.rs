@@ -325,8 +325,23 @@ fn needed(s: &Session) -> bool {
     s.offset != 0 && offset() == 0
 }
 
+/// SET timestamp: the statement's time is what the client says. Was it to be
+/// put there? (Then `wall` has the time it is.)
+fn set_clock(ctx: &mut Ctx, s: &Session) -> bool {
+    let put = s.stamp != 0 && ctx.wall.is_none();
+    if put {
+        ctx.wall = Some(std::mem::replace(&mut ctx.now, crate::eval::format_utc(s.stamp)));
+    }
+    put
+}
+
 /// Run a read in the session's time.
 pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> T) -> T {
+    if set_clock(ctx, s) {
+        let r = read(cat, rd, ctx, s, f);
+        ctx.now = ctx.wall.take().expect("put there");
+        return r;
+    }
     if !needed(s) {
         return f(rd, ctx);
     }
@@ -346,6 +361,11 @@ pub(crate) fn write<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Sessio
 
 /// Run a further piece of a write, on top of `batch` (in UTC).
 pub(crate) fn write_more<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch, f: impl FnOnce(&dyn Reader, &mut Ctx, &mut Batch) -> Result<T, String>) -> Result<T, String> {
+    if set_clock(ctx, s) {
+        let r = write_more(cat, rd, ctx, s, batch, f);
+        ctx.now = ctx.wall.take().expect("put there");
+        return r;
+    }
     if !needed(s) {
         return f(rd, ctx, batch);
     }
@@ -404,9 +424,9 @@ pub(crate) fn holds(v: &Value) -> bool {
 }
 
 /// A reader with a batch on top.
-struct Over<'a> {
-    rd: &'a dyn Reader,
-    batch: &'a Batch,
+pub(crate) struct Over<'a> {
+    pub(crate) rd: &'a dyn Reader,
+    pub(crate) batch: &'a Batch,
 }
 
 impl Reader for Over<'_> {
@@ -497,8 +517,8 @@ mod tests {
         at(&mut d, "+02:00");
         d.ok("CREATE TABLE k (ts TIMESTAMP, n INT, u TIMESTAMP(3) NULL, PRIMARY KEY (ts DESC, n), UNIQUE (u), KEY (n, u DESC))");
         d.ok("INSERT INTO k VALUES ('2026-01-01 01:00:00', 1, '2026-02-01 00:00:00.123'), ('2026-01-01 03:00:00', 1, NULL)");
-        assert!(d.err("INSERT INTO k VALUES ('2026-01-01 01:00:00', 1, NULL)").contains("duplicate entry '2026-01-01 01:00:00-1'"));
-        assert!(d.err("INSERT INTO k VALUES ('2026-01-01 09:00:00', 1, '2026-02-01 00:00:00.123')").contains("duplicate entry"));
+        assert!(d.err("INSERT INTO k VALUES ('2026-01-01 01:00:00', 1, NULL)").contains("Duplicate entry '2026-01-01 01:00:00-1'"));
+        assert!(d.err("INSERT INTO k VALUES ('2026-01-01 09:00:00', 1, '2026-02-01 00:00:00.123')").contains("Duplicate entry"));
         d.ok("REPLACE INTO k VALUES ('2026-01-01 05:00:00', 2, '2026-02-01 00:00:00.123')");
         assert_eq!(d.q("SELECT * FROM k"), "2026-01-01 05:00:00|2|2026-02-01 00:00:00.123, 2026-01-01 03:00:00|1|NULL");
         assert_eq!(d.q("SELECT n FROM k WHERE u = '2026-02-01 00:00:00.123'"), "2");

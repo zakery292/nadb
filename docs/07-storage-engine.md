@@ -246,3 +246,19 @@ unpacked), read 1.1 s, checksum 2.6 s, unpack 4.2 s; the new sum takes
 2.55 M rows of 39 columns went from 1.6 to 1.1-1.2 CPU seconds. Blocks
 written before keep their codec byte and sum and are read as they are; a
 merge rewrites them. An older binary cannot read the new blocks.
+
+## Stretches without a live row
+
+A delete leaves a marker until a compaction, and so does an index entry of a
+row that changed. A job queue (`WHERE done = 0 ORDER BY id LIMIT 1`) walked
+over the markers of every job done so far: 12 times slower at the end of
+50,000 jobs. A read that meets 64 markers in a row notes the stretch in
+memory (`gaps.rs`), and later reads step over it, up and down, in memtables
+and tables alike. A put into a stretch cuts it before the row can be seen; a
+read that began before a put notes nothing about that key; a rollback forgets
+all. What is noted holds from the version it was seen at, so an older
+snapshot does not use it. Until a read meets such a stretch a write pays for
+one look at a flag.
+
+A key written many times is not walked through either: after 8 versions of no
+use a read jumps to the one it wants, by the index of blocks in a table.

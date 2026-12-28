@@ -273,11 +273,14 @@ Writes go to the real table: unique keys and foreign keys see all rows.
   the allowed rows only, or the error to send. `/api/rows` and `/api/count`
   ask it (§6.4).
 - **What is said beside the rows.** `CHECK TABLE` of a table held to policies
-  says whether something is wrong and no numbers. `SKIP LOCKED` neither shows
+  says whether something is wrong and no numbers, and `SHOW CREATE TABLE` and
+  `information_schema.TABLES` leave its `AUTO_INCREMENT` counter out. `SKIP LOCKED` neither shows
   nor holds hidden rows. No warning is about a hidden row's value; and where a
   statement reads through a view, a warning about a value that was no number
   or date shows `...` in its place, as the view may hide that row or column
   (accounts that manage accounts see it).
+- **`IGNORE`** passes over a key that is taken, by a hidden row too (the warning
+  shows the value sent). A row that a policy refuses is an error with it too.
 - **On the way between nodes** every statement carries whose it is, its roles
   and its token. A node keeps none of that by link, so links that go from one
   client to the next (links.rs) hand nothing on.

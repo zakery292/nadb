@@ -32,6 +32,9 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]`: read and checked (1176, 1221), without effect: nadb chooses by itself |
 | `TABLE`, `VALUES` | `TABLE t`, `VALUES ROW(...), ...` wherever a query may stand, with `ORDER BY` and `LIMIT`. As MySQL 8.0.45, a `VALUES` statement by itself ignores its `ORDER BY` |
 | `INSERT ... SET` | Also `REPLACE`, `ON DUPLICATE KEY UPDATE`, and values that name columns set before |
+| `ON DUPLICATE KEY UPDATE` | Its values see the table and, in `INSERT ... SELECT`, the tables of the SELECT (a name both have: 1052; none after GROUP BY, an aggregate or UNION: 1054), the row's alias (`AS new`, `AS new(a, b)`), subqueries over all of them, and `database.table.column`. Names are checked also if no row is there twice |
+| Subqueries in `VALUES` | `INSERT INTO t VALUES (1, (SELECT ...))`; one that reads `t` itself is 1093 |
+| Duplicate keys | 1062 `Duplicate entry '1-a' for key 't.uk'`, character for character as MySQL's (prefixes, `\x` for bytes, 64 bytes at most). The key named is the one MySQL meets first: the primary key, then unique keys without NULLs, then the other unique ones |
 | UNION | `UNION [ALL | DISTINCT]`, parenthesized members, ORDER BY / LIMIT on the union (names and positions of its result columns), in subqueries and derived tables. Names come from the first member; a DISTINCT member removes duplicates from everything before it. DISTINCT compares values exactly (case and accents count, unlike a `_ci` column) |
 | String functions | `SUBSTRING`/`SUBSTR`/`MID` (also `FROM ... FOR ...`, negative positions), `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `SPACE`, `LOCATE`, `INSTR`, `POSITION`, `REPLACE`, `INSERT`, `REVERSE`, `TRIM` (`BOTH`/`LEADING`/`TRAILING ... FROM`), `LTRIM`, `RTRIM`, `CONCAT_WS`, `ASCII`, `STRCMP`: 44 expressions answered as MySQL 8.0 does (compared on a MySQL server). `GROUP_CONCAT(... ORDER BY ... SEPARATOR '...')` likewise (7 of 7) |
 | Bits | `&`, `\|`, `^`, `~`, `<<`, `>>` over numbers and over binary strings of one length (3513 otherwise), `BIT_COUNT`, `BIT_LENGTH`; `BIT_AND`, `BIT_OR`, `BIT_XOR`, also as window functions over numbers |
@@ -51,6 +54,8 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are exact (the rounding of each addition is not kept); MySQL adds one by one, so its last digits can differ: `SUM(m - CAST('4.5' AS DOUBLE))` -50.17 where MySQL gives -50.170000000000016, 0 where it gives -4.44e-16. DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
+| Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
+| Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: every row gets the values from before the statement, as standard SQL. MySQL writes the first table of its plan at once and the later rows read the new value, so its answer turns on the plan it picks |
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
@@ -461,7 +466,7 @@ packets tell of the last statement; every other statement begins a new list.
 1024 are kept, the others counted; `sql_notes = 0` leaves notes out.
 There is a warning, with MySQL's code and words, for:
 
-- what a write did not do: rows left out by `INSERT IGNORE`, tables that
+- what a write with `IGNORE` left out or changed (below), tables that
   `IF EXISTS` did not find and `IF NOT EXISTS` found;
 - `/`, `%`, `DIV` by 0 and the logarithm of 0 or less in a query;
 - a text that is no number or date where one is asked for: in `+ - * / %`,
@@ -481,6 +486,26 @@ or leaves rows out may work a value out more or fewer times than MySQL, and
 warns as often. `max_error_count` over 1024 is refused. For accounts that do
 not manage accounts, a warning about a value read through a view does not show
 that value (doc 06 §3.5).
+
+## IGNORE
+
+`INSERT IGNORE`, `UPDATE IGNORE` and `DELETE IGNORE` go on where the statement
+would fail, with a warning for each (`crates/nadb-sql/src/adjust.rs`):
+
+- a row that would be there twice (1062), break a foreign key (1451, 1452), a
+  CHECK (3819) or a view's CHECK OPTION (1369) is left as it was, with all that its
+  foreign keys would have changed;
+- a value that a column cannot hold becomes the nearest one it can: the end of a
+  number's range (1264), the number a text begins with (1265), 0 (1366), a text
+  that is cut (1265) or has `?` for what the character set has not (1366), the
+  zero date (1264, 1265), `''` for no member of an ENUM (1265); NULL and no
+  value at all in a NOT NULL column become the type's 0 (1048, 1364).
+
+Still an error with IGNORE: a subquery that gives several rows (1242: MySQL goes
+on), a date or time given to a number column, bytes given to a number column or to
+one of another character set than UTF-8, a DOUBLE that is too long for a text column, and
+a text in JSON given to a number column. In a joined UPDATE the warnings of all values
+come before those of all rows.
 
 ## ANALYZE, OPTIMIZE, CHECK, REPAIR TABLE
 
@@ -546,8 +571,7 @@ has `ADD CHECK`, `DROP CHECK | CONSTRAINT` and `ALTER CHECK | CONSTRAINT name
 [NOT] ENFORCED`; the rows there are checked before one takes effect. Names,
 and what MySQL refuses (3812 to 3823, 3959), are as in MySQL.
 `information_schema.CHECK_CONSTRAINTS` gives the condition as it was written;
-MySQL writes it out anew (`` (`a` > 0) ``). `UPDATE IGNORE` fails on a row that
-MySQL would leave as it was.
+MySQL writes it out anew (`` (`a` > 0) ``).
 
 **Tables of an older nadb**, which kept a `CHECK` and did not ask it, open as
 before. From then on it holds for every row written. Rows there already are not
@@ -618,8 +642,15 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
   list): `SET` of anything but the settings above; named time zones in `CONVERT_TZ`
   give NULL, as in MySQL without zone tables.
-- `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE v = t.v`, with a column of the
-  SELECT: refused; `VALUES(column)` works.
+- In `ON DUPLICATE KEY UPDATE`, refused (1235): a column of the tables of a
+  `SELECT DISTINCT` (put it in a derived table), a subquery that reads the table
+  inserted into, `VALUES()` inside a subquery (name the row: `VALUES (...) AS new`),
+  a subquery when the INSERT goes through a view, `DEFAULT(column)`.
+- `ALTER TABLE ... ADD UNIQUE` may name another of two texts that are equal in the
+  collation ('a' for 'A') than MySQL does. A duplicate entry longer than 64
+  bytes is cut before a character, not in it. After an ALTER adds a unique key, a row
+  that is there twice by several keys is told by the key that MySQL
+  names once the table is built anew.
 - A number of more than 38 digits is refused (1690); digits after the 30th
   decimal are rounded away where MySQL shows them. `SQL_CALC_FOUND_ROWS` belongs to
   the statement's first SELECT; MySQL also takes it in brackets before a UNION and

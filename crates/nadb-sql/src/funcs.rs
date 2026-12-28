@@ -40,6 +40,8 @@ struct Kept {
     /// It reads through a view: a warning's value may be of a row that the
     /// view leaves out.
     views: bool,
+    /// The columns an INSERT IGNORE was given a NULL for.
+    nulls: Vec<String>,
 }
 
 impl std::fmt::Debug for Extra {
@@ -70,6 +72,15 @@ impl Extra {
     }
     pub fn note(&self, code: u16, text: impl Into<String>) {
         self.kept().warned.add(crate::warn::Level::Note, code, text);
+    }
+    /// Is this the statement's first NULL for the column?
+    pub(crate) fn first_null(&self, column: &str) -> bool {
+        let mut k = self.kept();
+        let first = !k.nulls.iter().any(|n| n == column);
+        if first {
+            k.nulls.push(column.to_string());
+        }
+        first
     }
     /// What the statement warned of so far (once).
     pub fn warned(&self) -> crate::warn::Warned {
