@@ -5,6 +5,7 @@
 // or { sql, see } where answers cannot be the same word for word:
 //   see: 'columns'  only the titles of the columns are compared
 //   see: 'works'    only that it is answered, as MySQL does
+// ({db} in a statement is the database.)
 // What stands here is measured, nothing else: a feature not on the list is
 // not covered, and one small example is not the whole of a feature.
 
@@ -48,6 +49,7 @@ const FEATURES = {
   Joins: [
     ['INNER, LEFT, CROSS JOIN', '', 'SELECT p.id a, q.id b FROM fp p LEFT JOIN fq q ON q.g = p.g ORDER BY 1, 2', 'SELECT COUNT(*) x FROM fp CROSS JOIN fq'],
     ['RIGHT JOIN', 'M3.3', 'SELECT p.id a, q.id b FROM fp p RIGHT JOIN fq q ON q.g = p.g ORDER BY 1, 2'],
+    ['database.table.column', '', 'SELECT {db}.fp.id, {db}.q.t FROM fp JOIN fq q ON {db}.fp.id = {db}.q.id ORDER BY {db}.fp.id'],
     ['USING', '', 'SELECT id, fp.t a, fq.t b FROM fp JOIN fq USING (id) ORDER BY id'],
     ['SELECT * over USING', '', 'SELECT * FROM (SELECT id, g FROM fp) a JOIN (SELECT id, t FROM fq) b USING (id) ORDER BY id'],
     ['NATURAL JOIN', '', 'SELECT COUNT(*) x FROM fp NATURAL JOIN (SELECT id, g FROM fq) z'],

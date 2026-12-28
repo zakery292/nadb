@@ -2536,7 +2536,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         break;
                     }
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                    let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+                    let stmt = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
                         // (Not into a temporary table: the shared catalog has none.
                         // Nor at a time that SET timestamp says.)
@@ -2867,7 +2867,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
             format!(
                 "{{\"name\":\"{}\",\"table\":\"{}\",{}\"type\":{}}}",
                 esc(&c.name),
-                esc(&c.table),
+                esc(nadb_sql::fullname::shown(&c.table)),
                 // MySQL's flags (P250): both protocols' column definitions.
                 rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
                 match (&c.kind, c.sort) {

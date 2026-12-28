@@ -128,11 +128,11 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
             SelItem::Joined(_) => {}
             SelItem::Wild(q) => {
                 let before = items.len();
-                for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| x.binding.eq_ignore_ascii_case(q))) {
+                for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| crate::fullname::called(&x.binding, q))) {
                     items.extend(src.def.columns.iter().filter(|c| !hidden(&c.name)).map(|c| (Expr::Col(Some(src.binding.clone()), c.name.clone()), c.name.clone())));
                 }
                 if items.len() == before {
-                    return Err(q.as_ref().map_or("SELECT * needs a FROM".into(), |q| format!("unknown table {} in {}.*", q, q)));
+                    return Err(q.as_ref().map_or("SELECT * needs a FROM".into(), |q| format!("Unknown table '{}'", q.replace(crate::query::upsert::OF_DB, "."))));
                 }
             }
             SelItem::Expr(e, alias) => {
@@ -188,10 +188,12 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     let mut bad = None;
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
-            let found = items.iter().find(|(e, t)| t.eq_ignore_ascii_case(n) && q.is_none_or(|q| matches!(e, Expr::Col(p, _) if p.as_ref().is_none_or(|p| p.eq_ignore_ascii_case(q)))));
+            let found = items.iter().find(|(e, t)| t.eq_ignore_ascii_case(n) && q.is_none_or(|q| matches!(e, Expr::Col(p, _) if p.as_ref().is_none_or(|p| called(p, q)))));
+            // (A column selected under another name.)
+            let found = found.or_else(|| locate(&sources, q, n).and_then(|_| items.iter().find(|(e, _)| same_item(&sources, e, &Expr::Col(q.map(str::to_string), n.to_string())))));
             match found {
                 Some((e, t)) if first(e).is_some() => bad = Some(format!("You cannot use the alias '{}' of an expression containing a window function in this context.", t)),
-                None if !grouped && !n.starts_with('@') => bad = bad.take().or(Some(format!("unknown column {} in the having clause", n))),
+                None if !grouped && !n.starts_with('@') => bad = bad.take().or(Some(unknown_column(q, n, "having clause"))),
                 _ => {}
             }
             found.map(|(e, _)| e.clone())

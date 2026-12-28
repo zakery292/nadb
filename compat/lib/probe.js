@@ -23,7 +23,7 @@ async function probe(nadbAt, mysqlAt, db) {
       const answers = await each(async (s, i) => { // a connection of its own: settings and locks end with it
         for (const sql of FIXTURE) { const a = await s.ask(sql); if (a.error) throw new Error(`the tables of the probe on ${s.name}: ${text(a)}`); }
         const got = [];
-        for (const st of statements) got.push(await s.ask(st.sql || st));
+        for (const st of statements) got.push(await s.ask((st.sql || st).replace(/\{db\}/g, db)));
         await s.ask('ROLLBACK');
         if (i) for (const sql of ROUTINES) await s.ask(sql);
         return got;

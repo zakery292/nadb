@@ -703,7 +703,7 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             return eval(&Expr::In { e: e.clone(), list: lits, not: *not }, row, ctx);
         }
         Expr::Lit(l) => lit_value(l),
-        Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?,
+        Expr::Col(q, n) => row(q.as_deref(), n).ok_or_else(|| if n.starts_with('@') { format!("unknown column {}", n) } else { crate::query::unknown_column(q.as_deref(), n, "field list") })?,
         Expr::Keyword(k, p) => match k.as_str() {
             "UTC_TIMESTAMP" => Value::Text(crate::zone::shifted(&ctx.now_at(p.unwrap_or(0) as u8), -crate::zone::offset())),
             "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIME" | "LOCALTIMESTAMP" => Value::Text(ctx.now_at(p.unwrap_or(0) as u8)),
@@ -950,6 +950,28 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
         }
         // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
         // by no zero.
+        // Texts are compared under the collation of the columns among them.
+        Expr::Func(name, args) if matches!(name.as_str(), "greatest" | "least") && args.len() > 1 => {
+            let mut vals = args.iter().map(|x| ev(x, ctx)).collect::<Result<Vec<_>, _>>()?;
+            let mode = mode_all(&args.iter().collect::<Vec<_>>(), name, ctx)?;
+            if !vals.iter().all(|v| matches!(v, Value::Text(_) | Value::Bytes(_))) {
+                return func(name, vals, ctx);
+            }
+            let (want, mode) = (if name == "greatest" { Ordering::Greater } else { Ordering::Less }, mode.or(Some(TextMode::Folded { pad: false })));
+            let mut best = 0;
+            for i in 1..vals.len() {
+                // (Of equal ones GREATEST gives the last.)
+                let by = compare_in(&vals[i], &vals[best], mode);
+                if by == Some(want) || by == Some(Ordering::Equal) && want == Ordering::Greater {
+                    best = i;
+                }
+            }
+            let binary = vals.iter().any(|v| matches!(v, Value::Bytes(_)));
+            match vals.swap_remove(best) {
+                Value::Text(t) if binary => Value::Bytes(t.into_bytes()),
+                v => v,
+            }
+        }
         Expr::Func(name, args) if name == "if" && args.len() == 3 => {
             let yes = truth(&ev(&args[0], ctx)?) == Some(true);
             ev(&args[if yes { 1 } else { 2 }], ctx)?

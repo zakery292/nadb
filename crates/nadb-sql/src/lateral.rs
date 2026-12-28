@@ -74,10 +74,10 @@ pub(super) fn run(sel: &Select, at: usize, sub: &Select, ov: &Derived, ctx: &mut
     let mut told: Vec<bool> = Vec::new();
     let mut one = |row: &[Value], ctx: &mut Ctx| -> Result<Vec<Vec<Value>>, String> {
         let near = |q: Option<&str>, n: &str| {
-            let at = locate(&before, q, n)?;
-            if q.is_none() && ambiguous(&before, n) {
-                twice.borrow_mut().get_or_insert_with(|| n.to_string());
+            if ambiguous(&before, q, n) {
+                twice.borrow_mut().get_or_insert_with(|| super::told(q, n));
             }
+            let at = locate(&before, q, n)?;
             let i = reads.iter().position(|r| *r == at)?;
             Some(match (&row[i], &before[at.0].def.columns[at.1].kind) {
                 (Value::Text(t), Kind::Json) => Value::Json(t.clone()),
@@ -167,7 +167,7 @@ fn key_of(reads: &[(usize, usize)], cols: &[Expr], before: &Sources) -> Expr {
 /// alone is taken for its, and is an error there if it is not.
 pub(super) fn sibling(before: &[TableRef], q: Option<&str>, n: &str, cat: &Catalog, s: &Session) -> bool {
     before.iter().any(|t| match q {
-        Some(q) => binding(t).eq_ignore_ascii_case(q),
+        Some(q) => called(binding(t), q),
         None => match &t.sub {
             Some(_) => true,
             None => cat.get(&format!("{}.{}", t.db.as_deref().unwrap_or(&s.database), t.name)).is_none_or(|d| d.column(n).is_some()),

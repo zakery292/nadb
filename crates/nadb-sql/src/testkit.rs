@@ -46,7 +46,7 @@ impl Db {
         Catalog::load(self).unwrap()
     }
     pub fn stmt(sql: &str) -> Stmt {
-        crate::parse_script(sql).unwrap_or_else(|e| panic!("{}: {}", sql, e)).remove(0).stmt
+        crate::parse_in(sql, "app").unwrap_or_else(|e| panic!("{}: {}", sql, e)).remove(0).stmt
     }
     /// A write.
     pub fn run(&self, sql: &str) -> Result<Outcome, String> {

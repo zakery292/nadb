@@ -27,6 +27,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Rows | `(a, b) = (1, 2)`, `<`, `<=>`, `ROW(a, b)`, nested; `(a, b) IN ((1, 2), (3, 4))`; a row of a subquery, `(a, b) IN (SELECT ...)`. Read as the comparisons of their columns, so types, collations and indexes are as for single values. Another number of columns: 1241 |
 | `ANY`, `ALL`, `SOME` | With every comparison, and with rows for `= ANY` and `<> ALL` (as MySQL). No rows: `ALL` is true, `ANY` false; a NULL that would decide makes the answer NULL |
 | `LIKE ... ESCAPE` | One character or none (1210 otherwise) |
+| `database.table.column` | In every clause of a SELECT, INSERT, REPLACE, UPDATE, DELETE and CREATE VIEW, and `database.table.*`; the names of a database and a table match exactly (1054 otherwise). Two tables of one name in two databases can stand in one FROM: `t.c` is then the one that has the column, 1052 if both have it, and after USING or NATURAL the last one, as in MySQL. In CHECK, generated columns and defaults what stands before a column is not looked at (as MySQL). Not in `SHOW ... WHERE` (1235) |
 | `USING`, `NATURAL` | `NATURAL [LEFT \| RIGHT] JOIN`; `SELECT *` gives each shared column once, first |
 | `LATERAL` | A derived table that names columns of the tables before it. Run once for each different set of values they have, and held with them as the key: many different values mean many runs. In a `LEFT JOIN` too. `EXPLAIN` of one that names such columns is refused (1235), and one inside brackets that names a table outside them |
 | Index hints | `USE`, `FORCE`, `IGNORE INDEX \| KEY [FOR JOIN \| ORDER BY \| GROUP BY]`: read and checked (1176, 1221), without effect: nadb chooses by itself |
@@ -61,8 +62,8 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
-| `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected. A column that is not grouped is not refused (no 1140 / 1055) |
-| `GREATEST`, `LEAST` | Numbers, texts and dates |
+| `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected (by its title or its column). A column that is not grouped is not refused (no 1140 / 1055) |
+| `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
 | COUNT(*) | `SELECT COUNT(*) FROM t` with no WHERE / JOIN / GROUP BY walks the narrowest index's keys and reads no rows (2.55 M rows: 0.95 s, against 4.2 s reading rows) |
 | Foreign keys | enforced (doc 04): 1452 for a child without its parent, 1451 for a parent with children under RESTRICT / NO ACTION; CASCADE and SET NULL on delete and update, 15 levels deep. `SET FOREIGN_KEY_CHECKS = 0` turns checks off for the connection, as in MySQL; restore loads that way, as dumps do |
 | information_schema | `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` made from the catalog per query (`crates/nadb-sql/src/infoschema.rs`); `VIEWS`, `TRIGGERS`, `ROUTINES` empty |
@@ -570,6 +571,11 @@ not look again.) To mend a table:
   compares the two values; MySQL finds no parent for some that are equal, and
   finds one for `'b'` in `'b '`. In a PAD SPACE collation a tab or another
   control character sorts after the end of a text, not before it.
+- An aggregate in the list, HAVING or ORDER BY of a subquery that names only
+  columns of the query around it, `SELECT (SELECT SUM(t.a) FROM u) FROM t`, is
+  refused (1235): MySQL makes it an aggregate of that outer query. Not seen when
+  the column is one more subquery further in, `MAX((SELECT t.a))`: that is worked
+  out in the subquery.
 - YEAR: a user variable, a subquery or a date beside a YEAR column: `y = @v`
   is read as a constant (MySQL: as it is), `y = (SELECT 5)` and `y = DATE'2005-01-01'`
   are not (MySQL: as 2005). A date or bytes (x'41') stored into a YEAR are refused.

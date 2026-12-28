@@ -867,6 +867,10 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("as window function is not supported yet", 1235, "42000"),
         ("histogram is not supported yet", 1235, "42000"),
         ("in locking clause.", 3568, "HY000"),
+        ("from one of the selects cannot be used in global order clause", 1250, "42000"),
+        ("' in 'field list'", 1054, "42S22"),
+        ("of the form database.table.column is not supported yet", 1235, "42000"),
+        (" here and one in the query around it, is not supported yet", 1235, "42000"),
         ("to database 'information_schema'", 1044, "42000"),
         ("<window function>(distinct ..)", 1235, "42000"),
         ("groups is not supported yet", 1235, "42000"),
@@ -1419,7 +1423,7 @@ impl Conn {
     fn value_read(&mut self, text: &str) -> Result<String, String> {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         let sql = format!("SELECT ({})", text);
-        match nadb_sql::parse_script(&sql).map(|mut s| s.remove(0).stmt) {
+        match nadb_sql::parse_in(&sql, &self.db).map(|mut s| s.remove(0).stmt) {
             Ok(st) => self.check_stmt(&st).map_err(|(c, m)| refuse(c, &m))?,
             Err(e) => return Err(refuse(1064, &e.to_string())),
         }
@@ -1485,7 +1489,7 @@ impl Conn {
                     Some(Ok(p)) => p.text(),
                     None => filled,
                 };
-                match nadb_sql::parse_script(&filled) {
+                match nadb_sql::parse_in(&filled, &self.db) {
                     Ok(s) if s.len() == 1 && !matches!(&s[0].stmt, nadb_sql::ast::Stmt::Other(w) if !KNOWN.contains(&w.as_str()) && !matches!(w.as_str(), "SET" | "FLUSH")) => {}
                     Ok(s) if s.len() == 1 => return Err((1064, "42000", format!("You have an error in your SQL syntax near '{}'", text.chars().take(60).collect::<String>()))),
                     Ok(_) => return Err((1064, "42000", "You have an error in your SQL syntax: PREPARE takes one statement".into())),
@@ -2832,7 +2836,7 @@ impl Conn {
             let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let text = format!("SELECT {}", rest);
             let mut local = None;
-            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)) {
+            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)) {
                 if let Err((code, msg)) = self.check_stmt(&st) {
                     self.err(code, "42000", &msg);
                     return false;
@@ -2872,7 +2876,7 @@ impl Conn {
             }
             return self.account_stmt(st, more);
         }
-        let parsed = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt));
+        let parsed = nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt));
         use nadb_sql::ast::Stmt;
         if let Ok(Some(st)) = &parsed {
             if let Err((code, msg)) = self.check_stmt(st) {

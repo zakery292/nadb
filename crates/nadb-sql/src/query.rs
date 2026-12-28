@@ -24,6 +24,7 @@ use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unit
 use crate::catalog::*;
 use crate::adjust::At;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
+use crate::fullname::{called, shown};
 use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
@@ -267,18 +268,74 @@ fn check_names(e: &Expr, sources: &Sources, clause: &str) -> Result<(), String> 
     let mut err = None;
     walk(e, &mut |x| if let Expr::Col(q, n) = x {
         if err.is_none() && !n.starts_with('@') {
-            if locate(sources, q.as_deref(), n).is_none() {
-                err = Some(format!("unknown column {}{}", q.as_ref().map(|q| format!("{}.", q)).unwrap_or_default(), n));
-            } else if q.is_none() && ambiguous(sources, n) {
-                err = Some(format!("Column '{}' in {} is ambiguous", n, clause));
+            if ambiguous(sources, q.as_deref(), n) {
+                err = Some(format!("Column '{}' in {} is ambiguous", told(q.as_deref(), n), clause));
+            } else if locate(sources, q.as_deref(), n).is_none() {
+                err = Some(unknown_column(q.as_deref(), n, clause));
             }
         }
     });
     err.map_or(Ok(()), Err)
 }
 
-/// Do several tables have this column (other than by USING it)?
-fn ambiguous(sources: &Sources, n: &str) -> bool {
+/// (`q` as fullname.rs may have made it.)
+fn told(q: Option<&str>, n: &str) -> String {
+    upsert::told(q.map(shown), n)
+}
+
+/// Are two items of a SELECT the same, or the same column?
+fn same_item(sources: &Sources, a: &Expr, b: &Expr) -> bool {
+    let at = |e: &Expr| if let Expr::Col(q, n) = e { locate(sources, q.as_deref(), n) } else { None };
+    a == b || at(a).is_some_and(|x| at(b) == Some(x))
+}
+
+/// Do two items that differ have the title `n`? (ORDER BY n is refused then.)
+fn titled_twice(sources: &Sources, cols: &[Column], exprs: &[Expr], q: Option<&str>, n: &str) -> bool {
+    let mut of = cols.iter().zip(exprs).filter(|(c, _)| c.name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&c.table, q))).map(|(_, e)| e);
+    of.next().is_some_and(|a| !of.all(|b| same_item(sources, a, b)))
+}
+
+pub(crate) const OUTER_AGGREGATE: &str = "an aggregate in a subquery over columns of the query around it is not supported yet";
+
+/// An aggregate in a subquery's own list, HAVING or ORDER BY over columns of
+/// the query around it only: MySQL makes it an aggregate of that query.
+fn outer_aggregate(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> bool {
+    let mut subs = Vec::new();
+    walk(e, &mut |x| if let Expr::Subquery(q) | Expr::Exists(q) = x {
+        subs.push(q);
+    });
+    subs.iter().flat_map(|q| std::iter::once(&***q).chain(q.union.iter().map(|m| &m.1))).any(|q| {
+        let tables: Vec<TableRef> = q.from.iter().chain(q.joins.iter().map(|j| &j.table)).cloned().collect();
+        let items = q.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+        let (mut found, mut over) = (false, Vec::new());
+        items.chain(&q.having).chain(q.order_by.iter().map(|(e, _)| e)).for_each(|e| walk(e, &mut |x| match x {
+            Expr::Func(n, a) if n == window::OVER => over.extend(a.first().map(std::ptr::from_ref)),
+            x if is_agg(x) && !over.contains(&std::ptr::from_ref(x)) => {
+                let (mut out, mut own) = (false, false);
+                walk(x, &mut |c| if let Expr::Col(q, n) = c {
+                    let q = q.as_deref();
+                    let inside = lateral::sibling(&tables, q, n, cat, s);
+                    own |= inside;
+                    out |= !inside && locate(sources, q, n).is_some();
+                });
+                found |= out && !own;
+            }
+            _ => {}
+        }));
+        found
+    })
+}
+
+pub(crate) fn unknown_column(q: Option<&str>, n: &str, clause: &str) -> String {
+    format!("Unknown column '{}' in '{}'", told(q, n), clause)
+}
+
+/// Do several tables have this column (other than by USING it)? With a
+/// table before it: two of that name, in two databases.
+fn ambiguous(sources: &Sources, q: Option<&str>, n: &str) -> bool {
+    if let Some(q) = q {
+        return sources.len() > 1 && locate(sources, Some(q), n).is_none() && sources.iter().filter(|x| called(&x.binding, q) && x.def.column(n).is_some()).count() > 1;
+    }
     sources.len() > 1 && sources.iter().filter(|x| x.def.column(n).is_some() && !x.using.iter().any(|u| u.eq_ignore_ascii_case(n))).count() > 1
 }
 
@@ -295,7 +352,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
         let def = cat.get(&full).cloned().ok_or_else(|| format!("table {} does not exist", full))?;
         let binding = binding(t).to_ascii_lowercase();
         if out.iter().any(|x| x.binding == binding && x.db.eq_ignore_ascii_case(&db)) {
-            return Err(format!("Not unique table/alias: '{}'", self::binding(t)));
+            return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
         }
         hinted(t, &def)?;
         out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
@@ -415,7 +472,7 @@ fn hinted(t: &TableRef, def: &TableDef) -> Result<(), String> {
     for h in &t.hints {
         let begins = names.iter().filter(|n| n.get(..h.len()).is_some_and(|b| b.eq_ignore_ascii_case(h))).count();
         if begins != 1 && !names.iter().any(|n| n.eq_ignore_ascii_case(h)) {
-            return Err(format!("Key '{}' doesn't exist in table '{}'", h, binding(t)));
+            return Err(format!("Key '{}' doesn't exist in table '{}'", h, shown(binding(t))));
         }
     }
     Ok(())
@@ -455,8 +512,13 @@ fn locate_in(sources: &[Source], q: Option<&str>, n: &str) -> Option<(usize, usi
     match q {
         Some(q) => {
             let q = q.to_ascii_lowercase();
-            let si = sources.iter().position(|s| s.binding == q)?;
-            sources[si].def.column(n).map(|c| (si, c))
+            if let Some(si) = sources.iter().position(|s| s.binding == q) {
+                return sources[si].def.column(n).map(|c| (si, c));
+            }
+            // (One of two of that name: the one that has the column. If both
+            // have it the last one, joined with USING, else none: as MySQL.)
+            let of: Vec<_> = sources.iter().enumerate().filter(|(_, s)| called(&s.binding, &q)).filter_map(|(si, s)| s.def.column(n).map(|c| (si, c))).collect();
+            of.last().copied().filter(|x| of.len() == 1 || !sources[x.0].using.is_empty())
         }
         None => sources.iter().enumerate().find_map(|(si, s)| s.def.column(n).map(|c| (si, c))),
     }
@@ -480,7 +542,8 @@ fn modes_for(sources: &[Source]) -> crate::eval::Modes {
         match q {
             Some(q) => {
                 let q = q.to_ascii_lowercase();
-                t.iter().find(|(b, _)| *b == q).map(|(_, d)| d.clone())
+                let of = t.iter().find(|(b, _)| *b == q).or_else(|| t.iter().rev().find(|(b, d)| called(b, &q) && d.column(n).is_some()));
+                of.map(|(_, d)| d.clone())
             }
             None => t.iter().find(|(_, d)| d.column(n).is_some()).map(|(_, d)| d.clone()),
         }
@@ -4710,7 +4773,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 let mut any = false;
                 for src in sources.iter() {
                     if let Some(q) = q {
-                        if !src.binding.eq_ignore_ascii_case(q) {
+                        if !called(&src.binding, q) {
                             continue;
                         }
                     }
@@ -4721,13 +4784,17 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                 }
                 if !any {
-                    return Err(format!("unknown table {} in {}.*", q.clone().unwrap_or_default(), q.clone().unwrap_or_default()));
+                    return Err(format!("Unknown table '{}'", q.as_ref().map(|q| q.replace(upsert::OF_DB, ".")).unwrap_or_default()));
                 }
             }
             SelItem::Expr(e, alias) => {
                 let mut col = match e {
                     Expr::Col(q, n) if !n.starts_with('@') => {
-                        let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| format!("unknown column {}", n))?;
+                        let (si, ci) = locate(&sources, q.as_deref(), n).ok_or_else(|| {
+                            // (An item before it may be the one that is told.)
+                            let first = sel.items.iter().find_map(|i| if let SelItem::Expr(e, _) = i { check_names(e, &sources, "field list").err() } else { None });
+                            first.unwrap_or_else(|| unknown_column(q.as_deref(), n, "field list"))
+                        })?;
                         let src = &sources[si];
                         let c = &src.def.columns[ci];
                         Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
@@ -4758,18 +4825,27 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     // HAVING may name select aliases; without groups it filters rows, and
     // names nothing but what is selected.
     let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
-    let mut unknown = None;
+    let (mut unknown, mut twice) = (None, None);
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
-            let found = (0..cols.len()).find(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| cols[i].table.eq_ignore_ascii_case(q)));
+            let mut titled = (0..cols.len()).filter(|&i| cols[i].name.eq_ignore_ascii_case(n) && q.is_none_or(|q| called(&cols[i].table, q)));
+            let found = titled.next();
+            if found.is_some_and(|i| !titled.all(|j| same_item(&sources, &exprs[i], &exprs[j]))) {
+                twice = twice.take().or(Some(format!("Column '{}' in having clause is ambiguous", told(q, n))));
+            }
+            // (A column selected under another name.)
+            let found = found.or_else(|| locate(&sources, q, n).and_then(|_| exprs.iter().position(|e| same_item(&sources, e, &Expr::Col(q.map(str::to_string), n.to_string())))));
             if found.is_none() && !n.starts_with('@') {
-                unknown = unknown.take().or(Some(n.to_string()));
+                unknown = unknown.take().or(Some(unknown_column(q, n, "having clause")));
             }
             found.map(|i| exprs[i].clone())
         })
     });
-    if let (false, Some(n)) = (grouped, unknown) {
-        return Err(format!("unknown column {} in the having clause", n));
+    if let Some(e) = twice.or(unknown.filter(|_| !grouped)) {
+        return Err(e);
+    }
+    if sel.having.as_ref().is_some_and(|h| outer_aggregate(h, &sources, cat, s)) {
+        return Err(OUTER_AGGREGATE.into());
     }
     let and = |a: Option<Expr>, b: Option<Expr>| match (a, b) {
         (Some(a), Some(b)) => Some(Expr::Binary("and".into(), Box::new(a), Box::new(b))),
@@ -4793,33 +4869,47 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
     let mut plain = true; // columns, values, operators and aggregates only
     let mut subquery = false;
-    let clauses = sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))).map(|e| (e, false, "on clause")).chain(sel.filter.iter().map(|e| (e, false, "where clause")));
-    let clauses = clauses.chain(exprs.iter().map(|e| (e, false, "field list"))).chain(sel.group_by.iter().map(|e| (e, true, "group statement")));
+    // (In the order MySQL looks: which error is told goes by it.)
+    let clauses = exprs.iter().map(|e| (e, false, "field list")).chain(sel.filter.iter().map(|e| (e, false, "where clause")));
+    let clauses = clauses.chain(sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))).map(|e| (e, false, "on clause")));
+    let clauses = clauses.chain(sel.group_by.iter().map(|e| (e, true, "group statement")));
     let clauses = clauses.chain(sel.having.iter().map(|e| (e, true, "having clause"))).chain(sel.order_by.iter().map(|(e, _)| (e, true, "order clause")));
     for (e, aliases, clause) in clauses {
-        let mut unknown = None;
-        let mut twice = None;
+        // The first name that will not do, and whether two tables have it.
+        let mut bad = None;
+        let mut summed = false;
         walk(e, &mut |x| match x {
             Expr::Col(_, n) if n.starts_with('@') => {}
             Expr::Col(q, n) => match locate(&sources, q.as_deref(), n) {
                 Some((si, c)) => {
                     need[si][c] = true;
-                    if q.is_none() && twice.is_none() && ambiguous(&sources, n) && !(aliases && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
-                        twice = Some(n);
+                    if aliases && std::ptr::eq(x, e) && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                        bad = bad.or(Some((q, n, true)));
+                    }
+                    if q.is_none() && bad.is_none() && ambiguous(&sources, None, n) && !(aliases && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n))) {
+                        bad = Some((q, n, true));
                     }
                 }
-                None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {}
-                None => unknown = unknown.or(Some(n)),
+                None if aliases && q.is_none() && cols.iter().any(|c| c.name.eq_ignore_ascii_case(n)) => {
+                    if !sources.is_empty() && titled_twice(&sources, &cols, &exprs, q.as_deref(), n) {
+                        bad = bad.or(Some((q, n, true)));
+                    }
+                }
+                None if ambiguous(&sources, q.as_deref(), n) => bad = bad.or(Some((q, n, true))),
+                None => bad = bad.or(Some((q, n, false))),
             },
-            Expr::Subquery(_) | Expr::Exists(_) => (plain, subquery) = (false, true),
+            Expr::Subquery(_) | Expr::Exists(_) => {
+                (plain, subquery) = (false, true);
+                summed |= !matches!(clause, "where clause" | "on clause" | "group statement") && outer_aggregate(x, &sources, cat, s);
+            }
             Expr::Func(..) if !is_agg(x) => plain = false,
             _ => {}
         });
-        if let Some(n) = unknown {
-            return Err(format!("unknown column {}", n));
+        if let Some((q, n, twice)) = bad {
+            return Err(if twice { format!("Column '{}' in {} is ambiguous", told(q.as_deref(), n), clause) } else { unknown_column(q.as_deref(), n, clause) });
         }
-        if let Some(n) = twice {
-            return Err(format!("Column '{}' in {} is ambiguous", n, clause));
+        if summed {
+            return Err(OUTER_AGGREGATE.into());
         }
     }
     if !subquery {
@@ -5827,8 +5917,11 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        conjuncts(&typed(&with_session(f, s), &sources, true)?, &mut conds);
+        let f = with_session(f, s);
+        check_names(&f, &sources, "where clause")?;
+        conjuncts(&typed(&f, &sources, true)?, &mut conds);
     }
+    order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
     if explain::on() {
         explain::written(&sources, &conds, order_by, rd, ctx)?;
@@ -5907,8 +6000,13 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     let named = |q: &str| q.eq_ignore_ascii_case(binding(&u.table));
     let mut targets: Vec<(usize, Expr)> = Vec::new();
     for (q, c, e) in &u.sets {
-        let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| format!("unknown column {}{} in {}", q.as_ref().map(|q| format!("{}.", q)).unwrap_or_default(), c, t.name))?;
+        let i = t.column(c).filter(|_| q.as_deref().is_none_or(named)).ok_or_else(|| unknown_column(q.as_deref(), c, "field list"))?;
         settable(&t, i)?;
+        if !matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT")) {
+            let mut own = one_source(&t);
+            own.list[0].binding = binding(&u.table).to_ascii_lowercase();
+            check_names(e, &own, "field list")?;
+        }
         targets.push((i, for_table(&into_kind(&with_session(e, s), &t.columns[i].kind, &one_source(&t)), &t)));
     }
     let set: Vec<usize> = targets.iter().map(|(c, _)| *c).collect();
@@ -6026,22 +6124,32 @@ fn all_tables<'a>(table: &'a TableRef, joins: &'a [Join]) -> impl Iterator<Item 
     std::iter::once(table).chain(joins.iter().map(|j| &j.table))
 }
 
-/// The table each assignment of an UPDATE names (None: named without one).
+/// The table each assignment of an UPDATE names (None: named without one,
+/// or by a name that two have).
 fn set_table(u: &Update, q: Option<&str>) -> Result<Option<usize>, String> {
     let Some(q) = q else { return Ok(None) };
     let at = all_tables(&u.table, &u.joins).position(|t| binding(t).eq_ignore_ascii_case(q));
-    at.map(Some).ok_or_else(|| format!("unknown column {}.* in field list", q))
+    if at.is_none() && all_tables(&u.table, &u.joins).any(|t| called(binding(t), q)) {
+        return Ok(None);
+    }
+    at.map(Some).ok_or_else(|| unknown_column(Some(q), "*", "field list"))
 }
 
-/// The tables a DELETE over several takes rows from: an aliased one by its
+/// The tables a DELETE over several takes rows from (two of one name in two
+/// databases: only without aliases): an aliased one by its
 /// alias only (as MySQL).
 fn delete_tables(d: &Delete, database: &str) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
     for (db, n) in &d.targets {
+        let two = db.is_none() && all_tables(&d.table, &d.joins).filter(|t| called(binding(t), n)).count() > 1;
         let is = |t: &TableRef| match db {
-            None => binding(t).eq_ignore_ascii_case(n),
-            Some(db) => t.alias.as_ref().is_none_or(|a| a.eq_ignore_ascii_case(&t.name)) && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database).eq_ignore_ascii_case(db),
+            // (Of two of that name the default database's.)
+            None => called(binding(t), n) && (!two || t.sub.is_none() && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database) == database),
+            Some(db) => t.alias.as_ref().is_none_or(|a| shown(a).eq_ignore_ascii_case(&t.name)) && t.name.eq_ignore_ascii_case(n) && t.db.as_deref().unwrap_or(database).eq_ignore_ascii_case(db),
         };
+        if two && all_tables(&d.table, &d.joins).any(|t| called(binding(t), n) && !t.name.eq_ignore_ascii_case(n)) {
+            return Err(format!("Not unique table/alias: '{}'", n));
+        }
         let at = all_tables(&d.table, &d.joins).position(is).ok_or_else(|| format!("Unknown table '{}' in MULTI DELETE", n))?;
         if out.contains(&at) {
             return Err(format!("Not unique table/alias: '{}'", n));
@@ -6142,14 +6250,15 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
         let (sources, conds) = open_join(table, joins, &u.filter, cat, ctx, s)?;
         let mut sets: Vec<(usize, usize, Expr)> = Vec::new();
         for (q, c, e) in &u.sets {
-            let si = match set_table(u, q.as_deref())? {
+            let q = q.as_deref();
+            let si = match set_table(u, q).map_err(|_| unknown_column(q, c, "field list"))? {
                 Some(si) => si,
-                None if ambiguous(&sources, c) => return Err(format!("Column '{}' in field list is ambiguous", c)),
-                None => locate(&sources, None, c).ok_or_else(|| format!("unknown column {}", c))?.0,
+                None if ambiguous(&sources, q, c) => return Err(format!("Column '{}' in field list is ambiguous", told(q, c))),
+                None => locate(&sources, q, c).ok_or_else(|| unknown_column(q, c, "field list"))?.0,
             };
             updatable(&sources[si], "UPDATE")?;
             let t = &sources[si].def;
-            let ci = t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, t.name))?;
+            let ci = t.column(c).ok_or_else(|| unknown_column(q, c, "field list"))?;
             settable(t, ci)?;
             let e = into_kind(&with_session(e, s), &t.columns[ci].kind, &sources);
             let e = as_json(&as_members(&e, &sources), &sources);
@@ -6172,7 +6281,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             for b in &found[i + 1..] {
                 let (x, y) = (&sources[a.si], &sources[b.si]);
                 if x.def.name == y.def.name && a.set.iter().chain(&b.set).any(|c| x.def.pk.iter().any(|p| p.col == *c)) {
-                    return Err(format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'", x.binding, y.binding));
+                    return Err(format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'", shown(&x.binding), shown(&y.binding)));
                 }
             }
         }
@@ -7083,7 +7192,7 @@ mod tests {
         assert!(q(&db, "SELECT id FROM users HAVING 0").is_empty());
         assert!(q(&db, "SELECT 1 AS k HAVING k = 2").is_empty());
         let Stmt::Select(sel) = crate::parse_script("SELECT id FROM users HAVING age = 30").unwrap().remove(0).stmt else { unreachable!() };
-        assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("unknown column age"));
+        assert!(select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::default(), &sess()).unwrap_err().contains("Unknown column 'age' in 'having clause'"));
     }
 
     #[test]
@@ -7154,9 +7263,9 @@ mod tests {
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = 1, k = 3", "Column 'k' in field list is ambiguous"),
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = k", "Column 'k' in field list is ambiguous"),
             ("UPDATE a JOIN b ON a.id = b.id SET a.x = 1 WHERE k = 1", "Column 'k' in where clause is ambiguous"),
-            ("UPDATE a JOIN b ON a.id = b.id SET zz = 3", "unknown column zz"),
-            ("UPDATE a SET b.x = 3", "unknown column b.x"),
-            ("UPDATE a t SET a.x = 3", "unknown column a.x"),
+            ("UPDATE a JOIN b ON a.id = b.id SET zz = 3", "Unknown column 'zz' in 'field list'"),
+            ("UPDATE a SET b.x = 3", "Unknown column 'b.x' in 'field list'"),
+            ("UPDATE a t SET a.x = 3", "Unknown column 'a.x' in 'field list'"),
             ("UPDATE a JOIN a ON 1 SET a.x = 3", "Not unique table/alias: 'a'"),
             ("UPDATE a JOIN (SELECT 1 id) d ON d.id = a.id SET d.id = 1", "The target table d of the UPDATE is not updatable"),
             ("DELETE a FROM a t", "Unknown table 'a' in MULTI DELETE"),
@@ -7178,7 +7287,7 @@ mod tests {
         // An alias hides the table's own name.
         run(&db, "INSERT INTO a VALUES (1,5,0,0),(2,6,0,0)").unwrap();
         assert_eq!(q(&db, "SELECT a.x FROM a p JOIN a ON a.id = p.id + 1"), vec![vec!["6"]]);
-        assert!(q_err(&db, "SELECT a.x FROM a p").contains("unknown column"));
+        assert!(q_err(&db, "SELECT a.x FROM a p").contains("Unknown column"));
         assert!(q_err(&db, "SELECT id FROM a JOIN c ON c.aid = a.id").contains("ambiguous"));
     }
 
@@ -7462,7 +7571,8 @@ mod tests {
         );
         assert_eq!(q(&db, "SELECT body FROM m WHERE t = 1 UNION ALL SELECT body FROM n").len(), 4);
         assert_eq!(q(&db, "SELECT body FROM m WHERE t = 1 UNION SELECT body FROM n ORDER BY body"), vec![vec!["a"], vec!["b"], vec!["x"]]);
-        assert_eq!(q(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY m.body DESC LIMIT 2"), vec![vec!["x"], vec!["d"]]);
+        assert_eq!(q(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY body DESC LIMIT 2"), vec![vec!["x"], vec!["d"]]);
+        assert_eq!(q_err(&db, "SELECT body FROM m UNION ALL SELECT body FROM n ORDER BY m.body DESC LIMIT 2"), "Table 'm' from one of the SELECTs cannot be used in global ORDER clause");
         assert_eq!(q(&db, "(SELECT body FROM m ORDER BY seq DESC LIMIT 1) UNION ALL (SELECT body FROM n ORDER BY id LIMIT 1) ORDER BY 1"), vec![vec!["b"], vec!["b"]]);
         // Numbers of either sign type are the same value; mixed column types.
         assert_eq!(q(&db, "SELECT 1 UNION SELECT CAST(1 AS UNSIGNED)"), vec![vec!["1"]]);
@@ -7749,7 +7859,7 @@ mod tests {
         for sql in ["SELECT id FROM none WHERE bad = 1", "SELECT id FROM k WHERE bad = 1 LIMIT 0", "SELECT id FROM k ORDER BY bad LIMIT 0", "SELECT id FROM k GROUP BY bad LIMIT 0", "SELECT id FROM none HAVING bad = 1",
             "SELECT id FROM k WHERE EXISTS (SELECT bad FROM k) LIMIT 0", "SELECT id FROM k WHERE id = 1 AND k.bad = 1", "SELECT k.id FROM k JOIN none n ON n.bad = k.id"] {
             let r = try_q(sql);
-            assert!(r.as_ref().is_err_and(|e| e.contains("unknown column")), "{}: {:?}", sql, r);
+            assert!(r.as_ref().is_err_and(|e| e.contains("Unknown column")), "{}: {:?}", sql, r);
         }
         for sql in ["SELECT id FROM k ORDER BY SLEEP(id) LIMIT 0", "SELECT id FROM k WHERE EXISTS (SELECT 1 FROM missing) LIMIT 0"] {
             assert!(try_q(sql).is_err(), "{}", sql);
@@ -8499,7 +8609,7 @@ mod tests {
             ("SELECT ROW_NUMBER() OVER () r FROM w HAVING r = 1", "in this context"),
             ("SELECT SUM(x) OVER (RANGE 1 PRECEDING) FROM w", "exactly one ORDER BY"),
             ("SELECT NTILE(0) OVER () FROM w", "Incorrect arguments to ntile"),
-            ("SELECT ROW_NUMBER() OVER (ORDER BY nosuch) FROM w", "unknown column"),
+            ("SELECT ROW_NUMBER() OVER (ORDER BY nosuch) FROM w", "Unknown column"),
         ] {
             assert!(q_err(&db, sql).contains(why), "{}: {}", sql, q_err(&db, sql));
         }
@@ -8552,7 +8662,7 @@ mod tests {
         ] {
             assert_eq!(show(q).unwrap(), want, "{}", q);
         }
-        assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("unknown column"));
+        assert!(show("SHOW COLUMNS FROM u WHERE nope = 1").unwrap_err().contains("Unknown column"));
         assert!(show("SHOW TABLES WHERE nope = 1").is_err());
         run(&db, "DROP INDEX u_name ON u").unwrap();
         assert_eq!(show("SHOW INDEX FROM u").unwrap().len(), 1);
