@@ -61,6 +61,8 @@ module.exports = [
     reason: "a utf8mb4_0900_ai_ci (no pad) column with an index, = 'a' COLLATE utf8mb4_bin (pad space): MySQL reads the index and misses 'a ', which it matches itself with IGNORE INDEX; nadb matches it" },
   { id: 'mysql-range-of-a-bin-char', part: 'chars', kind: 'wrong', sql: /\bWHERE b (BETWEEN '[^']*' AND|<=) '[^']*' ORDER BY id$/,
     when: (d) => d.lengths && d.lengths[0] > d.lengths[1],
+    // (MySQL gives nadb's answer without the index.)
+    confirm: (sql) => sql.replace(/\bFROM ch WHERE b /, 'FROM ch IGNORE INDEX (b) WHERE b '),
     reason: "a CHAR with a _bin collation and an index, b BETWEEN 'A' AND 'a': MySQL's range misses the row 'a', which it finds itself with b = 'a' or IGNORE INDEX" },
   { id: 'mysql-keeps-first-outer-row-in-nested-with', kind: 'wrong', sql: /\(WITH \w+ AS \(SELECT \w+\.\w+( AS \w+)?\) SELECT \(SELECT /i,
     when: (d) => every(d, (c) => c.mysql === d.cells[0].mysql) && new Set(d.cells.map((c) => c.row)).size < d.rows,
@@ -104,7 +106,7 @@ module.exports = [
       const u = sql.split(';')[0];
       const set = [...u.matchAll(/(?:SET |, ?)\w+\.(\w+)=\w+\.\w+(?=,| WHERE|$)/g)].map((m) => m[1]);
       const writes = [...u.matchAll(/(?:SET |, ?)(\w+\.\w+)=(?:\1\+)?(-?\d+)(?=,| WHERE|$)/g)].map((m) => ({ step: m[0].includes('+'), n: Number(m[2]) }));
-      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number'
+      return writes.length > 0 && every(d, (c) => set.includes(c.column) && typeof c.nadb === 'number' && typeof c.mysql === 'number' && c.nadb > 0 && c.mysql > 0
         && writes.some((w) => (w.step ? c.mysql - c.nadb === w.n : c.mysql === w.n)));
     },
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, and several rows join one: MySQL writes the first table of its plan at once (the smaller, by cost) and the later rows read the new value (12, 13, 13); nadb gives every row the values from before the statement, as standard SQL. MySQL leaves the order to its optimizer' },
