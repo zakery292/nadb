@@ -152,6 +152,7 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "sql_notes" => Value::Int(!s.no_notes as i64),
         "max_error_count" => Value::UInt(s.errors_kept.unwrap_or(crate::warn::SHOWN as u64)),
         "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
+        "timestamp" if s.stamp != 0 => Value::Float(s.stamp as f64 / 1e6),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         _ => return None,
     })

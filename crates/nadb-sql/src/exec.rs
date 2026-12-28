@@ -153,6 +153,9 @@ pub struct Session {
     /// The connection's token for its temporary tables (temporary.rs);
     /// None: it has none (CREATE TEMPORARY TABLE is refused).
     pub temp: Option<u64>,
+    /// SET timestamp, as microseconds of the epoch: what NOW() says; 0: the
+    /// time it is.
+    pub stamp: u64,
     /// SET group_concat_max_len; 0: the default.
     pub concat_max: u64,
     /// @@warning_count and @@error_count: of the statement before.

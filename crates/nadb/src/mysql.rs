@@ -3027,6 +3027,7 @@ impl Conn {
                         }
                         Change::Cipher(m) => self.set.cipher = m,
                         Change::ConcatMax(n) => self.set.concat_max = if n == nadb_sql::session::CONCAT_MAX { 0 } else { n },
+                        Change::Stamp(n) => self.set.stamp = n,
                         Change::Notes(on) => self.set.no_notes = !on,
                         Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
                         Change::Adjusted(name, v) => self.warned.add(Level::Warning, 1292, format!("Truncated incorrect {} value: '{}'", name, v)),

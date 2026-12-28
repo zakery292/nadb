@@ -2463,6 +2463,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                                 Some(("temp", v)) => who.temp = v.parse().ok(),
                                 Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
+                                Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
                                 Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
                                 Some(("wc", v)) => {
                                     let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -2495,8 +2496,9 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
                     let prep = match &stmt {
-                        // (Not into a temporary table: the shared catalog has none.)
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
+                        // (Not into a temporary table: the shared catalog has none.
+                        // Nor at a time that SET timestamp says.)
+                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &shared, &tx.session(&db)),
                         _ => None,
                     };
                     // (To copy a large table takes as long as it takes.)

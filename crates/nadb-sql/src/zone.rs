@@ -316,8 +316,23 @@ fn needed(s: &Session) -> bool {
     s.offset != 0 && offset() == 0
 }
 
+/// SET timestamp: the statement's time is what the client says. Was it to be
+/// put there? (Then `wall` has the time it is.)
+fn set_clock(ctx: &mut Ctx, s: &Session) -> bool {
+    let put = s.stamp != 0 && ctx.wall.is_none();
+    if put {
+        ctx.wall = Some(std::mem::replace(&mut ctx.now, crate::eval::format_utc(s.stamp)));
+    }
+    put
+}
+
 /// Run a read in the session's time.
 pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> T) -> T {
+    if set_clock(ctx, s) {
+        let r = read(cat, rd, ctx, s, f);
+        ctx.now = ctx.wall.take().expect("put there");
+        return r;
+    }
     if !needed(s) {
         return f(rd, ctx);
     }
@@ -337,6 +352,11 @@ pub(crate) fn write<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Sessio
 
 /// Run a further piece of a write, on top of `batch` (in UTC).
 pub(crate) fn write_more<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch, f: impl FnOnce(&dyn Reader, &mut Ctx, &mut Batch) -> Result<T, String>) -> Result<T, String> {
+    if set_clock(ctx, s) {
+        let r = write_more(cat, rd, ctx, s, batch, f);
+        ctx.now = ctx.wall.take().expect("put there");
+        return r;
+    }
     if !needed(s) {
         return f(rd, ctx, batch);
     }

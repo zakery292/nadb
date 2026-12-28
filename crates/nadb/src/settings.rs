@@ -20,6 +20,8 @@ pub struct Settings {
     pub next_isolation: Option<Isolation>,
     /// The bits of block_encryption_mode in `Session::modes`.
     pub cipher: u8,
+    /// SET timestamp, in microseconds; 0: the time it is.
+    pub stamp: u64,
     /// group_concat_max_len; 0: the default.
     pub concat_max: u64,
     /// sql_notes = 0.
@@ -41,6 +43,9 @@ impl Settings {
         if self.isolation != Isolation::default() {
             o += &format!(" iso:{}", self.isolation as u8);
         }
+        if self.stamp != 0 {
+            o += &format!(" ts:{}", self.stamp);
+        }
         if self.concat_max != 0 {
             o += &format!(" gc:{}", self.concat_max);
         }
@@ -59,6 +64,7 @@ impl Settings {
         (s.time_zone, s.offset) = self.time_zone.clone();
         s.read_only = self.read_only;
         s.isolation = self.isolation;
+        s.stamp = self.stamp;
         (s.concat_max, s.no_notes, s.errors_kept) = (self.concat_max, self.no_notes, self.errors_kept);
     }
 }
@@ -71,6 +77,7 @@ pub enum Change {
     Cipher(u8),
     TimeZone(String, i32),
     ConcatMax(u64),
+    Stamp(u64),
     Notes(bool),
     ErrorsKept(u64),
     /// A value was taken for the nearest that can be.
@@ -83,7 +90,6 @@ pub enum Change {
 /// Settings that would change answers, and do not: only their default is
 /// taken.
 const UNCHANGING: &[(&str, &str)] = &[
-    ("timestamp", "0"),
     ("insert_id", "0"),
     ("last_insert_id", "0"),
     ("sql_select_limit", "18446744073709551615"),
@@ -184,7 +190,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_notes" | "max_error_count" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && !matches!(name.as_str(), "timestamp" | "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_notes" | "max_error_count" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -249,6 +255,22 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 }
                 if n == "max_error_count" { Change::ErrorsKept(taken) } else { Change::ConcatMax(taken) }
             }
+            "timestamp" => {
+                let secs = match &v {
+                    _ if default => 0.0,
+                    Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_) => v.as_f64().unwrap_or(0.0),
+                    _ => return Err((1232, "42000", "Incorrect argument type to variable 'timestamp'".into())),
+                };
+                if secs < 0.0 && scope != Scope::Global {
+                    out.push(Change::Adjusted("timestamp", shown_value.clone()));
+                }
+                let secs = secs.max(0.0);
+                // (MySQL's last: the end of the year 3000.)
+                if !(0.0..32_536_771_200.0).contains(&secs) {
+                    return Err(bad(&shown_value));
+                }
+                Change::Stamp((secs * 1e6).round() as u64)
+            }
             "sql_notes" => Change::Notes(if default { true } else { on()? }),
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
             "foreign_key_checks" => Change::ForeignKeys(if default { true } else { on()? }),
@@ -283,6 +305,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::Cipher(m) => *m == 0,
                 Change::ConcatMax(n) => *n == rules::CONCAT_MAX,
                 Change::Notes(on) => *on,
+                Change::Stamp(_) => return Err((1228, "HY000", "Variable 'timestamp' is a SESSION variable and can't be used with SET GLOBAL".into())),
                 Change::ErrorsKept(n) => *n == crate::warnings::SHOWN,
                 Change::Adjusted(..) => true,
             };
