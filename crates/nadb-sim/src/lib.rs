@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use checker::{Checker, Mode, Stats};
 use disk::SimDisk;
 use nadb_core::{
-    Config, Durability, Entry, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
+    Config, Durability, Entry, HardState, Index, Input, Message, Micros, Node, NodeId, NodeKind, Output, RejectReason,
     SmallRng, Term,
 };
 
@@ -31,6 +31,8 @@ pub struct SimConfig {
     /// Record a JSON-lines timeline for the viewer (viewer/index.html).
     /// Recording never draws randomness, so a traced run is the same run.
     pub trace: bool,
+    /// Some crashed nodes come back with an empty disk.
+    pub wipes: bool,
 }
 
 impl SimConfig {
@@ -44,6 +46,7 @@ impl SimConfig {
             heal_time: 5_000_000,
             verbose: false,
             trace: false,
+            wipes: false,
         }
     }
 }
@@ -758,6 +761,10 @@ impl Sim {
         n.stalled_until = 0;
         n.fetching = false;
         let lost = n.disk.crash(&mut self.rng).lost;
+        if self.cfg.wipes && !clean && self.rng.chance(400_000) {
+            n.disk = SimDisk::default();
+            self.log(|| format!("WIPE node {}", id));
+        }
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
         self.log(|| format!("{} node {} (lost {} unflushed log ops)", if clean { "STOP" } else { "CRASH" }, id, lost));
@@ -779,7 +786,13 @@ impl Sim {
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
         let start = if n.clean { Node::restore_clean } else { Node::restore };
-        let node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
+        // (As the server decides it.)
+        let fresh = self.cfg.wipes && rec.hard == HardState::default() && rec.log.is_empty() && rec.base.0 == 0;
+        let node = if fresh {
+            Node::new(id, self.members.clone(), self.core_cfg.clone(), self.now, seed)
+        } else {
+            start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log)
+        };
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));

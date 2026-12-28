@@ -1,7 +1,7 @@
 //! Two data nodes and a witness, and one data node (0) that is gone: which
 //! restarts of the others leave a Peacekeeper (P360).
 
-use nadb_core::{Config, Entry, HardState, Input, Message, Node, NodeId, NodeKind, Output};
+use nadb_core::{Config, Durability, Entry, HardState, Input, Message, Node, NodeId, NodeKind, Output};
 use std::collections::BTreeMap;
 
 const MEMBERS: [(NodeId, NodeKind); 3] = [(0, NodeKind::Data), (1, NodeKind::Data), (2, NodeKind::Witness)];
@@ -114,4 +114,49 @@ fn a_clean_stop_waits_for_nobody_and_a_crash_does() {
     assert!(!net.nodes[&1].may_stop_clean());
     net.run(5_000);
     assert_eq!(net.leader(), None);
+}
+
+/// Node 1 was stopped, 0 and the witness confirmed a write, all went down.
+/// Node 0 comes back with an empty directory: it has forgotten what it
+/// confirmed. `torn`: and the witness without its last entry. Who leads then:
+/// (node, its log's end), and the entry confirmed.
+fn wiped(torn: bool) -> (Option<(NodeId, u64)>, u64) {
+    let mut net = Net { now: 0, nodes: BTreeMap::new(), disks: BTreeMap::new(), wire: Vec::new() };
+    for (id, _) in MEMBERS {
+        net.nodes.insert(id, Node::new(id, MEMBERS.to_vec(), Config::default(), 0, 3 + id as u64));
+    }
+    net.run(2_000);
+    assert!(net.nodes[&1].may_stop_clean());
+    net.nodes.remove(&1);
+    net.run(2_000);
+    assert_eq!(net.leader(), Some(0));
+    net.step(0, Input::Write { req: 1, payload: b"confirmed".to_vec(), level: Durability::Instant });
+    net.run(100);
+    let at = net.nodes[&0].durable_index();
+    assert!(at > net.disks[&1].log.len() as u64);
+    net.nodes.clear();
+    net.disks.remove(&0);
+    net.nodes.insert(0, Node::new(0, MEMBERS.to_vec(), Config::default(), net.now, 77));
+    net.start(1, true);
+    if torn {
+        let log = &mut net.disks.get_mut(&2).unwrap().log;
+        log.retain(|e| e.index < at);
+        net.start(2, false);
+    }
+    net.run(5_000);
+    (net.leader().map(|l| (l, net.nodes[&l].last_index())), at)
+}
+
+#[test]
+#[ignore = "R10: a node with an empty directory votes at once"]
+fn a_wiped_node_does_not_vote_for_one_that_lacks_a_write() {
+    let (led, at) = wiped(false);
+    assert_eq!(led, None, "a leader (node, end of its log) without entry {at}, which was confirmed");
+}
+
+#[test]
+#[ignore = "R10: a node with an empty directory votes at once"]
+fn a_wiped_node_and_one_with_a_torn_end_do_not_go_on() {
+    let (led, at) = wiped(true);
+    assert_eq!(led, None, "a leader (node, end of its log) without entry {at}, which was confirmed");
 }

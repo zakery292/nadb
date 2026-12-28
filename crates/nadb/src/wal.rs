@@ -771,6 +771,186 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Every file under `d` with its bytes.
+    fn image(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() { out.extend(image(&p)) } else { out.push((p.clone(), fs::read(&p).unwrap())) }
+        }
+        out.sort();
+        out
+    }
+
+    fn put_back(d: &Path, files: &[(PathBuf, Vec<u8>)]) {
+        let _ = fs::remove_dir_all(d);
+        for (p, b) in files {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b).unwrap();
+        }
+    }
+
+    /// A log of 24 entries, each three synced before the next, over several segments.
+    fn synced_log(name: &str) -> PathBuf {
+        let d = tmpdir(name);
+        let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+        for i in 0..8 {
+            w.append(&es(3 * i + 1, 3 * i + 3, 1)).unwrap();
+            w.sync().unwrap();
+        }
+        assert!(segs(&d).len() >= 3);
+        d
+    }
+
+    /// `what` has to be refused with nothing changed; what happened if not.
+    fn went_on(d: &Path, what: &str) -> Option<String> {
+        let found = image(d);
+        let got = Wal::open_with(d, 1_000).map(|(_, base, es)| (base, es.len()));
+        match got {
+            Err(_) if image(d) == found => None,
+            Err(e) => Some(format!("{what}: refused ({e}), but the files were changed")),
+            Ok((base, n)) => Some(format!("{what}: opened with {n} entries after base {}", base.0)),
+        }
+    }
+
+    #[test]
+    #[ignore = "R10: damage is still cut off as if it were a torn end"]
+    fn damage_below_the_last_sync_is_refused() {
+        let d = synced_log("damage");
+        let whole = image(&d);
+        let mut bad = Vec::new();
+        let mut index = 0;
+        for name in segs(&d) {
+            let p = d.join("wal").join(&name);
+            let all = whole.iter().find(|f| f.0 == p).unwrap().1.clone();
+            let offs = read_segment(&all, index + 1).1;
+            let end = all.iter().rposition(|x| *x != 0).unwrap() + 1;
+            for (n, at) in offs.iter().map(|o| *o as usize).enumerate() {
+                index += 1;
+                let next = offs.get(n + 1).map_or(end, |o| *o as usize);
+                for what in ["cut before", "cut inside", "length flipped", "entry flipped", "sum flipped", "zeroed", "swapped with the next"] {
+                    let mut b = all.clone();
+                    match what {
+                        "cut before" => b.truncate(at),
+                        "cut inside" => b.truncate(at + 50),
+                        "length flipped" => b[at] ^= 4,
+                        "entry flipped" => b[at + 60] ^= 1,
+                        "sum flipped" => b[next - 1] ^= 1,
+                        "zeroed" => b[at..next].fill(0),
+                        _ if n + 1 == offs.len() => continue,
+                        _ => {
+                            let to = offs.get(n + 2).map_or(end, |o| *o as usize);
+                            b[at..to].rotate_left(next - at);
+                        }
+                    }
+                    put_back(&d, &whole);
+                    fs::write(&p, &b).unwrap();
+                    bad.extend(went_on(&d, &format!("entry {index} {what}")));
+                }
+            }
+        }
+        assert_eq!(index, 24);
+        let _ = fs::remove_dir_all(&d);
+        assert!(bad.is_empty(), "{} went on, first: {:#?}", bad.len(), &bad[..bad.len().min(5)]);
+    }
+
+    #[test]
+    #[ignore = "R10: a missing segment is taken for the end of the log"]
+    fn a_missing_segment_is_refused() {
+        let d = synced_log("missing");
+        let whole = image(&d);
+        let mut bad = Vec::new();
+        for name in segs(&d) {
+            put_back(&d, &whole);
+            fs::remove_file(d.join("wal").join(&name)).unwrap();
+            bad.extend(went_on(&d, &format!("without {name}")));
+        }
+        put_back(&d, &whole);
+        fs::remove_dir_all(d.join("wal")).unwrap();
+        bad.extend(went_on(&d, "without any"));
+        let _ = fs::remove_dir_all(&d);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    #[ignore = "R10: a lost log base makes the log after it look like a gap, and it is deleted"]
+    fn a_damaged_log_base_is_refused() {
+        let d = synced_log("lostbase");
+        {
+            let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
+            w.set_base((10, 1)).unwrap();
+            w.set_base((20, 1)).unwrap();
+        }
+        let whole = image(&d);
+        assert!(!segs(&d).contains(&format!("seg-{:020}", 1)));
+        let mut bad = Vec::new();
+        fs::remove_file(base_path(&d)).unwrap();
+        bad.extend(went_on(&d, "no base file"));
+        put_back(&d, &whole);
+        let newest = load_base_slots(&d).unwrap().unwrap().0;
+        let mut b = fs::read(base_path(&d)).unwrap();
+        b[((newest % 2) * SLOT) as usize + 9] ^= 1;
+        fs::write(base_path(&d), &b).unwrap();
+        bad.extend(went_on(&d, "newest slot flipped"));
+        let _ = fs::remove_dir_all(&d);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// (A slot lies in one sector: a cut leaves the old one or the new one.)
+    #[test]
+    #[ignore = "R10: the vote before is taken for the last one"]
+    fn a_damaged_vote_is_refused() {
+        let d = tmpdir("lostvote");
+        fs::create_dir_all(&d).unwrap();
+        save_hard_state(&d, &HardState { term: 7, voted_for: None }).unwrap();
+        save_hard_state(&d, &HardState { term: 7, voted_for: Some(2) }).unwrap();
+        let newest = load_slots(&d).unwrap().unwrap().0;
+        let p = hard_state_path(&d);
+        let mut b = fs::read(&p).unwrap();
+        b[((newest % 2) * SLOT) as usize + 9] ^= 1;
+        fs::write(&p, &b).unwrap();
+        let got = load_hard_state(&d);
+        let _ = fs::remove_dir_all(&d);
+        assert!(got.is_err(), "node 2 had the vote of term 7, and now it says {got:?}");
+    }
+
+    /// Of writes that were not synced, any may be on the disk: that is a torn
+    /// end, however many good records come after the first one missing.
+    #[test]
+    fn a_last_batch_out_of_order_is_a_torn_end() {
+        for limit in [1_000, 1 << 20] {
+            let d = tmpdir("unordered");
+            {
+                let (mut w, _, _) = Wal::open_with(&d, limit).unwrap();
+                w.append(&es(1, 9, 1)).unwrap();
+                w.sync().unwrap();
+                w.append(&es(10, 14, 1)).unwrap();
+                w.file.flush().unwrap();
+            }
+            let whole = image(&d);
+            for lost in 1..32u32 {
+                put_back(&d, &whole);
+                for name in segs(&d) {
+                    let p = d.join("wal").join(&name);
+                    let first: Index = name[4..].parse().unwrap();
+                    let mut b = fs::read(&p).unwrap();
+                    let offs = read_segment(&b, first).1;
+                    let end = records_end(&p) as usize;
+                    for (n, at) in offs.iter().enumerate() {
+                        let i = first + n as Index;
+                        if i >= 10 && lost & (1 << (i - 10)) != 0 {
+                            b[*at as usize..offs.get(n + 1).map_or(end, |o| *o as usize)].fill(0);
+                        }
+                    }
+                    fs::write(&p, &b).unwrap();
+                }
+                let got = Wal::open_with(&d, limit).unwrap().2.len();
+                assert_eq!(got as u32, 9 + lost.trailing_zeros(), "lost {lost:05b}, segments of {limit}");
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
     #[test]
     fn legacy_single_log_file_is_adopted() {
         let d = tmpdir("legacy");

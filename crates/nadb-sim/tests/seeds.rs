@@ -35,6 +35,23 @@ fn chaos_2d1w() {
     sweep(Mode::Chaos, "2d1w", 1..11);
 }
 
+/// One node at a time crashes, and some come back with an empty disk: what
+/// they had confirmed still counts.
+#[test]
+#[ignore = "R10: a node with an empty disk votes at once"]
+fn wiped_nodes() {
+    let mut failed = Vec::new();
+    for topo in ["2d1w", "3d"] {
+        for s in 1..61 {
+            let r = run_seed(SimConfig { wipes: true, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
+            if !r.ok() {
+                failed.push((topo, s, r.violations[0].clone()));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+}
+
 /// The same seed must give the same run, event for event, or seeds are useless.
 #[test]
 fn deterministic() {
