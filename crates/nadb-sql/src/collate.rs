@@ -110,6 +110,10 @@ impl Coll {
             return padded(&latin1(s));
         }
         let t = self.table();
+        self.short(t, s).unwrap_or_else(|| self.long(t, s))
+    }
+
+    fn long(self, t: &'static Table, s: &str) -> String {
         let mut out = String::with_capacity(s.len() + 1);
         let usual = self.first(t, s, &mut out);
         if self.pad() {
@@ -135,6 +139,35 @@ impl Coll {
             out.pop();
         }
         out
+    }
+
+    /// The form of a text of ASCII characters with one usual weight each, as
+    /// most are: byte by byte. None: not one.
+    fn short(self, t: &'static Table, s: &str) -> Option<String> {
+        let level = self.levels() as u8 - 1;
+        // (No weight is this: spaces are as others where they do not pad.)
+        let space = if !self.pad() { 0 } else if t.more.is_ascii() { t.space as u8 } else { return None };
+        let mut out = Vec::with_capacity(s.len() + 1);
+        let mut spaces = 0;
+        for &c in s.as_bytes() {
+            let w = *t.ascii.get(usize::from(c))?;
+            if w == 0 || w >= 128 || t.usual[usize::from(c)] < level {
+                return None;
+            }
+            if w == space {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 0 {
+                out.resize(out.len() + spaces, if w < space { t.less } else { t.more } as u8);
+                spaces = 0;
+            }
+            out.push(w);
+        }
+        if space != 0 {
+            out.push(t.end as u8);
+        }
+        String::from_utf8(out).ok()
     }
 
     /// What the form of each text begins with that begins with `s`.
@@ -745,6 +778,25 @@ mod tests {
                 before = group.split('=').next();
             }
         }
+        // (The short way makes the same form as the long one.)
+        let mut seed = 3u64;
+        let mut taken = 0;
+        for i in 0..100_000 {
+            let TextMode::Folded(c) = TextMode::ALL[i % TextMode::ALL.len()] else { continue };
+            if c == Coll::Latin1Bin {
+                continue;
+            }
+            let t: String = (0..i % 9).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let x = (seed >> 33) as usize;
+                if x % 4 == 0 { ' ' } else { (x / 4 % 128) as u8 as char }
+            }).collect();
+            if let Some(short) = c.short(c.table(), &t) {
+                taken += 1;
+                assert_eq!(short, c.long(c.table(), &t), "{:?} {:?}", c, t);
+            }
+        }
+        assert!(taken > 20_000, "{}", taken);
         // A key of plain text is as long as the text; with PAD SPACE one more.
         assert_eq!((Coll::Ai.form("Hello World 42").len(), Coll::Unicode.form("Hello World 42").len(), Coll::AsCs.form("hello").len()), (14, 15, 5));
     }
