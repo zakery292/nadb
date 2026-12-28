@@ -32,6 +32,9 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B2 | Storage engine: levels, compression, bloom filters, block cache, history reads | 07 |
 | ✅ B3 | Restore of a mysqldump with row counts and content checksums | 08 |
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
+| ✅ B4a | Texts are stored in MySQL's order and with its equality for every accepted collation, so ORDER BY, ranges, LIKE 'x%', UNIQUE and joins on texts use the index; the order has a number, and data of another number is refused | 08 |
+| ✅ B4b | Writes without STRICT, as in MySQL (a dump turns it off) | 10 |
+| ✅ B4c | Restarts: a witness and a cleanly stopped node vote at once; a crashed data node waits only for one that may know more | 02 |
 | ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
@@ -138,7 +141,7 @@ is refused with a clear error, never answered wrongly.
 | ✅ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
 | ✅ A4 | Row policies (`CREATE POLICY`, `ENABLE ROW SECURITY`) and signed tokens per statement, transaction or session, on the MySQL port; `/api/rows` and `/api/count` are held to them too (no app token over HTTP yet) | 06, 10 |
 | ✅ A6 | `/metrics` for Prometheus on every node, and a Grafana dashboard (`monitoring/`) | 06 |
-| ⬜ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
+| ✅ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
 
 ## R — Survive real life
 
