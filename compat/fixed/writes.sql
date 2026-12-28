@@ -60,3 +60,16 @@ UPDATE md SET s='z';
 DROP TABLE md;
 DELETE ma, mc FROM ma JOIN mc ON mc.pid=ma.id WHERE ma.id=1;
 DROP TABLE IF EXISTS mc, ma, mb;
+-- The message of a table that is not there.
+INSERT INTO nothere VALUES (1);
+SHOW WARNINGS;
+SELECT * FROM nothere;
+SHOW WARNINGS;
+UPDATE nothere SET a = 1;
+SHOW WARNINGS;
+DELETE FROM nothere;
+SHOW WARNINGS;
+ALTER TABLE nothere ADD b INT;
+SHOW WARNINGS;
+TRUNCATE nothere;
+SHOW WARNINGS;

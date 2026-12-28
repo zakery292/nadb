@@ -2139,6 +2139,8 @@ impl Conn {
 
     fn err(&mut self, code: u16, state: &str, msg: &str) {
         self.row_count = -1;
+        let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
+        let msg = mine.as_deref().unwrap_or(msg);
         self.warned.add(Level::Error, code, msg);
         crate::metrics::failed(code);
         let mut p = vec![0xff];
