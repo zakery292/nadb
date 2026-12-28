@@ -2938,4 +2938,24 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(r("SELECT SUM(-k / 3.94), AVG(-k / 3.94) FROM nf"), ["-5.71065990,-1.142131979695"]);
         assert_eq!(r("SELECT id, SUM(-k / 3.94) FROM nf GROUP BY id ORDER BY id LIMIT 1"), ["1,-0.25380711"]);
     }
+
+    /// P250: a result's columns carry MySQL's flags (measured on 8.0.45).
+    #[test]
+    fn result_columns_have_mysqls_flags() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, v INT NOT NULL, u INT UNSIGNED, d DECIMAL(6,2) NOT NULL DEFAULT 1, s VARCHAR(5) UNIQUE, k INT, tx TEXT NOT NULL, e ENUM('a','b') NOT NULL, c CHAR(2) COLLATE utf8mb4_bin, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, y YEAR, KEY (k), UNIQUE KEY (v, u))").unwrap();
+        run(&db, "CREATE TABLE p (a INT, b INT, PRIMARY KEY (a, b))").unwrap();
+        run(&db, "CREATE TABLE h (a INT, b INT)").unwrap();
+        let flags = |sql: &str| -> Vec<u16> {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap().flags
+        };
+        assert_eq!(flags("SELECT * FROM t"), [16899, 20489, 16416, 1, 16388, 16392, 4113, 4353, 128, 9345, 96]);
+        assert_eq!(flags("SELECT * FROM p"), [20483, 20483]);
+        assert_eq!(flags("SELECT * FROM h"), [0, 0]);
+        assert_eq!(flags("SELECT v AS vv FROM (SELECT id, v FROM t) x"), [20489]);
+        assert_eq!(flags("SELECT h.a, t.id FROM h LEFT JOIN t ON h.a = t.id"), [0, 16898]);
+        assert_eq!(flags("SELECT id + 1, k + 0, 1, 'x', NULL, NOW(), COUNT(*), SUM(v), UPPER(tx), CAST(1 AS DECIMAL(4,1)) FROM t"), [129, 128, 129, 1, 128, 129, 129, 128, 0, 129]);
+        assert_eq!(flags("SELECT id FROM t UNION SELECT 1"), [1]);
+    }
 }

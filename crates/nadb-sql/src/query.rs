@@ -83,6 +83,8 @@ pub struct ResultSet {
     pub charge: Option<std::sync::Arc<Charge>>,
     /// SQL_CALC_FOUND_ROWS: the rows there are without LIMIT.
     pub found: Option<u64>,
+    /// MySQL's flags of each column (field_flags); empty: not worked out.
+    pub flags: Vec<u16>,
 }
 
 /// Bytes of results being built or held, all queries of this node
@@ -3452,11 +3454,129 @@ pub fn uses_subquery(sel: &Select) -> bool {
     found
 }
 
+/// Can a computed value be NULL, as MySQL tells (NOT_NULL_FLAG)? Literals,
+/// arithmetic of values that cannot, COUNT, NOW() and the like cannot; a
+/// division can (by zero), and so can any function not known here.
+pub(crate) fn maybe_null(e: &Expr, sources: &Sources) -> bool {
+    let on = |x: &Expr| maybe_null(x, sources);
+    match e {
+        Expr::Lit(Lit::Null) => true,
+        Expr::Lit(_) => false,
+        Expr::Col(q, n) if !n.starts_with('@') => locate(sources, q.as_deref(), n).is_none_or(|(s, c)| sources[s].def.columns[c].nullable || sources[s].outer),
+        Expr::Unary("-" | "~", a) => on(a),
+        Expr::Binary(o, a, b) => match o.as_str() {
+            "<=>" => false,
+            "+" | "-" | "*" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "and" | "or" | "xor" | "&" | "|" | "^" | "<<" | ">>" => on(a) || on(b),
+            _ => true,
+        },
+        Expr::Cast { e: x, ty } => !matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })) || on(x),
+        Expr::Case { arms, otherwise, .. } => otherwise.as_deref().is_none_or(on) || arms.iter().any(|(_, v)| on(v)),
+        Expr::Keyword(..) => false,
+        Expr::Func(n, a) => match n.as_str() {
+            n if n == window::OVER => !matches!(a.first(), Some(Expr::Func(f, _)) if matches!(f.as_str(), "count" | "row_number" | "rank" | "dense_rank" | "ntile" | "percent_rank" | "cume_dist")),
+            "count" => false,
+            "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" | "curdate" | "current_date" | "utc_date" | "curtime" | "current_time" | "utc_time" | "pi" | "rand" | "uuid" | "version" | "connection_id" | "user" | "current_user" | "session_user" | "system_user" => false,
+            "abs" | "sign" | "floor" | "ceil" | "ceiling" | "round" | "truncate" | "greatest" | "least" => a.iter().any(on),
+            "if" => a.iter().skip(1).any(on),
+            "ifnull" => a.get(1).is_none_or(on),
+            "coalesce" => a.iter().all(on),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// MySQL's flags of a result's column (the column definition of both
+/// protocols, P250), as MySQL 8.0 sends them: of a table's column (also
+/// through an alias, a view or a derived table) its keys (PRI_KEY,
+/// UNIQUE_KEY for a key of it alone, MULTIPLE_KEY for the first of another,
+/// PART_KEY for all of a key), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP
+/// and ON_UPDATE_NOW, and its type's (BLOB, BINARY, ENUM, SET, UNSIGNED,
+/// ZEROFILL of YEAR); of a computed one its type's only (BINARY for numbers,
+/// dates and bytes). NOT_NULL as the result has it (the columns of a LEFT
+/// JOIN's other side can be NULL). Never NUM_FLAG: MySQL does not send it.
+pub fn field_flags(c: &Column, cat: &Catalog) -> u16 {
+    use crate::ast::Default as D;
+    const NOT_NULL: u16 = 1;
+    const PRI_KEY: u16 = 2;
+    const UNIQUE_KEY: u16 = 4;
+    const MULTIPLE_KEY: u16 = 8;
+    const BLOB: u16 = 16;
+    const UNSIGNED: u16 = 32;
+    const ZEROFILL: u16 = 64;
+    const BINARY: u16 = 128;
+    const ENUM: u16 = 256;
+    const AUTO_INCREMENT: u16 = 512;
+    const TIMESTAMP: u16 = 1024;
+    const SET: u16 = 2048;
+    const NO_DEFAULT: u16 = 4096;
+    const ON_UPDATE_NOW: u16 = 8192;
+    const PART_KEY: u16 = 16384;
+    let mut f = if c.nullable { 0 } else { NOT_NULL };
+    if c.db == DERIVED_DB {
+        if let Some(held) = DERIVED_FLAGS.with(|d| d.borrow().get(&c.org_table).and_then(|v| v.iter().find(|(n, _)| n.eq_ignore_ascii_case(&c.org_name)).map(|(_, f)| *f))) {
+            return held & !NOT_NULL | f;
+        }
+    }
+    let def = (!c.org_table.is_empty() && !c.org_name.is_empty()).then(|| cat.get(&format!("{}.{}", c.db, c.org_table))).flatten();
+    let Some((t, i)) = def.and_then(|t| t.column(&c.org_name).map(|i| (t, i))) else {
+        // Computed.
+        return f | match c.kind.as_ref() {
+            Some(Kind::Text { .. }) => 0,
+            None if c.whole.is_none() && c.sort != crate::commontype::Sort::Null => 0,
+            _ => BINARY,
+        };
+    };
+    let col = &t.columns[i];
+    let name = crate::exec::ddl_type(&col.kind);
+    let blob = ["tinyblob", "blob", "mediumblob", "longblob", "tinytext", "text", "mediumtext", "longtext", "json"].iter().any(|b| name == *b || name.starts_with(&format!("{} ", b)));
+    f |= match &col.kind {
+        Kind::Int { unsigned: true, .. } | Kind::Dec { unsigned: true, .. } | Kind::Float { unsigned: true, .. } | Kind::Bit { .. } => UNSIGNED,
+        Kind::Year => UNSIGNED | ZEROFILL,
+        Kind::Bytes { .. } | Kind::Json | Kind::Date | Kind::Time { .. } | Kind::DateTime { .. } => BINARY,
+        Kind::Text { members: Some(m), .. } => if m.set { SET } else { ENUM },
+        Kind::Text { mode: crate::value::TextMode::Exact { .. }, .. } => BINARY,
+        _ => 0,
+    };
+    if blob {
+        f |= BLOB;
+    }
+    if col.auto_increment {
+        f |= AUTO_INCREMENT;
+    }
+    if col.stamp && (col.on_update_now || matches!(col.default, Some(D::Keyword(..)))) {
+        f |= TIMESTAMP;
+    }
+    if col.on_update_now {
+        f |= ON_UPDATE_NOW;
+    }
+    if !col.nullable && !col.auto_increment && col.generated.is_none() && matches!(col.default, None | Some(D::None)) {
+        f |= NO_DEFAULT;
+    }
+    // Keys: the primary key (not nadb's own of a table without one), then
+    // the others.
+    let pk = (!t.hidden_key()).then_some(&t.pk);
+    for (parts, primary, unique) in pk.into_iter().map(|p| (p, true, true)).chain(t.indexes.iter().map(|ix| (&ix.parts, false, ix.unique))) {
+        let Some(at) = parts.iter().position(|p| p.col == i) else { continue };
+        f |= PART_KEY;
+        if primary {
+            f |= PRI_KEY;
+        } else if at == 0 {
+            f |= if unique && parts.len() == 1 { UNIQUE_KEY } else { MULTIPLE_KEY };
+        }
+    }
+    f
+}
+
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     ctx.more.session(s);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
-    crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
+    let top = CTES.with(|c| c.borrow().0 == 1);
+    if top {
+        DERIVED_FLAGS.with(|d| d.borrow_mut().clear());
+    }
+    let mut r = crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         if !sel.calc {
             return select_here(sel, cat, rd, ctx, s);
         }
@@ -3465,7 +3585,39 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         r.rows.drain(..r.rows.len().min(sel.offset as usize));
         r.rows.truncate(sel.limit.map_or(usize::MAX, |l| l as usize));
         Ok(r)
-    })
+    })?;
+    // (A UNION's columns are NOT NULL or nothing, as MySQL's.)
+    r.flags = if sel.union.is_empty() { r.columns.iter().map(|c| field_flags(c, cat)).collect() } else { r.columns.iter().map(|c| u16::from(!c.nullable)).collect() };
+    // A window function's query goes through MySQL's temporary table: a
+    // table's column keeps NOT_NULL and NO_DEFAULT_VALUE, anything else
+    // read from a row NOT_NULL; a constant keeps its own.
+    let over = |e: &Expr| {
+        let mut found = false;
+        walk(e, &mut |x| found |= matches!(x, Expr::Func(f, _) if f == window::OVER));
+        found
+    };
+    if sel.union.is_empty() && sel.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if over(e))) {
+        let items: Vec<Option<&Expr>> = if sel.items.iter().all(|i| matches!(i, SelItem::Expr(..))) { sel.items.iter().map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None }).collect() } else { vec![None; r.columns.len()] };
+        for ((f, c), e) in r.flags.iter_mut().zip(&r.columns).zip(items) {
+            let constant = e.is_some_and(|e| {
+                let mut row = false;
+                walk(e, &mut |x| row |= matches!(x, Expr::Col(_, n) if !n.starts_with('@')) || matches!(x, Expr::Func(g, _) if g == window::OVER));
+                !row
+            });
+            if !constant {
+                // (Keys, AUTO_INCREMENT and the TIMESTAMP flags are gone;
+                // a computed one keeps NOT_NULL and UNSIGNED.)
+                *f &= if c.org_name.is_empty() { 1 } else { !(2 | 4 | 8 | 512 | 1024 | 8192 | 16384) };
+                if c.org_name.is_empty() && (c.whole == Some(true) || matches!(c.kind, Some(Kind::Int { unsigned: true, .. }))) {
+                    *f |= 32;
+                }
+            }
+        }
+    }
+    if top {
+        DERIVED_FLAGS.with(|d| d.borrow_mut().clear());
+    }
+    Ok(r)
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
@@ -3538,7 +3690,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
         explain::counts(&src, &from);
         vec![vec![Value::Int(rd.count(&from, &end) as i64)]]
     };
-    Some(Ok(ResultSet { columns: vec![col], rows, charge: None, found: None }))
+    Some(Ok(ResultSet { columns: vec![col], rows, charge: None, found: None, flags: Vec::new() }))
 }
 
 // ---------- UNION ----------
@@ -3735,7 +3887,7 @@ fn select_union(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: 
             at > distinct || seen.insert(distinct_key_in(r, &modes))
         });
     }
-    Ok(ResultSet { columns, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 fn text_mode(c: &Column) -> Option<TextMode> {
@@ -3875,6 +4027,11 @@ impl Reader for Derived<'_> {
 type HeldCte = (Vec<ColDef>, Vec<Vec<Value>>, Option<Arc<Charge>>);
 
 thread_local! {
+    /// The flags (field_flags) of the columns of each derived table held,
+    /// by its name: the outer query's columns read from it show them, as
+    /// MySQL's. (A nested table of the same name is held first and
+    /// replaced when the outer one is.)
+    static DERIVED_FLAGS: std::cell::RefCell<HashMap<String, Vec<(String, u16)>>> = std::cell::RefCell::new(HashMap::new());
     static CTES: std::cell::RefCell<(usize, HashMap<u64, Rc<HeldCte>>)> = std::cell::RefCell::new((0, HashMap::new()));
 }
 
@@ -3949,6 +4106,12 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             }
             seen.push(l);
         }
+        // MySQL merges a plain derived table (its columns keep the table's
+        // flags); one it must work out first keeps only NOT_NULL and
+        // NO_DEFAULT_VALUE (LIMIT, GROUP BY, DISTINCT, UNION).
+        let worked = sub.limit.is_some() || !sub.group_by.is_empty() || sub.distinct || !sub.union.is_empty();
+        let flags = rs.columns.iter().zip(rs.flags.iter().chain(std::iter::repeat(&0))).map(|(c, f)| (c.name.to_ascii_lowercase(), if worked { f & (1 | 4096) } else { *f })).collect();
+        DERIVED_FLAGS.with(|d| d.borrow_mut().insert(t.name.clone(), flags));
         let mut columns = held_columns(&rs.columns, &rs.rows);
         if let Some(keys) = keys {
             let kind = guess_kind(keys.iter(), Some(TextMode::Exact { pad: false }));
@@ -3993,7 +4156,7 @@ fn held_columns(cols: &[Column], rows: &[Vec<Value>]) -> Vec<ColDef> {
                 (Some(k), _) => k,
                 (None, _) => if rows.is_empty() { c.shown_kind() } else { guess_kind(rows.iter().map(|r| &r[ci]), c.mode) },
             },
-            nullable: true,
+            nullable: c.nullable,
             default: None,
             generated: None,
             on_update_now: false,
@@ -4157,7 +4320,7 @@ fn recursive(sel: &Select, own: &str, names: Option<&[String]>, cat: &Catalog, r
             }
         }
     }
-    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns: first.columns, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 /// A column type for a computed derived-table column, from its values.
@@ -4501,6 +4664,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                     }
                     // Titled as written, before session values were put in.
                     _ => Column {
+                        nullable: maybe_null(e, &sources),
                         kind: made_kind(e, &sources),
                         mode: crate::eval::expr_mode(e, ctx),
                         sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, &sources).is_none() && is_text(e, &sources) { Sort::Text } else { shown_digits(e, &sources).map_or(Sort::Unknown, Sort::Digits) },
@@ -4641,7 +4805,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         // (A function or subquery is evaluated all the same: it may be an
         // error. Review of 0f28e78.)
         explain::nothing("Zero limit");
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new(); // (output, order keys)
     let mut seen = std::collections::HashSet::new();
@@ -4690,7 +4854,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let reorder = !subquery && sel.lock.is_none() && calm_write;
     if explain::block(sel, &sources, &exprs, &filter, ordered.as_ref().map(|(p, back, _)| (p, *back)), grouped, ctx)? {
-        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None });
+        return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     if !grouped {
         let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
@@ -4941,7 +5105,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             rows.iter_mut().for_each(|r| as_text(&mut r[i]));
         }
     }
-    Ok(ResultSet { columns: cols, rows, charge: Some(charge), found: None })
+    Ok(ResultSet { columns: cols, rows, charge: Some(charge), found: None, flags: Vec::new() })
 }
 
 /// GROUP BY ... WITH ROLLUP: the groups sorted by their keys, each prefix
@@ -6186,7 +6350,7 @@ fn text(s: impl Into<String>) -> Value {
 }
 
 pub(crate) fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
-    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None }
+    ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None, flags: Vec::new() }
 }
 
 fn like_match(pat: &Option<String>, name: &str) -> bool {
@@ -6228,9 +6392,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Resu
             names.sort();
             if *full {
                 let kind = |n: &str| text(if cat.views.contains_key(&format!("{}.{}", db, n)) { "VIEW" } else { "BASE TABLE" });
-                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None, found: None }
+                ResultSet { columns: vec![Column::computed(head), Column::computed("Table_type".into())], rows: names.into_iter().map(|n| vec![text(n.clone()), kind(&n)]).collect(), charge: None, found: None, flags: Vec::new() }
             } else {
-                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None, found: None }
+                ResultSet { columns: vec![Column::computed(head)], rows: names.into_iter().map(|n| vec![text(n)]).collect(), charge: None, found: None, flags: Vec::new() }
             }
         }
         Show::Columns { table, full } => {

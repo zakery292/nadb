@@ -2820,11 +2820,14 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
     let cols: Vec<String> = rs
         .columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             format!(
-                "{{\"name\":\"{}\",\"table\":\"{}\",\"type\":{}}}",
+                "{{\"name\":\"{}\",\"table\":\"{}\",{}\"type\":{}}}",
                 esc(&c.name),
                 esc(&c.table),
+                // MySQL's flags (P250): both protocols' column definitions.
+                rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
                 match (&c.kind, c.sort) {
                     // (PI() is shown with 6 digits.)
                     (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"double({})\"", d),
