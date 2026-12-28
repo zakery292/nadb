@@ -129,7 +129,8 @@ pub struct ServeOpts {
     pub durability: Durability,
     /// Read-only HTTP JSON API (and the console's files) on this address.
     pub http: Option<String>,
-    /// Directory of static files served at / by the HTTP listener.
+    /// Directory of the files served at / by the HTTP listener, in place of
+    /// the console in this program.
     pub ui: Option<PathBuf>,
     /// MySQL wire protocol on this address (doc 10); it sends statements to
     /// whichever node is the Peacekeeper.

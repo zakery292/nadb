@@ -8,7 +8,7 @@
 //!   GET /api/access                              who the account is, what it may do; accounts, roles, policies as far as it may see them (console.rs)
 //!   POST /api/access {"sql":..,"password":..}    one statement about accounts, roles, grants or policies, as the account
 //!   GET /api/health                              {"ok":true} while the process answers
-//!   GET /...                                     static files from --ui DIR (index.html at /)
+//!   GET /...                                     the console (index.html at /), or the files in --ui DIR
 //!
 //! All but health, login and the files take `Authorization: Bearer <token>`
 //! (never a cookie, so no other page can use a login), unless the cluster is
@@ -340,12 +340,21 @@ fn valid_name(t: &str) -> bool {
     !t.is_empty() && t.len() <= 200 && !t.contains(char::is_whitespace)
 }
 
+/// The console, for a node without --ui: the program is all one has to copy.
+macro_rules! console {
+    ($($f:literal)*) => { &[$(($f, include_str!(concat!("../../../ui/", $f)))),*] };
+}
+const CONSOLE: &[(&str, &str)] = console!("index.html" "style.css" "js/access.js" "js/app.js" "js/cluster.js" "js/health.js" "js/imports.js" "js/login.js" "js/overview.js" "js/statement.js" "js/tables.js" "js/util.js");
+
 fn static_file(w: &mut Out, ui: Option<&Path>, path: &str) -> std::io::Result<()> {
-    let Some(root) = ui else {
-        return w.json(404, r#"{"ok":false,"error":"no console here (start with --ui DIR)"}"#);
-    };
     let rel = unescape(path.trim_start_matches('/'));
     let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
+    let Some(root) = ui else {
+        return match CONSOLE.iter().find(|f| f.0 == rel) {
+            Some((name, text)) => w.send(200, content_type(Path::new(name)), text.as_bytes()),
+            None => w.send(404, "text/plain", b"not found"),
+        };
+    };
     let rel_path = Path::new(&rel);
     // Only plain names below the root: no "..", no absolute paths.
     if !rel_path.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -494,6 +503,18 @@ mod tests {
         assert_eq!(unescape("x+y"), "x y");
         assert_eq!(unescape("bad%zz"), "bad%zz");
         assert_eq!(unescape("end%4"), "end%4");
+    }
+
+    /// What the page loads is in the program.
+    #[test]
+    fn the_console_is_whole() {
+        for (name, text) in CONSOLE {
+            for l in text.lines().filter(|l| l.starts_with("import ")) {
+                let from = l.split("'./").nth(1).unwrap().split('\'').next().unwrap();
+                assert!(CONSOLE.iter().any(|f| f.0 == format!("js/{}", from)), "{}: {}", name, from);
+            }
+        }
+        assert!(CONSOLE[0].1.contains(r#"src="js/app.js""#) && CONSOLE[0].1.contains(r#"href="style.css""#));
     }
 
     #[test]

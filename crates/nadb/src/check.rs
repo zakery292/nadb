@@ -446,13 +446,18 @@ impl Scratch {
 }
 
 impl Scratch {
-    /// The first account ends that everybody on this machine may log in.
     fn make_account(&self) -> bool {
-        let first = format!("CREATE USER IF NOT EXISTS root IDENTIFIED BY '{}'", self.password);
-        let _ = Client::connect(self.port, None).map(|mut c| c.ask(3, first.as_bytes(), Duration::from_secs(5)));
-        let mine = Client::connect(self.port, Some(&self.password)).map(|mut c| c.ask(3, b"CREATE TABLE IF NOT EXISTS nadb_check.ready (id INT PRIMARY KEY)", Duration::from_secs(5)));
-        matches!(mine, Ok(Ok(Answer::Fine)))
+        first_account(self.port, &self.password, "CREATE TABLE IF NOT EXISTS nadb_check.ready (id INT PRIMARY KEY)")
     }
+}
+
+/// The first account (root) ends that everybody on this machine may log in.
+/// Is it there, and did `then` run as it? (If not: ask again.)
+pub fn first_account(port: u16, password: &str, then: &str) -> bool {
+    let first = format!("CREATE USER IF NOT EXISTS root IDENTIFIED BY '{}'", password);
+    let _ = Client::connect(port, None).map(|mut c| c.ask(3, first.as_bytes(), Duration::from_secs(5)));
+    let mine = Client::connect(port, Some(password)).map(|mut c| c.ask(3, then.as_bytes(), Duration::from_secs(5)));
+    matches!(mine, Ok(Ok(Answer::Fine)))
 }
 
 impl Drop for Scratch {

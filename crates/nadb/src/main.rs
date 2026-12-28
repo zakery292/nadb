@@ -1,5 +1,6 @@
 //! nadb — Not Another Database (experimental).
 //!
+//!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
@@ -7,7 +8,7 @@
 //!   nadb get KEY [--at INDEX] [--node N] [--cluster SPEC]
 //!   nadb scan PREFIX|'*' [--limit N] [--at INDEX] [--node N] [--json]
 //!   nadb del KEY [--fast | --instant] [--cluster SPEC]
-//!   nadb serve ... [--http ADDR [--ui DIR]]   read-only HTTP JSON API (+ console files)
+//!   nadb serve ... [--http ADDR [--ui DIR]]   HTTP JSON API and the console (DIR: its files from there)
 //!   nadb sql "STATEMENT" [--db NAME]
 //!   nadb restore DUMP.sql --db NAME          load a mysqldump, then print the parity report
 //!   nadb restore DUMP.sql --db NAME --verify-only   check an already loaded database against the dump (writes nothing)
@@ -49,6 +50,7 @@ mod ansi;
 mod settings;
 mod skip;
 mod top;
+mod trial;
 mod restore;
 mod http;
 mod mysql;
@@ -123,8 +125,8 @@ fn real_main() {
     conf::into_args(&mut args).unwrap_or_else(|e| die(&e));
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
-    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
+    const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop"];
+    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--port", "--queries", "--report", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -134,6 +136,7 @@ fn real_main() {
             Some("check") => &["--queries", "--db", "--report", "--beside", "--html", "--source", "--page", "--progress"],
             Some("zones") => &["--config", "--cluster", "--key-file", "--tls", "--from"],
             Some("bench") => &["--config", "--cluster", "--key-file", "--tls", "--n", "--conc", "--level", "--size", "--verify"],
+            Some("try") => &["--dir", "--port", "--stop"],
             Some("serve") => &["--config", "--cluster", "--key-file", "--insecure-lan", "--tls", "--tls-cert", "--tls-key", "--http-origin", "--id", "--dir", "--durability", "--cache-mb", "--min-free-mb", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
         };
@@ -221,6 +224,12 @@ fn real_main() {
             }
             let min_free = get("--min-free-mb").map(|n| n.parse::<u64>().ok().filter(|n| *n < 1 << 30).unwrap_or_else(|| die("--min-free-mb takes a number of MiB (0: no limit)")) << 20);
             server::serve(server::ServeOpts { id, min_free, dir: dir.into(), cluster: cluster(), election_ms: election_ms(get("--election-ms")), durability: durability(get("--durability")), http: get("--http"), insecure_lan: flag("--insecure-lan"), tls_files, http_origin: get("--http-origin").map(|o| o.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).collect()).unwrap_or_default(), ui: get("--ui").map(Into::into), mysql: get("--mysql") });
+        }
+        Some("try") => {
+            if !positional.is_empty() {
+                die("usage: nadb try [--dir DIR] [--port N] [--stop]");
+            }
+            trial::run(trial::Ask { dir: get("--dir"), port: get("--port"), stop: flag("--stop") }).unwrap_or_else(|e| die(&e));
         }
         Some("key") => match positional.iter().map(|s| s.as_str()).collect::<Vec<_>>()[..] {
             ["new", file] => {

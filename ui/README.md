@@ -9,9 +9,9 @@ on an offline LAN.
 
 From a node:
 
-    nadb serve ... --http 0.0.0.0:7300 --ui /path/to/nadb/ui
+    nadb serve ... --http 0.0.0.0:7300
 
-then open `http://<node>:7300/`. Any node will do: the
+(it is in the program; `--ui /path/to/nadb/ui` serves the files there instead, to work on them) then open `http://<node>:7300/`. Any node will do: the
 console asks it who the cluster's members are and shows them all, also when
 one has moved to another machine. There is no list to type.
 

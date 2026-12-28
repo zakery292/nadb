@@ -1,0 +1,289 @@
+//! `nadb try`: a cluster of three on this machine, for as long as the command
+//! runs. For trying only: one machine, small caches, addresses nobody else
+//! can reach. What it keeps is in one folder, which can be thrown away.
+
+use std::io::{Read, Seek, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// For each node a console, a MySQL, a client and a peer port, in a row.
+const PORTS: u16 = 12;
+const FIRST: u16 = 7500;
+const CONF: &str = "nadb.conf";
+
+pub struct Ask {
+    pub dir: Option<String>,
+    pub port: Option<String>,
+    pub stop: bool,
+}
+
+pub fn run(ask: Ask) -> Result<(), String> {
+    let dir = match ask.dir {
+        Some(d) => std::path::absolute(d).map_err(|e| e.to_string())?,
+        None => PathBuf::from(std::env::var("HOME").ok().filter(|h| !h.is_empty()).ok_or("there is no $HOME: say where with --dir DIR")?).join("nadb-try"),
+    };
+    if ask.stop {
+        return stop(&dir);
+    }
+    let first = match ask.port {
+        Some(p) => Some(p.parse().ok().filter(|p| (1024..=u16::MAX - PORTS).contains(p)).ok_or("--port takes the first of 12 ports, 1024 to 65523")?),
+        None => None,
+    };
+    let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
+    let conf = dir.join(CONF);
+    let new = !conf.exists();
+    if new && std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{} is not empty and not from nadb try; nothing was changed. Name another folder with --dir", dir.display()));
+    }
+    folder(&dir)?;
+    let mut lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("pid")).map_err(|e| format!("{}: {}", at("pid"), e))?;
+    if lock.try_lock().is_err() {
+        return Err(format!("it runs already with {} (nadb try --stop --dir {} ends it)", dir.display(), dir.display()));
+    }
+    lock.set_len(0).and_then(|_| lock.rewind()).and_then(|_| writeln!(lock, "{}", std::process::id())).map_err(|e| e.to_string())?;
+
+    let key = dir.join("cluster.key");
+    if !key.exists() {
+        crate::link::new_key(&at("cluster.key")).map_err(|e| format!("{}: {}", key.display(), e))?;
+    }
+    // The ports of the last time, if they are still free.
+    let had = std::fs::read_to_string(&conf).ok().and_then(|t| base_of(&t));
+    let base = match first {
+        Some(p) => free_from(p),
+        None => had.filter(|b| free(*b)).or_else(|| free_from(FIRST)),
+    };
+    let base = base.ok_or("no 12 free ports in a row; name the first with --port")?;
+    write(&conf, &conf_text(base, &key))?;
+    // The account's password is in a file for the mysql client, not on its
+    // command line, where everybody on the machine could read it.
+    let client = dir.join("client.cnf");
+    let password = match std::fs::read_to_string(&client).ok().and_then(|t| t.lines().find_map(|l| Some(l.strip_prefix("password=")?.to_string()))) {
+        Some(p) => p,
+        None => crate::link::random::<9>().map(|b| crate::server::hex(&b)).map_err(|e| e.to_string())?,
+    };
+    write(&client, &format!("[client]\nhost=127.0.0.1\nport={}\nuser=root\npassword={}\n[mysql]\ndatabase=test\n", base + 3, password))?;
+
+    let stop = crate::check::on_stop();
+    let mut nodes = Nodes(Vec::new());
+    for id in 0..3 {
+        nodes.0.push(Some(start(&dir, id, base)?));
+    }
+    let until = Instant::now() + Duration::from_secs(60);
+    while !crate::check::first_account(base + 3, &password, "CREATE DATABASE IF NOT EXISTS test") {
+        if stop.load(Ordering::Relaxed) {
+            return nodes.end();
+        }
+        if let Some((id, _)) = nodes.ended().first() {
+            return Err(format!("node {} did not start: {}", id, last_line(&dir, *id)));
+        }
+        if Instant::now() > until {
+            return Err(format!("the nodes run and do not answer (60 s); node 0 said last: {} (all of it: {})", last_line(&dir, 0), at("0.log")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let me = std::env::args().next().unwrap_or_else(|| "nadb".into());
+    println!("Three nodes run on this machine: two with the data and a witness.
+
+  Console   http://127.0.0.1:{}/   user root, password {}
+  MySQL     mysql --defaults-extra-file={}
+  Status    {} status --config {}
+
+For trying only: it is one machine, and nobody else can reach it. For real ones see nadb install.
+Ctrl-C stops it. The data stays in {}; the same command goes on with it.", base, password, quoted(&at("client.cnf")), quoted(&me), quoted(&at(CONF)), dir.display());
+    while !stop.load(Ordering::Relaxed) {
+        for (id, how) in nodes.ended() {
+            let left = nodes.0.iter().flatten().count();
+            println!("Node {} ended ({}); {} left{}. Its log: {}", id, how, left, if left < 2 { ", too few to go on: press Ctrl-C and start again" } else { ": the cluster goes on" }, at(&format!("{}.log", id)));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    nodes.end()
+}
+
+/// The folder and what is in it is for its owner only (key, password, data).
+fn folder(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(err)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(err)
+}
+
+fn write(to: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(to).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("{}: {}", to.display(), e))
+}
+
+fn conf_text(base: u16, key: &Path) -> String {
+    let node = |id: u16, kind: &str| format!("node.{} = {} 127.0.0.1:{}:{}\n", id, kind, base + 9 + id, base + 6 + id);
+    // (Three nodes on one machine: small caches, and a disk that is rather full will do.)
+    format!("# Written by nadb try at each start: changes here are lost.\n{}{}{}key-file = \"{}\"\ncache-mb = 64\nmin-free-mb = 256\n", node(0, "data"), node(1, "data"), node(2, "witness"), key.display())
+}
+
+/// The first port, from the file above.
+fn base_of(conf: &str) -> Option<u16> {
+    let all = crate::conf::parse(conf).ok()?;
+    crate::cluster::parse(&all.iter().find(|s| s.0 == "cluster")?.1).ok()?.first()?.client_port.checked_sub(6)
+}
+
+fn free(base: u16) -> bool {
+    base <= u16::MAX - PORTS && (base..base + PORTS).all(|p| TcpListener::bind(("127.0.0.1", p)).is_ok())
+}
+
+fn free_from(first: u16) -> Option<u16> {
+    (first..=u16::MAX - PORTS).step_by(PORTS as usize).take(50).find(|b| free(*b))
+}
+
+fn start(dir: &Path, id: u16, base: u16) -> Result<Child, String> {
+    use std::os::unix::process::CommandExt;
+    let log = dir.join(format!("{}.log", id));
+    folder(&dir.join(id.to_string()))?;
+    write(&log, "")?;
+    let go = || {
+        let out = std::fs::OpenOptions::new().append(true).open(&log)?;
+        let mut c = Command::new(std::env::current_exe()?);
+        c.args(["serve", "--id", &id.to_string(), "--http", &format!("127.0.0.1:{}", base + id), "--mysql", &format!("127.0.0.1:{}", base + 3 + id), "--config"]).arg(dir.join(CONF)).arg("--dir").arg(dir.join(id.to_string()));
+        // (Of the person's own cluster.)
+        c.env_remove("NADB_TLS").stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+        // Should this process be killed, they end too.
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn prctl(what: i32, ...) -> i32;
+            }
+            const PR_SET_PDEATHSIG: i32 = 1;
+            // Safety: one plain system call between fork and exec.
+            unsafe {
+                c.pre_exec(|| {
+                    prctl(PR_SET_PDEATHSIG, 15u64);
+                    Ok(())
+                })
+            };
+        }
+        c.spawn()
+    };
+    go().map_err(|e: std::io::Error| format!("cannot start node {}: {}", id, e))
+}
+
+/// The last thing a node said that is about itself.
+fn last_line(dir: &Path, id: usize) -> String {
+    let log = std::fs::read_to_string(dir.join(format!("{}.log", id))).unwrap_or_default();
+    log.lines().last().unwrap_or("nothing").to_string()
+}
+
+/// As a shell takes it.
+fn quoted(t: &str) -> String {
+    if t.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b)) { t.into() } else { format!("'{}'", t.replace('\'', "'\\''")) }
+}
+
+fn signal(pid: u32, what: i32) {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    // Safety: a plain system call.
+    unsafe { kill(pid as i32, what) };
+}
+
+struct Nodes(Vec<Option<Child>>);
+
+impl Nodes {
+    /// Those that ended since the last look.
+    fn ended(&mut self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for (id, n) in self.0.iter_mut().enumerate() {
+            if let Some(Ok(Some(how))) = n.as_mut().map(|c| c.try_wait()) {
+                *n = None;
+                out.push((id, how.to_string()));
+            }
+        }
+        out
+    }
+
+    fn end(&mut self) -> Result<(), String> {
+        self.0.iter().flatten().for_each(|c| signal(c.id(), 15));
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.0.iter().flatten().count() > 0 && Instant::now() < until {
+            self.ended();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for c in self.0.iter_mut().flatten() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        println!("Stopped.");
+        Ok(())
+    }
+}
+
+/// (After an error: nothing is left running.)
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        for c in self.0.iter_mut().flatten() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// End the one that runs with `dir`. Who holds the lock is alive, so the
+/// number in the file is that one's and not another program's.
+fn stop(dir: &Path) -> Result<(), String> {
+    let none = || format!("no nadb try runs with {} (another folder: --dir DIR)", dir.display());
+    let mut f = std::fs::File::open(dir.join("pid")).map_err(|_| none())?;
+    if f.try_lock().is_ok() {
+        return Err(none());
+    }
+    let mut pid = String::new();
+    f.read_to_string(&mut pid).map_err(|e| e.to_string())?;
+    signal(pid.trim().parse().ok().filter(|p| *p > 1 && *p <= i32::MAX as u32).ok_or("it is just starting: try again")?, 15);
+    let until = Instant::now() + Duration::from_secs(30);
+    while f.try_lock().is_err() {
+        if Instant::now() > until {
+            return Err(format!("process {} does not end (30 s)", pid.trim()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("Stopped. The data stays in {}.", dir.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ports_are_found_again() {
+        let c = conf_text(7500, Path::new("/a b/#1/cluster.key"));
+        assert_eq!(base_of(&c), Some(7500));
+        let s = crate::conf::parse(&c).unwrap();
+        assert!(s.contains(&("key-file".into(), "/a b/#1/cluster.key".into())));
+        let m = crate::cluster::parse(&s.iter().find(|s| s.0 == "cluster").unwrap().1).unwrap();
+        assert!(m.iter().all(|m| crate::link::is_loopback(&m.client_addr())));
+        assert_eq!((m[2].client_port, m[2].peer_port), (7508, 7511));
+    }
+
+    #[test]
+    fn ports_in_use_are_left_out() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port().min(u16::MAX - PORTS);
+        assert!(!free(p));
+        assert_ne!(free_from(p), Some(p));
+        assert!(!free(u16::MAX));
+    }
+
+    #[test]
+    fn a_folder_of_something_else_is_left_alone() {
+        let d = std::env::temp_dir().join(format!("nadb-try-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x"), "").unwrap();
+        let ask = |stop| Ask { dir: Some(d.to_str().unwrap().into()), port: None, stop };
+        assert!(run(ask(false)).unwrap_err().contains("not empty"));
+        assert!(run(ask(true)).unwrap_err().contains("no nadb try runs"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((quoted("/a/b"), quoted("a'b c")), ("/a/b".into(), "'a'\\''b c'".into()));
+    }
+}
