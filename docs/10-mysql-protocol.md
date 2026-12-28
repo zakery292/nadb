@@ -674,7 +674,13 @@ it is the default: nadb would forget it.
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
   (Who adds `NO_BACKSLASH_ESCAPES`: the `AS '...'` after a value, and the values
   themselves, are written with backslashes, `quote` in `mysql.rs`.)
-  A prepared statement is read once, with the sql_mode of its prepare.
+  A prepared statement keeps of its prepare, as in MySQL: how sql_mode reads it, the
+  database (`DATABASE()` too) and the collation of its texts and parameters; it takes
+  the rest, as the time zone and the strict modes, from the session it runs in. MySQL
+  refuses a prepare that names no table or column of the database, and the program
+  prepares again; nadb finds out at the execute, so the next one after such an error
+  reads the statement again in the session as it is. (`@@collation_connection` in a
+  prepared statement says that of the prepare, in MySQL the current one.)
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`

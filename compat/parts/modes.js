@@ -18,8 +18,9 @@ const OF_SESSION = [
   ['SELECT DATABASE(), ?', [1]], ['SELECT id, k FROM md WHERE id > ? ORDER BY id', [0]], ['UPDATE md SET n = n + 1 WHERE id = ?', [1]],
   ['SELECT HOUR(FROM_UNIXTIME(?)), @@time_zone', [86400]], ["SELECT id, t FROM md WHERE t >= ? ORDER BY id", ['2024-01-01 00:00:00']],
   ["SELECT 'a' = 'A', ? = 'A', COLLATION('a'), COLLATION(?)", ['a', 'b']], ["SELECT CONCAT(?, 'x') = 'AX'", ['a']],
+  ["SELECT id, 'a' = 'A', ? = 'K', k = ?, COLLATION(?) FROM md ORDER BY id", ['k', 'K', 'x']], ["SELECT id FROM md WHERE CONCAT(?, '') = 'K' ORDER BY id", ['k']],
   // (Only in one of the two: where MySQL refuses the prepare, the driver prepares again after the change.)
-  ['SELECT * FROM mt WHERE id > ?', [0]], ['SELECT * FROM mo WHERE id > ?', [0]], ['INSERT INTO mt VALUES (?)', [1]],
+  ['SELECT * FROM mt WHERE id > ?', [0]], ['SELECT * FROM mo WHERE id > ?', [0]], ['INSERT INTO mt VALUES (?)', [1]], ['INSERT INTO mi (n) VALUES (?)', [1]], ['SELECT * FROM mi WHERE n = ? ORDER BY id', [1]],
 ];
 // The same as text: PREPARE keeps the same things. (Not where MySQL refuses the PREPARE.)
 const TEXT = ["PREPARE p1 FROM 'SELECT ? || ''2'', 0 || ''1'' FROM md'", "PREPARE p2 FROM 'SELECT DATABASE(), k, ? = ''A'', COLLATION(''a'') FROM md ORDER BY id'", "PREPARE p3 FROM 'UPDATE md SET n = n + 1 WHERE id = ?'", "SET @p = 'a', @one = 1"];
@@ -30,11 +31,11 @@ const scenarios = [
   ...SESSION.map(([to, from]) => ({ list: OF_SESSION, from, to })),
 ];
 module.exports = {
-  name: 'modes', about: 'prepared statements after a change of sql_mode, database, character set or time zone', second: true, tables: ['md', 'mo'],
+  name: 'modes', about: 'prepared statements after a change of sql_mode, database, character set or time zone', second: true, tables: ['md', 'mo', 'mi'],
   async run({ tally, opt, named, random, open }) {
     for (let s = opt.at ? opt.at[0] : 0; s < (opt.at ? opt.at[0] + 1 : scenarios.length); s++) {
       const { list, from, to } = scenarios[s];
-      const steps = [from, ...TEXT, ...RUN, ...list, ...list, AFTER, to, ...RUN, ...list, ...list, AFTER, from, ...RUN, ...list, AFTER];
+      const steps = [from, ...TEXT, 'SET insert_id = 50', ...RUN, ...list, ...list, AFTER, to, 'SET insert_id = 70', ...RUN, ...list, ...list, AFTER, from, ...RUN, ...list, AFTER];
       const turn = steps.indexOf(to), back = steps.lastIndexOf(from);
       const [a, b] = await Promise.all(['nadb', 'mysql'].map((at) => play(steps, at, named, open)));
       for (const [i, step] of steps.entries()) {
@@ -52,7 +53,7 @@ async function play(steps, at, named, open) {
   const ask = (sql, params) => c.ask(named(sql), params);
   try {
     for (const d of ['{db}', '{db}_two']) for (const sql of [`DROP TABLE IF EXISTS ${d}.md`, `CREATE TABLE ${d}.md (id INT PRIMARY KEY, k VARCHAR(10), n INT, d DATE, t TIMESTAMP NULL)`,
-      `INSERT INTO ${d}.md VALUES (1, 'k', 1, '2024-01-01', '2024-01-01 02:00:00'), (2, '${d === '{db}' ? 'one' : 'two'}', 2, NULL, '2024-05-01 02:00:00')`, `DROP TABLE IF EXISTS ${d}.mt, ${d}.mo`]) await ask(sql);
+      `INSERT INTO ${d}.md VALUES (1, 'k', 1, '2024-01-01', '2024-01-01 02:00:00'), (2, '${d === '{db}' ? 'one' : 'two'}', 2, NULL, '2024-05-01 02:00:00')`, `DROP TABLE IF EXISTS ${d}.mt, ${d}.mo, ${d}.mi`, `CREATE TABLE ${d}.mi (id INT PRIMARY KEY AUTO_INCREMENT, n INT)`]) await ask(sql);
     await ask('CREATE TABLE {db}.mo (id INT PRIMARY KEY)'); await ask('CREATE TABLE {db}_two.mt (id INT PRIMARY KEY)');
     for (const step of steps) out.push(typeof step === 'string' ? await ask(step) : await ask(...step));
   } finally { c.close(); }

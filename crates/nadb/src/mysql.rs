@@ -1360,8 +1360,33 @@ fn said_by_words(sql: &str) -> Warned {
 
 // ---------- connections ----------
 
+/// What a prepared statement keeps of the session, as MySQL: the database
+/// ("": there was none, it takes the one it runs in) and the collation of
+/// texts and parameters. (And how sql_mode reads it, which is in its text.)
+#[derive(Clone)]
+struct Kept {
+    db: String,
+    names: u16,
+}
+
+impl Kept {
+    fn db_or<'a>(&'a self, now: &'a str) -> &'a str {
+        if self.db.is_empty() { now } else { &self.db }
+    }
+}
+
 struct Prepared {
     sql: String,
+    /// As it was sent, where sql_mode reads it in another way.
+    raw: Option<String>,
+    of: Kept,
+    /// SET or USE: it changes the session it runs in, and keeps nothing.
+    sets: bool,
+    /// It ran once without an error.
+    ran: bool,
+    /// MySQL would have refused the prepare (no such table), and a program
+    /// prepares it again then: the next execute takes the session as it is.
+    anew: bool,
     typed: typed::Typed,
     at: Vec<usize>,
     places: Vec<Place>,
@@ -1466,7 +1491,9 @@ struct Conn {
     stmts: HashMap<u32, Prepared>,
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
-    named: HashMap<String, (String, typed::Typed)>,
+    named: HashMap<String, (String, typed::Typed, Kept)>,
+    /// The number of the last error sent; 0: none since it was cleared.
+    refused: u16,
     /// Where the parameters of the next statement were typed, and what the
     /// Peacekeeper said when a table has changed since (`typed_again`).
     typed_at: Option<u64>,
@@ -1725,6 +1752,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     typed_at: None,
                     moved: None,
                     moves: 0,
+                    refused: 0,
                     process,
                     token_here: None,
                     token_tx: None,
@@ -1913,7 +1941,7 @@ impl Conn {
 
     /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
     /// DEALLOCATE | DROP PREPARE name. Some(text): run this. None: not one.
-    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<String>>, (u16, &'static str, String)> {
+    fn named_stmt(&mut self, w: &str, sql: &str) -> Result<Option<Option<(String, Kept)>>, (u16, &'static str, String)> {
         use nadb_sql::lexer::Tok;
         let syntax = || (1064, "42000", format!("You have an error in your SQL syntax: {} name{}", if w == "DROP" { "DROP PREPARE" } else if w == "DEALLOCATE" { "DEALLOCATE PREPARE" } else { w }, match w { "PREPARE" => " FROM 'statement' | @variable", "EXECUTE" => " [USING @variable, ...]", _ => "" }));
         let toks = nadb_sql::lexer::tokenize(sql).map_err(|_| syntax())?;
@@ -1978,8 +2006,9 @@ impl Conn {
                 if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
                     return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
                 }
+                let of = self.keeps();
                 let typed = self.typed_now(&text, &at, &places(&text, &at))?;
-                self.named.insert(key, (text, typed));
+                self.named.insert(key, (text, typed, of));
                 Ok(Some(None))
             }
             "EXECUTE" => {
@@ -1996,7 +2025,7 @@ impl Conn {
                     },
                     _ => return Err(syntax()),
                 }
-                let (text, typed) = self.named.get_mut(&key).ok_or_else(|| unknown("EXECUTE"))?;
+                let (text, typed, of) = self.named.get_mut(&key).ok_or_else(|| unknown("EXECUTE"))?;
                 let at = placeholders(text);
                 if at.len() != vals.len() {
                     return Err((1210, "HY000", "Incorrect arguments to EXECUTE".into()));
@@ -2005,10 +2034,10 @@ impl Conn {
                 if !at.is_empty() {
                     let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
                     let lits = vals.iter().map(|v| as_sent(v)).collect();
-                    vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
+                    vals = kept(&places, &sent, typed.literals(text, &at, &places, of.db_or(&self.db), &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
                     self.typed_at = typed.at;
                 }
-                Ok(Some(Some(bind(text, &at, &places, &vals, &typed.titles))))
+                Ok(Some(Some((bind(text, &at, &places, &vals, &typed.titles), of.clone()))))
             }
             _ => {
                 if t.next().is_some() {
@@ -2275,6 +2304,7 @@ impl Conn {
 
     fn err(&mut self, code: u16, state: &str, msg: &str) {
         self.row_count = -1;
+        self.refused = code;
         let mine = (code == 1146).then(|| msg.strip_prefix("table ")?.strip_suffix(" does not exist")).flatten().map(|t| format!("Table '{}' doesn't exist", t));
         let msg = mine.as_deref().unwrap_or(msg);
         self.warned.add(Level::Error, code, msg);
@@ -2801,8 +2831,11 @@ impl Conn {
                     } else if let Err(e) = crate::ansi::read(&crate::rawtext::text(body).unwrap_or_default(), self.set.sql_mode.as_deref()) {
                         self.err(1235, "42000", &e);
                     } else {
-                    let sql = crate::rawtext::text(body).unwrap_or_default();
-                    let sql = crate::ansi::read(&sql, self.set.sql_mode.as_deref()).unwrap_or_default().into_owned();
+                    let sent = crate::rawtext::text(body).unwrap_or_default();
+                    let sql = crate::ansi::read(&sent, self.set.sql_mode.as_deref()).unwrap_or_default().into_owned();
+                    let raw = (sql != sent).then(|| sent.into_owned());
+                    let of = self.keeps();
+                    let sets = nadb_sql::lexer::tokenize(&sql).is_ok_and(|t| matches!(t.first().map(|t| &t.tok), Some(nadb_sql::lexer::Tok::Word(w)) if w.eq_ignore_ascii_case("SET") || w.eq_ignore_ascii_case("USE")));
                     let at = placeholders(&sql);
                     self.warned = said_by_words(&sql);
                     let n = at.len();
@@ -2812,7 +2845,7 @@ impl Conn {
                     Ok(typed) => {
                     let id = self.next_stmt;
                     self.next_stmt += 1;
-                    self.stmts.insert(id, Prepared { typed, places, sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { raw, of, sets, ran: false, anew: false, typed, places, sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -2838,6 +2871,15 @@ impl Conn {
                         self.err(1210, "HY000", "malformed COM_STMT_EXECUTE");
                     } else {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                        let now = self.stmts.get(&id).is_some_and(|st| st.anew).then(|| self.keeps());
+                        if let (Some(now), Some(st)) = (now, self.stmts.get_mut(&id)) {
+                            let read = crate::ansi::read(st.raw.as_ref().unwrap_or(&st.sql), self.set.sql_mode.as_deref()).map(|s| s.into_owned());
+                            if let Some((sql, at)) = read.ok().map(|s| { let at = placeholders(&s); (s, at) }).filter(|x| x.1.len() == st.at.len()) {
+                                let raw = st.raw.take().unwrap_or_else(|| st.sql.clone());
+                                (st.raw, st.places, st.at, st.sql) = ((raw != sql).then_some(raw), places(&sql, &at), at, sql);
+                            }
+                            (st.typed, st.of, st.anew) = (Default::default(), now, false);
+                        }
                         match self.stmts.get_mut(&id) {
                             None => self.err(1243, "HY000", "unknown prepared statement"),
                             Some(st) if st.long_lost => {
@@ -2859,7 +2901,7 @@ impl Conn {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
                                         while let Some(st) = self.stmts.get_mut(&id) {
                                             let l = if n == 0 { Vec::new() } else {
-                                                match st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l.clone()) {
+                                                match st.typed.literals(&st.sql, &st.at, &st.places, st.of.db_or(&self.db), &self.temps, &sent, l.clone()) {
                                                     Ok(l) => kept(&st.places, &sent, l),
                                                     Err(e) => {
                                                         self.err(1205, "HY000", e);
@@ -2869,10 +2911,22 @@ impl Conn {
                                             };
                                             self.typed_at = st.typed.at;
                                             let sql = bind(&st.sql, &st.at, &st.places, &l, &st.typed.titles);
-                                            self.query(&sql, Some(()));
+                                            let of = st.of.clone();
+                                            let sets = st.sets;
+                                            self.refused = 0;
+                                            if sets {
+                                                self.query(&sql, Some(()));
+                                            } else {
+                                                self.as_prepared(of, |c| c.query(&sql, Some(())));
+                                            }
                                             if !self.typed_again() {
                                                 break;
                                             }
+                                        }
+                                        let refused = self.refused;
+                                        if let Some(st) = self.stmts.get_mut(&id) {
+                                            st.ran |= refused == 0;
+                                            st.anew = !st.ran && matches!(refused, 1046 | 1049 | 1054 | 1064 | 1146);
                                         }
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),
@@ -3021,9 +3075,30 @@ impl Conn {
         false
     }
 
+    fn keeps(&self) -> Kept {
+        Kept { db: self.db.clone(), names: self.set.rare.names }
+    }
+
+    /// Run a prepared statement with what it keeps of the session.
+    fn as_prepared<R>(&mut self, of: Kept, run: impl FnOnce(&mut Self) -> R) -> R {
+        let db = if of.db.is_empty() { self.db.clone() } else { of.db };
+        let (db, names) = (std::mem::replace(&mut self.db, db), std::mem::replace(&mut self.set.rare.names, of.names));
+        // (What the Peacekeeper is told of the settings.)
+        if names != of.names {
+            self.sql.opts = self.set.frame();
+        }
+        let ran = run(self);
+        (self.db, self.set.rare.names) = (db, names);
+        // (Anew: an INSERT may have used up SET insert_id.)
+        if names != of.names {
+            self.sql.opts = self.set.frame();
+        }
+        ran
+    }
+
     /// Bytes this connection holds in prepared statements (text and long data).
     fn prepared_bytes(&self) -> (usize, usize) {
-        let text = self.stmts.values().map(|p| p.sql.len()).chain(self.named.values().map(|t| t.0.len())).sum();
+        let text = self.stmts.values().map(|p| p.sql.len() + p.raw.as_ref().map_or(0, String::len)).chain(self.named.values().map(|t| t.0.len())).sum();
         let long = self.stmts.values().flat_map(|p| p.long.values()).map(|v| v.len()).sum();
         (text, long)
     }
@@ -3225,8 +3300,8 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                Ok(Some(Some(text))) => {
-                    let ok = self.one_inner(&text, binary, more);
+                Ok(Some(Some((text, of)))) => {
+                    let ok = self.as_prepared(of, |c| c.one_inner(&text, binary, more));
                     return if self.typed_again() { self.one_inner(sql, binary, more) } else { ok };
                 }
                 Err((code, state, msg)) => {

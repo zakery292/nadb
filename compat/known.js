@@ -174,8 +174,6 @@ module.exports = [
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, where several rows join one: 12, 12, 12 or 12, 13, 13 or 13, 13, 13, by the order of the tables. MySQL lets its optimizer choose and gives all three; nadb goes by the order written' },
 
   // ---------- faults of nadb, what is stored or found wrongly first ----------
-  { id: 'prepared-keeps-the-database', open: true, receipt: 'prepared-keeps-the-database', part: 'modes', kind: ['wrong', 'refused', 'accepted', 'code', 'done'], sql: /^USE \S+; USE \S+_two after the prepare/,
-    reason: 'after USE a prepared statement reads AND WRITES the tables of the new database, in MySQL those of the database it was prepared in (DATABASE() too)' },
   { id: 'type-without-values', open: true, receipt: 'create-table-as-types', kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text; CREATE TABLE AS then makes a TEXT column of a number' },
   { id: 'exact-double-sum', open: true, receipt: 'sum-of-doubles', part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(/,
@@ -186,8 +184,6 @@ module.exports = [
     // (MySQL by the same key gives nadb's answer; by the table the right one.)
     confirm: (sql) => sql.replace(/^SELECT id FROM co WHERE (\w)/, 'SELECT id FROM co FORCE INDEX (k$1) WHERE $1'),
     reason: 'a key on the first characters, KEY (t(2)), misses equal texts with a character without weight among them. MySQL does so by the key too, but finds them without it and with IGNORE INDEX; nadb never does' },
-  { id: 'prepared-keeps-the-collation', open: true, receipt: 'prepared-keeps-the-collation', part: 'modes', kind: 'wrong', sql: /^SET NAMES utf8mb4; SET (NAMES|collation_connection)\b.* after the prepare; (EXECUTE p2|SELECT ('a' = 'A'|CONCAT\(\?, 'x'\)))/,
-    reason: 'after SET NAMES or collation_connection the texts and parameters of a prepared statement have the new collation, in MySQL that of the prepare' },
   { id: 'minus-zero', open: true, receipt: 'doubles-as-text', part: 'numbers', kind: 'wrong', sql: /^SELECT id, CONCAT\(/, when: (d) => every(d, (c) => c.nadb === '0' && c.mysql === '-0'),
     reason: 'a DOUBLE of minus zero is written as 0 in a text, MySQL writes -0' },
   { id: 'if-date-or-text', open: true, receipt: 'if-of-a-date-and-a-text', part: 'dates', kind: 'wrong', sql: /IF\(i > 0, (s, \w+|\w+, s)\)/,
@@ -230,8 +226,6 @@ module.exports = [
     reason: 'a variable holding a DECIMAL is a column of its own digits, in MySQL of 30' },
   { id: 'variable-that-is-no-date', open: true, receipt: 'date-above-a-variable-refused', part: 'fixed-text', kind: 'refused', sql: /^SELECT COUNT\(\*\) FROM uw WHERE d > @w/, nadb: /^ERR 1525 /,
     reason: "d > @v (all but =) with a text that is no date: refused with 1525, MySQL compares it as a column's text" },
-  { id: 'prepare-looks-up-no-names', open: true, receipt: 'prepare-looks-up-no-names', part: 'modes', kind: 'refused', sql: /after the prepare.*SELECT CONCAT\(\?, "dq"\)$/, nadb: /^ERR 1054 /,
-    reason: 'MySQL refuses the prepare for an unknown column, and the program prepares again under the new sql_mode; nadb refuses each execute, read with the mode of the prepare' },
   { id: 'parameter-type-without-values', open: true, part: 'params', kind: 'type', when: (d) => typesAll(d, (x, y) => /, no values$/.test(x) && /, no values$/.test(y)),
     reason: 'an answer without rows, or with only NULLs, after a statement was prepared again for the kind of a value: MySQL types it by the value it had then (docs/10)' },
   { id: 'parameter-type-after-another', open: true, part: 'params', kind: 'type', sql: /^SELECT id, (IF\(g = 1, \?, i|COALESCE\(d, \?)\)/, when: (d) => typesAll(d, (x, y) => / double$/.test(x) && / int$/.test(y) || / date$/.test(x) && / text$/.test(y)),
