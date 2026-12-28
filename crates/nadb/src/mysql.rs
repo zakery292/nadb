@@ -891,11 +891,16 @@ fn patience(s: &Stream, stop: nadb_store::cpu::Stop, due: Option<std::time::Inst
 }
 
 /// The statement from its first word (or bracket) on: comments before it are
-/// passed over. (`/*! ... */` is none: what is in it is run.)
+/// passed over, and so is the start of a `/*!40101 ...`, as what is in that is
+/// run.
 pub(crate) fn past_comments(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
-        sql = if let Some(r) = sql.strip_prefix("/*").filter(|r| !r.starts_with('!')) {
+        sql = if let Some(r) = sql.strip_prefix("/*!") {
+            r.trim_start_matches(|c: char| c.is_ascii_digit())
+        } else if let Some(r) = sql.strip_prefix("*/") {
+            r // (the end of such a one: /*!40101 */ SELECT 1)
+        } else if let Some(r) = sql.strip_prefix("/*") {
             r.split_once("*/").map_or("", |(_, r)| r)
         } else if sql.starts_with('#') || sql.strip_prefix("--").is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c.is_control())) {
             sql.split_once('\n').map_or("", |(_, r)| r)
@@ -3707,7 +3712,7 @@ mod tests {
         assert_eq!(statement_due("SELECT * FROM (SELECT /*+ MAX_EXECUTION_TIME(200) */ 1) d", 0), (None, true));
         assert_eq!(statement_due("SELECT /*+ NO_ICP(t) */ 1", 0), (None, false));
         // (P329: a comment before it does not free it.)
-        for q in ["/*+ BKA(b) */ SELECT 1", "/* a */ /*b*/ select 1", "-- x\n# y\n SELECT 1", "/**/(SELECT 1)", "--\nWITH q AS (SELECT 1) TABLE q"] {
+        for q in ["/*+ BKA(b) */ SELECT 1", "/* a */ /*b*/ select 1", "-- x\n# y\n SELECT 1", "/**/(SELECT 1)", "--\nWITH q AS (SELECT 1) TABLE q", "/*!40101 SELECT 1 */", "/*! SELECT 1 */", "/* a *//*!80000 */ SELECT 1", "/*!40101 (*/ SELECT 1)"] {
             assert_eq!(statement_due(q, 300), (Some(300), false), "{}", q);
         }
         assert_eq!(statement_due("/* a */ SELECT /*+ MAX_EXECUTION_TIME(5) */ 1", 300), (Some(5), false));
