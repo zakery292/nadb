@@ -144,7 +144,7 @@ module.exports = [
     reason: 'MAX of the primary key below the AVG of a subquery: MySQL cuts 1.14 to 1 and misses id 1; MAX(id + 0), and 1.14 written out, give 1' },
   { id: 'unique-value-of-two-rows', part: 'locks', kind: 'wrong', sql: /REPEATABLE READ: a unique value .*(SELECT id(, u)? FROM ru WHERE u(=10| IN \(10,20,30\)) ORDER BY (u, )?id|JOIN ru y ON y\.u=x\.u ORDER BY 1, 2)$/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1] && d.lengths[0] <= d.lengths[1] + 2,
     reason: 'one transaction sees a value of a unique key in two rows: MySQL finds both in a scan or a range, and only the older one by u=10 (docs/10)' },
-  { id: 'key-equals-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.id\) FROM \w+ \1 WHERE \1\.x = \(SELECT AVG\(/, when: (d) => every(d, (c) => c.nadb === null && c.mysql !== null),
+  { id: 'key-equals-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MIN\((\w+)\.(id|x)\) FROM \w+ \1 WHERE [^]*\b\1\.x = \(SELECT AVG\(/, confirm: (q) => q.replace(/(\w+\.x) = \(SELECT AVG\(/g, '$1 + 0 = (SELECT AVG('),
     reason: 'an indexed INT compared with the AVG of a subquery: MySQL rounds 2.6667 to 3 and finds that; with 2.6667 written out, or without the index, it finds nothing' },
   { id: 'alter-temporary-rows', part: 'fixed-temporary', kind: 'wrong', sql: /^ALTER TABLE tl/, nadb: /^ok 0 /, mysql: /^ok 1 /,
     reason: 'ALTER of a temporary table reports no rows; MySQL copies it and reports how many' },

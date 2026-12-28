@@ -650,8 +650,8 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 }
                 let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
                 // What is done, or changes no answer.
-                const DONE: [&str; 40] = [
-                    "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit",
+                const DONE: [&str; 41] = [
+                    "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit", "max_execution_time",
                     "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
                     "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
                 ];
@@ -1034,7 +1034,7 @@ impl Check {
                 }
                 // (How long a statement takes here says nothing of the real
                 // place: the limit is read, and does not end what comes after.)
-                if s.verb == "SET" && toks.iter().any(|t| matches!(&t.tok, Tok::Word(w) if w.trim_start_matches("@@").eq_ignore_ascii_case("max_execution_time"))) {
+                if s.verb == "SET" && toks.iter().any(|t| matches!(&t.tok, Tok::Word(w) if w.to_ascii_lowercase().ends_with("max_execution_time"))) {
                     let off = b"SET SESSION max_execution_time = 0";
                     let _ = conn.ask(3, off, WAIT);
                     if let Some(twin) = &mut conn.twin {
@@ -1676,6 +1676,6 @@ mod tests {
         let d = |sql: &str| differs(&s(sql), &words(sql.as_bytes()), false).is_some();
         assert!(d("SET SESSION tmp_table_size = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
         assert!(!d("CREATE TABLE t (id INT, engine INT) ENGINE=InnoDB") && !d("ALTER TABLE t ADD engine INT") && !d("CREATE TABLE engine (id INT)") && d("CREATE TABLE t (engine INT) ENGINE MEMORY"));
-        assert!(!d("SET SESSION group_concat_max_len = 9") && !d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
+        assert!(!d("SET max_execution_time = 9") && !d("SET SESSION group_concat_max_len = 9") && !d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
     }
 }
