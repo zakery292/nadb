@@ -4,7 +4,12 @@
 //! MySQL compatibility (checksums, cache keys), not for passwords.
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    let mut s = String::with_capacity(2 * b.len());
+    for x in b {
+        s.push(char::from(b"0123456789abcdef"[usize::from(x >> 4)]));
+        s.push(char::from(b"0123456789abcdef"[usize::from(x & 15)]));
+    }
+    s
 }
 
 // ------------------------------------------------------------------ MD5 (RFC 1321)

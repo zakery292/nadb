@@ -43,7 +43,7 @@ impl Settings {
         let modes = self.modes();
         let mut o = String::new();
         if self.time_zone.1 == NAMED {
-            o += &format!(" tn:{}", self.time_zone.0.bytes().map(|b| format!("{:02x}", b)).collect::<String>());
+            o += &format!(" tn:{}", crate::server::hex(self.time_zone.0.as_bytes()));
         } else if self.time_zone.1 != 0 {
             o += &format!(" tz:{}", self.time_zone.1);
         }

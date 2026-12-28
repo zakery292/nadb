@@ -2037,7 +2037,7 @@ fn checksum_json(t: &nadb_sql::catalog::TableDef, idx: &[usize], view: nadb_stor
         match nadb_sql::value::row_decode(&v, t.columns.len()) {
             Ok(vals) => sum.add(idx.iter().map(|&i| (&t.columns[i].kind, &vals[i])), &mut buf),
             Err(e) => {
-                return format!("{{\"ok\":false,\"error\":\"corrupt\",\"detail\":\"{} at key {}\"}}", esc(&e), k.iter().map(|b| format!("{:02x}", b)).collect::<String>());
+                return format!("{{\"ok\":false,\"error\":\"corrupt\",\"detail\":\"{} at key {}\"}}", esc(&e), hex(&k));
             }
         }
     }
@@ -4615,12 +4615,12 @@ pub fn unhex(h: &str) -> Option<Vec<u8>> {
     if h.len() % 2 != 0 {
         return None;
     }
-    (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    h.as_bytes().chunks_exact(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect()
 }
 
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
-}
+/// (Every statement of an account has a few of these: P331.)
+pub use nadb_sql::hashfn::hex;
 
 /// A value as JSON. Integers beyond 2^53 and decimals are strings, so a
 /// browser does not round them.

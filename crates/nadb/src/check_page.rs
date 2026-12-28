@@ -360,7 +360,7 @@ impl Shared {
 fn secret() -> std::io::Result<String> {
     let mut b = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|b| format!("{:02x}", b)).collect())
+    Ok(crate::server::hex(&b))
 }
 
 fn same(a: &str, b: &str) -> bool {

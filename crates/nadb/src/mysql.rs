@@ -634,7 +634,7 @@ pub fn quote(v: &[u8]) -> String {
             o.push('\'');
             o
         }
-        Err(_) => format!("X'{}'", v.iter().map(|b| format!("{:02x}", b)).collect::<String>()),
+        Err(_) => format!("X'{}'", crate::server::hex(v)),
     }
 }
 
@@ -1878,7 +1878,7 @@ impl Conn {
         if op != "all" && name.is_empty() {
             return Err((3057, "42000", format!("Incorrect user-level lock name '{}'.", name)));
         }
-        let hex: String = if op == "all" { "-".into() } else { name.bytes().map(|b| format!("{:02x}", b)).collect() };
+        let hex: String = if op == "all" { "-".into() } else { crate::server::hex(name.as_bytes()) };
         // A negative time waits without an end. In steps of a second, to
         // notice a client that went away.
         let secs = secs.unwrap_or(0.0);
@@ -1964,7 +1964,7 @@ impl Conn {
         if sql.len() > 1 << 20 || !(show || OF.iter().any(|w| has(w))) {
             return String::new();
         }
-        let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
+        let hex = |s: &str| crate::server::hex(s.as_bytes());
         let user = hex(&self.user);
         format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{} from:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), hex(&self.from), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
             + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
@@ -2224,7 +2224,7 @@ impl Conn {
         if self.open_login {
             return UNNAMED.into();
         }
-        let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
+        let hex = |s: &str| crate::server::hex(s.as_bytes());
         format!(" as:{}@{} ip:{} born:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.born), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
     }
 
