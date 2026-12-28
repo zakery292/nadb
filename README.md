@@ -18,10 +18,14 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
-  old state. Confirmed writes are not lost by it. Seen in a test on 28 December 2026 (one read in
-  366, after a freeze); a fix is being built (roadmap R9).
+  old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a
+  test of ours, and 19 in two Jepsen runs that freeze the Peacekeeper. A fix is being built
+  (roadmap R9).
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
+- **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
+  prepared in. Only a program that changes its database and goes on with statements prepared
+  before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
   than guesses. In our Jepsen runs that lasted up to 70 seconds.
 
