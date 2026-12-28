@@ -51,7 +51,8 @@ fn resolve(cat: &Catalog, child: &Arc<TableDef>, i: usize) -> Result<Link, Strin
     let parent = if full.eq_ignore_ascii_case(&child.name) {
         child.clone()
     } else {
-        cat.get(&full)
+        // (Never a temporary table of its name.)
+        cat.tables.get(&full)
             .or_else(|| cat.tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(&full)).map(|(_, v)| v))
             .ok_or_else(|| format!("Failed to open the referenced table '{}' (foreign key {} of {})", fk.ref_table, name, child.name))?
             .clone()
@@ -399,6 +400,10 @@ pub(crate) fn parent_changes(cat: &Catalog, t: &TableDef, old: &[Value], new: Op
 fn rewrite_child(cat: &Catalog, t: &Arc<TableDef>, pk: &[u8], old: &[Value], new: Vec<Value>, set: &[usize], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx, depth: usize) -> Result<(), String> {
     // The child may be a parent of others in turn.
     parent_changes(cat, t, old, Some(&new), rd, batch, ctx, depth + 1)?;
-    crate::query::rewrite_row(t, pk, old, new, set, rd, batch, ctx)?;
-    Ok(())
+    // Row policies do not hold a cascade back (doc 06 3.2), but it may not
+    // tell what is in a row that is not shown.
+    match crate::query::rewrite_row(t, pk, old, new, set, &crate::policy::Gate::open(), rd, batch, ctx) {
+        Err(e) if crate::policy::hides(cat, t) && e.starts_with("duplicate entry '") => Err(format!("duplicate entry '' for key '{}'", e.rsplit('\'').nth(1).filter(|_| !e.ends_with("primary key")).unwrap_or("PRIMARY"))),
+        r => r.map(drop),
+    }
 }

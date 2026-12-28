@@ -567,6 +567,9 @@ fn where_and_more(l: &mut Line, sources: &Sources, j: usize, here: &[&Expr], pla
         l.extra.push("Using where".into());
     }
     l.filtered = !left;
+    if sources[j].policy.is_some() {
+        l.extra.push("Using row policy".into());
+    }
 }
 
 /// The bytes MySQL counts for a key part in key_len (nadb's own keys have no
@@ -711,6 +714,10 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
     if let Some(why) = refused {
         return Err(why.to_string());
     }
+    super::policy::enter(cat, rd, s, |cat, rd| explain_here(st, cat, rd, ctx, s))
+}
+
+fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     struct Off;
     impl Drop for Off {
         fn drop(&mut self) {
@@ -1073,9 +1080,6 @@ mod tests {
         assert_eq!(q("SHOW TABLE STATUS LIKE 'a%'"), ["a"]);
         assert!(q("SHOW TABLE STATUS LIKE 'A'").is_empty());
         assert_eq!(q("SHOW TABLE STATUS IN `app` WHERE Name = 'b' AND Engine IS NOT NULL;"), ["b"]);
-        let mut ask = crate::showstatus::TableStatus::of("SHOW TABLE STATUS WHERE 1 = 1 OR Name = 'x'").unwrap();
-        ask.visible = Some("TABLE_SCHEMA = 'app' AND TABLE_NAME = 'b'".into());
-        assert_eq!(q(&ask.sql()), ["b"]);
         assert!(crate::showstatus::TableStatus::of("SELECT 'SHOW TABLE STATUS'").is_none());
         // (No way out of the brackets its condition is put in.)
         assert!(crate::showstatus::TableStatus::of("SHOW TABLE STATUS WHERE 1) OR (1").is_none() || crate::parse_script("SHOW TABLE STATUS WHERE 1) OR (1").is_err());

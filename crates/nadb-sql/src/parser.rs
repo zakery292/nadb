@@ -1445,7 +1445,7 @@ impl<'a> Parser<'a> {
             self.expr()?;
             cond = Some(self.src[from..self.toks[self.p - 1].end].to_string());
         }
-        Ok(crate::showstatus::TableStatus { db, like, cond, visible: None })
+        Ok(crate::showstatus::TableStatus { db, like, cond })
     }
 
     /// CREATE or ALTER, and VIEW after what may stand before it?

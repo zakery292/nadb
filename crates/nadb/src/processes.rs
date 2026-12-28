@@ -104,6 +104,9 @@ pub fn rows(only: Option<(&str, &str)>) -> Vec<Vec<Value>> {
 /// After PASSWORD elsewhere (a column, say) texts are left out.
 fn without_secrets(sql: &str) -> String {
     let low = sql.to_ascii_uppercase();
+    if let Some(at) = crate::rowsec::secret_from(&low) {
+        return format!("{}<secret>", &sql[..at]);
+    }
     let Some(first) = ["IDENTIFIED", "PASSWORD"].iter().filter_map(|k| low.find(k)).min() else { return sql.into() };
     let cut = |at: usize| format!("{}<secret>", &sql[..at]);
     // (Cut off in the middle, or no SQL at all.)
@@ -145,6 +148,9 @@ mod tests {
             ("UPDATE u SET password = 'pw'", "UPDATE u SET password<secret>"),
             ("CREATE USER a IDENTIFIED BY 'cut of", "CREATE USER a <secret>"),
             ("SELECT 'x'", "SELECT 'x'"),
+            ("SET SESSION nadb.token = 'a.b.c'", "SET SESSION <secret>"),
+            ("PREPARE s FROM '/*+ NADB_TOKEN(\"a.b.c\") */ SELECT 1'", "PREPARE s FROM '/*+ <secret>"),
+            ("ALTER TOKEN MAPPING m KEY 'secret'", "ALTER <secret>"),
         ] {
             assert_eq!(without_secrets(sql), shown);
         }

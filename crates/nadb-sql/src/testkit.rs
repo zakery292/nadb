@@ -10,8 +10,11 @@ use crate::exec::{execute, Batch, Outcome, Session};
 
 #[derive(Default)]
 pub struct Db {
+    seed: std::cell::Cell<u64>,
     data: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
     pub s: Session,
+    /// `parallel` runs (in one go, on this thread).
+    pub par: bool,
 }
 
 impl Reader for Db {
@@ -20,6 +23,16 @@ impl Reader for Db {
     }
     fn scan(&self, s: &[u8], e: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.data.borrow().range(s.to_vec()..e.to_vec()).take(limit).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+    fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
+        if self.par {
+            let rows = self.scan(s, e, usize::MAX);
+            let mut it = rows.iter().enumerate();
+            work(&mut |f| {
+                it.by_ref().all(|(i, (k, v))| f(i as u64, k, v));
+            });
+        }
+        self.par
     }
 }
 
@@ -42,15 +55,30 @@ impl Db {
     pub fn put(&self, k: Vec<u8>, v: Vec<u8>) {
         self.data.borrow_mut().insert(k, v);
     }
+    pub fn data(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.data.borrow().clone()
+    }
     pub fn cat(&self) -> Catalog {
         Catalog::load(self).unwrap()
+    }
+    /// ... with the temporary tables of a session.
+    pub fn cat_of(&self, s: &Session) -> Catalog {
+        crate::temporary::catalog(&self.cat(), self, s).unwrap().into_owned()
     }
     pub fn stmt(sql: &str) -> Stmt {
         crate::parse_script(sql).unwrap_or_else(|e| panic!("{}: {}", sql, e)).remove(0).stmt
     }
     /// A write.
     pub fn run(&self, sql: &str) -> Result<Outcome, String> {
-        let (b, o) = execute(&Db::stmt(sql), sql, &self.cat(), self, &mut Ctx::new(NOW, 42), &self.s)?;
+        self.run_as(sql, &self.s)
+    }
+    pub fn run_as(&self, sql: &str, s: &Session) -> Result<Outcome, String> {
+        let cat = self.cat_of(s);
+        // (A seed of its own for each statement, as the server gives: the
+        // hidden ids of rows without a primary key come from it.)
+        self.seed.set(self.seed.get() + 2);
+        let (mut b, o) = execute(&Db::stmt(sql), sql, &cat, self, &mut Ctx::new(NOW, 40 + self.seed.get()), s)?;
+        crate::acl::mark(&mut b, &cat.acl);
         self.apply(&Batch::decode(&b.encode()).unwrap()); // through the log format
         Ok(o)
     }
@@ -62,8 +90,11 @@ impl Db {
     }
     /// A query's rows: columns joined by `|`, rows by `, `; or its error.
     pub fn q(&self, sql: &str) -> String {
+        self.ask(sql, &self.s)
+    }
+    pub fn ask(&self, sql: &str, s: &Session) -> String {
         let r = match Db::stmt(sql) {
-            Stmt::Select(sel) => crate::query::select(&sel, &self.cat(), self, &mut Ctx::new(NOW, 42), &self.s),
+            Stmt::Select(sel) => crate::query::select(&sel, &self.cat_of(s), self, &mut Ctx::new(NOW, 42), s),
             other => panic!("not a query: {:?}", other),
         };
         match r {

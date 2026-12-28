@@ -10,6 +10,8 @@ nadb-core = { path = "../nadb-core" }
 nadb-store = { path = "../nadb-store" }
 nadb-sql = { path = "../nadb-sql" }
 ratatui = "0.29"
+# Signatures of tokens (tokens.rs).
+ring = "0.17"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 nadb-power = { path = "../nadb-power", optional = true }
 

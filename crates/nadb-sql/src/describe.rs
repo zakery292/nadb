@@ -230,7 +230,7 @@ fn create_table_of(cat: &Catalog, t: &TableDef) -> String {
 
 /// The table without what is only another way to write the same.
 fn plain(t: &TableDef) -> String {
-    let mut t = t.clone();
+    let mut t = TableDef { temporary: false, ..t.clone() };
     let db = t.name.split_once('.').map(|(d, _)| format!("{}.", d)).unwrap_or_default();
     for c in &mut t.columns {
         c.default = match c.default.take() {
@@ -379,7 +379,7 @@ mod tests {
         let Stmt::CreateTable(ct) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
         let t = TableDef::new(&ct, 7, "app.t").unwrap();
         let mut cat = Catalog::default();
-        cat.create_sql.insert("app.t".into(), sql.into());
+        std::sync::Arc::make_mut(&mut cat.create_sql).insert("app.t".into(), sql.into());
         (columns(&cat, &t).0, create_table(&cat, &t))
     }
 

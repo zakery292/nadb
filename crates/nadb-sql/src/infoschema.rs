@@ -71,6 +71,12 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
     ("files", &[("FILE_NAME", false), ("FILE_TYPE", false), ("TABLESPACE_NAME", false), ("LOGFILE_GROUP_NAME", false), ("ENGINE", false), ("TOTAL_EXTENTS", true), ("INITIAL_SIZE", true), ("EXTENT_SIZE", true), ("EXTRA", false)]),
     ("partitions", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PARTITION_NAME", false), ("TABLESPACE_NAME", false)]),
     ("engines", &[("ENGINE", false), ("SUPPORT", false), ("COMMENT", false), ("TRANSACTIONS", false), ("XA", false), ("SAVEPOINTS", false)]),
+    ("user_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("schema_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("table_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("column_privileges", &[("GRANTEE", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("COLUMN_NAME", false), ("PRIVILEGE_TYPE", false), ("IS_GRANTABLE", false)]),
+    ("enabled_roles", &[("ROLE_NAME", false), ("ROLE_HOST", false), ("IS_DEFAULT", false), ("IS_MANDATORY", false)]),
+    ("applicable_roles", &[("USER", false), ("HOST", false), ("GRANTEE", false), ("GRANTEE_HOST", false), ("ROLE_NAME", false), ("ROLE_HOST", false), ("IS_GRANTABLE", false), ("IS_DEFAULT", false), ("IS_MANDATORY", false)]),
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
 
@@ -142,13 +148,19 @@ fn virtual_key(k: &[u8]) -> bool {
     k.len() >= 4 && u32::from_be_bytes([k[0], k[1], k[2], k[3]]) >= BASE
 }
 
-pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
+/// COLUMNS.PRIVILEGES of who may do everything.
+pub const ALL: &str = "select,insert,update,references";
+
+/// `access`: the tables and columns it has a right to only (None: all).
+pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader, access: Option<&crate::acl::Access>) -> InfoSchema<'a> {
+    let access = access.filter(|a| !a.all);
+    let sees = |full: &str| access.is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
     let mut out = InfoSchema { cat: cat.clone(), rows: BTreeMap::new(), base };
     let s = |x: &str| Value::Text(x.to_string());
     let n = |x: u64| Value::UInt(x);
     let null = Value::Null;
     let mut data: BTreeMap<&str, Vec<Vec<Value>>> = BTreeMap::new();
-    let mut dbs: Vec<String> = cat.tables.keys().filter_map(|k| k.split_once('.').map(|(d, _)| d.to_string())).collect();
+    let mut dbs: Vec<String> = cat.tables.keys().filter(|k| sees(k)).filter_map(|k| k.split_once('.').map(|(d, _)| d.to_string())).collect();
     dbs.sort();
     dbs.dedup();
     for d in std::iter::once("information_schema".to_string()).chain(dbs) {
@@ -156,10 +168,11 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
     }
     data.entry("engines").or_default().push(vec![s("nadb"), s("DEFAULT"), s("replicated LSM store"), s("YES"), s("NO"), s("NO")]);
     for (full, t) in cat.tables.iter().chain(cat.views.iter().map(|(n, v)| (n, &v.def))) {
-        let Some((db, name)) = full.split_once('.') else { continue };
+        let Some((db, name)) = full.split_once('.').filter(|_| sees(full)) else { continue };
+        let rights = |c: &str| access.map_or(ALL.to_string(), |a| a.on_column(db, name, c));
         let view = cat.views.get(full);
         if let Some(v) = view {
-            data.entry("views").or_default().push(vec![s("def"), s(db), s(name), s(&v.text), s(match v.check {
+            data.entry("views").or_default().push(vec![s("def"), s(db), s(name), s(if access.is_none_or(|a| a.allows("SELECT", db, Some(name))) { &v.text } else { "" }), s(match v.check {
                 crate::ast::CheckOption::None => "NONE",
                 crate::ast::CheckOption::Local => "LOCAL",
                 crate::ast::CheckOption::Cascaded => "CASCADED",
@@ -179,7 +192,10 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         ]);
         }
         for (ci, c) in t.shown().iter().enumerate() {
-            let sh = &shown[ci];
+            let (sh, may) = (&shown[ci], rights(&c.name));
+            if may.is_empty() {
+                continue;
+            }
             let (scale, dtp) = match &c.kind {
                 Kind::Int { .. } => (Some(0), None),
                 Kind::Dec { scale, .. } => (Some(*scale as u64), None),
@@ -192,7 +208,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 s("def"), s(db), s(name), s(&c.name), n(ci as u64 + 1), word(&sh.default), s(if c.nullable { "YES" } else { "NO" }), s(&sh.short),
                 opt(sh.chars.map(|c| c.0)), opt(sh.chars.map(|c| c.1)), opt(sh.precision), opt(scale), opt(dtp),
                 word(&sh.charset), word(&sh.collation), s(&sh.full), s(crate::describe::key(t, ci)), s(&sh.extra),
-                s("select,insert,update,references"), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
+                s(&may), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
             ]);
         }
         let mut keys: Vec<(&str, bool, &[Part])> = if t.hidden_key() { Vec::new() } else { vec![("PRIMARY", true, &t.pk)] };
@@ -205,6 +221,10 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 let c = &t.columns[p.col];
                 // (A key on an expression: no column, the expression.)
                 let fx = t.key_expr(p.col);
+                // (An expression's is hidden: with a right on any other.)
+                if if fx.is_some() { t.shown().iter().all(|c| rights(&c.name).is_empty()) } else { rights(&c.name).is_empty() } {
+                    continue;
+                }
                 data.entry("statistics").or_default().push(vec![
                     s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), n(0),
                     p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), fx.as_deref().map(s).unwrap_or(null.clone()),
@@ -226,7 +246,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         for (fi, fk) in t.foreign_keys.iter().enumerate() {
             let fname = crate::fk::fk_name(name, &t.foreign_keys, fi);
             let (rdb, rt) = fk.ref_table.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((db.to_string(), fk.ref_table.clone()));
-            for (i, col) in fk.columns.iter().enumerate() {
+            for (i, col) in fk.columns.iter().enumerate().filter(|(_, c)| !rights(c).is_empty()) {
                 data.entry("key_column_usage").or_default().push(vec![
                     s("def"), s(db), s(&fname), s("def"), s(db), s(name), s(col), n(i as u64 + 1), n(i as u64 + 1), s(&rdb), s(&rt),
                     fk.ref_columns.get(i).map(|c| s(c)).unwrap_or(Value::Null),
@@ -238,6 +258,9 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 s("def"), s(db), s(&fname), s("def"), s(&rdb), s(&cat.get(&format!("{}.{}", rdb, rt)).map(|p| crate::fk::referenced_key(p, &fk.ref_columns)).unwrap_or_else(|| "PRIMARY".into())), s("NONE"), s(&rule(&fk.on_update)), s(&rule(&fk.on_delete)), s(name), s(&rt),
             ]);
         }
+    }
+    for (table, row) in cat.acl.tables_of_rights(access) {
+        data.entry(table).or_default().push(row.iter().map(|x| s(x)).collect());
     }
     if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
         data.insert(PROCESSLIST, rows);
@@ -257,13 +280,14 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             checks: Vec::new(),
             comment: None,
             auto_increment_start: None,
+            temporary: false,
         };
         for (ri, r) in data.remove(tname).unwrap_or_default().into_iter().enumerate() {
             let mut k = prefix(id, 0);
             k.extend_from_slice(&(ri as u64).to_be_bytes());
             out.rows.insert(k, row_encode(&r));
         }
-        out.cat.tables.insert(def.name.clone(), Arc::new(def));
+        Arc::make_mut(&mut out.cat.tables).insert(def.name.clone(), Arc::new(def));
     }
     out
 }

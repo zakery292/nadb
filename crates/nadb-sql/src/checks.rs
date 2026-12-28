@@ -184,7 +184,7 @@ pub(crate) fn is_violation(e: &str) -> bool {
 /// decided by the row).
 const REFUSED: &[&str] = &[
     "now", "curdate", "curtime", "utc_date", "utc_time", "utc_timestamp", "unix_timestamp", "rand", "uuid", "uuid_short", "random_bytes", "user", "current_user", "session_user", "system_user", "current_role", "database", "schema",
-    "sysdate", "version", "connection_id", "last_insert_id", "found_rows", "row_count", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks", "is_free_lock", "is_used_lock", "load_file", "values", "name_const", "statement_digest",
+    "sysdate", "session", "version", "connection_id", "last_insert_id", "found_rows", "row_count", "sleep", "benchmark", "get_lock", "release_lock", "release_all_locks", "is_free_lock", "is_used_lock", "load_file", "values", "name_const", "statement_digest",
     "statement_digest_text", "roles_graphml", "icu_version", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set",
 ];
 

@@ -27,6 +27,7 @@ use crate::codec::{decode_message, encode_message, read_frame, write_frame};
 use crate::kv;
 use std::collections::{HashMap, HashSet};
 use nadb_store::{disk, Done, Job, Store};
+use nadb_sql::access::Denied;
 use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
@@ -325,6 +326,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     // One committed entry into the store (after a restart the core replays
     // from the start; the store already holds everything up to its
     // checkpoint, and after a snapshot install up to the snapshot).
+    // The accounts of `catalog` are to be read again.
+    let mut accounts_changed = false;
     macro_rules! apply_one {
         ($entry:expr) => {{
             let entry: Entry = $entry;
@@ -333,7 +336,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                     Some(p) if p.first() == Some(&Batch::TAG) => {
                         let b = Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e)));
                         if b.touches_catalog() {
-                            catalog = None;
+                            if b.only_accounts() {
+                                accounts_changed = true;
+                            } else {
+                                catalog = None;
+                            }
                             forget_catalog(&shared_catalog);
                         }
                         for (k, v) in b.changes {
@@ -659,6 +666,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                             catalog = Catalog::load(&rd).ok();
                         }
                         let _ = reply.send(match catalog.as_ref().and_then(|c| c.get(&table)) {
+                            // (HS256's secret signs tokens; nobody has logged in here.)
+                            Some(t) if t.name == format!("{}.{}", nadb_sql::acl::SYSTEM_DB, nadb_sql::acl::TOKEN_MAPPINGS) => format!("{{\"ok\":false,\"error\":\"denied\",\"table\":\"{}\"}}", esc(&table)),
                             Some(t) => rows_json(t, &rd, limit, after),
                             None => format!("{{\"ok\":false,\"error\":\"no_table\",\"table\":\"{}\"}}", esc(&table)),
                         });
@@ -838,9 +847,14 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             let applied = store.applied() >= acked && !overlay.touches_catalog();
             if applied {
-                if catalog.is_none() {
+                if catalog.is_none() || accounts_changed {
                     let base = StoreReader { store: &store, at: store.applied() };
-                    catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+                    let new = match catalog.take() {
+                        Some(c) => nadb_sql::acl::Acl::load(&base, &c).map(|a| Catalog { acl: std::sync::Arc::new(a), ..c }),
+                        None => Catalog::load(&base),
+                    };
+                    catalog = Some(new.unwrap_or_else(|e| die(&format!("catalog: {}", e))));
+                    accounts_changed = false;
                 }
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
             }
@@ -856,7 +870,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     go
                 });
                 let Some(i) = next else { break };
-                let (db, _text, stmt, _prep, reply, opts) = sql_queue.remove(i).unwrap();
+                let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
                 let tx_batch = match tx {
@@ -882,12 +896,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                     continue;
                 };
                 // (Published above: shared, not a copy per read.)
-                let cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone().unwrap_or_default();
+                let (gen, now_cat) = match &*shared_catalog.lock().unwrap_or_else(|p| p.into_inner()) {
+                    (g, c) => (*g, c.clone().unwrap_or_default()),
+                };
+                let cat = now_cat.clone();
                 let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
                 let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
                 };
+                // (Its accounts and policies are those of now all the same.)
+                let earlier = !std::sync::Arc::ptr_eq(&cat, &now_cat);
+                let (then, cat) = if earlier { let c = Catalog { acl: now_cat.acl.clone(), ..(*cat).clone() }; (Some(cat), std::sync::Arc::new(c)) } else { (None, cat) };
                 let cat = match with_temporary(&mut temps, cat, &StoreReader { store: &store, at: store.applied() }, &opts, &db) {
                     Ok(c) => c,
                     Err(e) => {
@@ -898,8 +918,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                     t.views.extend(nadb_sql::query::explain::views_used(&stmt, &cat, &opts.session(&db)));
                 }
-                if let Some(first) = views_first(&stmt, &cat, &opts, &db) {
-                    let _ = reply.send(first);
+                if let Some(no) = refused(&stmt, &cat) {
+                    let _ = reply.send(no);
                     continue;
                 }
                 // A read of a few rows by key does not wait behind long ones, nor
@@ -932,6 +952,24 @@ pub fn serve(opts: ServeOpts) -> ! {
                         ctx.more.stop = Some(opts.stop.clone());
                         let t0 = Instant::now();
                         let at = view.at;
+                        // (By the accounts of now, also for a transaction
+                        // that reads an earlier moment.)
+                        let gen = Some(gen).filter(|_| then.is_none());
+                        let may = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            opts.check(&stmt, &cat, &now_cat.acl, gen, &db)?;
+                            let s = opts.session(&db);
+                            match (&then, &stmt, &s.access) {
+                                (Some(then), Stmt::Select(sel), Some(a)) => nadb_sql::access::same_things(sel, then, &now_cat, &cat, &s, a),
+                                _ => Ok(()),
+                            }
+                        }));
+                        match may.unwrap_or_else(|p| Err(Denied { code: 1105, text: panic_detail(p) })) {
+                            Ok(()) if !matches!(stmt, Stmt::Use(_)) => {}
+                            may => {
+                                let _ = reply.send(may.map_or_else(|d| denied(&d), |_| outcome_json(&exec::Outcome::default(), None)));
+                                return;
+                            }
+                        }
                         let session = opts.session(&db);
                         let vr = ViewReader(view);
                         let none = HashMap::new();
@@ -981,7 +1019,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let none = Batch::default();
                         let own = res.as_ref().map_or(&none, |d| &d.0);
                         let ids = r.commit.is_none() && own.changes.keys().any(|k| is_counter(k) && ai_reserved.get(k) != r.reserved.get(k));
-                        let again = ids || recent.changed(r.at, seen, own);
+                        // (COMMIT asks of the rights itself: conflict_but_reads.)
+                        let rights = r.commit.is_none() && r.opts.unchecked(shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0);
+                        let again = ids || rights || recent.changed(r.at, seen, own);
                         let mut r = searching.remove(i);
                         if again && r.commit.is_some() {
                             // (Without its record of reads it cannot commit.)
@@ -1015,13 +1055,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                     (None, None) => break,
                 };
-                if catalog.is_none() || alone && !searching.is_empty() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), stmt, alone) {
+                if catalog.is_none() || accounts_changed || alone && !searching.is_empty() || !sql_may_start(&node, &store, &overlay, sql_inflight.len(), stmt, alone) {
                     break;
                 }
                 let base = StoreReader { store: &store, at: store.applied() };
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
-                if let Some((db, text, stmt, prep, reply, opts)) = at.and_then(|i| sql_queue.remove(i)) {
+                if let Some((db, text, stmt, prep, reply, mut opts)) = at.and_then(|i| sql_queue.remove(i)) {
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
@@ -1030,9 +1070,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     };
                     let cat = mine.as_deref().or(catalog.as_ref());
-                    if let Some(first) = cat.and_then(|cat| views_first(&stmt, cat, &opts, &db)) {
-                        let _ = reply.send(first);
-                        continue;
+                    if let Some(cat) = cat {
+                        let gen = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
+                        let no = refused(&stmt, cat).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)));
+                        if let Some(no) = no {
+                            let _ = reply.send(no);
+                            continue;
+                        }
                     }
                     let tx = opts.tx;
                     if let (Some(t), Some(cat)) = (tx.and_then(|id| txs.get_mut(&id)), cat) {
@@ -1045,7 +1089,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), wrote: false });
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), through: HashSet::new(), wrote: false, rights: Vec::new() });
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -1171,6 +1215,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 if t.level == Isolation::Serializable {
                                     t.snap = None;
                                 }
+                                t.writes_as(&opts, &stmt, cat, &db);
                             }
                             sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
                         }
@@ -1235,11 +1280,10 @@ pub fn serve(opts: ServeOpts) -> ! {
             // so what it read still holds, and heartbeats and reads go on.
             // (INSERT ... SELECT reads like one: off this loop too.)
             if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none()) {
-                // (Read when it began: that worked.)
-                let mine = own_catalog(&mut temps, &shared_catalog, &rd, &r.opts, &r.db).unwrap_or_default();
+                let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
-                if on_a_thread(&r.stmt, cat, &session) {
+                if r.back.is_none() && on_a_thread(&r.stmt, cat, &session) {
                     if let Ok(view) = store.view(store.applied()) {
                         what = "starting a write";
                         write_seq += 1;
@@ -1286,7 +1330,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             if let Some(mut r) = sql_running.take_if(|r| r.away.is_none() || r.back.is_some()) {
                 what = "executing a statement slice";
-                let mine = own_catalog(&mut temps, &shared_catalog, &rd, &r.opts, &r.db).unwrap_or_default();
+                let mine = r.own_catalog(&mut temps, &shared_catalog, &rd);
                 let cat = mine.as_deref().or(catalog.as_ref()).unwrap();
                 let session = r.opts.session(&r.db);
                 // Work for at most ~5 ms per loop turn, so heartbeats keep flowing.
@@ -1489,6 +1533,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         answer(&r.reply, r.rows.take().unwrap_or_else(|| outcome_json(&r.out, None)), &mut deferred);
                     }
                     Ok(true) => {
+                        nadb_sql::acl::mark(&mut r.batch, &cat.acl);
                         let payload = r.batch.encode();
                         if payload.len() > crate::codec::MAX_ENTRY {
                             answer(&r.reply, entry_too_large(payload.len()), &mut deferred);
@@ -1755,9 +1800,13 @@ fn forget_catalog(shared: &SharedCatalog) {
     g.1 = None;
 }
 
+/// Has any table row security, as far as this node knows?
+pub static ROW_SECURITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn publish_catalog(shared: &SharedCatalog, cat: &Catalog) {
     let mut g = shared.lock().unwrap_or_else(|p| p.into_inner());
     if g.1.is_none() {
+        ROW_SECURITY.store(cat.acl.security.values().any(|s| s.enabled), Ordering::Relaxed);
         g.1 = Some(std::sync::Arc::new(cat.clone()));
     }
 }
@@ -2323,12 +2372,17 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: tx_reply, tx }), SQL_WAIT)
                 } else if let Some(rest) = l.strip_prefix("SQL ") {
                     let mut it = rest.split_whitespace();
-                    let n: usize = match it.next().and_then(|n| n.parse().ok()) {
+                    let word = it.next().unwrap_or("");
+                    let limited = word.starts_with(['r', 'p']);
+                    let n: usize = match word.strip_prefix(['r', 'p']).unwrap_or(word).parse().ok() {
                         Some(n) if n <= 64 << 20 => n,
                         _ => return,
                     };
                     let db = crate::name_of_wire(it.next().unwrap_or("main"));
                     let mut tx = SqlOpts { conn, stop: stop.clone(), ..SqlOpts::default() };
+                    if limited {
+                        tx.acts = Some(Default::default()); // (one that may do nothing, until `as:`)
+                    }
                     for t in it {
                         if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
                             tx.tx = Some(id);
@@ -2337,8 +2391,19 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                             // From a node's own MySQL port, which counts what
                             // it sends its client itself.
                             route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
-                        } else if let Some(v) = t.strip_prefix("views:") {
-                            tx.views = Some(v.to_string());
+                        } else if let Some((u, h)) = t.strip_prefix("as:").and_then(|t| t.split_once('@')) {
+                            // (Unreadable: an account that may do nothing.)
+                            let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                            tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
+                        } else if let (Some(v), Some(acts)) = (t.strip_prefix("roles:"), tx.acts.as_mut()) {
+                            acts.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
+                        } else if let Some(v) = t.strip_prefix("token:") {
+                            match crate::tokens::Token::new(v).filter(|_| limited) {
+                                Some(t) => tx.token = Some(t),
+                                None => return,
+                            }
+                        } else if t.starts_with("views:") {
+                            tx.old_port = true;
                         } else if t == "nofk" {
                             tx.nofk = true;
                         } else {
@@ -2375,6 +2440,15 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     }
                     let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                     let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+                    if let (Ok(Some(st)), true) = (&stmt, tx.acts.is_some() && tx.temp().is_none()) {
+                        let now = match &*shared.lock().unwrap_or_else(|p| p.into_inner()) {
+                            (g, Some(c)) => Some((*g, c.clone())),
+                            _ => None,
+                        };
+                        if let Some((g, cat)) = now {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.check(st, &cat, &cat.acl, Some(g), &db)));
+                        }
+                    }
                     let prep = match &stmt {
                         // (Not into a temporary table: the shared catalog has none.)
                         Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() => prepare_on_threads(ins, &shared, &tx.session(&db)),
@@ -2760,7 +2834,7 @@ fn fail_deferred(deferred: &mut std::collections::VecDeque<(u64, crate::answer::
 }
 
 fn is_read(st: &Stmt) -> bool {
-    matches!(st, Stmt::Select(_) | Stmt::Show(_)) && !locks_rows(st)
+    matches!(st, Stmt::Select(_) | Stmt::Show(_) | Stmt::Use(_)) && !locks_rows(st)
 }
 
 /// Entries of statements proposed and not confirmed, and the bytes of those
@@ -2920,6 +2994,17 @@ struct Running {
     commit: Option<u64>,
 }
 
+impl Running {
+    /// The catalog it runs with, if that is not everybody's. If its temporary
+    /// tables cannot be read now it fails: never on what they hide.
+    fn own_catalog(&mut self, temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader) -> Option<std::sync::Arc<Catalog>> {
+        own_catalog(temps, shared, rd, &self.opts, &self.db).unwrap_or_else(|e| {
+            self.back.get_or_insert_with(|| (Err(e), TxLog::default(), Default::default()));
+            None
+        })
+    }
+}
+
 /// How long a statement waits for a row (InnoDB's innodb_lock_wait_timeout).
 const LOCK_WAIT: Duration = Duration::from_secs(50);
 
@@ -2988,12 +3073,18 @@ pub(crate) struct SqlOpts {
     who: Option<Box<Session>>,
     /// The connection it came on.
     conn: u64,
-    /// The account's rights are limited: reading a view waits until what it
-    /// needs (`views::Need`) was checked. Some("") at first, then the
-    /// digest of the list that was found right.
-    views: Option<String>,
     /// Set when nobody waits for its answer any more.
     stop: nadb_store::cpu::Stop,
+    /// The account it is run for, and its active roles as CURRENT_ROLE()
+    /// says them. None: the cluster's own, which may do everything.
+    acts: Option<Box<(nadb_sql::acl::Who, String)>>,
+    /// Sent by the MySQL port of an older version, for an account with
+    /// limits. It checked them itself, but for what views read.
+    old_port: bool,
+    /// The token that came with it (tokens.rs).
+    token: Option<crate::tokens::Token>,
+    /// Whether that may run it, by the catalog of this generation.
+    checked: Option<(u64, Result<(), Denied>)>,
     /// It waited for a row: since when, and may it go now?
     waits_since: Option<Instant>,
     woken: bool,
@@ -3030,33 +3121,18 @@ fn own_catalog(temps: &mut Temps, shared: &SharedCatalog, rd: &dyn Reader, opts:
     cat.map(|cat| with_temporary(temps, cat, rd, opts, db)).transpose()
 }
 
-/// What must be checked first of the views `stmt` reads: the answer to send
-/// in its place, or None. (Also while a restore is unfinished: nothing runs.)
-fn views_first(stmt: &Stmt, cat: &Catalog, opts: &SqlOpts, db: &str) -> Option<String> {
-    if let Some(id) = cat.unfinished.as_ref().filter(|_| !matches!(stmt, Stmt::Load(_))) {
-        return Some(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&nadb_sql::load::unfinished(id))));
-    }
-    let right = opts.views.as_ref()?;
-    if cat.views.is_empty() {
-        return None;
-    }
-    let list = nadb_sql::query::explain::needs(stmt, cat, &opts.session(db));
-    if list.is_empty() || *right == needs_digest(&list) {
-        return None;
-    }
-    let rows: Vec<String> = list.iter().map(|n| format!("[\"{}\",{},\"{}\",\"{}\"]", esc(&n.view), n.account.as_ref().map_or("null".into(), |a| format!("\"{}\"", esc(a))), esc(&n.table), esc(&n.privilege))).collect();
-    Some(format!("{{\"ok\":false,\"error\":\"views\",\"needs\":[{}]}}", rows.join(",")))
+/// While a restore is unfinished nothing else runs: the answer then.
+fn refused(stmt: &Stmt, cat: &Catalog) -> Option<String> {
+    let id = cat.unfinished.as_ref().filter(|_| !matches!(stmt, Stmt::Load(_)))?;
+    Some(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&nadb_sql::load::unfinished(id))))
 }
 
-pub(crate) fn needs_digest(list: &[nadb_sql::views::Need]) -> String {
-    let mut b = Vec::new();
-    for n in list {
-        for p in [Some(&n.view), n.account.as_ref(), Some(&n.table), Some(&n.privilege)] {
-            b.extend_from_slice(&p.map_or(u32::MAX, |p| p.len() as u32).to_be_bytes());
-            b.extend_from_slice(p.map_or("", |p| p.as_str()).as_bytes());
-        }
-    }
-    crate::auth::sha1(&b).iter().map(|x| format!("{:02x}", x)).collect()
+fn denied(d: &Denied) -> String {
+    format!("{{\"ok\":false,\"error\":\"denied\",\"code\":{},\"detail\":\"{}\"}}", d.code, esc(&d.text))
+}
+
+fn bad_token(text: String) -> Denied {
+    Denied { code: 1227, text: format!("Access denied; {}", text) }
 }
 
 impl SqlOpts {
@@ -3065,9 +3141,81 @@ impl SqlOpts {
         self.who.as_ref()?.temp
     }
 
+    /// May its account run it (access.rs)? Asked on the connection's thread
+    /// when it comes in, and again if anything of the catalog changed since
+    /// (`gen`; None: `cat` is not the one of now).
+    fn check(&mut self, stmt: &Stmt, cat: &Catalog, acl: &nadb_sql::acl::Acl, gen: Option<u64>, db: &str) -> Result<(), Denied> {
+        // (It says for whom, but not enough to hold it to a policy: nothing
+        // through it, whatever tables, while there is row security.)
+        if self.old_port && acl.security.values().any(|s| s.enabled) {
+            return Err(Denied { code: 1227, text: "Access denied; there is row security, which this node of an older version does not know: upgrade it, or connect to another".into() });
+        }
+        if self.old_port && !nadb_sql::query::explain::needs(stmt, cat, &self.session(db)).is_empty() {
+            return Err(Denied { code: 1105, text: "views cannot be read through a node of an older version until it is upgraded".into() });
+        }
+        let Some(acts) = &self.acts else { return Ok(()) };
+        // (What its connection's temporary tables hide may be another table
+        // the next time.)
+        let gen = gen.filter(|_| self.temp().is_none());
+        match &self.checked {
+            Some((g, r)) if Some(*g) == gen => {
+                // (Its token may have expired while it waited for a row.)
+                let over = r.is_ok() && self.who.as_ref().and_then(|w| w.claims.as_ref()).is_some_and(|c| c.until <= crate::tokens::now());
+                return if over { Err(bad_token("the token was refused: it has expired".into())) } else { r.clone() };
+            }
+            _ => {}
+        }
+        let (mut a, mut roles) = (acl.access(&acts.0, Some(&acts.1)), acts.1.clone());
+        let mut claims = None;
+        if let Some(t) = &self.token {
+            let role = crate::tokens::check(t, &acl.mappings, crate::tokens::now()).and_then(|x| {
+                claims = Some(x.claims);
+                let Some(r) = x.role else { return Ok(None) };
+                match nadb_sql::acl::read_list(&r).as_deref() {
+                    Some([r]) if acl.granted(&acts.0).contains(r) => Ok(Some(r.clone())),
+                    _ => Err("the token was refused: its role is not granted to this account".into()),
+                }
+            });
+            match role {
+                Err(e) => {
+                    let r = Err(bad_token(e));
+                    self.checked = gen.map(|g| (g, r.clone()));
+                    return r;
+                }
+                Ok(Some(r)) if !a.active.contains(&r) => {
+                    let mut all = a.active.clone();
+                    all.push(r);
+                    all.sort();
+                    roles = nadb_sql::acl::role_list(&all);
+                    a = acl.access(&acts.0, Some(&roles));
+                }
+                Ok(_) => {}
+            }
+        }
+        let who = self.who.get_or_insert_default();
+        (who.access, who.roles, who.claims) = (Some(a.clone()), Some(roles), claims);
+        let r = nadb_sql::access::check(stmt, cat, acl, &self.session(db), &a);
+        self.checked = gen.map(|g| (g, r.clone()));
+        r
+    }
+
+    /// Was that last asked of another catalog?
+    fn unchecked(&self, gen: u64) -> bool {
+        self.acts.is_some() && self.checked.as_ref().is_none_or(|c| c.0 != gen)
+    }
+
     fn session(&self, db: &str) -> Session {
         Session { database: db.to_string(), no_fk_checks: self.nofk, ..self.who.as_deref().cloned().unwrap_or_default() }
     }
+}
+
+/// Whose rights a transaction wrote with: the account, its active roles,
+/// what it might do then, and what its token was good by.
+struct Rights {
+    who: nadb_sql::acl::Who,
+    roles: String,
+    access: std::sync::Arc<nadb_sql::acl::Access>,
+    mapping: Option<std::sync::Arc<nadb_sql::policy::Mapping>>,
 }
 
 /// An open transaction (doc 10).
@@ -3100,11 +3248,15 @@ struct Tx {
     wrote: bool,
     /// The views its statements read or wrote through.
     views: HashSet<String>,
+    /// Those it wrote through.
+    through: HashSet<String>,
     /// So many of its savepoints were set before it read or wrote.
     unread: usize,
     level: Isolation,
     /// REPEATABLE READ: its writes since `snap`, seen from there.
     later: std::sync::Arc<std::sync::Mutex<Later>>,
+    /// Whose rights its writes were made with, and what those were.
+    rights: Vec<Rights>,
 }
 
 /// A transaction's own writes were made to the rows of the present; its
@@ -3181,7 +3333,7 @@ impl Seen {
             return cat;
         }
         let mut c = (*cat).clone();
-        for t in c.tables.values_mut() {
+        for t in std::sync::Arc::make_mut(&mut c.tables).values_mut() {
             if self.loose.iter().any(|(id, _)| *id == t.id) {
                 let id = t.id;
                 std::sync::Arc::make_mut(t).indexes.iter_mut().filter(|ix| self.loose.contains(&(id, ix.id))).for_each(|ix| ix.unique = false);
@@ -3548,6 +3700,41 @@ impl Tx {
         })
     }
 
+    fn writes_as(&mut self, opts: &SqlOpts, stmt: &Stmt, cat: Option<&Catalog>, db: &str) {
+        let (Some(acts), Some(w)) = (&opts.acts, &opts.who) else { return };
+        let (Some(access), Some(roles)) = (&w.access, &w.roles) else { return };
+        let mapping = w.claims.as_ref().map(|c| c.mapping.clone());
+        if !self.rights.iter().any(|r| r.mapping == mapping && (std::sync::Arc::ptr_eq(&r.access, access) || (r.who == acts.0 && r.roles == *roles && r.access == *access))) {
+            self.rights.push(Rights { who: acts.0.clone(), roles: roles.clone(), access: access.clone(), mapping });
+        }
+        // Through a view: with the right on it, and with its definer's.
+        let Some(cat) = cat.filter(|c| !c.views.is_empty()) else { return };
+        for n in nadb_sql::views::write_needs(stmt, cat, &opts.session(db)) {
+            if let Some(v) = nadb_sql::views::view_of(cat, &n.view).filter(|v| !v.invoker) {
+                let who = nadb_sql::access::definer_of(v);
+                let access = cat.acl.access(&who, None);
+                let roles = nadb_sql::acl::role_list(&access.active);
+                if !self.rights.iter().any(|r| r.who == who && r.mapping.is_none() && r.roles == roles && *r.access == *access) {
+                    self.rights.push(Rights { who, roles, access, mapping: None });
+                }
+            }
+            self.through.insert(n.view);
+        }
+    }
+
+    /// Was a right on a table it wrote taken away since (doc 06 section 5)?
+    fn rights_lost(&self, cat: &Catalog) -> bool {
+        if self.rights.iter().filter_map(|r| r.mapping.as_ref()).any(|m| !cat.acl.mappings.contains(m)) {
+            return true;
+        }
+        let changed: Vec<_> = self.rights.iter().map(|r| (&r.access, cat.acl.access(&r.who, Some(&r.roles)))).filter(|(was, now)| **was != *now).collect();
+        if changed.is_empty() {
+            return false;
+        }
+        let wrote: HashSet<u32> = self.batch.changes.keys().filter_map(|k| k.get(..4).map(|b| u32::from_be_bytes(b.try_into().unwrap()))).collect();
+        cat.tables.values().filter(|t| wrote.contains(&t.id)).map(|t| &t.name).chain(&self.through).filter_map(|n| n.split_once('.')).any(|(db, tbl)| changed.iter().any(|(was, now)| !now.still(was, db, tbl)))
+    }
+
     fn conflict(&self, now: &dyn Reader, catalog_gen: u64, now_cat: Option<&Catalog>) -> Option<String> {
         if !self.wrote {
             return None; // it only read, and all of it at one moment
@@ -3557,6 +3744,9 @@ impl Tx {
 
     /// Why it cannot commit, without a look at what it read.
     fn conflict_but_reads(&self, catalog_gen: u64, now_cat: Option<&Catalog>) -> Option<String> {
+        if catalog_gen != self.catalog_gen && now_cat.is_some_and(|c| self.rights_lost(c)) {
+            return Some("a right this transaction wrote with was taken away; it was rolled back".into());
+        }
         if catalog_gen != self.catalog_gen && self.schema_changed_under(now_cat) {
             return Some("a table definition changed during the transaction; it was rolled back, try it again".into());
         }

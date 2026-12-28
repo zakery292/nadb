@@ -29,6 +29,9 @@ mod top;
 mod restore;
 mod http;
 mod mysql;
+mod accounts;
+mod rowsec;
+mod tokens;
 mod auth;
 mod snapshot;
 mod sysinfo;
@@ -574,10 +577,11 @@ pub struct SqlConn {
     pub opts: String,
     /// What the statement asks of its connection (LAST_INSERT_ID() ...).
     pub who: String,
-    /// The account's rights are limited (`views:<checked>` on each frame).
-    pub views: Option<String>,
     /// Its token, once it made a temporary table (`temp:<token>` likewise).
     pub temp: Option<u64>,
+    /// Whose statement it is, and the roles it has active (`as:`, `roles:`):
+    /// the Peacekeeper checks what they may do. Empty: this program's own.
+    pub access: String,
     /// The node whose MySQL port this serves (`via:<node>` on each frame).
     pub via: Option<nadb_core::NodeId>,
     /// Named locks are held over this connection: it is not replaced by
@@ -607,7 +611,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, temp: None, via: None, pinned: false, dropped: false, client: None }
+        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, client: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -622,12 +626,20 @@ impl SqlConn {
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
         let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
-        let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
-        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
+        let tx = format!("{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, self.who, self.access);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
-        let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
+        // (`r` before the length: with an account's rights. A Peacekeeper of
+        // an older version cannot read that and hangs up, rather than run
+        // the statement without asking for them. `p`: and row policies count,
+        // which those before them cannot read either.)
+        let kind = match self.access.is_empty() {
+            true => "",
+            _ if self.access.contains(" token:") || server::ROW_SECURITY.load(std::sync::atomic::Ordering::Relaxed) => "p",
+            _ => "r",
+        };
+        let head = format!("SQL {}{} {}{}\n", kind, text.len(), wire_name(db), tx);
         w.write_all(head.as_bytes())?;
         w.write_all(text.as_bytes())?;
         self.recv()

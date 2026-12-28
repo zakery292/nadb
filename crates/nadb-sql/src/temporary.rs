@@ -73,7 +73,7 @@ pub fn load(rd: &dyn Reader, token: u64) -> Result<Vec<(String, Arc<TableDef>, S
             let Some(Stmt::CreateTable(ct)) = crate::parse_script(&sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
                 return Err("not a CREATE TABLE".to_string());
             };
-            Ok((name.clone(), Arc::new(TableDef::new(&ct, id, &name)?), sql))
+            Ok((name.clone(), Arc::new(TableDef { temporary: true, ..TableDef::new(&ct, id, &name)? }), sql))
         })();
         match r {
             Ok(t) => out.push(t),
@@ -95,10 +95,12 @@ pub fn catalog<'a>(cat: &'a Catalog, rd: &dyn Reader, s: &Session) -> Result<std
     }
     let mut c = cat.clone();
     for (name, def, sql) in list {
-        if let Some(v) = c.views.remove(&name) {
-            c.views.insert(hidden(&name), v);
+        if c.views.contains_key(&name) {
+            let views = Arc::make_mut(&mut c.views);
+            let v = views.remove(&name).unwrap();
+            views.insert(hidden(&name), v);
         }
-        c.create_sql.insert(name.clone(), sql);
+        Arc::make_mut(&mut c.create_sql).insert(name.clone(), sql);
         c.temporary.insert(name, def);
     }
     Ok(std::borrow::Cow::Owned(c))
@@ -170,6 +172,14 @@ pub(crate) fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ct
     }
 }
 
+/// What nadb itself keeps is read by its names.
+fn not_of_the_system(name: &str) -> Result<(), String> {
+    if name.split_once('.').is_some_and(|(d, _)| d.eq_ignore_ascii_case(crate::acl::SYSTEM_DB)) {
+        return Err(format!("a temporary table cannot be in {}", crate::acl::SYSTEM_DB));
+    }
+    Ok(())
+}
+
 fn create(ct: &CreateTable, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let Some(token) = s.temp else { return Err("CREATE TEMPORARY TABLE is not supported yet on this connection".into()) };
     let name = qualify(s, &ct.name);
@@ -179,21 +189,21 @@ fn create(ct: &CreateTable, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         }
         return Err(format!("table {} already exists", name));
     }
+    not_of_the_system(&name)?;
     if !ct.foreign_keys.is_empty() {
         return Err("Cannot add foreign key constraint".into());
     }
-    // As a table, where none of its name is; then its entry is moved.
-    let mut under = cat.clone();
-    under.tables.remove(&name);
-    under.views.remove(&name);
-    under.create_sql.remove(&name);
-    let plain = Stmt::CreateTable(CreateTable { temporary: false, ..ct.clone() });
+    if ct.like.as_ref().is_some_and(|l| qualify(s, l) == name) {
+        return Err(format!("Not unique table/alias: '{}'", name.split_once('.').map_or(&*name, |x| x.1)));
+    }
+    // As a table (what it reads may be the one of its name); then its entry
+    // is moved.
     let at = sql.to_ascii_uppercase().find("TEMPORARY").map(|i| i..i + "TEMPORARY".len());
     let text = match at {
         Some(r) => format!("{}{}", &sql[..r.start], &sql[r.end..]),
         None => sql.to_string(),
     };
-    let (mut batch, out) = crate::exec::execute(&plain, &text, &under, rd, ctx, s)?;
+    let (mut batch, out) = crate::exec::execute_made(&Stmt::CreateTable(ct.clone()), &text, cat, rd, ctx, s)?;
     let table = crate::catalog::catalog_table_key(&name);
     if let Some(Some(v)) = batch.changes.remove(&table) {
         batch.put(key(token, &name), v);
@@ -214,6 +224,7 @@ fn alter(a: &crate::ast::AlterTable, sql: &str, cat: &Catalog, rd: &dyn Reader, 
         if cat.temporary.contains_key(&to) {
             return Err(format!("table {} already exists", to));
         }
+        not_of_the_system(&to)?;
         let mut batch = Batch::default();
         let entry = rd.get(&key(token, &name)).ok_or_else(|| format!("table {} does not exist", name))?;
         batch.del(key(token, &name));
@@ -226,10 +237,10 @@ fn alter(a: &crate::ast::AlterTable, sql: &str, cat: &Catalog, rd: &dyn Reader, 
     if a.actions.iter().any(|x| matches!(x, AlterAction::Add(d) if !d.foreign_keys.is_empty())) {
         return Err("Cannot add foreign key constraint".into());
     }
-    let mut under = cat.clone();
-    under.temporary.remove(&name);
-    under.tables.insert(name.clone(), t.clone());
-    under.views.remove(&name);
+    // (Keys in other tables and policies are of the table it hides.)
+    let mut under = Catalog { acl: Default::default(), temporary: Default::default(), ..cat.clone() };
+    under.tables = Arc::new([(name.clone(), t.clone())].into());
+    Arc::make_mut(&mut under.views).remove(&name);
     let (mut batch, out) = crate::alter::in_one_step(|| crate::exec::execute(&Stmt::AlterTable(a.clone()), sql, &under, rd, ctx, s))?;
     let table = crate::catalog::catalog_table_key(&name);
     if let Some(Some(v)) = batch.changes.remove(&table) {

@@ -49,6 +49,13 @@ pub struct View {
     pub algorithm: u8,
 }
 
+impl View {
+    /// Does it show the same as `was`, to the same?
+    pub fn reads_as(&self, was: &View) -> bool {
+        (&self.text, &self.definer, self.invoker, &self.stars) == (&was.text, &was.definer, was.invoker, &was.stars)
+    }
+}
+
 pub fn view_key(name: &str) -> Vec<u8> {
     let mut k = prefix(0, 0);
     k.push(b'V');
@@ -144,6 +151,11 @@ impl View {
         self.name.split_once('.').map_or(&self.name, |x| x.1)
     }
 
+    /// The SELECT, its tables with their database.
+    pub(crate) fn query_text(&self) -> &Select {
+        &self.select
+    }
+
     /// SHOW CREATE VIEW.
     pub fn create_sql(&self) -> String {
         let q = |s: &str| format!("`{}`", s.replace('`', "``"));
@@ -185,7 +197,7 @@ impl View {
 }
 
 /// What an item is called.
-fn title(i: &SelItem) -> String {
+pub(crate) fn title(i: &SelItem) -> String {
     match i {
         SelItem::Expr(_, Some(a)) => a.clone(),
         SelItem::Expr(Expr::Col(_, n), None) => n.clone(),
@@ -252,7 +264,7 @@ fn full_name(t: &TableRef, s: &Session) -> String {
 }
 
 /// The view a view names so, also when a temporary table hides it.
-fn view_of<'a>(cat: &'a Catalog, full: &str) -> Option<&'a Arc<View>> {
+pub fn view_of<'a>(cat: &'a Catalog, full: &str) -> Option<&'a Arc<View>> {
     cat.views.get(full).or_else(|| cat.views.get(&crate::temporary::hidden(full)))
 }
 
@@ -549,7 +561,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     }
     // Without the view itself: it cannot read itself.
     let mut without = cat.clone();
-    let was = without.views.remove(&name).is_some();
+    let was = Arc::make_mut(&mut without.views).remove(&name).is_some();
     let db = name.split_once('.').map_or("", |x| x.0);
     let sel = parse_select(&cv.text, db)?;
     let mut variable = false;
@@ -595,7 +607,7 @@ pub fn create(cv: &CreateView, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s:
     }
     // (Its own depth is checked now, not when it is read.)
     let mut with = without;
-    with.views.insert(name.clone(), Arc::new(v.clone()));
+    Arc::make_mut(&mut with.views).insert(name.clone(), Arc::new(v.clone()));
     let one = Select { items: vec![SelItem::Wild(None)], from: Some(TableRef { db: Some(db.into()), name: v.short().into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }), ..empty() };
     expand(&one, &with, s)?;
     let mut batch = Batch::default();
@@ -718,7 +730,7 @@ fn refuse(shown: &str, verb: &str) -> String {
 /// IS_UPDATABLE; CHECK OPTION needs it)?
 pub fn updatable(v: &View, cat: &Catalog, s: &Session) -> bool {
     let mut cat = cat.clone();
-    cat.views.insert(v.name.clone(), Arc::new(v.clone()));
+    Arc::make_mut(&mut cat.views).insert(v.name.clone(), Arc::new(v.clone()));
     let (db, name) = v.name.split_once('.').unwrap_or(("", &v.name));
     let t = TableRef { db: Some(db.into()), name: name.into(), alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() };
     through(&t, "UPDATE", &cat, s).is_ok()

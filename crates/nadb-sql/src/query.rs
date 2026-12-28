@@ -38,6 +38,8 @@ mod lateral;
 pub(crate) mod members;
 use members::Answer;
 pub(crate) use join::may_fail;
+#[path = "policy.rs"]
+pub mod policy;
 use join::{cell, cell_of, join_rows, value_at, Cells};
 
 /// One column of a result.
@@ -230,6 +232,8 @@ pub(crate) struct Source {
     /// The columns the statement reads, when known: the rest of a row is
     /// not decoded (and reads as NULL).
     need: Option<Vec<bool>>,
+    /// It is under row policies: what they ask of its columns.
+    policy: Option<Vec<Expr>>,
 }
 
 /// The tables of a FROM, remembering where each name was found: a scan asks
@@ -291,8 +295,8 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             return Err(format!("Not unique table/alias: '{}'", self::binding(t)));
         }
         hinted(t, &def)?;
-        out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
-        Ok(())
+        out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None, policy: None });
+        policy::narrow(out.last_mut().unwrap(), policy::Use::Read, cat, s)
     };
     add(sel_from, false, None)?;
     for j in joins {
@@ -304,6 +308,16 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
     shared_columns(&mut out)?;
     in_brackets(&mut out);
     Ok(Sources { list: out, found: Vec::new().into() })
+}
+
+/// The tables of a SELECT. (Rows it locks are those it could UPDATE.)
+fn sources_of(sel: &Select, cat: &Catalog, s: &Session) -> Result<Sources, String> {
+    let Some(f) = &sel.from else { return Ok(Sources::default()) };
+    let mut out = resolve_sources(f, &sel.joins, cat, s)?;
+    if sel.lock.is_some() {
+        out.list.iter_mut().try_for_each(|x| policy::narrow(x, policy::Use::Update, cat, s))?;
+    }
+    Ok(out)
 }
 
 /// What the joins in brackets, and LEFT JOINs, say of each table.
@@ -615,8 +629,14 @@ fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
         ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
         ("user" | "current_user" | "session_user" | "system_user", 0) => Some(Value::Text(format!("{}@%", if s.user.is_empty() { "root" } else { &s.user }))),
+        ("current_role", 0) => Some(Value::Text(s.roles.clone().unwrap_or_else(|| "NONE".into()))),
         ("version", 0) => Some(Value::Text(SERVER_VERSION.into())),
         ("row_count", 0) => Some(Value::Int(s.row_count)),
+        // (nadb's own: what the token says, as row policies see it.)
+        ("session", 1) => match &args[0] {
+            Expr::Lit(Lit::Str(n)) => Some(s.claims.as_ref().and_then(|c| c.values.get(n)).filter(|v| !v.is_empty()).map_or(Value::Null, |v| Value::Text(v.clone()))),
+            _ => None,
+        },
         ("found_rows", 0) => Some(Value::UInt(s.found_rows)),
         _ => None,
     }
@@ -1339,7 +1359,7 @@ pub(crate) fn for_values<'a>(e: &'a Expr, s: &Session) -> std::borrow::Cow<'a, E
 
 fn one_source(t: &Arc<TableDef>) -> Sources {
     let (db, short) = t.name.split_once('.').unwrap_or(("", &t.name));
-    let src = Source { def: t.clone(), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None };
+    let src = Source { def: t.clone(), binding: short.to_ascii_lowercase(), db: db.into(), short: short.into(), left: false, on: None, groups: Vec::new(), outer: false, narrow: Vec::new(), using: Vec::new(), need: None, policy: None };
     Sources { list: vec![src], found: Vec::new().into() }
 }
 
@@ -1837,7 +1857,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
         }),
     };
     let val = |e: &Expr, ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx).ok();
-    for c in conds {
+    for c in conds.iter().chain(sources[si].policy.iter().flatten()) {
         match c {
             Expr::Binary(op, a, b) if matches!(op.as_str(), "=" | "<" | "<=" | ">" | ">=") => {
                 let (col, other, flip) = match (colof(a), colof(b)) {
@@ -3026,7 +3046,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // tables (EXISTS (SELECT ... FROM information_schema.TABLES) was 1146).
         let info;
         let (cat, rd): (&Catalog, &dyn Reader) = if sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_none() && crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database))) {
-            info = crate::infoschema::build(cat, rd);
+            info = crate::infoschema::build(cat, rd, s.access.as_deref());
             (&info.cat, &info)
         } else {
             (cat, rd)
@@ -3419,7 +3439,7 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     ctx.more.cipher = crate::session::cipher(s.modes);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
-    crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
+    policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         if !sel.calc {
             return select_here(sel, cat, rd, ctx, s);
         }
@@ -3428,7 +3448,7 @@ pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
         r.rows.drain(..r.rows.len().min(sel.offset as usize));
         r.rows.truncate(sel.limit.map_or(usize::MAX, |l| l as usize));
         Ok(r)
-    })
+    }))
 }
 
 fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
@@ -3481,7 +3501,7 @@ fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) 
     if !counts_rows {
         return None;
     }
-    let src = match resolve_sources(f, &[], cat, s) {
+    let src = match sources_of(sel, cat, s) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -3739,7 +3759,7 @@ impl Derived<'_> {
     fn hold<R: std::borrow::Borrow<Vec<Value>>>(&mut self, name: &str, columns: Vec<ColDef>, rows: impl Iterator<Item = R>) {
         let id = DERIVED_BASE + DERIVED_NEXT.fetch_add(1, Ordering::Relaxed) % (DERIVED_END - DERIVED_BASE);
         let name = format!("{}.{}", DERIVED_DB, name);
-        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None };
+        let def = TableDef { id, name: name.clone(), columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None, temporary: false };
         for (ri, r) in rows.enumerate() {
             let mut r = std::borrow::Cow::Borrowed(r.borrow());
             for (c, col) in def.columns.iter().enumerate() {
@@ -3751,7 +3771,7 @@ impl Derived<'_> {
             k.extend_from_slice(&(ri as u64).to_be_bytes());
             self.rows.insert(k, row_encode(&r));
         }
-        self.cat.tables.insert(name, Arc::new(def));
+        Arc::make_mut(&mut self.cat.tables).insert(name, Arc::new(def));
     }
 }
 
@@ -3766,7 +3786,7 @@ impl Derived<'_> {
             return;
         }
         let key = format!("{}.{}", DERIVED_DB, name);
-        if let Some(d) = self.cat.tables.get_mut(&key) {
+        if let Some(d) = Arc::make_mut(&mut self.cat.tables).get_mut(&key) {
             Arc::make_mut(d).comment = Some(format!("{}{}", crate::eval::EXPLICIT_COLUMNS, explicit.join(",")));
         }
     }
@@ -4324,7 +4344,7 @@ fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     };
     let names_info = sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)).any(|t| crate::infoschema::is_info_schema(t.db.as_deref().unwrap_or(&s.database)));
     if names_info {
-        let is = crate::infoschema::build(cat, rd);
+        let is = crate::infoschema::build(cat, rd, s.access.as_deref());
         return select_from(sel, &is.cat, &is, ctx, s);
     }
     select_from(sel, cat, rd, ctx, s)
@@ -4362,14 +4382,10 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         having: sel.having.as_ref().map(|e| with_session(e, s)),
         ..sel.clone()
     };
-    let mut sources = match &sel.from {
-        Some(f) => {
-            let v = resolve_sources(f, &sel.joins, cat, s)?;
-            ctx.modes = modes_for(&v);
-            v
-        }
-        None => Sources::default(),
-    };
+    let mut sources = sources_of(sel, cat, s)?;
+    if sel.from.is_some() {
+        ctx.modes = modes_for(&sources);
+    }
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
@@ -5411,8 +5427,9 @@ fn add_to(acc: &mut Option<Value>, float: &mut Option<crate::fsum::FSum>, n: &mu
 // ---------- UPDATE / DELETE ----------
 
 /// Rows of one table matching a WHERE, in ORDER BY order, up to LIMIT.
-fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
-    let sources = resolve_sources(t, &[], cat, s)?;
+fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[(Expr, bool)], limit: Option<u64>, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Arc<TableDef>, Vec<(Vec<u8>, Vec<Value>)>), String> {
+    let mut sources = resolve_sources(t, &[], cat, s)?;
+    policy::narrow(&mut sources.list[0], for_, cat, s)?;
     ctx.modes = modes_for(&sources);
     let mut conds = Vec::new();
     if let Some(f) = filter {
@@ -5492,7 +5509,8 @@ fn update_inner(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     if !u.joins.is_empty() || u.table.sub.is_some() {
         return update_joined(u, &mut w, ctx).map(|()| w.finish());
     }
-    let (t, rows) = matching(&u.table, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
+    let (t, rows) = matching(&u.table, policy::Use::Update, &u.filter, &u.order_by, u.limit, cat, rd, ctx, s)?;
+    let t = policy::whole(cat, &t);
     let named = |q: &str| q.eq_ignore_ascii_case(binding(&u.table));
     let mut targets: Vec<(usize, Expr)> = Vec::new();
     for (q, c, e) in &u.sets {
@@ -5568,7 +5586,8 @@ impl Rewrites<'_> {
                 vals = v;
             }
         }
-        let Some(vals) = rewrite_row(t, old_pk, &old, vals, set, self.rd, &mut self.batch, ctx)? else { return Ok(()) };
+        let gate = policy::Gate::new(t, policy::Use::Updated, self.cat, self.s)?;
+        let Some(vals) = rewrite_row(t, old_pk, &old, vals, set, &gate, self.rd, &mut self.batch, ctx)? else { return Ok(()) };
         if !self.s.no_fk_checks {
             crate::fk::check_child(self.cat, t, &vals, Some(&old), self.rd, &self.batch)?;
             crate::fk::parent_changes(self.cat, t, &old, Some(&vals), self.rd, &mut self.batch, ctx, 0)?;
@@ -5715,7 +5734,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
     let (cat, rd, s) = (w.cat, w.rd, w.s);
     let charge = Charge::default();
     let (sources, found) = with_derived(&u.table, &u.joins, cat, rd, ctx, s, &mut |table, joins, cat, rd, ctx| {
-        let (sources, conds) = open_join(table, joins, &u.filter, cat, ctx, s)?;
+        let (mut sources, conds) = open_join(table, joins, &u.filter, cat, ctx, s)?;
         let mut sets: Vec<(usize, usize, Expr)> = Vec::new();
         for (q, c, e) in &u.sets {
             let si = match set_table(u, q.as_deref())? {
@@ -5735,6 +5754,9 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             sets.push((si, ci, e));
         }
         sets.sort_by_key(|x| x.0);
+        for (si, ..) in &sets {
+            policy::narrow(&mut sources.list[*si], policy::Use::Update, cat, s)?;
+        }
         let mut found: Vec<Found> = Vec::new();
         for (si, ci, _) in &sets {
             match found.last_mut().filter(|f| f.si == *si) {
@@ -5793,8 +5815,9 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
         Ok((sources, found))
     })?;
     for f in found {
+        let t = policy::whole(cat, &sources[f.si].def);
         for (pk, old, new) in f.rows {
-            w.row(&sources[f.si].def, &f.set, &pk, old, new, ctx)?;
+            w.row(&t, &f.set, &pk, old, new, ctx)?;
         }
     }
     Ok(())
@@ -5806,10 +5829,11 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     let charge = Charge::default();
     let of = delete_tables(d, &s.database)?;
     let (sources, mut found) = with_derived(&d.table, &d.joins, cat, rd, ctx, s, &mut |table, joins, cat, rd, ctx| {
-        let (sources, conds) = open_join(table, joins, &d.filter, cat, ctx, s)?;
+        let (mut sources, conds) = open_join(table, joins, &d.filter, cat, ctx, s)?;
         let mut found = Vec::new();
         for &si in &of {
             updatable(&sources[si], "DELETE")?;
+            policy::narrow(&mut sources.list[si], policy::Use::Delete, cat, s)?;
             found.push(Found { si, set: Vec::new(), at: HashMap::new(), rows: Vec::new() });
         }
         join_rows(&sources, &conds, true, rd, ctx, &mut |row| {
@@ -5826,17 +5850,18 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         })?;
         Ok((sources, found))
     })?;
+    let whole: HashMap<usize, Arc<TableDef>> = found.iter().map(|f| (f.si, policy::whole(cat, &sources[f.si].def))).collect();
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     while !found.is_empty() {
         let is_parent = |f: &Found| {
-            let children = crate::fk::children(cat, &sources[f.si].def);
-            found.iter().any(|o| o.si != f.si && children.contains(&sources[o.si].def.id))
+            let children = crate::fk::children(cat, &whole[&f.si]);
+            found.iter().any(|o| o.si != f.si && children.contains(&whole[&o.si].id))
         };
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
         for (pk, vals, _) in f.rows {
-            out.affected += delete_row(cat, &sources[f.si].def, &pk, &vals, rd, &mut batch, ctx, s)?;
+            out.affected += delete_row(cat, &whole[&f.si], &pk, &vals, rd, &mut batch, ctx, s)?;
         }
     }
     Ok((batch, out))
@@ -5845,6 +5870,7 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
 /// Is this a read of a few rows by unique keys, of one table, or of nadb's
 /// own small tables?
 pub fn is_point_read(sel: &Select, cat: &Catalog, s: &Session) -> bool {
+    let cat = &*policy::planning(cat, s);
     if crate::views::named(sel, cat, s) {
         return crate::views::expand(sel, cat, s).is_ok_and(|e| is_point_read(&e, cat, s));
     }
@@ -5881,6 +5907,7 @@ fn few_keys(f: &Expr, sources: &Sources) -> bool {
 /// Does this write find its rows by a few unique keys, with nothing else to
 /// read? (The others take their time on a thread of their own.)
 pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
+    let cat = &*policy::planning(cat, s);
     if let Stmt::Select(sel) = st {
         return is_point_read(sel, cat, s);
     }
@@ -5893,7 +5920,7 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
     let mut sub = false;
     exprs.into_iter().chain([f]).for_each(|e| walk(e, &mut |x| sub |= matches!(x, Expr::Subquery(_) | Expr::Exists(_))));
     let Ok(sources) = resolve_sources(table, &[], cat, s) else { return true };
-    if sub || !crate::fk::children(cat, &sources[0].def).is_empty() {
+    if sub || !crate::fk::children(cat, &policy::whole(cat, &sources[0].def)).is_empty() {
         return false;
     }
     // (An error in it is found, and told, when it runs.)
@@ -5907,7 +5934,7 @@ pub fn is_point_write(st: &Stmt, cat: &Catalog, s: &Session) -> bool {
 /// nothing changed (nothing is written then). Used by UPDATE and by
 /// INSERT ... ON DUPLICATE KEY UPDATE.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
+pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: Vec<Value>, set: &[usize], gate: &policy::Gate, rd: &dyn Reader, batch: &mut Batch, ctx: &mut Ctx) -> Result<Option<Vec<Value>>, String> {
     for (ci, c) in t.columns.iter().enumerate() {
         if let Some((e, _)) = &c.generated {
             let snapshot = vals.clone();
@@ -5931,6 +5958,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         }
     }
     crate::checks::check_row(t, &vals, ctx)?;
+    gate.new_row(&vals)?; // (before a duplicate is told of)
     let new_pk = pk_bytes(t, &vals);
     let new_rk = row_key(t, &new_pk);
     let old_rk = row_key(t, old_pk);
@@ -5995,7 +6023,8 @@ fn delete_inner(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
     if !d.targets.is_empty() {
         return delete_joined(d, cat, rd, ctx, s);
     }
-    let (t, rows) = matching(&d.table, &d.filter, &d.order_by, d.limit, cat, rd, ctx, s)?;
+    let (t, rows) = matching(&d.table, policy::Use::Delete, &d.filter, &d.order_by, d.limit, cat, rd, ctx, s)?;
+    let t = policy::whole(cat, &t);
     let mut batch = Batch::default();
     let mut out = Outcome::default();
     for (pk, vals) in rows {
@@ -6021,6 +6050,13 @@ fn like_match(pat: &Option<String>, name: &str) -> bool {
 }
 
 pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, String> {
+    // (That it may ask was checked: access.rs. What is listed is what it may see.)
+    let sees = |full: &str| s.access.as_ref().is_none_or(|a| full.split_once('.').is_some_and(|(d, t)| a.sees(d, t)));
+    let rights = |t: &TableDef, c: &str| match (&s.access, t.name.split_once('.')) {
+        _ if t.temporary => crate::acl::COLUMN_PRIVS.map(str::to_ascii_lowercase).join(","),
+        (Some(a), Some((d, n))) => a.on_column(d, n, c),
+        _ => crate::infoschema::ALL.into(),
+    };
     let table_of = |t: &TableRef| -> Result<Arc<TableDef>, String> {
         let db = t.db.clone().unwrap_or_else(|| s.database.clone());
         let full = format!("{}.{}", db, t.name);
@@ -6037,9 +6073,9 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             simple(&["Database", "Create Database"], vec![vec![text(name.clone()), text(format!("CREATE DATABASE {}`{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */", not, name))]])
         }
         Show::Databases => {
-            let mut dbs: Vec<String> = cat.tables.keys().filter_map(|k| k.split('.').next().map(String::from)).collect();
+            let mut dbs: Vec<String> = cat.tables.keys().filter(|k| sees(k)).filter_map(|k| k.split('.').next().map(String::from)).collect();
             dbs.push("information_schema".into());
-            if !s.database.is_empty() {
+            if !s.database.is_empty() && s.access.as_ref().is_none_or(|a| a.sees_db(&s.database)) {
                 dbs.push(s.database.clone());
             }
             dbs.sort();
@@ -6049,7 +6085,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         Show::Tables { db, like, full } => {
             let db = db.clone().unwrap_or_else(|| s.database.clone());
             let head = format!("Tables_in_{}{}", db, like.as_ref().map(|l| format!(" ({})", l)).unwrap_or_default());
-            let mut names: Vec<String> = cat.tables.keys().chain(cat.views.keys()).filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
+            let mut names: Vec<String> = cat.tables.keys().chain(cat.views.keys()).filter(|k| sees(k)).filter_map(|k| k.strip_prefix(&format!("{}.", db)).map(String::from)).filter(|n| like_match(like, n)).collect();
             names.sort();
             if *full {
                 let kind = |n: &str| text(if cat.views.contains_key(&format!("{}.{}", db, n)) { "VIEW" } else { "BASE TABLE" });
@@ -6066,6 +6102,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                 .iter()
                 .zip(&shown)
                 .enumerate()
+                .filter(|(_, (c, _))| !rights(&t, &c.name).is_empty())
                 .map(|(ci, (c, sh))| {
                     let mut r = vec![text(c.name.clone()), text(sh.full.clone())];
                     if *full {
@@ -6073,7 +6110,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                     }
                     r.extend([text(if c.nullable { "YES" } else { "NO" }), text(crate::describe::key(&t, ci)), sh.default.clone().map(text).unwrap_or(Value::Null), text(sh.extra.clone())]);
                     if *full {
-                        r.extend([text("select,insert,update,references"), text(sh.comment.clone())]);
+                        r.extend([text(rights(&t, &c.name)), text(sh.comment.clone())]);
                     }
                     r
                 })

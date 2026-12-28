@@ -2,6 +2,8 @@
 //! tables as rows and indexes on the storage engine — doc 08.
 
 pub mod aes;
+pub mod access;
+pub mod acl;
 pub mod ast;
 pub mod binfn;
 pub mod canon;
@@ -25,6 +27,7 @@ pub mod jsonfn;
 pub mod lexer;
 pub mod load;
 pub mod parser;
+pub use query::policy;
 pub mod query;
 pub mod regexpfn;
 pub mod showstatus;

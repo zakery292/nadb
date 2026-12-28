@@ -1,0 +1,638 @@
+//! Accounts, roles and grants (doc 06 section 2), read from the tables of
+//! `nadb_system` with the catalog. An account's rights are its own and those
+//! of its active roles: one `Access`, which the check of a statement
+//! (access.rs) and what SHOW and information_schema show are asked of.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use crate::catalog::{prefix, Catalog, Reader};
+use crate::policy::{Cmd, Mapping, Policy, Rule, Security};
+use crate::value::row_decode;
+
+pub const SYSTEM_DB: &str = "nadb_system";
+pub const USERS: &str = "users";
+pub const GRANTS: &str = "grants";
+pub const COLUMN_GRANTS: &str = "column_grants";
+pub const ROLE_GRANTS: &str = "role_grants";
+pub const DEFAULT_ROLES: &str = "default_roles";
+/// (user, host, name, value); user and host empty: of all accounts.
+pub const OPTIONS: &str = "account_options";
+pub const ROW_SECURITY: &str = "row_security";
+pub const ROW_POLICIES: &str = "row_policies";
+pub const TOKEN_MAPPINGS: &str = "token_mappings";
+const TABLES: [&str; 9] = [USERS, GRANTS, COLUMN_GRANTS, ROLE_GRANTS, DEFAULT_ROLES, OPTIONS, ROW_SECURITY, ROW_POLICIES, TOKEN_MAPPINGS];
+
+/// Options of an account (OPTIONS), and of all.
+pub const IS_ROLE: &str = "role";
+pub const ACTIVATE_ALL: &str = "activate_all_roles_on_login";
+pub const MANDATORY: &str = "mandatory_roles";
+/// It is not held to row policies.
+pub const BYPASS: &str = "bypass_row_security";
+/// It must send a token to read a table with row policies.
+pub const NEEDS_TOKEN: &str = "require_token";
+
+/// The privileges nadb checks. ALL [PRIVILEGES] = every one but GRANT OPTION.
+pub const PRIVS: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "REFERENCES", CREATE_TEMPORARY, "CREATE USER", "GRANT OPTION"];
+/// It is of a database or of all, never of a table.
+pub const CREATE_TEMPORARY: &str = "CREATE TEMPORARY TABLES";
+/// Those that can be given on columns.
+pub const COLUMN_PRIVS: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+
+/// (user, host).
+pub type Who = (String, String);
+
+/// A grant row: (db, tbl, privileges), `*` for every.
+pub type GrantRow = (String, String, Vec<String>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnGrant {
+    pub db: String,
+    pub tbl: String,
+    pub col: String,
+    pub privs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Account {
+    /// It is in `users` (rights may be kept of one that is not).
+    pub exists: bool,
+    pub grants: Vec<GrantRow>,
+    pub columns: Vec<ColumnGrant>,
+    /// Roles granted to it, and whether it may grant them on.
+    pub roles: Vec<(Who, bool)>,
+    pub defaults: Vec<Who>,
+    pub options: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct Acl {
+    pub accounts: BTreeMap<Who, Account>,
+    /// There is a grants table. (Without: every account may do everything.)
+    pub limited: bool,
+    /// Its tables are those of a version that knows no column grants yet.
+    pub earlier: bool,
+    /// Of all accounts.
+    pub options: BTreeMap<String, String>,
+    /// Row security by table (`db.name`; policy.rs), and what makes a token good.
+    pub security: Arc<BTreeMap<String, Arc<Security>>>,
+    pub mappings: Vec<Arc<Mapping>>,
+    /// The ids of the tables this was read from.
+    ids: Vec<u32>,
+    made: Mutex<HashMap<(Who, Option<String>), Arc<Access>>>,
+}
+
+/// What an account may do with the roles it has active.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Access {
+    pub who: Who,
+    /// Everything.
+    pub all: bool,
+    pub grants: Vec<GrantRow>,
+    pub columns: Vec<ColumnGrant>,
+    /// The active roles, sorted.
+    pub active: Vec<Who>,
+    /// Itself, and every role that counts for it now.
+    pub names: Vec<Who>,
+    /// It may do what CREATE USER takes, on everything.
+    pub admin: bool,
+    pub bypass: bool,
+    pub needs_token: bool,
+    pub security: Arc<BTreeMap<String, Arc<Security>>>,
+    pub made: crate::policy::Made,
+}
+
+/// `` `r`@`%` ``.
+pub fn quoted(w: &Who) -> String {
+    let q = |s: &str| s.replace('`', "``");
+    format!("`{}`@`{}`", q(&w.0), q(&w.1))
+}
+
+/// As CURRENT_ROLE() says it.
+pub fn role_list(roles: &[Who]) -> String {
+    if roles.is_empty() { "NONE".into() } else { roles.iter().map(quoted).collect::<Vec<_>>().join(",") }
+}
+
+/// Accounts in a list: `` `r`@`%` ``, 'r'@'%', r@h or r, with commas between.
+pub fn read_list(text: &str) -> Option<Vec<Who>> {
+    let mut out = Vec::new();
+    let mut it = text.trim().chars().peekable();
+    let name = |it: &mut std::iter::Peekable<std::str::Chars>| -> Option<String> {
+        let mut s = String::new();
+        match it.peek().copied()? {
+            q @ ('`' | '\'' | '"') => {
+                it.next();
+                loop {
+                    let c = it.next()?;
+                    if c != q {
+                        s.push(c);
+                    } else if it.peek() == Some(&q) {
+                        s.push(q);
+                        it.next();
+                    } else {
+                        return Some(s);
+                    }
+                }
+            }
+            _ => {
+                while let Some(c) = it.next_if(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '-' | '%')) {
+                    s.push(c);
+                }
+                (!s.is_empty()).then_some(s)
+            }
+        }
+    };
+    if it.peek().is_none() {
+        return Some(out);
+    }
+    loop {
+        while it.next_if(|c| c.is_whitespace()).is_some() {}
+        let user = name(&mut it)?;
+        let host = if it.next_if(|c| *c == '@').is_some() { name(&mut it)? } else { "%".into() };
+        out.push((user, host));
+        while it.next_if(|c| c.is_whitespace()).is_some() {}
+        match it.next() {
+            None => return Some(out),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+/// Does `on` give it (a row's privileges)?
+fn has(on: &[String], privilege: &str) -> bool {
+    on.iter().any(|p| p == privilege)
+}
+
+impl Acl {
+    /// From the tables: `rows(table, columns)` is None if there is no such table.
+    pub fn build(rows: &mut dyn FnMut(&str, &[&str]) -> Result<Option<Vec<Vec<String>>>, String>) -> Result<Acl, String> {
+        let mut acl = Acl::default();
+        let privs = |s: &str| s.split(',').filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
+        let who = |r: &[String], i: usize| (r[i].clone(), r[i + 1].clone());
+        for r in rows(USERS, &["user", "host"])?.unwrap_or_default() {
+            acl.accounts.entry(who(&r, 0)).or_default().exists = true;
+        }
+        let grants = rows(GRANTS, &["user", "host", "db", "tbl", "privs"])?;
+        acl.limited = grants.is_some();
+        for r in grants.unwrap_or_default() {
+            acl.accounts.entry(who(&r, 0)).or_default().grants.push((r[2].clone(), r[3].clone(), privs(&r[4])));
+        }
+        let columns = rows(COLUMN_GRANTS, &["user", "host", "db", "tbl", "col", "privs"])?;
+        // (Accounts of a version without them: CREATE stood for it.)
+        acl.earlier = acl.limited && columns.is_none();
+        for (_, t, p) in acl.accounts.values_mut().flat_map(|a| &mut a.grants).filter(|_| acl.earlier) {
+            if t == "*" && has(p, "CREATE") && !has(p, CREATE_TEMPORARY) {
+                p.push(CREATE_TEMPORARY.into());
+            }
+        }
+        for r in columns.unwrap_or_default() {
+            acl.accounts.entry(who(&r, 0)).or_default().columns.push(ColumnGrant { db: r[2].clone(), tbl: r[3].clone(), col: r[4].clone(), privs: privs(&r[5]) });
+        }
+        for r in rows(ROLE_GRANTS, &["user", "host", "role_user", "role_host", "admin"])?.unwrap_or_default() {
+            acl.accounts.entry(who(&r, 0)).or_default().roles.push((who(&r, 2), r[4] == "1"));
+        }
+        for r in rows(DEFAULT_ROLES, &["user", "host", "role_user", "role_host"])?.unwrap_or_default() {
+            acl.accounts.entry(who(&r, 0)).or_default().defaults.push(who(&r, 2));
+        }
+        for r in rows(OPTIONS, &["user", "host", "name", "value"])?.unwrap_or_default() {
+            if r[0].is_empty() && r[1].is_empty() {
+                acl.options.insert(r[2].clone(), r[3].clone());
+            } else {
+                acl.accounts.entry(who(&r, 0)).or_default().options.insert(r[2].clone(), r[3].clone());
+            }
+        }
+        let mut security: BTreeMap<String, Security> = BTreeMap::new();
+        for r in rows(ROW_SECURITY, &["db", "tbl", "enabled", "forced"])?.unwrap_or_default() {
+            let x = security.entry(format!("{}.{}", r[0], r[1])).or_default();
+            (x.enabled, x.forced) = (r[2] == "1", r[3] == "1");
+        }
+        for r in rows(ROW_POLICIES, &["db", "tbl", "name", "cmd", "restrictive", "roles", "using_sql", "check_sql"])?.unwrap_or_default() {
+            let rule = |t: &str| (!t.is_empty()).then(|| Rule::new(t));
+            let p = match (Cmd::of(&r[3]), read_list(&r[5])) {
+                (Some(cmd), Some(to)) => Policy { name: r[2].clone(), cmd, restrictive: r[4] == "1", to, using: rule(&r[6]), check: rule(&r[7]) },
+                // (Written by hand, and wrong: nobody gets past it.)
+                _ => Policy { name: r[2].clone(), cmd: Cmd::All, restrictive: true, to: Vec::new(), using: rule("FALSE"), check: None },
+            };
+            security.entry(format!("{}.{}", r[0], r[1])).or_default().policies.push(p);
+        }
+        acl.security = Arc::new(security.into_iter().map(|(n, s)| (n, Arc::new(s))).collect());
+        for r in rows(TOKEN_MAPPINGS, &["name", "issuer", "audience", "algorithm", "key_text", "claims", "role", "role_claim", "leeway"])?.unwrap_or_default() {
+            let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
+            let values = r[5].lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            acl.mappings.push(Arc::new(Mapping { name: r[0].clone(), issuer: r[1].clone(), audience: r[2].clone(), algorithm: r[3].clone(), key: r[4].clone(), values, role: some(&r[6]), role_claim: some(&r[7]), leeway: r[8].parse().unwrap_or(0) }));
+        }
+        for a in acl.accounts.values_mut() {
+            a.roles.sort();
+            a.defaults.sort();
+        }
+        Ok(acl)
+    }
+
+    pub fn load(rd: &dyn Reader, cat: &Catalog) -> Result<Acl, String> {
+        let mut acl = Acl::build(&mut |table, cols| {
+            let Some(def) = cat.get(&format!("{}.{}", SYSTEM_DB, table)) else { return Ok(None) };
+            let at: Vec<usize> = cols.iter().map(|c| def.column(c).ok_or_else(|| format!("{} has no column {}", def.name, c))).collect::<Result<_, _>>()?;
+            let (mut from, mut out) = (prefix(def.id, 0), Vec::new());
+            let end = crate::catalog::prefix_end(&from);
+            loop {
+                let page = rd.scan(&from, &end, 1000);
+                for (_, v) in &page {
+                    let row = row_decode(v, def.columns.len())?;
+                    out.push(at.iter().map(|&i| row[i].to_text().unwrap_or_default()).collect());
+                }
+                match page.last() {
+                    Some((k, _)) if page.len() == 1000 => {
+                        from = k.clone();
+                        from.push(0);
+                    }
+                    _ => return Ok(Some(out)),
+                }
+            }
+        })?;
+        acl.ids = TABLES.iter().filter_map(|t| cat.get(&format!("{}.{}", SYSTEM_DB, t)).map(|d| d.id)).collect();
+        Ok(acl)
+    }
+
+    /// The ids of the tables it was read from.
+    pub fn tables(&self) -> &[u32] {
+        &self.ids
+    }
+
+    pub fn account(&self, w: &Who) -> Option<&Account> {
+        self.accounts.get(w).filter(|a| a.exists)
+    }
+
+    /// An account made by CREATE ROLE (or that stands for one): no login.
+    pub fn is_role(&self, w: &Who) -> bool {
+        self.accounts.get(w).is_some_and(|a| a.options.contains_key(IS_ROLE))
+    }
+
+    pub fn mandatory(&self) -> Vec<Who> {
+        self.options.get(MANDATORY).and_then(|t| read_list(t)).unwrap_or_default()
+    }
+
+    /// The roles it may activate: granted to it itself, and the mandatory ones.
+    pub fn granted(&self, w: &Who) -> Vec<Who> {
+        let own = self.accounts.get(w).into_iter().flat_map(|a| a.roles.iter().map(|r| r.0.clone()));
+        let all: BTreeSet<Who> = own.chain(self.mandatory()).filter(|r| r != w && self.account(r).is_some()).collect();
+        all.into_iter().collect()
+    }
+
+    /// The roles a login starts with.
+    pub fn at_login(&self, w: &Who) -> Vec<Who> {
+        let granted = self.granted(w);
+        if self.options.get(ACTIVATE_ALL).is_some_and(|v| v == "1") {
+            return granted;
+        }
+        self.accounts.get(w).map(|a| a.defaults.iter().filter(|d| granted.contains(d)).cloned().collect()).unwrap_or_default()
+    }
+
+    /// `roles`, and every role those have been given.
+    fn with_theirs(&self, roles: &[Who]) -> Vec<Who> {
+        let (mut out, mut next) = (Vec::new(), roles.to_vec());
+        while let Some(r) = next.pop() {
+            if !out.contains(&r) {
+                next.extend(self.accounts.get(&r).into_iter().flat_map(|a| a.roles.iter().map(|x| x.0.clone())));
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Is `role` granted to `w`, itself or through others?
+    pub fn reaches(&self, w: &Who, role: &Who) -> bool {
+        w == role || self.with_theirs(std::slice::from_ref(w)).contains(role)
+    }
+
+    /// What `w` may do with `roles` active (as CURRENT_ROLE() says them;
+    /// None: those of a login). One that was taken away does not count.
+    pub fn access(&self, w: &Who, roles: Option<&str>) -> Arc<Access> {
+        let key = (w.clone(), roles.map(String::from));
+        let mut made = self.made.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(a) = made.get(&key) {
+            return a.clone();
+        }
+        let active = match roles {
+            None => self.at_login(w),
+            Some("NONE" | "") => Vec::new(),
+            Some(t) => {
+                let granted = self.granted(w);
+                read_list(t).unwrap_or_default().into_iter().filter(|r| granted.contains(r)).collect()
+            }
+        };
+        let a = Arc::new(self.with(w, active));
+        if made.len() >= 256 {
+            made.clear();
+        }
+        made.insert(key, a.clone());
+        a
+    }
+
+    /// What `w` may do with these roles.
+    pub fn with(&self, w: &Who, active: Vec<Who>) -> Access {
+        let mut out = Access { who: w.clone(), all: !self.limited, ..Access::default() };
+        out.names = std::iter::once(w.clone()).chain(self.with_theirs(&active)).collect();
+        for r in out.names.clone() {
+            let Some(a) = self.accounts.get(&r) else { continue };
+            out.bypass |= a.options.get(BYPASS).is_some_and(|v| v == "1");
+            out.needs_token |= a.options.get(NEEDS_TOKEN).is_some_and(|v| v == "1");
+            for (d, t, p) in &a.grants {
+                match out.grants.iter_mut().find(|g| g.0 == *d && g.1 == *t) {
+                    None => out.grants.push((d.clone(), t.clone(), p.clone())),
+                    Some(g) => p.iter().for_each(|p| if !g.2.contains(p) { g.2.push(p.clone()) }),
+                }
+            }
+            for c in &a.columns {
+                match out.columns.iter_mut().find(|x| x.db == c.db && x.tbl == c.tbl && x.col.eq_ignore_ascii_case(&c.col)) {
+                    None => out.columns.push(c.clone()),
+                    Some(x) => c.privs.iter().for_each(|p| if !x.privs.contains(p) { x.privs.push(p.clone()) }),
+                }
+            }
+        }
+        out.grants.sort();
+        out.columns.sort_by(|a, b| (&a.db, &a.tbl, &a.col).cmp(&(&b.db, &b.tbl, &b.col)));
+        out.active = active;
+        out.active.sort();
+        out.admin = out.allows("CREATE USER", "*", None);
+        out.security = self.security.clone();
+        out
+    }
+}
+
+impl Acl {
+    /// The rows of information_schema's tables of rights and roles: of the
+    /// asker, or of every account if it may read those (None: may).
+    pub fn tables_of_rights(&self, a: Option<&Access>) -> Vec<(&'static str, Vec<String>)> {
+        let mut out = Vec::new();
+        let yes = |b: bool| if b { "YES" } else { "NO" }.to_string();
+        let may = a.is_none_or(|a| a.allows("SELECT", SYSTEM_DB, None));
+        for (w, x) in self.accounts.iter().filter(|(w, x)| x.exists && (may || a.is_some_and(|a| a.who == **w))) {
+            let grantee = format!("'{}'@'{}'", w.0, w.1);
+            let mut row = |table, at: &[&str], p: &str, on: bool| out.push((table, [&grantee, "def"].into_iter().chain(at.iter().copied()).chain([p, &yes(on)]).map(String::from).collect::<Vec<_>>()));
+            if !x.grants.iter().any(|g| g.0 == "*" && g.1 == "*") {
+                row("user_privileges", &[], "USAGE", false);
+            }
+            for (d, t, p) in &x.grants {
+                let (table, at) = match (d.as_str(), t.as_str()) {
+                    ("*", _) => ("user_privileges", vec![]),
+                    (d, "*") => ("schema_privileges", vec![d]),
+                    (d, t) => ("table_privileges", vec![d, t]),
+                };
+                let on = has(p, "GRANT OPTION");
+                p.iter().filter(|p| *p != "GRANT OPTION").for_each(|p| row(table, &at, p, on));
+            }
+            for c in &x.columns {
+                c.privs.iter().for_each(|p| row("column_privileges", &[&c.db, &c.tbl, &c.col], p, false));
+            }
+        }
+        let Some((a, x)) = a.and_then(|a| Some((a, self.accounts.get(&a.who)?))) else { return out };
+        let mandatory = self.mandatory();
+        for r in &a.active {
+            out.push(("enabled_roles", vec![r.0.clone(), r.1.clone(), yes(x.defaults.contains(r)), yes(mandatory.contains(r))]));
+        }
+        for r in self.granted(&a.who) {
+            let admin = x.roles.iter().any(|(g, admin)| *g == r && *admin);
+            let me = [&a.who.0, &a.who.1, &a.who.0, &a.who.1, &r.0, &r.1].map(String::clone);
+            out.push(("applicable_roles", me.into_iter().chain([yes(admin), yes(x.defaults.contains(&r)), yes(mandatory.contains(&r))]).collect()));
+        }
+        out
+    }
+}
+
+/// GRANT OPTION and CREATE USER say nothing about a table.
+fn of_data(p: &str) -> bool {
+    p != "GRANT OPTION" && p != "CREATE USER"
+}
+
+impl Access {
+    /// `privilege` on all of db.tbl (tbl None: on the database; db "*": on all).
+    pub fn allows(&self, privilege: &str, db: &str, tbl: Option<&str>) -> bool {
+        self.all || !self.kept_from(db, tbl) && !db.starts_with(crate::temporary::HIDDEN) && self.grants.iter().any(|(d, t, p)| (d == "*" || d == db) && (t == "*" || Some(t.as_str()) == tbl) && has(p, privilege))
+    }
+
+    /// The token mappings (HS256's secret signs tokens): only for those who
+    /// may make them, whatever else was granted, also on *.*.
+    fn kept_from(&self, db: &str, tbl: Option<&str>) -> bool {
+        !self.admin && db == SYSTEM_DB && tbl == Some(TOKEN_MAPPINGS)
+    }
+
+    fn cols<'a>(&'a self, db: &'a str, tbl: &'a str) -> impl Iterator<Item = &'a ColumnGrant> {
+        self.columns.iter().filter(move |c| c.db == db && c.tbl == tbl && !self.kept_from(db, Some(tbl)))
+    }
+
+    /// `privilege` on a column: on its table, or on itself.
+    pub fn column(&self, privilege: &str, db: &str, tbl: &str, col: &str) -> bool {
+        self.allows(privilege, db, Some(tbl)) || self.cols(db, tbl).any(|c| c.col.eq_ignore_ascii_case(col) && has(&c.privs, privilege))
+    }
+
+    /// `privilege` on some column.
+    pub fn some_column(&self, privilege: &str, db: &str, tbl: &str) -> bool {
+        self.allows(privilege, db, Some(tbl)) || self.cols(db, tbl).any(|c| has(&c.privs, privilege))
+    }
+
+    /// Any right on the whole table.
+    pub fn on_table(&self, db: &str, tbl: &str) -> bool {
+        self.all || !self.kept_from(db, Some(tbl)) && self.grants.iter().any(|(d, t, p)| (d == "*" || d == db) && (t == "*" || t == tbl) && p.iter().any(|p| of_data(p) && p != CREATE_TEMPORARY))
+    }
+
+    /// May it know of the table? Any right on it or a column of it.
+    pub fn sees(&self, db: &str, tbl: &str) -> bool {
+        crate::infoschema::is_info_schema(db) || self.on_table(db, tbl) || self.cols(db, tbl).next().is_some()
+    }
+
+    pub fn sees_db(&self, db: &str) -> bool {
+        self.all || crate::infoschema::is_info_schema(db) || self.grants.iter().any(|(d, _, p)| (d == "*" || d == db) && p.iter().any(|p| of_data(p))) || self.columns.iter().any(|c| c.db == db)
+    }
+
+    /// As information_schema.COLUMNS.PRIVILEGES says it ("": not to be shown).
+    pub fn on_column(&self, db: &str, tbl: &str, col: &str) -> String {
+        COLUMN_PRIVS.iter().filter(|p| self.column(p, db, tbl, col)).map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>().join(",")
+    }
+
+    /// The row security of `db.name` that it is held to.
+    pub fn held(&self, full: &str) -> Option<&Security> {
+        if self.bypass {
+            return None;
+        }
+        self.security.get(full).filter(|s| s.enabled && (s.forced || !self.admin)).map(|s| &**s)
+    }
+
+    /// Has it every right to change db.tbl that `was` had, under the same
+    /// row policies (asked again at COMMIT)?
+    pub fn still(&self, was: &Access, db: &str, tbl: &str) -> bool {
+        let full = format!("{}.{}", db, tbl);
+        // (The names decide which policies are for it.)
+        let same = self.held(&full) == was.held(&full) && (self.held(&full).is_none() || self.names == was.names && self.needs_token == was.needs_token);
+        same && ["SELECT", "INSERT", "UPDATE", "DELETE"].iter().all(|p| {
+            self.allows(p, db, Some(tbl)) || !was.allows(p, db, Some(tbl)) && was.cols(db, tbl).filter(|c| has(&c.privs, p)).all(|c| self.column(p, db, tbl, &c.col))
+        })
+    }
+
+    /// The catalog with only the tables and views it may know of.
+    pub fn catalog(&self, cat: &Catalog) -> Catalog {
+        let sees = |full: &String| full.split_once('.').is_some_and(|(d, t)| self.sees(d, t));
+        Catalog {
+            temporary: cat.temporary.clone(),
+            tables: Arc::new(cat.tables.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
+            create_sql: Arc::new(cat.create_sql.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
+            views: Arc::new(cat.views.iter().filter(|(n, _)| sees(n)).map(|(n, t)| (n.clone(), t.clone())).collect()),
+            unfinished: cat.unfinished.clone(),
+            acl: cat.acl.clone(),
+            rows: cat.rows.clone(),
+        }
+    }
+
+    /// The GRANT statements SHOW GRANTS answers.
+    pub fn show(&self) -> Vec<String> {
+        let q = |s: &str| if s == "*" { "*".to_string() } else { format!("`{}`", s.replace('`', "``")) };
+        let to = quoted(&self.who);
+        let mut out = Vec::new();
+        if !self.grants.iter().any(|(d, t, _)| d == "*" && t == "*") {
+            out.push(format!("GRANT USAGE ON *.* TO {}", to));
+        }
+        // A table's own rights and those on its columns are one statement.
+        let mut at: BTreeSet<(&str, &str)> = self.grants.iter().map(|g| (g.0.as_str(), g.1.as_str())).collect();
+        at.extend(self.columns.iter().map(|c| (c.db.as_str(), c.tbl.as_str())));
+        let none = Vec::new();
+        let level = |(d, t): &(&str, &str)| (*d != "*", *t != "*", d.to_string(), t.to_string());
+        let mut at: Vec<_> = at.into_iter().collect();
+        at.sort_by_key(level);
+        for (d, t) in at {
+            let p = self.grants.iter().find(|g| g.0 == d && g.1 == t).map_or(&none, |g| &g.2);
+            let all = PRIVS.iter().filter(|x| **x != "GRANT OPTION" && (**x != "CREATE USER" || d == "*") && (**x != CREATE_TEMPORARY || t == "*")).all(|x| has(p, x));
+            let list: Vec<String> = PRIVS
+                .iter()
+                .filter(|x| **x != "GRANT OPTION")
+                .filter_map(|x| {
+                    let cols: Vec<String> = self.cols(d, t).filter(|c| has(&c.privs, x)).map(|c| q(&c.col)).collect();
+                    match (has(p, x), cols.is_empty()) {
+                        (true, true) => Some(x.to_string()),
+                        (true, false) => Some(format!("{}, {} ({})", x, x, cols.join(", "))),
+                        (false, false) => Some(format!("{} ({})", x, cols.join(", "))),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let list = if all { "ALL PRIVILEGES".to_string() } else if list.is_empty() { "USAGE".to_string() } else { list.join(", ") };
+            out.push(format!("GRANT {} ON {}.{} TO {}{}", list, q(d), q(t), to, if has(p, "GRANT OPTION") { " WITH GRANT OPTION" } else { "" }));
+        }
+        out
+    }
+}
+
+/// The key that says accounts or grants changed: a catalog key, so every
+/// node reads them again.
+pub fn mark_key() -> Vec<u8> {
+    let mut k = prefix(0, 0);
+    k.push(b'C');
+    k
+}
+
+/// Put the mark into a write that touches the tables of accounts.
+pub fn mark(batch: &mut crate::exec::Batch, acl: &Acl) {
+    let touched = acl.ids.iter().any(|id| {
+        let start = id.to_be_bytes().to_vec();
+        let end = crate::catalog::prefix_end(&start);
+        batch.changes.range(start..end).next().is_some()
+    });
+    if touched {
+        batch.put(mark_key(), vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(u: &str) -> Who {
+        (u.into(), "%".into())
+    }
+
+    fn acl(rows: &[(&str, &[&[&str]])]) -> Acl {
+        Acl::build(&mut |t, _| Ok(rows.iter().find(|r| r.0 == t).map(|r| r.1.iter().map(|r| r.iter().map(|s| s.to_string()).collect()).collect()))).unwrap()
+    }
+
+    #[test]
+    fn roles_give_their_rights_while_active() {
+        let a = acl(&[
+            (USERS, &[&["ann", "%"], &["r1", "%"], &["r2", "%"], &["r3", "%"], &["gone", "%"]]),
+            (GRANTS, &[&["r1", "%", "app", "t", "SELECT"], &["r2", "%", "app", "*", "INSERT"], &["r3", "%", "app", "t", "DELETE"], &["dropped", "%", "*", "*", "SELECT"]]),
+            (COLUMN_GRANTS, &[&["r1", "%", "app", "u", "x", "SELECT"]]),
+            (ROLE_GRANTS, &[&["ann", "%", "r1", "%", "1"], &["ann", "%", "r2", "%", "0"], &["r2", "%", "r3", "%", "0"], &["ann", "%", "dropped", "%", "0"]]),
+            (DEFAULT_ROLES, &[&["ann", "%", "r2", "%"], &["ann", "%", "dropped", "%"]]),
+        ]);
+        assert_eq!(a.granted(&w("ann")), [w("r1"), w("r2")]);
+        // At login: the default ones, with what those have.
+        let x = a.access(&w("ann"), None);
+        assert_eq!(x.active, [w("r2")]);
+        assert!(x.allows("INSERT", "app", Some("z")) && x.allows("DELETE", "app", Some("t")) && !x.allows("SELECT", "app", Some("t")));
+        let x = a.access(&w("ann"), Some("`r1`@`%`"));
+        assert!(x.allows("SELECT", "app", Some("t")) && x.column("SELECT", "app", "u", "X") && !x.column("SELECT", "app", "u", "y") && !x.allows("INSERT", "app", Some("t")));
+        // None, one it was not given itself, one that is gone.
+        for r in ["NONE", "", "`r3`@`%`", "`dropped`@`%`", "nonsense("] {
+            assert_eq!(a.access(&w("ann"), Some(r)).grants, [], "{}", r);
+        }
+        assert!(a.reaches(&w("ann"), &w("r3")) && !a.reaches(&w("r3"), &w("ann")));
+        assert!(!a.access(&w("nobody"), None).all);
+        // With no table of grants everybody may do everything.
+        assert!(acl(&[(USERS, &[&["ann", "%"]])]).access(&w("ann"), None).all);
+    }
+
+    #[test]
+    fn a_loop_of_roles_ends() {
+        let a = acl(&[
+            (USERS, &[&["a", "%"], &["b", "%"]]),
+            (GRANTS, &[&["b", "%", "*", "*", "SELECT"]]),
+            (ROLE_GRANTS, &[&["a", "%", "b", "%", "0"], &["b", "%", "a", "%", "0"]]),
+        ]);
+        assert!(a.access(&w("a"), Some("`b`@`%`")).allows("SELECT", "x", None));
+    }
+
+    #[test]
+    fn rights_lost_before_commit() {
+        let g = |p: &str| Access { grants: vec![("app".into(), "*".into(), p.split(',').map(String::from).collect())], ..Default::default() };
+        let c = |col: &str| Access { columns: vec![ColumnGrant { db: "app".into(), tbl: "t".into(), col: col.into(), privs: vec!["UPDATE".into()] }], ..Default::default() };
+        assert!(g("SELECT,INSERT").still(&g("INSERT"), "app", "t"));
+        assert!(!g("SELECT").still(&g("SELECT,INSERT"), "app", "t"));
+        assert!(g("SELECT").still(&g("SELECT,CREATE"), "app", "t"));
+        assert!(g("UPDATE").still(&c("a"), "app", "t") && !c("a").still(&g("UPDATE"), "app", "t"));
+        assert!(!c("a").still(&c("b"), "app", "t") && c("b").still(&c("b"), "app", "t"));
+    }
+
+    /// Before there were column grants, CREATE stood for CREATE TEMPORARY TABLES.
+    #[test]
+    fn rows_of_an_earlier_version() {
+        let old: &[&[&str]] = &[&["a", "%", "*", "*", "SELECT,CREATE"], &["b", "%", "app", "t", "CREATE"]];
+        let a = acl(&[(USERS, &[&["a", "%"], &["b", "%"]]), (GRANTS, old)]);
+        assert!(a.earlier && a.access(&w("a"), None).allows(CREATE_TEMPORARY, "app", None) && !a.access(&w("b"), None).allows(CREATE_TEMPORARY, "app", None));
+        let a = acl(&[(USERS, &[&["a", "%"]]), (GRANTS, old), (COLUMN_GRANTS, &[])]);
+        assert!(!a.earlier && !a.access(&w("a"), None).allows(CREATE_TEMPORARY, "app", None));
+    }
+
+    #[test]
+    fn lists_of_roles() {
+        assert_eq!(read_list("`a``b`@`%`,'c'@'h', d ").unwrap(), [("a`b".to_string(), "%".to_string()), ("c".into(), "h".into()), w("d")]);
+        assert_eq!(read_list("").unwrap(), []);
+        for t in ["a,", "a b", "`a", "a@"] {
+            assert_eq!(read_list(t), None, "{}", t);
+        }
+        let l = [("x`,`y".to_string(), "%".to_string()), w("z")];
+        assert_eq!(read_list(&role_list(&l)).unwrap(), l);
+    }
+
+    #[test]
+    fn show_grants_lines() {
+        let a = acl(&[
+            (USERS, &[&["a", "%"]]),
+            (GRANTS, &[&["a", "%", "app", "t", "INSERT,GRANT OPTION"], &["a", "%", "app", "*", "SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,ALTER,INDEX,REFERENCES,CREATE TEMPORARY TABLES"]]),
+            (COLUMN_GRANTS, &[&["a", "%", "app", "t", "x", "SELECT"], &["a", "%", "app", "t", "id", "UPDATE,SELECT"], &["a", "%", "app", "u", "id", "UPDATE"]]),
+        ]);
+        assert_eq!(a.access(&w("a"), None).show(), [
+            "GRANT USAGE ON *.* TO `a`@`%`",
+            "GRANT ALL PRIVILEGES ON `app`.* TO `a`@`%`",
+            "GRANT SELECT (`id`, `x`), INSERT, UPDATE (`id`) ON `app`.`t` TO `a`@`%` WITH GRANT OPTION",
+            "GRANT UPDATE (`id`) ON `app`.`u` TO `a`@`%`",
+        ]);
+    }
+}

@@ -1182,7 +1182,7 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
             None => Value::Null,
             Some(sep) => Value::Text(a.iter().skip(1).filter_map(|v| v.to_text()).collect::<Vec<_>>().join(&sep)),
         },
-        "substring" | "substr" | "mid" | "left" | "right" | "lpad" | "rpad" | "repeat" | "locate" | "instr" | "position" | "replace" | "reverse" | "ltrim" | "rtrim" | "trim" | "space" | "ascii" | "strcmp" | "insert" => {
+        "substring" | "substr" | "mid" | "left" | "right" | "lpad" | "rpad" | "repeat" | "locate" | "instr" | "position" | "replace" | "reverse" | "ltrim" | "rtrim" | "trim" | "space" | "ascii" | "strcmp" | "starts_with" | "insert" => {
             if a.iter().any(|v| v.is_null()) {
                 return Ok(Value::Null);
             }
@@ -1546,6 +1546,8 @@ fn string_func(name: &str, a: &[Value]) -> Result<Value, String> {
             t(s)
         }
         "ascii" => Value::Int(text(0).bytes().next().map_or(0, |b| b as i64)),
+        // (nadb's own, for row policies: byte for byte.)
+        "starts_with" => Value::Int(i64::from(text(0).starts_with(&text(1)))),
         "strcmp" => {
             let (x, y) = (fold(&text(0)), fold(&text(1)));
             Value::Int(match x.cmp(&y) {
