@@ -20,6 +20,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. Confirmed writes are not lost by it. Seen in a test on 28 December 2026 (one read in
   366, after a freeze); a fix is being built (roadmap R9).
+- **The console's table view shows the node it is open on.** On a node that follows it can be a
+  moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
   than guesses. In our Jepsen runs that lasted up to 70 seconds.
 
