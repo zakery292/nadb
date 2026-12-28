@@ -802,6 +802,23 @@ pub fn zero_date(fsp: Option<u8>) -> String {
     fit(&Value::Int(0), fsp).unwrap_or_default()
 }
 
+/// Around a text or number that TIMEDIFF takes from a DATE: it as a date.
+pub const A_DAY: &str = "as a day";
+/// Around a DATE column that ADDTIME adds: marked, for its days are added.
+pub const DAYS_ADDED: &str = "as days added";
+const MARKED: char = '\u{1}';
+
+/// A date alone as the days since 1970, also with a month or day of 0 (as
+/// MySQL counts them: 2001-00-00 is 2000-11-30). None: no date, or with a time.
+fn a_day(v: &Value) -> Option<i64> {
+    let (x, _) = match v {
+        // (With a fraction it has a time.)
+        Value::Text(_) | Value::Bytes(_) => Dt::parse_all(&v.to_text()?).filter(|(_, all)| *all || !v.to_text().is_some_and(|t| t.contains('.')))?,
+        v => Dt::parse_all(&format!("{:06}", v.as_f64().filter(|n| *n >= 101.0)? as i64))?,
+    };
+    (!x.timed && (x.y, x.m, x.d) != (0, 0, 0)).then(|| days_of(x.y, x.m.max(1), x.d.max(1)) - i64::from(x.m == 0) * 31 - i64::from(x.d == 0))
+}
+
 /// The function `query::as_dates` puts around what is compared with a date.
 pub const FIT: &str = "as date";
 /// Its third argument: the day alone (no date: the zero date, or NULL); an
@@ -891,6 +908,12 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         }
         _ => {}
     }
+    if name == A_DAY {
+        return Some(Ok(txt(a_day(arg(0)).and_then(|d| Dt::at(d * DAY, true, 0)).map(|d| d.text()))));
+    }
+    if name == DAYS_ADDED {
+        return Some(Ok(txt(text(0).map(|d| format!("{}{}", MARKED, d)))));
+    }
     if name == FIT {
         // (What is no date compares as the zero date.)
         let fsp = arg(1).as_i128().map(|f| f as u8);
@@ -908,9 +931,12 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
     let n_args = match name {
         "date" | "time" | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter" | "dayofweek" | "weekday" | "dayofyear" | "weekofyear" | "dayname" | "monthname" | "last_day" | "to_days" | "from_days"
         | "time_to_sec" | "sec_to_time" | "to_seconds" => 1..=1,
-        "week" | "yearweek" | "timestamp" | "from_unixtime" => 1..=2,
+        "week" | "yearweek" | "from_unixtime" => 1..=2,
+        "timestamp" => 1..=3,
         "unix_timestamp" | UNIX_OF_UTC | "curtime" | "current_time" | "utc_time" => 0..=1,
-        "datediff" | "timediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "addtime" | "subtime" | "time_format" => 2..=2,
+        "datediff" | "date_format" | "str_to_date" | "makedate" | "extract" | "time_format" => 2..=2,
+        // (The third: the digits of the answer, query::typed.)
+        "timediff" | "addtime" | "subtime" => 2..=3,
         "timestampdiff" | "timestampadd" | "convert_tz" | "maketime" => 3..=3,
         "date_add" | "date_sub" | "adddate" | "subdate" => 2..=3,
         _ => return None,
@@ -953,21 +979,34 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         "timediff" | "addtime" | "subtime" => {
             let (Some(x), Some(y)) = (text(0), text(1)) else { return Some(Ok(Value::Null)) };
             // (With a time: a date alone is read as a time, 2026 is 20 min 26 s.
-            // A DATE comes as a DATETIME: query::typed.)
+            // A DATE comes as a DATETIME: moments::times_added.)
             let dated = |s: &str| s.len() > 10 && s.as_bytes()[4] == b'-';
+            // (NULL: as the values have them. None: a text plus a time has
+            // six, or none.)
+            let given = |v: &Value| if v.to_text().is_some_and(|t| dated(&t)) { Dt::parse(v).map_or(0, |x| x.fsp) } else { time_of(v).map_or(0, |x| x.1) };
+            let digits = |us: i64| match a.get(2) {
+                None => if us % 1_000_000 == 0 { 0 } else { 6 },
+                Some(d) => d.as_i128().map_or_else(|| given(arg(0)).max(given(arg(1))), |d| d as usize),
+            };
             if name == "timediff" {
                 if dated(&x) != dated(&y) {
                     return Some(Ok(Value::Null));
                 }
-                let of = |v: &Value| if dated(&x) { Dt::parse(v).and_then(|x| Some((x.micros()?, x.fsp))) } else { time_of(v) };
-                txt(of(arg(0)).zip(of(arg(1))).map(|((p, f), (q, g))| time_text((p - q).clamp(-MAX_TIME, MAX_TIME), f.max(g))))
+                let of = |v: &Value| if dated(&x) { Dt::parse(v).and_then(|x| x.micros()) } else { time_of(v).map(|x| x.0) };
+                txt(of(arg(0)).zip(of(arg(1))).map(|(p, q)| time_text((p - q).clamp(-MAX_TIME, MAX_TIME), digits(p - q))))
             } else {
-                let Some((t, g)) = time_of(arg(1)).filter(|_| !dated(&y)) else { return Some(Ok(Value::Null)) };
+                let t = match y.strip_prefix(MARKED) {
+                    // (To a date and time all its days are added, since year 0.)
+                    Some(_) if dated(&x) && name == "subtime" => None,
+                    Some(d) => Dt::parse_all(d).and_then(|(d, _)| Some(if dated(&x) { d.days()? + 719_528 } else { d.d } * DAY)),
+                    None => time_of(arg(1)).filter(|_| !dated(&y)).map(|t| t.0),
+                };
+                let Some(t) = t else { return Some(Ok(Value::Null)) };
                 let t = if name == "subtime" { -t } else { t };
                 if dated(&x) {
-                    txt(dt().and_then(|d| Dt::at(d.micros()? + t, true, d.fsp.max(g))).map(|d| d.text()))
+                    txt(dt().and_then(|d| Dt::at(d.micros()? + t, true, 0)).map(|d| Dt { fsp: digits(d.t), ..d }.text()))
                 } else {
-                    txt(time_of(arg(0)).map(|(p, f)| time_text((p + t).clamp(-MAX_TIME, MAX_TIME), f.max(g))))
+                    txt(time_of(arg(0)).map(|(p, _)| (p + t).clamp(-MAX_TIME, MAX_TIME)).map(|t| time_text(t, digits(t))))
                 }
             }
         }
@@ -995,7 +1034,7 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             1 => txt(dt().filter(|x| x.days().is_some()).map(|x| Dt { timed: true, ..x }.text())),
             // (Not a time: one with a date.)
             _ if text(1).is_some_and(|t| t.len() > 10 && t.as_bytes()[4] == b'-') => Value::Null,
-            _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, x.fsp.max(f))).map(|x| x.text())),
+            _ => txt(dt().zip(time_of(arg(1))).and_then(|(x, (t, f))| Dt::at(x.micros()? + t, true, arg(2).as_i128().map_or(x.fsp.max(f), |d| d as usize))).map(|x| x.text())),
         },
         "unix_timestamp" | UNIX_OF_UTC => {
             let x = if a.is_empty() { Dt::parse(&Value::Text(crate::zone::utc_now(&now[..19]))) } else { dt() };

@@ -128,6 +128,56 @@ fn map_all(e: &Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr {
     }
 }
 
+/// The two arguments of ADDTIME, SUBTIME, TIMEDIFF or TIMESTAMP, of these
+/// types, as dates::func reads them. False: the answer is NULL.
+///
+/// A DATE to which a time is added is a DATETIME. As the time added a DATE
+/// column is its day of the month in days, what is made by a function or a CAST
+/// midnight; beside another date there is no answer for a column. TIMEDIFF takes no
+/// two types, but reads a text or number beside a DATE as a date.
+pub(crate) fn times_added(n: &str, args: &mut [Expr], kinds: &[Option<Kind>; 2], fit: &mut dyn FnMut(Expr) -> Result<Expr, String>) -> Result<bool, String> {
+    let null = |x: &Expr| matches!(x, Expr::Lit(Lit::Null));
+    let date = |i: usize| kinds[i] == Some(Kind::Date);
+    if n == "timediff" {
+        for i in 0..2 {
+            if date(i) && !date(1 - i) && !null(&args[1 - i]) {
+                if kinds[1 - i].is_some() {
+                    return Ok(false);
+                }
+                let x = std::mem::replace(&mut args[1 - i], Expr::Star);
+                args[1 - i] = Expr::Func(crate::dates::A_DAY.into(), vec![x]);
+            }
+        }
+    } else if date(1) || matches!(kinds[1], Some(Kind::DateTime { .. })) {
+        if time_of_day(&args[1]) {
+            let x = std::mem::replace(&mut args[1], Expr::Star);
+            args[1] = Expr::Func("time".into(), vec![if date(1) { fit(x)? } else { x }]);
+        } else if date(1) && n != "timestamp" && !matches!(kinds[0], Some(Kind::Date | Kind::DateTime { .. })) {
+            let x = std::mem::replace(&mut args[1], Expr::Star);
+            args[1] = Expr::Func(crate::dates::DAYS_ADDED.into(), vec![x]);
+        } else {
+            args[1] = Expr::Lit(Lit::Null);
+        }
+    }
+    for i in 0..2 {
+        if date(i) && !(n == "timestamp" && i == 0) && !null(&args[i]) && (i == 0 || n == "timediff") {
+            let x = std::mem::replace(&mut args[i], Expr::Star);
+            args[i] = fit(x)?;
+        }
+    }
+    Ok(true)
+}
+
+fn time_of_day(x: &Expr) -> bool {
+    match x {
+        Expr::Func(n, a) if n == crate::dates::FIT || n == crate::zone::MOMENT => a.first().is_some_and(time_of_day),
+        // (What reckons with dates makes a text, read as the column is.)
+        Expr::Func(n, a) => !matches!((n.as_str(), a.len()), ("date_add" | "date_sub" | "adddate" | "subdate" | "timestampadd" | "str_to_date" | "addtime" | "subtime" | "if" | "nullif", _) | ("timestamp", 2..)),
+        Expr::Cast { .. } | Expr::Keyword(..) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::testkit::Db;

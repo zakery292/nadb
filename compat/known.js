@@ -200,8 +200,6 @@ module.exports = [
     reason: 'a column that USING makes equal to a grouped one counts as grouped through a LEFT or RIGHT JOIN too, where MySQL has 1055' },
   { id: 'having-a-repeated-group', open: true, part: 'titles', kind: 'accepted', sql: / GROUP BY .* HAVING /, mysql: /^ERR 1054 .*having clause/,
     reason: 'HAVING of a column that is grouped twice, or only equal to a grouped one through USING, is answered; MySQL has 1054' },
-  { id: 'date-and-time-apart', open: true, part: 'fixed-times', kind: 'wrong', sql: /^SELECT (TIMEDIFF\(d, '01:00:00'\)|ADDTIME\(t, d\)) x FROM tdt/,
-    reason: 'TIMEDIFF of a DATE and a time, ADDTIME with a DATE column as the time: NULL, MySQL 838:59:59 and 29:00:00' },
   { id: 'parameter-in-coalesce', open: true, part: 'fixed-values', kind: 'wrong', sql: /^EXECUTE pco /,
     reason: "COALESCE, IFNULL, IF: a parameter keeps its own type, MySQL gives it that of the others ('x' beside a number is 0)" },
   { id: 'variable-with-a-collation', open: true, part: 'fixed-text', kind: 'wrong', sql: /^SELECT 'A' = @vb/,

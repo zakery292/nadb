@@ -613,8 +613,9 @@ it is the default: nadb would forget it.
   MySQL gives it that of the others: `COALESCE(?, n)` with 'x' is 'x' (MySQL: 0).
   A date object in `SEC_TO_TIME` or among numbers in `GREATEST` is read as a
   text (MySQL: as a date).
-- `TIMEDIFF(d, '01:00:00')` of a DATE is NULL (MySQL: 838:59:59), and so is
-  `ADDTIME(t, d)` with a DATE column as the time (MySQL: 29:00:00 for 5:00).
+- `TIMEDIFF` of a DATETIME and the number 0 is NULL (MySQL: 838:59:59), and
+  `ADDTIME(t, (SELECT d))` reads the date as a text (MySQL: its day of the month
+  in days, as for a column).
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its

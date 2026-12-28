@@ -1361,6 +1361,18 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             }
         })
     };
+    // The digits of a second that an argument brings.
+    let part = |e: &Expr| match (of(e), e) {
+        (Some(Kind::DateTime { fsp } | Kind::Time { fsp }), _) => fsp,
+        (Some(_), _) => 0,
+        (_, Expr::Lit(Lit::Num(t))) if t.contains(['e', 'E']) => 6,
+        (_, Expr::Lit(Lit::Str(t) | Lit::Num(t))) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
+        _ => num_kind(e, sources).map_or(if matches!(e, Expr::Lit(_)) { 0 } else { 6 }, |k| match k {
+            Kind::Dec { scale, .. } => scale.min(6),
+            Kind::Float { .. } => 6,
+            _ => 0,
+        }),
+    };
     match e {
         Expr::Col(q, n) if !n.starts_with('@') => {
             let (si, ci) = locate(sources, q.as_deref(), n)?;
@@ -1381,7 +1393,8 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
             (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
             ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
-            ("time" | "timediff" | "sec_to_time" | "maketime", a) => Some(Kind::Time {
+            ("timediff", [x, y, ..]) => Some(Kind::Time { fsp: part(x).max(part(y)) }),
+            ("time" | "sec_to_time" | "maketime", a) => Some(Kind::Time {
                 fsp: a.iter().map(|x| match (of(x), x) {
                     (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), _) => fsp,
                     (Some(_), _) => 0,
@@ -1398,16 +1411,6 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp", a) => Some(Kind::DateTime { fsp: digits(a.first()) }),
             (crate::dates::FIT, [_, k, ..]) => Some(if matches!(k, Expr::Lit(Lit::Null)) { Kind::Date } else { Kind::DateTime { fsp: digits(Some(k)) } }),
             ("timestamp", [x, y]) => {
-                let part = |e: &Expr| match (of(e), e) {
-                    (Some(Kind::DateTime { fsp } | Kind::Time { fsp }), _) => fsp,
-                    (Some(_), _) => 0,
-                    (_, Expr::Lit(Lit::Str(t) | Lit::Num(t))) => t.rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8),
-                    _ => num_kind(e, sources).map_or(if matches!(e, Expr::Lit(_)) { 0 } else { 6 }, |k| match k {
-                        Kind::Dec { scale, .. } => scale.min(6),
-                        Kind::Float { .. } => 6,
-                        _ => 0,
-                    }),
-                };
                 Some(Kind::DateTime { fsp: part(x).max(part(y)) })
             }
             ("timestamp", [x]) => Some(of(x).and_then(stamp).unwrap_or(Kind::DateTime {
@@ -1454,10 +1457,10 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
                 (false, true, d) => Kind::Time { fsp: d as u8 },
                 (_, _, d) => Kind::DateTime { fsp: d as u8 },
             }),
-            ("addtime" | "subtime", [x, _]) => match of(x)? {
-                k @ Kind::Time { .. } => Some(k),
-                k => stamp(k),
-            },
+            ("addtime" | "subtime", [x, y, ..]) => {
+                let fsp = part(x).max(part(y));
+                Some(if matches!(of(x)?, Kind::Time { .. }) { Kind::Time { fsp } } else { Kind::DateTime { fsp } })
+            }
             ("timestampadd", [Expr::Lit(Lit::Str(u)), _, x]) => match of(x)? {
                 Kind::Date if crate::dates::whole_days(u) => Some(Kind::Date),
                 k => stamp(k),
@@ -2302,34 +2305,20 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                     }
                 }
             }
-            // A DATE to which a time is added is a DATETIME. As the time added
-            // a date is its time of day if it is a constant, a CAST or NOW(),
-            // and none (NULL) if it is read as a text, a column for one, as
-            // in MySQL. TIMEDIFF takes no two types.
-            fn as_time_of_day(x: &Expr) -> bool {
-                match x {
-                    Expr::Cast { .. } => true,
-                    Expr::Func(n, a) if n == crate::dates::FIT || n == crate::zone::MOMENT => a.first().is_some_and(as_time_of_day),
-                    Expr::Func(n, _) => matches!(n.as_str(), "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp" | "curdate" | "current_date" | "utc_date"),
-                    _ => false,
-                }
-            }
             if matches!((n.as_str(), args.len()), ("addtime" | "subtime" | "timediff" | "timestamp", 2)) {
-                let kinds = [kind(&args[0]), kind(&args[1])];
-                if n == "timediff" && kinds.contains(&Some(Kind::Date)) && kinds[0] != kinds[1] {
+                let whole = date_kind(&Expr::Func(n.clone(), args.clone()), sources);
+                // (A constant that is worked out has the digits of its value.)
+                let by_value = args.iter().any(|x| {
+                    let mut constant = matches!(x, Expr::Func(..));
+                    walk(x, &mut |y| constant &= !matches!(y, Expr::Col(..) | Expr::Subquery(_) | Expr::Exists(_)));
+                    constant && date_kind(x, sources).is_none() && num_kind(x, sources).is_none()
+                });
+                let kinds = [date_kind(&args[0], sources), date_kind(&args[1], sources)];
+                if !moments::times_added(n, &mut args, &kinds, &mut |x| fit(x, &Kind::DateTime { fsp: 0 }))? {
                     return Ok(Expr::Func(n.clone(), vec![Expr::Lit(Lit::Null), Expr::Lit(Lit::Null)]));
                 }
-                let dated = matches!(kinds[1], Some(Kind::Date | Kind::DateTime { .. }));
-                if n != "timediff" && dated && !as_time_of_day(&args[1]) {
-                    args[1] = Expr::Lit(Lit::Null);
-                }
-                for (i, x) in args.iter_mut().enumerate() {
-                    if kinds[i] == Some(Kind::Date) && !(n == "timestamp" && i == 0) && !matches!(x, Expr::Lit(Lit::Null)) {
-                        *x = fit(x.clone(), &Kind::DateTime { fsp: 0 })?;
-                    }
-                    if i == 1 && n != "timediff" && dated && !matches!(x, Expr::Lit(Lit::Null)) {
-                        *x = Expr::Func("time".into(), vec![x.clone()]);
-                    }
+                if let (Some(Kind::Time { fsp } | Kind::DateTime { fsp }), true) = (whole, args.len() == 2) {
+                    args.push(Expr::Lit(if by_value { Lit::Null } else { Lit::Num(fsp.to_string()) }));
                 }
             }
             // (Of a DATETIME, not of a text, DAY_MINUTE has no day.)
@@ -9577,6 +9566,20 @@ mod tests {
         assert_eq!(q(&db, sql), vec![vec!["Ann", "p1", "Ann"], vec!["Ann", "p2", "Ann"], vec!["Bob", "NULL", "NULL"], vec!["Cy", "NULL", "NULL"], vec!["Di", "NULL", "NULL"]]);
         assert_eq!(q(&db, "SELECT u.name FROM users u LEFT JOIN (posts p JOIN users w ON w.id = p.user_id) ON p.user_id = u.id WHERE w.id IS NULL ORDER BY u.id"), vec![vec!["Cy"], vec!["Di"]]);
         assert_eq!(q(&db, "SELECT u.name, p.title FROM users u JOIN (posts p LEFT JOIN users w ON w.id = 99) ON p.user_id = u.id ORDER BY p.id"), vec![vec!["Ann", "p1"], vec!["Ann", "p2"], vec!["Bob", "p3"]]);
+    }
+
+    /// (Measured on MySQL 8.0.45; more of them in compat/fixed/times.sql.)
+    #[test]
+    fn times_added_to_dates() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE td (d DATE, dt DATETIME, t TIME)").unwrap();
+        run(&db, "INSERT INTO td VALUES ('2026-01-02','2026-01-02 03:00:00','10:00:00')").unwrap();
+        for (e, want) in [
+            ("TIMEDIFF(d, '01:00:00')", "838:59:59"), ("TIMEDIFF(d, '2026-01-01')", "24:00:00"), ("TIMEDIFF(dt, d)", "NULL"), ("TIMEDIFF('2026-01-03', d)", "24:00:00"), ("TIMEDIFF(d, d)", "00:00:00"),
+            ("ADDTIME(d, '01:00:00')", "2026-01-02 01:00:00"), ("ADDTIME(t, d)", "58:00:00"), ("ADDTIME(dt, d)", "NULL"), ("SUBTIME(t, d)", "-38:00:00"), ("ADDTIME(t, t)", "20:00:00"),
+        ] {
+            assert_eq!(q(&db, &format!("SELECT CONCAT({0}) FROM td", e))[0][0].trim_end_matches(".000000"), want, "{}", e);
+        }
     }
 
     /// (Measured on MySQL 8.0.45; more of them in compat/fixed/order.sql.)
