@@ -164,6 +164,8 @@ struct Fast {
     /// The last part is text whose key keeps trailing spaces: the row must
     /// be looked for among those that differ in them.
     spaces: bool,
+    /// That part is descending.
+    down: bool,
 }
 
 /// What a `Fast` key is for one row.
@@ -199,10 +201,10 @@ impl Fast {
         let mut best: Option<Fast> = None;
         for (index, parts, unique) in std::iter::once((None, &t.pk, true)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts, ix.unique))) {
             let mut got = Vec::new();
-            let mut spaces = false;
+            let (mut spaces, mut down) = (false, false);
             for p in parts {
                 let tk = join_text_key(&t.columns[p.col].kind);
-                if spaces || p.prefix.is_some() || tk == TextKey::Never || (!matches!(tk, TextKey::No | TextKey::Exact) && p.desc) {
+                if spaces || p.prefix.is_some() || tk == TextKey::Never {
                     break;
                 }
                 let Some((_, e)) = eqs.iter().find(|(c, _)| *c == p.col) else { break };
@@ -213,10 +215,11 @@ impl Fast {
                 }
                 got.push((p.col, (*e).clone(), cell_of(e, sources)));
                 spaces = tk == TextKey::Spaces;
+                down = p.desc;
             }
             let full = unique && !got.is_empty() && got.len() == parts.len();
             if !got.is_empty() && best.as_ref().is_none_or(|b| (full, got.len()) > (b.full, b.parts.len())) {
-                best = Some(Fast { index, parts: got, full, spaces });
+                best = Some(Fast { index, parts: got, full, spaces, down });
             }
         }
         best
@@ -258,9 +261,9 @@ impl Fast {
             let tk = join_text_key(kind);
             if !matches!(tk, TextKey::No | TextKey::Exact) {
                 let Some(f) = text_form(v, None) else { return Key::Unfit };
-                k.extend_from_slice(&f);
+                k.extend(turned(f, p.desc));
                 if tk == TextKey::Same {
-                    k.extend_from_slice(&[0, 1]);
+                    k.extend(turned(vec![0, 1], p.desc));
                 }
             } else {
                 let Some(v) = exact(v, kind) else { return Key::Unfit };
@@ -281,9 +284,9 @@ impl Fast {
             let end = prefix_end(&k);
             return (k, end);
         }
-        let mut end = k.clone();
-        end.push(0x21);
-        (k, end)
+        let (from, to) = space_range(self.down);
+        let end = to.map_or_else(|| prefix_end(&k), |t| [&k[..], &t].concat());
+        ([k, from.unwrap_or_default()].concat(), end)
     }
 
     /// Show `f` the rows of a key.

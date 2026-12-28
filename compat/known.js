@@ -97,6 +97,8 @@ module.exports = [
     // (MySQL gives nadb's answer without the index on (y, x).)
     confirm: (sql) => sql.replace(/^SELECT DISTINCT q0\.y, q0\.x FROM ns2 q0 /, 'SELECT DISTINCT q0.y, q0.x FROM ns2 q0 IGNORE INDEX (y) '),
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
+  { id: 'mysql-between-of-a-bin-key', part: 'ends', kind: 'wrong', sql: /\bb BETWEEN 'X' AND 'x'/, confirm: (q) => q.replace(/\bb BETWEEN/g, 'CONCAT(b) BETWEEN'),
+    reason: "b BETWEEN 'X' AND 'x' on an indexed _bin column: MySQL misses the rows with 'x', and finds them without the index" },
   { id: 'mysql-min-with-null-range', part: 'ends', kind: 'wrong', sql: /\bMIN\(v\)[^]*\bv IS NULL\b/, confirm: (q) => q.replace(/\bMIN\(v\)/g, 'MIN(v + 0)'),
     reason: 'MIN(v) by an index with WHERE v IS NULL OR ...: MySQL gives NULL for groups that have values, and the least value for MIN(v + 0)' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],

@@ -270,7 +270,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     // How many INSERTs of many rows may be in flight beside small statements
     // (BULK_BESIDE_SMALL), if one was held back by that, how long the loop was
     // idle meanwhile, and since when that is counted.
-    let (mut bulk_room, mut held_back, mut idled, mut room_at) = (BULK_BESIDE_SMALL, false, Duration::ZERO, Instant::now());
+    // (With a flush for each: more go into one.)
+    let least_room = if opts.durability == Durability::Instant { 2 * BULK_BESIDE_SMALL } else { BULK_BESIDE_SMALL };
+    let (mut bulk_room, mut held_back, mut idled, mut room_at) = (least_room, false, Duration::ZERO, Instant::now());
     let mut tx_dropped: HashMap<u64, String> = HashMap::new();
     // Auto-increment values handed out inside open transactions, per
     // counter key, so two transactions never take the same id.
@@ -587,7 +589,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                if !is_bulk(&stmt) {
+                                if is_small(&stmt) {
                                     small_at = Some(Instant::now());
                                 }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
@@ -881,7 +883,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             while small_ones && released.is_empty() && sql_queue.len() < 1024 {
                 match ev_rx.try_recv() {
                     Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
-                        if !is_bulk(&stmt) {
+                        if is_small(&stmt) {
                             small_at = Some(Instant::now());
                         }
                         sql_queue.push_back((db, text, stmt, prep, reply, tx))
@@ -1097,7 +1099,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // them is slow (a disk that is flushed for each: P279), and
                 // more fit on the way. (Not for every pause: P287.)
                 if room_at.elapsed() > ROOM_FOR {
-                    bulk_room = if idled > room_at.elapsed() / 2 { (bulk_room * 2).min(IN_FLIGHT / 4) } else { (bulk_room - bulk_room.div_ceil(8)).max(BULK_BESIDE_SMALL) };
+                    bulk_room = if idled > room_at.elapsed() / 2 { (bulk_room * 2).min(IN_FLIGHT / 4) } else { (bulk_room - bulk_room.div_ceil(8)).max(least_room) };
                     (idled, room_at) = (Duration::ZERO, Instant::now());
                 }
                 held_back = small_ones && sql_inflight.len() >= bulk_room && at.is_some_and(|i| is_bulk(&sql_queue[i].2));
@@ -3113,6 +3115,18 @@ const ROOM_FOR: Duration = Duration::from_millis(20);
 /// An INSERT of many rows: it takes the time of dozens of small statements.
 fn is_bulk(st: &Stmt) -> bool {
     matches!(st, Stmt::Insert(i) if i.rows.len() >= 20) || matches!(st, Stmt::Load(_))
+}
+
+/// One that somebody waits for beside INSERTs of many rows. (Not nadb's own:
+/// each connection reads its account again every second, and with 64 of them
+/// the INSERTs were held back with nothing beside them. P293.)
+fn is_small(st: &Stmt) -> bool {
+    let own = match st {
+        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref() == Some("nadb_system")),
+        Stmt::EndTemporary { .. } => true,
+        _ => false,
+    };
+    !own && !is_bulk(st)
 }
 
 fn is_read(st: &Stmt) -> bool {

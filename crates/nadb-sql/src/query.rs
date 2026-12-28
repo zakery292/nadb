@@ -2280,6 +2280,30 @@ fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The bytes of a key part in the order of the key: a descending one has
+/// the complement of each.
+fn turned(mut k: Vec<u8>, desc: bool) -> Vec<u8> {
+    if desc {
+        k.iter_mut().for_each(|b| *b = !*b);
+    }
+    k
+}
+
+/// A range of text forms (from `lo` on, below `hi`; None: open, without
+/// NULLs) as the bytes of a key part. `hi` is never the start of a key.
+fn text_range(lo: Option<Vec<u8>>, hi: Option<Vec<u8>>, desc: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let lo = lo.unwrap_or(vec![1]);
+    if !desc {
+        return (Some(lo), hi);
+    }
+    (Some(hi.map_or(vec![0xFE], |h| prefix_end(&turned(h, true)))), Some(prefix_end(&turned(lo, true))))
+}
+
+/// What follows a text whose key may go on with spaces: a byte below '!'.
+fn space_range(desc: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    if desc { (Some(vec![0xDF]), None) } else { (Some(Vec::new()), Some(vec![0x21])) }
+}
+
 /// The value converted to the column's type, if that loses nothing (else
 /// the column cannot be narrowed by it: compare semantics would differ).
 fn exact(v: &Value, kind: &Kind) -> Option<Value> {
@@ -2392,6 +2416,17 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 let (Some(l), Some(h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
             }
+            // s LIKE 'dev%': every match begins with 'dev' in the form the key
+            // holds, and so does every key of a range from 'dev' to 'dev'.
+            Expr::Like { e, pat, not: false } => {
+                let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { mode: TextMode::Folded { .. }, members: None, .. })) else { continue };
+                let Some(Value::Text(p)) = Some(pat).filter(|p| known(p)).and_then(|p| val(p, ctx)) else { continue };
+                let start: String = fold(&p).chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
+                if !start.trim_end_matches(' ').is_empty() {
+                    let v = Value::Text(start.into());
+                    by_col.entry(col).or_default().push(Cond::Range { lo: Some((v.clone(), true)), hi: Some((v, true)) });
+                }
+            }
             _ => {}
         }
     }
@@ -2433,16 +2468,21 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
                     key_encode(&mut pre, &v, kind, None, p.desc);
                 }
                 tk => {
-                    let Some(f) = text_form(v, None).filter(|_| !p.desc) else { break };
-                    pre.extend_from_slice(&f);
+                    let Some(f) = text_form(v, None) else { break };
+                    pre.extend(turned(f, p.desc));
                     // Values that differ in trailing spaces only are other keys.
                     let (mut s, mut e) = (pre.clone(), pre.clone());
-                    s.extend_from_slice(&[0, 2]);
-                    e.push(0x21);
+                    if p.desc {
+                        s.push(0xDF);
+                        e.extend_from_slice(&[0xFF, 0xFE]);
+                    } else {
+                        s.extend_from_slice(&[0, 2]);
+                        e.push(0x21);
+                    }
                     if tk == TextKey::Spaces && !has_members(kind) && !rd.scan(&s, &e, 1).is_empty() {
                         continue 'keys;
                     }
-                    pre.extend_from_slice(&[0, 1]);
+                    pre.extend(turned(vec![0, 1], p.desc));
                 }
             }
             fixed.push(p.col);
@@ -2531,7 +2571,7 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 best = Some((usize::MAX, false, true, plan));
                 break 'keys;
             }
-            if tk == TextKey::Never || (!matches!(tk, TextKey::No | TextKey::Exact) && p.desc) {
+            if tk == TextKey::Never {
                 break;
             }
             if tk == TextKey::Exact && (eq.is_none() || p.prefix.is_some()) {
@@ -2555,17 +2595,18 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                     let whole = (tk == TextKey::Same || has_members(kind)) && p.prefix.is_none();
                     prefixes = prefixes.iter().flat_map(|pre| forms.iter().map(move |f| {
                         let mut k = pre.clone();
-                        k.extend_from_slice(f);
+                        let mut f = f.clone();
                         if whole {
-                            k.extend_from_slice(&[0, 1]);
+                            f.extend_from_slice(&[0, 1]);
                         }
+                        k.extend(turned(f, p.desc));
                         k
                     })).collect();
                     eqs += 1;
                     if whole {
                         continue;
                     }
-                    range = Some((Some(Vec::new()), Some(vec![0x21])));
+                    range = Some(space_range(p.desc));
                     spaces = true;
                     break;
                 }
@@ -2596,7 +2637,7 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                     }
                 }
                 if ok && p.prefix.is_none() && (lo.is_some() || hi.is_some()) {
-                    range = Some((Some(lo.unwrap_or(vec![1])), hi));
+                    range = Some(text_range(lo, hi, p.desc));
                 }
                 break;
             }
@@ -8222,6 +8263,48 @@ mod tests {
             let sql = format!("SELECT id, v, n FROM x WHERE {} ORDER BY id", c);
             assert_eq!(q(&db, &sql), q(&db, &sql.replace(" ORDER", " AND RAND() < 2 ORDER").replace("WHERE ", "WHERE id + 0 >= 0 AND ").replace("v ", "v + 0 ").replace("n ", "n + 0 ").replace("SELECT id, v + 0", "SELECT id, v")), "{}", c);
             assert!(reads(&db, &sql) < 60, "{}: {}", c, reads(&db, &sql));
+        }
+    }
+
+    #[test]
+    fn texts_and_dates_in_a_descending_key() {
+        let db = Mem::default();
+        let cols = "id INT PRIMARY KEY, g INT, d DATE, m DATETIME(3), s VARCHAR(12), n VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, e ENUM('x','b','a')";
+        run(&db, &format!("CREATE TABLE a ({}, KEY d(d DESC), KEY gm(g, m DESC), KEY s(s DESC, id), KEY n(n DESC), KEY e(e DESC, id DESC), KEY gs(g, s(3) DESC))", cols)).unwrap();
+        run(&db, &format!("CREATE TABLE b ({})", cols)).unwrap();
+        let rows = (0..600).map(|i| {
+            let t = ["dev", "DEV", "dev ", "dev1", "de", "", "zz", "d\u{e9}v", "a b", "a"][i * 7 % 10];
+            let null = |c: bool, v: String| if c { "NULL".into() } else { v };
+            format!("({},{},{},{},{},{},{})", i, i % 5, null(i % 31 == 0, format!("'2026-0{}-{:02}'", 1 + i % 9, 1 + i % 28)), null(i % 29 == 0, format!("'2026-01-{:02} 10:00:{:02}.5'", 1 + i % 28, i % 60)), null(i % 37 == 0, format!("'{}'", t)), format!("'{}'", t), null(i % 23 == 0, format!("{}", 1 + i % 3)))
+        }).collect::<Vec<_>>().join(",");
+        for t in ["a", "b"] {
+            run(&db, &format!("INSERT INTO {} VALUES {}", t, rows)).unwrap();
+        }
+        for (c, most) in [
+            ("d = '2026-03-03'", 60), ("d > '2026-09-20'", 200), ("d >= '2026-09-20'", 200), ("d < '2026-01-05'", 200), ("d <= '2026-01-01'", 200),
+            ("d BETWEEN '2026-02-01' AND '2026-02-04'", 200), ("d IN ('2026-03-03','2026-04-04')", 100), ("d > '2027-01-01'", 5),
+            ("g = 2 AND m >= '2026-01-27'", 60), ("g = 2 AND m < '2026-01-03 00:00:00'", 60), ("g = 2 AND m = '2026-01-08 10:00:07.500'", 20), ("g IN (1,3) AND m > '2026-01-26'", 80),
+            ("s = 'dev'", 1500), ("s = 'zz'", 200), ("s > 'dev1'", 300), ("s >= 'dev1'", 400), ("s < 'a b'", 500), ("s <= ''", 1300), ("s LIKE 'z%'", 200), ("s LIKE 'DE_1'", 900), ("s LIKE 'z'", 200), ("n LIKE 'z%'", 200), ("s LIKE 'a \\_%'", 400), ("s LIKE '%z'", 600), ("s LIKE '_z%'", 600), ("s LIKE 'dé%'", 900), ("s LIKE 'a %'", 400), ("n LIKE 'dev %'", 900), ("s NOT LIKE 'd%'", 600), ("s LIKE NULL", 600), ("s = 'zz' AND id < 100", 60),
+            ("n = 'dev'", 1500), ("n = 'zz'", 200), ("n > 'dev1'", 300), ("n < 'a '", 500), ("n = 'dev '", 1500), ("n = ''", 200),
+            ("e = 'b'", 500), ("e = 'b' AND id > 550", 60), ("g = 1 AND s = 'zz'", 100), ("g = 1 AND s = 'dev1'", 400),
+        ] {
+            let sql = format!("SELECT id FROM a WHERE {} ORDER BY id", c);
+            assert_eq!(q(&db, &sql), q(&db, &sql.replace("FROM a", "FROM b")), "{}", c);
+            assert!(reads(&db, &sql) <= most, "{}: {}", c, reads(&db, &sql));
+        }
+        for (sql, most) in [
+            ("SELECT m FROM a WHERE g = 2 ORDER BY m DESC LIMIT 3", 20),
+            ("SELECT m FROM a WHERE g = 2 ORDER BY m LIMIT 9", 40),
+            ("SELECT id FROM a WHERE s = 'zz' ORDER BY id LIMIT 3", 20),
+            ("SELECT id FROM a WHERE e = 'x' ORDER BY id DESC LIMIT 3", 20),
+            ("SELECT x.id, y.id FROM b x JOIN a y ON y.d = x.d WHERE x.id < 9 ORDER BY 1, 2", 900),
+            ("SELECT x.id, y.id FROM b x JOIN a y ON y.g = x.g AND y.m = x.m WHERE x.id < 9 ORDER BY 1, 2", 700),
+            ("SELECT x.id, y.id FROM b x JOIN a y ON y.s = x.s AND y.id = x.id WHERE x.id < 90 ORDER BY 1, 2", 900),
+            ("SELECT x.id, y.id FROM b x JOIN a y ON y.n = x.n WHERE x.id < 9 ORDER BY 1, 2", 2500),
+            ("SELECT g, MAX(m), MIN(m) FROM a WHERE m < '2026-01-20' GROUP BY g ORDER BY g", 100),
+        ] {
+            assert_eq!(q(&db, sql), q(&db, &sql.replace("FROM a", "FROM b").replace("JOIN a", "JOIN b")), "{}", sql);
+            assert!(reads(&db, sql) <= most, "{}: {}", sql, reads(&db, sql));
         }
     }
 

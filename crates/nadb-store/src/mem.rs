@@ -69,6 +69,7 @@ impl Mem {
         let last_node = n + 1 >= nodes.len();
         let node = Arc::make_mut(&mut nodes[n]);
         let last = last_node && c + 1 == node.len();
+        let room_after = node.get(c + 1).is_some_and(|x| x.len() < CHUNK);
         let chunk = Arc::make_mut(&mut node[c]);
         // (After its last record: no search.)
         let found = if before(chunk.last().unwrap()) == Ordering::Less { Err(chunk.len()) } else { chunk.binary_search_by(before) };
@@ -83,6 +84,13 @@ impl Mem {
             // Keys arriving in order fill their chunks instead of halving
             // them (a new chunk after a full one; also between two, as the
             // rows of one table among others do), and nodes likewise.
+            // The chunk after it is taken first while it has room: keys that
+            // come in falling order would each have a chunk of their own.
+            Err(i) if i == CHUNK && room_after => {
+                Arc::make_mut(&mut node[c + 1]).insert(0, rec);
+                self.finger = Some((n, c + 1));
+                return;
+            }
             Err(i) if i == CHUNK => {
                 let new = Arc::new(vec![rec]);
                 if node.len() == NODE && last {
@@ -280,49 +288,20 @@ mod tests {
             }
         }
     }
-}
 
-#[cfg(test)]
-mod bench_apply {
-    use super::*;
-    use std::time::Instant;
-
-    /// (Measuring only: cargo test --release -p nadb-store bench_streams -- --ignored --nocapture)
+    /// Keys in falling order after a full chunk fill chunks, too.
     #[test]
-    #[ignore]
-    fn bench_streams() {
-        let t = Instant::now();
-        let mut keep = Vec::with_capacity(1000);
-        for i in 0..1_600_000u64 {
-            let mut key = vec![0, 0, 1, 3, 0, 0];
-            key.extend_from_slice(&i.to_be_bytes());
-            keep.push(Arc::new(Rec { key, ver: i, val: Some(vec![7u8; 24]) }));
-            if keep.len() == 1000 { keep.clear(); }
-        }
-        eprintln!("BENCH allocations alone: {:.0} ns a row", t.elapsed().as_nanos() as f64 / 1_600_000.0);
-        for (streams, label) in [(1usize, "1 table"), (16, "16 tables"), (64, "64 tables")] {
+    fn falling_keys_share_their_chunks() {
+        for gap in [0u64, 100_000] {
             let mut m = Mem::default();
-            let per = 1_600_000 / streams;
-            let t = Instant::now();
-            let mut ver = 0u64;
-            let mut next = vec![0u64; streams];
-            // Batches of 1000 rows, round robin over the tables.
-            while next.iter().any(|&n| (n as usize) < per) {
-                for s in 0..streams {
-                    if next[s] as usize >= per {
-                        continue;
-                    }
-                    ver += 1;
-                    for _ in 0..1000.min(per - next[s] as usize) {
-                        let mut key = vec![0, 0, 1, s as u8, 0, 0];
-                        key.extend_from_slice(&next[s].to_be_bytes());
-                        m.insert(Rec { key, ver, val: Some(vec![7u8; 24]) });
-                        next[s] += 1;
-                    }
-                }
+            let up = (0..CHUNK as u64 * 3).chain((0..20_000).rev().map(|i| gap + 1_000_000 + i));
+            for k in up {
+                m.insert(Rec { key: k.to_be_bytes().to_vec(), ver: 1, val: None });
             }
             let chunks: usize = m.nodes.iter().map(|n| n.len()).sum();
-            eprintln!("BENCH {label}: {:.0} ns a row, {} nodes, {} chunks ({:.0} rows a chunk)", t.elapsed().as_nanos() as f64 / 1_600_000.0, m.nodes.len(), chunks, 1_600_000.0 / chunks as f64);
+            assert!(chunks <= 3 * 20_000 / CHUNK + 10, "{} chunks", chunks);
+            let keys: Vec<_> = m.iter().map(|r| r.key.clone()).collect();
+            assert!(keys.windows(2).all(|w| w[0] < w[1]) && keys.len() == 20_000 + CHUNK * 3);
         }
     }
 }
