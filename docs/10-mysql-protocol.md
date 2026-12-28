@@ -258,6 +258,17 @@ rows. While it runs:
   table before you send it again.
 - A row that does not fit (1062, 1265, ...) ends it with that error, and the
   table is as it was.
+
+Measured by the independent benchmark (one machine, MySQL 8.4 beside it): an
+ALTER that rewrites 1 million rows took 3.3 s (MySQL 4.5 s), 5 million 21.5 s
+(MySQL 15.6 s). Writes to that table wait for all of it; other tables go on.
+Plan a big one like a short outage of that table.
+
+A table without a primary key keeps a 30-byte row id in the key and in the
+row, so its rows are larger: a count that reads them all took 3.9 ms where
+the same table with an `INT` key took 2.1 ms (100,000 rows of two numbers).
+Give a big table a primary key.
+
 `SHOW CREATE TABLE` is written in MySQL's words (`describe.rs`), or as it was made where those would not make the same table again. Unnamed keys are now named
 as MySQL names them (the first column, then `_2`, `_3`).
 

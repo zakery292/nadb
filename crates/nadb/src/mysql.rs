@@ -2898,8 +2898,14 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
+                let verb = crate::check::shape(&crate::check::words(sql.as_bytes())).verb;
+                if w == "DROP" && matches!(verb.as_str(), "DROP TRIGGER" | "DROP PROCEDURE" | "DROP FUNCTION" | "DROP EVENT") && contains_ci(sql, "IF EXISTS") {
+                    // There are none (mysqldump writes it before each CREATE).
+                    self.ok(0, 0, more, "");
+                    return true;
+                }
                 if KNOWN.contains(&w) {
-                    self.err(1235, "42000", &format!("nadb does not run {} {} statements yet", w, if w == "CREATE" || w == "DROP" || w == "ALTER" { second.as_str() } else { "" }).replace("  ", " "));
+                    self.err(1235, "42000", &format!("nadb does not run {} statements yet", if verb.is_empty() { w } else { &verb }));
                 } else {
                     self.err(1064, "42000", &format!("You have an error in your SQL syntax near '{}'", sql.chars().take(60).collect::<String>()));
                 }

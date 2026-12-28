@@ -1,0 +1,1131 @@
+//! `nadb check`: can this database move? (M6.1)
+//!
+//! Reads SQL files (a mysqldump, migrations) and, if given, a query log;
+//! starts a nadb of its own in a temporary folder, on this machine only;
+//! runs every statement there over the MySQL protocol; and says of each what
+//! became of it. Nothing leaves the machine, and the folder is removed.
+//!
+//! What it says is one of: it runs; it runs, but not all of it does what it
+//! does in MySQL; it must change (with the reason, and what to do instead);
+//! it needs something that must change; or it is not known. "Not known" is
+//! never counted as good, and there is no percentage: one trigger that keeps
+//! the stock right outweighs ten thousand INSERTs.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nadb_sql::lexer::{tokenize, Tok, Token};
+
+/// One statement of a file.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    line: usize,
+    text: Vec<u8>,
+    /// It has a `?` where a value goes.
+    marks: bool,
+}
+
+/// Splits a file into statements as the mysql client does: by `;` or what
+/// DELIMITER says, not within texts, names and comments.
+struct Splitter<R: BufRead> {
+    from: R,
+    line: usize,
+    delimiter: Vec<u8>,
+    /// What is left of the line read last.
+    rest: Vec<u8>,
+}
+
+impl<R: BufRead> Splitter<R> {
+    fn new(from: R) -> Self {
+        Splitter { from, line: 0, delimiter: b";".to_vec(), rest: Vec::new() }
+    }
+
+    fn next(&mut self) -> std::io::Result<Option<Piece>> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum In {
+            Sql,
+            Text(u8),
+            Comment,
+        }
+        let mut out = Piece { line: 0, text: Vec::new(), marks: false };
+        let mut at = In::Sql;
+        loop {
+            if self.rest.is_empty() {
+                if self.from.read_until(b'\n', &mut self.rest)? == 0 {
+                    let end = out.text.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |i| i + 1);
+                    out.text.truncate(end);
+                    return Ok((end > 0).then_some(out));
+                }
+                self.line += 1;
+            }
+            let l = std::mem::take(&mut self.rest);
+            let mut i = 0;
+            if out.text.is_empty() && at == In::Sql {
+                let t = l.trim_ascii();
+                if t.len() > 9 && t[..9].eq_ignore_ascii_case(b"DELIMITER") && t[9].is_ascii_whitespace() {
+                    self.delimiter = t[9..].trim_ascii().to_vec();
+                    continue;
+                }
+            }
+            while i < l.len() {
+                let c = l[i];
+                let two = l.get(i..i + 2).unwrap_or(&[]);
+                match at {
+                    In::Text(q) => {
+                        out.text.push(c);
+                        if c == b'\\' && q != b'`' && i + 1 < l.len() {
+                            i += 1;
+                            out.text.push(l[i]);
+                        } else if c == q {
+                            at = In::Sql; // (A doubled quote opens it again.)
+                        }
+                    }
+                    In::Comment => {
+                        if two == b"*/" {
+                            at = In::Sql;
+                            i += 1;
+                        }
+                    }
+                    In::Sql => {
+                        if l[i..].starts_with(&self.delimiter) {
+                            let end = i + self.delimiter.len();
+                            if out.text.iter().any(|c| !c.is_ascii_whitespace()) {
+                                self.rest = l[end..].to_vec();
+                                return Ok(Some(out));
+                            }
+                            out.text.clear();
+                            i = end;
+                            continue;
+                        }
+                        if c == b'#' || two == b"--" && l.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) {
+                            if !out.text.is_empty() {
+                                out.text.push(b'\n');
+                            }
+                            break;
+                        }
+                        if two == b"/*" && !matches!(l.get(i + 2), Some(b'!' | b'+')) {
+                            at = In::Comment;
+                            i += 2;
+                            if !out.text.is_empty() {
+                                out.text.push(b' ');
+                            }
+                            continue;
+                        }
+                        if out.text.is_empty() {
+                            if c.is_ascii_whitespace() {
+                                i += 1;
+                                continue;
+                            }
+                            out.line = self.line;
+                        }
+                        if matches!(c, b'\'' | b'"' | b'`') {
+                            at = In::Text(c);
+                        }
+                        out.marks |= c == b'?';
+                        out.text.push(c);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+/// A statement of a query log: whose, and its text.
+#[derive(Debug, PartialEq)]
+enum Logged {
+    Query(u64, Piece),
+    Uses(u64, String),
+}
+
+/// The head of an entry of MySQL's general log: time, connection, command.
+fn general_head(l: &str) -> Option<(u64, &str, &str)> {
+    let mut parts = l.splitn(3, '\t');
+    let (time, mid, rest) = (parts.next()?, parts.next()?, parts.next().unwrap_or(""));
+    if !(time.is_empty() || time.len() >= 19 && time.as_bytes()[..4].iter().all(u8::is_ascii_digit) && time.contains(':')) {
+        return None;
+    }
+    let (id, command) = mid.trim().split_once(' ')?;
+    const COMMANDS: [&str; 13] = ["Query", "Execute", "Connect", "Quit", "Prepare", "Init DB", "Close stmt", "Reset stmt", "Field List", "Statistics", "Ping", "Change user", "Reset Connection"];
+    COMMANDS.contains(&command).then_some((id.parse().ok()?, command, rest))
+}
+
+/// The queries of a file: MySQL's general log or slow log, or plain SQL.
+fn read_log(from: impl BufRead) -> std::io::Result<Vec<Logged>> {
+    let mut from = from;
+    let mut all = Vec::new();
+    from.read_to_end(&mut all)?;
+    let text = String::from_utf8_lossy(&all);
+    if !text.lines().take(50).any(|l| general_head(l).is_some()) {
+        // (The slow log is SQL with comments, and a few lines of its own.)
+        const OWN: [&str; 3] = ["Tcp port:", "Time                 Id Command", "Time                 Id Command    Argument"];
+        let sql: String = text.split_inclusive('\n').map(|l| if OWN.iter().any(|o| l.starts_with(o)) || l.contains(", Version: ") && l.trim_end().ends_with("started with:") { "\n" } else { l }).collect();
+        let mut s = Splitter::new(sql.as_bytes());
+        let mut out = Vec::new();
+        while let Some(p) = s.next()? {
+            let own = p.text.len() > 14 && p.text[..14].eq_ignore_ascii_case(b"SET timestamp=");
+            if !own {
+                out.push(Logged::Query(0, p));
+            }
+        }
+        return Ok(out);
+    }
+    let mut out: Vec<Logged> = Vec::new();
+    let mut open = false; // the last entry goes on over the next lines
+    for (n, l) in text.lines().enumerate() {
+        match general_head(l) {
+            Some((id, "Query" | "Execute", sql)) => {
+                out.push(Logged::Query(id, Piece { line: n + 1, text: sql.as_bytes().to_vec(), marks: false }));
+                open = true;
+            }
+            Some((id, what @ ("Init DB" | "Connect"), rest)) => {
+                open = false;
+                let db = if what == "Connect" { rest.split_once(" on ").map_or("", |(_, r)| r.split_once(" using ").map_or("", |(d, _)| d)) } else { rest };
+                if !db.trim().is_empty() {
+                    out.push(Logged::Uses(id, db.trim().to_string()));
+                }
+            }
+            Some(_) => open = false,
+            None => {
+                if let (true, Some(Logged::Query(_, p))) = (open, out.last_mut()) {
+                    p.text.push(b'\n');
+                    p.text.extend_from_slice(l.as_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What nadb answered.
+#[derive(Clone, Debug)]
+enum Answer {
+    Fine,
+    Error(u16, String),
+    /// No answer: too long, or the connection went.
+    Lost(String),
+}
+
+/// Just enough of the MySQL protocol to run statements on our own node.
+struct Client {
+    io: TcpStream,
+}
+
+/// The person pressed Ctrl-C: stop, and clean up.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+impl Client {
+    fn connect(port: u16) -> std::io::Result<Client> {
+        let io = TcpStream::connect(("127.0.0.1", port))?;
+        io.set_nodelay(true)?;
+        io.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let mut c = Client { io };
+        c.read(Duration::from_secs(10))?; // its greeting
+        // Protocol 4.1, plain passwords' sequel, long passwords, transactions.
+        let flags: u32 = 0x1 | 0x200 | 0x2000 | 0x8000;
+        let mut p = flags.to_le_bytes().to_vec();
+        p.extend_from_slice(&(64u32 << 20).to_le_bytes());
+        p.push(255);
+        p.extend_from_slice(&[0; 23]);
+        p.extend_from_slice(b"root\0\0");
+        c.write(1, &p)?;
+        match c.read(Duration::from_secs(10))?.first() {
+            Some(0) => Ok(c),
+            _ => Err(std::io::Error::other("the node did not let us in")),
+        }
+    }
+
+    fn write(&mut self, mut seq: u8, p: &[u8]) -> std::io::Result<()> {
+        let mut parts = p.chunks(0xFF_FFFF).collect::<Vec<_>>();
+        if p.len() % 0xFF_FFFF == 0 {
+            parts.push(&[]);
+        }
+        for part in parts {
+            let n = part.len() as u32;
+            self.io.write_all(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, seq])?;
+            self.io.write_all(part)?;
+            seq = seq.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, b: &mut [u8], until: Instant) -> std::io::Result<()> {
+        let mut n = 0;
+        while n < b.len() {
+            if STOP.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("stopped"));
+            }
+            match self.io.read(&mut b[n..]) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(k) => n += k,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {
+                    if Instant::now() > until {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, wait: Duration) -> std::io::Result<Vec<u8>> {
+        let until = Instant::now() + wait;
+        let mut out = Vec::new();
+        loop {
+            let mut head = [0; 4];
+            self.fill(&mut head, until)?;
+            let n = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+            let from = out.len();
+            out.resize(from + n, 0);
+            self.fill(&mut out[from..], until)?;
+            if n < 0xFF_FFFF {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn ask(&mut self, command: u8, sql: &[u8], wait: Duration) -> std::io::Result<Answer> {
+        let mut p = vec![command];
+        p.extend_from_slice(sql);
+        self.write(0, &p)?;
+        let first = self.read(wait)?;
+        let error = |p: &[u8]| Answer::Error(u16::from_le_bytes([p[1], p[2]]), String::from_utf8_lossy(p.get(9..).unwrap_or(&[])).into_owned());
+        let is_eof = |p: &[u8]| p.first() == Some(&0xFE) && p.len() < 9;
+        match first.first() {
+            Some(0xFF) => Ok(error(&first)),
+            Some(0) if command == 0x16 => {
+                // Prepared: its parameters and columns are told next.
+                let id = &first[1..5];
+                for n in [u16::from_le_bytes([first[7], first[8]]), u16::from_le_bytes([first[5], first[6]])] {
+                    if n > 0 {
+                        while !is_eof(&self.read(wait)?) {}
+                    }
+                }
+                self.write(0, &[&[0x19], id].concat())?;
+                Ok(Answer::Fine)
+            }
+            Some(0) => Ok(Answer::Fine),
+            _ => {
+                while !is_eof(&self.read(wait)?) {} // the columns
+                loop {
+                    let row = self.read(wait)?;
+                    if row.first() == Some(&0xFF) {
+                        return Ok(error(&row));
+                    }
+                    if is_eof(&row) {
+                        return Ok(Answer::Fine);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A nadb of our own, for as long as this lives.
+struct Scratch {
+    child: std::process::Child,
+    dir: PathBuf,
+    port: u16,
+}
+
+impl Scratch {
+    fn start() -> Result<Scratch, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("nadb-check-{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        let free: Vec<TcpListener> = (0..3).filter_map(|_| TcpListener::bind("127.0.0.1:0").ok()).collect();
+        let ports: Vec<u16> = free.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.port()).collect();
+        drop(free);
+        let [peer, client, port] = ports[..] else { return Err("no free port on 127.0.0.1".into()) };
+        let log = std::fs::File::create(dir.join("log")).map_err(|e| e.to_string())?;
+        let child = std::env::current_exe()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", peer, client), "--mysql", &format!("127.0.0.1:{}", port), "--dir"])
+                    .arg(dir.join("data"))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .spawn()
+            })
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dir);
+                format!("cannot start a nadb to check with: {}", e)
+            })?;
+        let mut s = Scratch { child, dir, port };
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(Ok(Answer::Fine)) = Client::connect(port).map(|mut c| c.ask(3, b"CREATE TABLE IF NOT EXISTS nadb_check.ready (id INT PRIMARY KEY)", Duration::from_secs(5))) {
+                return Ok(s);
+            }
+            if Instant::now() > until || STOP.load(Ordering::Relaxed) || !matches!(s.child.try_wait(), Ok(None)) {
+                let log = std::fs::read_to_string(s.dir.join("log")).unwrap_or_default();
+                return Err(format!("the nadb to check with did not start: {}", log.lines().last().unwrap_or("no word from it")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Verdict {
+    MustChange,
+    /// It needs a table, view or routine that must change.
+    Follows,
+    /// It runs, and part of it has no effect.
+    Differs,
+    Unknown,
+    Runs,
+}
+
+impl Verdict {
+    fn word(self) -> &'static str {
+        match self {
+            Verdict::MustChange => "must_change",
+            Verdict::Follows => "needs_a_change",
+            Verdict::Differs => "differs",
+            Verdict::Unknown => "unknown",
+            Verdict::Runs => "runs",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Finding {
+    file: usize,
+    line: usize,
+    verdict: Verdict,
+    what: String,
+    why: String,
+    instead: String,
+    /// So often (a query log).
+    times: usize,
+}
+
+/// What a statement is, from its first words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Shape {
+    /// CREATE TRIGGER, INSERT, SELECT, ...
+    pub verb: String,
+    /// The object it makes or changes, lower case and without its database.
+    name: String,
+    /// The table of a trigger, and when it acts.
+    on: String,
+}
+
+pub(crate) fn words(sql: &[u8]) -> Vec<Token> {
+    // (Of a long INSERT the start is enough.)
+    let head = &sql[..sql.len().min(64 << 10)];
+    tokenize(&String::from_utf8_lossy(head)).or_else(|_| tokenize(&String::from_utf8_lossy(&sql[..sql.len().min(200)]))).unwrap_or_default()
+}
+
+fn word(t: Option<&Token>) -> String {
+    match t.map(|t| &t.tok) {
+        Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+
+/// A name at `i`, without its database; and where it ends.
+fn name_at(toks: &[Token], mut i: usize) -> (String, usize) {
+    let mut last = String::new();
+    while let Some(Tok::Word(w) | Tok::Quoted(w)) = toks.get(i).map(|t| &t.tok) {
+        last = w.to_lowercase();
+        i += 1;
+        if !matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Sym("."))) {
+            break;
+        }
+        i += 1;
+    }
+    (last, i)
+}
+
+pub(crate) fn shape(toks: &[Token]) -> Shape {
+    let first = word(toks.first());
+    let mut s = Shape { verb: first.clone(), ..Default::default() };
+    if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") {
+        const KINDS: [&str; 16] = ["TABLE", "VIEW", "TRIGGER", "PROCEDURE", "FUNCTION", "EVENT", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE", "SERVER", "TABLESPACE", "LOGFILE", "UNDO", "INSTANCE"];
+        // (DEFINER=`a`@`b` SQL SECURITY ..., OR REPLACE, UNIQUE, TEMPORARY.)
+        let Some(k) = (1..toks.len().min(24)).find(|&i| KINDS.contains(&word(toks.get(i)).as_str())) else { return s };
+        let kind = word(toks.get(k));
+        s.verb = format!("{} {}{}", first, if toks[1..k].iter().any(|t| word(Some(t)) == "TEMPORARY") { "TEMPORARY " } else { "" }, kind);
+        let mut i = k + 1;
+        while matches!(word(toks.get(i)).as_str(), "IF" | "NOT" | "EXISTS") {
+            i += 1;
+        }
+        let (name, end) = name_at(toks, i);
+        s.name = name;
+        let on = (end..toks.len().min(end + 6)).find(|&i| word(toks.get(i)) == "ON");
+        if let (true, Some(on)) = (matches!(kind.as_str(), "TRIGGER" | "INDEX"), on) {
+            let (table, _) = name_at(toks, on + 1);
+            let when: Vec<String> = toks[end..on].iter().map(|t| word(Some(t))).collect();
+            s.on = if kind == "TRIGGER" { format!("{} on {}", when.join(" "), table) } else { table };
+        }
+    } else if matches!(first.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "LOAD" | "CALL") {
+        let i = (1..toks.len().min(12)).find(|&i| !matches!(word(toks.get(i)).as_str(), "INTO" | "IGNORE" | "LOW_PRIORITY" | "HIGH_PRIORITY" | "DELAYED" | "QUICK" | "FROM" | "DATA" | "LOCAL" | "INFILE" | "TABLE")).unwrap_or(1);
+        s.name = name_at(toks, i).0;
+    }
+    s
+}
+
+impl Shape {
+    fn told(&self, sql: &[u8]) -> String {
+        let made = matches!(self.verb.split(' ').next(), Some("CREATE" | "ALTER" | "DROP"));
+        match (made && !self.name.is_empty(), self.on.is_empty()) {
+            (true, true) => format!("{} {}", self.verb, self.name),
+            (true, false) => format!("{} {} ({})", self.verb, self.name, self.on),
+            _ => {
+                let t = String::from_utf8_lossy(&sql[..sql.len().min(400)]).split_whitespace().collect::<Vec<_>>().join(" ");
+                if t.chars().count() > 110 { t.chars().take(107).chain("...".chars()).collect() } else { t }
+            }
+        }
+    }
+}
+
+/// What to do in place of what nadb does not run.
+fn instead(s: &Shape, toks: &[Token], why: &str) -> &'static str {
+    let has = |w: &str| toks.iter().any(|t| word(Some(t)) == w);
+    let why = why.to_ascii_lowercase();
+    match s.verb.as_str() {
+        "CREATE TRIGGER" => "nadb runs no triggers, so what this one does would not happen. Do it in the application, in the same transaction as the write; for a value worked out from the row use a generated column or a DEFAULT, to refuse a row a CHECK.",
+        "CREATE PROCEDURE" | "CREATE FUNCTION" | "CALL" => "nadb runs no stored routines. Send the statements from the application, in one transaction.",
+        "CREATE EVENT" => "nadb has no event scheduler. Run it from cron or the application's own scheduler, from one place at a time.",
+        "CREATE TEMPORARY TABLE" => "Not built yet. Use WITH ... in the query, or an ordinary table with a column that says whose rows they are.",
+        "LOAD" => "Send the rows as INSERT ... VALUES (...), (...) of about a thousand each.",
+        "XA" => "nadb has no two-phase commit across servers: keep what belongs together in one database and one transaction.",
+        "GRANT" | "CREATE USER" => "Make the accounts on nadb by hand.",
+        _ if has("PARTITION") && why.contains("partition") || s.verb.ends_with("TABLE") && has("PARTITION") && has("BY") => "Leave out PARTITION BY: the table is then one, and answers the same. DROP PARTITION becomes a DELETE by the same column, which wants an index.",
+        _ if has("FULLTEXT") || has("MATCH") && has("AGAINST") => "nadb has no full-text search: LIKE for small tables, else a search engine beside it.",
+        _ if has("SPATIAL") || ["point", "geometry", "polygon", "linestring", "st_"].iter().any(|w| why.contains(w)) => "nadb has no spatial types: keep latitude and longitude as two DOUBLE or DECIMAL columns.",
+        _ => "",
+    }
+}
+
+/// What a statement that ran did not do as MySQL does.
+fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'static str)> {
+    let at = |w: &str| toks.iter().position(|t| word(Some(t)) == w);
+    match s.verb.as_str() {
+        "CREATE TABLE" | "ALTER TABLE" => {
+            let e = at("ENGINE").or_else(|| at("TYPE").filter(|_| false))?;
+            let v = toks[e + 1..].iter().take(2).map(|t| word(Some(t))).find(|w| !w.is_empty())?;
+            match v.as_str() {
+                "MEMORY" | "HEAP" => Some(("ENGINE=MEMORY is not kept: this is an ordinary table, on disk, and its rows are still there after a restart.", "Empty it at start if the application counts on that.")),
+                "INNODB" | "MYISAM" | "ARIA" => None, // (MyISAM: it gains transactions.)
+                _ => Some(("The ENGINE is not kept: this is an ordinary table of nadb.", "")),
+            }
+        }
+        // (A dump locks each table around its rows: nothing is lost there.)
+        "LOCK" if !dump => Some(("LOCK TABLES is accepted and locks nothing.", "Use a transaction with SELECT ... FOR UPDATE, or GET_LOCK().")),
+        "FLUSH" if !dump && at("LOCK").is_some() => Some(("FLUSH TABLES WITH READ LOCK is accepted and locks nothing.", "A backup of one moment is `nadb backup`, or START TRANSACTION WITH CONSISTENT SNAPSHOT.")),
+        "SET" => {
+            let mut i = 1;
+            while i < toks.len() {
+                let mut name = match &toks[i].tok {
+                    Tok::Word(w) | Tok::Quoted(w) => w.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if matches!(name.as_str(), "session" | "global" | "local" | "persist") {
+                    name = match toks.get(i + 1).map(|t| &t.tok) {
+                        Some(Tok::Word(w) | Tok::Quoted(w)) => w.to_ascii_lowercase(),
+                        _ => String::new(),
+                    };
+                }
+                let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
+                // What is done, or changes no answer.
+                const DONE: [&str; 38] = [
+                    "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit",
+                    "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
+                    "sql_notes", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
+                ];
+                if !name.is_empty() && !name.starts_with('@') | name.starts_with("@@") && !DONE.contains(&n) {
+                    return Some(("This setting is accepted and has no effect.", ""));
+                }
+                // The next assignment.
+                let mut depth = 0;
+                while i < toks.len() {
+                    match toks[i].tok {
+                        Tok::Sym("(") => depth += 1,
+                        Tok::Sym(")") => depth -= 1,
+                        Tok::Sym(",") if depth == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Is the refusal about the rows (MySQL refuses it too, with the same data)?
+fn about_rows(code: u16) -> bool {
+    matches!(code, 1022 | 1048 | 1062 | 1169 | 1216 | 1217 | 1264 | 1265 | 1292 | 1364 | 1365 | 1366 | 1406 | 1411 | 1451 | 1452 | 1526 | 1557 | 1586 | 1690 | 3140 | 3819)
+}
+
+/// The words of an error that may be names.
+fn names_in(msg: &str) -> Vec<String> {
+    msg.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A CREATE TABLE without what nadb has not (FULLTEXT and SPATIAL keys,
+/// PARTITION BY; a spatial column as bytes), so that what comes after it
+/// can be tried; None: nothing of that in it.
+fn without_refused(sql: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(sql);
+    let toks = tokenize(&text).ok()?;
+    const SPATIAL: [&str; 8] = ["POINT", "GEOMETRY", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"];
+    let open = toks.iter().position(|t| t.tok == Tok::Sym("("))?;
+    let src = |a: usize, b: usize| toks[a..b].iter().map(|t| &text[t.start..t.end]).collect::<Vec<_>>().join(" ");
+    let (mut parts, mut depth, mut from, mut i, mut changed) = (Vec::new(), 0, open + 1, open, false);
+    let close = loop {
+        match toks.get(i)?.tok {
+            Tok::Sym("(") => depth += 1,
+            Tok::Sym(")") => depth -= 1,
+            Tok::End => return None,
+            _ => {}
+        }
+        if depth == 0 || depth == 1 && toks[i].tok == Tok::Sym(",") {
+            if matches!(word(toks.get(from)).as_str(), "FULLTEXT" | "SPATIAL") {
+                changed = true;
+            } else if SPATIAL.contains(&word(toks.get(from + 1)).as_str()) {
+                changed = true;
+                let srid = (from..i).find(|&k| word(toks.get(k)) == "SRID").unwrap_or(i);
+                parts.push(format!("{} LONGBLOB {}", src(from, from + 1), src(from + 2, srid)));
+            } else {
+                parts.push(src(from, i));
+            }
+            from = i + 1;
+        }
+        if depth == 0 {
+            break i;
+        }
+        i += 1;
+    };
+    let end = toks.len() - matches!(toks.last().map(|t| &t.tok), Some(Tok::End)) as usize;
+    let tail = (close + 1..end).find(|&k| word(toks.get(k)) == "PARTITION");
+    changed |= tail.is_some();
+    changed.then(|| format!("{} {} ) {}", src(0, open + 1), parts.join(", "), src(close + 1, tail.unwrap_or(end))))
+}
+
+struct Check {
+    node: Scratch,
+    files: Vec<String>,
+    findings: Vec<Finding>,
+    ran: HashMap<String, usize>,
+    /// Tables made here without what nadb refused of them.
+    made: Vec<String>,
+    /// What could not be made or changed: by name, the finding.
+    missing: HashMap<String, usize>,
+    /// Triggers that do not run: what sets them off, the table, the finding.
+    triggers: Vec<(String, String, usize)>,
+    /// Shapes of the queries of a log, with their finding (None: it ran).
+    seen: HashMap<String, (usize, Option<usize>)>,
+    total: usize,
+    db: String,
+    begins: bool,
+}
+
+const WAIT: Duration = Duration::from_secs(60);
+/// So many of one shape of a log are run: more tell nothing new.
+const OF_A_SHAPE: usize = 20;
+
+impl Check {
+    fn open(&self, db: &str) -> Result<Client, String> {
+        let mut c = Client::connect(self.node.port).map_err(|e| format!("the nadb to check with is gone: {}", e))?;
+        c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT).map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
+    /// Run one statement and judge it: its finding, if there is one to tell.
+    fn judge(&mut self, conn: &mut Client, file: usize, p: &Piece, dump: bool, log: bool) -> Option<Finding> {
+        let toks = words(&p.text);
+        if toks.is_empty() || matches!(toks[0].tok, Tok::End) {
+            return None;
+        }
+        let s = shape(&toks);
+        self.total += 1;
+        self.begins |= matches!(s.verb.as_str(), "BEGIN" | "START");
+        let find = |verdict, why: &str, instead: &str| Some(Finding { file, line: p.line, verdict, what: s.told(&p.text), why: why.into(), instead: instead.into(), times: 1 });
+        // Accounts would close our own node to us.
+        if matches!(s.verb.as_str(), "GRANT" | "REVOKE" | "CREATE USER" | "ALTER USER" | "DROP USER" | "CREATE ROLE" | "DROP ROLE") || s.verb == "SET" && word(toks.get(1)) == "PASSWORD" {
+            return find(Verdict::Unknown, "Accounts and rights are not tried here.", "Make the accounts on nadb by hand.");
+        }
+        let ans = conn.ask(if p.marks { 0x16 } else { 3 }, &p.text, WAIT).unwrap_or_else(|e| {
+            Answer::Lost(match e.kind() {
+                std::io::ErrorKind::TimedOut => format!("no answer in {} s", WAIT.as_secs()),
+                _ => format!("the connection was lost ({})", e),
+            })
+        });
+        match ans {
+            Answer::Fine => {
+                if matches!(s.verb.as_str(), "CREATE TABLE" | "CREATE VIEW") {
+                    self.missing.remove(&s.name);
+                }
+                if p.marks {
+                    return find(Verdict::Unknown, "It has ? for its values: it was read, not run.", "Give a query log, which has the values.");
+                }
+                if let Some((why, instead)) = differs(&s, &toks, dump) {
+                    return find(Verdict::Differs, why, instead);
+                }
+                let verb = if s.verb == "REPLACE" { "INSERT" } else { &s.verb };
+                if let Some((_, _, i)) = self.triggers.iter().find(|(e, t, _)| e == verb && *t == s.name) {
+                    let f = &self.findings[*i];
+                    let why = format!("It runs without {} ({}:{}).", f.what, self.files[f.file], f.line);
+                    return find(Verdict::Differs, &why, "Whatever takes the trigger's place belongs here.");
+                }
+                *self.ran.entry(s.verb.clone()).or_default() += 1;
+                None
+            }
+            Answer::Lost(e) => {
+                if let Ok(new) = self.open(&self.db.clone()) {
+                    *conn = new;
+                }
+                find(Verdict::Unknown, &format!("nadb gave {}.", e), "")
+            }
+            Answer::Error(code, msg) => {
+                // Of something that is not there because it was refused?
+                let names = names_in(&msg);
+                let cause = names.iter().chain((!s.name.is_empty() && !s.verb.starts_with("CREATE")).then_some(&s.name)).find_map(|n| self.missing.get(n)).copied();
+                if let (Some(i), true) = (cause, matches!(code, 1005 | 1049 | 1051 | 1054 | 1072 | 1091 | 1146 | 1176 | 1215 | 1305 | 1356 | 1360 | 1822 | 1824) || s.verb == "CALL") {
+                    let f = &self.findings[i];
+                    let why = format!("It needs {} ({}:{}).", f.what, self.files[f.file], f.line);
+                    let f = find(Verdict::Follows, &why, "");
+                    if s.verb == "CREATE VIEW" {
+                        self.missing.insert(s.name.clone(), i);
+                    }
+                    return f;
+                }
+                let said = format!("{} ({})", msg.trim_end_matches('.'), code);
+                match code {
+                    1046 | 1049 | 1051 | 1054 | 1109 | 1146 | 1176 | 1305 | 1824 if log || matches!(code, 1046 | 1051 | 1109 | 1146 | 1824) => find(Verdict::Unknown, &said, "MySQL refuses this too, unless what it names was made somewhere that was not given."),
+                    1007 | 1050 | 1060 | 1061 | 1068 | 1091 | 3822 => find(Verdict::Unknown, &said, "MySQL refuses this too, if the files were run in this order."),
+                    1213 | 1205 => find(Verdict::Unknown, &said, "It met another connection of the log; alone it may run."),
+                    c if about_rows(c) && log => find(Verdict::Unknown, &said, "It depends on the rows, and these are not the ones it met in MySQL."),
+                    c => {
+                        let said = match without_refused(&p.text).filter(|_| s.verb == "CREATE TABLE") {
+                            Some(t) if matches!(conn.ask(3, t.as_bytes(), WAIT), Ok(Answer::Fine)) => {
+                                self.made.push(s.name.clone());
+                                format!("{}. Here it was made without that, to try the rest", said)
+                            }
+                            _ => said,
+                        };
+                        let hint = instead(&s, &toks, &msg);
+                        let hint = match (hint, c) {
+                            ("", c) if about_rows(c) => "nadb refuses this row. If MySQL took it, look at its sql_mode and at the row.",
+                            ("", 1064) => "nadb does not read this. If MySQL does, write it another way, or tell us.",
+                            (h, _) => h,
+                        };
+                        find(Verdict::MustChange, &said, hint)
+                    }
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, f: Finding, s: &Shape) -> usize {
+        let i = self.findings.len();
+        if f.verdict == Verdict::MustChange && s.verb == "CREATE TRIGGER" {
+            if let Some((when, table)) = s.on.split_once(" on ") {
+                self.triggers.push((when.rsplit(' ').next().unwrap_or("").into(), table.into(), i));
+            }
+        } else if f.verdict == Verdict::MustChange && !s.name.is_empty() && !self.made.contains(&s.name) && matches!(s.verb.split(' ').next(), Some("CREATE" | "ALTER")) {
+            self.missing.entry(s.name.clone()).or_insert(i);
+        }
+        self.findings.push(f);
+        i
+    }
+
+    fn script(&mut self, c: &mut Client, file: usize, path: &Path) -> Result<(), String> {
+        let bad = |e: std::io::Error| format!("{}: {}", path.display(), e);
+        let mut from = BufReader::with_capacity(1 << 20, std::fs::File::open(path).map_err(bad)?);
+        let head = String::from_utf8_lossy(&from.fill_buf().map_err(bad)?[..]).chars().take(200).collect::<String>();
+        let dump = head.contains("MySQL dump") || head.contains("MariaDB dump");
+        let mut s = Splitter::new(from);
+        while let Some(p) = s.next().map_err(bad)? {
+            if STOP.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let toks = words(&p.text);
+            if word(toks.first()) == "USE" {
+                self.db = match toks.get(1).map(|t| &t.tok) {
+                    Some(Tok::Word(w) | Tok::Quoted(w)) => w.clone(),
+                    _ => self.db.clone(),
+                };
+            }
+            if let Some(f) = self.judge(c, file, &p, dump, false) {
+                self.add(f, &shape(&toks));
+            }
+        }
+        Ok(())
+    }
+
+    fn log(&mut self, file: usize, path: &Path, own_db: bool) -> Result<usize, String> {
+        let bad = |e: std::io::Error| format!("{}: {}", path.display(), e);
+        let list = read_log(BufReader::new(std::fs::File::open(path).map_err(bad)?)).map_err(bad)?;
+        let (mut conns, mut n): (HashMap<u64, Client>, usize) = (HashMap::new(), 0);
+        for entry in list {
+            if STOP.load(Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let id = match &entry {
+                Logged::Query(id, _) | Logged::Uses(id, _) => *id,
+            };
+            if !conns.contains_key(&id) {
+                if conns.len() >= 200 {
+                    conns.clear();
+                }
+                conns.insert(id, self.open(&self.db.clone())?);
+            }
+            let c = conns.get_mut(&id).unwrap();
+            match entry {
+                Logged::Uses(_, db) => {
+                    if own_db {
+                        let _ = c.ask(3, format!("USE `{}`", db.replace('`', "``")).as_bytes(), WAIT);
+                    }
+                }
+                Logged::Query(_, p) => {
+                    n += 1;
+                    let key = alike(&p.text);
+                    let found = self.seen.get(&key).copied();
+                    if let Some((times, f)) = found {
+                        self.seen.insert(key.clone(), (times + 1, f));
+                        if let Some(f) = f {
+                            self.findings[f].times += 1;
+                        }
+                        if times >= OF_A_SHAPE && !matches!(key.split(' ').next(), Some("begin" | "start" | "commit" | "rollback" | "set" | "use" | "savepoint" | "release")) {
+                            continue;
+                        }
+                    }
+                    let mut c = conns.remove(&id).unwrap();
+                    let f = self.judge(&mut c, file, &p, false, true);
+                    conns.insert(id, c);
+                    let known = found.and_then(|(_, f)| f);
+                    match (f, known) {
+                        (None, None) => {
+                            self.seen.entry(key).or_insert((1, None));
+                        }
+                        (None, Some(_)) => {}
+                        (Some(f), Some(i)) => {
+                            // The graver of the two is told.
+                            let rank = |v: Verdict| [Verdict::MustChange, Verdict::Follows, Verdict::Unknown, Verdict::Differs, Verdict::Runs].iter().position(|x| *x == v);
+                            if rank(f.verdict) < rank(self.findings[i].verdict) {
+                                let times = self.findings[i].times;
+                                self.findings[i] = Finding { times, ..f };
+                            }
+                        }
+                        (Some(mut f), None) => {
+                            let times = found.map_or(1, |(t, _)| t + 1);
+                            f.times = times;
+                            let i = self.add(f, &Shape::default());
+                            self.seen.insert(key, (times, Some(i)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// A statement without its values: those of one shape are one to the reader.
+fn alike(sql: &[u8]) -> String {
+    let mut out = String::new();
+    for t in words(sql) {
+        let w = match &t.tok {
+            Tok::Word(w) => w.to_lowercase(),
+            Tok::Quoted(w) => format!("`{}`", w.to_lowercase()),
+            Tok::Str(_) | Tok::Num(_) => "?".into(),
+            Tok::Sym(s) => s.to_string(),
+            Tok::End => break,
+        };
+        // IN (1, 2, 3), VALUES (1, 2), (3, 4): however many.
+        if w == "?" && (out.ends_with("? ,") || out.ends_with("( ? ,")) {
+            out.truncate(out.len() - 2);
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&w);
+        while out.ends_with("( ? ) , ( ? )") {
+            out.truncate(out.len() - " , ( ? )".len());
+        }
+    }
+    out
+}
+
+/// The .sql files of a folder, by name (as migrations run), or the file.
+fn files_of(path: &str) -> Result<Vec<PathBuf>, String> {
+    let p = Path::new(path);
+    if !p.is_dir() {
+        return if p.is_file() { Ok(vec![p.to_path_buf()]) } else { Err(format!("{}: no such file", path)) };
+    }
+    let (mut out, mut dirs) = (Vec::new(), vec![p.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {}", d.display(), e))?.flatten() {
+            let (p, kind) = (e.path(), e.file_type().map_err(|e| e.to_string())?);
+            if kind.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sql")) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    if out.is_empty() { Err(format!("{}: no .sql file in it", path)) } else { Ok(out) }
+}
+
+const USAGE: &str = "usage: nadb check FILE.sql|FOLDER... [--queries LOG] [--db NAME] [--report FILE.json]
+
+  FILE.sql   a mysqldump and migrations, in the order they are run; of a folder all .sql by name
+  --queries  what the application asks: MySQL's general log or slow log, or a file of SQL
+  --db       the database of statements that name none (default: app)
+  --report   write the report to a file too, as JSON
+
+It runs them on a nadb of its own, in a temporary folder on this machine, and removes it.
+Exit code: 0 nothing stands in the way of what was given, 1 something must change, 2 not checked.";
+
+/// Returns the exit code.
+pub fn run(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>) -> i32 {
+    match check(paths, queries, db, json) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("nadb check: {}", e);
+            2
+        }
+    }
+}
+
+fn check(paths: &[String], queries: Option<&str>, db: Option<&str>, json: Option<&str>) -> Result<i32, String> {
+    if paths.is_empty() && queries.is_none() {
+        return Err(USAGE.into());
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        files.extend(files_of(p)?);
+    }
+    if let Some(q) = queries.filter(|q| !Path::new(q).is_file()) {
+        return Err(format!("{}: no such file", q));
+    }
+    extern "C" fn stop(_: i32) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    extern "C" {
+        fn signal(what: i32, to: extern "C" fn(i32)) -> usize;
+    }
+    // Safety: the handler only sets a flag. (SIGINT, SIGTERM.)
+    unsafe {
+        signal(2, stop);
+        signal(15, stop);
+    }
+    let t0 = Instant::now();
+    let names: Vec<String> = files.iter().map(|f| f.display().to_string()).chain(queries.map(String::from)).collect();
+    let start = db.unwrap_or("app").to_string();
+    let mut c = Check { node: Scratch::start()?, files: names, findings: Vec::new(), ran: HashMap::new(), made: Vec::new(), missing: HashMap::new(), triggers: Vec::new(), seen: HashMap::new(), total: 0, db: start.clone(), begins: false };
+    let mut conn = c.open(&start)?;
+    for (i, f) in files.iter().enumerate() {
+        c.script(&mut conn, i, f)?;
+    }
+    drop(conn);
+    let logged = match queries {
+        Some(q) => {
+            // (Databases by the names of the log only if the files made them.)
+            let own = db.is_none() && (files.is_empty() || c.db != start);
+            Some(c.log(files.len(), Path::new(q), own)?)
+        }
+        None => None,
+    };
+    let text = c.report(logged, t0.elapsed());
+    print!("{}", text);
+    if let Some(j) = json {
+        std::fs::write(j, c.json(logged)).map_err(|e| format!("{}: {}", j, e))?;
+    }
+    Ok(c.findings.iter().any(|f| matches!(f.verdict, Verdict::MustChange | Verdict::Follows)) as i32)
+}
+
+fn many(n: usize, one: &str, more: &str) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{} {}", out, if n == 1 { one } else { more })
+}
+
+impl Check {
+    fn of(&self, v: Verdict) -> Vec<&Finding> {
+        self.findings.iter().filter(|f| f.verdict == v).collect()
+    }
+
+    /// What was not looked at, always said.
+    fn unseen(&self, logged: Option<usize>) -> Vec<String> {
+        let mut out = Vec::new();
+        match logged {
+            None => out.push("The application's own queries: none were given. Give a query log with --queries.".into()),
+            Some(_) => out.push("Queries that are not in the log: a yearly report, an error path, a job that did not run while it was written.".into()),
+        }
+        out.push("Whether the answers are the same as MySQL's: a statement that runs is a statement that was not refused.".into());
+        out.push("SQL written in the application's source, its driver, its load, and accounts and rights.".into());
+        out
+    }
+
+    fn verdict(&self) -> String {
+        let (must, unknown) = (self.of(Verdict::MustChange).len(), self.of(Verdict::Unknown).len());
+        if must > 0 {
+            format!("It cannot move as it is: {} must change.", many(must, "statement", "statements"))
+        } else if unknown > 0 {
+            format!("Nothing that was given must change, but {} not known.", many(unknown, "statement is", "statements are"))
+        } else {
+            "Nothing that was given must change.".into()
+        }
+    }
+
+    fn report(&self, logged: Option<usize>, took: Duration) -> String {
+        const SHOWN: usize = 40;
+        let mut o = format!("nadb check: {} from {}, run on a nadb of its own in {:.1} s\n\n{}\n", many(self.total, "statement", "statements"), many(self.files.len(), "file", "files"), took.as_secs_f64(), self.verdict());
+        for (v, title) in [(Verdict::MustChange, "Must change"), (Verdict::Follows, "Needs one of those"), (Verdict::Differs, "Runs, but not as in MySQL"), (Verdict::Unknown, "Not known")] {
+            let list = self.of(v);
+            if list.is_empty() {
+                continue;
+            }
+            o += &format!("\n{} ({})\n", title, list.len());
+            // One reason, said once.
+            let mut told: Vec<(&str, &str, Vec<&Finding>)> = Vec::new();
+            for f in &list {
+                match told.iter_mut().find(|(w, i, _)| *w == f.why && *i == f.instead) {
+                    Some((_, _, l)) => l.push(f),
+                    None => told.push((&f.why, &f.instead, vec![f])),
+                }
+            }
+            for (why, instead, l) in told.iter().take(SHOWN) {
+                for f in l.iter().take(10) {
+                    o += &format!("  {}:{}  {}{}\n", self.files[f.file], f.line, f.what, if f.times > 1 { format!("  ({} times)", f.times) } else { String::new() });
+                }
+                if l.len() > 10 {
+                    o += &format!("  ... and {} more\n", l.len() - 10);
+                }
+                o += &format!("      {}\n", why);
+                if !instead.is_empty() {
+                    o += &format!("      -> {}\n", instead);
+                }
+            }
+            if told.len() > SHOWN {
+                o += &format!("  ... and {} more reasons; --report FILE.json has them all\n", told.len() - SHOWN);
+            }
+        }
+        let mut ran: Vec<(&String, &usize)> = self.ran.iter().collect();
+        ran.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let n: usize = ran.iter().map(|(_, n)| **n).sum();
+        o += &format!("\nRan ({})\n", n);
+        if n > 0 {
+            o += &format!("  {}\n", ran.iter().map(|(v, n)| format!("{} {}", n, v)).collect::<Vec<_>>().join(", "));
+        }
+        if self.begins {
+            o += &format!("\nTransactions\n  nadb's isolation level is {} unless the application sets one; MySQL's is REPEATABLE-READ. {}\n", nadb_sql::session::Isolation::default().name(), "At SERIALIZABLE a COMMIT can be refused with 1213: run the transaction again, or set REPEATABLE READ.");
+        }
+        o += "\nNot looked at\n";
+        for u in self.unseen(logged) {
+            o += &format!("  {}\n", u);
+        }
+        o
+    }
+
+    fn json(&self, logged: Option<usize>) -> String {
+        let q = |s: &str| format!("\"{}\"", crate::server::esc(s));
+        let count = |v| self.of(v).len();
+        let items: Vec<String> = self
+            .findings
+            .iter()
+            .map(|f| format!("{{\"file\":{},\"line\":{},\"verdict\":\"{}\",\"what\":{},\"why\":{},\"instead\":{},\"times\":{}}}", q(&self.files[f.file]), f.line, f.verdict.word(), q(&f.what), q(&f.why), q(&f.instead), f.times))
+            .collect();
+        let mut ran: Vec<String> = self.ran.iter().map(|(v, n)| format!("{}:{}", q(v), n)).collect();
+        ran.sort();
+        format!(
+            "{{\"nadb\":{},\"statements\":{},\"verdict\":{},\"must_change\":{},\"needs_a_change\":{},\"differs\":{},\"unknown\":{},\"ran\":{{{}}},\"findings\":[{}],\"not_looked_at\":[{}]}}\n",
+            q(env!("CARGO_PKG_VERSION")),
+            self.total,
+            q(&self.verdict()),
+            count(Verdict::MustChange),
+            count(Verdict::Follows),
+            count(Verdict::Differs),
+            count(Verdict::Unknown),
+            ran.join(","),
+            items.join(","),
+            self.unseen(logged).iter().map(|u| q(u)).collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(sql: &str) -> Vec<(usize, String)> {
+        let mut s = Splitter::new(sql.as_bytes());
+        std::iter::from_fn(|| s.next().unwrap()).map(|p| (p.line, String::from_utf8(p.text).unwrap())).collect()
+    }
+
+    #[test]
+    fn statements_of_a_file() {
+        let sql = "-- MySQL dump; no\n/* a; b */ CREATE TABLE t (a INT, -- it's; one\n b TEXT);\nINSERT INTO t VALUES ('a;''b\\';', \"#x\");  # end; \nSELECT 1; SELECT `a;b`\n;\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER x BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a=1; SET @b=2; END */;;\nDELIMITER ;\n;;SELECT 2-- 3\n;SELECT 5--6;SELECT 'end'";
+        let got = split(sql);
+        assert_eq!(got[0], (2, "CREATE TABLE t (a INT, \n b TEXT)".into()));
+        assert_eq!(got[1], (4, "INSERT INTO t VALUES ('a;''b\\';', \"#x\")".into()));
+        assert_eq!(got[2], (5, "SELECT 1".into()));
+        assert_eq!(got[3].1.trim(), "SELECT `a;b`");
+        assert_eq!(got[4], (8, "/*!50003 CREATE*/ /*!50003 TRIGGER x BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a=1; SET @b=2; END */".into()));
+        assert_eq!(got[5].0, 10);
+        assert_eq!(got[6].1, "SELECT 5--6");
+        assert_eq!(got[7], (11, "SELECT 'end'".into()));
+        assert_eq!(got.len(), 8);
+        // A text over several lines, and a last statement without its end.
+        assert_eq!(split("INSERT INTO t VALUES ('a\n;\nb');\n\nSELECT 3\n"), vec![(1, "INSERT INTO t VALUES ('a\n;\nb')".into()), (5, "SELECT 3".into())]);
+        let mut s = Splitter::new("SELECT '?'; SELECT ?".as_bytes());
+        assert_eq!((s.next().unwrap().unwrap().marks, s.next().unwrap().unwrap().marks), (false, true));
+    }
+
+    #[test]
+    fn queries_of_a_log() {
+        let q = |id, line, t: &str| Logged::Query(id, Piece { line, text: t.into(), marks: false });
+        let general = "/usr/sbin/mysqld, Version: 8.0.45 (MySQL). started with:\nTcp port: 3306  Unix socket: /x\nTime                 Id Command    Argument\n2026-12-28T01:02:03.123456Z\t   12 Connect\tweb@host on shop using TCP/IP\n2026-12-28T01:02:03.123456Z\t   12 Query\tSELECT 1,\n  2\n2026-12-28T01:02:04.123456Z\t   13 Init DB\tother\n2026-12-28T01:02:04.123456Z\t   13 Execute\tUPDATE t SET a=1\n2026-12-28T01:02:05.123456Z\t   12 Quit\t\n";
+        assert_eq!(read_log(general.as_bytes()).unwrap(), vec![Logged::Uses(12, "shop".into()), q(12, 5, "SELECT 1,\n  2"), Logged::Uses(13, "other".into()), q(13, 8, "UPDATE t SET a=1")]);
+        let slow = "/usr/sbin/mysqld, Version: 8.0.45 (MySQL). started with:\nTcp port: 3306  Unix socket: /x\nTime                 Id Command    Argument\n# Time: 2026-12-28T01:02:03Z\n# User@Host: a[a] @ h []  Id: 5\n# Query_time: 1.5  Lock_time: 0\nuse shop;\nSET timestamp=1798329600;\nSELECT 5;\n";
+        assert_eq!(read_log(slow.as_bytes()).unwrap(), vec![q(0, 7, "use shop"), q(0, 9, "SELECT 5")]);
+    }
+
+    #[test]
+    fn what_a_statement_is() {
+        let s = |sql: &str| shape(&words(sql.as_bytes()));
+        let t = s("/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`%`*/ /*!50003 TRIGGER `Stock` AFTER INSERT ON `shop`.`orders` FOR EACH ROW SET @a=1 */");
+        assert_eq!((t.verb.as_str(), t.name.as_str(), t.on.as_str()), ("CREATE TRIGGER", "stock", "AFTER INSERT on orders"));
+        assert_eq!(t.told(b""), "CREATE TRIGGER stock (AFTER INSERT on orders)");
+        assert_eq!(s("CREATE TEMPORARY TABLE IF NOT EXISTS a.B (id INT)"), Shape { verb: "CREATE TEMPORARY TABLE".into(), name: "b".into(), on: String::new() });
+        assert_eq!(s("INSERT IGNORE INTO `t` VALUES (1)").name, "t");
+        assert_eq!(alike(b"SELECT a FROM t WHERE id IN (1, 2, 3) AND b = 'x'"), alike(b"select a from t where id in (4) and b = 'y'"));
+        assert_eq!(alike(b"INSERT INTO t VALUES (1,'a'),(2,'b')"), alike(b"INSERT INTO t VALUES (3,'c')"));
+        let w = without_refused(b"CREATE TABLE `t` (`id` int, n text, `at` point NOT NULL /*!80003 SRID 0 */, PRIMARY KEY (`id`), FULLTEXT KEY `f` (`n`), SPATIAL KEY (`at`)) ENGINE=InnoDB /*!50100 PARTITION BY HASH (id) PARTITIONS 4 */").unwrap();
+        assert_eq!(w, "CREATE TABLE `t` ( `id` int, n text, `at` LONGBLOB NOT NULL, PRIMARY KEY ( `id` ) ) ENGINE = InnoDB");
+        assert_eq!(without_refused(b"CREATE TABLE t (id INT)"), None);
+        let d = |sql: &str| differs(&s(sql), &words(sql.as_bytes()), false).is_some();
+        assert!(d("SET SESSION group_concat_max_len = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
+        assert!(!d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
+    }
+}

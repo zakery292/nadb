@@ -14,6 +14,7 @@
 //!   nadb backup --to DIR|FILE [--node N]     all data of one moment, from a running cluster
 //!   nadb backup verify FILE                  is it whole, and what is in it (needs no cluster)
 //!   nadb backup restore FILE                 into an empty cluster
+//!   nadb check FILE.sql|FOLDER... [--queries LOG]   can a MySQL database move? (runs it on a nadb of its own)
 //!   nadb bench [--n 10000] [--conc 8] [--level default] [--size 100] [--cluster SPEC]
 //!
 //! SPEC: "0=D@host:peerport:clientport,1=D@...,2=W@..." (D = data, W = witness).
@@ -43,6 +44,7 @@ mod rawtext;
 mod processes;
 mod answer;
 mod backup;
+mod check;
 mod uservars;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
@@ -80,13 +82,14 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only"];
-    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--size", "--to", "--ui"];
+    const VALUED: &[&str] = &["--at", "--cluster", "--conc", "--db", "--dir", "--durability", "--election-ms", "--http", "--id", "--level", "--limit", "--mysql", "--n", "--node", "--queries", "--report", "--size", "--to", "--ui"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
         let cmd_takes: &[&str] = match args.first().map(String::as_str) {
             Some("restore") => &["--cluster", "--db", "--verify-only"],
             Some("backup") => &["--cluster", "--to", "--node"],
+            Some("check") => &["--queries", "--db", "--report"],
             Some("bench") => &["--cluster", "--n", "--conc", "--level", "--size", "--verify"],
             Some("serve") => &["--cluster", "--id", "--dir", "--durability", "--election-ms", "--http", "--ui", "--mysql"],
             _ => &[],
@@ -210,6 +213,10 @@ fn real_main() {
             (["restore", file], None) if get("--node").is_none() => backup::restore(&cluster(), file),
             _ => die("usage: nadb backup --to DIR|FILE [--node N]  |  nadb backup verify FILE  |  nadb backup restore FILE"),
         },
+        Some("check") => {
+            let files: Vec<String> = positional.iter().map(|s| s.to_string()).collect();
+            std::process::exit(check::run(&files, get("--queries").as_deref(), get("--db").as_deref(), get("--report").as_deref()));
+        }
         Some("bench") => bench(
             &cluster(),
             get("--n").and_then(|s| s.parse().ok()).unwrap_or(10_000),
