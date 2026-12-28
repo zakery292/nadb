@@ -1101,11 +1101,9 @@ impl Node {
         self.commit = self.commit.max(index);
         self.applied = index;
         self.durable_known = self.durable_known.max(index);
-        if self.verified.0 == self.term {
-            self.verified.1 = self.verified.1.max(index);
-        } else {
-            self.verified = (self.term, index);
-        }
+        // (The tail is gone: what matches the Peacekeeper ends at the base.
+        // Kept past it, the next Append raised commit past the log's end.)
+        self.verified = (self.term, index);
         if let Some(leader) = self.leader_hint {
             let (t, received) = (self.term, self.verified.1);
             let flushed = self.flushed.min(received);
