@@ -2691,4 +2691,17 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         let needs: Vec<String> = crate::views::write_needs(&st, &cat, &Session { database: "app".into(), ..Default::default() }).into_iter().map(|n| format!("{} {} {}", n.view, n.table, n.privilege)).collect();
         assert_eq!(needs, ["app.w2 app.w1 UPDATE", "app.w1 app.b UPDATE"]);
     }
+
+    /// P244: CONVERT TO binary writes a utf16 / ucs2 / utf32 text in its own
+    /// bytes, as MySQL (é: 00E9, 000000E9), not UTF-8's.
+    #[test]
+    fn wide_sets_convert_to_their_bytes() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(8) CHARACTER SET utf16, u VARCHAR(8) CHARACTER SET ucs2, w VARCHAR(8) CHARACTER SET utf32, le VARCHAR(8) CHARACTER SET utf16le, l VARCHAR(8) CHARACTER SET latin1)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1, 'é😀', 'é', 'é', 'é', 'é')").unwrap();
+        assert!(run(&db, "INSERT INTO t (id, u) VALUES (2, '😀')").unwrap_err().starts_with("Incorrect string value"));
+        run(&db, "ALTER TABLE t CONVERT TO CHARACTER SET binary").unwrap();
+        let got: Vec<String> = rows(&db, "SELECT HEX(v), HEX(u), HEX(w), HEX(le), HEX(l) FROM t").into_iter().map(|r| r.join(",")).collect();
+        assert_eq!(got, ["00E9D83DDE00,00E9,000000E9,E900,E9"]);
+    }
 }
