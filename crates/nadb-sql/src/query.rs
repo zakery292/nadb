@@ -2393,9 +2393,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 // (In a key a TIMESTAMP finds its own moment.)
                 let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
-                // is both; a range goes to the later: P286.)
-                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(other);
-                let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
+                // is both; a range goes to the later: P286, P302.)
+                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
+                let Some(v) = own.or_else(|| val(other, ctx).map(|v| if twice { crate::zone::clock(v) } else { v })) else { continue };
                 let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
@@ -2434,7 +2434,8 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
                 let Some(mut vals) = vals else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && list.iter().any(crate::zone::by_row) {
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    vals = vals.into_iter().map(crate::zone::clock).collect();
                     vals.extend(vals.clone().iter().filter_map(crate::zone::later));
                 }
                 by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
@@ -2449,8 +2450,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if [lo, hi].iter().any(|x| if folded { matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. })) } else { crate::eval::always_exact(x, ctx) }) {
                     continue;
                 }
-                let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
+                let (Some(mut l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    (l, h) = (crate::zone::clock(l), crate::zone::clock(h));
                     h = crate::zone::range_end(&h).unwrap_or(h);
                 }
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
@@ -3552,6 +3554,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
         let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
+        // (Both of two equal hours: no one range.)
+        if only.values().flatten().any(|c| matches!(c, Cond::Eq(v) if v.iter().any(crate::zone::is_later))) {
+            return None;
+        }
         let plan = plan_from(&one, &only)?;
         let of = prefix(t.id, 0);
         let lo = plan.ranges.iter().map(|r| &r.0).min()?.strip_prefix(&of[..])?.to_vec();
@@ -3560,12 +3566,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some((lo, hi))
     });
     let (mut walked, mut refused) = (0, 0);
+    // In a named zone the bytes of two keys do not tell which time is later
+    // (with KEY (ts DESC) groups were left out): the reader knows.
+    let odd = crate::zone::named() && crate::zone::has_stamp(t);
     // The first row (from the back: the last) of a range that passes.
     // `had`: the first of the group, which was read to find it.
     let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
         let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
-        let mut had = Some(had).filter(|h| !back && h.0 >= lo);
-        while lo < hi {
+        let mut had = Some(had).filter(|h| !back && !odd && h.0 >= lo);
+        while odd || lo < hi {
             let rows = match had.take() {
                 Some(h) if h.0 < hi => vec![h.clone()],
                 Some(_) => break,
@@ -3601,8 +3610,8 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         }
         Some(None)
     };
-    for (mut lo, hi) in ranges {
-        while lo < hi {
+    for (mut lo, hi) in ranges.into_iter().filter(|(lo, hi)| lo < hi) {
+        while odd || lo < hi {
             // Avoid a seek per row on high-cardinality keys. Occasionally
             // sample a short page and abandon this plan if groups are tiny.
             let sample = walked % 64 == 32;
@@ -4151,11 +4160,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
-                    let e = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
-                    // (zone::by_row knows it by this.)
-                    if crate::zone::named() { Expr::Func(crate::eval::AS_COLUMN.into(), vec![e]) } else { e }
-                }),
+                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) }),
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
