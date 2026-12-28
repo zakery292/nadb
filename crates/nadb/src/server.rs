@@ -3617,8 +3617,9 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, af
     }
     let page = rd.scan(&start, &end, limit);
     let pk: Vec<usize> = t.pk.iter().map(|p| p.col).collect();
+    // (Not the hidden row id of a table without a primary key.)
     let cols: Vec<String> = t
-        .columns
+        .shown()
         .iter()
         .enumerate()
         .map(|(i, c)| format!("{{\"name\":\"{}\",\"type\":\"{}\",\"nullable\":{},\"pk\":{}}}", esc(&c.name), esc(&c.kind.describe()), c.nullable, pk.contains(&i)))
@@ -3626,7 +3627,7 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, rd: &StoreReader, limit: usize, af
     let mut rows = Vec::with_capacity(page.len());
     for (_, v) in &page {
         match nadb_sql::value::row_decode(v, t.columns.len()) {
-            Ok(vals) => rows.push(format!("[{}]", vals.iter().zip(&t.columns).map(|(v, c)| value_json(v, &c.kind)).collect::<Vec<_>>().join(","))),
+            Ok(vals) => rows.push(format!("[{}]", vals.iter().zip(t.shown()).map(|(v, c)| value_json(v, &c.kind)).collect::<Vec<_>>().join(","))),
             Err(e) => return format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&e)),
         }
     }

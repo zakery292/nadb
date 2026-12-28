@@ -373,7 +373,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
         Some(cols) => cols.iter().map(|c| t.column(c).ok_or_else(|| format!("unknown column {} in {}", c, name))).collect::<Result<_, _>>()?,
         // VALUES () (every row empty): every column its default, as MySQL.
         None if every_row_empty(ins) => Vec::new(),
-        None => (0..t.columns.len()).collect(),
+        None => (0..t.shown().len()).collect(),
     };
     // The alias checked as MySQL does (review of b00aae3: each was a write).
     if let Some((alias, cols)) = &ins.row_alias {
@@ -411,7 +411,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
     let in_place = ins.replace && replaces_in_place(cat, &t);
     for (rn, row) in rows.iter().enumerate() {
         if row.len() != targets.len() {
-            return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
+            return Err(format!("Column count doesn't match value count at row {}", rn + 1));
         }
         let mut vals = vec![None::<Value>; t.columns.len()];
         for (expr, &ci) in row.iter().zip(&targets) {
@@ -430,6 +430,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
         // Defaults, auto-increment.
         for (ci, c) in t.columns.iter().enumerate() {
             if vals[ci].is_some() || c.generated.is_some() {
+                continue;
+            }
+            if c.name == crate::catalog::HIDDEN_ROW {
+                vals[ci] = Some(Value::Bytes(ctx.hidden_row_id(rn)));
                 continue;
             }
             omitted_required(c)?;
@@ -654,6 +658,11 @@ impl Prepared {
 pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize) -> Result<Option<Prepared>, String> {
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
+    // (A table without a primary key: its rows' ids take the statement's
+    // seed, which the serial path has.)
+    if t.hidden_key() {
+        return Ok(None);
+    }
     crate::query::refuse_lock_in_write(&Stmt::Insert(ins.clone()))?;
     if !ins.on_duplicate.is_empty() || t.columns.iter().any(|c| matches!(c.default, Some(Dflt::Expr(_)))) {
         return Ok(None);
@@ -681,7 +690,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             None => return Ok(None),
         },
         None if every_row_empty(ins) => Vec::new(),
-        None => (0..t.columns.len()).collect(),
+        None => (0..t.shown().len()).collect(),
     };
     let ai_col = t.auto_inc_column();
     let n = ins.rows.len();
@@ -756,7 +765,7 @@ fn every_row_empty(ins: &ast::Insert) -> bool {
 /// One row as `insert_rows` builds it, for rows whose values are all given.
 fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool) -> Result<Option<PreparedRow>, String> {
     if row.len() != targets.len() {
-        return Err(format!("row {} has {} values for {} columns", rn + 1, row.len(), targets.len()));
+        return Err(format!("Column count doesn't match value count at row {}", rn + 1));
     }
     let mut vals = vec![None::<Value>; t.columns.len()];
     for (expr, &ci) in row.iter().zip(targets) {
@@ -771,6 +780,10 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
     }
     for (ci, c) in t.columns.iter().enumerate() {
         if vals[ci].is_some() || c.generated.is_some() {
+            continue;
+        }
+        if c.name == crate::catalog::HIDDEN_ROW {
+            vals[ci] = Some(Value::Bytes(ctx.hidden_row_id(rn)));
             continue;
         }
         omitted_required(c)?;
@@ -1016,13 +1029,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         _ => return Err("CREATE TABLE ... SELECT: not a table".into()),
     };
     let plain = Stmt::CreateTable(plain);
-    let (mut batch, _) = execute(&plain, &text, cat, rd, ctx, s).map_err(|e| {
-        if e.contains("without a primary key") {
-            format!("{}: name one, as in CREATE TABLE {} (PRIMARY KEY (col)) AS SELECT ...", e, ct.name)
-        } else {
-            e
-        }
-    })?;
+    let (mut batch, _) = execute(&plain, &text, cat, rd, ctx, s)?;
     if rs.rows.is_empty() {
         return Ok((batch, Outcome::default()));
     }
@@ -1163,7 +1170,9 @@ mod tests {
         crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(3));
         let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
         let cat = Catalog::load(db)?;
-        let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+        // (A seed of its own for each statement, as the server gives.)
+        thread_local!(static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(42) });
+        let mut ctx = Ctx::new(1_798_329_600_000_000, SEED.with(|x| x.replace(x.get() + 2)));
         let (b, o) = execute(&stmt, sql, &cat, db, &mut ctx, &Session { database: "app".into(), ..Default::default() })?;
         let b = Batch::decode(&b.encode()).unwrap(); // through the log format
         db.apply(&b);
@@ -1553,8 +1562,10 @@ mod tests {
         let db = Mem::default();
         run(&db, "CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT NOT NULL, t VARCHAR(10) COLLATE utf8mb4_bin, e ENUM('x','y'), st SET('p','q'), d DECIMAL(8,2))").unwrap();
         run(&db, "INSERT INTO a (v, t, e, st, d) VALUES (10, 'A', 'x', 'p,q', 1.5), (20, 'b', 'y', '', 2.25)").unwrap();
-        // nadb needs a primary key; the error says how to name one.
-        assert!(run(&db, "CREATE TABLE c AS SELECT * FROM a").unwrap_err().contains("PRIMARY KEY (col)"));
+        // Without a primary key, as MySQL (M5.3).
+        assert_eq!(run(&db, "CREATE TABLE c0 AS SELECT * FROM a").unwrap().affected, 2);
+        assert_eq!(rows(&db, "SELECT * FROM c0 ORDER BY id").len(), 2);
+        assert!(Catalog::load(&db).unwrap().get("app.c0").unwrap().hidden_key());
         assert_eq!(run(&db, "CREATE TABLE c (PRIMARY KEY (id)) AS SELECT * FROM a").unwrap().affected, 2);
         let cat = Catalog::load(&db).unwrap();
         let c = cat.get("app.c").unwrap();
@@ -2198,5 +2209,59 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     fn rows_err(db: &Mem, sql: &str) -> String {
         let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
         crate::query::select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).map(|_| String::new()).unwrap_or_else(|e| e)
+    }
+
+    /// M5.3: a table without a primary key: its rows keyed by a hidden id
+    /// that no statement and no listing shows.
+    #[test]
+    fn table_without_primary_key() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        run(&db, "CREATE TABLE np (a INT, b VARCHAR(5), KEY (b))").unwrap();
+        run(&db, "INSERT INTO np VALUES (1, 'x'), (1, 'x'), (2, NULL)").unwrap();
+        run(&db, "INSERT INTO np (b) VALUES ('z')").unwrap();
+        assert_eq!(r("SELECT * FROM np"), vec!["1,x", "1,x", "2,NULL", "NULL,z"], "in the order written");
+        assert_eq!(r("SELECT np.* FROM np WHERE b = 'x'"), vec!["1,x", "1,x"]);
+        assert_eq!(run(&db, "UPDATE np SET b = 'y' WHERE a = 1 LIMIT 1").unwrap().affected, 1);
+        assert_eq!(r("SELECT a, b FROM np ORDER BY a, b"), vec!["NULL,z", "1,x", "1,y", "2,NULL"]);
+        assert_eq!(run(&db, "DELETE FROM np WHERE a = 1 LIMIT 1").unwrap().affected, 1);
+        assert_eq!(r("SELECT COUNT(*) FROM np"), vec!["3"]);
+        assert!(run(&db, "INSERT INTO np VALUES (1, 'x', 'q')").is_err(), "no third column to fill");
+        // Listings show only its own columns, and no PRIMARY KEY.
+        let cat = Catalog::load(&db).unwrap();
+        let t = cat.get("app.np").unwrap();
+        assert!(t.hidden_key() && t.shown().len() == 2);
+        let ddl = crate::describe::create_table(&cat, t);
+        assert!(!ddl.contains("PRIMARY") && !ddl.contains('\u{0}'), "{}", ddl);
+        assert_eq!(r("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'np'"), vec!["2"]);
+        assert_eq!(r("SELECT COUNT(*) FROM information_schema.statistics WHERE table_name = 'np' AND index_name = 'PRIMARY'"), vec!["0"]);
+        // ALTER keeps the ids, gives new ones when a key goes, drops them
+        // when one comes.
+        run(&db, "ALTER TABLE np ADD COLUMN c INT DEFAULT 5").unwrap();
+        assert_eq!(r("SELECT a, b, c FROM np ORDER BY a, b"), vec!["NULL,z,5", "1,x,5", "2,NULL,5"]);
+        run(&db, "UPDATE np SET a = 3 WHERE a IS NULL").unwrap();
+        run(&db, "ALTER TABLE np ADD PRIMARY KEY (a)").unwrap();
+        assert!(!Catalog::load(&db).unwrap().get("app.np").unwrap().hidden_key());
+        assert_eq!(r("SELECT * FROM np ORDER BY a"), vec!["1,x,5", "2,NULL,5", "3,z,5"]);
+        run(&db, "ALTER TABLE np DROP PRIMARY KEY").unwrap();
+        run(&db, "INSERT INTO np VALUES (1, 'y', 5)").unwrap();
+        assert_eq!(r("SELECT COUNT(*), COUNT(DISTINCT a) FROM np"), vec!["4,3"]);
+        // A view over *, CREATE ... SELECT, a key to another table.
+        run(&db, "CREATE VIEW nv AS SELECT * FROM np").unwrap();
+        assert_eq!(r("SELECT COUNT(*) FROM nv WHERE a = 1"), vec!["2"]);
+        run(&db, "CREATE TABLE np3 AS SELECT a, b FROM np").unwrap();
+        assert_eq!(r("SELECT COUNT(*) FROM np3"), vec!["4"]);
+        run(&db, "CREATE TABLE pp (id INT PRIMARY KEY)").unwrap();
+        run(&db, "INSERT INTO pp VALUES (1)").unwrap();
+        run(&db, "CREATE TABLE kid (p INT, FOREIGN KEY (p) REFERENCES pp (id) ON DELETE CASCADE)").unwrap();
+        run(&db, "INSERT INTO kid VALUES (1), (1)").unwrap();
+        assert!(run(&db, "INSERT INTO kid VALUES (2)").is_err());
+        run(&db, "DELETE FROM pp").unwrap();
+        assert_eq!(r("SELECT COUNT(*) FROM kid"), vec!["0"]);
+        // A UNIQUE NOT NULL key alone: still no primary key, MySQL's too.
+        run(&db, "CREATE TABLE u (a INT NOT NULL UNIQUE, b INT)").unwrap();
+        run(&db, "INSERT INTO u VALUES (2, 1), (1, 2)").unwrap();
+        assert!(run(&db, "INSERT INTO u VALUES (1, 3)").is_err());
+        assert_eq!(r("SELECT * FROM u ORDER BY a"), vec!["1,2", "2,1"]);
     }
 }

@@ -92,7 +92,7 @@ Every one of the 48 is here; the list itself grows with what it misses (M5.9).
 |---|---|
 | ✅ M5.1 | Functions: `BIT_AND`/`BIT_OR`/`BIT_XOR`, `ANY_VALUE`, trigonometry, `BIT_COUNT`, `RAND(seed)`, `ORD`, `CHAR(... USING ...)`, `AES_ENCRYPT`/`AES_DECRYPT`, `UUID_TO_BIN`/`BIN_TO_UUID`/`IS_UUID`, `INET_ATON` and its family, `SOUNDEX`, `QUOTE`, `SLEEP`, `BENCHMARK`, `JSON_VALUE ... DEFAULT ... ON EMPTY`, `JSON_STORAGE_SIZE`. Built with every other scalar and aggregate function but those listed under Known gaps in docs/10 |
 | ⬜ M5.2 | Query syntax: `LIKE ... ESCAPE`, row values, `ANY`/`ALL`, a row of a subquery, `NATURAL JOIN`, `SELECT *` over `USING`, `LATERAL`, index hints, `TABLE` and `VALUES`, `INSERT ... SET`, `@v := ...` in a query |
-| ⬜ M5.3 | Schema: tables without a primary key, `BIT`, `CREATE TABLE ... LIKE`, `CREATE TEMPORARY TABLE`, `ALTER ... CONVERT TO`, table options, `ALGORITHM=`/`LOCK=`, indexes on an expression and over the members of a JSON array, writing through a view, `PARTITION BY` |
+| ⬜ M5.3 | Done: tables without a primary key (rows keyed by a hidden id of the statement's time, seed and row number: written order kept; no listing shows it; ALTER keeps it, makes it when a key goes, drops it when one comes; INSERT into such a table takes the serial path), `BIT`. To do: `CREATE TABLE ... LIKE`, `CREATE TEMPORARY TABLE`, `ALTER ... CONVERT TO`, table options, `ALGORITHM=`/`LOCK=`, indexes on an expression and over the members of a JSON array, writing through a view, `PARTITION BY` |
 | ⬜ M5.4 | Triggers, stored procedures, stored functions, events |
 | ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |
 | ⬜ M5.6 | Decimals of 39 to 65 digits, named time zones |

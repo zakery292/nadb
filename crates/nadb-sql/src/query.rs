@@ -4159,7 +4159,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         }
                     }
                     any = true;
-                    for c in &src.def.columns {
+                    for c in src.def.shown() {
                         cols.push(Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown });
                         exprs.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
                     }
@@ -5885,7 +5885,10 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
                     ]);
                 }
             };
-            push("PRIMARY", true, &t.pk);
+            // (A hidden row id is no key to show.)
+            if !t.hidden_key() {
+                push("PRIMARY", true, &t.pk);
+            }
             for ix in &t.indexes {
                 push(&ix.name, ix.unique, &ix.parts);
             }

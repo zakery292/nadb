@@ -742,7 +742,11 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let from: Vec<Option<usize>> = new
         .columns
         .iter()
-        .map(|c| w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)))
+        .map(|c| match c.name == HIDDEN_ROW {
+            // A table still without a primary key keeps its rows' ids.
+            true => old.hidden_key().then(|| old.columns.len() - 1),
+            false => w.cols.iter().find(|x| x.name.eq_ignore_ascii_case(&c.name)).and_then(|x| x.origin.as_ref()).and_then(|o| old.column(o)),
+        })
         .collect();
     // More rows than one entry should carry: copied a chunk at a time into a
     // new id, by `step`, and swapped in at the end (M3.7).
@@ -781,8 +785,8 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     }
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for (_, bytes) in rows {
-        let vals = convert(&old, &new, &from, bytes, ctx)?;
+    for (row, (_, bytes)) in rows.into_iter().enumerate() {
+        let vals = convert(&old, &new, &from, bytes, row, ctx)?;
         put_row(&new, &w.short, &vals, &mut batch, &mut seen, None)?;
         written.push(vals);
     }
@@ -817,7 +821,7 @@ fn referrer_error(name: &str, child: &str, e: String) -> String {
 /// One old row under the new definition: values carried by column, new
 /// columns given their default, generated ones computed, NOT NULL and the
 /// checks asked.
-fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<Value>, String> {
+fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8], row: usize, ctx: &mut Ctx) -> Result<Vec<Value>, String> {
     let ov = row_decode(bytes, old.columns.len())?;
     let mut vals = Vec::with_capacity(new.columns.len());
     for (j, c) in new.columns.iter().enumerate() {
@@ -825,6 +829,8 @@ fn convert(old: &TableDef, new: &TableDef, from: &[Option<usize>], bytes: &[u8],
             Some(i) if c.generated.is_none() => ov[i].clone().coerce(&c.kind).map_err(|e| format!("{} for column '{}': {}", if e.contains("out of range") { "Out of range value" } else { "Data truncated" }, c.name, e))?,
             Some(_) => Value::Null,
             None if c.generated.is_some() => Value::Null,
+            // (One that has lost its primary key: each row a new id.)
+            None if c.name == HIDDEN_ROW => Value::Bytes(ctx.hidden_row_id(row)),
             None => {
                 let d = default_value(c, ctx)?;
                 if d.is_null() && !c.nullable {
@@ -1116,7 +1122,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 let mut bytes = 0;
                 let mut stopped = None;
                 for (k, v) in &page {
-                    let vals = convert(&old, &new, &c.from, v, &mut ctx)?;
+                    let vals = convert(&old, &new, &c.from, v, c.rows as usize, &mut ctx)?;
                     put_row(&new, &short, &vals, &mut batch, &mut seen, Some(rd))?;
                     c.rows += 1;
                     bytes += v.len();

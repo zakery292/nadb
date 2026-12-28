@@ -57,6 +57,10 @@ pub fn catalog_altering_prefix() -> Vec<u8> {
     k
 }
 
+/// The name of the hidden row id of a table without a primary key: no
+/// statement can name it.
+pub const HIDDEN_ROW: &str = "\u{0}row";
+
 /// Smallest key above every key that starts with `p`.
 pub fn prefix_end(p: &[u8]) -> Vec<u8> {
     let mut e = p.to_vec();
@@ -238,11 +242,20 @@ impl TableDef {
                 indexes.push(IdxDef { id, name: c.name.clone(), unique: true, parts: vec![Part { col: i, prefix: None, desc: false }] });
             }
         }
-        let pk = pk.ok_or("tables without a primary key are not supported yet")?;
+        // A table without a primary key: its rows are keyed by a hidden
+        // last column (as InnoDB's row id), given at INSERT (hidden_row_id)
+        // and never shown (M5.3).
+        let mut columns = columns;
+        let pk = match pk {
+            Some(pk) => pk,
+            None => {
+                columns.push(ColDef { name: HIDDEN_ROW.into(), kind: Kind::Bytes { max: Some(64), fixed: false }, stamp: false, nullable: false, default: None, generated: None, on_update_now: false, auto_increment: false });
+                vec![Part { col: columns.len() - 1, prefix: None, desc: false }]
+            }
+        };
         if pk.iter().any(|p| p.prefix.is_some()) {
             return Err("primary keys on a column prefix are not supported".into());
         }
-        let mut columns = columns;
         for p in &pk {
             columns[p.col].nullable = false; // primary key columns are NOT NULL
         }
@@ -263,6 +276,15 @@ impl TableDef {
 
     pub fn column(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+    /// Has the table no primary key of its own (its last column is the
+    /// hidden row id)?
+    pub fn hidden_key(&self) -> bool {
+        self.columns.last().is_some_and(|c| c.name == HIDDEN_ROW)
+    }
+    /// The columns a user sees: all but a hidden row id.
+    pub fn shown(&self) -> &[ColDef] {
+        &self.columns[..self.columns.len() - self.hidden_key() as usize]
     }
     pub fn auto_inc_column(&self) -> Option<usize> {
         self.columns.iter().position(|c| c.auto_increment)

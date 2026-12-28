@@ -21,6 +21,9 @@ pub struct Ctx {
     pub div0: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// What some functions need more.
     pub more: crate::funcs::Extra,
+    /// The random part of this statement's hidden row ids (hidden_row_id),
+    /// drawn at the first.
+    pub row_salt: Option<u64>,
 }
 
 /// Column (qualifier, name) to its text mode.
@@ -231,6 +234,25 @@ pub fn compare_in(a: &Value, b: &Value, mode: Option<TextMode>) -> Option<Orderi
 impl Ctx {
     pub fn new(unix_micros: u64, seed: u64) -> Ctx {
         Ctx { now: format_utc(unix_micros), rng: seed | 1, ..Ctx::default() }
+    }
+    /// A new row's hidden id (a table without a primary key): the
+    /// statement's time, a random part drawn once for the statement, the
+    /// row's number in it. Rows of a statement keep the order they were
+    /// written in, and those of statements at different times too; the
+    /// id is the same on every node (time and seed come with the entry).
+    pub fn hidden_row_id(&mut self, row: usize) -> Vec<u8> {
+        let salt = match self.row_salt {
+            Some(s) => s,
+            None => {
+                let s = self.next();
+                self.row_salt = Some(s);
+                s
+            }
+        };
+        let mut id: Vec<u8> = self.now.bytes().filter(u8::is_ascii_digit).collect();
+        id.extend_from_slice(&salt.to_be_bytes());
+        id.extend_from_slice(&(row as u64).to_be_bytes());
+        id
     }
     fn next(&mut self) -> u64 {
         self.rng ^= self.rng << 13;

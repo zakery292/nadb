@@ -174,7 +174,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
             s(t.comment.as_deref().unwrap_or("")),
         ]);
         }
-        for (ci, c) in t.columns.iter().enumerate() {
+        for (ci, c) in t.shown().iter().enumerate() {
             let sh = &shown[ci];
             let (scale, dtp) = match &c.kind {
                 Kind::Int { .. } => (Some(0), None),
@@ -191,7 +191,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 s("select,insert,update,references"), s(&sh.comment), s(c.generated.as_ref().map(|g| crate::query::expr_text(&g.0)).as_deref().unwrap_or("")), Value::Null,
             ]);
         }
-        let mut keys: Vec<(&str, bool, &[Part])> = vec![("PRIMARY", true, &t.pk)];
+        let mut keys: Vec<(&str, bool, &[Part])> = if t.hidden_key() { Vec::new() } else { vec![("PRIMARY", true, &t.pk)] };
         keys.extend(t.indexes.iter().map(|ix| (ix.name.as_str(), ix.unique, ix.parts.as_slice())));
         for (kname, unique, parts) in &keys {
             if parts.is_empty() {

@@ -190,7 +190,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
                     return Err("a view with * over information_schema is not supported yet: name the columns".into());
                 }
                 let def = cat.get(&full).cloned().or_else(|| cat.views.get(&full).map(|v| v.def.clone())).ok_or_else(|| format!("table {} does not exist", full))?;
-                def.columns.iter().map(|c| c.name.clone()).collect()
+                def.shown().iter().map(|c| c.name.clone()).collect()
             }
         };
         out.extend(names.into_iter().map(|n| (binding.clone(), n)));

@@ -110,7 +110,7 @@ fn now_text(k: &str, p: Option<u32>) -> String {
 /// The CREATE TABLE kept for `t` (None: a view, information_schema).
 fn declaration(cat: &Catalog, t: &TableDef) -> Option<CreateTable> {
     match crate::parse_script(cat.create_sql.get(&t.name)?).ok()?.into_iter().next()?.stmt {
-        Stmt::CreateTable(ct) if ct.columns.len() == t.columns.len() => Some(ct),
+        Stmt::CreateTable(ct) if ct.columns.len() == t.shown().len() => Some(ct),
         _ => None,
     }
 }
@@ -119,7 +119,7 @@ fn declaration(cat: &Catalog, t: &TableDef) -> Option<CreateTable> {
 pub fn columns(cat: &Catalog, t: &TableDef) -> (Vec<Shown>, String) {
     let ct = declaration(cat, t);
     let table = ct.as_ref().map(table_collation).unwrap_or_else(|| default_collation("utf8mb4"));
-    let list = t.columns.iter().enumerate().map(|(i, c)| shown(c, ct.as_ref().map(|ct| &ct.columns[i]), &table)).collect();
+    let list = t.shown().iter().enumerate().map(|(i, c)| shown(c, ct.as_ref().map(|ct| &ct.columns[i]), &table)).collect();
     (list, table)
 }
 
@@ -302,7 +302,10 @@ fn written(t: &TableDef, ct: &CreateTable) -> Option<String> {
         lines.push(l);
     }
     let parts = |ps: &[Part]| ps.iter().map(|p| format!("{}{}{}", name(&t.columns[p.col].name), p.prefix.map(|n| format!("({})", n)).unwrap_or_default(), if p.desc { " DESC" } else { "" })).collect::<Vec<_>>().join(",");
-    lines.push(format!("PRIMARY KEY ({})", parts(&t.pk)));
+    // (A table without one has none to show: its rows' key is hidden.)
+    if !t.hidden_key() {
+        lines.push(format!("PRIMARY KEY ({})", parts(&t.pk)));
+    }
     for unique in [true, false] {
         for ix in t.indexes.iter().filter(|i| i.unique == unique) {
             let decl = ct.indexes.iter().find(|d| d.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&ix.name)));
