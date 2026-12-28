@@ -198,7 +198,7 @@ mod tests {
         assert_eq!((o.note.as_deref(), o.warned.n), (Some("Records: 2  Duplicates: 0  Warnings: 0"), 0));
         let o = d.ok("INSERT IGNORE INTO t VALUES (1,'b',0),(3,'c',3),(3,'d',3)");
         assert_eq!((o.note.as_deref(), o.warned.n), (Some("Records: 3  Duplicates: 2  Warnings: 0"), 2));
-        assert_eq!(d.ok("INSERT INTO t VALUES (1,'a',0),(2,'2x',9),(5,'5',5) ON DUPLICATE KEY UPDATE n = VALUES(n)").note.as_deref(), Some("Records: 3  Duplicates: 2  Warnings: 0"));
+        assert_eq!(d.ok("INSERT INTO t VALUES (1,'a',0),(2,'2x',9),(5,'5',5) ON DUPLICATE KEY UPDATE n = VALUES(n)").note.as_deref(), Some("Records: 3  Duplicates: 1+1  Warnings: 0"));
         assert_eq!(d.ok("REPLACE INTO t VALUES (1,'a',0),(2,'2x',2),(6,'6',6)").note.as_deref(), Some("Records: 3  Duplicates: 1  Warnings: 0"));
         assert_eq!(d.ok("INSERT INTO t VALUES (7,'7',7)").note, None);
         assert_eq!(codes(d.ok("DROP TABLE IF EXISTS a, b").warned), "1051 Unknown table 'app.a'; 1051 Unknown table 'app.b'");

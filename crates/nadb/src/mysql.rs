@@ -823,6 +823,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     for (text, code, state) in [
         ("invalid json text in argument", 3141, "22032"),
         ("invalid json path expression", 3143, "42000"),
+        ("you can't specify target table '", 1093, "HY000"),
         ("invalid data type for json data in argument", 3146, "22032"),
         ("in this situation, path expressions may not", 3149, "42000"),
         ("the path expression '$' is not allowed", 3153, "42000"),
@@ -3299,11 +3300,13 @@ impl Conn {
             let info = j.get("note").and_then(|n| n.str()).unwrap_or("");
             // (Other notes are nadb's own: they are not for the packet.)
             let mut info = info.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
-            // (Rows left as they are count as duplicates with CLIENT_FOUND_ROWS only.)
-            let same = j.get("matched").map_or(0, |v| v.u64()).saturating_sub(affected);
-            if let Some((head, tail)) = info.split_once("Duplicates: ").filter(|_| !self.found_rows && same > 0) {
+            // (Rows left as they are, "+n", count as duplicates with
+            // CLIENT_FOUND_ROWS only.)
+            if let Some((head, tail)) = info.split_once("Duplicates: ") {
                 let (n, rest) = tail.split_once(' ').unwrap_or((tail, ""));
-                info = format!("{}Duplicates: {} {}", head, n.parse::<u64>().unwrap_or(0).saturating_sub(same), rest);
+                if let Some((changed, same)) = n.split_once('+').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) {
+                    info = format!("{}Duplicates: {} {}", head, changed + if self.found_rows { same } else { 0 }, rest);
+                }
             }
             self.ok(affected, packet_id, more, &info);
             return true;

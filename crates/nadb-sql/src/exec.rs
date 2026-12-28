@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{self, Default as Dflt, Expr, Stmt};
+use crate::query::upsert::{Side, Upsert};
 use crate::catalog::*;
 use crate::eval::{eval, lit_value, Ctx};
 use crate::value::{key_encode, row_decode, row_encode, Kind, Value};
@@ -434,9 +435,9 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             // statement (MySQL reads it whole first too, so a table can be
             // copied into itself); its rows go in as constants.
             Some(sel) => {
-                let rs = crate::query::select(sel, cat, rd, ctx, s)?;
-                let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
-                let out = insert_rows(ins, &rows, cat, rd, ctx, s, &mut batch)?;
+                let (rows, side) = crate::query::upsert::rows(ins, sel, cat, rd, ctx, s)?;
+                let rows: Vec<Vec<Expr>> = rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
+                let out = insert_beside(ins, &rows, side, cat, rd, ctx, s, &mut batch)?;
                 Outcome { note: insert_note(ins, rows.len(), &out), ..out }
             }
             None => {
@@ -457,20 +458,43 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
 /// already hold earlier slices of the same statement: a big INSERT can run in
 /// pieces between heartbeats and still become one atomic batch.
 pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+    insert_beside(ins, rows, Side::default(), cat, rd, ctx, s, batch)
+}
+
+/// `side`: what ON DUPLICATE KEY UPDATE reads of the SELECT's tables.
+#[allow(clippy::too_many_arguments)]
+fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     ctx.more.session(s);
-    let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| insert_rows_inner(ins, rows, cat, rd, ctx, s, batch)))?;
+    let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| {
+        crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| {
+            if ins.subqueries {
+                return crate::query::upsert::with_runner(cat, rd, s, || insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch));
+            }
+            insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch)
+        })
+    })?;
     ctx.rows_before += rows.len();
     out.said_id = ctx.more.last_id();
     Ok(out)
 }
 
-fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+#[allow(clippy::too_many_arguments)]
+fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+    // [database.]table.column = ...: the table is the one inserted into.
+    if !ins.named.is_empty() {
+        let full = qualify(s, &ins.table);
+        let (db, short) = full.split_once('.').unwrap_or(("", &full));
+        let own = |p: &&Vec<String>| p[p.len() - 2].eq_ignore_ascii_case(short) && (p.len() < 3 || p[0].eq_ignore_ascii_case(db));
+        if let Some(p) = ins.named.iter().find(|p| !own(p)) {
+            return Err(format!("Unknown column '{}' in 'field list'", p.join(".")));
+        }
+    }
     // Through a view: into its table, the rows checked (CHECK OPTION).
     let ins_view_name = ins.table.clone();
-    if let Some((ins, checks)) = crate::views::insert_through(ins, cat, s)? {
+    if let Some((ins, checks)) = crate::views::insert_through(ins, side, cat, s)? {
         let view = qualify(s, &ins_view_name);
         // (A column of the table the view has not, with no default: 1423.)
-        return crate::checks::with_view_checks(cat, checks, || insert_rows_inner(&ins, rows, cat, rd, ctx, s, batch))
+        return crate::checks::with_view_checks(cat, checks, || insert_rows_inner(&ins, rows, side, cat, rd, ctx, s, batch))
             .map_err(|e| if e.starts_with("Field '") && e.ends_with("' doesn't have a default value") { format!("Field of view '{}' underlying table doesn't have a default value", view) } else { e });
     }
     let name = qualify(s, &ins.table);
@@ -505,32 +529,14 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
             }
         }
     }
-    // (A name of another table must not be taken for the target's own column.)
-    if ins.row_alias.is_none() {
-        let own = |q: &str| q.eq_ignore_ascii_case(&name) || q.eq_ignore_ascii_case(name.rsplit('.').next().unwrap_or(&name));
-        let mut other = None;
-        for (_, e) in &ins.on_duplicate {
-            crate::query::map_cols(e, &mut |q, n| {
-                if let Some(q) = q.filter(|q| !own(q)) {
-                    other.get_or_insert_with(|| format!("{}.{}", q, n));
-                }
-                None
-            });
-        }
-        if let Some(c) = other {
-            return Err(if ins.select.is_some() { format!("ON DUPLICATE KEY UPDATE with a column of the SELECT ({}) is not supported yet: use VALUES(column)", c) } else { format!("Unknown column '{}' in 'field list'", c) });
-        }
+    if ins.subqueries {
+        crate::query::upsert::check_values(&ins.rows, &t, cat, s)?;
     }
-    let aliased: Vec<Expr> = match &ins.row_alias {
-        Some(a) => ins.on_duplicate.iter().map(|(_, e)| row_alias_expr(e, a, &t, &targets)).collect::<Result<_, _>>()?,
-        None => Vec::new(),
+    let upsert = if ins.on_duplicate.is_empty() {
+        None
+    } else {
+        Some(Upsert::new(ins, &t, &targets, side, cat, s)?)
     };
-    let upsert: Vec<(usize, &Expr)> = ins
-        .on_duplicate
-        .iter()
-        .enumerate()
-        .map(|(k, (c, e))| t.column(c).map(|i| (i, aliased.get(k).unwrap_or(e))).ok_or_else(|| format!("unknown column {} in ON DUPLICATE KEY UPDATE", c)))
-        .collect::<Result<_, _>>()?;
     let ai_col = t.auto_inc_column();
     let ai_key = catalog_autoinc_key(t.id);
     let mut counter = {
@@ -619,7 +625,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
         }
         let pk = pk_bytes(&t, &vals);
         let rk = row_key(&t, &pk);
-        if !upsert.is_empty() {
+        if let Some(upsert) = &upsert {
             // ON DUPLICATE KEY UPDATE: the row this one collides with (the
             // primary key first, then unique keys in order) gets the
             // assignments; VALUES(col) is this row's proposed value.
@@ -638,20 +644,8 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
                 let mut new = old.clone();
-                for (ci, e) in &upsert {
-                    let proposed = &vals;
-                    let e = crate::query::map_funcs(&crate::query::for_table(&crate::query::with_session(e, s), &t), &|n, args| match (n, args) {
-                        ("values", [Expr::Col(_, c)]) => t.column(c).map(|i| crate::query::value_lit(&proposed[i])),
-                        _ => None,
-                    });
-                    let snapshot = new.clone();
-                    let look = |_: Option<&str>, n: &str| t.column(n).map(|i| snapshot[i].clone());
-                    let v = eval(&e, &look, ctx)?;
-                    let v = v.into_column(&t.columns[*ci].kind).map_err(|e| crate::value::column_error(&t.columns[*ci].name, e, 1))?;
-                    crate::session::check_date(&t.columns[*ci], &v, s, ins.ignore)?;
-                    new[*ci] = v;
-                }
-                let set: Vec<usize> = upsert.iter().map(|(c, _)| *c).collect();
+                upsert.assign(&mut new, &vals, side.rows.get(rn).map_or(&[], |r| r), ctx, s)?;
+                let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = match crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx) {
                     Err(e) if ins.ignore && crate::checks::is_violation(&e) => {
                         ctx.more.warn(0, e);
@@ -786,13 +780,20 @@ pub fn insert_note(ins: &ast::Insert, rows: usize, out: &Outcome) -> Option<Stri
         return None;
     }
     let n = rows as u64;
+    // (A changed row counts twice in both, one left as it is in `matched` only.)
+    let same = out.matched.saturating_sub(out.affected);
+    let changed = out.affected.saturating_sub(n.saturating_sub(same));
     let twice = if ins.replace {
         out.affected.saturating_sub(n)
-    } else if !ins.on_duplicate.is_empty() {
-        // (A changed row counts twice in both, one left as it is in `matched` only.)
-        n.saturating_sub(out.affected.saturating_sub(2 * out.matched.saturating_sub(n)))
-    } else {
+    } else if ins.on_duplicate.is_empty() {
         n.saturating_sub(out.affected)
+    } else if ins.ignore {
+        n.saturating_sub(out.affected.saturating_sub(changed))
+    } else if ins.select.is_some() {
+        changed
+    } else {
+        // Those left as they are count with CLIENT_FOUND_ROWS only (mysql.rs).
+        return Some(format!("Records: {}  Duplicates: {}{}  Warnings: 0", n, changed, if same > 0 { format!("+{}", same) } else { String::new() }));
     };
     Some(format!("Records: {}  Duplicates: {}  Warnings: 0", n, twice))
 }
@@ -1089,46 +1090,6 @@ pub fn count_rows(t: &TableDef, rd: &dyn Reader) -> u64 {
     rd.count(&prefix(t.id, 0), &prefix(t.id, 1)) as u64
 }
 
-/// An ON DUPLICATE KEY UPDATE value with the row alias resolved, as MySQL:
-/// `new.c` (or a name of the alias's column list) is the proposed value
-/// VALUES(c); a bare name that both the table and the alias have is
-/// ambiguous (review of b00aae3: v = v + new.v was read as the old v).
-fn row_alias_expr(e: &Expr, (alias, cols): &(String, Option<Vec<String>>), t: &TableDef, targets: &[usize]) -> Result<Expr, String> {
-    // The alias's columns: its list, by position over the inserted columns, or the table's.
-    let of_alias = |n: &str| -> Option<usize> {
-        match cols {
-            Some(cs) => cs.iter().position(|a| a.eq_ignore_ascii_case(n)).and_then(|i| targets.get(i).copied()),
-            None => t.column(n),
-        }
-    };
-    let mut err = None;
-    let out = crate::query::map_cols(e, &mut |q, n| {
-        let proposed = |ci: usize| Expr::Func("values".into(), vec![Expr::Col(None, t.columns[ci].name.clone())]);
-        match q {
-            Some(q) if q.eq_ignore_ascii_case(alias) => match of_alias(n) {
-                Some(ci) => Some(proposed(ci)),
-                None => {
-                    err.get_or_insert_with(|| format!("Unknown column '{}.{}' in 'field list'", q, n));
-                    None
-                }
-            },
-            Some(_) => None,
-            None => match (of_alias(n), t.column(n)) {
-                (Some(_), Some(_)) => {
-                    err.get_or_insert_with(|| format!("Column '{}' in field list is ambiguous", n));
-                    None
-                }
-                (Some(ci), None) => Some(proposed(ci)),
-                _ => None,
-            },
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(out),
-    }
-}
-
 /// CREATE TABLE ... [AS] SELECT (M3.1). The catalog keeps a table as its
 /// CREATE TABLE text, so the table is written out as a plain one: the
 /// columns defined, then one for each column of the query not among them,
@@ -1212,7 +1173,7 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
     let mut cat2 = cat.clone();
     cat2.tables.insert(name.clone(), std::sync::Arc::new(TableDef::new(&plain, id, &name)?));
-    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None };
+    let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None, named: Vec::new(), subqueries: false };
     let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
     let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
     Ok((batch, Outcome { affected: out.affected, ..Default::default() }))
@@ -1615,6 +1576,45 @@ mod tests {
         let (mut same_err, mut parallel) = (0, 0);
         for sql in &stmts {
             let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+            let Stmt::Insert(ins) = &stmt else { unreachable!() };
+            let cat = Catalog::load(&a).unwrap();
+            let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+            ctx.row_salt = Some(7);
+            let serial = execute(&stmt, sql, &cat, &a, &mut ctx, &s);
+            let par = match prepare_insert(ins, &cat, &s, &ctx.now, 4, 7) {
+                Ok(Some(p)) => {
+                    parallel += 1;
+                    let mut batch = Batch::default();
+                    commit_prepared(ins, p, &cat, &b, &mut batch).map(|o| (batch, Outcome { note: insert_note(ins, ins.rows.len(), &o), ..o }))
+                }
+                Ok(None) => {
+                    let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+                    ctx.row_salt = Some(7);
+                    execute(&stmt, sql, &cat, &b, &mut ctx, &s)
+                }
+                Err(e) => Err(e),
+            };
+            match (serial, par) {
+                (Ok((sb, so)), Ok((pb, po))) => {
+                    assert_eq!(sb.changes, pb.changes, "batch differs for {}", &sql[..60.min(sql.len())]);
+                    assert_eq!(so, po);
+                    a.apply(&sb);
+                    b.apply(&pb);
+                }
+                (Err(se), Err(pe)) => {
+                    assert_eq!(se, pe);
+                    same_err += 1;
+                }
+                (x, y) => panic!("paths disagree: serial {:?} parallel {:?}", x.map(|v| v.1), y.map(|v| v.1)),
+            }
+        }
+        assert_eq!(*a.0.borrow(), *b.0.borrow());
+        assert!(parallel >= 30, "only {} statements took the parallel path", parallel);
+        let Stmt::Insert(ins) = crate::parse_script(stmts.last().unwrap()).unwrap().remove(0).stmt else { unreachable!() };
+        assert!(prepare_insert(&ins, &Catalog::load(&a).unwrap(), &s, "2026-01-01 00:00:00", 4, 7).unwrap().is_some(), "a keyless table's rows take the parallel path");
+        assert!(same_err >= 1, "no duplicate-key errors were compared");
+    }
+
     /// Measured on MySQL 8.0.45: applications read the key out of the text.
     #[test]
     fn duplicate_entries_are_told_as_mysql_does() {
@@ -1656,45 +1656,6 @@ mod tests {
         assert_eq!(d.err("INSERT INTO o VALUES (4,'abc',9,9,1)"), "Duplicate entry '1' for key 'o.e'");
     }
 
-            let Stmt::Insert(ins) = &stmt else { unreachable!() };
-            let cat = Catalog::load(&a).unwrap();
-            let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
-            ctx.row_salt = Some(7);
-            let serial = execute(&stmt, sql, &cat, &a, &mut ctx, &s);
-            let par = match prepare_insert(ins, &cat, &s, &ctx.now, 4, 7) {
-                Ok(Some(p)) => {
-                    parallel += 1;
-                    let mut batch = Batch::default();
-                    commit_prepared(ins, p, &cat, &b, &mut batch).map(|o| (batch, Outcome { note: insert_note(ins, ins.rows.len(), &o), ..o }))
-                }
-                Ok(None) => {
-                    let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
-                    ctx.row_salt = Some(7);
-                    execute(&stmt, sql, &cat, &b, &mut ctx, &s)
-                }
-                Err(e) => Err(e),
-            };
-            match (serial, par) {
-                (Ok((sb, so)), Ok((pb, po))) => {
-                    assert_eq!(sb.changes, pb.changes, "batch differs for {}", &sql[..60.min(sql.len())]);
-                    assert_eq!(so, po);
-                    a.apply(&sb);
-                    b.apply(&pb);
-                }
-                (Err(se), Err(pe)) => {
-                    assert_eq!(se, pe);
-                    same_err += 1;
-                }
-                (x, y) => panic!("paths disagree: serial {:?} parallel {:?}", x.map(|v| v.1), y.map(|v| v.1)),
-            }
-        }
-        assert_eq!(*a.0.borrow(), *b.0.borrow());
-        assert!(parallel >= 30, "only {} statements took the parallel path", parallel);
-        let Stmt::Insert(ins) = crate::parse_script(stmts.last().unwrap()).unwrap().remove(0).stmt else { unreachable!() };
-        assert!(prepare_insert(&ins, &Catalog::load(&a).unwrap(), &s, "2026-01-01 00:00:00", 4, 7).unwrap().is_some(), "a keyless table's rows take the parallel path");
-        assert!(same_err >= 1, "no duplicate-key errors were compared");
-    }
-
     #[test]
     fn create_insert_constraints() {
         let db = Mem::default();
@@ -1713,7 +1674,7 @@ mod tests {
         assert_eq!(o, Outcome { affected: 2, last_insert_id: 100, note: Some("Records: 2  Duplicates: 0  Warnings: 0".into()), ..Default::default() });
         // A column of the SELECT is not the target's column of that name.
         for (sql, want) in [
-            ("INSERT INTO users (email, sn) SELECT t.email, t.sn FROM users t ON DUPLICATE KEY UPDATE sn = t.sn", "column of the SELECT (t.sn) is not supported yet"),
+            ("INSERT INTO users (email, sn) SELECT u.email, u.sn FROM users u ON DUPLICATE KEY UPDATE sn = u.nn", "Unknown column 'u.nn'"),
             ("INSERT INTO users (email) VALUES ('bob@x.com') ON DUPLICATE KEY UPDATE sn = t.sn", "Unknown column 't.sn'"),
         ] {
             assert!(run(&db, sql).unwrap_err().contains(want), "{}", sql);

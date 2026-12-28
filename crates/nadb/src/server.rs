@@ -2923,7 +2923,7 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
 fn on_a_thread(st: &Stmt, cat: &Catalog, session: &Session) -> bool {
     let looks = match st {
         Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_) | Stmt::CreateView(_) => true,
-        Stmt::Insert(i) => i.select.is_some(),
+        Stmt::Insert(i) => i.select.is_some() || i.subqueries,
         Stmt::CreateTable(c) => c.select.is_some(),
         Stmt::AlterStep => true,
         _ => false,

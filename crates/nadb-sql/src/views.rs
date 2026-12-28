@@ -43,7 +43,7 @@ pub struct View {
     /// The CREATE TABLE of `def`.
     shape: String,
     /// The SELECT, its tables with their database.
-    select: Select,
+    pub(crate) select: Select,
     /// WITH ... CHECK OPTION, and ALGORITHM= (0 UNDEFINED, 1 MERGE, 2 TEMPTABLE).
     pub check: CheckOption,
     pub algorithm: u8,
@@ -1027,7 +1027,7 @@ pub(crate) fn delete_through(d: &Delete, cat: &Catalog, s: &Session) -> Result<O
 /// INSERT through a view: into its table, the view's columns its columns
 /// (all plain columns, MySQL's 1471 otherwise); for a view of a join, the
 /// columns named must be of one table (1393, 1394 without a list).
-pub(crate) fn insert_through(ins: &Insert, cat: &Catalog, s: &Session) -> Result<Option<(Insert, Vec<ViewCheck>)>, String> {
+pub(crate) fn insert_through(ins: &Insert, side: &crate::query::upsert::Side, cat: &Catalog, s: &Session) -> Result<Option<(Insert, Vec<ViewCheck>)>, String> {
     if cat.views.is_empty() {
         return Ok(None);
     }
@@ -1065,12 +1065,44 @@ pub(crate) fn insert_through(ins: &Insert, cat: &Catalog, s: &Session) -> Result
         None => full_name(&t.from, s),
     };
     // ON DUPLICATE KEY UPDATE: the view's columns as the table's.
-    let plain = |e: &Expr| map_cols(e, &mut |_, n| t.col(n).map(crate::query::unqualify));
+    // (Names of the SELECT's tables stay as they are.)
+    let base = table.rsplit('.').next().unwrap_or(&table).to_string();
+    let plain = |e: &Expr| {
+        let (mut other, mut wrong) = (None, None);
+        let out = map_cols(e, &mut |q, n| {
+            let own = q.is_none_or(|q| q.rsplit(crate::query::upsert::OF_DB).next().is_some_and(|q| q.eq_ignore_ascii_case(&name)));
+            let x = match t.col(n).filter(|_| own) {
+                Some(x) if side.of(q, n).is_none() => x,
+                // (Not the column of the table that the view does not show.)
+                x => {
+                    if x.is_some() || side.of(q, n).is_none() && !n.starts_with('@') && !n.eq_ignore_ascii_case("DEFAULT") {
+                        let n = crate::query::upsert::told(q, n);
+                        wrong.get_or_insert(if x.is_some() { format!("Column '{}' in field list is ambiguous", n) } else { format!("Unknown column '{}' in 'field list'", n) });
+                    }
+                    // (Not the table's column of that name, either.)
+                    return side.of(q, n).filter(|_| q.is_none()).map(|b| Expr::Col(Some(b.to_string()), n.to_string()));
+                }
+            };
+            crate::query::walk(x, &mut |x| if let Expr::Col(Some(b), c) = x {
+                if of.as_ref().is_some_and(|o| o != b) {
+                    other = Some(c.clone());
+                }
+            });
+            Some(map_cols(x, &mut |_, c| Some(Expr::Col(Some(base.clone()), c.to_string()))))
+        });
+        match other {
+            Some(c) => Err(format!("ON DUPLICATE KEY UPDATE through join view {} with a column of its other table ({}) is not supported yet", t.view, c)),
+            None => wrong.map_or(Ok(out), Err),
+        }
+    };
     let mut on_duplicate = Vec::new();
     for (c, e) in &ins.on_duplicate {
-        on_duplicate.push((base_column(&t, c)?.1, plain(e)));
+        if crate::query::has_subquery(e) {
+            return Err(format!("a subquery in ON DUPLICATE KEY UPDATE through view {} is not supported yet", t.view));
+        }
+        on_duplicate.push((base_column(&t, c)?.1, plain(e)?));
     }
-    let new = Insert { table, columns: Some(cols), rows: ins.rows.clone(), replace: ins.replace, ignore: ins.ignore, on_duplicate, select: ins.select.clone(), row_alias: None };
+    let new = Insert { table, columns: Some(cols), rows: ins.rows.clone(), replace: ins.replace, ignore: ins.ignore, on_duplicate, select: ins.select.clone(), row_alias: None, named: Vec::new(), subqueries: ins.subqueries };
     let checks = if t.joins.is_empty() { checks_of(&t, s) } else { Vec::new() };
     Ok(Some((new, checks)))
 }

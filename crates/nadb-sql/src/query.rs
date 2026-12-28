@@ -34,6 +34,8 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "upsert.rs"]
+pub(crate) mod upsert;
 #[path = "members.rs"]
 pub(crate) mod members;
 use members::Answer;
