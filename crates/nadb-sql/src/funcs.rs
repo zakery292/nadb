@@ -56,6 +56,18 @@ struct Kept {
     /// Warnings of values worked out ahead (query::fixed), said once
     /// though each thread of a scan works them out.
     said_ahead: std::collections::HashSet<(u16, String)>,
+    /// The first 1292 (a value that is no number or date) since it was
+    /// last asked: a strict write fails with it (session::no_zero_divisor).
+    truncated: Option<String>,
+}
+
+impl Kept {
+    fn add(&mut self, level: crate::warn::Level, code: u16, text: String) {
+        if code == 1292 && level == crate::warn::Level::Warning && self.truncated.is_none() {
+            self.truncated = Some(text.clone());
+        }
+        self.warned.add(level, code, text);
+    }
 }
 
 impl std::fmt::Debug for Extra {
@@ -91,7 +103,20 @@ impl Extra {
         self.quiet_division = s.modes & crate::session::DIVIDE_BY_ZERO != 0;
     }
     pub fn warn(&self, code: u16, text: impl Into<String>) {
-        self.kept().warned.add(crate::warn::Level::Warning, code, text);
+        self.kept().add(crate::warn::Level::Warning, code, text.into());
+    }
+    /// What a quiet try (query::ahead_quietly) must not leave behind.
+    pub(crate) fn hushed(&self) -> (Option<String>, std::collections::HashSet<(u16, String)>) {
+        let k = self.kept();
+        (k.truncated.clone(), k.said_ahead.clone())
+    }
+    pub(crate) fn unhush(&self, (truncated, said): (Option<String>, std::collections::HashSet<(u16, String)>)) {
+        let mut k = self.kept();
+        (k.truncated, k.said_ahead) = (truncated, said);
+    }
+    /// The first 1292 said since the last time this was asked.
+    pub(crate) fn take_truncated(&self) -> Option<String> {
+        self.kept().truncated.take()
     }
     pub fn note(&self, code: u16, text: impl Into<String>) {
         self.kept().warned.add(crate::warn::Level::Note, code, text);
@@ -120,13 +145,13 @@ impl Extra {
         }
     }
     pub(crate) fn warn_at(&self, level: crate::warn::Level, code: u16, text: impl Into<String>) {
-        self.kept().warned.add(level, code, text);
+        self.kept().add(level, code, text.into());
     }
     /// A warning of a value worked out ahead: once for the statement.
     pub(crate) fn warn_ahead(&self, w: crate::warn::Warning) {
         let mut k = self.kept();
         if k.said_ahead.insert((w.code, w.text.clone())) {
-            k.warned.add(w.level, w.code, w.text);
+            k.add(w.level, w.code, w.text);
         }
     }
     /// What `warned` took, back.

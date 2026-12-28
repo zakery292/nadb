@@ -65,6 +65,9 @@ impl Settings {
         if self.safe_updates {
             o += " safe";
         }
+        if self.lax() {
+            o += " lax";
+        }
         if self.exec_max != 0 {
             o += &format!(" mx:{}", self.exec_max);
         }
@@ -72,6 +75,10 @@ impl Settings {
             o += &format!(" rare:{}", w);
         }
         o
+    }
+    /// A mode without STRICT_TRANS_TABLES or STRICT_ALL_TABLES.
+    pub fn lax(&self) -> bool {
+        self.sql_mode.as_deref().is_some_and(|m| !m.split(',').any(|w| matches!(w, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES")))
     }
     pub fn modes(&self) -> u8 {
         self.sql_mode.as_deref().map_or(0, rules::mode_bits) | self.cipher
@@ -83,6 +90,7 @@ impl Settings {
     pub fn fill(&self, s: &mut nadb_sql::exec::Session) {
         s.modes = self.modes();
         s.sql_mode = self.sql_mode.clone();
+        s.lax = self.lax();
         (s.time_zone, s.offset) = self.time_zone.clone();
         s.read_only = self.read_only;
         s.isolation = self.isolation;

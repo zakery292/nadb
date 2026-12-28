@@ -2758,6 +2758,7 @@ impl Asker {
                         }
                         _ if t == "ro" => who.read_only = true,
                         _ if t == "safe" => who.safe_updates = true,
+                        _ if t == "lax" => who.lax = true,
                         _ => who.manual_commit |= t == "manual",
                     }
                 }

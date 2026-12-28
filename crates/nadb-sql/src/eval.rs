@@ -1203,6 +1203,11 @@ pub fn as_float(v: &Value) -> Option<f64> {
 /// What the query layer puts around a decimal that becomes text: the digits
 /// its type has (a quotient holds more).
 pub const SCALE: &str = "as scale";
+/// A text compared with a number, as it is: 1292 if it is no number
+/// (query::texts_compared).
+pub const READ_AS_DOUBLE: &str = "as double read";
+/// A text compared with a date or time, as it is: 1292 if it is none.
+pub const READ_AS_MOMENT: &str = "as datetime read";
 
 /// `IN (SELECT ...)`: the subquery, and the function its rows go through.
 #[allow(clippy::type_complexity)]
@@ -1537,6 +1542,25 @@ fn func(name: &str, a: Vec<Value>, ctx: &mut Ctx) -> Result<Value, String> {
         },
         // (Where there are rows that roll others up, the query layer answers it.)
         "grouping" => return Err("Invalid use of group function".into()),
+        READ_AS_DOUBLE => {
+            let v = arg(0);
+            if let Some(t) = crate::warn::not_a_number(&v, false) {
+                let text = format!("Truncated incorrect DOUBLE value: '{}'", t);
+                if a.len() > 1 {
+                    ctx.more.warn_ahead(crate::warn::Warning { level: crate::warn::Level::Warning, code: 1292, text });
+                } else {
+                    ctx.more.warn(1292, text);
+                }
+            }
+            v
+        }
+        READ_AS_MOMENT => {
+            let v = arg(0);
+            if matches!(v, Value::Text(_) | Value::Bytes(_)) && crate::dates::cast_date(&v, Some(6)).is_null() {
+                ctx.more.warn(1292, format!("Truncated incorrect datetime value: '{}'", crate::warn::shown(&v.to_text().unwrap_or_default())));
+            }
+            v
+        }
         SCALE => match (arg(0), arg(1).as_i128()) {
             (v @ (Value::Dec(..) | Value::Big(_) | Value::Int(_)), Some(d)) => crate::value::with_places(&v, d as u8).unwrap_or(v),
             (v, _) => v,

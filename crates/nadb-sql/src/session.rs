@@ -220,7 +220,24 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
 
 /// A write in which a division by zero is an error, unless the mode or
 /// IGNORE says otherwise.
+/// Under STRICT_TRANS_TABLES or STRICT_ALL_TABLES a value that is no number
+/// or date (1292: WHERE text_column = 0, SET n = s + 0) fails the write, as
+/// MySQL's: it would have changed rows by a guess.
 pub(crate) fn no_zero_divisor<T>(ctx: &mut Ctx, ignore: bool, s: &Session, f: impl FnOnce(&mut Ctx) -> Result<T, String>) -> Result<T, String> {
+    // (What a statement said is new at its start: funcs::Extra::begin.)
+    let strict = !ignore && is_strict(s);
+    let r = no_zero_divisor_here(ctx, ignore, s, f);
+    match ctx.more.take_truncated() {
+        Some(t) if strict && r.is_ok() => Err(t),
+        _ => r,
+    }
+}
+
+pub(crate) fn is_strict(s: &Session) -> bool {
+    !s.lax && s.sql_mode.as_deref().unwrap_or(DEFAULT_SQL_MODE).split(',').any(|w| matches!(w, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES"))
+}
+
+fn no_zero_divisor_here<T>(ctx: &mut Ctx, ignore: bool, s: &Session, f: impl FnOnce(&mut Ctx) -> Result<T, String>) -> Result<T, String> {
     if ignore || s.modes & DIVIDE_BY_ZERO != 0 || ctx.div0.is_some() {
         return f(ctx);
     }

@@ -196,6 +196,9 @@ pub struct Session {
     pub select_limit: Option<u64>,
     /// SET sql_safe_updates = 1.
     pub safe_updates: bool,
+    /// The sql_mode has neither STRICT_TRANS_TABLES nor STRICT_ALL_TABLES
+    /// (on a node, which is not told the mode's words).
+    pub lax: bool,
     /// SET max_execution_time, in milliseconds; 0: none.
     pub exec_max: u64,
     /// @@warning_count and @@error_count: of the statement before.
@@ -393,13 +396,15 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
     let _digits = crate::rare::Digits::of(s);
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
+    crate::query::COMPARED.with(|c| c.borrow_mut().take());
     let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
         Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
         Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(None, &qualify(s, &ct.name), cat, rd, ctx, s, run),
         _ => run(rd, ctx),
     }
-    .map_err(compared_in_write)?;
+    // (With IGNORE it stays the query's error, 1525, as MySQL's.)
+    .map_err(|e| if ignore { e } else { compared_in_write(e) })?;
     // A table an ALTER is copying takes no write and no other DDL until it
     // ends (the server holds them back; this is the last word). Its own
     // steps are what writes there, and a restore of a backup taken
@@ -416,7 +421,8 @@ fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mu
 /// d = 'x' is another error in a write (1292) than in a query (1525).
 fn compared_in_write(e: String) -> String {
     let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime")];
-    match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{} at row 1", is, t))) {
+    let column = crate::query::COMPARED.with(|c| c.borrow_mut().take()).map_or(String::new(), |c| format!(" for column '{}'", c));
+    match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{}{} at row 1", is, t, column))) {
         Some(e) => e,
         None => e,
     }
@@ -3292,7 +3298,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         d.ok("INSERT INTO n (id, d) VALUES (1, '2020-01-05') ON DUPLICATE KEY UPDATE n = VALUES(d) + 0");
         assert_eq!(d.q("SELECT n, g FROM n WHERE id = 1"), "20200105|20200102");
         assert!(d.err("INSERT INTO n (id, d) VALUES (4, '2018-05-05')").contains("violated"));
-        assert_eq!(d.err("UPDATE n SET n = 2 WHERE d = 'x'"), "Incorrect date value: 'x' at row 1");
+        assert_eq!(d.err("UPDATE n SET n = 2 WHERE d = 'x'"), "Incorrect date value: 'x' for column 'd' at row 1");
         assert_eq!(d.q("SELECT id FROM n WHERE d = 'x'"), "ERR Incorrect DATE value: 'x'");
     }
 }

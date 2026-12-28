@@ -1962,7 +1962,54 @@ fn typed(e: &Expr, sources: &Sources, condition: bool) -> Result<Expr, String> {
     }
     let e = if json { as_conditions(e, true, sources) } else if condition { by_number(e, sources) } else { e.clone() };
     let e = bits_of(e, sources)?;
-    as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)
+    Ok(texts_compared(&as_dates(&as_numbers(&as_json(&as_members(&e, sources), sources), sources), sources)?, sources))
+}
+
+/// A text compared with a number is read as a DOUBLE, and a text column
+/// compared with a date as a date: MySQL says 1292 of one that is none
+/// (WHERE s = 0, s IN (1, 2), s < NOW()), and a strict write fails with it.
+/// The value stays as it is.
+fn texts_compared(e: &Expr, sources: &Sources) -> Expr {
+    let mut any = false;
+    walk(e, &mut |x| any |= matches!(x, Expr::Binary(o, ..) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>")) || matches!(x, Expr::In { .. } | Expr::Between { .. }) || matches!(x, Expr::Func(n, _) if n == crate::dates::FIT));
+    if !any {
+        return e.clone();
+    }
+    let column_text = |x: &Expr| matches!(x, Expr::Col(q, n) if !n.starts_with('@') && locate(sources, q.as_deref(), n).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { members: None, .. } | Kind::Bytes { .. })));
+    // (MySQL says nothing of id = USER() when id is a key; nadb does.)
+    let text = |x: &Expr| column_text(x) || matches!(x, Expr::Lit(Lit::Str(_))) || !crate::binfn::is_hex(x) && !is_json(x, sources) && matches!(made_kind(x, sources), Some(Kind::Text { members: None, .. }));
+    let number = |x: &Expr| !matches!(x, Expr::Lit(Lit::Null)) && !crate::binfn::is_hex(x) && date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
+    let dated = |x: &Expr| date_kind(x, sources).is_some_and(|k| matches!(k, Kind::Date | Kind::DateTime { .. }));
+    let on = |x: &Expr| texts_compared(x, sources);
+    // (The side that is a text, against what it is compared with.)
+    let read = |x: &Expr, others: &[&Expr]| {
+        let x2 = on(x);
+        if text(x) && others.iter().any(|o| number(o)) {
+            // (A constant says it once for the statement, not once a row.)
+            let mut fixed = true;
+            walk(x, &mut |y| fixed &= !matches!(y, Expr::Col(..) | Expr::Subquery(_) | Expr::Star));
+            Expr::Func(crate::eval::READ_AS_DOUBLE.into(), if fixed { vec![x2, Expr::Lit(Lit::Bool(true))] } else { vec![x2] })
+        } else if column_text(x) && others.iter().any(|o| dated(o)) {
+            Expr::Func(crate::eval::READ_AS_MOMENT.into(), vec![x2])
+        } else {
+            x2
+        }
+    };
+    match e {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=" | "<=>") => Expr::Binary(o.clone(), Box::new(read(a, &[b])), Box::new(read(b, &[a]))),
+        Expr::In { e: x, list, not } => {
+            let all: Vec<&Expr> = list.iter().collect();
+            Expr::In { e: Box::new(read(x, &all)), list: list.iter().map(|l| read(l, &[x])).collect(), not: *not }
+        }
+        Expr::Between { e: x, lo, hi, not } => Expr::Between { e: Box::new(read(x, &[lo, hi])), lo: Box::new(read(lo, &[x])), hi: Box::new(read(hi, &[x])), not: *not },
+        // A text column that as_dates made a date of (s < NOW()).
+        Expr::Func(n, a) if n == crate::dates::FIT && a.first().is_some_and(column_text) => {
+            let mut a = a.clone();
+            a[0] = Expr::Func(crate::eval::READ_AS_MOMENT.into(), vec![a[0].clone()]);
+            Expr::Func(n.clone(), a)
+        }
+        e => crate::commontype::children(e, &on),
+    }
 }
 
 /// How many bytes a BIT_AND of this gives, if it is a binary string (a
@@ -2022,6 +2069,20 @@ fn grouping_as(e: &Expr, by: &[Expr], rolled: usize) -> Expr {
     })
 }
 
+thread_local! {
+    /// The column whose comparison with a text that is no date failed: a
+    /// write names it in its error (exec::compared_in_write).
+    pub(crate) static COMPARED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `e`, the error of comparing column `x` with a text that is no date.
+fn compared_with(x: &Expr, e: String) -> String {
+    if let Expr::Col(_, n) = x {
+        COMPARED.with(|c| *c.borrow_mut() = Some(n.clone()));
+    }
+    e
+}
+
 /// What is compared with a date is compared as one: a constant becomes the
 /// date's own text ('2026-1-5', '2026-01-05T10:00', 20260105), so that an
 /// index still serves it; anything else is converted row by row.
@@ -2075,10 +2136,10 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             // A column stays itself where it can: it may be indexed.
             (Some(_), Some(k)) if !matches!(a, Expr::Col(..)) => (fit(a, &k)?, b),
             (Some(k), _) => {
-                let b = fit_as(b, &k, true)?;
+                let b = fit_as(b, &k, true).map_err(|e| compared_with(&a, e))?;
                 (a, b)
             }
-            (None, Some(k)) => (fit_as(a, &k, true)?, b),
+            (None, Some(k)) => (fit_as(a, &k, true).map_err(|e| compared_with(&b, e))?, b),
             _ => (a, b),
         })
     };
@@ -2184,8 +2245,10 @@ fn as_dates(e: &Expr, sources: &Sources) -> Result<Expr, String> {
                 if let Some(t) = date_kind(&args[0], sources).and_then(|k| if let Kind::Time { fsp } = k { time_lit(&args[1], fsp) } else { None }) {
                     args[1] = t;
                 }
+                // (It compares, as = does: a text that is no date is an
+                // error, P335.)
                 if let Some(k) = kind(&args[0]) {
-                    args[1] = fit(args[1].clone(), &k)?;
+                    args[1] = fit_as(args[1].clone(), &k, true).map_err(|e| compared_with(&args[0], e))?;
                 }
             }
             // One of several: each as the type of the whole.
@@ -3227,9 +3290,12 @@ fn ahead<T>(ctx: &mut Ctx, f: impl FnOnce(&mut Ctx) -> T) -> T {
 /// `f`, its warnings put in `said` and not said.
 fn ahead_quietly<T>(ctx: &mut Ctx, said: &mut Vec<crate::warn::Warning>, f: impl FnOnce(&mut Ctx) -> T) -> T {
     let before = ctx.more.warned();
+    let hushed = ctx.more.hushed();
     let v = f(ctx);
     said.extend(ctx.more.warned().list);
     ctx.more.put_warned(before);
+    // (What it said is said again only if it is kept: warn_ahead.)
+    ctx.more.unhush(hushed);
     v
 }
 
@@ -9071,6 +9137,58 @@ mod tests {
         let st = crate::parser::parse_script("SELECT 1 FROM a.b UNION SELECT 1 FROM c.d").unwrap().remove(0).stmt;
         let Stmt::Select(sel) = st else { panic!() };
         assert_eq!(tables_read(&sel).len(), 2);
+    }
+
+    // Answers measured on MySQL 8.0.45: a strict write that reads a text as
+    // a number or a date it is not fails (1292); without STRICT, and with
+    // IGNORE, it warns.
+    #[test]
+    fn a_strict_write_refuses_a_text_that_is_no_number() {
+        let db = Mem::default();
+        let lax = Session { lax: true, sql_mode: Some(String::new()), ..sess() };
+        let run_as = |sql: &str, s: &Session| {
+            let stmt = crate::parse_script(sql).map_err(|e| e.to_string())?.remove(0).stmt;
+            let cat = Catalog::load(&db)?;
+            let mut ctx = Ctx { now: "2026-01-01 00:00:00".into(), rng: 1, ..Ctx::default() };
+            let (b, o) = execute(&stmt, sql, &cat, &db, &mut ctx, s)?;
+            for (k, v) in b.changes {
+                match v {
+                    Some(v) => db.0.borrow_mut().insert(k, v),
+                    None => db.0.borrow_mut().remove(&k),
+                };
+            }
+            Ok::<_, String>((o.affected, o.warned.list.iter().map(|w| format!("{} {}", w.code, w.text)).collect::<Vec<_>>().join("; ")))
+        };
+        for sql in ["CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR(40), n INT, UNIQUE KEY (s))", "INSERT INTO t VALUES (1, 'a', 0), (2, '5', 0), (3, '7x', 0)", "CREATE TABLE u (id BIGINT)"] {
+            run(&db, sql).unwrap();
+        }
+        let strict = sess();
+        let fails = |sql: &str, e: &str| assert_eq!(run_as(sql, &strict).err().as_deref(), Some(e), "{}", sql);
+        let a = "Truncated incorrect DOUBLE value: 'a'";
+        fails("UPDATE t SET n = n + 1 WHERE s = 0", a);
+        fails("UPDATE t SET n = n + 1 WHERE s IN (0, 1)", a);
+        fails("UPDATE t SET n = n + 1 WHERE s BETWEEN 0 AND 1", a);
+        fails("UPDATE t SET n = n + 1 WHERE s + 0 > 1", a);
+        fails("UPDATE t SET n = n + 1 WHERE s < NOW()", "Truncated incorrect datetime value: 'a'");
+        fails("UPDATE t SET n = n + 1 WHERE id = 'q'", "Truncated incorrect DOUBLE value: 'q'");
+        fails("DELETE FROM t WHERE s = 0 AND n < 0", a);
+        fails("UPDATE t SET n = s + 0 WHERE id = 1", a);
+        fails("INSERT INTO u SELECT id FROM t WHERE s = 0", a);
+        // (Rows it does not read say nothing; nor does LIKE.)
+        assert_eq!(run_as("UPDATE t SET n = n + 1 WHERE id = 2 AND s = 0", &strict), Ok((0, String::new())));
+        assert_eq!(run_as("UPDATE t SET n = IF(s = 0, 1, 2) WHERE id = 2", &strict).map(|o| o.0), Ok(1));
+        assert_eq!(run_as("UPDATE t SET n = n + 1 WHERE s LIKE 0", &strict), Ok((0, String::new())));
+        let two = "1292 Truncated incorrect DOUBLE value: 'a'; 1292 Truncated incorrect DOUBLE value: '7x'";
+        assert_eq!(run_as("UPDATE IGNORE t SET n = n + 1 WHERE s = 0", &strict), Ok((1, two.into())));
+        assert_eq!(run_as("UPDATE t SET n = n + 1 WHERE s = 0", &lax), Ok((1, two.into())));
+        assert_eq!(q(&db, "SELECT id, n FROM t ORDER BY id"), vec![vec!["1", "2"], vec!["2", "2"], vec!["3", "0"]]);
+        assert_eq!(q(&db, "SELECT COUNT(*) FROM t WHERE s = 0"), vec![vec!["1"]]);
+        // NULLIF compares as = does (P335).
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, d DATE, a VARCHAR(9))").unwrap();
+        run(&db, "INSERT INTO d VALUES (1, '2026-01-01', 'a')").unwrap();
+        assert_eq!(q_err(&db, "SELECT NULLIF(d, 'x') FROM d"), "Incorrect DATE value: 'x'");
+        fails("UPDATE d SET a = 'z' WHERE NULLIF(d, 'x') IS NOT NULL", "Incorrect date value: 'x' for column 'd' at row 1");
+        assert_eq!(q(&db, "SELECT a, NULLIF(d, '2026-01-01'), NULLIF(d, '2026-1-2') FROM d"), vec![vec!["a", "NULL", "2026-01-01"]]);
     }
 
     // Answers measured on MySQL 8.0.45.
