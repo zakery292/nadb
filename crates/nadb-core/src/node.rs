@@ -111,6 +111,9 @@ pub struct Node {
     prevotes: Option<BTreeSet<NodeId>>,
     /// When we last accepted an Append from a Peacekeeper.
     leader_seen: Option<Micros>,
+    /// When this node started: what it promised before is not on disk, so
+    /// it promises again for a whole election timeout (doc nadb/read-lease, b).
+    started: Micros,
     peers: BTreeMap<NodeId, Peer>,
     pending: Vec<Pending>,
 
@@ -223,6 +226,7 @@ impl Node {
             votes: BTreeSet::new(),
             prevotes: None,
             leader_seen: None,
+            started: now,
             peers: BTreeMap::new(),
             pending: Vec::new(),
             out: Vec::new(),
@@ -571,9 +575,16 @@ impl Node {
 
     /// Would we vote for this candidate if it started an election now?
     fn pre_vote_ok(&self, term: Term, last_index: Index, last_term: Term) -> bool {
-        let leader_alive = self.role == Role::Leader
-            || self.leader_seen.is_some_and(|t| self.now < t + self.cfg.election_timeout);
-        term > self.term && !leader_alive && self.vote_rules_ok(last_term, last_index)
+        term > self.term && !self.promised() && self.vote_rules_ok(last_term, last_index)
+    }
+
+    /// Bound by a promise to a Peacekeeper (doc nadb/read-lease): we lead,
+    /// or took an Append within an election timeout, or started within one.
+    /// Meanwhile no vote, real or pre-vote, for anyone else, and no term from
+    /// a vote request: the Peacekeeper may be answering reads on that promise.
+    fn promised(&self) -> bool {
+        let et = self.cfg.election_timeout;
+        self.role == Role::Leader || self.now < self.started + et || self.leader_seen.is_some_and(|t| self.now < t + et)
     }
 
     /// The rules a candidate must pass for our vote, real or pre-vote. Kept in
@@ -857,6 +868,16 @@ impl Node {
         let mterm = msg.term();
         // A pre-vote changes no terms: that is its whole point.
         let prevote = matches!(msg, Message::PreVote { .. } | Message::PreVoteResp { .. });
+        // (a) A vote request while we are promised is refused in our own
+        // term, whose term we do not take (else a pre-vote granted before
+        // our last Append, and then the real vote, would end the promise).
+        if let Message::RequestVote { term, .. } = msg {
+            if term > self.term && self.promised() {
+                let t = self.term;
+                self.send(from, Message::Vote { term: t, granted: false });
+                return;
+            }
+        }
         if mterm > self.term && !prevote {
             let leader = matches!(msg, Message::Append { .. } | Message::Snapshot { .. }).then_some(from);
             self.become_follower(mterm, leader);
