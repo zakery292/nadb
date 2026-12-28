@@ -2712,11 +2712,12 @@ fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
     // one (MySQL turns at 10 to 15 %): in between, so that a plan does not
     // depend on who else is there. A text is folded to be compared, which
     // makes that way dearer (P307), and so do large rows: more than 40 times
-    // their index entry, some 600 bytes (P310).
+    // their index entry, some 600 bytes (P310); over a third of the table it is
+    // read whole at any width (P320).
     let texts = ix.parts.first().is_some_and(|x| matches!(t.columns[x.col].kind, Kind::Text { mode: TextMode::Folded { .. }, .. }));
     let worth = if texts { 8.0 } else { 12.0 };
     let part = read as f64 / index as f64;
-    part * worth > 1.0 && (part * 2.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
+    part * worth > 1.0 && (part * 3.0 > 1.0 || part * worth > all(0).map_or(0.0, |rows| rows as f64 / index as f64 / 40.0))
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
