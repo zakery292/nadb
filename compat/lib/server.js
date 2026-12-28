@@ -21,6 +21,8 @@ class Server {
     this.conn = await mysql.createConnection({ ...asText, typeCast, ...this.at, database: this.database });
     this.conn.on('error', () => {}); // the statement under way gets the error
     await this.conn.query("SET time_zone = '+00:00'");
+    // What is asked here would fill the disk of a small MySQL with its log.
+    if (this.name === 'mysql') await this.conn.query('SET SESSION sql_log_bin = 0').catch(() => {});
     return this;
   }
 

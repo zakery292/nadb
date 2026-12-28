@@ -155,7 +155,7 @@ pub(crate) fn before(name: &str, args: &[crate::value::Value]) -> Vec<Told> {
     let of = |code, text: String, if_null| vec![Told { code, text, if_null }];
     match name {
         "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "pow" | "power" | "sign" | "degrees" | "radians" => {
-            args.iter().filter(|v| matches!(v, Value::Text(_))).filter_map(|v| not_a_number(v, false)).map(|t| Told { code: 1292, text: format!("Truncated incorrect DOUBLE value: '{}'", t), if_null: false }).collect()
+            args.iter().filter(|v| matches!(v, Value::Text(_) | Value::Bytes(_))).filter_map(|v| not_a_number(v, false)).map(|t| Told { code: 1292, text: format!("Truncated incorrect DOUBLE value: '{}'", t), if_null: false }).collect()
         }
         "date" | "year" | "month" | "monthname" | "day" | "dayofmonth" | "dayname" | "dayofweek" | "dayofyear" | "weekday" | "week" | "weekofyear" | "yearweek" | "quarter" | "last_day" | "to_days" | "to_seconds" | "date_format" | "date_add" | "date_sub" | "adddate" | "subdate" => {
             not_date(0).map_or(Vec::new(), |t| of(1292, format!("Incorrect datetime value: '{}'", t), true))

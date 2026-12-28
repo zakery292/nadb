@@ -64,13 +64,21 @@ const TABLES: &[(&str, &[(&str, bool)])] = &[
         ],
     ),
     ("views", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("VIEW_DEFINITION", false), ("CHECK_OPTION", false), ("IS_UPDATABLE", false), ("DEFINER", false), ("SECURITY_TYPE", false), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false)]),
-    ("triggers", &[("TRIGGER_SCHEMA", false), ("TRIGGER_NAME", false), ("EVENT_OBJECT_TABLE", false)]),
-    ("routines", &[("ROUTINE_SCHEMA", false), ("ROUTINE_NAME", false), ("ROUTINE_TYPE", false)]),
+    ("triggers", &[("TRIGGER_CATALOG", false), ("TRIGGER_SCHEMA", false), ("TRIGGER_NAME", false), ("EVENT_MANIPULATION", false), ("EVENT_OBJECT_CATALOG", false), ("EVENT_OBJECT_SCHEMA", false), ("EVENT_OBJECT_TABLE", false), ("ACTION_ORDER", true), ("ACTION_CONDITION", false), ("ACTION_STATEMENT", false), ("ACTION_ORIENTATION", false), ("ACTION_TIMING", false), ("ACTION_REFERENCE_OLD_TABLE", false), ("ACTION_REFERENCE_NEW_TABLE", false), ("ACTION_REFERENCE_OLD_ROW", false), ("ACTION_REFERENCE_NEW_ROW", false), ("CREATED", false), ("SQL_MODE", false), ("DEFINER", false), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false), ("DATABASE_COLLATION", false)]),
+    ("routines", &[("SPECIFIC_NAME", false), ("ROUTINE_CATALOG", false), ("ROUTINE_SCHEMA", false), ("ROUTINE_NAME", false), ("ROUTINE_TYPE", false), ("DATA_TYPE", false), ("CHARACTER_MAXIMUM_LENGTH", true), ("CHARACTER_OCTET_LENGTH", true), ("NUMERIC_PRECISION", true), ("NUMERIC_SCALE", true), ("DATETIME_PRECISION", true), ("CHARACTER_SET_NAME", false), ("COLLATION_NAME", false), ("DTD_IDENTIFIER", false), ("ROUTINE_BODY", false), ("ROUTINE_DEFINITION", false), ("EXTERNAL_NAME", false), ("EXTERNAL_LANGUAGE", false), ("PARAMETER_STYLE", false), ("IS_DETERMINISTIC", false), ("SQL_DATA_ACCESS", false), ("SQL_PATH", false), ("SECURITY_TYPE", false), ("CREATED", false), ("LAST_ALTERED", false), ("SQL_MODE", false), ("ROUTINE_COMMENT", false), ("DEFINER", false), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false), ("DATABASE_COLLATION", false)]),
     // (Asked for by mysqldump: nadb keeps no histograms and no tablespaces.)
     ("column_statistics", &[("SCHEMA_NAME", false), ("TABLE_NAME", false), ("COLUMN_NAME", false), ("HISTOGRAM", false)]),
-    ("files", &[("FILE_NAME", false), ("FILE_TYPE", false), ("TABLESPACE_NAME", false), ("LOGFILE_GROUP_NAME", false), ("ENGINE", false), ("TOTAL_EXTENTS", true), ("INITIAL_SIZE", true), ("EXTENT_SIZE", true), ("EXTRA", false)]),
-    ("partitions", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PARTITION_NAME", false), ("TABLESPACE_NAME", false)]),
+    ("files", &[("FILE_ID", true), ("FILE_NAME", false), ("FILE_TYPE", false), ("TABLESPACE_NAME", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("LOGFILE_GROUP_NAME", false), ("LOGFILE_GROUP_NUMBER", true), ("ENGINE", false), ("FULLTEXT_KEYS", false), ("DELETED_ROWS", false), ("UPDATE_COUNT", false), ("FREE_EXTENTS", true), ("TOTAL_EXTENTS", true), ("EXTENT_SIZE", true), ("INITIAL_SIZE", true), ("MAXIMUM_SIZE", true), ("AUTOEXTEND_SIZE", true), ("CREATION_TIME", false), ("LAST_UPDATE_TIME", false), ("LAST_ACCESS_TIME", false), ("RECOVER_TIME", false), ("TRANSACTION_COUNTER", false), ("VERSION", true), ("ROW_FORMAT", false), ("TABLE_ROWS", false), ("AVG_ROW_LENGTH", false), ("DATA_LENGTH", false), ("MAX_DATA_LENGTH", false), ("INDEX_LENGTH", false), ("DATA_FREE", true), ("CREATE_TIME", false), ("UPDATE_TIME", false), ("CHECK_TIME", false), ("CHECKSUM", false), ("STATUS", false), ("EXTRA", false)]),
+    ("partitions", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("PARTITION_NAME", false), ("SUBPARTITION_NAME", false), ("PARTITION_ORDINAL_POSITION", true), ("SUBPARTITION_ORDINAL_POSITION", true), ("PARTITION_METHOD", false), ("SUBPARTITION_METHOD", false), ("PARTITION_EXPRESSION", false), ("SUBPARTITION_EXPRESSION", false), ("PARTITION_DESCRIPTION", false), ("TABLE_ROWS", true), ("AVG_ROW_LENGTH", true), ("DATA_LENGTH", true), ("MAX_DATA_LENGTH", true), ("INDEX_LENGTH", true), ("DATA_FREE", true), ("CREATE_TIME", false), ("UPDATE_TIME", false), ("CHECK_TIME", false), ("CHECKSUM", true), ("PARTITION_COMMENT", false), ("NODEGROUP", false), ("TABLESPACE_NAME", false)]),
     ("engines", &[("ENGINE", false), ("SUPPORT", false), ("COMMENT", false), ("TRANSACTIONS", false), ("XA", false), ("SAVEPOINTS", false)]),
+    ("events", &[("EVENT_CATALOG", false), ("EVENT_SCHEMA", false), ("EVENT_NAME", false), ("DEFINER", false), ("TIME_ZONE", false), ("EVENT_BODY", false), ("EVENT_DEFINITION", false), ("EVENT_TYPE", false), ("EXECUTE_AT", false), ("INTERVAL_VALUE", false), ("INTERVAL_FIELD", false), ("SQL_MODE", false), ("STARTS", false), ("ENDS", false), ("STATUS", false), ("ON_COMPLETION", false), ("CREATED", false), ("LAST_ALTERED", false), ("LAST_EXECUTED", false), ("EVENT_COMMENT", false), ("ORIGINATOR", true), ("CHARACTER_SET_CLIENT", false), ("COLLATION_CONNECTION", false), ("DATABASE_COLLATION", false)]),
+    ("parameters", &[("SPECIFIC_CATALOG", false), ("SPECIFIC_SCHEMA", false), ("SPECIFIC_NAME", false), ("ORDINAL_POSITION", true), ("PARAMETER_MODE", false), ("PARAMETER_NAME", false), ("DATA_TYPE", false), ("CHARACTER_MAXIMUM_LENGTH", true), ("CHARACTER_OCTET_LENGTH", true), ("NUMERIC_PRECISION", true), ("NUMERIC_SCALE", true), ("DATETIME_PRECISION", true), ("CHARACTER_SET_NAME", false), ("COLLATION_NAME", false), ("DTD_IDENTIFIER", false), ("ROUTINE_TYPE", false)]),
+    ("profiling", &[("QUERY_ID", true), ("SEQ", true), ("STATE", false), ("DURATION", true), ("CPU_USER", true), ("CPU_SYSTEM", true), ("CONTEXT_VOLUNTARY", true), ("CONTEXT_INVOLUNTARY", true), ("BLOCK_OPS_IN", true), ("BLOCK_OPS_OUT", true), ("MESSAGES_SENT", true), ("MESSAGES_RECEIVED", true), ("PAGE_FAULTS_MAJOR", true), ("PAGE_FAULTS_MINOR", true), ("SWAPS", true), ("SOURCE_FUNCTION", false), ("SOURCE_FILE", false), ("SOURCE_LINE", true)]),
+    ("view_table_usage", &[("VIEW_CATALOG", false), ("VIEW_SCHEMA", false), ("VIEW_NAME", false), ("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false)]),
+    ("view_routine_usage", &[("TABLE_CATALOG", false), ("TABLE_SCHEMA", false), ("TABLE_NAME", false), ("SPECIFIC_CATALOG", false), ("SPECIFIC_SCHEMA", false), ("SPECIFIC_NAME", false)]),
+    ("character_sets", &[("CHARACTER_SET_NAME", false), ("DEFAULT_COLLATE_NAME", false), ("DESCRIPTION", false), ("MAXLEN", true)]),
+    ("collations", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false), ("ID", true), ("IS_DEFAULT", false), ("IS_COMPILED", false), ("SORTLEN", true), ("PAD_ATTRIBUTE", false)]),
+    ("collation_character_set_applicability", &[("COLLATION_NAME", false), ("CHARACTER_SET_NAME", false)]),
     (PROCESSLIST, &[("ID", true), ("USER", false), ("HOST", false), ("DB", false), ("COMMAND", false), ("TIME", true), ("STATE", false), ("INFO", false)]),
 ];
 
@@ -168,6 +176,12 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 crate::ast::CheckOption::Local => "LOCAL",
                 crate::ast::CheckOption::Cascaded => "CASCADED",
             }), s(if crate::views::updatable(v, cat, &crate::exec::Session { database: db.to_string(), ..Default::default() }) { "YES" } else { "NO" }), s(&v.definer), s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]);
+            let mut read: Vec<(String, String)> = crate::query::tables_read(&v.select).iter().map(|r| (r.db.clone().unwrap_or_else(|| db.to_string()), r.name.clone())).collect();
+            read.sort();
+            read.dedup();
+            for (d, r) in read {
+                data.entry("view_table_usage").or_default().push(vec![s("def"), s(db), s(name), s("def"), s(&d), s(&r)]);
+            }
             data.entry("tables").or_default().push([s("def"), s(db), s(name), s("VIEW")].into_iter().chain(std::iter::repeat_n(null.clone(), 16)).chain([s("VIEW")]).collect());
         }
         if t.id >= BASE {
@@ -175,7 +189,11 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
         }
         let (shown, table_collation) = crate::describe::columns(cat, t);
         if view.is_none() {
-        data.entry("partitions").or_default().push(vec![s("def"), s(db), s(name), null.clone(), null.clone()]);
+        data.entry("partitions").or_default().push([s("def"), s(db), s(name)].into_iter().chain((3..25).map(|i| match i {
+            12..=17 => n(0),
+            22 => s(""),
+            _ => null.clone(),
+        })).collect());
         data.entry("tables").or_default().push(vec![
             s("def"), s(db), s(name), s("BASE TABLE"), s("nadb"), n(10), s("Dynamic"), n(0), n(0), n(0), n(0), n(0), n(0),
             crate::describe::next_auto_increment(t, base).map(Value::UInt).unwrap_or(Value::Null), null.clone(), null.clone(), null.clone(), s(&table_collation), null.clone(), s(""),
@@ -210,7 +228,7 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 // (A key on an expression: no column, the expression.)
                 let fx = t.key_expr(p.col);
                 data.entry("statistics").or_default().push(vec![
-                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), n(0),
+                    s("def"), s(db), s(name), n(!unique as u64), s(db), s(kname), n(i as u64 + 1), if fx.is_some() { null.clone() } else { s(&c.name) }, s(if p.desc { "D" } else { "A" }), null.clone(),
                     p.prefix.map(|x| Value::UInt(x as u64)).unwrap_or(Value::Null), null.clone(), s(if c.nullable { "YES" } else { "" }), s("BTREE"), s(""), s(""), s("YES"), fx.as_deref().map(s).unwrap_or(null.clone()),
                 ]);
                 if *unique && fx.is_none() {
@@ -242,6 +260,14 @@ pub fn build<'a>(cat: &Catalog, base: &'a dyn Reader) -> InfoSchema<'a> {
                 s("def"), s(db), s(&fname), s("def"), s(&rdb), s(&cat.get(&format!("{}.{}", rdb, rt)).map(|p| crate::fk::referenced_key(p, &fk.ref_columns)).unwrap_or_else(|| "PRIMARY".into())), s("NONE"), s(&rule(&fk.on_update)), s(&rule(&fk.on_delete)), s(name), s(&rt),
             ]);
         }
+    }
+    data.insert("character_sets", crate::names::character_sets().into_iter().map(|mut r| {
+        r.swap(1, 2);
+        r
+    }).collect());
+    for c in crate::names::collations() {
+        data.entry("collations").or_default().push(vec![s(&c.name), s(c.charset), n(c.id), s(if c.default { "Yes" } else { "" }), s("Yes"), n(c.sort), s(c.pad)]);
+        data.entry("collation_character_set_applicability").or_default().push(vec![s(&c.name), s(c.charset)]);
     }
     if let Some(rows) = PROCESSES.with(|p| p.borrow().clone()) {
         data.insert(PROCESSLIST, rows);

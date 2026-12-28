@@ -441,9 +441,13 @@ it is the default: nadb would forget it.
   (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,
   `NO_ENGINE_SUBSTITUTION`, `NO_DIR_IN_CREATE` and `IGNORE_SPACE` are taken
   without effect. Without STRICT nadb stays strict: a value that does not fit is
-  refused where MySQL cuts it and warns. Modes that change what a statement
-  means are refused (1235): `ANSI_QUOTES`, `ANSI`, `PIPES_AS_CONCAT`,
-  `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`, `REAL_AS_FLOAT`,
+  refused where MySQL cuts it and warns. `ANSI`, `ANSI_QUOTES`,
+  `PIPES_AS_CONCAT` and `REAL_AS_FLOAT` are followed (`ansi.rs` writes the
+  statement as nadb reads it); refused in them: `||` in a CREATE or ALTER, and
+  SHOW CREATE with ANSI_QUOTES. (There a computed column without `AS` is headed
+  `` `a` + 1 `` where MySQL heads it `"a" + 1`.) Other modes that change what a statement
+  means are refused (1235):
+  `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`,
   `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
@@ -457,9 +461,15 @@ it is the default: nadb would forget it.
   offset, and refused with a clear text: a literal DEFAULT of a TIMESTAMP
   column, and an ALTER that rewrites a table that has one; and `SHOW CREATE
   TABLE` shows such a DEFAULT in UTC. Prepared rows go in one by one then.
-- `timestamp`, `insert_id`, `last_insert_id`, `sql_select_limit`,
-  `auto_increment_increment`, `auto_increment_offset` and `sql_auto_is_null` are
-  refused (1235) unless set to their default. Others are passed over.
+- **sql_select_limit** cuts a SELECT without a LIMIT of its own, and the lists
+  of SHOW; not the SELECT of an INSERT or CREATE TABLE.
+- **sql_safe_updates**: an UPDATE or DELETE without LIMIT that finds its rows by
+  no key is 1175. One of joined tables is then refused (1235).
+- `insert_id`, `last_insert_id`, `auto_increment_increment`,
+  `auto_increment_offset`, `sql_auto_is_null`, `lc_time_names`,
+  `default_week_format` and `div_precision_increment` are refused (1235) unless
+  set to their default, and so is SET NAMES of another character set than
+  UTF-8. Others are passed over.
 - `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
@@ -509,7 +519,9 @@ compared by `compat/parts/moments.js`):
 - **A time in the statement** or in a parameter, `ts = '2026-10-25 01:30:00'`,
   `IN`, `BETWEEN`, `<=`, is what the clock says too: both moments, by a key and
   without one, so an UPDATE or DELETE changes the same rows whatever the plan.
-  (MySQL finds only the first of the two by a key.) `ts` written with an offset,
+  (MySQL finds only the first of the two by a key.) A time in the hour that is
+  missing in spring is no row's time: `=` finds nothing. (MySQL finds by a key the
+  row at the end of the gap.) `ts` written with an offset,
   `'2026-10-25 01:30:00+00:00'`, is turned into the time of the zone first; to find
   one of the two, compare `UNIX_TIMESTAMP(ts)`.
 
@@ -556,33 +568,44 @@ the review fixes (the list grew by 6 checks):
 | mysql2 | 31 / 31 (100 %) |
 | Sequelize | 22 / 23 (95.7 %) |
 
-Latest, with `ALTER TABLE`, bracketed joins and dates: mysql2 34 / 34,
+Latest, 2026-12-28, also with `--against` a MySQL 8.0.45: mysql2 37 / 37,
 Sequelize 23 / 23 (100 % of this list, which is not all of MySQL).
-With `--against` a MySQL 8.0.45, 32 / 34 of mysql2: a binary parameter given
-back by `SELECT ?` is a Buffer (MySQL: text), and the AUTO_INCREMENT counter
-does not skip a number after a refused insert (MySQL's does).
 
 `check.js` also runs the features of MySQL listed in `compat/features.js`, a
 few statements each, on both servers. 2026-12-28, against MySQL 8.0.45:
 
 | Features | Same answer | Different | Refused |
 |---|---|---|---|
-| Queries | 22 | 0 | 1 |
-| Joins | 9 | 0 | 0 |
-| Subqueries and sets | 12 | 0 | 0 |
-| Window functions | 3 | 0 | 0 |
-| JSON | 10 | 0 | 3 |
-| Numbers | 14 | 0 | 1 |
-| Text | 20 | 0 | 5 |
-| Dates and times | 8 | 1 | 0 |
-| Writes | 16 | 0 | 0 |
-| Transactions and locks | 6 | 0 | 1 |
-| Schema | 18 | 0 | 9 |
-| Session and information | 16 | 2 | 3 |
-| All 181, of which one could not be asked | 154 | 3 | 23 |
+| Queries | 31 | 0 | 4 |
+| Joins | 15 | 0 | 0 |
+| Subqueries and sets | 19 | 0 | 0 |
+| Window functions | 19 | 0 | 0 |
+| JSON | 33 | 0 | 4 |
+| Numbers | 61 | 0 | 0 |
+| Text | 66 | 0 | 12 |
+| Dates and times | 69 | 0 | 1 |
+| Writes | 34 | 0 | 5 |
+| Transactions and locks | 13 | 1 | 0 |
+| Schema | 46 | 4 | 26 |
+| Session and information | 79 | 4 | 46 |
+| Comparing and deciding | 42 | 0 | 0 |
+| Aggregates | 19 | 0 | 0 |
+| Information and others | 35 | 0 | 6 |
+| Types | 39 | 1 | 0 |
+| Partitions | 0 | 0 | 5 |
+| Programs in the server | 0 | 0 | 8 |
+| All 767 | 620 | 10 | 117 |
 
-The list was chosen by hand and its features weigh the same, common or rare,
-so 154 of 181 is no measure of how many applications run.
+Of the other 20, 3 are never to come (spatial, XA, being a replication source),
+16 are not asked (most of them accounts) and 1 is one this MySQL cannot do itself.
+Different: `LOCK TABLES` holds nothing back, every `ENGINE` is nadb's own, `FLOAT(7,3)` does not round, a named `CHECK` is shown as it
+was written, `SHOW INDEX` has no `Cardinality`, `SHOW OPEN TABLES` is empty and
+`OPTIMIZE TABLE` words its note differently.
+
+The list has a line for every function, statement, type and clause that we know
+of in MySQL 8.0, or a reason why not (`check.js --coverage` goes through the
+topics of MySQL's own help and names those without a line). They weigh the same, common or rare, so 620 of 767 is no measure of how many applications run:
+for that ask `nadb check` about your own dump and code (`12-check.md`).
 
 `compat/compare.js` asks both servers the same random and fixed statements
 (joins, nesting, numbers, dates, JSON, windows, `UNION`, views, `GROUP BY`,
@@ -674,7 +697,6 @@ not look again.) To mend a table:
 - `ANY_VALUE` in the total row of a `WITH ROLLUP` is of the first row (MySQL: the
   last). `BIT_COUNT(-1e30)` is cut to 64 bits (MySQL: 1690).
   `JSON_STORAGE_SIZE` counts a decimal as a double.
-  `SET max_execution_time` ends nothing.
 - A user variable or a parameter in `ORDER BY` or `GROUP BY` is a constant, as
   in MySQL; only a number written there is the position of a column. A `SET`
   of several variables reads the values from before it, and sets none if one

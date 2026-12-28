@@ -298,7 +298,7 @@ impl Upsert {
                 return Err(x);
             }
             let e = into_kind(&with_session(&mark_subqueries(&e, cat, s), s), &t.columns[ci].kind, &sources);
-            out.push((ci, as_numbers(&as_json(&as_members(&e, &sources), &sources), &sources)));
+            out.push((ci, super::to_write(&e, &sources)?));
         }
         Ok(Upsert { t: t.clone(), scope, cols, row: ins.row_alias.as_ref().map(|_| targets.to_vec()), sets: out, modes })
     }

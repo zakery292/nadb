@@ -317,6 +317,25 @@ const NUM_FLAG: u16 = 32768;
 
 /// MySQL type of a column from nadb's type name (`int unsigned`,
 /// `decimal(6,2)`, `varchar(20)`, ...); None = a computed value.
+/// ALTER DATABASE to the character set and collation that nadb gives every
+/// table that names none: nothing to do.
+fn as_it_is(sql: &str) -> bool {
+    use nadb_sql::lexer::Tok;
+    let toks = nadb_sql::lexer::tokenize(sql).unwrap_or_default();
+    let words: Vec<String> = toks.iter().take_while(|t| !matches!(t.tok, Tok::End | Tok::Sym(";"))).filter(|t| t.tok != Tok::Sym("=")).map(|t| match &t.tok { Tok::Word(w) | Tok::Quoted(w) | Tok::Str(w) => w.to_ascii_lowercase(), _ => "?".into() }).collect();
+    let mut w = words.iter().map(|w| w.as_str()).skip(1);
+    if !matches!(w.next(), Some("database" | "schema")) {
+        return false;
+    }
+    let mut rest: Vec<&str> = w.collect();
+    if !matches!(rest.first(), Some(&("default" | "character" | "charset" | "collate"))) && !rest.is_empty() {
+        rest.remove(0);
+    }
+    rest.retain(|w| *w != "default");
+    let rest = rest.join(" ").replace("character set", "charset");
+    matches!(rest.as_str(), "charset utf8mb4" | "collate utf8mb4_0900_ai_ci" | "charset utf8mb4 collate utf8mb4_0900_ai_ci")
+}
+
 /// A LONGTEXT or LONGBLOB that no table's column gives (REGEXP_REPLACE's
 /// result) goes as LONG_BLOB (251), a column of one as BLOB (252), as
 /// MySQL (P179).
@@ -675,11 +694,10 @@ fn decode_params(b: &[u8], n: usize, types: &mut Vec<(u8, bool)>, long: &HashMap
                 // DECIMAL/NEWDECIMAL arrive as text: keep them numbers.
                 if matches!(t, 0 | 246) && std::str::from_utf8(d).is_ok_and(|s| nadb_sql::value::float_text(s).is_some()) {
                     String::from_utf8_lossy(d).into_owned()
-                } else if matches!(t, 249..=252) {
-                    // BLOB parameters (a Buffer in mysql2) are bytes, even
-                    // when they happen to be valid UTF-8.
-                    format!("X'{}'", d.iter().map(|b| format!("{:02x}", b)).collect::<String>())
                 } else {
+                    // (A BLOB, a Buffer in mysql2, is a text of the
+                    // connection too, as MySQL: ? = 'AB' is true for 'ab'.
+                    // One that is not UTF-8 stays bytes.)
                     quote(d)
                 }
             }
@@ -975,7 +993,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     if d.contains("invalid json text: ") {
         return (3140, "22032");
     }
-    if d.starts_with("column ") && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
+    if (d.starts_with("column ") || d.contains("' for column '") || d.contains("' at row ")) && ["date", "datetime", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
         return (1292, "22007");
     }
     if ["datetime", "date", "time"].iter().any(|t| d.contains(&format!("incorrect {} value: '", t))) {
@@ -1059,6 +1077,8 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d.starts_with("key '") && d.contains("doesn't exist in table '") => (1176, "42000"),
         _ if d.starts_with("column '") && d.ends_with("' specified twice") => (1110, "42000"),
         _ if d.starts_with("key column '") => (1072, "42000"),
+        _ if d.starts_with("you are using safe update mode") => (1175, "HY000"),
+        _ if d.starts_with("unknown database '") => (1049, "42000"),
         _ if d.contains("unknown column") => (1054, "42S22"),
         _ if d.starts_with("column '") && d.ends_with("is ambiguous") => (1052, "23000"),
         _ if d.starts_with("not unique table/alias") => (1066, "42000"),
@@ -1149,6 +1169,8 @@ struct Conn {
     warned_before: (u64, u64),
     /// The user variables that the next answer's last row sets: column,
     /// counted from the last one?, name; and whether that row is certain.
+    /// SELECT ... INTO @a, @b: the variables its one row sets.
+    into: Option<Vec<String>>,
     assigns: Option<(Vec<(usize, bool, String)>, bool)>,
     /// This account's grant rows and when they were read (None inside:
     /// no grants table yet, so every account may do everything).
@@ -1331,6 +1353,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     open_checked: None,
                     closing: false,
                     assigns: None,
+                    into: None,
                     grants: None,
                     id,
                     last_insert_id: 0,
@@ -1477,7 +1500,7 @@ impl Conn {
         let _due = nadb_store::cpu::due_by(due);
         ctx.more.stop = Some(self.process.stopper());
         let (s, cat) = (self.session(), nadb_sql::catalog::Catalog::default());
-        let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)))?;
+        let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select_limited(sel, &cat, &Empty, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)))?;
         Ok(crate::server::result_json(&rs, 0, 0, &ctx.more))
     }
 
@@ -1538,6 +1561,7 @@ impl Conn {
                 if t.next().is_some() {
                     return Err(syntax());
                 }
+                let text = crate::ansi::read(&text, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
                 // The name is free from here on, also if the new text is refused.
                 self.named.remove(&key);
                 // Read with a value in each place, as EXECUTE will send it.
@@ -1672,7 +1696,13 @@ impl Conn {
             let item = depth == 0 && word(0, "SELECT") && (i == 1 || sym(i - 1, ",")) && !(0..i).any(|k| word(k, "FROM"));
             let last = matches!(toks.get(j + 1).map(|t| &t.tok), None | Some(Tok::End | Tok::Sym("," | ";"))) || word(j + 1, "FROM");
             out.push_str(&sql[at..toks[i].start]);
-            out.push_str(&v);
+            // (NULL too is a number here.)
+            let ty = match (op, v.as_str()) {
+                ("all" | "used", _) => Some("UNSIGNED"),
+                (_, "null") => Some("SIGNED"),
+                _ => None,
+            };
+            out.push_str(&ty.map_or(v.clone(), |ty| format!("CAST({} AS {})", v, ty)));
             if item && last {
                 out.push_str(&format!(" AS `{}`", sql[toks[i].start..toks[j].end].replace('`', "``")));
             }
@@ -2586,8 +2616,11 @@ impl Conn {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
                     } else if let Err(e) = crate::rawtext::text(body) {
                         self.err(1300, "HY000", &e);
+                    } else if let Err(e) = crate::ansi::read(&crate::rawtext::text(body).unwrap_or_default(), self.set.sql_mode.as_deref()) {
+                        self.err(1235, "42000", &e);
                     } else {
-                    let sql = crate::rawtext::text(body).unwrap_or_default().into_owned();
+                    let sql = crate::rawtext::text(body).unwrap_or_default();
+                    let sql = crate::ansi::read(&sql, self.set.sql_mode.as_deref()).unwrap_or_default().into_owned();
                     let at = placeholders(&sql);
                     self.warned = said_by_words(&sql);
                     let id = self.next_stmt;
@@ -2714,7 +2747,11 @@ impl Conn {
         let n = stmts.len();
         for (k, s) in stmts.iter().enumerate() {
             let more = k + 1 < n;
-            if !self.one(s.trim().trim_end_matches(';'), binary.is_some(), more) {
+            let s = match crate::ansi::read(s.trim().trim_end_matches(';'), self.set.sql_mode.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return self.err(1235, "42000", &e),
+            };
+            if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }
         }
@@ -2809,7 +2846,7 @@ impl Conn {
         let rows = crate::processes::rows((!all).then_some((&who.0, &who.1)));
         let (cat, s, mut ctx) = (nadb_sql::catalog::Catalog::default(), self.session(), local_ctx());
         let run = || match of {
-            Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s),
+            Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &Empty, &mut ctx, &s),
             Stmt::Show(Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &Empty, &mut ctx, &s),
             _ => Err("not a query".into()),
         };
@@ -2921,6 +2958,12 @@ impl Conn {
                         Ok(text) => self.one_inner(&text, binary, more),
                         Err(ans) => self.answer(&ans, false, more, false),
                     };
+                }
+                Some(Ok(crate::uservars::Plan::Into { sql, names })) => {
+                    self.into = Some(names);
+                    let done = self.one_inner(&sql, binary, more);
+                    self.into = None;
+                    return done;
                 }
                 Some(Ok(crate::uservars::Plan::Reads { sql, sets, many })) => {
                     self.assigns = Some((sets, many));
@@ -3047,6 +3090,26 @@ impl Conn {
                 self.set.next = access.or(self.set.next);
                 return self.begin_tx(more, true, crate::settings::with_snapshot(sql));
             }
+            Ok(Some(Stmt::Commit | Stmt::Rollback)) if crate::settings::ends(sql) != crate::settings::End::Plain => {
+                let what = if matches!(&parsed, Ok(Some(Stmt::Commit))) { "COMMIT" } else { "ROLLBACK" };
+                let read_only = self.tx_read_only;
+                let end = crate::settings::ends(sql);
+                if end == crate::settings::End::Unknown {
+                    self.err(1064, "42000", &format!("You have an error in your SQL syntax: {} takes WORK, AND [NO] CHAIN and [NO] RELEASE", what));
+                    return false;
+                }
+                let was = self.sql.tx.is_some();
+                if was && !self.end_tx(what, more) {
+                    return false;
+                }
+                self.closing |= end == crate::settings::End::Release;
+                // (AND CHAIN: the next begins at once, as this one was.)
+                if end == crate::settings::End::Chain && was {
+                    self.set.next = Some(read_only);
+                    return self.begin_tx(more, true, false);
+                }
+                return self.ok_after(more);
+            }
             Ok(Some(Stmt::Commit | Stmt::Rollback)) if self.sql.tx.is_none() => {
                 (self.set.next, self.set.next_isolation) = (None, None);
                 self.ok(0, 0, more, "");
@@ -3150,6 +3213,8 @@ impl Conn {
                         }
                         Change::Cipher(m) => self.set.cipher = m,
                         Change::ConcatMax(n) => self.set.concat_max = if n == nadb_sql::session::CONCAT_MAX { 0 } else { n },
+                        Change::SelectLimit(n) => self.set.select_limit = (n < u64::MAX).then_some(n),
+                        Change::SafeUpdates(on) => self.set.safe_updates = on,
                         Change::Stamp(n) => self.set.stamp = n,
                         Change::ExecMax(n) => self.set.exec_max = n,
                         Change::Notes(on) => self.set.no_notes = !on,
@@ -3217,7 +3282,7 @@ impl Conn {
                 let w = w.as_str();
                 // (ALTER TABLE t DISABLE | ENABLE KEYS: around the rows of
                 // every table in a mysqldump file.)
-                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && crate::restore::harmless(w, sql)) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
+                if matches!(w, "LOCK" | "UNLOCK" | "SAVEPOINT" | "RELEASE" | "FLUSH") || (w == "ALTER" && (crate::restore::harmless(w, sql) || as_it_is(sql))) || (w == "CREATE" && matches!(second.as_str(), "DATABASE" | "SCHEMA")) {
                     // Databases exist as soon as a table names them; locks
                     // and savepoints have nothing to hold without transactions.
                     self.ok(0, 0, more, "");
@@ -3230,13 +3295,19 @@ impl Conn {
                     return true;
                 }
                 if KNOWN.contains(&w) {
-                    self.err(1235, "42000", &format!("nadb does not run {} statements yet", if verb.is_empty() { w } else { &verb }));
+                    let told = crate::refusal::told(sql).unwrap_or_else(|| format!("nadb does not run {} statements yet", if verb.is_empty() { w } else { &verb }));
+                    self.err(1235, "42000", &told);
                 } else {
                     self.err(1064, "42000", &format!("You have an error in your SQL syntax near '{}'", sql.chars().take(60).collect::<String>()));
                 }
                 return false;
             }
             _ => {}
+        }
+        // Not read, and known not to be here: no syntax error.
+        if let Some(told) = parsed.as_ref().err().and_then(|e| crate::refusal::unread(sql, &e.to_string())) {
+            self.err(1235, "42000", &told);
+            return false;
         }
         // DDL commits what is open first (as MySQL).
         // (And CHECK TABLE and its like.)
@@ -3470,6 +3541,33 @@ impl Conn {
                     return false;
                 }
             }
+        }
+        if let Some(names) = self.into.take() {
+            if names.len() != cols.len() {
+                self.err(1222, "21000", "The used SELECT statements have a different number of columns");
+                return false;
+            }
+            if let Some(row) = rows.first() {
+                let before = self.vars.clone();
+                for (i, name) in names.into_iter().enumerate() {
+                    let kind = cols[i].get("type").and_then(|t| t.str()).unwrap_or_default();
+                    self.vars.insert(name, literal(row.get(i), kind));
+                }
+                if let Err(e) = self.hold_vars() {
+                    self.vars = before;
+                    let _ = self.hold_vars();
+                    self.err(1038, "HY001", &e);
+                    return false;
+                }
+            } else {
+                self.warned.add(Level::Warning, 1329, "No data - zero rows fetched, selected, or processed");
+            }
+            if rows.len() > 1 {
+                self.err(1172, "42000", "Result consisted of more than one row");
+                return false;
+            }
+            self.ok(rows.len() as u64, 0, more, "");
+            return true;
         }
         let types: Vec<ColType> = cols
             .iter()

@@ -1026,10 +1026,16 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
-                            Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
+                            Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
-                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session),
+                            Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &rd, &session).map(|mut r| {
+                                // (A list that MySQL SELECTs: sql_select_limit cuts it too.)
+                                if !matches!(sh, nadb_sql::ast::Show::CreateTable(_) | nadb_sql::ast::Show::CreateView(_) | nadb_sql::ast::Show::CreateDatabase { .. }) {
+                                    r.rows.truncate(session.select_limit.map_or(usize::MAX, |n| n as usize));
+                                }
+                                r
+                            }),
                             _ => unreachable!(),
                         }))
                         .unwrap_or_else(|p| Err(panic_detail(p)));
@@ -2590,6 +2596,7 @@ impl Asker {
                         Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
                         Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
                         Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
+                        Some(("sl", v)) => who.select_limit = v.parse().ok(),
                         Some(("mx", v)) => who.exec_max = v.parse().unwrap_or(0),
                         Some(("wc", v)) => {
                             let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
@@ -2605,6 +2612,7 @@ impl Asker {
                             *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
+                        _ if t == "safe" => who.safe_updates = true,
                         _ => who.manual_commit |= t == "manual",
                     }
                 }
@@ -3370,7 +3378,7 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
 fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &exec::Session, at: u64) -> Result<(Batch, exec::Outcome, Option<String>), String> {
     let t0 = Instant::now();
     match st {
-        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more)))),
+        Stmt::Select(sel) => nadb_sql::query::select_limited(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more)))),
         _ => exec::execute(st, text, cat, rd, ctx, s).map(|(b, o)| (b, o, None)),
     }
 }

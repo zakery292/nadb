@@ -27,6 +27,7 @@ mod codec;
 mod kv;
 mod server;
 mod direct;
+mod ansi;
 mod settings;
 mod skip;
 mod top;
@@ -53,6 +54,7 @@ mod check;
 mod check_beside;
 mod check_page;
 mod uservars;
+mod refusal;
 mod zones;
 #[cfg(feature = "alloc-trace")]
 mod alloctrace;
