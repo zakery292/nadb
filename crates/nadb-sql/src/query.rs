@@ -3457,6 +3457,70 @@ pub fn uses_subquery(sel: &Select) -> bool {
     found
 }
 
+/// The column a computed item gives.
+fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Column {
+    Column {
+        nullable: maybe_null(e, sources),
+        kind: made_kind(e, sources),
+        mode: crate::eval::expr_mode(e, ctx),
+        sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, sources).is_none() && is_text(e, sources) { Sort::Text } else { shown_digits(e, sources).map_or(Sort::Unknown, Sort::Digits) },
+        whole: matches!(num_kind(e, sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, sources).is_some()),
+        ..Column::computed(title)
+    }
+}
+
+/// The column of a scalar subquery's one item, worked out without running
+/// it (a value of the outer query it names is of no known type: as any
+/// other computed one). None: a UNION, a star, or tables not found.
+fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Column> {
+    let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
+    if !sub.union.is_empty() {
+        return None;
+    }
+    // Its derived tables, by the types of their items (not run).
+    let held;
+    let (cat, sub) = if sub.from.iter().chain(sub.joins.iter().map(|j| &j.table)).any(|t| t.sub.is_some()) {
+        let mut c = cat.clone();
+        let mut out = sub.clone();
+        for t in out.from.iter_mut().chain(out.joins.iter_mut().map(|j| &mut j.table)) {
+            let Some(inner) = t.sub.take() else { continue };
+            let mut columns = Vec::new();
+            for (i, it) in inner.items.iter().enumerate() {
+                let SelItem::Expr(e, alias) = it else { return None };
+                let name = t.cols.as_ref().and_then(|n| n.get(i).cloned()).or_else(|| alias.clone()).unwrap_or_else(|| match e {
+                    Expr::Col(_, n) => n.clone(),
+                    _ => expr_text(e),
+                });
+                let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..(*inner).clone() };
+                let col = sub_column(&one, &c, s, ctx)?;
+                columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
+            }
+            let name = format!("{}.{}", DERIVED_DB, t.name);
+            c.tables.insert(name.clone(), Arc::new(TableDef { id: DERIVED_BASE, name, columns, pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), comment: None, auto_increment_start: None }));
+            t.db = Some(DERIVED_DB.to_string());
+            t.cols = None;
+        }
+        held = (c, out);
+        (&held.0, &held.1)
+    } else {
+        (cat, sub)
+    };
+    let sources = match &sub.from {
+        Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+        None => Sources { list: Vec::new(), found: Vec::new().into() },
+    };
+    let item = with_session(item, s);
+    Some(match &item {
+        Expr::Col(q, n) if !n.starts_with('@') => {
+            let (si, ci) = locate(&sources, q.as_deref(), n)?;
+            let c = &sources[si].def.columns[ci];
+            Column { kind: Some(c.kind.clone()), ..Column::computed(String::new()) }
+        }
+        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx)?,
+        _ => computed_column(&item, &sources, ctx, String::new()),
+    })
+}
+
 /// Can a computed value be NULL, as MySQL tells (NOT_NULL_FLAG)? Literals,
 /// arithmetic of values that cannot, COUNT, NOW() and the like cannot; a
 /// division can (by zero), and so can any function not known here.
@@ -4666,17 +4730,19 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                         Column { name: c.name.clone(), table: src.binding.clone(), org_table: src.short.clone(), db: src.db.clone(), org_name: c.name.clone(), kind: Some(c.kind.clone()), nullable: c.nullable || src.outer, mode: None, whole: None, sort: Sort::Unknown }
                     }
                     // Titled as written, before session values were put in.
-                    _ => Column {
-                        nullable: maybe_null(e, &sources),
-                        kind: made_kind(e, &sources),
-                        mode: crate::eval::expr_mode(e, ctx),
-                        sort: if matches!(e, Expr::Lit(Lit::Null)) { Sort::Null } else if date_kind(e, &sources).is_none() && is_text(e, &sources) { Sort::Text } else { shown_digits(e, &sources).map_or(Sort::Unknown, Sort::Digits) },
-                        whole: matches!(num_kind(e, &sources), Some(Kind::Int { .. })).then(|| unsigned_bits(e, &sources).is_some()),
-                        ..Column::computed(match written {
+                    _ => {
+                        let title = match written {
                             SelItem::Expr(w, _) => expr_text(w),
                             _ => expr_text(e),
-                        })
-                    },
+                        };
+                        match e {
+                            // A scalar subquery is of its column's type (MIN(id)
+                            // an INT, NOW() a DATETIME), as MySQL: it was sent
+                            // as a text or a BIGINT.
+                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
+                            _ => computed_column(e, &sources, ctx, title),
+                        }
+                    }
                 };
                 if let Some(a) = alias {
                     col.name = a.clone();
