@@ -529,6 +529,8 @@ fn undo(w: &Wanted, found: &[Reached], tell: Tell) -> Result<(), String> {
         let j = r.nadb(true, &format!("uninstall --undo {} --yes", w.run), "", Duration::from_secs(120));
         match &j {
             Ok(j) if j.list("steps").is_empty() => doing(tell, Some(r.id()), "done", "nothing of this setup was there"),
+            // (What a broken line of the record leaves open is for the person.)
+            Ok(j) if !j.list("left").is_empty() => doing(tell, Some(r.id()), "done", j.list("left").iter().filter_map(|l| if let J::Str(l) = l { Some(l.as_str()) } else { None }).collect::<Vec<_>>().join(". ")),
             Ok(_) => doing(tell, Some(r.id()), "done", "as it was before"),
             Err(e) => doing(tell, Some(r.id()), "failed", e.as_str()),
         }
