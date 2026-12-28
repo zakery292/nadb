@@ -22,7 +22,7 @@ use crate::exec::{Batch, Outcome, Session};
 use crate::query::{expr_text, has_agg, map_cols, select, tables_read, walk, window};
 
 /// Views read through views read through views: more than MySQL allows too.
-const DEEPEST: usize = 32;
+pub(crate) const DEEPEST: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct View {

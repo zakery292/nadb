@@ -107,13 +107,28 @@ struct Infer<'a> {
     beside: bool,
 }
 
+/// The tables and views that `st` names, `db.table`.
+fn names_of(st: &Stmt, db: &str) -> Vec<String> {
+    let full = |n: &str| if n.contains('.') { n.to_string() } else { format!("{}.{}", db, n) };
+    let mut out: Vec<String> = super::tables_of_stmt(st).into_iter().map(|t| t.db.as_ref().map_or_else(|| full(&t.name), |d| format!("{}.{}", d, t.name))).collect();
+    if let Stmt::Insert(i) = st {
+        out.push(full(&i.table));
+    }
+    out
+}
+
 /// The parameters of `st`, which has `n` of them, read by `parse_marked`.
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
+    let none = Temps::new();
     let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, beside: false }; n], told: vec![false; n], unsigned: false, beside: false };
-    // (A view is a table of its columns here.)
-    for (name, v) in cat.views.iter() {
-        Arc::make_mut(&mut i.cat.to_mut().tables).entry(name.clone()).or_insert_with(|| v.def.clone());
+    // (A view is a table of its columns here. It reads no temporary table.)
+    if !cat.views.is_empty() {
+        i.temps = &none;
+        for name in names_of(st, &s.database) {
+            i.see_view(&name, 0)?;
+        }
+        i.temps = temps;
     }
     for (name, def) in temps {
         if let Some(def) = def {
@@ -341,6 +356,31 @@ impl Infer<'_> {
             of.list.extend(a.list.iter().cloned());
         }
         Some((of, out))
+    }
+
+    /// A view's columns, of the types that its tables have now. (Its own
+    /// definition has those of when it was made: `v = ?` was still compared
+    /// as with an INT after the column had become a VARCHAR.) None: they
+    /// cannot be told, and then no parameter is typed by them.
+    fn see_view(&mut self, name: &str, depth: usize) -> Option<()> {
+        let Some(v) = self.cat.views.get(name).cloned() else { return Some(()) };
+        if self.cat.tables.contains_key(name) {
+            return Some(());
+        }
+        if depth > crate::views::DEEPEST {
+            return None;
+        }
+        for t in super::tables_read(&v.select) {
+            self.see_view(&format!("{}.{}", t.db.as_ref().unwrap_or(&self.s.database), t.name), depth + 1)?;
+        }
+        let (_, columns) = self.select(&v.select, &[], &[], None)?;
+        let mut def = (*v.def).clone();
+        if def.columns.len() != columns.len() {
+            return None;
+        }
+        def.columns.iter_mut().zip(columns).for_each(|(c, now)| c.kind = now.kind);
+        Arc::make_mut(&mut self.cat.to_mut().tables).insert(name.to_string(), Arc::new(def));
+        Some(())
     }
 
     fn hold(&mut self, name: &str, columns: Vec<ColDef>) {
@@ -1231,6 +1271,31 @@ mod tests {
         for (v, want) in [("10:20:30.5", "10:20:30.5"), ("12:05:00", "0"), ("08:00:00", "0"), ("100:00:00", "0"), ("2026-00-00 05:06:07", "05:06:07"), ("1 10:00:00", "1 10:00:00"), ("-01:00:00", "-01:00:00"), ("10:20", "10:20"), ("", ""), ("é:0:0", "é:0:0")] {
             assert_eq!(clock(v), want, "{}", v);
         }
+    }
+
+    #[test]
+    fn a_view_has_the_types_its_tables_have_now() {
+        let db = db();
+        for sql in ["CREATE TABLE nb (id INT PRIMARY KEY, v INT)", "CREATE VIEW n1 AS SELECT id, v, v + 1 w FROM nb", "CREATE VIEW n2 AS SELECT * FROM n1", "CREATE VIEW n3 AS SELECT id, v FROM nb UNION SELECT id, v FROM n2"] {
+            db.ok(sql);
+        }
+        let ty = |sql: &str| {
+            let at = sql.find('?').unwrap();
+            let (p, _) = crate::parser::parse_marked(&sql.replace('?', MARK), &db.s.database, &[at]).unwrap();
+            infer(&p[0].stmt, 1, &Catalog::load(&db).unwrap(), &db.s, &Temps::new()).map(|p| p[0].ty)
+        };
+        let all = ["SELECT 1 FROM nb WHERE v = ?", "SELECT 1 FROM n1 WHERE v = ?", "SELECT 1 FROM n2 WHERE v = ?", "SELECT 1 FROM n3 WHERE v = ?", "UPDATE n1 SET v = ?", "DELETE FROM n1 WHERE v = ?", "INSERT INTO n1 (v) VALUES (?)",
+            "SELECT (SELECT 1 FROM n2 WHERE v = ?)", "SELECT 1 FROM (SELECT v FROM n2) q WHERE v = ?"];
+        for sql in all {
+            assert_eq!(ty(sql), Some(Ty::Int), "{}", sql);
+        }
+        db.ok("ALTER TABLE nb MODIFY v VARCHAR(9)");
+        for sql in all {
+            assert_eq!(ty(sql), Some(Ty::Text), "{}", sql);
+        }
+        // What cannot be told is not guessed.
+        db.ok("DROP TABLE nb");
+        assert_eq!(ty("SELECT 1 FROM n2 WHERE v = ?"), None);
     }
 
     #[test]
