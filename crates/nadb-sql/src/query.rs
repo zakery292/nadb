@@ -8372,6 +8372,28 @@ mod tests {
         // Without rows ALL is true and ANY false, also for a NULL.
         assert_eq!(r("SELECT NULL > ALL (SELECT x FROM a WHERE id=9), NULL > ANY (SELECT x FROM a WHERE id=9), NULL > ALL (SELECT id FROM a)"), "1,0,NULL");
         assert_eq!(r("SELECT 1 = ANY (SELECT x FROM a), 11 > SOME (SELECT x FROM a), 100 > ALL (SELECT x FROM a), 1 > ALL (SELECT x FROM a)"), "NULL,1,NULL,0");
+        // LIMIT in a subquery of IN, ANY, SOME or ALL is MySQL 8.0's 1235,
+        // through a UNION and in the brackets of a list of one too; a
+        // scalar subquery and a derived table may have one.
+        for sql in [
+            "SELECT id FROM a WHERE x IN (SELECT x FROM b LIMIT 1)",
+            "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b ORDER BY x LIMIT 0)",
+            "SELECT id FROM a WHERE x = ANY (SELECT x FROM b LIMIT 1)",
+            "SELECT id FROM a WHERE x <> ALL (SELECT x FROM b LIMIT 1 OFFSET 1)",
+            "SELECT x IN (SELECT x FROM b UNION SELECT 5 LIMIT 1) FROM a",
+            "SELECT id FROM a WHERE x IN ((SELECT x FROM b LIMIT 1))",
+            "SELECT id FROM a WHERE x > ALL (SELECT x FROM b LIMIT 1)",
+        ] {
+            assert!(err(sql).contains("doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'"), "{}: {}", sql, err(sql));
+        }
+        assert_eq!(r("SELECT id FROM a WHERE x IN (SELECT x FROM (SELECT x FROM b ORDER BY id LIMIT 1) t)"), "1");
+        assert_eq!(r("SELECT id FROM a WHERE x IN ((SELECT x FROM b ORDER BY id LIMIT 1), 40) ORDER BY id"), "1 4");
+        // A subquery whose first member is in brackets.
+        assert_eq!(r("SELECT id FROM a WHERE x IN ((SELECT x FROM b WHERE id = 1) UNION SELECT 40) ORDER BY id"), "1 4");
+        assert_eq!(r("SELECT id FROM a WHERE x = ANY ((SELECT x FROM b WHERE id = 1) UNION (SELECT 40)) ORDER BY id"), "1 4");
+        assert_eq!(r("SELECT COUNT(*) FROM a WHERE EXISTS ((SELECT 1 FROM b WHERE id = 9) UNION SELECT 1)"), "4");
+        assert_eq!(r("SELECT ((SELECT x FROM b WHERE id = 1) UNION SELECT 3 LIMIT 1), ((SELECT 7)), ((SELECT 7) + 1)"), "10,7,8");
+        assert!(err("SELECT id FROM a WHERE x IN ((SELECT x FROM b WHERE id = 1) LIMIT 1)").contains("LIMIT & IN/ALL/ANY/SOME"));
         assert_eq!(r("SELECT 'a%c' LIKE 'a|%c' ESCAPE '|', 'abc' LIKE 'a|%c' ESCAPE '|', 'a|' LIKE 'a||' ESCAPE '|'"), "1,0,1");
         assert_eq!(r("SELECT * FROM a JOIN b USING (id) ORDER BY id"), "1,10,p%q,10,7 2,20,b_c,21,8");
         assert_eq!(r("SELECT * FROM a NATURAL RIGHT JOIN b ORDER BY id"), "1,10,7,p%q 2,21,8,NULL 5,50,9,NULL");
