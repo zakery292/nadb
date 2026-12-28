@@ -94,17 +94,16 @@ fn record(run: &str) -> String {
 /// comes after it. (No folder for data has it in its name.)
 const BROKEN: char = '~';
 
-/// The lines of a record, and whether each is only the beginning of one.
+/// In the folder for the data: which run put its data there. Its step makes
+/// it, and only while nothing else is in there; without it undo leaves the data.
+const MARK: &str = ".nadb-run";
+
+/// The lines of a record, and whether each is only the beginning of one: the
+/// end of the line says that it is whole, and nothing else does.
 fn lines(text: &str) -> Vec<(&str, bool)> {
-    let whole = |l: &str| match l.split(' ').collect::<Vec<_>>()[..] {
-        ["user" | "service" | "finished"] | ["folder", ETC] => true,
-        ["made", at] => MADE.contains(&at),
-        ["data", dir, "new" | "there"] => good_dir(dir).is_ok(),
-        _ => false,
-    };
     let one = |l| match str::strip_suffix(l, '\n') {
         Some(l) => l.strip_suffix(BROKEN).map_or((l, false), |l| (l, true)),
-        None => l.strip_suffix(BROKEN).map_or((l, !whole(l)), |l| (l, true)),
+        None => (l.strip_suffix(BROKEN).unwrap_or(l), true),
     };
     text.split_inclusive('\n').map(one).collect()
 }
@@ -164,10 +163,11 @@ impl Machine {
         Ok(())
     }
 
-    /// Is there something in this folder? (What mkfs leaves does not count.)
+    /// Is there something in this folder? (What mkfs leaves does not count,
+    /// nor the mark of a run.)
     fn used(&self, dir: &str) -> Result<bool, String> {
         match std::fs::read_dir(self.at(dir)) {
-            Ok(l) => Ok(l.flatten().any(|f| f.file_name() != "lost+found")),
+            Ok(l) => Ok(l.flatten().any(|f| f.file_name() != "lost+found" && f.file_name() != MARK)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(format!("{}: {}", dir, e)),
         }
@@ -181,6 +181,30 @@ impl Machine {
             Some(t) if lines(&t).iter().enumerate().any(|(i, (l, broken))| *l == "finished" || *broken && i > 0 && !l.is_empty() && "finished".starts_with(l)) => Run::Finished,
             Some(_) => Run::Started,
         }
+    }
+
+    /// Is what is in this folder from this run?
+    fn marked(&self, dir: &str, run: &str) -> bool {
+        self.read(&format!("{}/{}", dir, MARK)).is_some_and(|t| t == format!("{}\n", run))
+    }
+
+    /// Mark the folder for the data as this run's, on the disk before
+    /// anything is put there.
+    fn mark(&self, dir: &str) -> Result<(), String> {
+        let Some(run) = self.run.as_ref().filter(|r| !self.marked(dir, r)) else { return Ok(()) };
+        if self.used(dir)? {
+            return Ok(());
+        }
+        let at = self.at(dir).join(MARK);
+        let make = || -> std::io::Result<()> {
+            // (Never through a link that somebody put there.)
+            let _ = std::fs::remove_file(&at);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&at)?;
+            f.write_all(format!("{}\n", run).as_bytes())?;
+            f.sync_all()?;
+            std::fs::File::open(self.at(dir))?.sync_all()
+        };
+        make().map_err(|e| format!("{}: {}", at.display(), e))
     }
 
     /// Add a line to the record of this run, on the disk before what it says
@@ -208,8 +232,8 @@ impl Machine {
         let had = std::fs::read_to_string(self.at(&at)).map_err(err)?;
         let all = lines(&had);
         // The power went in the middle of a line: this one is not joined to it.
-        if let Some((_, broken)) = all.last().filter(|_| !had.ends_with('\n')) {
-            add(if *broken && !had.ends_with(BROKEN) { format!("{}\n", BROKEN) } else { "\n".into() })?;
+        if !had.is_empty() && !had.ends_with('\n') {
+            add(if had.ends_with(BROKEN) { "\n".into() } else { format!("{}\n", BROKEN) })?;
         }
         // (Once: after a second start it would say that it was there before.)
         if !all.iter().any(|(l, broken)| !broken && about(l) == about(line)) {
@@ -220,7 +244,8 @@ impl Machine {
 
     /// The line for what this step is about to make.
     fn makes(&self, s: &Step) -> Option<String> {
-        let new = |at: &str| !self.at(at).exists();
+        // (A link that leads nowhere is there too.)
+        let new = |at: &str| std::fs::symlink_metadata(self.at(at)).is_err();
         match s {
             Step::Folder { at, owner: Owner::Nadb, .. } => Some(format!("data {} {}", at, if new(at) { "new" } else { "there" })),
             Step::File { at, .. } if new(at) => Some(format!("made {}", at)),
@@ -248,6 +273,9 @@ impl Machine {
                 let p = self.at(at);
                 self.no_link(at)?;
                 std::fs::create_dir_all(&p).and_then(|_| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(*mode))).map_err(|e| err(at, e))?;
+                if *owner == Owner::Nadb {
+                    self.mark(at)?;
+                }
                 self.give(&p, *owner)
             }
             Step::File { at, mode, owner, what, there } => {
@@ -289,7 +317,10 @@ impl Machine {
                 if r.is_err() && std::fs::read_dir(self.at(at)).is_ok_and(|mut l| l.next().is_none()) { Ok(()) } else { r.map_err(|e| err(at, e)) }
             }
             Step::Empty(at) => {
-                for f in std::fs::read_dir(self.at(at)).map_err(|e| err(at, e))?.flatten() {
+                // (The mark last: an undo that breaks off goes on.)
+                let mut all: Vec<_> = std::fs::read_dir(self.at(at)).map_err(|e| err(at, e))?.flatten().collect();
+                all.sort_by_key(|f| f.file_name() == MARK);
+                for f in all {
                     if f.file_name() != "lost+found" {
                         let p = f.path();
                         gone(if f.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }).map_err(|e| err(at, e))?;
@@ -505,6 +536,16 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key: KeyFrom, program: &Path)
         }
     }
     let had = m.node();
+    // The settings of this run may be there and its folder not yet: what is
+    // in that folder then is somebody else's. (A record from before there
+    // were marks has the line.)
+    if let Some(run) = &m.run {
+        let line = |how: &str| format!("data {} {}", dir, how);
+        let begun = m.read(&record(run)).is_some_and(|t| lines(&t).iter().any(|(l, broken)| !broken && (*l == line("new") || *l == line("there"))));
+        if !begun && !m.marked(dir, run) && m.used(dir)? {
+            return Err(format!("{} is not empty, and this setup has put nothing there. Nothing was changed. Name another folder (dir = ... in {}) or move away what is there", dir, file));
+        }
+    }
     match &had {
         Some((was, d)) if was == id && d == dir => {}
         // (Nor the same node with an empty folder beside its data: it would
@@ -956,8 +997,17 @@ fn unrun(m: &Machine, run: &str) -> Result<(Vec<Step>, Vec<String>), String> {
                 if !is_data(m, dir) {
                     return Err(format!("{} does not look like the data of a node any more. Nothing was changed", dir));
                 }
-                if m.at(dir).exists() {
-                    steps.push(if how == "new" { Step::RemoveAll(dir.into()) } else { Step::Empty(dir.into()) });
+                // (The line is there before the folder is: alone it does not
+                // say that the data is ours.)
+                if m.marked(dir, run) {
+                    steps.push(Step::Empty(dir.into()));
+                    if how == "new" {
+                        steps.push(Step::RemoveAll(dir.into()));
+                    }
+                } else if m.used(dir)? {
+                    left.push(format!("{} was left with what is in it: it has no mark of this setup ({}). Look at it, and remove it if nobody needs it", dir, MARK));
+                } else if how == "new" {
+                    steps.push(Step::RemoveFolder(dir.into()));
                 }
             }
             ["user"] if m.user().is_some() => steps.push(run_step("userdel nadb")),
@@ -1331,7 +1381,7 @@ mod tests {
             std::fs::write(&at, format!("{}{}", whole, word)).unwrap();
             assert_eq!(b.m.run("r"), Run::Finished);
             b.m.note("finished").unwrap();
-            assert_eq!(b.m.read(&record("r")).unwrap(), format!("{}{}finished\n", whole, if word == "finished" { String::new() } else { format!("{}~\n", word) }));
+            assert_eq!(b.m.read(&record("r")).unwrap(), format!("{}{}~\nfinished\n", whole, word));
             assert!(unrun(&b.m, "r").is_err());
         }
         std::fs::write(&at, "user\nwhat").unwrap();
@@ -1364,6 +1414,82 @@ mod tests {
             assert_eq!(std::fs::read_to_string(two.join(f).join("x")).unwrap(), "theirs");
         }
         assert!(!at.exists() && !b.m.at(CONF).exists());
+    }
+
+    /// The line is cut at its last character, before its end and after it, and
+    /// its step never ran: what is in the folder was there before.
+    #[test]
+    fn a_line_without_its_step_empties_no_folder() {
+        for (new, name) in [(true, "new"), (false, "there")] {
+            let mut b = Box_::new(&format!("gap-{}", name));
+            b.m.run = Some("r".into());
+            let theirs = b.m.at(DATA);
+            if !new {
+                std::fs::create_dir_all(&theirs).unwrap();
+            }
+            let steps = b.plan("0", "k").unwrap().steps;
+            let n = steps.iter().position(|s| matches!(s, Step::Folder { owner: Owner::Nadb, .. })).unwrap();
+            for (cut, whole) in [(2, false), (1, false), (0, true)] {
+                let _ = std::fs::remove_dir_all(b.m.at(ETC));
+                b.m.carry_out(&steps[..n]).unwrap();
+                let at = b.m.at(&record("r"));
+                b.m.note(&b.m.makes(&steps[n]).unwrap()).unwrap();
+                let text = b.m.read(&record("r")).unwrap();
+                assert!(text.ends_with(&format!("data {} {}\n", DATA, name)), "{}", text);
+                std::fs::write(&at, &text[..text.len() - cut]).unwrap();
+                for f in ["wal", "store"] {
+                    std::fs::create_dir_all(theirs.join(f)).unwrap();
+                    std::fs::write(theirs.join(f).join("x"), "theirs").unwrap();
+                }
+                let safe = || ["wal", "store"].iter().all(|f| std::fs::read_to_string(theirs.join(f).join("x")).is_ok_and(|t| t == "theirs"));
+                // Going on: refused, or (the line is whole) without a mark.
+                assert_eq!(b.plan("0", "k").is_ok(), whole);
+                if whole {
+                    b.m.carry_out(&b.plan("0", "k").unwrap().steps).unwrap();
+                    assert!(!b.m.marked(DATA, "r"));
+                }
+                let (undo, left) = unrun(&b.m, "r").unwrap();
+                b.m.carry_out(&undo).unwrap();
+                assert!(safe() && !at.exists() && !b.m.at(CONF).exists(), "{} {}", name, cut);
+                assert!(left.len() == 1 && left[0].contains(if whole { "no mark" } else { "breaks off" }), "{:?}", left);
+                std::fs::remove_dir_all(&theirs).unwrap();
+                if !new {
+                    std::fs::create_dir_all(&theirs).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_mark_of_a_run() {
+        use std::os::unix::fs::symlink;
+        let mut b = Box_::new("marked");
+        let steps = b.plan("0", "k").unwrap().steps;
+        b.m.carry_out(&steps).unwrap();
+        assert!(!b.m.at(DATA).join(MARK).exists());
+        b = Box_::new("marked-run");
+        b.m.run = Some("r".into());
+        // Not through a link, and one of another run is replaced.
+        std::fs::create_dir_all(b.m.at(DATA)).unwrap();
+        std::fs::write(b.dir.join("other"), "mine").unwrap();
+        symlink(b.dir.join("other"), b.m.at(DATA).join(MARK)).unwrap();
+        b.m.carry_out(&b.plan("0", "k").unwrap().steps).unwrap();
+        assert_eq!(std::fs::read_to_string(b.dir.join("other")).unwrap(), "mine");
+        assert!(b.m.marked(DATA, "r") && !b.m.marked(DATA, "q") && !b.m.used(DATA).unwrap());
+        // It stays when the run goes on, and undo takes it too.
+        std::fs::create_dir_all(b.m.at(DATA).join("wal")).unwrap();
+        b.m.carry_out(&b.plan("0", "k").unwrap().steps).unwrap();
+        assert!(b.m.marked(DATA, "r"));
+        let (undo, left) = unrun(&b.m, "r").unwrap();
+        b.m.carry_out(&undo).unwrap();
+        assert!(left.is_empty() && std::fs::read_dir(b.m.at(DATA)).unwrap().next().is_none());
+        // Files: no line for one that is there, not even for a link to nowhere.
+        symlink("nowhere", b.m.at(UNIT_AT)).unwrap();
+        for f in [PROGRAM, CONF, KEY] {
+            std::fs::create_dir_all(b.m.at(f).parent().unwrap()).unwrap();
+            std::fs::write(b.m.at(f), "theirs").unwrap();
+        }
+        assert!(steps.iter().filter(|s| matches!(s, Step::File { .. })).all(|s| b.m.makes(s).is_none()));
     }
 
     /// The line comes before the folder: without it nothing is touched.

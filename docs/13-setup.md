@@ -185,6 +185,8 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 - `--check` looks at the machine and changes nothing. `--json` answers in one line.
 - `--run NAME` writes down what is made, in `/etc/nadb/run-NAME`, each thing before it
   is made; `nadb uninstall --undo NAME` removes that. `nadb setup` works that way.
+  The folder for the data gets a mark of the run (`.nadb-run`) while it is still empty:
+  an undo leaves data without it, and says so.
 
 `nadb uninstall` stops the service and removes it and the program. The data, the
 settings and the key stay, and `nadb install` goes on with them. `nadb uninstall
