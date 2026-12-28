@@ -1,9 +1,8 @@
 # 13. Setup: from the download to a cluster
 
-Status: built: `nadb try`, the settings file, `nadb install` and
-`nadb uninstall` (one machine at a time), and the release files. Not built:
-`nadb setup`, which does several machines at once over SSH, and the same in a
-browser.
+Status: built: `nadb try`, `nadb setup` in the terminal, the settings file,
+`nadb install` and `nadb uninstall`, and the release files. Not built: the
+same guide in a browser, and adding or replacing a node of a running cluster.
 
 nadb is one file: server, commands and web console. It needs nothing else.
 
@@ -32,11 +31,76 @@ its account, so only its owner may read it.
 To see another node take over, kill the one that `nadb status` calls the
 peacekeeper: `nadb try` says that it ended, and writes go on.
 
-## 2. A real cluster, by hand
+## 2. A real cluster: `nadb setup`
 
-Three machines: two for data and a witness (a small one that only votes), or
-three for data. Two are not enough: when one is gone, the other cannot know
-whether it is the one that was cut off.
+    ./nadb setup
+
+on any Linux machine that reaches the others with `ssh`; it may be one of them
+(`local`). It asks which machines, looks at them, shows the plan, asks once, and ends
+with the console's address and a `mysql` command.
+
+**Which machines.** Two with the data and a witness (a small one that only votes), or
+three with the data. Two are not enough: when one is gone, the other cannot
+know whether it was cut off itself. Setup says so if the choice could be
+better, and does it all the same.
+
+**How it gets there.** With the system's `ssh`, and so with your keys, agent,
+`~/.ssh/config` and known hosts. It never takes a password: log in once yourself
+to a machine that ssh does not know yet. There it has to be root, or somebody
+whose `sudo` asks for no password; otherwise it says what to run by hand.
+
+**What it looks at**, before anything is changed: system, processor, an nadb that is
+there already, the data folder, ports, disk, memory, clocks, and whether the
+nodes reach each other: each opens its two ports for a moment and the others
+try them. Green is good, amber works and could be better, red stands in the way.
+For this nadb itself is copied into a folder in the home folder there, which is
+removed at the end.
+
+**What it does** after the yes: `nadb install` (section 4) on all machines at once, waits until all
+answer and one leads, reads a first write back from every node with data, and makes the
+first account. A machine that has a node or data on it is never touched.
+
+- **Broken off?** The same command goes on. Each machine has a record of what
+  was made there (`/etc/nadb/run-...`); nothing is kept where setup runs but your answers,
+  in `nadb-setup.conf`.
+- **Undo:** `nadb setup --undo` takes away what this setup made, and nothing else.
+  Once the cluster is finished it refuses, as there may be data in it: then it is
+  `nadb uninstall --data` on each machine.
+- **The key** is made by setup, goes through ssh into `/etc/nadb/cluster.key` of each machine and is in no other
+  file. Keep a copy of it somewhere safe.
+- **Firewalls** are not changed. Red says which ports are closed.
+
+Without questions:
+
+    ./nadb setup --plan nadb-setup.conf --yes --password-file FILE
+
+The plan is a settings file (section 5) with a line for each machine that says how
+to get there:
+
+    node.0 = data 10.0.0.1:7100:7200
+    ssh.0 = root@10.0.0.1
+    node.1 = data 10.0.0.2:7100:7200
+    ssh.1 = root@10.0.0.2
+    node.2 = witness 10.0.0.3:7100:7200
+    ssh.2 = root@10.0.0.3
+    mysql = 0.0.0.0:3306
+    http = 0.0.0.0:7300
+
+`--check` only looks and shows the plan. `--user NAME` names the account (`root`
+without it). Without `--password-file` a password is made up and shown once.
+Machines with another processor need the file of that kind from the same release beside
+this one.
+
+`--json` says everything as one JSON object a line, for a program that shows it:
+
+| `step` | |
+|---|---|
+| `check` | `node` (null: the cluster), `what`, `light` (`green`, `amber`, `red`), `said`, `fix` |
+| `plan` | `node`, `kind`, `machine`, `ports`, `steps` (as `nadb install --dry-run --json`) |
+| `do` | `node`, `state` (`doing`, `done`, `failed`), `said` |
+| `end` | `ok`, `error`; when it is done `seconds`, `console`, `mysql`, `user`, and `password` if one was made up |
+
+## 3. The same by hand
 
 **The settings**, one file, the same for all (`nadb.conf`):
 
@@ -63,12 +127,14 @@ key that you no longer need.
     mysql -h 127.0.0.1 -P 3306 -u root
     mysql> CREATE USER 'root'@'%' IDENTIFIED BY '...';
 
-`sudo nadb status --config /etc/nadb/nadb.conf` shows all nodes.
+(Or, for a script: `sudo nadb account new --user root --password-stdin --config
+/etc/nadb/nadb.conf`.) `sudo nadb status --config /etc/nadb/nadb.conf` shows all nodes,
+and `nadb wait` instead of `nadb status` returns once all answer and one leads.
 
 Between the machines the two ports of each `node.N` line must be open (here 7100
 and 7200); for programs `mysql`, for browsers `http`. nadb changes no firewall.
 
-## 3. What `nadb install` does
+## 4. What `nadb install` does
 
 Linux with systemd, as root.
 
@@ -91,14 +157,18 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 - It refuses, and changes nothing, if the data folder holds something that is
   not this node's, if this machine is another node or has another key, or if a
   port is in use.
-- The key is never printed, logged or put on a command line.
+- The key is never printed, logged or put on a command line. `--key-stdin` reads
+  it from stdin, so that no copy is left.
+- `--check` looks at the machine and changes nothing. `--json` answers in one line.
+- `--run NAME` writes down what is made, in `/etc/nadb/run-NAME`, each thing before it
+  is made; `nadb uninstall --undo NAME` removes that. `nadb setup` works that way.
 
 `nadb uninstall` stops the service and removes it and the program. The data, the
 settings and the key stay, and `nadb install` goes on with them. `nadb uninstall
 --data` deletes those too: it says what, and asks. Before removing the package,
 run that if you want nothing to be left.
 
-## 4. The settings file
+## 5. The settings file
 
 `nadb serve --config FILE`. One `name = value` a line; `#` begins a comment;
 a value may stand in `"..."`. The names are those of the options of `nadb serve`:
@@ -114,12 +184,14 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `durability`, `cache-mb`, `min-free-mb`, `election-ms` | doc 02 §2, doc 09 §4a |
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 
+`ssh.N` lines are for `nadb setup`; a node ignores them.
+
 A name that it does not know is an error that says the line. The command line
 wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE` and
 `$NADB_TLS`. Commands that talk to a cluster take `--config` too and use what
 they need of it: the nodes, the key and `tls`.
 
-## 5. Making a release
+## 6. Making a release
 
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the
 tag. `.github/workflows/release.yml` tests and builds on GitHub's own machines, x86_64

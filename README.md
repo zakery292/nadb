@@ -22,10 +22,11 @@ page, for Linux on x86_64 or aarch64:
 sha256sum --check --ignore-missing SHA256SUMS
 chmod +x nadb-*-linux-x86_64 && mv nadb-*-linux-x86_64 nadb
 ./nadb try                              # three nodes on this machine, to look at
-sudo ./nadb install --id 0 --config nadb.conf --key-file cluster.key   # this machine as a node (systemd)
+./nadb setup                            # a real cluster on machines that ssh reaches: asks, looks, shows the plan, does it
 ```
 
-The settings file, what `install` does (`--dry-run` shows it) and how to undo it:
+For Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12). What `setup` does, how to
+undo it, and the same by hand with `nadb install`:
 [`docs/13-setup.md`](docs/13-setup.md).
 
 ## Layout
