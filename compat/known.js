@@ -42,6 +42,8 @@ const moments = (sql) => {
 
 module.exports = [
   // ---------- accepted ----------
+  { id: 'ansi-name-in-a-title', part: 'modes', kind: 'name', when: (d) => d.nadb !== d.mysql && d.nadb.replace(/`/g, '"') === d.mysql,
+    reason: 'with ANSI_QUOTES a computed column is headed `a` + 1 where MySQL heads it "a" + 1 (docs/10)' },
   { id: 'mysql-by-plan', kind: 'wrong', when: (d) => d.otherPlan === true,
     reason: 'MySQL has two answers: with parts of its optimizer switched off it gives the one nadb gives' },
   { id: 'write-reads-its-own-table', kind: ['accepted', 'code'], sql: /^(UPDATE|DELETE)\b/, mysql: /^ERR 1093 /,
@@ -213,6 +215,12 @@ module.exports = [
     reason: "COALESCE, IFNULL, IF: a parameter keeps its own type, MySQL gives it that of the others ('x' beside a number is 0)" },
   { id: 'type-without-values', open: true, kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text' },
+  { id: 'prepared-keeps-the-database', open: true, part: 'modes', kind: ['wrong', 'refused', 'accepted', 'code', 'done'], sql: /^USE \S+; USE \S+_two after the prepare/,
+    reason: 'after USE a prepared statement reads and writes the tables of the new database, in MySQL those of the database it was prepared in (DATABASE() too)' },
+  { id: 'prepared-keeps-the-collation', open: true, part: 'modes', kind: 'wrong', sql: /^SET NAMES utf8mb4; SET (NAMES|collation_connection)\b.* after the prepare; (EXECUTE p2|SELECT ('a' = 'A'|CONCAT\(\?, 'x'\)))/,
+    reason: 'after SET NAMES or collation_connection the texts and parameters of a prepared statement have the new collation, in MySQL that of the prepare' },
+  { id: 'prepare-looks-up-no-names', open: true, part: 'modes', kind: 'refused', sql: /after the prepare.*SELECT CONCAT\(\?, "dq"\)$/, nadb: /^ERR 1054 /,
+    reason: 'MySQL refuses the prepare for an unknown column, and the program prepares again under the new sql_mode; nadb refuses each execute, read with the mode of the prepare' },
   { id: 'parameter-type-without-values', open: true, part: 'params', kind: 'type', when: (d) => typesAll(d, (x, y) => /, no values$/.test(x) && /, no values$/.test(y)),
     reason: 'an answer without rows, or with only NULLs, after a statement was prepared again for the kind of a value: MySQL types it by the value it had then (docs/10)' },
   { id: 'parameter-type-after-another', open: true, part: 'params', kind: 'type', sql: /^SELECT id, (IF\(g = 1, \?, i|COALESCE\(d, \?)\)/, when: (d) => typesAll(d, (x, y) => / double$/.test(x) && / int$/.test(y) || / date$/.test(x) && / text$/.test(y)),

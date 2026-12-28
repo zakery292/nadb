@@ -4,13 +4,13 @@
 // column of the type.
 module.exports = {
   name: 'params', about: 'parameters beside columns of each type, in reads and writes', perRound: 60,
-  tables: ['pa', 'pb'],
+  tables: ['ya', 'yb'],
   setup: (r) => [
-    'CREATE TABLE pa (id INT PRIMARY KEY, i INT, m DECIMAL(10,2), f DOUBLE, s VARCHAR(20), d DATE, t DATETIME, g INT, c TIME, KEY ki (i), KEY km (m), KEY kt (t), KEY ks (s))',
-    `INSERT INTO pa VALUES ${r.times(20, (n) => `(${n},${[r.pick(['NULL', r.below(9)]), r.pick(['NULL', (r.below(900) / 100).toFixed(2)]), r.pick(['NULL', r.below(40) / 8]), r.pick(['NULL', "'a'", "'B'", "'cd'", "'7'"]),
+    'CREATE TABLE ya (id INT PRIMARY KEY, i INT, m DECIMAL(10,2), f DOUBLE, s VARCHAR(20), d DATE, t DATETIME, g INT, c TIME, KEY ki (i), KEY km (m), KEY kt (t), KEY ks (s))',
+    `INSERT INTO ya VALUES ${r.times(20, (n) => `(${n},${[r.pick(['NULL', r.below(9)]), r.pick(['NULL', (r.below(900) / 100).toFixed(2)]), r.pick(['NULL', r.below(40) / 8]), r.pick(['NULL', "'a'", "'B'", "'cd'", "'7'"]),
       r.pick(['NULL', `'2024-0${1 + r.below(9)}-1${r.below(9)}'`]), r.pick(['NULL', `'2024-0${1 + r.below(9)}-1${r.below(9)} 0${r.below(9)}:30:00'`]), r.below(3), r.pick(['NULL', `'0${r.below(9)}:15:00'`])]})`)}`,
-    'CREATE TABLE pb (k INT PRIMARY KEY, m DECIMAL(12,4), n INT, s VARCHAR(20), t DATETIME)',
-    `INSERT INTO pb VALUES ${r.times(8, (n) => `(${n},${(r.below(99999) / 1000).toFixed(3)},${r.below(9)},'${r.pick(['x', 'Y'])}','2024-02-0${1 + r.below(9)} 12:00:00')`)}`,
+    'CREATE TABLE yb (k INT PRIMARY KEY, m DECIMAL(12,4), n INT, s VARCHAR(20), t DATETIME)',
+    `INSERT INTO yb VALUES ${r.times(8, (n) => `(${n},${(r.below(99999) / 1000).toFixed(3)},${r.below(9)},'${r.pick(['x', 'Y'])}','2024-02-0${1 + r.below(9)} 12:00:00')`)}`,
   ],
   next(r) {
     const p = [];
@@ -44,25 +44,25 @@ module.exports = {
     if (k === 10) {
       sql = r.one(
         () => `SET @v = ${bytes()}`, () => `SET @w = 1, @v = (${r.pick(['', 'SELECT '])}${bytes()})`, () => `SET @v = COALESCE(${buffer()}, 'b')`, () => `SET @v = CONCAT(${buffer()}, 'x')`, () => `SET @v = ${text()}`,
-        () => `SELECT ${bytes()} INTO @v`, () => `SELECT id, ${bytes()} INTO @w, @v FROM pa WHERE id = ${whole()}`, () => `SELECT s INTO @v FROM pa WHERE s = ${buffer()} ORDER BY id LIMIT 1`,
-        () => `SELECT id FROM pa WHERE s ${r.pick(['=', '<', '>=', '<>', 'LIKE'])} ${buffer()} ORDER BY id`, () => `SELECT id FROM pa WHERE s IN (${buffer()}, ${buffer()}, 'b') ORDER BY id`,
-        () => `SELECT pa.id, pb.k FROM pa JOIN pb ON pa.g = pb.n AND pb.s ${r.pick(['=', '<>'])} ${buffer()} ORDER BY pa.id, pb.k`, () => `SELECT ${buffer()} = 'A', 'a' LIKE ${buffer()}, ${buffer()} IN ('A', 'cd'), HEX(${buffer()})`,
-        () => `UPDATE pa SET s = ${buffer()} WHERE id = ${whole()}`);
-      after = ["SELECT HEX(@v), COLLATION(@v), @v = 'A', @v LIKE 'A', @v IN ('A', 'cd'), 'a' < @v, LENGTH(@v)", 'SELECT id FROM pa WHERE s = @v ORDER BY id', "SELECT id FROM pa WHERE s IN (@v, 'b') ORDER BY id", 'SELECT id FROM pa WHERE s LIKE @v ORDER BY id',
-        'SELECT pa.id, pb.k FROM pa JOIN pb ON pa.g = pb.n AND pb.s = @v ORDER BY pa.id, pb.k', 'SELECT id, HEX(s) FROM pa ORDER BY id'];
+        () => `SELECT ${bytes()} INTO @v`, () => `SELECT id, ${bytes()} INTO @w, @v FROM ya WHERE id = ${whole()}`, () => `SELECT s INTO @v FROM ya WHERE s = ${buffer()} ORDER BY id LIMIT 1`,
+        () => `SELECT id FROM ya WHERE s ${r.pick(['=', '<', '>=', '<>', 'LIKE'])} ${buffer()} ORDER BY id`, () => `SELECT id FROM ya WHERE s IN (${buffer()}, ${buffer()}, 'b') ORDER BY id`,
+        () => `SELECT ya.id, yb.k FROM ya JOIN yb ON ya.g = yb.n AND yb.s ${r.pick(['=', '<>'])} ${buffer()} ORDER BY ya.id, yb.k`, () => `SELECT ${buffer()} = 'A', 'a' LIKE ${buffer()}, ${buffer()} IN ('A', 'cd'), HEX(${buffer()})`,
+        () => `UPDATE ya SET s = ${buffer()} WHERE id = ${whole()}`);
+      after = ["SELECT HEX(@v), COLLATION(@v), @v = 'A', @v LIKE 'A', @v IN ('A', 'cd'), 'a' < @v, LENGTH(@v)", 'SELECT id FROM ya WHERE s = @v ORDER BY id', "SELECT id FROM ya WHERE s IN (@v, 'b') ORDER BY id", 'SELECT id FROM ya WHERE s LIKE @v ORDER BY id',
+        'SELECT ya.id, yb.k FROM ya JOIN yb ON ya.g = yb.n AND yb.s = @v ORDER BY ya.id, yb.k', 'SELECT id, HEX(s) FROM ya ORDER BY id'];
     }
-    else if (k < 4) sql = `SELECT id, ${value()} v FROM pa WHERE ${test()} ORDER BY id`;
-    else if (k < 5) sql = `SELECT id FROM pa WHERE ${test()} AND ${test()} ORDER BY id DESC LIMIT ${whole()}`;
-    else if (k < 6) sql = `SELECT g, COUNT(*) c, SUM(m ${r.pick(['+', '*'])} ${part()}) v FROM pa WHERE ${test()} GROUP BY g HAVING COUNT(*) > ${whole()} ORDER BY g`;
-    else if (k < 7) sql = `SELECT q.id, q.v + ${part()} w FROM (SELECT id, m * ${part()} v FROM pa WHERE ${test()}) q ORDER BY q.id`;
+    else if (k < 4) sql = `SELECT id, ${value()} v FROM ya WHERE ${test()} ORDER BY id`;
+    else if (k < 5) sql = `SELECT id FROM ya WHERE ${test()} AND ${test()} ORDER BY id DESC LIMIT ${whole()}`;
+    else if (k < 6) sql = `SELECT g, COUNT(*) c, SUM(m ${r.pick(['+', '*'])} ${part()}) v FROM ya WHERE ${test()} GROUP BY g HAVING COUNT(*) > ${whole()} ORDER BY g`;
+    else if (k < 7) sql = `SELECT q.id, q.v + ${part()} w FROM (SELECT id, m * ${part()} v FROM ya WHERE ${test()}) q ORDER BY q.id`;
     else {
       sql = r.one(
-        () => `UPDATE pa SET m = m + ${part()}, s = ${text()} WHERE ${test()}`,
-        () => `UPDATE pa SET t = ${time()}, i = ${whole()} WHERE id = ${whole()}`,
-        () => `INSERT INTO pb (k, m, n, s, t) VALUES (${whole()}, ${part()}, ${whole()}, ${text()}, ${time()}) ON DUPLICATE KEY UPDATE m = VALUES(m) + ${part()}, n = n + ${whole()}`,
-        () => `INSERT INTO pb (k, m) SELECT id + 100 + ${whole()} * 100, m * ${part()} FROM pa WHERE ${test()} ON DUPLICATE KEY UPDATE m = ${part()}`,
-        () => `DELETE FROM pa WHERE ${test()} AND id > ${whole()} + 10`);
-      after = ['SELECT * FROM pa ORDER BY id', 'SELECT * FROM pb ORDER BY k'];
+        () => `UPDATE ya SET m = m + ${part()}, s = ${text()} WHERE ${test()}`,
+        () => `UPDATE ya SET t = ${time()}, i = ${whole()} WHERE id = ${whole()}`,
+        () => `INSERT INTO yb (k, m, n, s, t) VALUES (${whole()}, ${part()}, ${whole()}, ${text()}, ${time()}) ON DUPLICATE KEY UPDATE m = VALUES(m) + ${part()}, n = n + ${whole()}`,
+        () => `INSERT INTO yb (k, m) SELECT id + 100 + ${whole()} * 100, m * ${part()} FROM ya WHERE ${test()} ON DUPLICATE KEY UPDATE m = ${part()}`,
+        () => `DELETE FROM ya WHERE ${test()} AND id > ${whole()} + 10`);
+      after = ['SELECT * FROM ya ORDER BY id', 'SELECT * FROM yb ORDER BY k'];
     }
     return { sql, params: p, after };
   },

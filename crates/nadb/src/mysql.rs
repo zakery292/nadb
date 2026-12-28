@@ -2888,7 +2888,9 @@ impl Conn {
         let n = stmts.len();
         for (k, s) in stmts.iter().enumerate() {
             let more = k + 1 < n;
-            let s = match crate::ansi::read(s.trim().trim_end_matches(';'), self.set.sql_mode.as_deref()) {
+            // (A prepared one was read at the prepare, with the sql_mode of then.)
+            let mode = self.set.sql_mode.as_deref().filter(|_| binary.is_none());
+            let s = match crate::ansi::read(s.trim().trim_end_matches(';'), mode) {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };

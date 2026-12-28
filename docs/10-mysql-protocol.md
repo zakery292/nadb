@@ -598,6 +598,9 @@ it is the default: nadb would forget it.
   `NO_BACKSLASH_ESCAPES`, `HIGH_NOT_PRECEDENCE`,
   `NO_UNSIGNED_SUBTRACTION`, `PAD_CHAR_TO_FULL_LENGTH`,
   `TIME_TRUNCATE_FRACTIONAL`, `ALLOW_INVALID_DATES`.
+  (Who adds `NO_BACKSLASH_ESCAPES`: the `AS '...'` after a value, and the values
+  themselves, are written with backslashes, `quote` in `mysql.rs`.)
+  A prepared statement is read once, with the sql_mode of its prepare.
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`
