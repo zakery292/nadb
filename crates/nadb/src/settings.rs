@@ -261,7 +261,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "timestamp" => {
                 let secs = match &v {
                     _ if default => 0.0,
-                    Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Float(_) => v.as_f64().unwrap_or(0.0),
+                    Value::Int(_) | Value::UInt(_) | Value::Dec(..) | Value::Big(_) | Value::Float(_) => v.as_f64().unwrap_or(0.0),
                     _ => return Err((1232, "42000", "Incorrect argument type to variable 'timestamp'".into())),
                 };
                 if secs < 0.0 && scope != Scope::Global {

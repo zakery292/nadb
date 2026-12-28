@@ -74,9 +74,9 @@ pub fn canon(kind: &Kind, v: &Value, out: &mut Vec<u8>) {
             None => odd(v, out),
         },
         Kind::Dec { .. } => match v {
-            Value::Dec(..) | Value::Int(_) | Value::UInt(_) => put(out, T_TEXT, v.to_text().unwrap_or_default().as_bytes()),
+            Value::Dec(..) | Value::Big(_) | Value::Int(_) | Value::UInt(_) => put(out, T_TEXT, v.to_text().unwrap_or_default().as_bytes()),
             Value::Text(t) => match parse_number(t) {
-                Some(n @ (Value::Dec(..) | Value::Int(_) | Value::UInt(_))) => put(out, T_TEXT, n.to_text().unwrap_or_default().as_bytes()),
+                Some(n @ (Value::Dec(..) | Value::Big(_) | Value::Int(_) | Value::UInt(_))) => put(out, T_TEXT, n.to_text().unwrap_or_default().as_bytes()),
                 _ => odd(v, out),
             },
             _ => odd(v, out),

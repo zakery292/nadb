@@ -56,7 +56,7 @@ fn declared(ty: &Type, kind: &Kind) -> String {
     let mut s = match ty.base {
         Base::Char | Base::Binary | Base::Bit => format!("{}({})", ty.name, n(0, 1)),
         Base::Varchar | Base::Varbinary => format!("{}({})", ty.name, n(0, 0)),
-        Base::Decimal => format!("decimal({},{})", n(0, 10), n(1, 0)),
+        Base::Decimal => format!("decimal({},{})", if n(0, 10) == 0 { 10 } else { n(0, 10) }, n(1, 0)),
         Base::Float | Base::Double if ty.args.len() == 2 => format!("{}({},{})", ty.name, n(0, 0), n(1, 0)),
         Base::Datetime | Base::Timestamp | Base::Time if n(0, 0) > 0 => format!("{}({})", ty.name, n(0, 0)),
         // The width of a whole number is gone in 8.0, but for these two.

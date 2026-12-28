@@ -54,7 +54,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
-| Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
+| Too large | Whole numbers past 64 bits, and decimals past 81 digits (nine groups of nine, as MySQL reckons; a column has up to 65, 30 of them behind the point), are error 1690, never a wrong number. Where MySQL puts an answer into a type without room for it (`MAX(a * b)`, a `UNION` of `DECIMAL(65,0)` and `DECIMAL(65,30)`) it gives that type's largest number, nadb the answer |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are exact (the rounding of each addition is not kept); MySQL adds one by one, so its last digits can differ: `SUM(m - CAST('4.5' AS DOUBLE))` -50.17 where MySQL gives -50.170000000000016, 0 where it gives -4.44e-16. DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
 | Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
@@ -625,8 +625,16 @@ not look again.) To mend a table:
   bytes is cut before a character, not in it. After an ALTER adds a unique key, a row
   that is there twice by several keys is told by the key that MySQL
   names once the table is built anew.
-- A number of more than 38 digits is refused (1690); digits after the 30th
-  decimal are rounded away where MySQL shows them. `SQL_CALC_FOUND_ROWS` belongs to
+- Digits after the 30th decimal of a literal are rounded away where MySQL shows
+  them, and one of more than 81 digits becomes 65 nines without MySQL's warning.
+  A `CAST` to a DECIMAL that cannot be is refused by the same numbers (1425 to
+  1427), with an empty name for what is cast. A text parameter next to a decimal
+  (`price + ?` given '1.5') is a DOUBLE, as `price + '1.5'` is; MySQL makes a
+  prepared one DECIMAL. Decimals past an i128 (39 digits)
+  are kept in a form of their own in rows and indexes; all others, and columns
+  of any width that hold only such, stay as earlier versions wrote them. A node
+  of an earlier version cannot read a row with a longer one: upgrade every node
+  before you store them. `SQL_CALC_FOUND_ROWS` belongs to
   the statement's first SELECT; MySQL also takes it in brackets before a UNION and
   in INSERT ... SELECT, nadb says 1234. It reads the whole answer.
 - Found by the random comparison, each an open entry in `compat/known.js`:

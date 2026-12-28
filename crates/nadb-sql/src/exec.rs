@@ -1241,7 +1241,7 @@ pub(crate) fn ddl_type(k: &Kind) -> String {
 }
 
 /// The type for a computed column of CREATE TABLE ... SELECT, from what it
-/// holds: whole numbers BIGINT, exact ones DECIMAL(38, its places),
+/// holds: whole numbers BIGINT, exact ones DECIMAL(65, its places),
 /// floating DOUBLE, text TEXT (LONGTEXT past 16383 characters), bytes BLOB
 /// or LONGBLOB. Wide on purpose: MySQL sizes a computed column from its
 /// expression (CONCAT(varchar(10), '!') is varchar(11)), and a column sized
@@ -1263,6 +1263,10 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
             Value::Dec(_, s) => {
                 dec = true;
                 scale = scale.max(*s);
+            }
+            Value::Big(n) => {
+                dec = true;
+                scale = scale.max(n.places());
             }
             Value::Float(_) => float = true,
             Value::Text(t) => {
@@ -1295,7 +1299,7 @@ fn fitted_type<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
         return "double".into();
     }
     if dec {
-        return format!("decimal(38,{})", scale.min(30));
+        return format!("decimal(65,{})", scale.min(30));
     }
     if uint && !int {
         return "bigint unsigned".into();

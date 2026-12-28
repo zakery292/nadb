@@ -4,6 +4,7 @@
 pub mod adjust;
 pub mod aes;
 pub mod ast;
+pub mod big;
 pub mod binfn;
 pub mod canon;
 pub mod catalog;

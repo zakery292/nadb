@@ -190,7 +190,12 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                 // A DECIMAL tells also of digits that it rounds away.
                 if let (Kind::Dec { scale, .. }, None) = (kind, &told) {
                     let exact = if let Value::Float(f) = v { number(&f.to_string()) } else { v };
-                    if matches!(exact, Value::Dec(n, s) if s > *scale && 10i128.checked_pow((s - scale) as u32).is_none_or(|p| n % p != 0)) {
+                    let part = match &exact {
+                        Value::Dec(n, s) => s > scale && 10i128.checked_pow((s - scale) as u32).is_none_or(|p| n % p != 0),
+                        Value::Big(n) => n.short().places() > *scale,
+                        _ => false,
+                    };
+                    if part {
                         told = lost(Part);
                     }
                 }
@@ -204,10 +209,7 @@ fn nearest(v: Value, c: &ColDef, s: &Session) -> Result<(Value, Option<Told>), S
                     Value::Int(if low { -most - 1 } else { most })
                 }
                 Kind::Dec { unsigned: true, scale, .. } if low => Value::Dec(0, *scale),
-                Kind::Dec { precision, scale, .. } => {
-                    let most = 10i128.pow(*precision as u32) - 1;
-                    Value::Dec(if low { -most } else { most }, *scale)
-                }
+                Kind::Dec { precision, scale, .. } => crate::value::largest(*precision, *scale, low),
                 Kind::Float { unsigned: true, .. } if low => Value::Float(0.0),
                 Kind::Float { single, .. } => {
                     let most = if *single { f64::from(f32::MAX) } else { f64::MAX };
