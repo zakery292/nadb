@@ -12,17 +12,21 @@
 //! markers, and SELECTs with no FROM (they need only the session:
 //! LAST_INSERT_ID(), @@variables, DATABASE()...).
 //!
-//! Not yet: passwords are not checked (users and grants are doc 06), no
-//! TLS, no multi-statement transactions (ROLLBACK after a write in a
-//! transaction is an error, because the write was already committed).
+//! TLS (tls.rs) starts in the middle of the handshake, when the client asks
+//! for it, as in MySQL.
 
 use nadb_sql::warn::{Level, Warned, Warning};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::cluster::Member;
+use crate::tokens::Token;
+use crate::link::{Gate, Pass, Timed};
+use crate::tls::{self, Stream};
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -39,6 +43,18 @@ pub enum J {
 }
 
 impl J {
+    /// Back to text, as it was read.
+    pub fn text(&self) -> String {
+        let q = |s: &str| format!("\"{}\"", crate::server::esc(s));
+        match self {
+            J::Null => "null".into(),
+            J::Bool(b) => b.to_string(),
+            J::Num(n) => n.clone(),
+            J::Str(s) => q(s),
+            J::Arr(a) => format!("[{}]", a.iter().map(J::text).collect::<Vec<_>>().join(",")),
+            J::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}:{}", q(k), v.text())).collect::<Vec<_>>().join(",")),
+        }
+    }
     pub fn get(&self, k: &str) -> Option<&J> {
         match self {
             J::Obj(m) => m.iter().find(|(x, _)| x == k).map(|(_, v)| v),
@@ -171,7 +187,7 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
                         if (0xD800..0xDC00).contains(&cp) && b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
                             let lo = u32::from_str_radix(std::str::from_utf8(b.get(*i + 2..*i + 6)?).ok()?, 16).ok()?;
                             *i += 6;
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            cp = (0x10000 + ((cp - 0xD800) << 10)).wrapping_add(lo.wrapping_sub(0xDC00));
                         }
                         let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
                         let mut buf = [0u8; 4];
@@ -189,30 +205,51 @@ fn string(b: &[u8], i: &mut usize) -> Option<String> {
 // ---------- packets ----------
 
 struct Io {
-    r: BufReader<TcpStream>,
-    w: TcpStream,
+    r: BufReader<Stream>,
+    w: Stream,
     seq: u8,
     out: Vec<u8>,
 }
 
+/// One packet, and the number the next one has.
+fn read_packet(r: &mut impl Read, seq: &mut u8, most: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut h = [0u8; 4];
+        r.read_exact(&mut h)?;
+        let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
+        *seq = h[3].wrapping_add(1);
+        let st = body.len();
+        if st + n > most {
+            return Err(std::io::Error::other("packet too large"));
+        }
+        body.resize(st + n, 0);
+        r.read_exact(&mut body[st..])?;
+        if n < 0xff_ffff {
+            return Ok(body);
+        }
+    }
+}
+
 impl Io {
     fn read(&mut self) -> std::io::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        loop {
-            let mut h = [0u8; 4];
-            self.r.read_exact(&mut h)?;
-            let n = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
-            self.seq = h[3].wrapping_add(1);
-            let st = body.len();
-            body.resize(st + n, 0);
-            self.r.read_exact(&mut body[st..])?;
-            if n < 0xff_ffff {
-                return Ok(body);
-            }
-            if body.len() > 256 << 20 {
-                return Err(std::io::Error::other("packet too large"));
-            }
-        }
+        read_packet(&mut self.r, &mut self.seq, (256 << 20) + 0xff_ffff)
+    }
+
+    /// A packet of somebody who has not logged in: a small one, all of it in
+    /// time, and nothing read beyond it (TLS may start there).
+    fn read_login(&mut self, until: Instant) -> std::io::Result<Vec<u8>> {
+        read_packet(&mut Timed { s: &self.w, until }, &mut self.seq, 128 << 10)
+    }
+
+    /// The client starts TLS now.
+    fn encrypt(&mut self, cfg: &Arc<rustls::ServerConfig>, until: Instant) -> std::io::Result<()> {
+        let Stream::Plain(sock) = &self.w else { return Err(std::io::Error::other("TLS twice")) };
+        let s = tls::accept(cfg, sock.clone(), until)?;
+        s.sock().set_write_timeout(Some(WRITE_TIMEOUT))?;
+        self.r = BufReader::with_capacity(1 << 16, s.clone());
+        self.w = s;
+        Ok(())
     }
 
     /// Queue a packet (sent by `flush`).
@@ -286,6 +323,8 @@ const ST_IN_TRANS: u16 = 0x0001;
 const ST_AUTOCOMMIT: u16 = 0x0002;
 const ST_MORE_RESULTS: u16 = 0x0008;
 
+/// The client wants TLS (offered unless `--tls off`).
+const SSL: u32 = 0x0000_0800;
 const CAPS: u32 = 0x0000_0001 // LONG_PASSWORD
     | 0x0000_0002 // FOUND_ROWS
     | 0x0000_0004 // LONG_FLAG
@@ -801,6 +840,17 @@ pub fn bind(sql: &str, at: &[usize], places: &[Place], lits: &[String]) -> Strin
     out
 }
 
+/// COMMIT or ROLLBACK, and nothing more that would go on.
+fn ends_tx(sql: &str) -> bool {
+    use nadb_sql::lexer::{tokenize, Tok};
+    let toks = if sql.len() < 200 { tokenize(sql).unwrap_or_default() } else { Vec::new() };
+    let words: Vec<String> = toks.iter().map(|t| if let Tok::Word(w) = &t.tok { w.to_ascii_uppercase() } else { String::new() }).filter(|w| w != "WORK").collect();
+    matches!(words.first().map(|w| w.as_str()), Some("COMMIT" | "ROLLBACK")) && words[1..].iter().all(|w| w.is_empty())
+}
+
+/// With the statements of a client that logged in while no account existed.
+pub const UNNAMED: &str = " open";
+
 /// MySQL error code and SQLSTATE for one of nadb's error answers.
 /// What an expression worked out on this connection (no table, nothing
 /// replicated) runs with: this node's clock and a fresh seed. Ctx::default()
@@ -812,9 +862,9 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
 
 /// SLEEP and BENCHMARK on a connection's own thread: until the client is
 /// gone, or `due` (max_execution_time).
-fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop, due: Option<std::time::Instant>) -> Option<nadb_sql::funcs::PauseFn> {
+fn patience(s: &Stream, stop: nadb_store::cpu::Stop, due: Option<std::time::Instant>) -> Option<nadb_sql::funcs::PauseFn> {
     use std::time::{Duration, Instant};
-    let s = s.try_clone().ok()?;
+    let s = s.clone();
     let looked = std::sync::Mutex::new(Instant::now());
     Some(std::sync::Arc::new(move |d: Duration| {
         if due.is_some_and(|d| Instant::now() >= d) {
@@ -838,7 +888,7 @@ fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop, due: Option<std::time::I
             let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
             if looked.elapsed() >= STEP {
                 *looked = Instant::now();
-                if crate::is_gone(&s) {
+                if s.gone() {
                     stop.store(true, Ordering::Relaxed);
                     return Err("Query execution was interrupted".into());
                 }
@@ -900,6 +950,16 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     }
     if d.contains("identifier name '") && d.contains("is too long") {
         return (1059, "42000");
+    }
+    // Row policies (their texts hold names, which could look like others).
+    if d.starts_with("new row violates row policy") || d.starts_with("a row with this key is there, and a row policy") {
+        return (1369, "44000");
+    }
+    if d.starts_with("access denied; table '") {
+        return (1227, "42000");
+    }
+    if d.starts_with("policy '") && d.ends_with("drop or alter the policy first") {
+        return (3959, "HY000");
     }
     // (What names the kind of failure decides, whatever text follows it.)
     for (text, code, state) in [
@@ -1129,6 +1189,18 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     }
 }
 
+/// The SQLSTATE of an error of accounts and rights.
+fn state_of(code: u16) -> &'static str {
+    match code {
+        1044 | 1064 | 1141 | 1142 | 1143 | 1144 | 1147 | 1227 | 1231 | 1235 | 1410 => "42000",
+        1045 => "28000",
+        1046 => "3D000",
+        1054 => "42S22",
+        1146 => "42S02",
+        _ => "HY000",
+    }
+}
+
 /// What the words of a statement make MySQL warn of (if it can be read).
 fn said_by_words(sql: &str) -> Warned {
     if !crate::warnings::may_warn(sql) {
@@ -1164,19 +1236,35 @@ const MAX_LONG_DATA: usize = 64 << 20;
 /// Memory the user variables of one connection may take.
 const MAX_VARS: usize = 16 << 20;
 
+const NO_ACCOUNT: &str = "Access denied; a token goes with an account, and none was logged in with (there are no accounts yet)";
+
+/// An account that a login may be for.
+#[derive(Clone)]
+struct Named {
+    user: String,
+    host: String,
+    hash: String,
+    born: String,
+}
+
 struct Conn {
     io: Io,
-    /// Its temporary tables (`db.table`): no rights are needed on them.
-    temps: std::collections::HashSet<String>,
     sql: SqlConn,
     db: String,
     user: String,
     /// The account's host part, once logged in ('%' until accounts exist).
     host: String,
+    /// Where the client is, as USER() says it.
+    from: String,
+    ip: std::net::IpAddr,
     /// Logged in while no account existed (re-checked per statement).
     open_login: bool,
-    /// When an open login last confirmed there are still no accounts.
-    open_checked: Option<std::time::Instant>,
+    /// When the accounts were last looked at, and accounts::changes then.
+    looked: Option<(Instant, u64)>,
+    /// Which account of its name it logged in as (acl::born).
+    born: String,
+    /// The open transaction wrote to the tables of accounts itself.
+    wrote_accounts: bool,
     /// Close after answering (the login no longer holds).
     closing: bool,
     /// What SHOW WARNINGS shows: of the last statement that was none of
@@ -1188,9 +1276,8 @@ struct Conn {
     /// SELECT ... INTO @a, @b: the variables its one row sets.
     into: Option<Vec<String>>,
     assigns: Option<(Vec<(usize, bool, String)>, bool)>,
-    /// This account's grant rows and when they were read (None inside:
-    /// no grants table yet, so every account may do everything).
-    grants: Option<(std::time::Instant, Option<Vec<crate::auth::GrantRow>>)>,
+    /// The active roles, as CURRENT_ROLE() says them.
+    roles: String,
     id: u32,
     last_insert_id: u64,
     /// Of the last statement (ROW_COUNT(), FOUND_ROWS()).
@@ -1213,6 +1300,11 @@ struct Conn {
     /// PREPARE name FROM '...', by lower-case name.
     named: HashMap<String, String>,
     process: crate::processes::Entry,
+    /// Tokens (tokens.rs): of the statement that runs, of the open
+    /// transaction (its id with it: it never outlives that), of the session.
+    token_here: Option<Token>,
+    token_tx: Option<(u64, Token)>,
+    token: Option<Token>,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -1285,21 +1377,39 @@ const MAX_CONNECTIONS: usize = 1000;
 /// (MySQL's net_write_timeout).
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a client has to answer the greeting, TLS included (MySQL's
+/// connect_timeout).
+const LOGIN_TIME: Duration = Duration::from_secs(10);
+
+/// One of the places. A client has one from when its login has arrived;
+/// before that it waits at the gate (link.rs), where those of one address
+/// push each other out, or whoever opens connections and says nothing would
+/// have them all.
 struct Open;
+impl Open {
+    fn take() -> Option<Open> {
+        let had = OPEN.fetch_add(1, Ordering::AcqRel);
+        let open = Open;
+        (had < crate::limits::connections(MAX_CONNECTIONS)).then_some(open)
+    }
+}
 impl Drop for Open {
     fn drop(&mut self) {
         OPEN.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+const FULL: (u16, &str, &str) = (1040, "08004", "Too many connections");
+
 /// ER_CON_COUNT_ERROR, sent in place of the greeting.
-fn refuse(s: &mut TcpStream) {
-    let mut p = vec![0xff, 0x10, 0x04];
-    p.extend_from_slice(b"#08004Too many connections");
+fn refuse(mut s: &TcpStream) {
+    let mut p = vec![0xff];
+    p.extend_from_slice(&FULL.0.to_le_bytes());
+    p.extend_from_slice(format!("#{}{}", FULL.1, FULL.2).as_bytes());
     let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
     f.push(0);
     f.extend_from_slice(&p);
-    let _ = std::io::Write::write_all(s, &f);
+    let _ = s.write_all(&f);
 }
 
 /// Tokens of connections with temporary tables: the node (8 bits), when it
@@ -1320,7 +1430,7 @@ fn end_temporary(members: Vec<Member>, me: nadb_core::NodeId) {
     let _ = ended.send((node, first.saturating_sub(1)));
     let _ = TOKENS.set(Tokens { next: std::sync::atomic::AtomicU64::new(first), ended });
     let run = move || {
-        let mut sql = SqlConn { via: Some(me), ..SqlConn::new(members) };
+        let mut sql = SqlConn::of_node(members, me);
         for (from, to) in rx {
             while !sql.line(&format!("TEMPS {} {}", from, to)).contains("\"ok\":true") {
                 sql.reset();
@@ -1339,38 +1449,51 @@ const LARGE_TEXT: usize = 2048;
 pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     end_temporary(members.clone(), me);
     let most = crate::limits::connections(MAX_CONNECTIONS);
-    for mut s in l.incoming().flatten() {
-        if OPEN.fetch_add(1, Ordering::AcqRel) >= most {
-            OPEN.fetch_sub(1, Ordering::AcqRel);
-            refuse(&mut s);
+    // (As many as there are places: a pool of honest clients that all come at
+    // once must not push itself out.)
+    let gate = Gate::new(crate::limits::unanswered(most));
+    crate::links::sweep(members.clone());
+    for s in l.incoming().flatten() {
+        if OPEN.load(Ordering::Acquire) >= most {
+            refuse(&s);
             continue;
         }
         let members = members.clone();
-        let spare = s.try_clone();
+        let s = Arc::new(s);
+        let spare = s.clone();
+        let pass = gate.enter(&s);
+        let gate = gate.clone();
         let spawned = crate::limits::thread("mysql-conn", crate::STACK, move || {
-                let _open = Open;
                 crate::prio::background();
                 crate::locks::keepalive(&s);
                 let _ = s.set_nodelay(true);
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-                let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: s.try_clone().ok().map(std::sync::Arc::new) };
+                let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: Some(s.clone()) };
                 let key = Some((reach.key, reach.stop.clone()));
                 let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default(), reach);
-                let client = s.try_clone().ok();
+                let s = Stream::Plain(s);
+                let client = Some(s.clone());
                 let mut c = Conn {
-                    io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
-                    sql: SqlConn { via: Some(me), client, key, ..SqlConn::new(members) },
+                    io: Io { r: BufReader::with_capacity(1 << 16, s.clone()), w: s, seq: 0, out: Vec::new() },
+                    sql: {
+                        let mut sql = SqlConn::of_node(members, me);
+                        (sql.client, sql.key) = (client, key);
+                        sql
+                    },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
+                    from: String::new(),
+                    ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
                     open_login: false,
-                    open_checked: None,
+                    looked: None,
+                    born: String::new(),
+                    wrote_accounts: false,
                     closing: false,
                     assigns: None,
+                    roles: "NONE".into(),
                     into: None,
-                    grants: None,
                     id,
                     last_insert_id: 0,
                     row_count: 0,
@@ -1388,9 +1511,12 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     next_stmt: 1,
                     named: HashMap::new(),
                     process,
-                    temps: Default::default(),
+                    token_here: None,
+                    token_tx: None,
+                    token: None,
                 };
-                if c.handshake().is_ok() {
+                let place = c.handshake(&gate, pass);
+                if place.is_ok() {
                     let _ = c.serve();
                 }
                 // A client that leaves mid-transaction: roll it back now
@@ -1403,10 +1529,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
-            if let Ok(mut s) = spare {
-                refuse(&mut s);
-            }
-            OPEN.fetch_sub(1, Ordering::AcqRel); // the guard never ran
+            refuse(&spare);
         }
     }
 }
@@ -1414,15 +1537,9 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
 impl Conn {
     /// The connection ends, or is reset: its temporary tables go.
     fn drop_temporary(&mut self) {
-        self.temps.clear();
         if let (Some(t), Some(all)) = (self.sql.temp.take(), TOKENS.get()) {
             let _ = all.ended.send((t, t));
         }
-    }
-
-    /// `db.table`, as a statement here names it.
-    fn full_name(&self, n: &str) -> String {
-        if n.contains('.') { n.to_string() } else { format!("{}.{}", self.db, n) }
     }
 
     fn status(&self) -> u16 {
@@ -1444,7 +1561,8 @@ impl Conn {
     /// MySQL; review of 4a7b71c: SET @a = NOW(6), @b = NOW(6) differed).
     fn value_of(&self, text: &str, ctx: &mut nadb_sql::eval::Ctx) -> Result<nadb_sql::value::Value, String> {
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
-            Ok(nadb_sql::ast::Stmt::Select(sel)) if self.reads_nothing(&sel) => {
+            // (What a token says is known to the Peacekeeper: value_read.)
+            Ok(nadb_sql::ast::Stmt::Select(sel)) if self.reads_nothing(&sel) && !(self.token_now().is_some() && contains_ci(text, "SESSION")) => {
                 nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, ctx, &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
@@ -1525,9 +1643,8 @@ impl Conn {
     fn value_read(&mut self, text: &str) -> Result<String, String> {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         let sql = format!("SELECT ({})", text);
-        match nadb_sql::parse_in(&sql, &self.db).map(|mut s| s.remove(0).stmt) {
-            Ok(st) => self.check_stmt(&st).map_err(|(c, m)| refuse(c, &m))?,
-            Err(e) => return Err(refuse(1064, &e.to_string())),
+        if let Err(e) = nadb_sql::parse_in(&sql, &self.db) {
+            return Err(refuse(1064, &e.to_string()));
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         self.sql.who = self.asks(&sql);
@@ -1578,6 +1695,10 @@ impl Conn {
                     return Err(syntax());
                 }
                 let text = crate::ansi::read(&text, self.set.sql_mode.as_deref()).map_err(|e| (1235, "42000", e))?.into_owned();
+                // (Kept for later EXECUTEs, it would give them its token.)
+                if !matches!(crate::rowsec::take_hint(&text), Ok((_, None))) {
+                    return Err((1295, "HY000", "PREPARE takes no NADB_TOKEN hint: give it with each EXECUTE".into()));
+                }
                 // The name is free from here on, also if the new text is refused.
                 self.named.remove(&key);
                 // Read with a value in each place, as EXECUTE will send it.
@@ -1760,7 +1881,7 @@ impl Conn {
             if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
                 return Ok(v);
             }
-            let gone = crate::is_gone(self.io.r.get_ref());
+            let gone = self.io.r.get_ref().gone();
             if gone || self.process.stopper().load(Ordering::Relaxed) {
                 self.closing |= gone;
                 return Err((1317, "70100", "Query execution was interrupted".into()));
@@ -1772,9 +1893,9 @@ impl Conn {
     fn zone_named(&mut self, name: &str) -> Result<String, (u16, &'static str, String)> {
         let unknown = || (1298, "HY000", format!("Unknown or incorrect time zone: '{}'", name));
         // (Not in the connection's transaction, which may be of before.)
-        let tx = self.sql.tx.take();
+        let (tx, due) = (self.sql.tx.take(), self.sql.due.take());
         let ans = self.sql.run("mysql", &format!("SELECT Name FROM time_zone_name WHERE Name = {}", crate::auth::lit(name)));
-        self.sql.tx = tx;
+        (self.sql.tx, self.sql.due) = (tx, due);
         let j = parse_json(&ans);
         if let Some(J::Arr(rows)) = j.as_ref().and_then(|j| j.get("rows")) {
             let first = if let Some(J::Arr(r)) = rows.first() { r.first().and_then(|n| n.str()) } else { None };
@@ -1794,13 +1915,21 @@ impl Conn {
 
     /// (What is run here does not ask the time: `reads_nothing`.)
     fn session(&self) -> nadb_sql::exec::Session {
-        let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
+        let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), from: self.from.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        s.tls = self.tls().map(Arc::new);
         if s.offset == nadb_sql::tz::NAMED {
             s.offset = 0;
         }
         s
+    }
+
+    /// What this connection may say of TLS; None: the node has none.
+    fn tls(&self) -> Option<nadb_sql::session::Tls> {
+        let (cert, key) = tls::server()?.files.clone();
+        let (version, cipher) = self.io.w.speaks().map(|(v, c)| (v.to_string(), c)).unwrap_or_default();
+        Some(nadb_sql::session::Tls { required: tls::mode() == tls::Mode::Require, cert, key, version, cipher })
     }
 
     /// What the Peacekeeper needs to know of this connection to run `sql`:
@@ -1811,12 +1940,13 @@ impl Conn {
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
-        if sql.len() > 1 << 20 || !OF.iter().any(|w| has(w)) {
+        let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
+        if sql.len() > 1 << 20 || !(show || OF.iter().any(|w| has(w))) {
             return String::new();
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
-        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default())
+        format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{} from:{}{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), hex(&self.from), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default(), if show || has("ssl") || has("tls") || has("secure_transport") { self.tls().map(|t| format!(" tls:{}", hex(&t.text()))).unwrap_or_default() } else { String::new() })
             + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
     }
 
@@ -1886,20 +2016,31 @@ impl Conn {
         self.io.put(&p);
     }
 
-    fn handshake(&mut self) -> std::io::Result<()> {
+    /// The client's login has arrived: a place for it.
+    fn place(&mut self) -> std::io::Result<Open> {
+        if let Some(p) = Open::take() {
+            return Ok(p);
+        }
+        self.err(FULL.0, FULL.1, FULL.2);
+        self.io.flush()?;
+        Err(std::io::Error::other("no place"))
+    }
+
+    fn handshake(&mut self, gate: &Arc<Gate>, pass: Pass) -> std::io::Result<Open> {
         // From the kernel: a guessable scramble would let a recorded login
         // be replayed.
         let salt = crate::auth::salt();
+        let offered = CAPS | if tls::server().is_some() { SSL } else { 0 };
         let mut p = vec![10u8];
         p.extend_from_slice(nadb_sql::query::SERVER_VERSION.as_bytes());
         p.push(0);
         p.extend_from_slice(&self.id.to_le_bytes());
         p.extend_from_slice(&salt[..8]);
         p.push(0);
-        p.extend_from_slice(&(CAPS as u16).to_le_bytes());
+        p.extend_from_slice(&(offered as u16).to_le_bytes());
         p.push(255); // utf8mb4_0900_ai_ci
         p.extend_from_slice(&ST_AUTOCOMMIT.to_le_bytes());
-        p.extend_from_slice(&((CAPS >> 16) as u16).to_le_bytes());
+        p.extend_from_slice(&((offered >> 16) as u16).to_le_bytes());
         p.push(21);
         p.extend_from_slice(&[0; 10]);
         p.extend_from_slice(&salt[8..]);
@@ -1908,17 +2049,29 @@ impl Conn {
         self.io.seq = 0;
         self.io.put(&p);
         self.io.flush()?;
-        let r = self.io.read()?;
-        if r.len() < 32 {
-            return Err(std::io::Error::other("short handshake response"));
-        }
-        let caps = u32::from_le_bytes(r[0..4].try_into().unwrap());
-        self.found_rows = caps & 0x2 != 0;
-        if caps & 0x800 != 0 {
-            self.err(1045, "28000", "nadb does not offer TLS yet: connect without SSL");
+        let until = Instant::now() + LOGIN_TIME;
+        let mut r = self.io.read_login(until)?;
+        let caps = |r: &[u8]| r.get(..4).filter(|_| r.len() >= 32).map(|c| u32::from_le_bytes(c.try_into().unwrap())).ok_or_else(|| std::io::Error::other("short handshake response"));
+        if caps(&r)? & SSL != 0 {
+            let Some(t) = tls::server() else {
+                self.err(1045, "28000", "this node runs with --tls off: connect without SSL");
+                self.io.flush()?;
+                return Err(std::io::Error::other("client wanted TLS"));
+            };
+            self.io.encrypt(&t.others, until)?;
+            self.sql.client = Some(self.io.w.clone());
+            // Now the same again, with the user name.
+            r = self.io.read_login(until)?;
+        } else if tls::mode() == tls::Mode::Require {
+            self.err(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.");
             self.io.flush()?;
-            return Err(std::io::Error::other("client wanted TLS"));
+            return Err(std::io::Error::other("client without TLS"));
         }
+        self.found_rows = caps(&r)? & 0x2 != 0;
+        // (Not at the gate from here on: with no Peacekeeper the accounts
+        // take a while to read, and a whole pool of honest clients waits.)
+        let mut place = self.place()?;
+        drop(pass);
         let login = match parse_login(&r) {
             Ok(l) => l,
             Err(e) => {
@@ -1928,13 +2081,15 @@ impl Conn {
             }
         };
         self.user = login.user;
+        self.ip = crate::link::ip_of(self.io.w.sock());
+        self.from = crate::hosts::name(self.ip);
         if let Some(db) = login.db {
             self.db = db;
         }
         let plugin = login.plugin;
         let mut response = login.response;
         // Accounts (auth.rs): none defined = open, as before.
-        let accounts = match self.accounts() {
+        let accounts = match self.accounts(true) {
             Ok(a) => a,
             Err(e) => {
                 // Not "access denied": the password was never checked, and a
@@ -1945,8 +2100,9 @@ impl Conn {
             }
         };
         if let Some(accounts) = accounts {
-            let found = accounts.iter().find(|(u, h, _)| *u == self.user && h == "%").or_else(|| accounts.iter().find(|(u, _, _)| *u == self.user)).cloned();
-            if found.is_some() && plugin != "mysql_native_password" {
+            let found = crate::hosts::choose(&accounts, |a| (&a.user, &a.host), &self.user, self.ip).cloned();
+            // (Also for a name that is not there: that is not to be told.)
+            if plugin != "mysql_native_password" {
                 // The client answered for another plugin (MySQL 8 clients
                 // default to caching_sha2_password): ask for native.
                 let mut sw = vec![0xfe];
@@ -1955,36 +2111,62 @@ impl Conn {
                 sw.push(0);
                 self.io.put(&sw);
                 self.io.flush()?;
-                response = self.io.read()?;
+                drop(place);
+                let pass = gate.enter(self.io.w.tcp());
+                response = self.io.read_login(Instant::now() + LOGIN_TIME)?;
+                place = self.place()?;
+                drop(pass);
             }
-            let ok = found.as_ref().is_some_and(|(_, _, stored)| crate::auth::verify(&salt, &response, stored));
+            if found.as_ref().is_some_and(|a| a.hash == crate::auth::LOCKED) {
+                self.err(3118, "HY000", &format!("Access denied for user '{}'@'{}'. Account is locked.", self.user, self.from));
+                self.io.flush()?;
+                return Err(std::io::Error::other("account locked"));
+            }
+            let ok = found.as_ref().is_some_and(|a| crate::auth::verify(&salt, &response, &a.hash));
             if !ok {
                 let using = if response.is_empty() { "NO" } else { "YES" };
-                self.err(1045, "28000", &format!("Access denied for user '{}'@'%' (using password: {})", self.user, using));
+                self.err(1045, "28000", &format!("Access denied for user '{}'@'{}' (using password: {})", self.user, self.from, using));
                 self.io.flush()?;
                 return Err(std::io::Error::other("access denied"));
             }
-            self.host = found.map(|(_, h, _)| h).unwrap_or_else(|| "%".into());
+            (self.host, self.born) = found.map(|a| (a.host, a.born)).unwrap_or_else(|| ("%".into(), String::new()));
+            let db = self.db.clone();
+            if let Err((code, msg)) = self.start_roles().and_then(|_| if db.is_empty() { Ok(()) } else { self.may_use(&db) }) {
+                self.err(code, state_of(code), &msg);
+                self.io.flush()?;
+                return Err(std::io::Error::other("no right on the database"));
+            }
+        } else if !crate::link::open_lan() && !crate::link::ip_of(self.io.w.sock()).is_loopback() {
+            self.err(1045, "28000", "Access denied: there are no accounts yet, and until then only this node's own machine may connect. Create the first account there (or start the nodes with --insecure-lan)");
+            self.io.flush()?;
+            return Err(std::io::Error::other("no accounts yet"));
         } else {
             self.open_login = true;
         }
+        self.io.w.sock().set_read_timeout(None)?;
         self.process.login(&self.user, &self.host);
         self.process.sleeps(&self.db);
         self.ok(0, 0, false, "");
-        self.io.flush()
+        self.io.flush()?;
+        Ok(place)
     }
 
     /// The accounts, or None when there are none (the port is then open).
     /// A read: transient answers (an election, a dropped connection) are
     /// retried for up to 10 s, so a login during a leader change waits
-    /// rather than being refused.
-    fn accounts(&mut self) -> Result<Option<Vec<(String, String, String)>>, String> {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        // Not in the connection's transaction: one lost with its leader made
+    /// rather than being refused. (Not `wait`: asked once.)
+    fn accounts(&mut self, wait: bool) -> Result<Option<Vec<Named>>, String> {
+        let until = Instant::now() + Duration::from_secs(if wait { 10 } else { 0 });
+        // Not in the connection's transaction, nor within the time its last
+        // SELECT had (max_execution_time): one lost with its leader made
         // every later look fail, and COMMIT never said so (review of d7be548).
-        let tx = self.sql.tx.take();
+        let (tx, due) = (self.sql.tx.take(), self.sql.due.take());
         let ans = loop {
-            let ans = self.sql.run(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string FROM users");
+            let mut ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string, created, id FROM users");
+            if ans.contains("nknown column") {
+                // (A table from before there were ids: auth::ADD_ID.)
+                ans = self.sql.read(crate::auth::SYSTEM_DB, "SELECT user, host, auth_string, created, '' FROM users");
+            }
             let err = parse_json(&ans).and_then(|j| j.get("error").and_then(|e| e.str()).map(String::from));
             let transient = matches!(err.as_deref(), Some("connection_lost" | "no_peacekeeper" | "not_leader" | "retry" | "busy" | "timeout"));
             if !transient || std::time::Instant::now() >= until {
@@ -1992,7 +2174,7 @@ impl Conn {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
-        self.sql.tx = tx;
+        (self.sql.tx, self.sql.due) = (tx, due);
         let j = parse_json(&ans).ok_or("unreadable answer")?;
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
@@ -2006,100 +2188,102 @@ impl Conn {
             for r in rows {
                 if let J::Arr(c) = r {
                     let t = |k: usize| c.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
-                    out.push((t(0), t(1), t(2)));
+                    out.push(Named { user: t(0), host: t(1), hash: t(2), born: nadb_sql::acl::born(&t(3), &t(4)) });
                 }
             }
         }
-        Ok(if out.is_empty() { None } else { Some(out) })
+        // (Roles alone do not close the port: nobody could log in.)
+        Ok(if out.iter().all(|a| a.hash == crate::auth::LOCKED) { None } else { Some(out) })
     }
 
-    /// An account's grant rows; None when there is no grants table yet.
-    fn grants_table_rows(&mut self, user: &str, host: &str) -> Result<Option<Vec<crate::auth::GrantRow>>, (u16, String)> {
-        use crate::auth::lit;
-        let ans = self.sql.run(crate::auth::SYSTEM_DB, &format!("SELECT db, tbl, privs FROM grants WHERE user = {} AND host = {}", lit(user), lit(host)));
-        let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
-        if j.get("ok") != Some(&J::Bool(true)) {
-            let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
-            if detail.contains("does not exist") || detail.contains("no_table") {
-                return Ok(None);
-            }
-            return Err((1105, format!("grants cannot be read now ({})", detail)));
-        }
-        let mut out = Vec::new();
-        if let Some(J::Arr(rows)) = j.get("rows") {
-            for r in rows {
-                if let J::Arr(c) = r {
-                    let t = |k: usize| c.get(k).and_then(|v| v.str()).unwrap_or("").to_string();
-                    out.push((t(0), t(1), t(2).split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()));
-                }
-            }
-        }
-        Ok(Some(out))
-    }
-
-    fn rows_for(&mut self, user: &str, host: &str) -> Result<Vec<crate::auth::GrantRow>, (u16, String)> {
-        Ok(self.grants_table_rows(user, host)?.unwrap_or_default())
-    }
-
-    /// The first GRANT or REVOKE creates the grants table. Accounts made
-    /// before it existed could do everything; they keep that, written out,
-    /// so nobody is locked out by the change.
-    fn ensure_grants(&mut self, existing: &[(String, String, String)]) -> Result<(), (u16, String)> {
-        use crate::auth::{lit, CREATE_GRANTS, PRIVS, SYSTEM_DB};
-        if self.grants_table_rows("", "")?.is_some() {
-            return Ok(());
-        }
-        let mut run = |sql: &str| -> Result<(), (u16, String)> {
-            let ans = self.sql.run(SYSTEM_DB, sql);
-            if ans.contains("\"ok\":true") { Ok(()) } else { Err((1105, ans)) }
-        };
-        run(CREATE_GRANTS)?;
-        for (u, h, _) in existing {
-            run(&format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, '*', '*', {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(u), lit(h), lit(&PRIVS.join(","))))?;
-        }
-        Ok(())
-    }
-
-    /// The connected account's grants, read at most once a second (a
-    /// REVOKE takes effect within that). None = unrestricted: logged in
-    /// with no accounts defined, or no grants table yet.
-    fn my_grants(&mut self) -> Result<Option<Vec<crate::auth::GrantRow>>, (u16, String)> {
+    /// The account and its active roles, for each statement it sends: the
+    /// Peacekeeper checks what they may do (access.rs), and runs what this
+    /// port asks for itself without. (Nothing while no account exists.)
+    fn acts_as(&self) -> String {
         if self.open_login {
-            return Ok(None);
+            return UNNAMED.into();
         }
-        if let Some((at, g)) = &self.grants {
-            if at.elapsed() < std::time::Duration::from_secs(1) {
-                return Ok(g.clone());
+        let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
+        format!(" as:{}@{} ip:{} born:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.born), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
+    }
+
+    /// The token that counts now: the statement's, else the open
+    /// transaction's, else the session's.
+    fn token_now(&self) -> Option<&Token> {
+        let of_tx = self.token_tx.as_ref().filter(|t| self.sql.tx == Some(t.0)).map(|t| &t.1);
+        self.token_here.as_ref().or(of_tx).or(self.token.as_ref())
+    }
+
+    /// SET LOCAL | SESSION nadb.token: looked at now, so one that is not
+    /// good is refused here. Then none is left, not the one before.
+    fn set_token(&mut self, st: Result<crate::rowsec::SetToken, String>, more: bool) -> bool {
+        use crate::rowsec::SetToken;
+        let st = match st {
+            Ok(s) => s,
+            Err(e) => {
+                // (As good as one that was refused.)
+                (self.token, self.token_tx) = (None, None);
+                self.err(1231, "42000", &e);
+                return false;
+            }
+        };
+        let session = matches!(st, SetToken::Session(_));
+        self.token_here = None;
+        let some = match st {
+            SetToken::Session(t) => {
+                self.token = t;
+                self.token.is_some()
+            }
+            SetToken::Local(t) => {
+                self.token_tx = None;
+                if self.sql.tx.is_none() && (self.autocommit || !self.begin_tx(more, false, false)) {
+                    if self.autocommit {
+                        self.err(1231, "42000", "SET LOCAL nadb.token holds for a transaction, and none is open: BEGIN first, or send the token with the statement");
+                    }
+                    return false;
+                }
+                self.token_tx = self.sql.tx.zip(t);
+                self.token_tx.is_some()
+            }
+        };
+        if some {
+            if self.open_login {
+                (self.token, self.token_tx) = (None, None);
+                self.err(1227, "42000", NO_ACCOUNT);
+                return false;
+            }
+            // (One of the transaction would hide a new one of the session.)
+            let other = if session { self.token_tx.take() } else { None };
+            let ans = self.run_checked("main", "SELECT 1", None);
+            if session {
+                self.token_tx = other;
+            }
+            if crate::field(&ans, "ok") != Some("true") {
+                (self.token, self.token_tx) = (None, None);
+                self.lost_tx(&ans);
+                return self.answer(&ans, false, more, false);
             }
         }
-        let (u, h) = (self.user.clone(), self.host.clone());
-        let g = self.grants_table_rows(&u, &h)?;
-        self.grants = Some((std::time::Instant::now(), g.clone()));
-        Ok(g)
+        self.ok(0, 0, more, "");
+        true
     }
 
-    /// `privilege` on db.tbl (tbl None: the database level; db "*": global).
-    fn need(&mut self, privilege: &str, db: &str, tbl: Option<&str>) -> Result<(), (u16, String)> {
-        let Some(rows) = self.my_grants()? else { return Ok(()) };
-        if crate::auth::allows(&rows, privilege, db, tbl) {
-            return Ok(());
+    /// Is the open transaction gone by this answer?
+    fn lost_tx(&mut self, ans: &str) {
+        if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
+            self.sql.tx = None;
+            self.in_tx = false;
         }
-        let who = format!("'{}'@'{}'", self.user, self.host);
-        Err(match tbl {
-            Some(t) => (1142, format!("{} command denied to user {} for table '{}'", privilege, who, t)),
-            None if db != "*" => (1044, format!("Access denied for user {} to database '{}'", who, db)),
-            None => (1227, format!("Access denied; you need (at least one of) the {} privilege(s) for this operation", privilege)),
-        })
     }
 
-    /// Run a statement whose own needs were checked. Views it reads are read
-    /// with their definer's rights (or the caller's: SQL SECURITY INVOKER):
-    /// the node says what that takes, and runs it once that was checked.
-    /// `given`: what `sql` says, if it was parsed already.
+    /// Run a statement of the client's, with its account's rights. `given`:
+    /// what `sql` says, if it was parsed already. (Its rights are asked of
+    /// that where it runs, as of one parsed there.)
     fn run_checked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
         let ans = self.run_as_asked(db, sql, given);
         // MySQL always has the tables of the time zones; here they come with
         // the first statement that names one (mysql_tzinfo_to_sql | mysql).
+        // (Empty ones, and it is asked for its rights again.)
         if self.sql.tx.is_none() && ans.starts_with("{\"ok\":false") && ans.contains("mysql.time_zone") && ans.contains("exist") {
             if nadb_sql::tz::TABLES.iter().all(|t| self.sql.run("mysql", t).contains("\"ok\":true")) {
                 return self.run_as_asked(db, sql, None);
@@ -2109,477 +2293,297 @@ impl Conn {
     }
 
     fn run_as_asked(&mut self, db: &str, sql: &str, given: Option<nadb_sql::ast::Stmt>) -> String {
-        let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
-        match self.my_grants() {
-            Ok(None) => {
-                self.sql.given = given;
-                return self.sql.run(db, sql);
-            }
-            Ok(Some(_)) => {}
-            Err((c, m)) => return refuse(c, &m),
+        self.sql.access = self.acts_as();
+        let ans = self.sql.run_given(db, sql, given);
+        self.sql.access.clear();
+        self.closing |= self.open_login && ans.contains("\"code\":1045");
+        // (Written by hand, not with CREATE USER: seen as this node's own
+        // change at the latest when its client has the answer.)
+        if self.wrote_accounts && self.sql.tx.is_none() {
+            self.wrote_accounts = false;
+            crate::accounts::changed();
         }
-        self.sql.views = Some(String::new());
-        self.sql.given = given;
-        let mut ans = self.sql.run(db, sql);
-        // (Again only if the views changed in between.)
-        for _ in 0..5 {
-            if !ans.starts_with("{\"ok\":false,\"error\":\"views\"") {
-                break;
-            }
-            let mut list = Vec::new();
-            if let Some(J::Arr(rows)) = parse_json(&ans).as_ref().and_then(|j| j.get("needs")) {
-                for r in rows {
-                    if let J::Arr(c) = r {
-                        let t = |k: usize| c.get(k).and_then(|v| v.str()).map(String::from);
-                        list.push(nadb_sql::views::Need { view: t(0).unwrap_or_default(), account: t(1), table: t(2).unwrap_or_default(), privilege: t(3).unwrap_or_else(|| "SELECT".into()) });
-                    }
-                }
-            }
-            if let Err((c, m)) = self.check_views(&list) {
-                ans = refuse(c, &m);
-                break;
-            }
-            self.sql.views = Some(crate::server::needs_digest(&list));
-            ans = self.sql.run(db, sql);
-        }
-        self.sql.views = None;
         ans
     }
 
-    fn check_views(&mut self, list: &[nadb_sql::views::Need]) -> Result<(), (u16, String)> {
-        let mut rows: HashMap<Option<String>, Option<Vec<crate::auth::GrantRow>>> = HashMap::new();
-        for n in list {
-            if !rows.contains_key(&n.account) {
-                let of = match &n.account {
-                    None => self.my_grants()?,
-                    Some(a) => {
-                        let (u, h) = a.rsplit_once('@').unwrap_or((a, "%"));
-                        self.grants_table_rows(u, h)?
-                    }
-                };
-                rows.insert(n.account.clone(), of);
-            }
-            let (db, t) = n.table.split_once('.').unwrap_or(("", &n.table));
-            if rows[&n.account].as_ref().is_some_and(|r| !crate::auth::allows(r, &n.privilege, db, Some(t))) {
-                if n.view.is_empty() {
-                    // (An EXPLAIN: explain::needs.)
-                    return Err((1345, "EXPLAIN/SHOW can not be issued; lacking privileges for underlying table".into()));
-                }
-                return Err((1356, format!("View '{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", n.view)));
-            }
+    /// The roles a session starts with.
+    fn start_roles(&mut self) -> Result<(), (u16, String)> {
+        self.roles = "NONE".into();
+        if !self.open_login {
+            let acl = self.read_accounts(&mut Vec::new()).map_err(|e| (1105, format!("accounts cannot be read now ({}); try again", e)))?;
+            self.roles = nadb_sql::acl::role_list(&acl.at_login(&(self.user.clone(), self.host.clone())));
         }
         Ok(())
     }
 
-    /// What a statement needs (doc 06): checked before it is sent.
-    fn check_stmt(&mut self, st: &nadb_sql::ast::Stmt) -> Result<(), (u16, String)> {
-        use nadb_sql::ast::Stmt;
-        let cur = self.db.clone();
-        let split = |n: &str| match n.split_once('.') {
-            Some((d, t)) => (d.to_string(), t.to_string()),
-            None => (cur.clone(), n.to_string()),
-        };
-        let of = |t: &nadb_sql::ast::TableRef| (t.db.clone().unwrap_or_else(|| cur.clone()), t.name.clone());
-        let mut needs: Vec<(&str, String, Option<String>)> = Vec::new();
-        // SELECT on each table a statement's subqueries read.
-        let sub_reads = |needs: &mut Vec<(&str, String, Option<String>)>, ts: Vec<&nadb_sql::ast::TableRef>| {
-            for t in ts {
-                let (d, n) = of(t);
-                if !d.eq_ignore_ascii_case("information_schema") {
-                    needs.push(("SELECT", d, Some(n)));
-                }
-            }
-        };
-        match st {
-            // What it tells is for those who may run the statement.
-            Stmt::Show(nadb_sql::ast::Show::Explain { stmt, .. }) => return self.check_stmt(stmt),
-            Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => {
-                for t in tables {
-                    let (d, n) = of(t);
-                    if d.eq_ignore_ascii_case("information_schema") {
-                        continue;
-                    }
-                    needs.push(("SELECT", d.clone(), Some(n.clone())));
-                    if *op != nadb_sql::ast::Upkeep::Check {
-                        needs.push(("INSERT", d, Some(n)));
-                    }
-                }
-            }
-            Stmt::Select(sel) => {
-                // Every table it reads, subqueries and derived tables too
-                // (4ac3204 checked only FROM and JOIN: a subquery read any table).
-                for t in nadb_sql::query::tables_read(sel) {
-                    let (d, n) = of(t);
-                    // information_schema: readable by every account (it is
-                    // not filtered per grant yet: docs/10).
-                    if !d.eq_ignore_ascii_case("information_schema") {
-                        needs.push(("SELECT", d, Some(n)));
-                    }
-                }
-                // FOR UPDATE keeps others from writing: for those who may
-                // change the table themselves.
-                {
-                    for t in nadb_sql::query::tables_locked(sel) {
-                        let (d, n) = of(t);
-                        self.need("UPDATE", &d, Some(&n)).or_else(|e| self.need("DELETE", &d, Some(&n)).map_err(|_| e))?;
-                    }
-                }
-            }
-            Stmt::Insert(i) => {
-                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(i.rows.iter().flatten().chain(i.on_duplicate.iter().map(|(_, e)| e))));
-                // INSERT ... SELECT reads every table its query names.
-                if let Some(sel) = &i.select {
-                    for t in nadb_sql::query::tables_read(sel) {
-                        let (d, n) = of(t);
-                        if !d.eq_ignore_ascii_case("information_schema") {
-                            needs.push(("SELECT", d, Some(n)));
-                        }
-                    }
-                }
-                let (d, n) = split(&i.table);
-                needs.push(("INSERT", d.clone(), Some(n.clone())));
-                if i.replace {
-                    needs.push(("DELETE", d.clone(), Some(n.clone())));
-                }
-                if !i.on_duplicate.is_empty() {
-                    needs.push(("UPDATE", d, Some(n)));
-                }
-            }
-            Stmt::Update(u) => {
-                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(u.sets.iter().map(|(_, _, e)| e).chain(u.filter.iter()).chain(u.order_by.iter().map(|(e, _)| e))));
-                for t in nadb_sql::query::tables_updated(u) {
-                    let (d, n) = of(t);
-                    needs.push(("UPDATE", d, Some(n)));
-                }
-                if u.filter.is_some() || !u.joins.is_empty() || u.table.sub.is_some() {
-                    sub_reads(&mut needs, nadb_sql::query::tables_joined(&u.table, &u.joins));
-                }
-            }
-            Stmt::Delete(x) => {
-                sub_reads(&mut needs, nadb_sql::query::tables_in_exprs(x.filter.iter().chain(x.order_by.iter().map(|(e, _)| e))));
-                for t in nadb_sql::query::tables_deleted(x, &cur) {
-                    let (d, n) = of(t);
-                    needs.push(("DELETE", d, Some(n)));
-                }
-                if x.filter.is_some() || !x.targets.is_empty() {
-                    sub_reads(&mut needs, nadb_sql::query::tables_joined(&x.table, &x.joins));
-                }
-            }
-            Stmt::CreateTable(ct) => {
-                let (d, n) = split(&ct.name);
-                // (Temporary: CREATE on the database stands for CREATE
-                // TEMPORARY TABLES, which nadb does not grant by itself.)
-                needs.push(("CREATE", d.clone(), if ct.temporary { None } else { Some(n.clone()) }));
-                // CREATE TABLE ... SELECT: INSERT on the new table, SELECT on
-                // every table the query reads (as MySQL).
-                if let Some(sel) = &ct.select {
-                    if !ct.temporary {
-                        needs.push(("INSERT", d.clone(), Some(n)));
-                    }
-                    for t in nadb_sql::query::tables_read(sel) {
-                        let (sd, sn) = of(t);
-                        if !sd.eq_ignore_ascii_case("information_schema") {
-                            needs.push(("SELECT", sd, Some(sn)));
-                        }
-                    }
-                }
-                // CREATE TABLE ... LIKE shows the other table's columns: SELECT
-                // on it, as MySQL (P233).
-                if let Some(like) = &ct.like {
-                    let (sd, sn) = split(like);
-                    needs.push(("SELECT", sd, Some(sn)));
-                }
-                // A foreign key reads its parent (a refused child row says
-                // whether a parent row exists) and blocks deletes there:
-                // REFERENCES on every parent (review of 322f967).
-                for fk in &ct.foreign_keys {
-                    // A bare parent is in the CHILD's database (fk.rs), not
-                    // the session's (review of aaf3a17).
-                    let (pd, pn) = match fk.ref_table.split_once('.') {
-                        Some((x, y)) => (x.to_string(), y.to_string()),
-                        None => (d.clone(), fk.ref_table.clone()),
-                    };
-                    needs.push(("REFERENCES", pd, Some(pn)));
-                }
-            }
-            // (CREATE stands for CREATE VIEW, which nadb does not grant by itself.)
-            Stmt::CreateView(v) => {
-                let (d, n) = split(&v.name);
-                needs.push(("CREATE", d.clone(), Some(n.clone())));
-                if v.replace {
-                    needs.push(("DROP", d.clone(), Some(n)));
-                }
-                // Its tables are in its own database unless they say.
-                for t in nadb_sql::query::tables_read(&v.select) {
-                    let td = t.db.clone().unwrap_or_else(|| d.clone());
-                    if !td.eq_ignore_ascii_case("information_schema") {
-                        needs.push(("SELECT", td, Some(t.name.clone())));
-                    }
-                }
-                // Another account's rights are not one's own to give.
-                if v.definer.as_ref().is_some_and(|d| *d != format!("{}@{}", self.user, self.host)) {
-                    needs.push(("CREATE USER", "*".into(), None));
-                }
-            }
-            Stmt::DropTable { names, .. } | Stmt::DropView { names, .. } => {
-                for x in names {
-                    let (d, n) = split(x);
-                    needs.push(("DROP", d, Some(n)));
-                }
-            }
-            Stmt::Truncate(x) => {
-                let (d, n) = split(x);
-                needs.push(("DROP", d, Some(n)));
-            }
-            Stmt::RenameTable(pairs) => {
-                // As MySQL: ALTER and DROP on the old name, CREATE and INSERT on the new.
-                for (f, t) in pairs {
-                    let ((fd, f_), (td, t_)) = (split(f), split(t));
-                    needs.push(("ALTER", fd.clone(), Some(f_.clone())));
-                    needs.push(("DROP", fd, Some(f_)));
-                    needs.push(("CREATE", td.clone(), Some(t_.clone())));
-                    needs.push(("INSERT", td, Some(t_)));
-                }
-            }
-            Stmt::DropDatabase { name, .. } => needs.push(("DROP", name.clone(), None)),
-            Stmt::AlterTable(a) => {
-                let (d, n) = split(&a.name);
-                needs.push((if a.index_stmt { "INDEX" } else { "ALTER" }, d.clone(), Some(n.clone())));
-                for act in &a.actions {
-                    if let nadb_sql::ast::AlterAction::RenameTable(to) = act {
-                        let (td, t_) = split(to);
-                        needs.push(("DROP", d.clone(), Some(n.clone())));
-                        needs.push(("CREATE", td.clone(), Some(t_.clone())));
-                        needs.push(("INSERT", td, Some(t_)));
-                    }
-                }
-                use nadb_sql::ast::AlterAction;
-                for act in &a.actions {
-                    let def = match act {
-                        AlterAction::Add(def) | AlterAction::Column { def, .. } => def,
-                        _ => continue,
-                    };
-                    for fk in &def.foreign_keys {
-                        // A bare parent is in the CHILD's database (fk.rs), not
-                    // the session's (review of aaf3a17).
-                    let (pd, pn) = match fk.ref_table.split_once('.') {
-                        Some((x, y)) => (x.to_string(), y.to_string()),
-                        None => (d.clone(), fk.ref_table.clone()),
-                    };
-                        needs.push(("REFERENCES", pd, Some(pn)));
-                    }
-                }
-            }
-            _ => {}
+    /// May it make this database its own? Any right in it will do.
+    fn may_use(&mut self, db: &str) -> Result<(), (u16, String)> {
+        if self.open_login {
+            return Ok(());
         }
-        for (p, d, t) in needs {
-            if p != "CREATE" && t.as_ref().is_some_and(|t| self.temps.contains(&format!("{}.{}", d, t))) {
-                continue;
-            }
-            self.need(p, &d, t.as_deref())?;
+        let ans = self.run_checked("main", &format!("USE `{}`", db.replace('`', "``")), None);
+        // (Another failure passes: every statement is checked for itself.)
+        match parse_json(&ans) {
+            Some(j) if j.get("code").map(|c| c.u64()) == Some(1044) => Err((1044, j.get("detail").and_then(|d| d.str()).unwrap_or("").to_string())),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    /// CREATE / ALTER / DROP USER, SET PASSWORD (auth.rs). An open
-    /// transaction is committed first, as MySQL does.
+    /// Accounts, roles and grants as they are (in the open transaction, if
+    /// there is one). `missing`: the tables that are not there yet.
+    fn read_accounts(&mut self, missing: &mut Vec<&'static str>) -> Result<nadb_sql::acl::Acl, String> {
+        crate::accounts::read(&mut self.sql, missing)
+    }
+
+    /// Statements about accounts, roles and grants (auth.rs reads them,
+    /// accounts.rs says what they do). An open transaction is committed
+    /// first, as MySQL does.
     fn account_stmt(&mut self, st: Result<crate::auth::UserStmt, String>, more: bool) -> bool {
-        use crate::auth::{lit, native_hash, UserStmt, CREATE_GRANTS, CREATE_USERS, PRIVS, SYSTEM_DB};
-        let st = match st {
+        use crate::auth::UserStmt;
+        let st = match st.map(|s| s.for_me(&(self.user.clone(), self.host.clone()))) {
             Ok(s) => s,
             Err(e) => {
-                if e.starts_with("nadb does not run") {
-                    self.err(1235, "42000", &e);
-                } else {
-                    self.err(1064, "42000", &e);
-                }
+                let code = if e.starts_with("nadb does not run") { 1235 } else if e.starts_with("Illegal GRANT/REVOKE") { 1144 } else if e.starts_with("Variable '") { 1231 } else { 1064 };
+                self.err(code, "42000", &e);
                 return false;
             }
         };
+        let asks = matches!(st, UserStmt::ShowGrants(..) | UserStmt::SetRole(_)) || matches!(&st, UserStmt::Row(r) if r.asks());
         // MySQL commits an open transaction before an account statement
         // (review of 1104ecb: it was set aside, then lost when the session
         // was cut off by the first account it had created).
-        if self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
+        if !asks && self.sql.tx.is_some() && !self.end_tx("COMMIT", more) {
             return false;
         }
-        // Statements that change accounts or grants are checked against
-        // grants read now, not the one-second cache: a revoked GRANT OPTION
-        // must not hand out lasting grants (review of 322f967).
-        self.grants = None;
-        let run = |c: &mut Conn, sql: &str| -> Result<J, String> {
-            let ans = c.sql.run(SYSTEM_DB, sql);
-            let j = parse_json(&ans).ok_or_else(|| "unreadable answer".to_string())?;
-            if j.get("ok") == Some(&J::Bool(true)) {
-                Ok(j)
-            } else {
-                Err(j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("failed").to_string())
-            }
-        };
-        let changed = |j: &J| j.get("matched").or_else(|| j.get("affected")).map(|v| v.u64()).unwrap_or(0);
-        let failed = |op: &str, u: &str, h: &str| format!("Operation {} failed for '{}'@'{}'", op, u, h);
-        let me = (self.user.clone(), self.host.clone());
-        let mut answer: Option<String> = None;
-        let res: Result<(), (u16, String)> = (|| match &st {
-            UserStmt::Create { user, host, password, if_not_exists } => {
-                self.need("CREATE USER", "*", None)?;
-                let first = self.accounts().map_err(|e| (1105, e))?.is_none();
-                run(self, CREATE_USERS).map_err(|e| (1105, e))?;
-                let sql = format!("INSERT INTO users (user, host, plugin, auth_string) VALUES ({}, {}, 'mysql_native_password', {})", lit(user), lit(host), lit(&native_hash(password)));
-                match run(self, &sql) {
-                    Ok(_) => {}
-                    Err(e) if e.to_lowercase().contains("duplicate") => return if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
-                    Err(e) => return Err((1105, e)),
-                }
-                // The first account administers the rest: everything, with
-                // the right to grant it.
-                if first {
-                    run(self, CREATE_GRANTS).map_err(|e| (1105, e))?;
-                    let all = PRIVS.join(",");
-                    run(self, &format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, '*', '*', {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(user), lit(host), lit(&all))).map_err(|e| (1105, e))?;
-                }
-                Ok(())
-            }
-            UserStmt::Alter { user, host, .. } if (user, host) != (&me.0, &me.1) && self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
-            UserStmt::SetPassword { user: Some((u, h)), .. } if (u, h) != (&me.0, &me.1) && self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
-            UserStmt::Drop { .. } if self.need("CREATE USER", "*", None).is_err() => Err((1227, "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation".into())),
-            UserStmt::Grant { privs, db, tbl, users } => {
-                let db = db.clone().unwrap_or_else(|| self.db.clone());
-                let t = (tbl != "*").then_some(tbl.as_str());
-                self.need("GRANT OPTION", &db, t)?;
-                for p in privs {
-                    self.need(p, &db, t)?;
-                }
-                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
-                for (u, h) in users {
-                    if !existing.iter().any(|(eu, eh, _)| eu == u && eh == h) {
-                        return Err((1133, format!("Can't find any matching row in the user table for '{}'@'{}'", u, h)));
-                    }
-                }
-                self.ensure_grants(&existing)?;
-                for (u, h) in users {
-                    let mut have = self.rows_for(u, h)?.into_iter().find(|(d, tt, _)| *d == db && tt == tbl).map(|(_, _, p)| p).unwrap_or_default();
-                    for p in privs {
-                        if !have.contains(p) {
-                            have.push(p.clone());
-                        }
-                    }
-                    run(self, &format!("INSERT INTO grants (user, host, db, tbl, privs) VALUES ({}, {}, {}, {}, {}) ON DUPLICATE KEY UPDATE privs = VALUES(privs)", lit(u), lit(h), lit(&db), lit(tbl), lit(&have.join(",")))).map_err(|e| (1105, e))?;
-                }
-                self.grants = None;
-                Ok(())
-            }
-            UserStmt::Revoke { privs, db, tbl, users } => {
-                let all_levels = db.as_deref() == Some("\u{0}all");
-                let db = if all_levels { "*".to_string() } else { db.clone().unwrap_or_else(|| self.db.clone()) };
-                let t = (tbl != "*").then_some(tbl.as_str());
-                if all_levels {
-                    self.need("CREATE USER", "*", None)?;
-                } else {
-                    self.need("GRANT OPTION", &db, t)?;
-                    for p in privs {
-                        self.need(p, &db, t)?;
-                    }
-                }
-                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
-                self.ensure_grants(&existing)?;
-                for (u, h) in users {
-                    if all_levels {
-                        run(self, &format!("DELETE FROM grants WHERE user = {} AND host = {}", lit(u), lit(h))).map_err(|e| (1105, e))?;
-                        continue;
-                    }
-                    let Some(mut have) = self.rows_for(u, h)?.into_iter().find(|(d, tt, _)| *d == db && tt == tbl).map(|(_, _, p)| p) else {
-                        return Err((1141, format!("There is no such grant defined for user '{}' on host '{}'", u, h)));
-                    };
-                    have.retain(|p| !privs.contains(p));
-                    let sql = if have.is_empty() {
-                        format!("DELETE FROM grants WHERE user = {} AND host = {} AND db = {} AND tbl = {}", lit(u), lit(h), lit(&db), lit(tbl))
-                    } else {
-                        format!("UPDATE grants SET privs = {} WHERE user = {} AND host = {} AND db = {} AND tbl = {}", lit(&have.join(",")), lit(u), lit(h), lit(&db), lit(tbl))
-                    };
-                    run(self, &sql).map_err(|e| (1105, e))?;
-                }
-                self.grants = None;
-                Ok(())
-            }
-            UserStmt::ShowGrants(who) => {
-                let (u, h) = who.clone().unwrap_or_else(|| me.clone());
-                if (&u, &h) != (&me.0, &me.1) {
-                    self.need("SELECT", SYSTEM_DB, Some("grants"))?;
-                }
-                let rows = match self.grants_table_rows(&u, &h)? {
-                    Some(r) => r,
-                    None => vec![("*".into(), "*".into(), PRIVS.iter().map(|p| p.to_string()).collect())],
-                };
-                let lines = crate::auth::show(&u, &h, &rows);
-                let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-                answer = Some(format!(
-                    "{{\"ok\":true,\"columns\":[{{\"name\":\"Grants for {}@{}\",\"table\":\"\",\"type\":null}}],\"rows\":[{}],\"count\":{}}}",
-                    esc(&u), esc(&h),
-                    lines.iter().map(|l| format!("[\"{}\"]", esc(l))).collect::<Vec<_>>().join(","),
-                    lines.len()
-                ));
-                Ok(())
-            }
-            UserStmt::Alter { user, host, password, if_exists } => {
-                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(user), lit(host));
-                match run(self, &sql) {
-                    Ok(j) if changed(&j) > 0 || *if_exists => Ok(()),
-                    Ok(_) => Err((1396, failed("ALTER USER", user, host))),
-                    Err(e) if e.contains("does not exist") && *if_exists => Ok(()),
-                    Err(e) if e.contains("does not exist") => Err((1396, failed("ALTER USER", user, host))),
-                    Err(e) => Err((1105, e)),
-                }
-            }
-            UserStmt::SetPassword { user, password } => {
-                let (u, h) = user.clone().unwrap_or_else(|| (self.user.clone(), self.host.clone()));
-                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(&u), lit(&h));
-                match run(self, &sql) {
-                    Ok(j) if changed(&j) > 0 => Ok(()),
-                    Ok(_) => Err((1133, format!("Can't find any matching row in the user table for '{}'@'{}'", u, h))),
-                    Err(e) => Err((1105, e)),
-                }
-            }
-            UserStmt::Drop { users, if_exists } => {
-                // All or nothing, as MySQL (review of 431126e: one DELETE per
-                // name left earlier names dropped when a later one failed).
-                let existing = self.accounts().map_err(|e| (1105, e))?.unwrap_or_default();
-                let missing: Vec<String> = users.iter().filter(|(u, h)| !existing.iter().any(|(eu, eh, _)| eu == u && eh == h)).map(|(u, h)| format!("'{}'@'{}'", u, h)).collect();
-                if !missing.is_empty() && !*if_exists {
-                    return Err((1396, format!("Operation DROP USER failed for {}", missing.join(","))));
-                }
-                let cond: Vec<String> = users.iter().map(|(u, h)| format!("(user = {} AND host = {})", lit(u), lit(h))).collect();
-                if existing.is_empty() {
-                    return Ok(());
-                }
-                run(self, &format!("DELETE FROM users WHERE {}", cond.join(" OR "))).map_err(|e| (1105, e))?;
-                // Their grants go with them.
-                match run(self, &format!("DELETE FROM grants WHERE {}", cond.join(" OR "))) {
-                    Ok(_) => Ok(()),
-                    Err(e) if e.contains("does not exist") => Ok(()),
-                    Err(e) => Err((1105, e)),
-                }
-            }
-        })();
+        // Read now, not in the transaction that is open.
+        let (tx, due) = (self.sql.tx.take(), self.sql.due.take());
+        let res = if asks { self.ask_accounts(&st) } else { self.change_accounts(&st).map(|_| None) };
+        (self.sql.tx, self.sql.due) = (tx, due);
         match res {
-            Ok(()) => {
-                if let Some(json) = answer {
-                    return self.answer(&json, false, more, false);
+            Ok(Some(json)) => self.answer(&json, false, more, false),
+            Ok(None) => {
+                if let UserStmt::Create { host, .. } = &st {
+                    if crate::hosts::never(host) {
+                        self.warned.add(Level::Warning, 1105, format!("nobody can log in as this account: no address fits the host '{}' (nadb looks up no host names)", host));
+                    }
                 }
                 self.ok(0, 0, more, "");
                 true
             }
             Err((code, msg)) => {
-                let state = if matches!(code, 1142 | 1044 | 1227) { "42000" } else { "HY000" };
-                self.err(code, state, &msg);
+                self.closing |= self.open_login && code == 1045;
+                self.err(code, state_of(code), &msg);
                 false
             }
         }
+    }
+
+    /// Is its account still the one for its address?
+    fn still(&self, acl: &nadb_sql::acl::Acl) -> Result<(), (u16, String)> {
+        if self.open_login {
+            return if acl.closed { Err((1045, crate::auth::NOW_CLOSED.into())) } else { Ok(()) };
+        }
+        crate::hosts::still(acl, &(self.user.clone(), self.host.clone()), Some(&self.born), self.ip).map_err(|e| (1045, e))
+    }
+
+    /// What this connection may do, by `acl`.
+    fn my_access(&self, acl: &nadb_sql::acl::Acl) -> std::sync::Arc<nadb_sql::acl::Access> {
+        let who = (self.user.clone(), self.host.clone());
+        if self.open_login {
+            return std::sync::Arc::new(nadb_sql::acl::Access { who, all: true, ..Default::default() });
+        }
+        acl.access(&who, Some(&self.roles))
+    }
+
+    /// SHOW GRANTS and SET ROLE.
+    fn ask_accounts(&mut self, st: &crate::auth::UserStmt) -> Result<Option<String>, (u16, String)> {
+        use crate::auth::UserStmt;
+        let acl = self.read_accounts(&mut Vec::new()).map_err(|e| (1105, format!("accounts cannot be read now ({}); try again", e)))?;
+        self.still(&acl)?;
+        let me = self.my_access(&acl);
+        let plan = crate::accounts::Plan { acl: &acl, me: &me, db: &self.db, before_grants: false, columns: None, table: None };
+        let no = |d: nadb_sql::access::Denied| (d.code, d.text);
+        match st {
+            UserStmt::SetRole(which) => {
+                self.roles = plan.set_role(which).map_err(no)?;
+                Ok(None)
+            }
+            UserStmt::ShowGrants(who, using) => {
+                let (w, lines) = plan.show_grants(who, using).map_err(no)?;
+                let esc = crate::server::esc;
+                Ok(Some(format!(
+                    "{{\"ok\":true,\"columns\":[{{\"name\":\"Grants for {}@{}\",\"table\":\"\",\"type\":null}}],\"rows\":[{}],\"count\":{}}}",
+                    esc(&w.0), esc(&w.1),
+                    lines.iter().map(|l| format!("[\"{}\"]", esc(l))).collect::<Vec<_>>().join(","),
+                    lines.len()
+                )))
+            }
+            UserStmt::Row(r) => {
+                plan.admin("CREATE USER").map_err(no)?;
+                let (names, rows) = crate::rowsec::show(r, &acl, &self.db);
+                let list = |v: Vec<String>| format!("[{}]", v.iter().map(|x| format!("\"{}\"", crate::server::esc(x))).collect::<Vec<_>>().join(","));
+                let cols: Vec<String> = names.iter().map(|n| format!("{{\"name\":\"{}\",\"table\":\"\",\"type\":null}}", n)).collect();
+                let n = rows.len();
+                Ok(Some(format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}}}", cols.join(","), rows.into_iter().map(list).collect::<Vec<_>>().join(","), n)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A table as it is now; None: there is none of that name.
+    fn table_def(&mut self, db: &str, name: &str) -> Result<Option<std::sync::Arc<nadb_sql::catalog::TableDef>>, (u16, String)> {
+        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let ans = self.sql.run(crate::auth::SYSTEM_DB, &format!("SHOW CREATE TABLE {}.{}", q(db), q(name)));
+        let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
+        if j.get("ok") != Some(&J::Bool(true)) {
+            let d = j.get("detail").and_then(|d| d.str()).unwrap_or("failed").to_string();
+            return if d.contains("does not exist") { Ok(None) } else { Err((1105, d)) };
+        }
+        let text = match j.get("rows") {
+            Some(J::Arr(r)) => match r.first() {
+                Some(J::Arr(c)) => c.get(1).and_then(|t| t.str()).unwrap_or("").to_string(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let read = nadb_sql::parse_script(&text).ok().and_then(|mut l| l.pop()).map(|p| p.stmt);
+        match read {
+            Some(nadb_sql::ast::Stmt::CreateTable(ct)) => nadb_sql::catalog::TableDef::new(&ct, 0, &format!("{}.{}", db, name)).map(|t| Some(std::sync::Arc::new(t))).map_err(|e| (1105, e)),
+            _ => Err((1347, format!("'{}.{}' is not BASE TABLE", db, name))),
+        }
+    }
+
+    /// The statements that change accounts: the reads they rest on and
+    /// their writes are one transaction, made again if another change came
+    /// between them.
+    fn change_accounts(&mut self, st: &crate::auth::UserStmt) -> Result<(), (u16, String)> {
+        use crate::auth::{UserStmt, SYSTEM_DB};
+        let run = |c: &mut SqlConn, sql: &str| -> Result<J, (String, String)> {
+            let ans = c.run(SYSTEM_DB, sql);
+            let j = parse_json(&ans).ok_or_else(|| ("unreadable".to_string(), "unreadable answer".to_string()))?;
+            if j.get("ok") == Some(&J::Bool(true)) {
+                return Ok(j);
+            }
+            let t = |k: &str| j.get(k).and_then(|d| d.str()).unwrap_or("").to_string();
+            Err((t("error"), if t("detail").is_empty() { t("error") } else { t("detail") }))
+        };
+        // The tables first. (Until there is one for grants, every account
+        // may do everything; that is written out below.)
+        let mut missing = Vec::new();
+        let before = self.read_accounts(&mut missing).map_err(|e| (1105, e))?;
+        self.still(&before)?;
+        let was = self.my_access(&before);
+        let row = if let UserStmt::Row(r) = st { Some(&**r) } else { None };
+        // (Making accounts and changing row security are apart: neither
+        // makes the tables of the other.)
+        missing.retain(|t| crate::rowsec::TABLES.iter().any(|x| x.0 == *t) == row.is_some());
+        let before_grants = !before.limited && row.is_none();
+        let new = matches!(st, UserStmt::Create { .. } | UserStmt::CreateRole { .. } | UserStmt::Grant { .. } | UserStmt::Revoke { .. } | UserStmt::GrantRoles { .. } | UserStmt::SetDefaultRole { .. } | UserStmt::SetGlobal { .. } | UserStmt::Row(_));
+        if new && !missing.is_empty() {
+            if row.is_some() {
+                if !was.allows("CREATE USER", "*", None) {
+                    return Err((1227, nadb_sql::access::global("CREATE USER").text));
+                }
+                if !before.limited {
+                    return crate::rowsec::writes(row.unwrap(), &before, &self.db, None).map(drop).map_err(|d| (d.code, d.text));
+                }
+            } else if !before_grants && !was.allows("CREATE USER", "*", None) && !was.allows("GRANT OPTION", "*", None) {
+                // (Refused below as far as it is: nothing is made for it.)
+                let plan = crate::accounts::Plan { acl: &before, me: &was, db: &self.db, before_grants, columns: None, table: None };
+                plan.writes(st).map_err(|d| (d.code, d.text))?;
+            }
+            // (Before there is a table that says those rows are of now.)
+            if missing.contains(&nadb_sql::acl::COLUMN_GRANTS) {
+                for sql in crate::accounts::brought_up(&before) {
+                    run(&mut self.sql, &sql).map_err(|e| (1105, e.1))?;
+                }
+            }
+            for (_, create) in crate::accounts::TABLES.iter().chain(&crate::rowsec::TABLES).filter(|t| missing.contains(&t.0)) {
+                run(&mut self.sql, create).map_err(|e| (1105, e.1))?;
+            }
+        }
+        let columns = match st {
+            UserStmt::Grant { db, tbl, .. } if tbl != "*" => {
+                let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+                let db = db.clone().unwrap_or_else(|| self.db.clone());
+                match run(&mut self.sql, &format!("SHOW COLUMNS FROM {}.{}", q(&db), q(tbl))) {
+                    Ok(j) => match j.get("rows") {
+                        Some(J::Arr(rows)) => Some(rows.iter().filter_map(|r| if let J::Arr(c) = r { c.first()?.str().map(String::from) } else { None }).collect()),
+                        _ => Some(Vec::new()),
+                    },
+                    Err((_, d)) if d.contains("does not exist") => None,
+                    Err((_, d)) => return Err((1105, d)),
+                }
+            }
+            _ => None,
+        };
+        let table = match row.and_then(|r| r.table()) {
+            Some((d, t)) if d.is_some() || !self.db.is_empty() => self.table_def(d.as_deref().unwrap_or(&self.db.clone()), t)?,
+            _ => None,
+        };
+        let mut last = String::new();
+        for _ in 0..10 {
+            self.sql.tx = Some(new_tx_id(self.id));
+            let res = (|| {
+                run(&mut self.sql, "BEGIN")?;
+                let acl = self.read_accounts(&mut Vec::new()).map_err(|e| ("retry".to_string(), e))?;
+                if let Err(no) = self.still(&acl) {
+                    return Ok(Err(no));
+                }
+                let me = if before_grants { was.clone() } else { self.my_access(&acl) };
+                let plan = crate::accounts::Plan { acl: &acl, me: &me, db: &self.db, before_grants, columns: columns.clone(), table: table.clone() };
+                let writes = match plan.writes(st) {
+                    Ok(w) => w,
+                    Err(d) => return Ok(Err((d.code, d.text))),
+                };
+                for w in &writes {
+                    match run(&mut self.sql, w) {
+                        // (DROP USER clears all, there or not.)
+                        Err((_, d)) if d.contains("does not exist") && w.starts_with("DELETE") => {}
+                        r => drop(r?),
+                    }
+                }
+                run(&mut self.sql, "COMMIT").map(|_| Ok(()))
+            })();
+            let sent = matches!(res, Ok(Ok(())));
+            if !sent {
+                let _ = run(&mut self.sql, "ROLLBACK");
+            }
+            self.sql.tx = None;
+            match res {
+                Ok(r) => {
+                    // (Another node may be the Peacekeeper: this one learns
+                    // of it here, before its client does.)
+                    crate::accounts::changed();
+                    return r;
+                }
+                Err((kind, d)) if matches!(kind.as_str(), "conflict" | "transaction_lost" | "retry" | "busy") => last = d,
+                Err((_, d)) if crate::auth::no_id(&d) && last != d => {
+                    // A users table from before `id`: it gets it first. (The
+                    // answer does not matter: another node may have been first.)
+                    let _ = run(&mut self.sql, crate::auth::ADD_ID);
+                    last = d;
+                }
+                Err((_, d)) => return Err((1105, d)),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err((1205, last))
     }
 
     fn serve(&mut self) -> std::io::Result<()> {
         loop {
             let p = self.io.read()?;
             let Some((&cmd, body)) = p.split_first() else { continue };
+            // (Statements are asked for themselves (`one`), long data below;
+            // to close one needs no account.)
+            if !matches!(cmd, 0x01 | 0x03 | 0x17 | 0x18 | 0x19) && !self.still_in(false, true) {
+                self.io.flush()?;
+                if self.closing {
+                    return Ok(());
+                }
+                continue;
+            }
             match cmd {
                 0x01 => return Ok(()),
                 0x0e => self.ok(0, 0, false, ""),
@@ -2596,6 +2600,7 @@ impl Conn {
                     }
                     self.sql.tx = None;
                     self.drop_temporary();
+                    (self.token, self.token_tx, self.token_here) = (None, None, None);
                     self.sql.nofk = false;
                     self.in_tx = false;
                     self.autocommit = true;
@@ -2607,11 +2612,20 @@ impl Conn {
                     self.last_insert_id = 0;
                     self.stmts.clear();
                     self.named.clear();
-                    self.ok(0, 0, false, "");
+                    match self.start_roles() {
+                        Ok(()) => self.ok(0, 0, false, ""),
+                        Err((code, msg)) => self.err(code, state_of(code), &msg),
+                    }
                 }
                 0x02 => {
-                    self.db = String::from_utf8_lossy(body).into_owned();
-                    self.ok(0, 0, false, "");
+                    let db = String::from_utf8_lossy(body).into_owned();
+                    match self.may_use(&db) {
+                        Ok(()) => {
+                            self.db = db;
+                            self.ok(0, 0, false, "");
+                        }
+                        Err((code, msg)) => self.err(code, state_of(code), &msg),
+                    }
                 }
                 0x03 => {
                     match crate::rawtext::text(body) {
@@ -2623,10 +2637,7 @@ impl Conn {
                     // Limits per connection (review of 2e9d8d7: prepared text
                     // and long data grew without bound, also on a stale open
                     // login after accounts existed).
-                    // Always a fresh look: not a plain read (review of 9eae8b2).
-                    if !self.open_still(true, true) {
-                        // answered (and closing if accounts now exist)
-                    } else if self.stmts.len() + self.named.len() >= MAX_STMTS {
+                    if self.stmts.len() + self.named.len() >= MAX_STMTS {
                         self.err(1461, "42000", &format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS));
                     } else if self.prepared_bytes().0 + body.len() > MAX_STMT_TEXT {
                         self.err(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes (prepared statements on this connection)");
@@ -2699,11 +2710,11 @@ impl Conn {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
                         let p = u16::from_le_bytes([body[4], body[5]]) as usize;
                         // No answer to this packet, so a refusal shows at execute.
-                        // Always a fresh look. If it cannot be made (accounts
+                        // If the accounts cannot be looked at when they changed (they are
                         // unreadable) the chunk is not kept, and the statement
                         // must not run without it: the next execute is refused
                         // (review of 9eae8b2: it ran with the plain parameter).
-                        if !self.open_still(true, false) {
+                        if !self.still_in(false, false) {
                             if self.closing {
                                 return Ok(());
                             }
@@ -2773,34 +2784,52 @@ impl Conn {
         }
     }
 
-    /// A connection that logged in while no account existed: still valid?
-    /// Looks at the accounts when `due` (else trusts the last look, under a
-    /// second old). Once accounts exist the connection is closed; `answer`
-    /// false for packets MySQL never answers (long data).
-    fn open_still(&mut self, due: bool, answer: bool) -> bool {
-        let stale = self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if !self.open_login || !(due || stale) {
+    /// Is this still the connection of the account it logged in as (or are
+    /// there still none)? Asked before everything it does, also what never
+    /// reaches the Peacekeeper, which asks the same where a statement runs.
+    /// Looks at the accounts when `due`, or when they changed since the last
+    /// look (accounts::changes; a node that is not told looks again after a
+    /// second). `answer` false for packets MySQL never answers (long data).
+    fn still_in(&mut self, due: bool, answer: bool) -> bool {
+        let changes = crate::accounts::changes();
+        let same = self.looked.is_some_and(|l| l.1 == changes);
+        if same && !due && (crate::accounts::in_step() || self.looked.is_some_and(|l| l.0.elapsed() < Duration::from_secs(1))) {
             return true;
         }
-        match self.accounts() {
-            Ok(None) => {
-                self.open_checked = Some(std::time::Instant::now());
-                true
+        // (With an account, what was so when this node was last told holds
+        // on while there is no Peacekeeper: it can still ask for the time.)
+        let holds = same && !self.open_login;
+        let (code, text) = match self.accounts(!holds) {
+            Ok(None) if self.open_login => {
+                self.looked = Some((Instant::now(), changes));
+                return true;
             }
-            Ok(Some(_)) => {
-                if answer {
-                    self.err(1045, "28000", "Access denied: accounts were created after this connection logged in without one; log in again");
-                }
+            Ok(Some(_)) if self.open_login => {
                 self.closing = true;
-                false
+                (1045, crate::auth::NOW_CLOSED.to_string())
             }
-            Err(e) => {
-                if answer {
-                    self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
+            Ok(all) => {
+                let all = all.unwrap_or_default();
+                if crate::hosts::choose(&all, |a| (&a.user, &a.host), &self.user, self.ip).is_some_and(|a| a.host == self.host && a.born == self.born) {
+                    self.looked = Some((Instant::now(), changes));
+                    return true;
                 }
-                false
+                // (Others may wait for what it holds.)
+                if self.sql.pinned {
+                    let _ = self.lock("all", None, None);
+                }
+                (1045, crate::hosts::ended(&(self.user.clone(), self.host.clone()), self.ip))
             }
+            Err(_) if holds => {
+                self.looked = Some((Instant::now(), changes));
+                return true;
+            }
+            Err(e) => (1105, format!("accounts cannot be read now ({}); try again", e)),
+        };
+        if answer {
+            self.err(code, state_of(code), &text);
         }
+        false
     }
 
     /// Bytes this connection holds in prepared statements (text and long data).
@@ -2810,39 +2839,19 @@ impl Conn {
         (text, long)
     }
 
-    /// The query SHOW TABLE STATUS stands for, on the tables this account
-    /// has a right to (as MySQL); None if `sql` is something else.
-    fn table_status(&mut self, sql: &str) -> Result<Option<String>, (u16, String)> {
-        let Some(mut ask) = nadb_sql::showstatus::TableStatus::of(sql) else { return Ok(None) };
-        if ask.db.is_none() && self.db.is_empty() {
-            return Err((1046, "No database selected".into()));
+    /// SHOW TABLE STATUS: of a database this account has a right in. (It is
+    /// run as a query on information_schema, which shows none of others.)
+    fn table_status(&mut self, sql: &str) -> Result<(), (u16, String)> {
+        let Some(ask) = nadb_sql::showstatus::TableStatus::of(sql) else { return Ok(()) };
+        match ask.db.unwrap_or_else(|| self.db.clone()) {
+            db if db.is_empty() => Err((1046, "No database selected".into())),
+            db => self.may_use(&db),
         }
-        if let Some(rows) = self.my_grants()? {
-            let lit = |s: &str| format!("{} COLLATE utf8mb4_bin", crate::auth::lit(s));
-            let of = |(d, t, _): &crate::auth::GrantRow| match (d.as_str(), t.as_str()) {
-                ("*", _) => "1 = 1".to_string(),
-                (d, "*") => format!("TABLE_SCHEMA = {}", lit(d)),
-                (d, t) => format!("TABLE_SCHEMA = {} AND TABLE_NAME = {}", lit(d), lit(t)),
-            };
-            let seen: Vec<String> = rows.iter().filter(|r| !r.2.is_empty()).map(of).collect();
-            ask.visible = Some(if seen.is_empty() { "1 = 0".into() } else { seen.join(" OR ") });
-        }
-        Ok(Some(ask.sql()))
     }
 
-    /// The rows of information_schema's ..._PRIVILEGES: of all accounts, or
-    /// of this one.
-    fn privileges(&mut self, all: bool) -> Result<Vec<(&'static str, Vec<Vec<nadb_sql::value::Value>>)>, String> {
-        let accounts: Vec<(String, String)> = if all { self.accounts()?.unwrap_or_default().into_iter().map(|a| (a.0, a.1)).collect() } else { vec![(self.user.clone(), self.host.clone())] };
-        let mut of = Vec::new();
-        for (user, host) in accounts {
-            let rows = self.grants_table_rows(&user, &host).map_err(|e| e.1)?;
-            of.push((user, host, rows));
-        }
-        if of.is_empty() {
-            of.push((self.user.clone(), self.host.clone(), None));
-        }
-        Ok(crate::auth::privileges(&of))
+    /// (nadb has no PROCESS and no CONNECTION_ADMIN: this stands for both.)
+    fn manages_accounts(&mut self) -> bool {
+        self.read_accounts(&mut Vec::new()).is_ok_and(|acl| self.still(&acl).is_ok() && self.my_access(&acl).allows("CREATE USER", "*", None))
     }
 
     /// SHOW PROCESSLIST, or a query on information_schema.PROCESSLIST: from
@@ -2851,9 +2860,8 @@ impl Conn {
     /// None if `st` is something else.
     fn processlist(&mut self, st: &nadb_sql::ast::Stmt) -> Option<Result<nadb_sql::query::ResultSet, String>> {
         use nadb_sql::ast::{Show, Stmt};
-        use nadb_sql::infoschema::{is_info_schema, with_own, OWN, PROCESSLIST};
+        use nadb_sql::infoschema::{is_info_schema, with_processes, PROCESSLIST};
         let text;
-        let mut rights = false;
         let of = match st {
             Stmt::Show(Show::Processlist { full }) => {
                 // (Without FULL: the first 100 characters.)
@@ -2863,33 +2871,26 @@ impl Conn {
             st => {
                 let inner = if let Stmt::Show(Show::Explain { stmt, .. }) = st { &**stmt } else { st };
                 let tables = nadb_sql::query::tables_of_stmt(inner);
-                let (mine, others): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| is_info_schema(t.db.as_deref().unwrap_or(&self.db)) && OWN.iter().any(|o| t.name.eq_ignore_ascii_case(o)));
+                let (mine, others): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| is_info_schema(t.db.as_deref().unwrap_or(&self.db)) && t.name.eq_ignore_ascii_case(PROCESSLIST));
                 if mine.is_empty() {
                     return None;
                 }
                 if !others.is_empty() || !matches!(inner, Stmt::Select(_)) {
-                    return Some(Err(format!("information_schema.{} together with other tables is not supported yet: it is each node's own", mine[0].name.to_uppercase())));
+                    return Some(Err("information_schema.PROCESSLIST together with other tables is not supported yet: it is each node's own".into()));
                 }
-                rights = mine.iter().any(|t| !t.name.eq_ignore_ascii_case(PROCESSLIST));
                 st
             }
         };
         let who = (self.user.clone(), self.host.clone());
-        let all = self.need("CREATE USER", "*", None).is_ok();
-        let mut rows = vec![(PROCESSLIST, crate::processes::rows((!all).then_some((&who.0, &who.1))))];
-        if rights {
-            match self.privileges(all) {
-                Ok(r) => rows.extend(r),
-                Err(e) => return Some(Err(e)),
-            }
-        }
+        let all = self.manages_accounts();
+        let rows = crate::processes::rows((!all).then_some((&who.0, &who.1)));
         let (cat, s, mut ctx) = (nadb_sql::catalog::Catalog::default(), self.session(), local_ctx());
         let run = || match of {
             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &Empty, &mut ctx, &s),
             Stmt::Show(Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &Empty, &mut ctx, &s),
             _ => Err("not a query".into()),
         };
-        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_own(rows, run))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
+        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_processes(rows, run))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)));
         if let (Ok(rs), Stmt::Show(Show::Processlist { .. })) = (&mut res, st) {
             // The types drivers get from MySQL.
             use nadb_sql::value::{Kind, TextMode};
@@ -2906,6 +2907,45 @@ impl Conn {
 
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        // (What is done may be ended also by who is no longer the one.)
+        if !(self.in_tx && ends_tx(sql)) && !self.still_in(false, true) {
+            return false;
+        }
+        self.with_token(sql, binary, more, false)
+    }
+
+    /// A statement that another one became: what was said so far stays.
+    fn one_inner(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        self.with_token(sql, binary, more, true)
+    }
+
+    fn with_token(&mut self, sql: &str, binary: bool, more: bool, told: bool) -> bool {
+        let command = if binary { "Execute" } else { "Query" };
+        // The token first: it is in no text from here on.
+        let (sql, token) = match crate::rowsec::take_hint(sql) {
+            Ok(x) => x,
+            Err(e) => {
+                self.process.runs(command, &self.db, "<a token hint that cannot be read>");
+                self.err(1064, "42000", &format!("You have an error in your SQL syntax: {}", e));
+                return false;
+            }
+        };
+        self.process.runs(command, &self.db, &sql);
+        if token.is_some() && self.open_login {
+            self.err(1227, "42000", NO_ACCOUNT);
+            return false;
+        }
+        // (EXECUTE runs another statement: with the token it came with.)
+        let new = token.is_some();
+        let before = if new { std::mem::replace(&mut self.token_here, token) } else { None };
+        let done = if told { self.one_told(&sql, binary, more) } else { self.one_here(&sql, binary, more) };
+        if new {
+            self.token_here = before;
+        }
+        done
+    }
+
+    fn one_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         if let Some(ask) = crate::warnings::asked(sql) {
             let ask = match ask {
                 _ if binary => {
@@ -2931,28 +2971,24 @@ impl Conn {
         if !binary {
             self.warned = said_by_words(sql);
         }
-        self.one_inner(sql, binary, more)
+        self.one_told(sql, binary, more)
     }
 
-    fn one_inner(&mut self, sql: &str, binary: bool, more: bool) -> bool {
-        self.process.runs(if binary { "Execute" } else { "Query" }, &self.db, sql);
-        // Logged in while no account existed: valid only while that is
-        // still so (review of 431126e: such a session could drop the first
-        // account and reopen the port). Checked before every statement;
-        // once accounts exist the connection must log in again.
+    fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
-        // At most once a second, except before account and grant statements,
-        // which always look again: a 1 s window to keep running ordinary
-        // statements, never to act on accounts.
-        // The window covers plain reads only, and never the system database:
-        // a stale session could DELETE the first account directly (review
-        // of 9b5ea9c) or read the password hashes.
+        // Logged in while no account existed: always a fresh look before account and grant statements, and what
+        // names the system database: a stale session could DELETE the first
+        // account directly (review of 9b5ea9c) or read the password hashes.
+        // (For the others the Peacekeeper looks too, where they run.)
         let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_uppercase();
         let plain_read = matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN");
         let system = self.db.eq_ignore_ascii_case(crate::auth::SYSTEM_DB) || contains_ci(sql, crate::auth::SYSTEM_DB);
-        let due = acct.is_some() || !plain_read || system || self.open_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if !self.open_still(due, true) {
+        self.wrote_accounts |= system && !plain_read;
+        if self.open_login && (acct.is_some() || system) && !self.still_in(true, true) {
             return false;
+        }
+        if let Some(st) = crate::rowsec::set_token(sql) {
+            return self.set_token(st, more);
         }
         let (due, misplaced) = statement_due(sql, self.set.exec_max);
         self.sql.due = due;
@@ -3030,18 +3066,11 @@ impl Conn {
         if let Some(rest) = sql.trim_start().get(..3).filter(|w| w[..2].eq_ignore_ascii_case("DO") && w.ends_with(char::is_whitespace)).map(|_| &sql.trim_start()[3..]) {
             let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let text = format!("SELECT {}", rest);
-            let mut local = None;
-            if let Ok(Some(st)) = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)) {
-                if let Err((code, msg)) = self.check_stmt(&st) {
-                    self.err(code, "42000", &msg);
-                    return false;
-                }
-                if let nadb_sql::ast::Stmt::Select(sel) = &st {
-                    if sel.from.is_none() && self.reads_nothing(sel) {
-                        local = Some(self.select_here(sel));
-                    }
-                }
-            }
+            // (With a token it is the Peacekeeper that knows what it says.)
+            let local = match nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)) {
+                Ok(Some(nadb_sql::ast::Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(&sel) => Some(self.select_here(&sel)),
+                _ => None,
+            };
             let ans = match local {
                 Some(Ok(ans)) => ans,
                 Some(Err(e)) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", crate::server::esc(&e)),
@@ -3057,13 +3086,10 @@ impl Conn {
                 self.ok(0, 0, more, "");
                 return true;
             }
-            let (kind, detail) = (crate::field(&ans, "error").unwrap_or(""), crate::field(&ans, "detail").unwrap_or(""));
-            let (code, state) = error_code(kind, detail);
-            self.err(code, state, detail);
-            return false;
+            return self.answer(&ans, false, more, false);
         }
         if let Some(st) = acct {
-            self.open_checked = None; // it may create the first account
+            self.looked = None; // it may create the first account
             if self.set.read_only && !sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("SHOW")) {
                 let (code, state, text) = crate::settings::READ_ONLY;
                 self.err(code, state, text);
@@ -3074,31 +3100,16 @@ impl Conn {
         let mut parsed = nadb_store::cpu::in_turn(sql.len() >= LARGE_TEXT, || nadb_sql::Parser::new(sql).and_then(|p| p.in_db(&self.db).next_stmt()).map(|o| o.map(|p| p.stmt)));
         let parsed_text = sql;
         use nadb_sql::ast::Stmt;
-        if let Ok(Some(st)) = &parsed {
-            if let Err((code, msg)) = self.check_stmt(st) {
-                self.err(code, "42000", &msg);
+        if matches!(&parsed, Ok(Some(Stmt::Select(_)))) && contains_ci(sql, "STATUS") {
+            if let Err((code, msg)) = self.table_status(sql) {
+                self.err(code, state_of(code), &msg);
                 return false;
             }
         }
-        let status;
-        let sql = match &parsed {
-            Ok(Some(Stmt::Select(_))) if contains_ci(sql, "STATUS") => match self.table_status(sql) {
-                Ok(Some(s)) => {
-                    status = s;
-                    &status
-                }
-                Ok(None) => sql,
-                Err((code, msg)) => {
-                    self.err(code, if code == 1046 { "3D000" } else { "42000" }, &msg);
-                    return false;
-                }
-            },
-            _ => sql,
-        };
         // (Not in a bulk INSERT: it is long, and searched for nothing.)
         if let Ok(Some(st)) = &parsed {
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
-            match if may && (contains_ci(sql, "PROCESSLIST") || contains_ci(sql, "_PRIVILEGES")) { self.processlist(st) } else { None } {
+            match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
                 None => {}
                 Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false),
                 Some(Err(e)) => {
@@ -3110,6 +3121,10 @@ impl Conn {
         }
         match &parsed {
             Ok(Some(Stmt::Use(db))) => {
+                if let Err((code, msg)) = self.may_use(db) {
+                    self.err(code, state_of(code), &msg);
+                    return false;
+                }
                 self.db = db.clone();
                 self.ok(0, 0, more, "");
                 return true;
@@ -3306,7 +3321,8 @@ impl Conn {
                 }
                 return self.answer(&ans, false, more, false);
             }
-            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.reads_nothing(sel) => {
+            // (With a token it is the Peacekeeper that knows what it says.)
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.token_now().is_none() && self.reads_nothing(sel) => {
                 // Session-only: answer here, with this connection's session.
                 match self.select_here(sel) {
                     Ok(json) => return self.answer(&json, binary, more, false),
@@ -3380,35 +3396,9 @@ impl Conn {
         let same = std::ptr::eq(sql, parsed_text);
         let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
         let ans = self.run_checked(&db, sql, given);
-        match &parsed {
-            Ok(Some(Stmt::CreateTable(ct))) if ct.temporary && ans.contains("\"ok\":true") => {
-                self.temps.insert(self.full_name(&ct.name));
-            }
-            // (Whatever came of it: the name may be another table's again,
-            // which takes rights.)
-            Ok(Some(Stmt::DropTable { names, .. })) if !self.temps.is_empty() => {
-                for n in names {
-                    self.temps.remove(&self.full_name(n));
-                }
-            }
-            Ok(Some(Stmt::AlterTable(a))) if self.temps.contains(&self.full_name(&a.name)) => {
-                for act in &a.actions {
-                    if let nadb_sql::ast::AlterAction::RenameTable(to) = act {
-                        self.temps.remove(&self.full_name(&a.name));
-                        if ans.contains("\"ok\":true") {
-                            self.temps.insert(self.full_name(to));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
         self.sql.who.clear();
-        if self.sql.tx.is_some() && (ans.contains("\"error\":\"transaction_lost\"") || ans.contains("\"error\":\"conflict\"")) {
-            // The whole transaction is gone, as after a MySQL deadlock.
-            self.sql.tx = None;
-            self.in_tx = false;
-        }
+        // (The whole transaction may be gone, as after a MySQL deadlock.)
+        self.lost_tx(&ans);
         let done = self.answer(&ans, binary, more, is_write);
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
@@ -3440,7 +3430,7 @@ impl Conn {
         }
         let none = || (1094, "HY000", format!("Unknown thread id: {}", id));
         let t = crate::processes::find(id).ok_or_else(none)?;
-        if (t.user != self.user || t.account_host != self.host) && self.need("CREATE USER", "*", None).is_err() {
+        if (t.user != self.user || t.account_host != self.host) && !self.manages_accounts() {
             return Err((1095, "HY000", format!("You are not owner of thread {}", id)));
         }
         if let Some(sql) = &t.runs {
@@ -3492,9 +3482,16 @@ impl Conn {
             return true;
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        if self.open_login {
+            self.sql.access = UNNAMED.into();
+        }
         let ans = self.sql.run(&db, what);
+        self.sql.access.clear();
         self.sql.tx = None;
         self.in_tx = false;
+        if std::mem::take(&mut self.wrote_accounts) {
+            crate::accounts::changed();
+        }
         if ans.contains("\"ok\":true") {
             return true;
         }
@@ -3527,7 +3524,7 @@ impl Conn {
             let kind = j.get("error").and_then(|e| e.str()).unwrap_or("error").to_string();
             let detail = j.get("detail").and_then(|e| e.str()).unwrap_or(&kind).to_string();
             let (code, state) = match j.get("code").map(|c| c.u64()) {
-                Some(c) if c > 0 => (c as u16, "42000"),
+                Some(c) if c > 0 => (c as u16, state_of(c as u16)),
                 _ => error_code(&kind, &detail),
             };
             if matches!(code, 1062 | 1452 | 3819) {
@@ -3697,6 +3694,16 @@ impl nadb_sql::catalog::Reader for Empty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_only_ends_a_transaction() {
+        for q in ["COMMIT", "rollback", "Commit Work", "/* x */ ROLLBACK", "ROLLBACK -- bye"] {
+            assert!(ends_tx(q), "{}", q);
+        }
+        for q in ["COMMIT AND CHAIN", "ROLLBACK TO SAVEPOINT a", "ROLLBACK AND NO CHAIN RELEASE", "COMMIT; SELECT 1", "SELECT 1", "", "BEGIN", "'COMMIT'"] {
+            assert!(!ends_tx(q), "{}", q);
+        }
+    }
 
     #[test]
     fn a_select_runs_as_long_as_its_hint_or_the_session_says() {

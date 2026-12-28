@@ -78,6 +78,9 @@ impl SkipReader<'_> {
 }
 
 impl Reader for SkipReader<'_> {
+    fn takes(&self) -> bool {
+        true
+    }
     fn refused(&self, k: &[u8]) {
         let mut took = self.took.borrow_mut();
         if took.last().is_some_and(|l| l == k) {

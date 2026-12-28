@@ -16,7 +16,6 @@
 
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -209,10 +208,9 @@ pub fn settle(dir: &Path, base: (Index, Term)) -> io::Result<()> {
 pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     let inc = incoming_dir(dir);
     drop_copy(dir)?;
-    let sa = addr.to_socket_addrs()?.next().ok_or_else(|| bad("no address"))?;
-    let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut w = BufWriter::new(stream.try_clone()?);
+    let stream = crate::link::connect(addr, crate::link::Role::Client, Duration::from_secs(3))?;
+    stream.sock().set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut w = BufWriter::new(stream.clone());
     w.write_all(b"SNAPSHOT\n")?;
     w.flush()?;
     let mut r = BufReader::with_capacity(1 << 20, stream);

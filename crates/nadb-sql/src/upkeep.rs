@@ -64,13 +64,17 @@ pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx:
             Upkeep::Repair => say("note", "The storage engine for the table doesn't support repair".into()),
             Upkeep::Check => {
                 let (wrong, old) = check(def, rd, ctx)?;
-                if old > 0 {
+                // (How many: that counts rows a policy hides.)
+                let held = crate::query::policy::held(def, cat, s);
+                if old > 0 && !held {
                     say("warning", spaces_told(def, old));
                 }
                 if wrong.is_empty() {
                     say("status", "OK".into());
                 } else {
-                    wrong.into_iter().for_each(|w| say("error", w));
+                    if !held {
+                        wrong.into_iter().for_each(|w| say("error", w));
+                    }
                     say("error", "Corrupt".into());
                 }
             }

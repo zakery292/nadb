@@ -218,6 +218,9 @@ pub struct TableDef {
     pub checks: Vec<crate::checks::CheckDef>,
     pub comment: Option<String>,
     pub auto_increment_start: Option<u64>,
+    /// A connection's own (temporary.rs): no right, column grant or policy
+    /// of a table of its name is for it.
+    pub temporary: bool,
 }
 
 pub(crate) fn default_collation(charset: &str) -> String {
@@ -437,6 +440,7 @@ impl TableDef {
             checks: Vec::new(),
             comment: ct.option("COMMENT").map(String::from),
             auto_increment_start: ct.option("AUTO_INCREMENT").and_then(|v| v.parse().ok()),
+            temporary: false,
         };
         t.checks = crate::checks::defs(ct, &t);
         Ok(t)
@@ -552,6 +556,11 @@ pub trait Reader {
     /// The row just read is not one the statement wants (SKIP LOCKED leaves
     /// it to others).
     fn refused(&self, _key: &[u8]) {}
+    /// Every row read is the statement's from then on, unless `refused`: do
+    /// not read ahead.
+    fn takes(&self) -> bool {
+        false
+    }
     /// Read a long range on several threads (nadb-store `View::parallel`);
     /// false, having done nothing, if this reader or range is not for that.
     fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
@@ -635,10 +644,10 @@ pub fn count_range(t: &TableDef) -> (Vec<u8>, Vec<u8>) {
 
 #[derive(Default, Clone)]
 pub struct Catalog {
-    pub tables: BTreeMap<String, Arc<TableDef>>,
+    pub tables: Arc<BTreeMap<String, Arc<TableDef>>>,
     /// The CREATE TABLE each table was made with (SHOW CREATE TABLE).
-    pub create_sql: BTreeMap<String, String>,
-    pub views: BTreeMap<String, Arc<crate::views::View>>,
+    pub create_sql: Arc<BTreeMap<String, String>>,
+    pub views: Arc<BTreeMap<String, Arc<crate::views::View>>>,
     /// The connection's temporary tables (temporary::catalog): they hide
     /// those of their names; SHOW TABLES and information_schema read
     /// `tables` only, as MySQL.
@@ -646,6 +655,10 @@ pub struct Catalog {
     /// The backup whose restore is not finished (load.rs): then nothing
     /// else of the catalog is read, and every statement is refused.
     pub unfinished: Option<String>,
+    /// Accounts, roles and grants (acl.rs).
+    pub acl: Arc<crate::acl::Acl>,
+    /// Of a statement whose account is under row policies (policy.rs).
+    pub rows: Option<Arc<crate::policy::Rows>>,
 }
 
 impl Catalog {
@@ -675,8 +688,8 @@ impl Catalog {
                 let Some(Stmt::CreateTable(ct)) = parsed.into_iter().next().map(|p| p.stmt) else {
                     return Err(format!("catalog entry for {} is not a CREATE TABLE", name));
                 };
-                cat.tables.insert(name.clone(), Arc::new(TableDef::new(&ct, id, &name)?));
-                cat.create_sql.insert(name.clone(), sql.trim().to_string());
+                Arc::make_mut(&mut cat.tables).insert(name.clone(), Arc::new(TableDef::new(&ct, id, &name)?));
+                Arc::make_mut(&mut cat.create_sql).insert(name.clone(), sql.trim().to_string());
             }
             match page.last() {
                 Some((k, _)) if page.len() == 1000 => {
@@ -686,7 +699,8 @@ impl Catalog {
                 _ => break,
             }
         }
-        cat.views = crate::views::load(rd)?;
+        cat.views = Arc::new(crate::views::load(rd)?);
+        cat.acl = Arc::new(crate::acl::Acl::load(rd, &cat)?);
         Ok(cat)
     }
 

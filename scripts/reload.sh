@@ -9,7 +9,7 @@
 # each dump. Reports go to DUMP_DIR/restore-<db>.txt.
 # NADB_LOAD_HOST=user@host: the dumps are on that machine (DUMP_DIR is a path
 # there) and each restore runs there, with the binary deployed to
-# ~/nadb-run/nadb (it must be a cluster host, or have a copy there).
+# ~/nadb-run/nadb and its key (it must be a cluster host, or have copies there).
 set -u
 [ "${1:-}" = "--wipe" ] || { echo "usage: $0 --wipe DUMP_DIR db1 [db2 ...]   (deletes all cluster data first)"; exit 2; }
 shift
@@ -27,6 +27,7 @@ for db in "$@"; do
   echo "$db: $n tables in the dump"
 done
 RBIN=$BIN; [ -n "$LOAD" ] && RBIN='~/nadb-run/nadb'
+KEY=${NADB_KEY_FILE:-}; [ -n "$LOAD" ] && [ -n "$KEY" ] && KEY='$HOME/nadb-run/cluster.key'
 
 "$here/hosts-cluster.sh" wipe && "$here/hosts-cluster.sh" deploy && "$here/hosts-cluster.sh" start || exit 1
 # Wait for a Peacekeeper with every node up (status prints a table; DOWN marks
@@ -41,7 +42,7 @@ done
 total=$(date +%s)
 for db in "$@"; do
   t=$(date +%s)
-  on_load "NADB_CLUSTER='$NADB_CLUSTER' $RBIN restore $dir/$db.sql --db $db > $dir/restore-$db.txt 2>&1"
+  on_load "NADB_CLUSTER='$NADB_CLUSTER' NADB_KEY_FILE=\"$KEY\" NADB_TLS='${NADB_TLS:-}' $RBIN restore $dir/$db.sql --db $db > $dir/restore-$db.txt 2>&1"
   rc=$?
   echo "$db: $(on_load "grep -E 'tables restored' $dir/restore-$db.txt | tail -1") ($(( $(date +%s) - t )) s, exit $rc)"
   [ $rc -eq 0 ] || { echo "stopping: $db is not at parity (see $dir/restore-$db.txt)"; exit 1; }

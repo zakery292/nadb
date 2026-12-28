@@ -129,20 +129,72 @@ impl Isolation {
     }
 }
 
-/// Of a connection that does not say.
+/// Of a connection that does not say: MySQL's (P206).
 impl std::default::Default for Isolation {
     fn default() -> Isolation {
-        Isolation::Serializable
+        Isolation::RepeatableRead
     }
 }
 
 /// group_concat_max_len of a connection that does not say.
 pub const CONCAT_MAX: u64 = 1024;
 
+/// What a connection says of TLS. None in its place: the node has none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tls {
+    /// The node takes nobody without.
+    pub required: bool,
+    /// The files the node shows its clients a certificate from.
+    pub cert: String,
+    pub key: String,
+    /// Of this connection, as OpenSSL names them; empty without TLS.
+    pub version: String,
+    pub cipher: String,
+}
+
+impl Tls {
+    /// One text, for the way to the node that answers.
+    pub fn text(&self) -> String {
+        [if self.required { "1" } else { "0" }, &self.cert, &self.key, &self.version, &self.cipher].join("\0")
+    }
+    pub fn of_text(t: &str) -> Option<Tls> {
+        let p: Vec<&str> = t.split('\0').collect();
+        let [required, cert, key, version, cipher] = p[..] else { return None };
+        Some(Tls { required: required == "1", cert: cert.into(), key: key.into(), version: version.into(), cipher: cipher.into() })
+    }
+}
+
+/// The variables about TLS: the node's, so the same with GLOBAL.
+pub(crate) const TLS_VARIABLES: [&str; 13] = ["have_openssl", "have_ssl", "require_secure_transport", "ssl_ca", "ssl_capath", "ssl_cert", "ssl_cipher", "ssl_crl", "ssl_crlpath", "ssl_fips_mode", "ssl_key", "tls_ciphersuites", "tls_version"];
+
+pub(crate) fn tls_variable(n: &str, tls: Option<&Tls>) -> Option<Value> {
+    let i = TLS_VARIABLES.iter().position(|v| *v == n)?;
+    let of = |f: fn(&Tls) -> &str| tls.map_or("", f);
+    Some(Value::Text(match TLS_VARIABLES[i] {
+        "have_ssl" | "have_openssl" => if tls.is_some() { "YES" } else { "DISABLED" },
+        "require_secure_transport" => return Some(Value::Int(tls.is_some_and(|t| t.required) as i64)),
+        "ssl_cert" => of(|t| &t.cert),
+        "ssl_key" => of(|t| &t.key),
+        "tls_version" => of(|_| "TLSv1.2,TLSv1.3"),
+        "ssl_fips_mode" => "OFF",
+        _ => "",
+    }.into()))
+}
+
+/// SHOW STATUS: nadb counts none of MySQL's, but this is how a client finds
+/// out whether it is encrypted.
+pub(crate) fn status(s: &Session) -> [(&'static str, String); 2] {
+    let of = |f: fn(&Tls) -> &str| s.tls.as_deref().map_or("", f).to_string();
+    [("Ssl_cipher", of(|t| &t.cipher)), ("Ssl_version", of(|t| &t.version))]
+}
+
 /// `@@name` (without scope, or of the session) as the connection has it;
 /// None: not one of these.
 pub fn variable(name: &str, s: &Session) -> Option<Value> {
     let n = name.strip_prefix("@@")?.to_ascii_lowercase();
+    if let Some(v) = tls_variable(n.strip_prefix("global.").unwrap_or(&n), s.tls.as_deref()) {
+        return Some(v);
+    }
     let n = n.strip_prefix("session.").or_else(|| n.strip_prefix("local.")).unwrap_or(&n);
     Some(match n {
         "autocommit" => Value::Int(!s.manual_commit as i64),
@@ -222,6 +274,22 @@ mod tests {
     }
 
     #[test]
+    fn what_is_said_of_tls() {
+        let tls = Tls { required: true, cert: "/d/c.pem".into(), key: "/d/k.pem".into(), version: "TLSv1.3".into(), cipher: "TLS_AES_256_GCM_SHA384".into() };
+        assert_eq!(Tls::of_text(&tls.text()).as_ref(), Some(&tls));
+        assert!(Tls::of_text("1").is_none());
+        let mut d = Db::new();
+        assert_eq!(d.q("SELECT @@have_ssl, @@global.have_ssl, @@require_secure_transport, @@ssl_cert"), "DISABLED|DISABLED|0|");
+        assert_eq!(d.q("SHOW STATUS LIKE 'Ssl_cipher'"), "Ssl_cipher|");
+        d.s.tls = Some(Arc::new(tls));
+        assert_eq!(d.q("SELECT @@have_ssl, @@global.have_ssl, @@global.require_secure_transport, @@ssl_cert"), "YES|YES|1|/d/c.pem");
+        assert_eq!(d.q("SHOW SESSION STATUS LIKE 'ssl_c%'"), "Ssl_cipher|TLS_AES_256_GCM_SHA384");
+        assert_eq!(d.q("SHOW STATUS WHERE Variable_name = 'Ssl_version'"), "Ssl_version|TLSv1.3");
+        assert_eq!(d.q("SHOW GLOBAL VARIABLES LIKE 'have_ssl'"), "have_ssl|YES");
+        assert_eq!(d.q("SHOW VARIABLES LIKE 'require_secure%'"), "require_secure_transport|ON");
+    }
+
+    #[test]
     fn time_zones() {
         for (t, want) in [("+02:00", ("+02:00", 120)), ("-5:30", ("-05:30", -330)), ("-00:00", ("+00:00", 0)), ("system", ("SYSTEM", 0)), ("utc", ("UTC", 0)), ("+14:00", ("+14:00", 840)), ("-13:59", ("-13:59", -839))] {
             assert_eq!(time_zone(t), Ok((want.0.to_string(), want.1)));
@@ -269,6 +337,15 @@ mod tests {
             assert_eq!(d.err(sql), want, "{}", sql);
         }
         assert_eq!(d.q("SELECT 1/0"), "NULL");
+        // A table without rows meets no 1/0 (MySQL 8.0.45): with one, a row does.
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, n INT, k INT, KEY (k))");
+        for sql in ["UPDATE e SET n = n + 1 WHERE n = 1/0", "DELETE FROM e WHERE n = 1/0", "UPDATE e SET n = 1 WHERE k = 1/0", "UPDATE e SET n = 1 WHERE id = 1/0"] {
+            d.ok(sql);
+        }
+        d.ok("INSERT INTO e VALUES (1, 1, 1)");
+        for sql in ["UPDATE e SET n = n + 1 WHERE n = 1/0", "DELETE FROM e WHERE n = 1/0"] {
+            assert_eq!(d.err(sql), "Division by 0", "{}", sql);
+        }
         d.ok("INSERT IGNORE INTO t (id, a) VALUES (7, 1/0)");
         d.s.modes = mode_bits("NO_AUTO_VALUE_ON_ZERO");
         d.ok("INSERT INTO t VALUES (0, 1/0, '2026-00-01', '0000-00-00')");

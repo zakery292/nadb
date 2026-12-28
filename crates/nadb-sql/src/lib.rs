@@ -3,6 +3,8 @@
 
 pub mod adjust;
 pub mod aes;
+pub mod access;
+pub mod acl;
 pub mod ast;
 pub mod big;
 pub mod binfn;
@@ -31,6 +33,7 @@ pub mod lexer;
 pub mod load;
 pub mod parser;
 mod names;
+pub use query::policy;
 pub mod query;
 pub mod rare;
 pub mod regexpfn;

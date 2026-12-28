@@ -1,6 +1,6 @@
 # compat: nadb next to MySQL
 
-Two tools. Both take a nadb and a MySQL (8.0) and measure; neither guesses.
+Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 `npm install` here first (Node 20 or later).
 
 | | |
@@ -8,6 +8,8 @@ Two tools. Both take a nadb and a MySQL (8.0) and measure; neither guesses.
 | `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, while nodes fail |
+| `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
+| `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
 | `npm test` | Tests of the tools themselves; needs no server |
 
 Addresses are `HOST:PORT`. Passwords are taken from the environment only:
@@ -66,3 +68,12 @@ without what to do instead, or when one that works is said to need a change.
 
 `--json ../ui/compat.json` is what the console shows. The features are in it
 as a group, "MySQL features", only when they were compared with a MySQL.
+
+## access.js
+
+Runs `fixed/access.txt`, a script of several accounts, on both and compares
+every answer and the text of every error. `--random 25` makes random grants
+instead (tables, columns, through a role) and compares which statements are
+refused. It creates and drops the database `w_rows` and accounts named `w_*`,
+so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
+`MYSQL_PWD`.

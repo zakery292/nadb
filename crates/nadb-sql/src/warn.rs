@@ -52,6 +52,17 @@ impl Warned {
     }
 }
 
+/// The value a warning tells of, blanked.
+pub(crate) fn without_value(w: &mut Warning) {
+    if matches!(w.code, 1292 | 1366 | 1411) {
+        if let (Some(a), Some(b)) = (w.text.find('\''), w.text.rfind('\'')) {
+            if a < b {
+                w.text.replace_range(a + 1..b, "...");
+            }
+        }
+    }
+}
+
 /// A value as a message shows it.
 pub fn shown(t: &str) -> String {
     t.chars().take(128).collect()

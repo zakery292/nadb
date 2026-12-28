@@ -1,0 +1,903 @@
+# Roles
+root= CREATE DATABASE w_rows
+root> USE w_rows
+root> CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), d INT DEFAULT 7, KEY k (b), KEY m (c, b))
+root> CREATE TABLE u (id INT PRIMARY KEY, b INT, x INT)
+root> CREATE TABLE z (id INT PRIMARY KEY)
+root> INSERT INTO t VALUES (1,10,'x',1),(2,20,'y',2)
+root> INSERT INTO u VALUES (1,10,5),(2,30,6)
+root> CREATE USER w_a IDENTIFIED BY 'Pw_1x'
+root> CREATE USER w_b IDENTIFIED BY 'Pw_1x'
+root> CREATE ROLE w_r1, 'w_r2'@'%', w_r3
+root> CREATE ROLE w_r1
+root> CREATE ROLE w_r1, w_r9
+root> CREATE ROLE IF NOT EXISTS w_r1
+root> DROP ROLE w_r9
+root> DROP ROLE IF EXISTS w_r9
+root> DROP ROLE w_r9, w_r1
+root> SHOW GRANTS FOR w_r1
+root> SHOW GRANTS FOR w_nosuch
+root> GRANT SELECT ON w_rows.t TO w_r1
+root> GRANT INSERT, DELETE ON w_rows.* TO w_r2
+root> GRANT UPDATE (nosuch, b), SELECT (x) ON w_rows.u TO w_r3
+root> GRANT UPDATE (id, b), SELECT (x) ON w_rows.u TO w_r3
+root> GRANT w_r1, w_r2 TO w_a
+root> GRANT w_r3 TO w_r2
+root> GRANT w_nosuch TO w_a
+root> GRANT w_r1 TO w_nosuch
+root> GRANT w_r2 TO w_r3
+root> GRANT w_r1 TO w_r1
+root> GRANT w_r1 TO w_a
+root> SHOW GRANTS FOR w_a
+root> SHOW GRANTS FOR w_a USING w_r1
+root> SHOW GRANTS FOR w_a USING w_r1, w_r2
+root> SHOW GRANTS FOR w_a USING w_r2
+root> SHOW GRANTS FOR w_a USING w_r3
+root> SHOW GRANTS FOR w_r2
+root> SHOW GRANTS FOR w_r3
+a+ w_a Pw_1x
+b+ w_b Pw_1x
+a> SELECT CURRENT_ROLE()
+a> SELECT * FROM w_rows.t
+a> SHOW GRANTS
+a> SET ROLE w_r1
+a> SELECT CURRENT_ROLE()
+a> SELECT * FROM w_rows.t
+a> SHOW GRANTS
+a> SHOW TABLES FROM w_rows
+a> SET ROLE w_r2
+a> SELECT * FROM w_rows.t
+a> INSERT INTO w_rows.t (a) VALUES (50)
+a> SELECT x FROM w_rows.u
+a> SELECT id FROM w_rows.u
+a> SHOW TABLES FROM w_rows
+a> SET ROLE ALL
+a> SELECT CURRENT_ROLE()
+a> SHOW GRANTS
+a> SET ROLE ALL EXCEPT w_r1
+a> SELECT CURRENT_ROLE()
+a> SET ROLE w_r3
+a> SELECT CURRENT_ROLE()
+a> SET ROLE w_r1, w_nosuch
+a> SELECT CURRENT_ROLE()
+a> SET ROLE NONE
+a> SELECT CURRENT_ROLE()
+a> SET ROLE DEFAULT
+a> SELECT CURRENT_ROLE()
+a> SET DEFAULT ROLE w_r1 TO w_a
+a> SELECT CURRENT_ROLE()
+a> SET ROLE DEFAULT
+a> SELECT CURRENT_ROLE()
+a> SET DEFAULT ROLE w_r1 TO w_b
+a> SET DEFAULT ROLE NONE TO w_a
+a> SET DEFAULT ROLE ALL TO w_a
+root> SET DEFAULT ROLE w_r1 TO w_a
+a+ w_a Pw_1x
+a> SELECT CURRENT_ROLE()
+a> SELECT a FROM w_rows.t WHERE b = 10
+root> SET DEFAULT ROLE ALL TO w_a
+root> SET DEFAULT ROLE w_r3 TO w_a
+root> SET DEFAULT ROLE w_r1 TO w_b
+root> SET DEFAULT ROLE w_r1 TO w_nosuch
+root> ALTER USER w_a DEFAULT ROLE w_r1, w_r2
+a+ w_a Pw_1x
+a> SELECT CURRENT_ROLE()
+root> REVOKE w_r2 FROM w_a
+a> SELECT CURRENT_ROLE()
+a> INSERT INTO w_rows.t (a) VALUES (51)
+a> SELECT COUNT(*) FROM w_rows.t
+root> REVOKE w_r2 FROM w_a
+root> REVOKE w_nosuch FROM w_a
+root> REVOKE w_r1 FROM w_nosuch
+a+ w_a Pw_1x
+a> SELECT CURRENT_ROLE()
+a> SHOW GRANTS
+# With admin option
+a> GRANT w_r1 TO w_b
+a> REVOKE w_r1 FROM w_a
+root> GRANT w_r1 TO w_a WITH ADMIN OPTION
+root> SHOW GRANTS FOR w_a
+a> GRANT w_r1 TO w_b
+a> GRANT w_r2 TO w_b
+a> SHOW GRANTS FOR w_b
+a> SHOW GRANTS FOR w_r1
+a> SHOW GRANTS FOR w_r2
+b> SET ROLE w_r1
+b> SELECT a FROM w_rows.t ORDER BY a LIMIT 1
+root> REVOKE SELECT ON w_rows.t FROM w_r1
+b> SELECT a FROM w_rows.t LIMIT 1
+root> GRANT SELECT ON w_rows.t TO w_r1
+b> SELECT a FROM w_rows.t ORDER BY a LIMIT 1
+root> DROP ROLE w_r1
+b> SELECT a FROM w_rows.t LIMIT 1
+b> SELECT CURRENT_ROLE()
+root> SHOW GRANTS FOR w_a
+root> SHOW GRANTS FOR w_b
+a+ w_a Pw_1x
+a> SELECT CURRENT_ROLE()
+# A role is an account without a login; an account can stand for a role
+root> CREATE ROLE w_r1
+c+ w_r1
+root> GRANT w_b TO w_a
+root> GRANT SELECT ON w_rows.z TO w_b
+a> SET ROLE w_b
+a> SELECT * FROM w_rows.z
+root> SHOW GRANTS FOR w_a USING w_b
+root> GRANT w_a TO w_b
+root> DROP USER w_r1
+root> DROP ROLE w_b
+root> SHOW GRANTS FOR w_a
+root> CREATE USER w_b IDENTIFIED BY 'Pw_1x'
+# What needs which right
+b+ w_b Pw_1x
+b> CREATE ROLE w_x
+b> DROP ROLE w_r2
+b> GRANT w_r2 TO w_b
+b> REVOKE w_r2 FROM w_a
+b> SET DEFAULT ROLE w_r2 TO w_b
+b> SET DEFAULT ROLE NONE TO w_b
+b> SHOW GRANTS FOR w_a
+b> CREATE USER w_x
+b> DROP USER w_a
+b> SELECT 1 FROM w_rows.t
+b> USE w_rows
+b> SHOW TABLES FROM w_rows
+b= SHOW DATABASES
+# Column grants
+root> GRANT SELECT (a, b), UPDATE (c), INSERT (a, d) ON w_rows.t TO w_b
+root> GRANT SELECT (nosuch) ON w_rows.t TO w_b
+root> GRANT SELECT (a) ON w_rows.nosuch TO w_b
+root> GRANT SELECT (a) ON w_rows.* TO w_b
+root> GRANT DELETE (a) ON w_rows.t TO w_b
+root> GRANT ALL (a) ON w_rows.t TO w_b
+root> GRANT SELECT ON w_rows.nosuch TO w_b
+root> SHOW GRANTS FOR w_b
+root> GRANT SELECT (id), SELECT (b), INSERT ON w_rows.u TO w_b WITH GRANT OPTION
+root> SHOW GRANTS FOR w_b
+root> REVOKE SELECT (id) ON w_rows.u FROM w_b
+root> REVOKE SELECT (x) ON w_rows.u FROM w_b
+root> SHOW GRANTS FOR w_b
+root> REVOKE SELECT ON w_rows.u FROM w_b
+root> SHOW GRANTS FOR w_b
+root> REVOKE UPDATE ON w_rows.u FROM w_b
+root> REVOKE SELECT ON w_rows.z FROM w_b
+root> REVOKE SELECT ON w_rows.* FROM w_b
+root> REVOKE INSERT, GRANT OPTION ON w_rows.u FROM w_b
+root> SHOW GRANTS FOR w_b
+root> GRANT SELECT (id, b) ON w_rows.u TO w_b
+root> GRANT REFERENCES (id) ON w_rows.z TO w_b
+root> SHOW GRANTS FOR w_b
+# An account with column grants only
+root> CREATE VIEW v AS SELECT a, b, c FROM t
+root> CREATE USER w_c IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT (a,b), UPDATE (c), INSERT (a,d) ON w_rows.t TO w_c
+root> GRANT SELECT (id, b) ON w_rows.u TO w_c
+root> GRANT SELECT (a) ON w_rows.v TO w_c
+c+ w_c Pw_1x w_rows
+c> SELECT a FROM t ORDER BY a
+c> SELECT c FROM t
+c> SELECT nosuch FROM t
+c> SELECT * FROM t
+c> SELECT t.* FROM t
+c> SELECT COUNT(*) FROM t
+c> SELECT 1 FROM t
+c> SELECT a FROM t WHERE c='x'
+c> SELECT a FROM t ORDER BY c
+c> SELECT a FROM t GROUP BY a HAVING MAX(d)>0
+c> SELECT t.a FROM t JOIN u ON t.b=u.b
+c> SELECT t.a FROM t JOIN u ON t.b=u.x
+c> SELECT t.a FROM t JOIN u USING (b)
+c= SELECT x.a FROM (SELECT a,c FROM t) x
+c> SELECT x.a FROM (SELECT * FROM t) x
+c> SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a=u.x)
+c> SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a=u.id)
+c> SELECT id FROM u WHERE id IN (SELECT d FROM t)
+c> SELECT a FROM v ORDER BY a
+c> SELECT b FROM v
+c> SELECT * FROM v
+c> SELECT id FROM z
+c> SELECT * FROM z
+c> SELECT * FROM nosuch
+c> UPDATE t SET c='q' WHERE a=1
+c> UPDATE t SET c='q' WHERE c='x'
+c> UPDATE t SET b=1 WHERE a=1
+c> UPDATE t SET c=d
+c> UPDATE t SET c='q', b=2
+c> UPDATE t SET c='q'
+c> UPDATE t JOIN u ON t.a=u.id SET t.c='x'
+c> UPDATE t JOIN u ON t.a=u.id SET u.b=1
+c> UPDATE u SET b=1
+c> INSERT INTO t (a,d) VALUES (5,5)
+c> INSERT INTO t (a,b) VALUES (6,5)
+c> INSERT INTO t VALUES (6,5,'a',1)
+c> INSERT INTO t () VALUES ()
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c='z'
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE b=1
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=d
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=VALUES(d)
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=w_rows.t.d
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=w_rows.t.b
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE w_rows.t.c='y'
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE t.b=1
+c> INSERT INTO t (a) VALUES (1) AS n ON DUPLICATE KEY UPDATE c=n.a
+c> INSERT INTO t (a) VALUES (1) AS n ON DUPLICATE KEY UPDATE c=t.d
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=(SELECT MAX(b) FROM u)
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=(SELECT MAX(x) FROM u)
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=(SELECT MAX(id) FROM u WHERE u.id=t.b)
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=(SELECT MAX(id) FROM u WHERE u.id=t.d)
+c> INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE c=(SELECT MAX(id) FROM z)
+c> INSERT INTO t (a) SELECT id FROM u WHERE id=1 ON DUPLICATE KEY UPDATE c=u.id
+c> INSERT INTO t (a) SELECT id FROM u WHERE id=1 ON DUPLICATE KEY UPDATE c=u.x
+c> INSERT INTO t (a) SELECT id FROM u WHERE id=1 ON DUPLICATE KEY UPDATE c=w_rows.u.x
+c> INSERT INTO t (a) SELECT id FROM u WHERE id=1 ON DUPLICATE KEY UPDATE c=x
+c> INSERT INTO t (a) SELECT id FROM u WHERE id=1 ON DUPLICATE KEY UPDATE c=d
+c> INSERT INTO t (a) VALUES ((SELECT MAX(id)+200 FROM u))
+c> INSERT INTO t (a) VALUES ((SELECT MAX(x)+200 FROM u))
+c> INSERT INTO t (a) VALUES ((SELECT MAX(id) FROM z))
+c> INSERT IGNORE INTO t (a) VALUES (1)
+c> INSERT IGNORE INTO t (a,b) VALUES (1,1)
+c> UPDATE IGNORE t SET c='q' WHERE a=1
+c> UPDATE IGNORE t SET b=1 WHERE a=1
+c> UPDATE IGNORE t SET c='q' WHERE d=1
+c> DELETE IGNORE FROM t WHERE a=1
+c> INSERT INTO t (a) SELECT id+100 FROM u
+c> INSERT INTO t (a) SELECT x+100 FROM u
+c> REPLACE INTO t (a) VALUES (1)
+c> DELETE FROM t
+c> DELETE FROM t WHERE a=1
+c> SELECT a FROM t ORDER BY a FOR UPDATE
+c> SELECT id FROM u FOR UPDATE
+c> SELECT a FROM t ORDER BY a FOR SHARE
+c= EXPLAIN SELECT a FROM t
+c> EXPLAIN SELECT c FROM t
+c> SHOW COLUMNS FROM t
+c> SHOW FULL COLUMNS FROM t
+c> SHOW COLUMNS FROM z
+c~ SHOW COLUMNS FROM nosuch
+c= SHOW INDEX FROM t
+c> SHOW INDEX FROM z
+c> SHOW CREATE TABLE t
+c> SHOW CREATE TABLE z
+c> SHOW CREATE VIEW v
+c> DESCRIBE t
+c> DESCRIBE t c
+c> DESCRIBE z
+c> SHOW TABLES
+c= SHOW DATABASES
+c> SHOW TABLES FROM mysql
+c= SHOW TABLES FROM nosuch
+c= SHOW TABLE STATUS
+c> SHOW CREATE DATABASE w_rows
+c> SHOW CREATE DATABASE mysql
+c> USE mysql
+c> USE nosuch
+c> SHOW GRANTS
+c> SHOW GRANTS FOR root
+c> SHOW GRANTS FOR nosuch
+c> SHOW GRANTS FOR w_c
+c> SELECT TABLE_NAME, COLUMN_NAME, PRIVILEGES, COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='w_rows' ORDER BY TABLE_NAME, ORDINAL_POSITION
+c> SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA<>'performance_schema' AND TABLE_SCHEMA<>'information_schema'
+c> SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='w_rows' ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX
+c> SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA='w_rows'
+c> SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA='w_rows'
+c> SELECT TABLE_NAME, VIEW_DEFINITION, DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA='w_rows'
+c> SELECT VIEW_NAME, TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE WHERE VIEW_SCHEMA='w_rows'
+c= SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+c> SELECT * FROM information_schema.COLUMN_PRIVILEGES ORDER BY TABLE_NAME, COLUMN_NAME, PRIVILEGE_TYPE
+c> SELECT * FROM information_schema.TABLE_PRIVILEGES
+c> SELECT * FROM information_schema.SCHEMA_PRIVILEGES
+c> SELECT * FROM information_schema.USER_PRIVILEGES
+# What a condition of SHOW and a question about a column may tell
+c> SHOW TABLES WHERE `Tables_in_w_rows` <> 't'
+c> SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'
+c> SHOW DATABASES WHERE `Database` = 'mysql'
+c> SHOW COLUMNS FROM t WHERE Field <> 'a'
+c> SHOW COLUMNS FROM t WHERE COLUMNS.Field = 'd'
+c> SHOW COLUMNS FROM z WHERE Field = 'id'
+c> SHOW INDEX FROM z WHERE Key_name = 'PRIMARY'
+c> SELECT DEFAULT(d) FROM t
+c> SELECT COLLATION(c) FROM t
+c> SELECT CHARSET(a) FROM t LIMIT 1
+c> SELECT COERCIBILITY(id) FROM z
+c> SELECT RESERVED, COUNT(*) > 100 FROM information_schema.KEYWORDS GROUP BY RESERVED ORDER BY RESERVED
+c> SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME = 'mysql_native_password'
+c> SELECT CURRENT_ROLE(), CURRENT_USER()
+c> TRUNCATE t
+c> ALTER TABLE t ADD e INT
+c> DROP TABLE t
+c> CREATE TABLE t2 (a INT PRIMARY KEY)
+c> CREATE VIEW v2 AS SELECT a FROM t
+c> SELECT a, (SELECT c FROM t t2 WHERE t2.a=t.a) FROM t
+c> SELECT a AS c FROM t ORDER BY c
+c> SELECT a AS c FROM t HAVING c > 1 ORDER BY 1
+c= SELECT t.a FROM t NATURAL JOIN u
+c> SELECT a FROM t UNION SELECT c FROM t
+c= WITH q AS (SELECT c FROM t) SELECT 1 FROM q
+c> CREATE USER w_q
+c> CREATE ROLE w_r
+c> GRANT SELECT ON w_rows.t TO w_c
+c> GRANT SELECT (a) ON w_rows.t TO w_c
+c> SET ROLE w_nosuch
+c> SET DEFAULT ROLE w_nosuch TO w_c
+root> SELECT * FROM t ORDER BY a
+root> SELECT * FROM u ORDER BY id
+root> REVOKE SELECT (b) ON w_rows.t FROM w_c
+c> SELECT b FROM t
+root> ALTER TABLE t DROP COLUMN d
+c> SHOW COLUMNS FROM t
+root> SHOW GRANTS FOR w_c
+root> DROP VIEW v
+root> SHOW GRANTS FOR w_c
+
+# Column rights alone, and granting on
+root> DROP DATABASE w_rows
+root= CREATE DATABASE w_rows
+root> CREATE TABLE w_rows.t (a INT PRIMARY KEY, b INT, c INT)
+root> CREATE TABLE w_rows.h (a INT PRIMARY KEY)
+root> INSERT INTO w_rows.t VALUES (1,2,3),(2,3,4)
+root> CREATE USER w_q IDENTIFIED BY 'Pw_1x'
+root> GRANT UPDATE (b), INSERT (a) ON w_rows.t TO w_q
+q+ w_q Pw_1x
+q> UPDATE w_rows.t SET b=1
+q> UPDATE w_rows.t SET b=b+1
+q> UPDATE w_rows.t SET b=1 WHERE a=1
+q> UPDATE w_rows.t SET c=1
+q> UPDATE w_rows.t SET b=c
+q> INSERT INTO w_rows.t (a) VALUES (7) ON DUPLICATE KEY UPDATE b=5
+q> INSERT INTO w_rows.t (a) VALUES (7) ON DUPLICATE KEY UPDATE b=b+5
+q> INSERT INTO w_rows.t (a) VALUES (7) ON DUPLICATE KEY UPDATE b=VALUES(a)
+q> SELECT 1 FROM w_rows.t
+q> SELECT COUNT(*) FROM w_rows.t
+q> DELETE FROM w_rows.t
+root> GRANT DELETE ON w_rows.t TO w_q
+q> DELETE FROM w_rows.t WHERE a=100
+q> DELETE FROM w_rows.t LIMIT 0
+q> SELECT * FROM w_rows.h
+q> SHOW CREATE TABLE w_rows.h
+q> SHOW COLUMNS FROM w_rows.h
+q> SHOW INDEX FROM w_rows.h
+q> SHOW COLUMNS FROM w_rows.t
+root> GRANT SELECT (b), SELECT ON w_rows.t TO w_q
+root> SHOW GRANTS FOR w_q
+root> REVOKE SELECT ON w_rows.t FROM w_q
+root> SHOW GRANTS FOR w_q
+root> REVOKE ALL ON w_rows.t FROM w_q
+root> SHOW GRANTS FOR w_q
+root> GRANT ALL ON w_rows.t TO w_q
+root> SHOW GRANTS FOR w_q
+root> REVOKE UPDATE (b) ON w_rows.t FROM w_q
+root> SHOW GRANTS FOR w_q
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_q
+root> SHOW GRANTS FOR w_q
+root> GRANT SELECT ON w_rows.* TO w_q WITH GRANT OPTION
+q> GRANT SELECT ON w_rows.t TO w_q
+q> GRANT INSERT ON w_rows.t TO w_q
+q> GRANT SELECT (a) ON w_rows.t TO w_q
+q> GRANT INSERT (a) ON w_rows.t TO w_q
+q> GRANT SELECT ON *.* TO w_q
+q> SHOW GRANTS
+q> CREATE USER w_q2 IDENTIFIED BY 'Pw_1x'
+q> ALTER USER w_q IDENTIFIED BY 'Pw_1x'
+q> ALTER USER root IDENTIFIED BY 'nope'
+q> DROP USER w_q
+q> SET ROLE DEFAULT
+q> SET PASSWORD FOR w_q = 'Pw_1x'
+q> SET GLOBAL activate_all_roles_on_login = ON
+q> SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='w_rows' ORDER BY 1
+root> REVOKE SELECT ON w_rows.* FROM w_q
+q> SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='w_rows' ORDER BY 1
+root> CREATE USER w_q IDENTIFIED BY 'x'
+root> DROP USER w_q, w_q3
+root> DROP USER w_q
+root> GRANT SELECT ON w_rows.t TO w_q
+root> SHOW GRANTS FOR w_q
+# LIKE, hidden columns, keys on expressions, newer syntax
+root= CREATE DATABASE IF NOT EXISTS w_rows
+root> USE w_rows
+root> CREATE TABLE kl (a INT, b INT, c VARCHAR(20))
+root> INSERT INTO kl VALUES (1,2,'x'),(3,4,'y')
+root> CREATE TABLE fx (id INT PRIMARY KEY, name VARCHAR(20), n INT, KEY f1 ((UPPER(name))), UNIQUE KEY f2 ((n + 1), id), KEY f3 (n))
+root> INSERT INTO fx VALUES (1,'ann',5),(2,'bob',6)
+root> CREATE TABLE near (id INT PRIMARY KEY, n INT, own INT)
+root> INSERT INTO near VALUES (1,5,1),(2,9,1)
+root> CREATE USER w_k IDENTIFIED BY 'Pw_1x'
+root> CREATE USER w_n IDENTIFIED BY 'Pw_1x'
+root> CREATE USER w_i IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT (a, b, c), INSERT (a, b, c) ON w_rows.kl TO w_k
+root> GRANT SELECT (id, name, n), INSERT (id, name, n), UPDATE (n) ON w_rows.fx TO w_k
+root> GRANT SELECT (id) ON w_rows.near TO w_k
+root> GRANT SELECT (n) ON w_rows.fx TO w_n
+root> GRANT SELECT (id, own) ON w_rows.near TO w_n
+root> GRANT CREATE, INSERT ON w_rows.* TO w_n
+root> GRANT INSERT ON w_rows.kl TO w_i
+k+ w_k Pw_1x w_rows
+n+ w_n Pw_1x w_rows
+i+ w_i Pw_1x w_rows
+k> SELECT * FROM kl
+# (MySQL counts the hidden column of a key on an expression among the
+# columns a grant must name: with every one of them granted, * is refused.)
+k= SELECT * FROM fx
+k= TABLE fx
+k> TABLE near
+k> INSERT INTO kl VALUES (5,6,'z')
+k> INSERT INTO kl SET a = 7, b = 8, c = 'q'
+k= INSERT INTO fx VALUES (3,'cat',7)
+k> INSERT INTO fx (id, name, n) VALUES (5,'eve',1)
+k> INSERT INTO fx SET id = 4, name = 'dan', n = 8
+k> INSERT INTO near SET id = 4
+root= REPLACE INTO fx VALUES (3,'cat',7)
+k> UPDATE fx SET n = 9 WHERE id = 3
+k> SELECT id FROM fx WHERE UPPER(name) = 'ANN'
+k> SELECT id FROM fx WHERE n + 1 = 7
+k> SHOW COLUMNS FROM kl
+k> SHOW COLUMNS FROM fx
+k> SHOW FULL COLUMNS FROM fx
+k= SHOW INDEX FROM fx
+k> SHOW INDEX FROM kl
+k> SHOW CREATE TABLE fx
+k> SELECT COLUMN_NAME, PRIVILEGES FROM information_schema.COLUMNS WHERE TABLE_NAME = 'fx' ORDER BY 1
+k> SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'fx' ORDER BY 1, SEQ_IN_INDEX
+k> SELECT CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'fx' ORDER BY 1
+n= SELECT * FROM fx
+n> SELECT n FROM fx ORDER BY n
+n> SELECT n FROM fx WHERE UPPER(name) = 'ANN'
+n> SELECT n FROM fx WHERE n + 1 = 7
+n> SHOW COLUMNS FROM fx
+n> SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'fx' ORDER BY 1, SEQ_IN_INDEX
+# (LIKE)
+# (MySQL asks for SELECT on any column, and shows the others by it.)
+n= CREATE TABLE l1 LIKE fx
+k> CREATE TABLE l1 LIKE fx
+root= DROP TABLE IF EXISTS l1
+n> CREATE TABLE l1 LIKE kl
+n> CREATE TABLE l1 LIKE nosuch
+root> GRANT SELECT ON w_rows.kl TO w_n
+n> CREATE TABLE l1 LIKE kl
+n> SELECT * FROM l1
+# (joins that name no column: MySQL does not ask for those it compares)
+k= SELECT fx.id FROM fx NATURAL JOIN near
+n= SELECT fx.n FROM fx NATURAL JOIN near
+n= SELECT fx.n FROM fx JOIN near USING (id)
+n> SELECT near.own FROM near NATURAL JOIN (SELECT 1 AS id) q
+n= SELECT near.own FROM near NATURAL JOIN (SELECT 5 AS n) q
+root> GRANT SELECT (id, n) ON w_rows.fx TO w_n
+n= SELECT fx.id FROM fx NATURAL JOIN near
+n= SELECT fx.id FROM fx NATURAL LEFT JOIN near
+n> SELECT * FROM fx NATURAL JOIN near
+root> GRANT SELECT (n) ON w_rows.near TO w_n
+n> SELECT fx.id FROM fx NATURAL JOIN near
+n> SELECT * FROM near NATURAL JOIN (SELECT 1 AS id) q
+n> SELECT * FROM fx NATURAL JOIN near
+# (LATERAL)
+n> SELECT f.id, q.own FROM fx f JOIN LATERAL (SELECT own FROM near WHERE near.id = f.id) q ON TRUE
+n> SELECT f.id, q.own FROM fx f JOIN LATERAL (SELECT own FROM near WHERE near.id < LENGTH(f.name)) q ON TRUE
+k> SELECT f.id, q.id FROM fx f JOIN LATERAL (SELECT id FROM near WHERE near.own = f.id) q ON TRUE
+k> SELECT f.id, q.id FROM fx f JOIN LATERAL (SELECT id FROM near WHERE id = f.id) q ON TRUE
+i> SELECT * FROM (SELECT 1 AS a) f JOIN LATERAL (SELECT kl.a FROM kl WHERE kl.a = f.a) q ON TRUE
+# (ANY, ALL, rows of a subquery)
+k> SELECT id FROM fx WHERE id = ANY (SELECT id FROM near)
+k> SELECT id FROM fx WHERE id > ALL (SELECT n FROM near)
+k> SELECT id FROM fx WHERE (id, n) IN (SELECT id, own FROM near)
+k> SELECT id FROM fx WHERE (id, 1) IN (SELECT id, 1 FROM near)
+k> SELECT id FROM fx WHERE (id, n) = (SELECT id, n FROM near WHERE id = 1)
+n> SELECT id FROM fx WHERE (id, name) IN (SELECT id, 'ann' FROM near)
+i> SELECT 1 WHERE 1 = ANY (SELECT a FROM kl)
+i> INSERT INTO kl SET a = (SELECT MAX(id) FROM near)
+i> SELECT * FROM kl
+# (:= in a query)
+k> SELECT @x := id FROM fx WHERE id = 1
+k> SELECT @x := own FROM near
+i> SELECT @x := a FROM kl
+k> SELECT @x := (SELECT MAX(own) FROM near)
+# (EXPLAIN)
+i~ EXPLAIN SELECT * FROM kl
+i~ EXPLAIN SELECT id FROM fx WHERE id = ANY (SELECT id FROM near)
+k~ EXPLAIN SELECT own FROM near
+i~ EXPLAIN TABLE kl
+i~ EXPLAIN INSERT INTO near SET id = 9
+# A table without any right on it, and one that is not there
+i> SHOW CREATE TABLE fx
+i> SHOW CREATE TABLE nosuch
+i> SHOW COLUMNS FROM fx
+i~ SHOW COLUMNS FROM nosuch
+i> SHOW FULL COLUMNS FROM fx
+i> SHOW INDEX FROM fx
+i~ SHOW INDEX FROM nosuch
+i> DESCRIBE fx
+i~ DESCRIBE nosuch
+i> DESCRIBE fx id
+i> SHOW TABLES
+i= SHOW TABLES LIKE 'fx'
+i> SHOW CREATE TABLE kl
+i> SHOW COLUMNS FROM kl
+i= SHOW TABLE STATUS LIKE 'fx'
+i> SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'w_rows'
+i> SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'w_rows' ORDER BY 1, 2
+i> SELECT VIEW_NAME, TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE WHERE VIEW_SCHEMA = 'w_rows'
+i> SELECT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = 'w_rows'
+i> SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = 'w_rows'
+i> SELECT TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'w_rows'
+i> SHOW CREATE TABLE nosuchdb.t
+i= SHOW COLUMNS FROM nosuchdb.t
+i> SHOW CREATE TABLE mysql.user
+i> SELECT * FROM nosuch
+i> SELECT * FROM nosuchdb.t
+
+# writes through views: the asker's rights on the view, its definer's (or the asker's own) on the columns under it
+root= CREATE DATABASE IF NOT EXISTS w_rows
+root> USE w_rows
+root> CREATE TABLE vb (id INT PRIMARY KEY, n INT, s INT, k INT)
+root> INSERT INTO vb VALUES (1,1,1,1),(2,2,2,1),(3,3,3,9)
+root> CREATE USER w_vd IDENTIFIED BY 'p'
+root> CREATE USER w_va IDENTIFIED BY 'p'
+root> GRANT SELECT, INSERT, UPDATE, DELETE ON w_rows.vb TO w_vd
+root> CREATE DEFINER = w_vd VIEW vc AS SELECT id, n, s AS lab, k FROM vb WHERE k = 1 WITH CHECK OPTION
+root> CREATE DEFINER = w_vd SQL SECURITY INVOKER VIEW vi AS SELECT id, n, s AS lab, k FROM vb WHERE k = 1
+root> GRANT SELECT (id, n), UPDATE (n), INSERT (id, n, k) ON w_rows.vc TO w_va
+root> GRANT SELECT, INSERT, UPDATE, DELETE ON w_rows.vi TO w_va
+va+ w_va p w_rows
+va> UPDATE vc SET n = 5 WHERE id = 1
+va> UPDATE vc SET lab = 5
+va> UPDATE vc SET n = lab
+va> UPDATE vc SET n = 5 WHERE lab = 1
+va> DELETE FROM vc WHERE id = 2
+va> INSERT INTO vc (id, n, k) VALUES (7, 7, 1)
+va> INSERT INTO vc (id, n, k) VALUES (8, 7, 2)
+va> INSERT INTO vc (id, lab, k) VALUES (9, 7, 1)
+va> INSERT INTO vc (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = 9
+va> INSERT INTO vc (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = lab
+va> INSERT INTO vc (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE lab = 1
+va> REPLACE INTO vc (id, n, k) VALUES (1, 7, 1)
+va> UPDATE vi SET n = 5 WHERE id = 1
+va> UPDATE vi SET lab = 5
+va> UPDATE vi SET n = lab
+va> UPDATE vi SET n = 5 WHERE lab = 1
+va> DELETE FROM vi WHERE id = 2
+va~ INSERT INTO vi (id, n, k) VALUES (7, 7, 1)
+va> INSERT INTO vi (id, n, k) VALUES (8, 7, 2)
+va> INSERT INTO vi (id, lab, k) VALUES (9, 7, 1)
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = 9
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = lab
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE lab = 1
+va> REPLACE INTO vi (id, n, k) VALUES (1, 7, 1)
+va> UPDATE vb SET n = 1
+root> SELECT * FROM vb ORDER BY id
+root> REVOKE UPDATE ON w_rows.vb FROM w_vd
+root> GRANT UPDATE (s) ON w_rows.vb TO w_vd
+va> UPDATE vc SET n = 6 WHERE id = 1
+root> GRANT UPDATE ON w_rows.vc TO w_va
+va> UPDATE vc SET lab = 6 WHERE id = 1
+va> UPDATE vc SET n = 6 WHERE id = 1
+root> GRANT SELECT, UPDATE (n), INSERT (id, n, k) ON w_rows.vb TO w_va
+va> UPDATE vi SET n = 5 WHERE id = 1
+va> UPDATE vi SET lab = 5
+va> UPDATE vi SET n = lab
+va> UPDATE vi SET n = 5 WHERE lab = 1
+va> DELETE FROM vi WHERE id = 2
+va~ INSERT INTO vi (id, n, k) VALUES (7, 7, 1)
+va> INSERT INTO vi (id, n, k) VALUES (8, 7, 2)
+va> INSERT INTO vi (id, lab, k) VALUES (9, 7, 1)
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = 9
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE n = lab
+va> INSERT INTO vi (id, n, k) VALUES (1, 7, 1) ON DUPLICATE KEY UPDATE lab = 1
+va> REPLACE INTO vi (id, n, k) VALUES (1, 7, 1)
+root> SELECT * FROM vb ORDER BY id
+# (MySQL does not ask for each column of the view here.)
+va= INSERT INTO vc VALUES (20, 1, 1, 1)
+# Temporary tables: the right to make one, and none for what is done with it.
+root> CREATE USER w_t IDENTIFIED BY 'Pw_1x'
+root> CREATE TABLE x (id INT PRIMARY KEY, s INT)
+root> INSERT INTO x VALUES (1,10),(2,20)
+root> CREATE TABLE y (id INT PRIMARY KEY)
+root> CREATE VIEW vx AS SELECT * FROM x
+root> CREATE SQL SECURITY INVOKER VIEW ix AS SELECT * FROM x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT SELECT ON w_rows.y TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE t1 (a INT)
+tt> DROP TEMPORARY TABLE x
+tt> DROP TEMPORARY TABLE nosuch
+tt> DROP TEMPORARY TABLE IF EXISTS x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE ON w_rows.* TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE t1 (a INT)
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.* TO w_t
+root> GRANT SELECT ON w_rows.y TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE x (a INT)
+tt> INSERT INTO x VALUES (5)
+tt> SELECT * FROM x
+tt> UPDATE x SET a=6
+tt> DELETE FROM x WHERE a=9
+tt> SHOW CREATE TABLE x
+# (MySQL shows no column of one, or those of the table that it hides.)
+tt= SHOW COLUMNS FROM x
+tt> SHOW INDEX FROM x
+tt> SELECT x.a, y.id FROM x JOIN y
+tt> SELECT * FROM vx
+tt> SELECT * FROM ix
+# (The rows an ALTER copied: nadb says 0.)
+tt= ALTER TABLE x ADD b INT
+tt= CREATE INDEX k ON x (b)
+tt> TRUNCATE x
+tt~ RENAME TABLE x TO z
+tt~ ALTER TABLE x RENAME TO y
+tt> SELECT * FROM y
+tt> SELECT * FROM x
+tt~ ALTER TABLE y RENAME TO x
+tt> DROP TABLE x
+tt> DROP TABLE x
+tt> SELECT * FROM x
+tt> CREATE TEMPORARY TABLE l LIKE x
+tt> CREATE TEMPORARY TABLE l AS SELECT * FROM x
+tt> CREATE TEMPORARY TABLE x LIKE y
+tt> CREATE TABLE r1 LIKE x
+tt> DROP TEMPORARY TABLE x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES, SELECT ON w_rows.* TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+tt> CREATE TEMPORARY TABLE x AS SELECT * FROM x
+tt> SELECT * FROM x
+tt> INSERT INTO x VALUES (3,30)
+tt> SELECT COUNT(*) FROM vx
+tt> SELECT COUNT(*) FROM ix
+tt> INSERT INTO x SELECT id+10,s FROM vx
+tt> SELECT COUNT(*) FROM x
+tt> DROP TEMPORARY TABLE x
+tt> CREATE TEMPORARY TABLE x AS SELECT * FROM vx
+tt> SELECT * FROM x
+tt> DROP TEMPORARY TABLE x
+tt> CREATE TEMPORARY TABLE x LIKE x
+tt> SELECT * FROM x
+tt> INSERT INTO ix VALUES (7,7)
+tt> INSERT INTO vx VALUES (7,7)
+tt> CREATE TEMPORARY TABLE x LIKE x
+tt> DROP TABLE x
+tt> DELETE FROM x
+tt> SELECT * FROM x
+root> REVOKE ALL PRIVILEGES, GRANT OPTION FROM w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.* TO w_t
+root> GRANT SELECT (id) ON w_rows.x TO w_t
+tt+ w_t Pw_1x
+tt> USE w_rows
+# (nadb asks for SELECT on the whole table: LIKE shows all of its columns.)
+tt= CREATE TEMPORARY TABLE l LIKE x
+tt> CREATE TEMPORARY TABLE l2 AS SELECT id FROM x
+tt> CREATE TEMPORARY TABLE l3 AS SELECT * FROM x
+tt> SELECT * FROM l2
+tt> CREATE TEMPORARY TABLE x (id INT, s INT)
+tt> SELECT s FROM x
+tt> SELECT * FROM x
+tt= SHOW COLUMNS FROM x
+tt> DROP TABLE x
+tt> SELECT s FROM x
+tt> SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='w_rows' ORDER BY 1, 2
+root> GRANT CREATE TEMPORARY TABLES ON *.* TO w_t
+root> SHOW GRANTS FOR w_t
+root> GRANT CREATE TEMPORARY TABLES ON w_rows.y TO w_t
+root> SHOW GRANTS FOR w_t
+root> REVOKE CREATE TEMPORARY TABLES ON *.* FROM w_t
+root> GRANT ALL ON w_rows.* TO w_t
+root> GRANT ALL ON w_rows.y TO w_t
+root> SHOW GRANTS FOR w_t
+root> REVOKE CREATE TEMPORARY TABLES ON w_rows.* FROM w_t
+root= SHOW GRANTS FOR w_t
+# CHECK takes SELECT; ANALYZE, OPTIMIZE and REPAIR also INSERT.
+root> CREATE USER w_k IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT ON w_rows.x TO w_k
+root> GRANT SELECT (id) ON w_rows.y TO w_k
+root> GRANT SELECT ON w_rows.vx TO w_k
+kk+ w_k Pw_1x
+kk> CHECK TABLE w_rows.x
+kk> ANALYZE TABLE w_rows.x
+kk> OPTIMIZE TABLE w_rows.x
+kk> REPAIR TABLE w_rows.x
+kk> CHECK TABLE w_rows.y
+kk> ANALYZE TABLE w_rows.y
+kk> CHECK TABLE w_rows.ix
+kk> CHECK TABLE w_rows.vx
+kk> CHECK TABLE w_rows.x, w_rows.ix
+kk> CHECK TABLE w_rows.none
+root> GRANT INSERT ON w_rows.x TO w_k
+kk> ANALYZE TABLE w_rows.x
+kk> CHECK TABLE w_rows.x
+kk> ANALYZE TABLE w_rows.x, w_rows.y
+root> GRANT INSERT ON w_rows.y TO w_k
+kk> ANALYZE TABLE w_rows.y
+kk> SHOW WARNINGS
+kk> SELECT s + 'a' FROM w_rows.y
+kk> SHOW WARNINGS
+root> CREATE TABLE w_rows.txt (id INT PRIMARY KEY, s VARCHAR(9), h VARCHAR(9))
+root> INSERT INTO w_rows.txt VALUES (1, 'a', 'hid'), (2, '5', 'den')
+root> GRANT SELECT (id, s) ON w_rows.txt TO w_k
+kk> SELECT s + 0 FROM w_rows.txt
+kk> SHOW WARNINGS
+kk> SELECT h + 0 FROM w_rows.txt
+kk> SHOW WARNINGS
+kk> SELECT id FROM w_rows.txt WHERE h + 0 = 1
+kk> SHOW WARNINGS
+kk> SELECT id FROM w_rows.txt ORDER BY id FOR UPDATE SKIP LOCKED
+kk> SELECT id FROM w_rows.x FOR UPDATE SKIP LOCKED
+# SELECT on the table is not seen for the columns of a table that is written,
+# where the rights to write are all on the database (or everywhere): only
+# SELECT on the database, or on the column.
+root> CREATE USER w_a IDENTIFIED BY 'Pw_1x'
+root> CREATE TABLE w_rows.at (a INT PRIMARY KEY, b INT, c INT)
+root> CREATE TABLE w_rows.au (a INT PRIMARY KEY, x INT)
+root> CREATE SQL SECURITY INVOKER VIEW w_rows.ai AS SELECT a, b, c AS k FROM w_rows.at WHERE b > 0
+root> GRANT INSERT, UPDATE, DELETE ON w_rows.* TO w_a
+root> GRANT SELECT ON w_rows.at TO w_a
+root> GRANT SELECT ON w_rows.au TO w_a
+root> GRANT SELECT ON w_rows.ai TO w_a
+aa+ w_a Pw_1x w_rows
+aa> SELECT b FROM at FOR UPDATE
+aa> DELETE FROM at
+aa> DELETE FROM at WHERE b = -1
+aa> DELETE FROM at WHERE 1 = 0 ORDER BY b LIMIT 1
+aa> DELETE x FROM at x JOIN at y ON x.c = y.c WHERE 1 = 0
+aa> DELETE x FROM at x JOIN at y ON y.b = 1 WHERE 1 = 0
+aa> DELETE x FROM at x JOIN at y USING (b)
+aa> DELETE x, y FROM at x JOIN at y WHERE y.b = -1
+aa> DELETE FROM at WHERE EXISTS (SELECT 1 FROM au z WHERE z.x = at.b)
+aa> DELETE FROM at WHERE EXISTS (SELECT 1 FROM au z WHERE z.x = 1)
+aa> DELETE FROM at WHERE a = 1 AND 1 = 0
+aa> DELETE FROM at WHERE b = -12345
+aa> DELETE IGNORE FROM at
+aa> DELETE IGNORE FROM at WHERE b = 2
+aa> DELETE IGNORE FROM at WHERE b = -12345
+aa> UPDATE IGNORE at SET b = 1 WHERE b = 2
+aa> UPDATE at SET b = 1 WHERE b = -12345
+aa> UPDATE at SET b = 1 ORDER BY c LIMIT 1
+aa> UPDATE at SET b = 1
+aa> UPDATE at SET b = DEFAULT
+aa> UPDATE at SET b = b
+aa> UPDATE at SET b = 1 WHERE b = 1
+aa> UPDATE at SET b = 1 WHERE EXISTS (SELECT x FROM au)
+aa> UPDATE at x JOIN au y ON y.x = 1 SET x.b = 1
+aa> UPDATE at x JOIN au y USING (a) SET x.b = 1
+aa> UPDATE at x JOIN (SELECT x FROM au) y ON y.x = 1 SET x.b = 1
+# (MySQL does not mind a column of a derived table that nothing uses.)
+aa= UPDATE at x JOIN (SELECT x FROM au) y SET x.b = 1
+aa> UPDATE at x JOIN (SELECT * FROM au) y SET x.b = 1
+aa> UPDATE at x JOIN au y SET x.b = 1 WHERE EXISTS (SELECT x FROM au)
+aa> UPDATE at x JOIN au y SET x.b = 1 WHERE EXISTS (SELECT * FROM au)
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = 5
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = b
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = VALUES(b)
+aa> INSERT INTO at (a) VALUES (1) AS n (z) ON DUPLICATE KEY UPDATE b = z
+aa> INSERT INTO at (a) SELECT b FROM at WHERE 1 = 0
+aa> INSERT INTO at SET a = 2, b = a
+aa> REPLACE INTO at SET a = 2, b = a
+aa> DELETE FROM ai
+aa> DELETE FROM ai WHERE b = -1
+root> REVOKE SELECT ON w_rows.ai FROM w_a
+root> GRANT SELECT (a, b, k) ON w_rows.ai TO w_a
+aa> DELETE FROM ai WHERE b = -1
+aa> UPDATE ai SET b = 1 WHERE k = -1
+aa> INSERT INTO ai (a) VALUES (1) ON DUPLICATE KEY UPDATE b = b
+root> GRANT SELECT (b) ON w_rows.at TO w_a
+aa> DELETE FROM at WHERE b = -1
+aa> DELETE FROM at WHERE c = -1
+aa> DELETE FROM ai WHERE b = -1
+aa> DELETE FROM ai WHERE k = -1
+# ... if one of them is on the table, it is seen. (MySQL reads the rights on
+# a connection's database at USE.)
+root> REVOKE UPDATE ON w_rows.* FROM w_a
+root> GRANT UPDATE ON w_rows.at TO w_a
+aa> USE w_rows
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE c = c
+aa> UPDATE at SET c = 1 WHERE c = 1
+aa> INSERT INTO at SET a = 2, b = a
+root> GRANT SELECT ON w_rows.* TO w_a
+aa> USE w_rows
+aa> INSERT INTO at SET a = 2, b = a
+aa> DELETE FROM at WHERE c = -1
+# The new row reads itself with SELECT on its columns.
+root> CREATE USER w_b IDENTIFIED BY 'Pw_1x'
+root> GRANT INSERT, UPDATE ON w_rows.at TO w_b
+ab+ w_b Pw_1x w_rows
+ab> INSERT INTO at SET a = 3, b = a
+ab> INSERT INTO at (a, b) VALUES (3, DEFAULT)
+ab> INSERT INTO at (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a
+root> CREATE VIEW w_rows.av AS SELECT a, b FROM w_rows.at
+root> GRANT INSERT, UPDATE ON w_rows.av TO w_b
+# (nadb does not run the alias through a view.)
+ab= INSERT INTO av (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a
+ab> INSERT INTO av (a) VALUES (3) ON DUPLICATE KEY UPDATE b = VALUES(a)
+root> GRANT SELECT (a) ON w_rows.at TO w_b
+ab> INSERT INTO at SET a = 4, b = a
+ab> INSERT INTO at (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a + 1
+# SHOW COLUMNS, DESCRIBE and SHOW INDEX: of the rights on a database SELECT.
+root> CREATE USER w_c IDENTIFIED BY 'Pw_1x'
+root> GRANT INSERT, UPDATE, DELETE, CREATE ON w_rows.* TO w_c
+ac+ w_c Pw_1x w_rows
+ac> SHOW COLUMNS FROM at
+ac> SHOW FULL COLUMNS FROM ai
+ac> DESCRIBE at b
+ac> SHOW INDEX FROM at
+ac> SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'w_rows' AND TABLE_NAME = 'at'
+root> GRANT UPDATE (b) ON w_rows.at TO w_c
+ac> SHOW COLUMNS FROM at
+root> GRANT DELETE ON w_rows.ai TO w_c
+ac> SHOW COLUMNS FROM ai
+root> GRANT SELECT ON w_rows.* TO w_c
+ac> USE w_rows
+ac> SHOW COLUMNS FROM ai
+# With DELETE and UPDATE on the table itself SELECT on it is seen.
+root> CREATE USER w_d IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT, UPDATE, DELETE ON w_rows.at TO w_d
+ad+ w_d Pw_1x w_rows
+ad> DELETE FROM at WHERE b = -1
+ad> DELETE IGNORE FROM at WHERE b = -1
+ad> UPDATE at SET b = 1 WHERE b = -1
+# Accounts of one name: the host decides, before the password ('HERE' is
+# where the server says that the client is).
+root> CREATE USER w_h@'%' IDENTIFIED BY 'broadpass'
+root> GRANT SELECT ON w_rows.at TO w_h@'%'
+h1+ w_h broadpass w_rows
+h1> SELECT CURRENT_USER(), USER(), SESSION_USER(), SYSTEM_USER()
+h1> SELECT b FROM at WHERE 1 = 0
+root> CREATE USER w_h@'HERE' IDENTIFIED BY 'narrowpass'
+root> GRANT SELECT (a) ON w_rows.at TO w_h@'HERE'
+h2+ w_h broadpass w_rows
+h2+ w_h narrowpass w_rows
+h2> SELECT CURRENT_USER(), USER()
+h2> SHOW GRANTS
+h2> SHOW GRANTS FOR CURRENT_USER()
+h2> SELECT a FROM at WHERE 1 = 0
+h2> SELECT b FROM at WHERE 1 = 0
+# (The same the other way: where the account chosen has no grant on a database,
+# MySQL takes that of a less specific one. In nadb only its own count.)
+root> GRANT SELECT ON w_rows.* TO w_h@'%'
+root> CREATE TABLE w_rows.az (a INT)
+h2> USE w_rows
+h2= SELECT a FROM az
+h2> SELECT CURRENT_USER(), USER()
+# (MySQL looks for grants by the client's host each time, so a new account takes
+# over a connection from before. nadb runs no more of its statements: 1045,
+# also for one that asks for no table.)
+h1= SELECT CURRENT_USER()
+h1= SELECT b FROM at WHERE 1 = 0
+h1= SELECT a FROM at WHERE 1 = 0
+h1= SHOW GRANTS
+h1= UPDATE at SET a = 1 WHERE 1 = 0
+root> CREATE USER w_h@'%.%.%.%' IDENTIFIED BY 'patternpass'
+root> CREATE USER w_h@'192.0.2.%' IDENTIFIED BY 'elsewhere'
+h3+ w_h patternpass
+h3+ w_h elsewhere
+# (Its own password: that of the account chosen.)
+h2> ALTER USER CURRENT_USER() IDENTIFIED BY 'narrow2'
+h3+ w_h narrow2
+h3+ w_h narrowpass
+h2> SET PASSWORD = 'narrow3'
+h3+ w_h narrow3
+h3+ w_h narrow2
+root> DROP USER w_h@'HERE'
+# (Now it is '%.%.%.%'.)
+h1= SELECT b FROM at WHERE 1 = 0
+h2= SELECT a FROM at WHERE 1 = 0
+h3+ w_h narrow3
+h3+ w_h broadpass
+h3+ w_h patternpass
+h3> SELECT CURRENT_USER(), USER()
+h3> SHOW GRANTS
+root> DROP USER w_h@'%.%.%.%'
+h1> SELECT b FROM at WHERE 1 = 0
+h3+ w_h patternpass
+h3+ w_h elsewhere
+h3+ w_h broadpass
+h3> SELECT CURRENT_USER()
+root> DROP USER w_h@'%'
+h3+ w_h broadpass
+h3+ w_h elsewhere
+root> SHOW GRANTS FOR w_h@'192.0.2.%'
+root> CREATE USER w_h@'Some.Example.ORG' IDENTIFIED BY 'p'
+root> CREATE USER w_h@'some.example.org' IDENTIFIED BY 'p'
+root> SHOW GRANTS FOR w_h@'some.example.org'
+h3+ w_h p

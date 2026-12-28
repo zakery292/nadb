@@ -2,12 +2,14 @@
 //! the current state and produces a change batch; replicas only apply batches.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::adjust::At;
 use crate::ast::{self, Default as Dflt, Expr, Stmt};
 use crate::query::upsert::{Side, Upsert};
 use crate::catalog::*;
 use crate::eval::{eval, lit_value, Ctx};
+use crate::query::policy::{self, Gate, Use};
 use crate::value::{key_encode, row_decode, row_encode, Kind, Value};
 
 /// Ordered puts (Some) and deletes (None); a later write to a key wins.
@@ -37,6 +39,23 @@ impl Batch {
         // (Nor the state of an ALTER's copy: only its last entry, which
         // writes the new definition, changes the catalog.)
         self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
+    }
+
+    /// Of the catalog, does it change accounts and grants only?
+    pub fn only_accounts(&self) -> bool {
+        let cat = prefix(0, 0);
+        self.changes.range(cat.clone()..prefix_end(&cat)).all(|(k, _)| matches!(k.get(cat.len()), Some(b'A' | b'G' | b'C')))
+    }
+
+    /// Does it change accounts, roles, grants, policies or token mappings:
+    /// their rows (acl::mark) or the tables they are in?
+    pub fn touches_accounts(&self) -> bool {
+        let cat = prefix(0, 0);
+        self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| match k.get(cat.len()) {
+            Some(b'C') => true,
+            Some(b'T') => k[cat.len() + 1..].starts_with(b"nadb_system."),
+            _ => false,
+        })
     }
 
     /// Log payload: tag, count, then (key, flag, value).
@@ -141,6 +160,8 @@ pub struct Session {
     pub user: String,
     /// Where it connects from, as its account says (`%`: anywhere).
     pub host: String,
+    /// Where it really is, for USER().
+    pub from: String,
     /// SET FOREIGN_KEY_CHECKS = 0 on this connection.
     pub no_fk_checks: bool,
     /// SET autocommit = 0 on this connection (@@autocommit reads it).
@@ -157,6 +178,14 @@ pub struct Session {
     /// The connection's token for its temporary tables (temporary.rs);
     /// None: it has none (CREATE TEMPORARY TABLE is refused).
     pub temp: Option<u64>,
+    /// What its account may do (None: everything). What it may not see is
+    /// left out of SHOW and information_schema; the check itself was made
+    /// before (access.rs).
+    pub access: Option<Arc<crate::acl::Access>>,
+    /// CURRENT_ROLE(), if not NONE.
+    pub roles: Option<String>,
+    /// What its token says (policy.rs); checked by who made this.
+    pub claims: Option<Arc<policy::Claims>>,
     /// SET timestamp, as microseconds of the epoch: what NOW() says; 0: the
     /// time it is.
     pub stamp: u64,
@@ -175,6 +204,8 @@ pub struct Session {
     pub no_notes: bool,
     /// SET max_error_count.
     pub errors_kept: Option<u64>,
+    /// TLS of this connection and its node (@@have_ssl, Ssl_cipher).
+    pub tls: Option<std::sync::Arc<crate::session::Tls>>,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
@@ -348,15 +379,24 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     if let Some(r) = crate::temporary::execute(stmt, sql, cat, rd, ctx, s) {
         return r;
     }
+    execute_made(stmt, sql, cat, rd, ctx, s)
+}
+
+/// (CREATE TEMPORARY TABLE is then made as a table: temporary.rs.)
+pub(crate) fn execute_made(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     crate::query::refuse_lock_in_write(stmt)?;
     ctx.more.begin(s);
+    policy::enter(cat, rd, s, |cat, rd| execute_here(stmt, sql, cat, rd, ctx, s))
+}
+
+fn execute_here(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let _digits = crate::rare::Digits::of(s);
     let ignore = matches!(stmt, Stmt::Insert(ast::Insert { ignore: true, .. }) | Stmt::Update(ast::Update { ignore: true, .. }) | Stmt::Delete(ast::Delete { ignore: true, .. }));
     let run = |rd: &dyn Reader, ctx: &mut Ctx| crate::session::no_zero_divisor(ctx, ignore, s, |ctx| execute_inner(stmt, sql, cat, rd, ctx, s));
-    let (batch, mut out) = match stmt {
+    let (mut batch, mut out) = match stmt {
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => crate::zone::write(cat, rd, ctx, s, run),
-        Stmt::AlterTable(a) => crate::zone::define(&qualify(s, &a.name), cat, rd, ctx, s, run),
-        Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(&qualify(s, &ct.name), cat, rd, ctx, s, run),
+        Stmt::AlterTable(a) => crate::zone::define(Some(&qualify(s, &a.name)), &qualify(s, &a.name), cat, rd, ctx, s, run),
+        Stmt::CreateTable(ct) if ct.select.is_some() => crate::zone::define(None, &qualify(s, &ct.name), cat, rd, ctx, s, run),
         _ => run(rd, ctx),
     }
     .map_err(compared_in_write)?;
@@ -367,6 +407,7 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
     if !matches!(stmt, Stmt::AlterStep | Stmt::Load(_)) {
         crate::alter::refuse_while_copying(&batch, rd)?;
     }
+    policy::follow(stmt, cat, rd, ctx, s, &mut batch)?;
     out.said_id = ctx.more.last_id();
     out.warned.append(ctx.more.warned());
     Ok((batch, out))
@@ -404,7 +445,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateTable(ct) => {
             crate::alter::charsets(ct)?;
             let name = qualify(s, &ct.name);
-            if cat.get(&name).is_some() || cat.views.contains_key(&name) {
+            if !ct.temporary && (cat.get(&name).is_some() || cat.views.contains_key(&name)) {
                 if ct.if_not_exists {
                     ctx.more.note(1050, format!("Table '{}' already exists", ct.name.rsplit('.').next().unwrap_or("")));
                     return Ok((batch, Outcome { note: Some(format!("table {} already exists", name)), ..Default::default() }));
@@ -424,7 +465,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 };
                 def = TableDef::new(&ct2, id, &name)?;
             }
-            crate::checks::validate(&def, cat)?;
+            if ct.temporary { crate::checks::validate(&def, &Catalog::default())? } else { crate::checks::validate(&def, cat)? }
             if s.offset != 0 {
                 crate::zone::refuse_default(&def, None)?;
             }
@@ -498,13 +539,15 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
 #[allow(clippy::too_many_arguments)]
 fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
     ctx.more.session(s);
-    let _digits = crate::rare::Digits::of(s);
-    let mut out = crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| {
-        crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| {
-            if ins.subqueries {
-                return crate::query::upsert::with_runner(cat, rd, s, || insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch));
-            }
-            insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch)
+    let mut out = policy::enter(cat, rd, s, |cat, rd| {
+        let _digits = crate::rare::Digits::of(s);
+        crate::zone::write_more(cat, rd, ctx, s, batch, |rd, ctx, batch| {
+            crate::session::no_zero_divisor(ctx, ins.ignore, s, |ctx| {
+                if ins.subqueries {
+                    return crate::query::upsert::with_runner(cat, rd, s, || insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch));
+                }
+                insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch)
+            })
         })
     })?;
     ctx.rows_before += rows.len();
@@ -579,6 +622,10 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     };
     let mut out = Outcome::default();
     let in_place = ins.replace && replaces_in_place(cat, &t);
+    // (Of the row given, and of the one it meets by a key.)
+    let gate = Gate::new(&t, Use::Inserted, cat, s)?;
+    let met = Gate::new(&t, if ins.replace { Use::Delete } else { Use::Update }, cat, s)?;
+    let changed = Gate::new(&t, Use::Updated, cat, s)?;
     let first = ctx.rows_before;
     for (rn, row) in rows.iter().enumerate().map(|(i, r)| (first + i, r)) {
         if row.len() != targets.len() {
@@ -675,6 +722,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             return Err(e);
         }
+        gate.new_row(&vals)?; // (before a duplicate is told of)
         let pk = pk_bytes(&t, &vals);
         let rk = row_key(&t, &pk);
         if let Some(upsert) = &upsert {
@@ -699,11 +747,12 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
                 }
                 let bytes = (Layered { base: rd, batch }).get(&row_key(&t, &old_pk)).ok_or("the row a unique key points at is missing")?;
                 let old = row_decode(&bytes, t.columns.len())?;
+                met.old_row(&old)?;
                 let mut new = old.clone();
                 upsert.assign(&mut new, &vals, side.rows.get(rn - first).map_or(&[], |r| r), ctx, s, At { row: rn + 1, ignore: ins.ignore, insert: true })?;
                 let set: Vec<usize> = upsert.sets.iter().map(|(c, _)| *c).collect();
                 let written = crate::adjust::attempt(ins.ignore, rd, batch, ctx, |rd, batch, ctx| {
-                    let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, rd, batch, ctx)?;
+                    let written = crate::query::rewrite_row(&t, &old_pk, &old, new, &set, &changed, rd, batch, ctx)?;
                     if let Some(written) = written.as_ref().filter(|_| !s.no_fk_checks) {
                         crate::fk::check_child(cat, &t, written, Some(&old), rd, batch)?;
                         crate::fk::parent_changes(cat, &t, &old, Some(written), rd, batch, ctx, 0)?;
@@ -769,6 +818,11 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
             for g in gone {
+                if !met.is_open() {
+                    if let Some(b) = (Layered { base: rd, batch }).get(&g) {
+                        met.old_row(&row_decode(&b, t.columns.len())?)?;
+                    }
+                }
                 if !s.no_fk_checks {
                     // A REPLACE deletes: the deleted row's children see a delete.
                     if let Some(b) = (Layered { base: rd, batch }).get(&g) {
@@ -878,6 +932,7 @@ impl Prepared {
 /// `salt`: the random part of the statement's hidden row ids (a table
 /// without a primary key; Ctx::hidden_row_id), drawn by the caller.
 pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, threads: usize, salt: u64) -> Result<Option<Prepared>, String> {
+    let cat = &*policy::planning(cat, s);
     let name = qualify(s, &ins.table);
     let Some(t) = cat.get(&name) else { return Ok(None) };
     crate::query::refuse_lock_in_write(&Stmt::Insert(ins.clone()))?;
@@ -890,6 +945,11 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
     let now = &crate::zone::shifted(now, s.offset);
     // Foreign keys are checked row by row on the serial path.
     if !s.no_fk_checks && (!t.foreign_keys.is_empty() || ins.replace) {
+        return Ok(None);
+    }
+    // What a REPLACE takes the place of may be another's: row by row too.
+    let gate = &Gate::new(t, Use::Inserted, cat, s)?;
+    if ins.replace && !gate.is_open() {
         return Ok(None);
     }
     let literal = |e: &Expr| match e {
@@ -929,7 +989,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
                     let mut out = Vec::with_capacity(rows.len());
                     for (i, row) in rows.iter().enumerate() {
                         let rn = ci * chunk + i;
-                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx, s, ins.ignore).map_err(|e| (rn, e))?;
+                        let r = prepare_row(t, targets, ai_col, row, rn, &mut ctx, s, ins.ignore, gate).map_err(|e| (rn, e))?;
                         match r {
                             Some(p) => out.push(p),
                             None => return Ok(None),
@@ -980,7 +1040,7 @@ fn every_row_empty(ins: &ast::Insert) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 /// One row as `insert_rows` builds it, for rows whose values are all given.
-fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool) -> Result<Option<PreparedRow>, String> {
+fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Expr], rn: usize, ctx: &mut Ctx, s: &Session, ins_ignore: bool, gate: &Gate) -> Result<Option<PreparedRow>, String> {
     if row.len() != targets.len() {
         return Err(format!("Column count doesn't match value count at row {}", rn + 1));
     }
@@ -1039,6 +1099,7 @@ fn prepare_row(t: &TableDef, targets: &[usize], ai_col: Option<usize>, row: &[Ex
         // (INSERT IGNORE leaves the row out: serial path.)
         return if ins_ignore && crate::checks::is_violation(&e) { Ok(None) } else { Err(e) };
     }
+    gate.new_row(&vals)?;
     let pk = pk_bytes(t, &vals);
     let rk = row_key(t, &pk);
     let entries = t
@@ -1228,13 +1289,17 @@ fn create_like(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut 
     let text = crate::alter::like_sql(sql, def, short)?;
     let q = |n: &str| format!("`{}`", n.replace('`', "``"));
     let text = text.replacen(&format!("CREATE TABLE {}", q(short)), &format!("CREATE TABLE {}{}.{}", if ct.if_not_exists { "IF NOT EXISTS " } else { "" }, q(db), q(short)), 1);
-    let stmt = crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... LIKE: {}", e.msg))?.remove(0).stmt;
+    let mut stmt = crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... LIKE: {}", e.msg))?.remove(0).stmt;
+    if let (true, Stmt::CreateTable(c)) = (ct.temporary, &mut stmt) {
+        c.temporary = true;
+        return execute_made(&stmt, &text, cat, rd, ctx, s);
+    }
     execute(&stmt, &text, cat, rd, ctx, s)
 }
 
 fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let name = qualify(s, &ct.name);
-    if cat.get(&name).is_some() {
+    if !ct.temporary && cat.get(&name).is_some() {
         if ct.if_not_exists {
             ctx.more.note(1050, format!("Table '{}' already exists", ct.name.rsplit('.').next().unwrap_or("")));
             return Ok((Batch::default(), Outcome { note: Some(format!("table {} already exists", name)), ..Default::default() }));
@@ -1278,11 +1343,11 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let (db, short) = name.split_once('.').unwrap_or(("", &name));
     let text = format!("CREATE TABLE {}.{} ({}) {}", q(db), q(short), parts.join(", "), ct.options_src).trim().to_string();
     let plain = match crate::parse_script(&text).map_err(|e| format!("CREATE TABLE ... SELECT: {}", e.msg))?.remove(0).stmt {
-        Stmt::CreateTable(c) => c,
+        Stmt::CreateTable(c) => ast::CreateTable { temporary: ct.temporary, ..c },
         _ => return Err("CREATE TABLE ... SELECT: not a table".into()),
     };
     let plain = Stmt::CreateTable(plain);
-    let (mut batch, _) = execute(&plain, &text, cat, rd, ctx, s)?;
+    let (mut batch, _) = if ct.temporary { execute_made(&plain, &text, cat, rd, ctx, s)? } else { execute(&plain, &text, cat, rd, ctx, s)? };
     if rs.rows.is_empty() {
         return Ok((batch, crate::alter::altered(0)));
     }
@@ -1291,7 +1356,8 @@ fn create_as(ct: &ast::CreateTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let entry = (Layered { base: rd, batch: &batch }).get(&catalog_table_key(&name)).ok_or("CREATE TABLE ... SELECT: the new table is missing")?;
     let id = u32::from_be_bytes(entry[..4].try_into().unwrap());
     let mut cat2 = cat.clone();
-    cat2.tables.insert(name.clone(), std::sync::Arc::new(TableDef::new(&plain, id, &name)?));
+    let def = Arc::new(TableDef { temporary: ct.temporary, ..TableDef::new(&plain, id, &name)? });
+    if ct.temporary { cat2.temporary.insert(name.clone(), def) } else { Arc::make_mut(&mut cat2.tables).insert(name.clone(), def) };
     let ins = ast::Insert { table: name, columns: Some(rs.columns.iter().map(|c| c.name.clone()).collect()), rows: Vec::new(), replace: false, ignore: false, on_duplicate: Vec::new(), select: None, row_alias: None, named: Vec::new(), subqueries: false };
     let rows: Vec<Vec<Expr>> = rs.rows.iter().map(|r| r.iter().map(crate::query::value_lit).collect()).collect();
     let out = insert_rows(&ins, &rows, &cat2, rd, ctx, s, &mut batch)?;
@@ -1633,7 +1699,9 @@ mod tests {
         b.put(prefix(7, 0), vec![1]);
         assert!(!b.touches_catalog());
         b.put(catalog_table_key("app.t"), vec![1]);
-        assert!(b.touches_catalog());
+        assert!(b.touches_catalog() && !b.touches_accounts());
+        b.put(catalog_table_key("nadb_system.users"), vec![1]);
+        assert!(b.touches_accounts());
     }
 
     /// Skipped duplicates count against the slice budget (review probe), and

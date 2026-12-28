@@ -4,7 +4,7 @@
 //! statement, a third of all the CPU that short ones used.
 
 use crate::server::{Asked, Asker, Home, NOT_LEADER};
-use std::net::TcpStream;
+use crate::tls::Stream;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::OnceLock;
@@ -36,7 +36,7 @@ impl Direct {
 
     /// A line of the client port and the text that goes with it (`given`: the
     /// text's statement, if it was parsed already), answered.
-    pub fn ask(&mut self, line: &str, text: &str, given: Option<nadb_sql::ast::Stmt>, client: Option<&TcpStream>) -> std::io::Result<String> {
+    pub fn ask(&mut self, line: &str, text: &str, given: Option<nadb_sql::ast::Stmt>, client: Option<&Stream>) -> std::io::Result<String> {
         let (reply, answer) = crate::answer::channel();
         let stop = nadb_store::cpu::Stop::default();
         let (ev, wait) = match self.asker.ask(line, &mut |_| Some(text.to_string()), given, &reply, &stop) {
@@ -54,7 +54,7 @@ impl Direct {
             match answer.recv_timeout(LOOK.min(until.saturating_duration_since(Instant::now()))) {
                 Ok(a) => return Ok(a.into_string()),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < until => {
-                    if client.is_some_and(crate::is_gone) {
+                    if client.is_some_and(|c| c.gone()) {
                         self.left = true;
                         return Err(std::io::Error::other("the client is gone"));
                     }

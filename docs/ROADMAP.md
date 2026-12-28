@@ -10,7 +10,7 @@ Status: ✅ done · 🔨 in progress · ⬜ to do · ⏸ parked. Last reviewed 2
 
 nadb runs a real application's schema and data, answers through the normal
 MySQL drivers, and keeps running when a node dies. It is not ready for live
-data: MySQL is not complete (M), there is no encryption (A), and power loss
+data: MySQL is not complete (M), and power loss
 and node replacement are unproven (R).
 
 **Next goal:** two services of the reference application run on nadb in a
@@ -32,7 +32,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 | ✅ B2 | Storage engine: levels, compression, bloom filters, block cache, history reads | 07 |
 | ✅ B3 | Restore of a mysqldump with row counts and content checksums | 08 |
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
-| ✅ B5 | MySQL protocol, prepared statements, serializable transactions, `ALTER TABLE` (main forms) | 10 |
+| ✅ B5 | MySQL protocol, prepared statements, transactions (MySQL's REPEATABLE READ unless one asks for another level; SERIALIZABLE checks all that was read), `ALTER TABLE` (main forms) | 10 |
 | ✅ B6 | Accounts, password login and table grants on the MySQL port | 06, 10 |
 | ✅ B7 | Scans, filters and grouping on several threads within a CPU budget; memory budgets; a node outlives a shortage of threads | 08 |
 | ✅ B8 | Web console, `nadb top`, driver check (`compat/check.js`) | 10 |
@@ -132,10 +132,11 @@ is refused with a clear error, never answered wrongly.
 
 | Id | What | Doc |
 |---|---|---|
-| ⬜ A1 | A login on the web console, the HTTP API and the internal client port (today they take none) | 06 |
-| ⬜ A2 | TLS between nodes and to clients | 09 |
-| ⬜ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
-| ⏸ A4 | Row policies and signed tokens: after S1 | 06 |
+| ✅ A1 | A cluster key for the peer port and the internal client port (proven both ways, changed without a stop); a login with a MySQL account on the web console and the HTTP API, which show what its grants allow; without a key a node keeps to its own machine. `scripts/break-in.py` tries to get in | 06 |
+| ✅ A2 | TLS: between nodes and for nadb's commands (tied to the cluster key, no certificates to hand out), on the MySQL port and the console (a certificate each node makes, or your own; `--tls require`) | 06 |
+| ✅ A3 | `SHOW` and `information_schema` show only what an account may see; roles; column grants | 06, 10 |
+| ✅ A4 | Row policies (`CREATE POLICY`, `ENABLE ROW SECURITY`) and signed tokens per statement, transaction or session, on the MySQL port; `/api/rows` and `/api/count` are held to them too (no app token over HTTP yet) | 06, 10 |
+| ⬜ A5 | The console manages access: accounts, roles, grants, policies, and which node has a key and TLS | 06 |
 
 ## R — Survive real life
 
@@ -184,7 +185,7 @@ data, so its disk and the backup (R2) matter then.
 | ⬜ H5 | Send less over a paid line: compress what goes to a far node | 09 |
 | ⬜ H6 | Drill: home network off for an hour under load, then back | 00 |
 
-A2 (TLS) and A1 (logins) come before any node leaves the private network.
+(A1, logins, and A2, TLS, had to come before any node leaves the private network.)
 
 ## P — Speed
 
@@ -199,7 +200,7 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 
 ## Later, not planned
 
-A change of rights reaches open connections within a second (MySQL: at once).
+A change of rights reaches open connections at once (MySQL: at once).
 
 Placement across sites (03), an embedded engine for offline apps (05), the
 offsite vault role (09), one table over many groups (README), a TLA+ model

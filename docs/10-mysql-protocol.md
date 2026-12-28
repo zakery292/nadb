@@ -13,7 +13,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Area | State |
 |---|---|
 | Handshake | protocol 10, `mysql_native_password` advertised, checked against the accounts below; while there are none, anyone may connect |
-| TLS | not offered; a client that insists is refused with an error |
+| TLS | 1.2 and 1.3, for clients that ask for it; `--tls require` refuses the others (3159), `--tls off` does not offer it (doc 06 §6.5) |
 | COM_QUERY | text result sets; several statements per query (MULTI_STATEMENTS) |
 | Prepared statements | COM_STMT_PREPARE / EXECUTE / CLOSE / RESET / SEND_LONG_DATA; parameters are bound into the text as literals, rows answer in the binary format |
 | COM_PING, COM_INIT_DB, COM_QUIT, COM_RESET_CONNECTION | yes |
@@ -50,7 +50,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts. `tm BETWEEN` with a bound that is no time, a list that mixes columns and constants, and a UNION of different precisions differ from MySQL |
 | Storing dates | Every form MySQL reads (`'2026/1/5'`, `20260105`, an offset); what a column cannot hold of a second rounds; a text that is no date or time is refused (1292). `'2026-00-00'` is kept, for old dumps |
 | Writing through views | As MySQL: UPDATE, DELETE and INSERT through a view of one table (or of a view of one), the view's columns its table's, its WHERE added; an UPDATE through a view of a join changes one of its tables (1393), never a DELETE (1395) or an INSERT without columns (1394). Not through a view with DISTINCT, GROUP BY, an aggregate, a window, LIMIT, UNION, a derived table, ALGORITHM=TEMPTABLE or a subquery of its own tables (1288, 1471); a column that is an expression is 1348. `WITH [CASCADED / LOCAL] CHECK OPTION` keeps every row written inside the view (1369), LOCAL its own WHERE, CASCADED those of the views under it too; on a view no row can be written through 1368. The write takes its right on what is under the view, for the definer (SQL SECURITY INVOKER: for who asks), 1356 without it. Not yet: CHECK OPTION on a view of a join, a view of a join of views, `INSERT ... AS alias` through a view. `SHOW CREATE VIEW` gives the SELECT as written |
-| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Takes CREATE on the database, and no rights after that. Differences: it can be joined with itself (MySQL's 1137 refuses) |
+| Temporary tables | `CREATE TEMPORARY TABLE` (also `AS SELECT`, `LIKE`, `IF NOT EXISTS`), `DROP [TEMPORARY] TABLE`, `TRUNCATE`, every read and write: of the connection that made it, hiding a table or view of its name there; not in SHOW TABLES or information_schema, no foreign key from or to it (1215, 1824), no view of it (1352), no implicit commit; gone when the connection ends. `ALTER TABLE` of one (in one step, however many rows; `RENAME TO` alone in its ALTER). Made and dropped at once also inside a transaction: ROLLBACK takes back its rows, not the table. The views of the connection go on reading the table it hides. It is on every data node, so it outlives a failover; a backup leaves it out. Making one takes CREATE TEMPORARY TABLES on the database; after that it needs no right (Grants). Differences: it can be joined with itself (MySQL's 1137 refuses) |
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | `CHAR(n)` | Keeps no spaces at the end of a value: gone on write (also from too long a text, without a word), in keys, comparisons, `LENGTH` and `CONCAT`; the members of an ENUM and a SET the same. What it is compared with keeps its own: `c = 'a '` finds nothing in a `_0900_` collation (NO PAD) and 'a' in the others. A VARCHAR or TEXT keeps its spaces; those too many are cut with note 1265 (ALTER: error 1265). `BINARY(n)` keeps its zero bytes. `sql_mode` PAD_CHAR_TO_FULL_LENGTH is refused. Rows written before nadb did this: see below |
 | `YEAR` | 1 to 69 are 2001 to 2069, 70 to 99 are 1970 to 1999, `'0'` is 2000, 0 and `'0000'` are 0; a constant beside a YEAR column is read the same way (`y = 5` finds 2005), not one of a list of numbers |
@@ -81,11 +81,12 @@ SELECTs see:
 | Level | A plain SELECT reads | COMMIT looks at it again |
 |---|---|---|
 | READ UNCOMMITTED, READ COMMITTED | the present, each time (never what is not committed) | no |
-| REPEATABLE READ | the moment of the transaction's first SELECT, and its own writes | no |
-| SERIALIZABLE (the default) | one moment until it writes, then the present | yes |
+| REPEATABLE READ (the default, as in MySQL) | the moment of the transaction's first SELECT, and its own writes | no |
+| SERIALIZABLE | one moment until it writes, then the present | yes |
 
 At REPEATABLE READ, as in MySQL, a value read by a plain SELECT may be old by
-the time it is written back: read it `FOR UPDATE`. A row that others changed
+the time it is written back, and the other's change is lost: read it
+`FOR UPDATE`, write `SET n = n + 1`, or use SERIALIZABLE. A row that others changed
 since that moment and the transaction then writes itself is seen as written.
 So a value of a unique key can be seen in two rows, the one that had it then
 and the one this transaction gave it to: nadb always finds both, MySQL only
@@ -174,6 +175,9 @@ any table; the password is stored as MySQL stores it for
 mysql_native_password (`*` + hex SHA1(SHA1(pw))), hashed on the protocol
 thread, so the password never reaches the log.
 
+Which account a name stands for depends on where the client is (doc 06
+section 2.1).
+
 Login: the handshake scramble comes from `/dev/urandom`; the client's answer
 is checked against the stored hash (constant-time compare). A MySQL 8
 client that answers for `caching_sha2_password` is asked to switch to
@@ -188,19 +192,20 @@ A password stands in quotes (`'` or `"`), as in MySQL.
 Bootstrap: with no account defined the port is open, as before; the first
 `CREATE USER` closes it. Dropping the last account opens it again. A
 connection that logged in while the port was open is closed (1045) once an
-account exists. It re-reads the accounts at most once a second for plain
-reads (SELECT, SHOW, DESCRIBE, EXPLAIN) outside `nadb_system`, and before
-every other statement, prepare and long-data packet; long data that arrives
-while the accounts cannot be read is dropped and the next execute of that
-statement is refused (1105), never run with the plain parameter. The host
-part is stored and shown but not matched against the client address yet
-(every account behaves as `'%'`).
+account exists. Every connection, with an account or without, looks at the
+accounts again when they changed (docs/06, 6.4: at once on the node that
+answered the change), before the next statement, prepare or long-data packet;
+where nothing changes it asks nothing. Long data that arrives while the
+accounts cannot be read is dropped and the next execute of that
+statement is refused (1105), never run with the plain parameter. Which account
+a login is for, and when a connection ends with it: docs/06, 2.1.
 
 ## Limits
 
 | Limit | Value | Over it |
 |---|---|---|
-| MySQL connections per node | 1000 (MySQL's max_connections) | 1040 Too many connections |
+| MySQL connections per node | 1000 (MySQL's max_connections), counted from when a client has sent its login | 1040 Too many connections |
+| Connections that have not sent a login (the greeting unanswered, TLS not finished) | 1000 more per node (fewer when files or address space are short), 10 s each | the oldest of the address that has most of them is closed |
 | Client-port connections per node | 4000 (each MySQL connection also holds one) | `busy` |
 | Prepared statements per connection | 1024 (max_prepared_stmt_count) | 1461 |
 | Prepared statement text per connection | 64 MiB | 1153 |
@@ -211,32 +216,125 @@ part is stored and shown but not matched against the client address yet
 
 ## Grants
 
-`GRANT priv, ... ON {*.* | db.* | db.tbl | tbl} TO acct, ... [WITH GRANT
-OPTION]`, `REVOKE priv, ... ON level FROM acct`, `REVOKE ALL PRIVILEGES,
-GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct]`. Privileges checked:
-SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES,
-CREATE USER, GRANT OPTION; `ALL [PRIVILEGES]` is all but GRANT OPTION.
-Rows of `nadb_system.grants` (db and tbl `*` = every).
+`GRANT priv [(col, ...)], ... ON {*.* | db.* | db.tbl | tbl} TO acct, ...
+[WITH GRANT OPTION]`, `REVOKE priv [(col, ...)], ... ON level FROM acct`,
+`REVOKE ALL PRIVILEGES, GRANT OPTION FROM acct`, `SHOW GRANTS [FOR acct [USING
+role, ...]]`. Privileges checked: SELECT, INSERT, UPDATE, DELETE, CREATE, DROP,
+ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, CREATE USER, GRANT OPTION;
+`ALL [PRIVILEGES]` is all but GRANT OPTION. SELECT, INSERT, UPDATE and REFERENCES can be given on
+columns. Rows of `nadb_system.grants` (db and tbl `*` = every) and
+`column_grants`.
 
-Each statement is checked on the protocol thread before it is sent, from
-its parse: SELECT on every table read (joins too), INSERT (+DELETE for
-REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT when
-there is a WHERE), CREATE / DROP / ALTER for DDL; CREATE USER for account
-statements other than changing your own password; GRANT OPTION and the
-privileges themselves to grant or revoke them. Refusals are MySQL's 1142,
-1044 and 1227. A foreign key (CREATE TABLE or ALTER ... ADD) needs REFERENCES on
-every parent table: a refused child row says whether a parent row exists,
-and the key blocks deletes there. `ALL` below `*.*` leaves out CREATE USER,
-as MySQL. `nadb_system` (accounts, grants) is reachable only through `*.*`
-grants. A connection reads its grants at most once a second, so a REVOKE
-takes effect within a second for ordinary statements; account and grant
-statements always read grants afresh.
+Each statement is checked on the Peacekeeper (`crates/nadb-sql/src/access.rs`;
+how a change of grants reaches it: doc 06 section 5): SELECT on every table
+read (joins, subqueries at any depth and CTEs too), INSERT (+DELETE for
+REPLACE, +UPDATE for ON DUPLICATE KEY UPDATE), UPDATE / DELETE (+SELECT on the
+columns they read), UPDATE or DELETE for `FOR UPDATE` and `FOR SHARE`, CREATE /
+DROP / ALTER / INDEX for DDL; CREATE USER for account statements other than
+changing your own password; GRANT OPTION and the privileges themselves to
+grant or revoke them. A view needs SELECT on itself, and its definer (or, with
+`SQL SECURITY INVOKER`, the asker) all that it reads, also when a statement
+uses only some of its columns (MySQL asks for those only): else 1356. A write
+through a view takes the asker's right on the view, or on the columns of it that
+are written, and the same right of that other account on the table's columns
+under them (DELETE: on the table), through each view in between. Refusals are
+MySQL's 1142, 1143 (a column), 1044 and 1227. A foreign key (CREATE TABLE or
+ALTER ... ADD) needs REFERENCES on every parent table or on the columns it
+names: a refused child row says whether a parent row exists, and the key
+blocks deletes there. `ALL` below `*.*` leaves out CREATE USER, as MySQL.
+`CREATE TABLE ... LIKE` needs SELECT on the whole source (MySQL takes one
+column's, and shows the names of the others by it).
+
+**Temporary tables**: making one takes CREATE TEMPORARY TABLES on `db.*` or
+`*.*` (on a table it is refused, 1144), and what `AS SELECT` or `LIKE` reads.
+After that its connection may do anything with it: no grant, column grant or
+row policy of a table of its name counts for it. What it hides keeps them: a
+view reads and writes the table under it for whom the view is run, `DROP
+TEMPORARY TABLE` needs no right and touches nothing else, and giving it a new
+name takes CREATE and INSERT there. Grants of a version before column grants
+get CREATE TEMPORARY TABLES where they have CREATE, which stood for it. SHOW
+COLUMNS lists all of its columns (MySQL lists those the grants on the table of
+its name allow).
+
+With grants on columns, a NATURAL or USING join needs SELECT on the columns it
+compares; MySQL does not ask. A column nadb hides (the row id of a table
+without a primary key, a key on an expression) is never asked for: with every
+other column granted, `SELECT *` and `INSERT` without a list work. MySQL refuses
+both on a table with a key on an expression.
+
+A REVOKE counts from the next statement on, on every node. A transaction that
+wrote with a right that was taken away since fails at COMMIT (1213).
+
+**What is shown**: `SHOW DATABASES`, `SHOW TABLES`, `SHOW TABLE STATUS`, `SHOW
+COLUMNS` and `information_schema` list only what the account has a right on;
+of a table with column grants, only those columns. `SHOW CREATE TABLE` needs a
+right on the whole table, `USE db` and logging in with a database any right in
+it (1044). A view's text is shown to who may SELECT from it: nadb has no SHOW
+VIEW privilege. The tables of rights (`USER_`, `SCHEMA_`, `TABLE_`,
+`COLUMN_PRIVILEGES`, `ENABLED_ROLES`, `APPLICABLE_ROLES`) are there.
+
+**Roles** are MySQL 8.0's: `CREATE ROLE`, `DROP ROLE`, `GRANT role, ... TO acct,
+... [WITH ADMIN OPTION]`, `REVOKE role FROM acct`, `SET ROLE {DEFAULT | NONE |
+ALL [EXCEPT ...] | role, ...}`, `SET DEFAULT ROLE ... TO acct`, `ALTER USER acct
+DEFAULT ROLE ...`, `CURRENT_ROLE()`, and the global settings
+`activate_all_roles_on_login` and `mandatory_roles` (they need CREATE USER on
+`*.*`; `SELECT @@...` does not show them). A role granted is not active until it is
+a default role or set. A role is an account that cannot log in (3118); it can
+be given to another role, not in a circle (4027). After a REVOKE of the role
+`CURRENT_ROLE()` goes on naming it, as in MySQL, but it gives nothing.
+`COM_RESET_CONNECTION` goes back to the default roles.
+
+An account statement reads what it rests on and writes in one transaction, so
+two at the same time do not undo each other, and one that fails for a name
+does nothing for the others.
+
+**During an upgrade** from a version without this: statements of accounts that
+come in on an upgraded node while the Peacekeeper is not upgraded yet fail
+(the connection to it is closed) rather than run unchecked. Views cannot be
+read or written through a node that is not upgraded yet by accounts with limits (1105).
+
+`compat/access.js` runs a script of several accounts, or random grants and
+statements, on nadb and MySQL side by side.
 
 Bootstrap: the first account, created on the open port, gets ALL
 PRIVILEGES ON *.* WITH GRANT OPTION. Accounts created before grants
 existed (older builds) keep doing everything until the first GRANT or
 REVOKE, which writes that out for each of them, so nobody is locked out by
-the change. DROP USER removes the account's grants.
+the change. DROP USER removes the account's grants and roles, and its name
+from row policies (doc 06 section 3.2).
+
+## Row security and tokens
+
+The statements and rules are in doc 06 section 3. On this port:
+
+- The hint `/*+ NADB_TOKEN('...') */` stands before a statement or right after
+  its first word, alone in its comment; one that is malformed, given twice or
+  elsewhere is 1064, not a comment that is passed over. In a text of several
+  statements it counts for its own only. `COM_STMT_PREPARE` keeps it with the
+  text, so prepare without it and use the transaction's token, or send it as a
+  plain query. `EXECUTE` takes one; the text given to `PREPARE` may not (1295).
+- `SET LOCAL nadb.token` and `SET SESSION nadb.token` stand alone; any other
+  `SET` of something called `nadb.` is 1231. (`SET @name` sets the user's own
+  variable, which no policy reads.) A token is checked when it is set. One that
+  is refused leaves none behind, not the one before.
+- `COM_RESET_CONNECTION` and `COMMIT` / `ROLLBACK` clear as doc 06 says. A
+  driver's pool that does not reset (mysql2) keeps a session's token: use the
+  other two there.
+- `session('name')` works in any statement, and is NULL without a token.
+
+| | |
+|---|---|
+| 1227 | a token that was refused, or one that `REQUIRE NADB TOKEN` asks for |
+| 1369 | a row that a policy does not let in, or a hidden row in the way of an upsert or `REPLACE` |
+| 1142 | `ALTER`, `DROP`, `TRUNCATE`, ... of a table whose policies hold the account |
+| 1213 | at `COMMIT`: a policy, right or key it wrote under was changed |
+| 1054, 3819 | a policy names an unknown column, or something it may not contain |
+| 1412 | in a transaction that reads an earlier moment: the view or table was changed or replaced since |
+| 3628 | `DROP ROLE` / `DROP USER` of a role that a token mapping gives |
+| 1210 | a key that does not fit the algorithm |
+| 3959 | a column that a policy uses cannot be dropped or renamed |
+
+`compat/rows.js` runs all of this against a nadb.
 
 ## ALTER TABLE
 
@@ -362,7 +460,8 @@ not exist for `nadb sql` and the HTTP API.
 
 `KILL [CONNECTION | QUERY] id` is for the connections of the node that is
 asked, by the id they have there. An account may end its own; the others
-(1095) take the right to manage accounts, as SHOW PROCESSLIST.
+(1095) take the right to manage accounts, as SHOW PROCESSLIST. (As in MySQL,
+an id that is not there is 1094, so an account can find out which are.)
 
 - The statement ends with 1317 within a fraction of a second (`GET_LOCK`: a
   second), also one that waits for a row. Its transaction stays open after
@@ -399,7 +498,9 @@ no date; a `DECIMAL` that is cut to its type's largest; the statement as MySQL
 rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
 DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
 or leaves rows out may work a value out more or fewer times than MySQL, and
-warns as often. `max_error_count` over 1024 is refused.
+warns as often. `max_error_count` over 1024 is refused. For accounts that do
+not manage accounts, a warning about a value read through a view does not show
+that value (doc 06 §3.5).
 
 ## IGNORE
 
@@ -428,7 +529,8 @@ entries up in each index and counts the entries, whatever words follow it
 (`QUICK`, `FAST`: 120,000 rows with an index in 0.3 s); it reads one node's
 copy, the Peacekeeper's. nadb keeps no statistics, so `ANALYZE` has nothing to
 do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235),
-and `CHECKSUM TABLE`.
+and `CHECKSUM TABLE`. As in MySQL `CHECK` takes `SELECT` on the table, and the
+others `SELECT` and `INSERT`; a grant on one column is enough.
 
 ## Settings of a connection
 
@@ -443,6 +545,9 @@ it is the default: nadb would forget it.
   REPLACE and `SELECT ... FOR UPDATE` are 1792. A CREATE or ALTER commits the
   transaction and runs, unless the session is read only. The isolation level
   has its effect (above); `SET GLOBAL` of another than the default is 1235.
+- `COUNT(DISTINCT UUID())`, `COUNT(DISTINCT RAND())`: MySQL counts 1, since
+  no column is in it; nadb counts the values the rows have, as MySQL does
+  for `COUNT(DISTINCT IF(n > 0, UUID(), NULL))` (P316).
 - **sql_mode.** Honoured: `NO_AUTO_VALUE_ON_ZERO`, and with a STRICT mode
   `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` (1292) and `ERROR_FOR_DIVISION_BY_ZERO`
   (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,
@@ -742,12 +847,13 @@ not look again.) To mend a table:
   through them), and `expr COLLATE name` is not parsed. (Fixed after reviews of
   36f73b5 and 1104ecb; the second found `ALTER USER 'Alice'` changing
   `'alice'` too.)
-- Grants are per table and coarser than MySQL in places: no column
-  privileges, no roles, no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`...; `SHOW`
-  statements and `information_schema` are not filtered by grants (every
-  account sees every table name); `USE db` needs nothing. The internal
-  client port and the HTTP API take no login at all.
-- No TLS.
+- Grants: no `EXECUTE`/`TRIGGER`/`EVENT`/`PROCESS`/`SHOW VIEW`...; `CREATE`
+  stands for `CREATE VIEW`. The internal client port takes the cluster key
+  instead of a login; the HTTP API takes these accounts (doc 06 §6).
+- `REQUIRE SSL` on an account is not there. `@@have_ssl`, `@@ssl_cert`,
+  `@@require_secure_transport` and the like say what the node has, and `SHOW
+  STATUS LIKE 'Ssl_cipher'` what the connection has (`SHOW STATUS` holds
+  `Ssl_cipher` and `Ssl_version`, nothing else).
 - `ALTER TABLE` forms not run yet (read as unsupported, 1235): renaming or dropping a column a check or generated column names; adding
   an AUTO_INCREMENT column to a table with rows.
 - `ALTER TABLE ... DISABLE|ENABLE KEYS` (in mysqldump files) is accepted and

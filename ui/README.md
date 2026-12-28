@@ -14,11 +14,26 @@ then open `http://<node>:7300/`. Any node will do: the
 console asks it who the cluster's members are and shows them all, also when
 one has moved to another machine. There is no list to type.
 
-From anywhere else (the API allows any origin), for example:
+From another web server, for example this (the nodes have to be started with
+`--http-origin http://localhost:8790`, or they do not let that page read their answers):
 
     python3 -m http.server 8790 --directory ui
 
 then open `http://localhost:8790/?nodes=10.0.0.1:7300,10.0.0.2:7300,10.0.0.3:7300`.
+
+## Logging in
+
+If the cluster has a key and accounts, the page asks for a MySQL account's name and
+password (docs/06-access-control.md, section 6). The login is good for an hour on every
+node, and ends when the password changes. It is kept for this tab only
+(`sessionStorage`) and sent only to the node that gave it and the consoles its answer names
+(scheme, host and port), never to other addresses in `?nodes=`; what those say is not
+shown. `scripts/console-test.js` tries that in a browser. Tables, rows and imports show
+what the account may read. A cluster without accounts or without a key is open: the page then
+says so, and works only on the node's own machine (or with `--insecure-lan`).
+Open the page over HTTPS, or passwords and tokens travel in the clear: the same port
+takes both (`--tls require`: only HTTPS). The browser has to trust the certificate of
+**every** node, also of those the page only asks (docs/06-access-control.md, section 6.5).
 
 ## Query string and storage
 
@@ -74,6 +89,7 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 
 - `index.html`, `style.css`
 - `js/app.js`: start-up, node list, header and routing
+- `js/login.js`: the login screen, the token and which nodes get it
 - `js/cluster.js`: polling, Peacekeeper and term tracking, write rate, events
 - `js/overview.js`: the Cluster screen
 - `js/health.js`: the node health cards on the Cluster screen

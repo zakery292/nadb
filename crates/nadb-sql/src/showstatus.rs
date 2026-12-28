@@ -9,9 +9,6 @@ pub struct TableStatus {
     pub like: Option<String>,
     /// The WHERE, as written: over the columns as they are titled here.
     pub cond: Option<String>,
-    /// Which tables the account may know of, as a condition on
-    /// TABLE_SCHEMA and TABLE_NAME (None: all).
-    pub visible: Option<String>,
 }
 
 /// The title of each column, and the column of `TABLES` it is.
@@ -35,9 +32,6 @@ impl TableStatus {
     pub fn sql(&self) -> String {
         let cols: Vec<String> = COLUMNS.iter().map(|(t, c)| format!("{} AS `{}`", c, t)).collect();
         let mut q = format!("SELECT * FROM (SELECT {} FROM information_schema.TABLES WHERE TABLE_SCHEMA = {}", cols.join(", "), self.db.as_ref().map_or("DATABASE()".into(), |d| lit(d)));
-        if let Some(v) = &self.visible {
-            q += &format!(" AND ({})", v);
-        }
         q += ") AS `TABLES`";
         if let Some(l) = &self.like {
             q += &format!(" WHERE Name LIKE {}", lit(l));

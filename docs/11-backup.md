@@ -22,8 +22,9 @@ cluster's own settings (members, start options).
 with mode 600 and is not encrypted: keep it where only its owner can read it,
 and encrypt it before it leaves the machine. A checksum finds damage; it does
 not show that somebody changed the file on purpose. On the wire it is
-plain text, and the client port asks for no login yet (roadmap A1, A2): who
-reaches that port can take a backup, or restore into an empty cluster.
+encrypted if the cluster has a key (doc 06 §6). `nadb backup` needs the cluster
+key (`--key-file`); on a cluster without one, who reaches the client port can
+take a backup, or restore into an empty cluster.
 
 ## 2. Taking one
 

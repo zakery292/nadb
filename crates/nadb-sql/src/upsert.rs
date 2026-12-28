@@ -116,10 +116,15 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
     ctx.more.session(s);
     let _digits = crate::rare::Digits::of(s);
     let _scope = CteScope::enter();
-    crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
+    policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
         let runner = subquery_runner(cat, rd, s);
         let marked = if uses_subquery(sel) { mark_select(sel, cat, s) } else { sel.clone() };
-        let sel = if crate::views::named(&marked, cat, s) { crate::views::expand(&whole_views(marked, cat, s), cat, s)? } else { marked };
+        let sel = if crate::views::named(&marked, cat, s) {
+            ctx.more.through_views(s);
+            crate::views::expand(&whole_views(marked, cat, s), cat, s)?
+        } else {
+            marked
+        };
         let run = |sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx| {
             let sources = resolve_sources(sel.from.as_ref().expect("checked"), &sel.joins, cat, s)?;
             let tables: Vec<Seen> = sources.iter().map(|x| Seen { binding: x.binding.clone(), db: x.db.clone(), def: x.def.clone(), using: x.using.clone() }).collect();
@@ -161,7 +166,7 @@ pub(crate) fn rows(ins: &Insert, sel: &Select, cat: &Catalog, rd: &dyn Reader, c
             let (sel, ov) = derive(&sel, cat, rd, ctx, s)?;
             run(&sel, &ov.cat, &ov, ctx)
         })
-    })
+    }))
 }
 
 /// Does a subquery of `e` read `table`, itself or through a view? `made`:
@@ -241,7 +246,7 @@ impl Upsert {
         // Every table under a name of its own: the target may be read too.
         let name = |i: usize| format!("\u{2}{}", i);
         let sources = Sources {
-            list: tables.iter().enumerate().map(|(i, x)| Source { def: x.def.clone(), binding: name(i), using: Vec::new(), db: x.db.clone(), short: x.binding.clone(), left: false, on: None, groups: Vec::new(), outer: i > 0, narrow: Vec::new(), need: None }).collect(),
+            list: tables.iter().enumerate().map(|(i, x)| Source { def: x.def.clone(), binding: name(i), using: Vec::new(), db: x.db.clone(), short: x.binding.clone(), left: false, on: None, groups: Vec::new(), outer: i > 0, narrow: Vec::new(), need: None, policy: None }).collect(),
             found: Vec::new().into(),
         };
         let scope = Scope(Arc::new(tables));

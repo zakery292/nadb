@@ -48,6 +48,9 @@ struct Kept {
     /// What LAST_INSERT_ID(n) said last.
     last_id: Option<u64>,
     warned: crate::warn::Warned,
+    /// It reads through a view: a warning's value may be of a row that the
+    /// view leaves out.
+    views: bool,
     /// The columns an INSERT IGNORE was given a NULL for.
     nulls: Vec<String>,
     /// Warnings of values worked out ahead (query::fixed), said once
@@ -104,7 +107,17 @@ impl Extra {
     }
     /// What the statement warned of so far (once).
     pub fn warned(&self) -> crate::warn::Warned {
-        std::mem::take(&mut self.kept().warned)
+        let mut kept = self.kept();
+        let mut w = std::mem::take(&mut kept.warned);
+        if kept.views {
+            w.list.iter_mut().for_each(crate::warn::without_value);
+        }
+        w
+    }
+    pub(crate) fn through_views(&self, s: &crate::exec::Session) {
+        if s.access.as_ref().is_some_and(|a| !a.admin) {
+            self.kept().views = true;
+        }
     }
     pub(crate) fn warn_at(&self, level: crate::warn::Level, code: u16, text: impl Into<String>) {
         self.kept().warned.add(level, code, text);
@@ -195,8 +208,8 @@ const NATIVE: &[(&str, u8, u8)] = &[
     ("min", 1, ANY), ("minute", 1, 1), ("mod", 2, 2), ("month", 1, 1), ("monthname", 1, 1), ("name_const", 2, 2), ("now", 0, 1), ("nth_value", 2, 2), ("ntile", 1, 1), ("nullif", 2, 2), ("oct", 1, 1), ("octet_length", 1, 1), ("ord", 1, 1), ("percent_rank", 0, 0),
     ("period_add", 2, 2), ("period_diff", 2, 2), ("pi", 0, 0), ("position", 2, 2), ("pow", 2, 2), ("power", 2, 2), ("quarter", 1, 1), ("quote", 1, 1), ("radians", 1, 1), ("rand", 0, 1), ("random_bytes", 1, 1), ("rank", 0, 0), ("regexp_instr", 2, 6),
     ("regexp_like", 2, 3), ("regexp_replace", 3, 6), ("regexp_substr", 2, 5), ("release_all_locks", 0, 0), ("release_lock", 1, 1), ("repeat", 2, 2), ("replace", 3, 3), ("reverse", 1, 1), ("right", 2, 2), ("round", 1, 2), ("row_count", 0, 0), ("row_number", 0, 0),
-    ("rpad", 3, 3), ("rtrim", 1, 1), ("schema", 0, 0), ("sec_to_time", 1, 1), ("second", 1, 1), ("session_user", 0, 0), ("sha", 1, 1), ("sha1", 1, 1), ("sha2", 2, 2), ("sign", 1, 1), ("sin", 1, 1), ("sleep", 1, 1), ("soundex", 1, 1), ("space", 1, 1), ("sqrt", 1, 1),
-    ("std", 1, ANY), ("stddev", 1, ANY), ("stddev_pop", 1, ANY), ("stddev_samp", 1, ANY), ("str_to_date", 2, 2), ("strcmp", 2, 2), ("subdate", 2, 3), ("substr", 2, 3), ("substring", 2, 3), ("substring_index", 3, 3), ("subtime", 2, 2), ("sum", 1, ANY), ("sysdate", 0, 1),
+    ("rpad", 3, 3), ("rtrim", 1, 1), ("schema", 0, 0), ("sec_to_time", 1, 1), ("second", 1, 1), ("session", 1, 1), ("session_user", 0, 0), ("sha", 1, 1), ("sha1", 1, 1), ("sha2", 2, 2), ("sign", 1, 1), ("sin", 1, 1), ("sleep", 1, 1), ("soundex", 1, 1), ("space", 1, 1), ("sqrt", 1, 1),
+    ("starts_with", 2, 2), ("std", 1, ANY), ("stddev", 1, ANY), ("stddev_pop", 1, ANY), ("stddev_samp", 1, ANY), ("str_to_date", 2, 2), ("strcmp", 2, 2), ("subdate", 2, 3), ("substr", 2, 3), ("substring", 2, 3), ("substring_index", 3, 3), ("subtime", 2, 2), ("sum", 1, ANY), ("sysdate", 0, 1),
     ("system_user", 0, 0), ("tan", 1, 1), ("time", 1, 1), ("time_format", 2, 2), ("time_to_sec", 1, 1), ("timediff", 2, 2), ("timestamp", 1, 2), ("timestampadd", 3, 3), ("timestampdiff", 3, 3), ("to_base64", 1, 1), ("to_days", 1, 1), ("to_seconds", 1, 1),
     ("trim", 1, 3), ("truncate", 2, 2), ("ucase", 1, 1), ("uncompress", 1, 1), ("uncompressed_length", 1, 1), ("unhex", 1, 1), ("unix_timestamp", 0, 1), ("upper", 1, 1), ("user", 0, 0), ("utc_date", 0, 0), ("utc_time", 0, 1), ("utc_timestamp", 0, 1),
     ("uuid", 0, 0), ("uuid_short", 0, 0), ("uuid_to_bin", 1, 2), ("values", 1, 1), ("var_pop", 1, ANY), ("var_samp", 1, ANY), ("variance", 1, ANY), ("version", 0, 0), ("week", 1, 2), ("weekday", 1, 1), ("weekofyear", 1, 1), ("year", 1, 1), ("yearweek", 1, 2),

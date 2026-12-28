@@ -184,6 +184,20 @@ check('mysql2', 'transaction sees its own writes; others do not until COMMIT', a
   await c.query("DELETE FROM m_items WHERE sku = 'tx3'");
   return [inside, outside, after];
 }, eq([1, 0, 1]));
+check('mysql2', 'a transaction that begins with a write sees what is there at its first SELECT', async ({ c, pool }) => {
+  await c.query("DELETE FROM m_items WHERE sku LIKE 'snap%'");
+  await c.query("INSERT INTO m_items (sku, qty) VALUES ('snap1', 1)");
+  // (nadb looks at the connection's account again about now: not in the transaction.)
+  await new Promise((r) => setTimeout(r, 1200));
+  await c.beginTransaction();
+  await c.query("UPDATE m_items SET qty = 9 WHERE sku = 'snap1'");
+  await pool.query("INSERT INTO m_items (sku, qty) VALUES ('snap2', 2)");
+  const count = async () => (await c.query("SELECT COUNT(*) AS n FROM m_items WHERE sku LIKE 'snap%'"))[0][0].n;
+  const n = await count();
+  await c.commit();
+  await c.query("DELETE FROM m_items WHERE sku LIKE 'snap%'");
+  return n;
+}, eq(2));
 check('mysql2', 'no lost updates: 10 concurrent read-modify-write transactions', async ({ pool }) => {
   await pool.query('DROP TABLE IF EXISTS m_counter');
   await pool.query('CREATE TABLE m_counter (id INT PRIMARY KEY, n INT NOT NULL)');

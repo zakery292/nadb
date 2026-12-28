@@ -388,7 +388,7 @@ pub(crate) fn shown(t: &str) -> String {
     String::from_utf8(b).unwrap_or_else(|_| t.to_string())
 }
 
-fn shift_row(t: &TableDef, row: &mut [u8], minutes: i32) {
+pub(crate) fn shift_row(t: &TableDef, row: &mut [u8], minutes: i32) {
     let base = row.as_ptr() as usize;
     let mut at = Vec::new();
     let _ = row_cells(row, &mut |i, v| {
@@ -480,15 +480,18 @@ fn day_bound(b: &[u8], minutes: i32) -> Option<Vec<u8>> {
 /// for the one who reads.
 struct Stamps {
     tables: HashMap<u32, Arc<TableDef>>,
+    /// (Tables under row policies stand under other ids.)
+    rows: Option<Arc<crate::query::policy::Rows>>,
     east: i32,
 }
 
 impl Stamps {
     fn new(cat: &Catalog, east: i32) -> Stamps {
-        Stamps { tables: cat.all().filter(|t| has_stamp(t)).map(|t| (t.id, t.clone())).collect(), east }
+        Stamps { tables: cat.all().filter(|t| has_stamp(t)).map(|t| (t.id, t.clone())).collect(), rows: cat.rows.clone(), east }
     }
     fn table(&self, key: &[u8]) -> Option<&Arc<TableDef>> {
-        self.tables.get(&u32::from_be_bytes(key.get(..4)?.try_into().ok()?))
+        let id = u32::from_be_bytes(key.get(..4)?.try_into().ok()?);
+        self.tables.get(&self.rows.as_ref().and_then(|r| r.real(id)).map_or(id, |t| t.id))
     }
     fn key(&self, t: &TableDef, k: &mut Vec<u8>, minutes: i32) {
         let Some(ix) = k.get(4..6).map(|b| u16::from_be_bytes([b[0], b[1]])) else { return };
@@ -552,6 +555,12 @@ struct Local<'a> {
 impl Reader for Local<'_> {
     fn recorded(&self) -> bool {
         self.rd.recorded()
+    }
+    fn refused(&self, k: &[u8]) {
+        self.rd.refused(&self.of.bound(k))
+    }
+    fn takes(&self) -> bool {
+        self.rd.takes()
     }
 
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -753,7 +762,7 @@ pub(crate) fn write_more<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &S
 }
 
 /// A CREATE TABLE ... SELECT or an ALTER TABLE in the session's time.
-pub(crate) fn define<T>(name: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> Result<(Batch, T), String>) -> Result<(Batch, T), String> {
+pub(crate) fn define<T>(old: Option<&str>, name: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, f: impl FnOnce(&dyn Reader, &mut Ctx) -> Result<(Batch, T), String>) -> Result<(Batch, T), String> {
     let outer = needed(s);
     read(cat, rd, ctx, s, |local, ctx| {
         let (b, r) = f(local, ctx)?;
@@ -761,7 +770,7 @@ pub(crate) fn define<T>(name: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
             return Ok((b, r));
         }
         let after = Catalog::load(&Over { rd, batch: &b })?;
-        let (old, new) = (cat.get(name), after.get(name));
+        let (old, new) = (old.and_then(|n| cat.get(n)), after.get(name));
         if let Some(new) = new {
             refuse_default(new, old.map(|t| &**t))?;
         }

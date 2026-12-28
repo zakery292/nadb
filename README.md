@@ -10,8 +10,8 @@ A small, true-quorum, high-availability SQL database, started for a production I
 Design: `docs/00` to `11`; start with `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
-untrusted network: there is no encryption, and the console and the internal
-port take no login.
+untrusted network: there is no encryption yet, so whoever can listen there
+reads everything, passwords for the console included.
 
 ## Layout
 
@@ -25,6 +25,8 @@ port take no login.
 | `ui`, `compat` | The web console; the MySQL driver checks. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
+| `scripts/break-in.py` | Tries to get into a cluster without its key or a login. |
+| `scripts/console-test.js` | Tries to get at the console's login with a crafted link, in a real browser. |
 | `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |
 
 ## Running
@@ -63,6 +65,20 @@ nadb bench --n 20000 --conc 16 --level default --verify
 nadb top                                # live dashboard; --once prints one frame
 scripts/local-cluster.sh kill 1         # SIGKILL a node; start-node 1 brings it back
 ```
+
+That works on one machine only. For nodes on several, make a cluster key and
+give it to every node and every command:
+
+```bash
+nadb key new cluster.key                # keep it secret: it opens everything
+export NADB_KEY_FILE=cluster.key        # or --key-file cluster.key
+```
+
+Then create an account over the MySQL port, on the machine of a node; from
+there on that port and the console ask for a login. With a key everything
+between nodes is encrypted; MySQL clients and browsers can ask for TLS too, and
+`--tls require` makes them. Whose certificate they must trust, and how to change
+the key: `docs/06-access-control.md`, section 6.
 
 First numbers (sim box, one machine, 16 connections, 100 B values):
 fast 27k writes/s (p50 0.53 ms), default 20k/s (p50 0.76 ms),

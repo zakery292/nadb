@@ -846,7 +846,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
     crate::checks::validate(&new, cat)?;
     let mut cat2 = cat.clone();
-    cat2.tables.insert(name.clone(), new.clone());
+    Arc::make_mut(&mut cat2.tables).insert(name.clone(), new.clone());
     if !s.no_fk_checks {
         crate::fk::check_create(&cat2, &new)?;
         crate::fk::check_referrers(&cat2, &new)?;
@@ -1163,6 +1163,13 @@ struct Copying {
     rows: u64,
 }
 
+/// The table that a batch begins to copy, and its new CREATE TABLE.
+pub(crate) fn begins(batch: &Batch) -> Option<(String, String)> {
+    let p = catalog_altering_prefix();
+    let (_, v) = batch.changes.range(p.clone()..prefix_end(&p)).next()?;
+    Copying::decode(v.as_ref()?).map(|c| (c.name, c.sql))
+}
+
 impl Copying {
     const VERSION: u8 = 1;
 
@@ -1329,7 +1336,7 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
         Err(e) => return Some(fail(c.name.clone(), c.new_id, format!("ALTER TABLE stopped: {}", e))),
     };
     let mut cat2 = cat.clone();
-    cat2.tables.insert(c.name.clone(), new.clone());
+    Arc::make_mut(&mut cat2.tables).insert(c.name.clone(), new.clone());
     // (New hidden row ids keep one salt through the copy: rows stay in
     // their order from chunk to chunk.)
     let mut ctx = Ctx { now: c.now.clone(), rng: c.rng, row_salt: Some(c.new_id as u64), ..Ctx::default() };
@@ -1387,6 +1394,8 @@ pub fn step(cat: &Catalog, rd: &dyn Reader) -> Option<Step> {
                 let kids: Vec<Arc<TableDef>> = if c.fk_checks { crate::fk::referrers(&cat2, &new).into_iter().filter(|k| k.name != c.name).collect() } else { Vec::new() };
                 // The table being read, or the next one by name.
                 let Some(kid) = kids.iter().find(|k| c.child.is_empty() || k.name.as_str() >= c.child.as_str()).cloned() else {
+                    // (A policy may have been made while it was copied.)
+                    crate::policy::fits(cat, &c.name, &new)?;
                     return swap(&c, &old, &mut batch, rd);
                 };
                 if kid.name != c.child {
