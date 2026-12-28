@@ -28,7 +28,9 @@ const sameButDigits = (c) => c.nadb !== null && c.mysql !== null && bare(c.nadb)
 function compare(a, b, { tol = {}, names = false } = {}) {
   if (a.error || b.error) {
     if (a.error && b.error) return a.error === b.error && a.error !== 'no answer' ? null : diff('code', a, b);
-    return diff(a.error ? 'refused' : 'accepted', a, b);
+    // (With how many columns the one that answered did: a spoiled answer
+    // for an error has none.)
+    return { ...diff(a.error ? 'refused' : 'accepted', a, b), width: (a.error ? b : a).names?.length ?? 0 };
   }
   if (a.done || b.done) return a.done === b.done ? null : diff('wrong', a, b);
   const equal = (v, w) => same(v, w, tol) || sameText(v, w);

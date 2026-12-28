@@ -184,6 +184,9 @@ pub(crate) fn unmark(of: &[(usize, usize)], row: &mut [Value]) {
         if is_later(&row[c]) {
             row[h] = row[c].clone();
             row[c] = clock(std::mem::replace(&mut row[c], Value::Null));
+        } else {
+            // (The row may be one that another was read into: P281.)
+            row[h] = Value::Null;
         }
     }
 }
@@ -212,32 +215,86 @@ pub(crate) fn is_second(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &st
 pub(crate) fn moment_of(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Value> {
     let v = row(q, n)?;
     let v = if is_later(&v) { v } else { row(q, &second_of(n)).filter(|h| !h.is_null()).unwrap_or(v) };
-    Some(match v {
+    Some(in_utc(v))
+}
+fn in_utc(v: Value) -> Value {
+    match v {
         Value::Text(t) => Value::Text(shifted(&t, -offset())),
         v => v,
-    })
+    }
 }
-/// An outer row's time of the later hour as a literal that says so.
-pub(crate) fn moment_lit(q: Option<&str>, n: &str, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Expr> {
-    if !named() || !is_second(q, n, row) {
+/// The moment of any value (`v`: what `e` gives).
+pub(crate) fn moment_as(e: &Expr, v: Value) -> Value {
+    in_utc(sought(e, &|_, _| None).unwrap_or(v))
+}
+/// An outer row's TIMESTAMP as a literal that says which moment it is; None:
+/// it is no TIMESTAMP (or the zero date).
+pub(crate) fn moment_lit(q: Option<&str>, n: &str, fsp: u8, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Expr> {
+    if !named() || n.starts_with('@') {
         return None;
     }
-    moment_of(q, n, row)?.to_text().map(|t| Expr::Lit(Lit::Str(t + "+00:00")))
+    row(q, &second_of(n))?;
+    let t = moment_of(q, n, row)?.to_text()?;
+    seconds(t.as_bytes())?;
+    let e = Box::new(Expr::Lit(Lit::Str(t + "+00:00")));
+    Some(Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e, ty: format!("datetime({})", fsp) }]))
 }
-/// The column's value to look for in a key of a TIMESTAMP.
+/// The moment in what `moment_lit` made (nobody can write that).
+fn lit_moment(e: &Expr) -> Option<&str> {
+    let Expr::Func(f, a) = e else { return None };
+    let (true, [Expr::Cast { e, .. }]) = (f == crate::eval::AS_COLUMN, a.as_slice()) else { return None };
+    if let Expr::Lit(Lit::Str(t)) = &**e { t.strip_suffix("+00:00") } else { None }
+}
+pub(crate) fn is_moment(e: &Expr) -> bool {
+    lit_moment(e).is_some()
+}
+/// The value to look for in a key of a TIMESTAMP, if it is known which of
+/// two equal hours is meant: that of another TIMESTAMP.
 pub(crate) fn sought(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> Option<Value> {
     if !named() {
         return None;
     }
-    let (q, n) = match e {
-        Expr::Col(q, n) if !n.starts_with('@') => (q, n),
-        Expr::Cast { e, .. } => {
-            let Expr::Lit(Lit::Str(t)) = &**e else { return None };
-            return Some(Value::Text(shown(t.strip_suffix("+00:00")?))).filter(is_later);
-        }
-        _ => return None,
-    };
-    row(q.as_deref(), &second_of(n)).filter(|h| !h.is_null())
+    match e {
+        Expr::Col(q, n) if !n.starts_with('@') => match row(q.as_deref(), &second_of(n))? {
+            Value::Null => row(q.as_deref(), n),
+            h => Some(h),
+        },
+        e => lit_moment(e).map(|t| Value::Text(shown(t))),
+    }
+}
+
+/// A function of two TIMESTAMPs whose clocks say the same: are they in the
+/// same hour? True if one is NULL (moments.rs).
+pub(crate) const SAME: &str = "\u{1}same moment";
+pub(crate) fn same(a: &Expr, b: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>) -> bool {
+    match (sought(a, row), sought(b, row)) {
+        (Some(a), Some(b)) => a.is_null() || b.is_null() || is_later(&a) == is_later(&b),
+        _ => true,
+    }
+}
+
+/// The same time in the later hour, if it is there twice.
+pub(crate) fn later(v: &Value) -> Option<Value> {
+    let Value::Text(t) = v else { return None };
+    let s = seconds(t.as_bytes()).filter(|_| named() && !is_later(v))?;
+    (tz::utc((s, true), offset()).0 != tz::utc((s, false), offset()).0).then(|| Value::Text(put_mark(t, LATER)))
+}
+/// The end of a range that goes to `v`: past the hour that is there twice,
+/// if `v` is in it. (Marked times are not in the order of their texts.)
+pub(crate) fn range_end(v: &Value) -> Option<Value> {
+    let Value::Text(t) = v else { return None };
+    tz::single_after(seconds(t.as_bytes()).filter(|_| named())?, offset()).map(|s| Value::Text(write_seconds(s)))
+}
+pub(crate) fn twice(v: &Value) -> bool {
+    is_later(v) || later(v).is_some()
+}
+/// Does it differ from row to row, or is it of a row further out? (What a
+/// statement says itself finds by a key only the earlier of two equal
+/// hours, as in MySQL.)
+pub(crate) fn by_row(e: &Expr) -> bool {
+    let mut any = false;
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Col(..)) || matches!(x, Expr::Func(f, _) if f == crate::eval::AS_COLUMN));
+    any
 }
 
 /// `YYYY-MM-DD HH:MM[:SS]...` in seconds since 1970, if it is a date.
@@ -513,13 +570,19 @@ impl Reader for Local<'_> {
         Some(v)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.moved(self.rd.scan(&self.of.bound(start), &self.of.bound(end), limit))
+        let (start, end) = (self.of.bound(start), self.of.bound(end));
+        if start < end { self.moved(self.rd.scan(&start, &end, limit)) } else { Vec::new() }
     }
     fn scan_rev(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.moved(self.rd.scan_rev(&self.of.bound(start), &self.of.bound(end), limit))
+        let (start, end) = (self.of.bound(start), self.of.bound(end));
+        if start < end { self.moved(self.rd.scan_rev(&start, &end, limit)) } else { Vec::new() }
     }
     fn scan_page(&self, start: &[u8], end: &[u8], limit: usize, back: bool) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-        let (page, more) = self.rd.scan_page(&self.of.bound(start), &self.of.bound(end), limit, back);
+        let (start, end) = (self.of.bound(start), self.of.bound(end));
+        if start >= end {
+            return (Vec::new(), false);
+        }
+        let (page, more) = self.rd.scan_page(&start, &end, limit, back);
         (self.moved(page), more)
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
@@ -758,6 +821,18 @@ mod tests {
         for same in ["0000-00-00 00:00:00", "9999-12-31 23:59:59", "2026-01-01", "", "2026-00-01 00:00:00"] {
             assert_eq!(shifted(same, 120), same);
         }
+    }
+
+    #[test]
+    fn a_row_read_into_again_keeps_no_mark() {
+        let later = Value::Text(put_mark("2024-10-27 01:30:00", LATER));
+        assert!(is_later(&later));
+        let mut row = vec![later, Value::Null];
+        unmark(&[(0, 1)], &mut row);
+        assert!(!row[1].is_null());
+        row[0] = Value::Text("2024-10-28 09:00:00".into());
+        unmark(&[(0, 1)], &mut row);
+        assert_eq!(row, [Value::Text("2024-10-28 09:00:00".into()), Value::Null]);
     }
 
     #[test]

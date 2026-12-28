@@ -662,11 +662,9 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             [Expr::Col(q, n)] if f == "unix_timestamp" && crate::zone::is_second(q.as_deref(), n, row) => {
                 return func(crate::dates::UNIX_OF_UTC, crate::zone::moment_of(q.as_deref(), n, row).into_iter().collect(), ctx);
             }
-            [e @ Expr::Cast { .. }] if f == "unix_timestamp" => {
-                if let Some(Value::Text(t)) = crate::zone::sought(e, row) {
-                    return func(crate::dates::UNIX_OF_UTC, vec![Value::Text(crate::zone::shifted(&t, -crate::zone::offset()))], ctx);
-                }
-            }
+            [x] if f == crate::zone::MOMENT => return ev(x, ctx).map(|v| crate::zone::moment_as(x, v)),
+            [x] if f == "unix_timestamp" && crate::zone::is_moment(x) => return func(crate::dates::UNIX_OF_UTC, vec![crate::zone::moment_as(x, Value::Null)], ctx),
+            [a, b] if f == crate::zone::SAME => return Ok(boolv(Some(crate::zone::same(a, b, row)))),
             _ => {}
         }
     }

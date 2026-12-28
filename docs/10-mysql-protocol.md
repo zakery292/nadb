@@ -59,6 +59,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are exact (the rounding of each addition is not kept); MySQL adds one by one, so its last digits can differ: `SUM(m - CAST('4.5' AS DOUBLE))` -50.17 where MySQL gives -50.170000000000016, 0 where it gives -4.44e-16. DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
 | Column flags | A result's column definitions (text protocol, prepared EXECUTE) carry MySQL's flags: of a table's column, also through an alias, a view or a derived table, its keys (PRI_KEY, UNIQUE_KEY, MULTIPLE_KEY, PART_KEY), AUTO_INCREMENT, NO_DEFAULT_VALUE, TIMESTAMP and ON_UPDATE_NOW and its type's; of a computed one NOT_NULL as MySQL works it out and BINARY for numbers and dates; never NUM_FLAG, as MySQL. A derived table MySQL works out first (LIMIT, GROUP BY, DISTINCT, UNION) and a query with a window function lose the key flags, as there. The PREPARE answer sends no columns (they come with each EXECUTE) |
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: every row gets the values from before the statement, as standard SQL. MySQL writes the first table of its plan at once and the later rows read the new value, so its answer turns on the plan it picks |
+| ONLY_FULL_GROUP_BY | On in the default sql_mode, as MySQL 8.0: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected (every mode). An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
@@ -500,8 +501,22 @@ first of the two. A time in the hour that is missing in spring is refused (1292;
 with IGNORE the moment of the jump, warning 1299). All as in MySQL
 (`crates/nadb-sql/src/tz.rs`, `zone.rs`; compared by `compat/parts/zones.js`).
 
-`CREATE TEMPORARY TABLE` is refused (1235). It made an ordinary table before,
-which every connection saw and which stayed.
+In that hour MySQL finds other rows by a key than without one. nadb has one
+answer for a join and for a group, whatever plan it takes (`moments.rs`,
+compared by `compat/parts/moments.js`):
+
+- **Two TIMESTAMP columns** that WHERE or ON finds equal (`=`, `<=>`, also of
+  TIMESTAMP and TIMESTAMP(3)), and a TIMESTAMP that `IN`, `ANY`, a row or
+  `EXISTS` looks for in a subquery, are equal if they are the same moment.
+  That is what MySQL finds by a key; without one it also joins 01:30 with the
+  01:30 an hour later.
+- **All else is what the clock says**, as in MySQL without a key: `<` and `<>`,
+  a DATETIME next to a TIMESTAMP, the column of a derived table or view,
+  `GROUP BY`, `DISTINCT`, `UNION`, `COUNT(DISTINCT ts)`, `PARTITION BY`,
+  `MIN` and `MAX`. (By a key, or when it sorts, MySQL gives two groups that
+  both read 01:30.)
+- **A time in the statement**, `ts = '2026-10-25 01:30:00'`, finds by a key the
+  first of the two and without one both, as in MySQL.
 
 ## CHECK constraints
 
@@ -618,9 +633,9 @@ not look again.) To mend a table:
   list): `SET` of anything but the settings above.
 - Named time zones, in the hour that is twice: MySQL's own answer depends on
   whether it reads by an index (then a time is the first moment that reads so)
-  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants,
-  and as MySQL without an index for joins, subqueries and `<=>`; which index is
-  read may differ. `COUNT(DISTINCT ts)` counts what is read, MySQL the moments.
+  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants;
+  which index is read may differ. Joins, subqueries and groups have one answer:
+  see "Named time zones".
   A parameter with an offset of its own (`+00:00`) keeps its moment (MySQL: only a
   literal). `=` a time that is missing finds nothing (MySQL by an index: the moment of the
   jump). Zones that count leap seconds (`right/...`) are refused.

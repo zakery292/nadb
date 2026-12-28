@@ -36,6 +36,8 @@ pub mod explain;
 mod join;
 #[path = "lateral.rs"]
 mod lateral;
+#[path = "moments.rs"]
+mod moments;
 #[path = "years.rs"]
 mod years;
 #[path = "upsert.rs"]
@@ -299,6 +301,7 @@ pub(crate) const OUTER_AGGREGATE: &str = "an aggregate in a subquery over column
 
 /// An aggregate in a subquery's own list, HAVING or ORDER BY over columns of
 /// the query around it only: MySQL makes it an aggregate of that query.
+/// (`outer_aggs` marked those that are read so.)
 fn outer_aggregate(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> bool {
     let mut subs = Vec::new();
     walk(e, &mut |x| if let Expr::Subquery(q) | Expr::Exists(q) = x {
@@ -309,7 +312,7 @@ fn outer_aggregate(e: &Expr, sources: &Sources, cat: &Catalog, s: &Session) -> b
         let items = q.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
         let (mut found, mut over) = (false, Vec::new());
         items.chain(&q.having).chain(q.order_by.iter().map(|(e, _)| e)).for_each(|e| walk(e, &mut |x| match x {
-            Expr::Func(n, a) if n == window::OVER => over.extend(a.first().map(std::ptr::from_ref)),
+            Expr::Func(n, a) if n == window::OVER || n == OUTER_AGG => over.extend(a.first().map(std::ptr::from_ref)),
             x if is_agg(x) && !over.contains(&std::ptr::from_ref(x)) => {
                 let (mut out, mut own) = (false, false);
                 walk(x, &mut |c| if let Expr::Col(q, n) = c {
@@ -658,14 +661,425 @@ pub(crate) fn has_agg(e: &Expr) -> bool {
     found
 }
 
-/// Replace aggregate calls by references to computed slots.
+/// Replace aggregate calls by references to computed slots (also those of
+/// this query in its subqueries, marked OUTER_AGG by outer_aggs).
 fn lift_aggs(e: &Expr, aggs: &mut Vec<Expr>) -> Expr {
-    window::replace(e, &mut |x| {
-        is_agg(x).then(|| {
+    window::replace(e, &mut |x| match x {
+        _ if is_agg(x) => {
             aggs.push(x.clone());
-            Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string())
-        })
+            Some(Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string()))
+        }
+        Expr::Subquery(sub) if has_outer_agg(x) => Some(Expr::Subquery(Box::new(map_select(sub, &mut |e| {
+            window::replace(e, &mut |y| match y {
+                Expr::Func(f, a) if f == OUTER_AGG && a.len() == 1 => {
+                    aggs.push(a[0].clone());
+                    Some(Expr::Col(Some("\u{1}agg".into()), (aggs.len() - 1).to_string()))
+                }
+                _ => None,
+            })
+        })))),
+        _ => None,
     })
+}
+
+/// ONLY_FULL_GROUP_BY (in the default sql_mode) and DISTINCT with ORDER BY,
+/// checked as MySQL 8.0: in a query that groups, what the select list and
+/// ORDER BY show must be grouped, aggregated, or fixed by the groups (a
+/// column of GROUP BY, one WHERE sets to a constant or makes equal to
+/// one, all columns of a table whose primary key, or unique key of NOT
+/// NULL columns, is fixed; through a LEFT JOIN's ON only towards its inner
+/// table): 1140 without GROUP BY, 1055 with it; HAVING names nothing else
+/// (1054). A subquery's columns of this query count, but for an aggregate
+/// of this query in it (outer_aggs). Where it cannot tell (window
+/// functions, deeper subqueries) it lets the query run.
+fn full_group_by(sel: &Select, cat: &Catalog, s: &Session) -> Result<(), String> {
+    let Some(from) = &sel.from else { return Ok(()) };
+    let on = s.modes & crate::session::LOOSE_GROUP_BY == 0;
+    if !on && !sel.distinct {
+        return Ok(());
+    }
+    let Ok(sources) = resolve_sources(from, &sel.joins, cat, s) else { return Ok(()) };
+    let marked = outer_aggs(sel, &sources, cat, s);
+    let sel = marked.as_ref().unwrap_or(sel);
+    let mut items: Vec<Expr> = Vec::new();
+    let mut aliases: Vec<Option<String>> = Vec::new();
+    for it in unjoined(&sel.items, &sources) {
+        match it {
+            SelItem::Expr(e, a) => {
+                items.push(e);
+                aliases.push(a);
+            }
+            SelItem::Wild(q) => {
+                for src in sources.iter().filter(|x| q.as_ref().is_none_or(|q| x.binding.eq_ignore_ascii_case(q))) {
+                    for c in src.def.columns.iter().filter(|c| !hidden(&c.name)) {
+                        items.push(Expr::Col(Some(src.binding.clone()), c.name.clone()));
+                        aliases.push(None);
+                    }
+                }
+            }
+            SelItem::Joined(_) => return Ok(()),
+        }
+    }
+    let named = |e: &Expr| -> Option<String> {
+        let Expr::Col(q, n) = e else { return None };
+        let (si, ci) = locate(&sources, q.as_deref(), n)?;
+        let src = &sources[si];
+        let c = &src.def.columns[ci].name;
+        Some(if src.db == DERIVED_DB { format!("{}.{}", src.binding, c) } else { format!("{}.{}.{}", src.db, src.binding, c) })
+    };
+    // An ORDER BY item that is a select item (by number, alias or as written).
+    let of_select = |e: &Expr| -> bool {
+        match e {
+            Expr::Lit(Lit::Num(_)) => true,
+            // (ORDER BY reads a select alias before a column: MySQL.)
+            Expr::Col(None, n) if aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))) => true,
+            _ => items.contains(e),
+        }
+    };
+    // DISTINCT: what ORDER BY names must be selected (3065, in every mode).
+    if sel.distinct {
+        let shown: Vec<(usize, usize)> = items.iter().filter_map(|e| if let Expr::Col(q, n) = e { locate(&sources, q.as_deref(), n) } else { None }).collect();
+        for (k, (e, _)) in sel.order_by.iter().enumerate() {
+            if of_select(e) || has_agg(e) {
+                continue;
+            }
+            let mut bad = None;
+            walk(e, &mut |x| {
+                if let Expr::Col(q, n) = x {
+                    if locate(&sources, q.as_deref(), n).is_some_and(|c| !shown.contains(&c)) {
+                        bad = bad.take().or_else(|| named(x));
+                    }
+                }
+            });
+            if let Some(c) = bad {
+                return Err(format!("Expression #{} of ORDER BY clause is not in SELECT list, references column '{}' which is not in SELECT list; this is incompatible with DISTINCT", k + 1, c));
+            }
+        }
+    }
+    // (COUNT(*) OVER () is a window, not an aggregate of the query.)
+    let aggs = |e: &Expr| {
+        let e = window::replace(e, &mut |x| matches!(x, Expr::Func(f, _) if f == window::OVER).then(|| Expr::Lit(Lit::Null)));
+        has_agg(&e) || has_outer_agg(&e)
+    };
+    let aggregated = !sel.group_by.is_empty() || items.iter().any(aggs) || sel.having.iter().chain(sel.order_by.iter().map(|(e, _)| e)).any(aggs);
+    if !on || !aggregated {
+        return Ok(());
+    }
+    // (A name GROUP BY does not know is its own error, first: 1054.)
+    let mut unknown = false;
+    for g in &sel.group_by {
+        walk(g, &mut |x| {
+            if let Expr::Col(q, n) = x {
+                unknown |= !n.starts_with('@') && locate(&sources, q.as_deref(), n).is_none() && !(q.is_none() && aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))));
+            }
+        });
+    }
+    if unknown {
+        return Ok(());
+    }
+    // GROUP BY's expressions: by number, a column, or a select alias.
+    let groups: Vec<Expr> = sel
+        .group_by
+        .iter()
+        .map(|g| match g {
+            Expr::Lit(Lit::Num(n)) => n.parse::<usize>().ok().and_then(|i| items.get(i.wrapping_sub(1)).cloned()).unwrap_or_else(|| g.clone()),
+            // (A column first, but for one that two tables have: the alias.)
+            Expr::Col(None, n) if sources.iter().filter(|x| x.def.column(n).is_some()).count() != 1 => aliases.iter().position(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))).map_or_else(|| g.clone(), |i| items[i].clone()),
+            _ => g.clone(),
+        })
+        .collect();
+    // What the groups fix.
+    let mut fixed: Vec<(usize, usize)> = groups.iter().filter_map(|g| if let Expr::Col(q, n) = g { locate(&sources, q.as_deref(), n) } else { None }).collect();
+    let col = |e: &Expr| if let Expr::Col(q, n) = e { if n.starts_with('@') { None } else { locate(&sources, q.as_deref(), n) } } else { None };
+    let constant = |e: &Expr| matches!(e, Expr::Lit(l) if !matches!(l, Lit::Null)) || matches!(e, Expr::Unary("-", x) if matches!(**x, Expr::Lit(Lit::Num(_))));
+    // (a, b, both ways)
+    let mut equal: Vec<((usize, usize), (usize, usize), bool)> = Vec::new();
+    // Columns an equality of WHERE or ON fixes: never NULL in a row that
+    // passes (a nullable unique key fixed so fixes its row: WHERE u = 10).
+    let mut sure: Vec<(usize, usize)> = Vec::new();
+    let take = |e: &Expr, inner: Option<usize>, fixed: &mut Vec<(usize, usize)>, equal: &mut Vec<_>, sure: &mut Vec<(usize, usize)>| {
+        let mut parts = Vec::new();
+        conjuncts(e, &mut parts);
+        for p in parts {
+            let Expr::Binary(o, a, b) = &p else { continue };
+            if o != "=" {
+                continue;
+            }
+            match (col(a), col(b)) {
+                (Some(x), None) if constant(b) => {
+                    sure.push(x);
+                    if inner.is_none_or(|i| x.0 == i) {
+                        fixed.push(x);
+                    }
+                }
+                (None, Some(y)) if constant(a) => {
+                    sure.push(y);
+                    if inner.is_none_or(|i| y.0 == i) {
+                        fixed.push(y);
+                    }
+                }
+                (Some(x), Some(y)) if { sure.extend([x, y]); false } => {}
+                (Some(x), None) if constant(b) && inner.is_none_or(|i| x.0 == i) => fixed.push(x),
+                (None, Some(y)) if constant(a) && inner.is_none_or(|i| y.0 == i) => fixed.push(y),
+                (Some(x), Some(y)) => match inner {
+                    None => equal.push((x, y, true)),
+                    // (Into the LEFT JOIN's own table only.)
+                    Some(i) if y.0 == i && x.0 != i => equal.push((x, y, false)),
+                    Some(i) if x.0 == i && y.0 != i => equal.push((y, x, false)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    };
+    if let Some(w) = &sel.filter {
+        take(w, None, &mut fixed, &mut equal, &mut sure);
+    }
+    for (i, src) in sources.iter().enumerate() {
+        if let Some(o) = &src.on {
+            take(o, if src.left { Some(i) } else { None }, &mut fixed, &mut equal, &mut sure);
+        }
+    }
+    loop {
+        let before = fixed.len();
+        for (a, b, both) in &equal {
+            if fixed.contains(a) && !fixed.contains(b) {
+                fixed.push(*b);
+            }
+            if *both && fixed.contains(b) && !fixed.contains(a) {
+                fixed.push(*a);
+            }
+        }
+        for (si, src) in sources.iter().enumerate() {
+            let all = |cols: Vec<usize>| cols.iter().all(|c| fixed.contains(&(si, *c)));
+            let keyed = if src.db == DERIVED_DB {
+                // (A merged derived table keeps its table's keys: MySQL.)
+                DERIVED_FLAGS.with(|d| d.borrow().get(&src.short).is_some_and(|f| f.iter().any(|(n, fl)| fl & (2 | 4) != 0 && src.def.column(n).is_some_and(|c| fixed.contains(&(si, c))))))
+            } else {
+                (!src.def.hidden_key() && !src.def.pk.is_empty() && all(src.def.pk.iter().map(|p| p.col).collect()))
+                    || src.def.indexes.iter().any(|ix| ix.unique && !ix.parts.is_empty() && ix.parts.iter().all(|p| p.prefix.is_none() && src.def.columns.get(p.col).is_some_and(|c| !c.nullable || sure.contains(&(si, p.col)))) && all(ix.parts.iter().map(|p| p.col).collect()))
+            };
+            if keyed {
+                for c in 0..src.def.columns.len() {
+                    if !fixed.contains(&(si, c)) {
+                        fixed.push((si, c));
+                    }
+                }
+            }
+        }
+        if fixed.len() == before {
+            break;
+        }
+    }
+    // The first column of `e` that is neither grouped nor fixed.
+    fn loose(e: &Expr, groups: &[Expr], ours: &Sources, fixed: &[(usize, usize)], cat: &Catalog, s: &Session) -> Option<Expr> {
+        if groups.contains(e) {
+            return None;
+        }
+        match e {
+            _ if is_agg(e) => None,
+            // (GROUPING() of what is not grouped is its own error: 3602.)
+            Expr::Func(f, _) if f == "any_value" || f == "grouping" || f == OUTER_AGG => None,
+            // A window function: what it reads must be grouped (SUM(id)
+            // OVER (): 1055), SUM(SUM(id)) OVER () may be; its PARTITION BY
+            // and ORDER BY are checked apart (their own message).
+            Expr::Func(f, a) if f == window::OVER => match a.first() {
+                Some(Expr::Func(_, args)) => args.iter().find_map(|x| loose(x, groups, ours, fixed, cat, s)),
+                _ => None,
+            },
+            Expr::Col(q, n) if !n.starts_with('@') => locate(ours, q.as_deref(), n).filter(|c| !fixed.contains(c)).map(|_| e.clone()),
+            Expr::Subquery(sub) | Expr::Exists(sub) => {
+                let inner = match &sub.from {
+                    Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+                    None => Sources::default(),
+                };
+                let mut bad = None;
+                let mut look = |x: &Expr| {
+                    walk(x, &mut |y| {
+                        if bad.is_none() {
+                            if let Expr::Col(q, n) = y {
+                                if !n.starts_with('@') && locate(&inner, q.as_deref(), n).is_none() && locate(ours, q.as_deref(), n).is_some_and(|c| !fixed.contains(&c)) {
+                                    bad = Some(y.clone());
+                                }
+                            }
+                        }
+                    })
+                };
+                // (Without what is marked as this query's aggregate.)
+                let plain = map_select(sub, &mut |x| window::replace(x, &mut |y| matches!(y, Expr::Func(f, _) if f == OUTER_AGG).then(|| Expr::Lit(Lit::Null))));
+                plain.items.iter().for_each(|i| if let SelItem::Expr(x, _) = i { look(x) });
+                plain.filter.iter().chain(plain.having.iter()).chain(plain.order_by.iter().map(|(x, _)| x)).for_each(&mut look);
+                plain.joins.iter().filter_map(|j| j.on.as_ref()).for_each(&mut look);
+                bad
+            }
+            _ => {
+                let mut found = None;
+                window::replace(e, &mut |x| {
+                    if std::ptr::eq(x, e) || found.is_some() {
+                        return None;
+                    }
+                    found = loose(x, groups, ours, fixed, cat, s);
+                    Some(x.clone())
+                });
+                found
+            }
+        }
+    }
+    let message = |at: &str, k: usize, c: &str| {
+        if sel.group_by.is_empty() {
+            format!("In aggregated query without GROUP BY, expression #{} of {} contains nonaggregated column '{}'; this is incompatible with sql_mode=only_full_group_by", k + 1, at, c)
+        } else {
+            format!("Expression #{} of {} is not in GROUP BY clause and contains nonaggregated column '{}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by", k + 1, at, c)
+        }
+    };
+    let text = |x: &Expr| named(x).unwrap_or_else(|| expr_text(x));
+    // Windows' PARTITION BY and ORDER BY.
+    for e in items.iter().chain(sel.order_by.iter().map(|(e, _)| e)) {
+        let mut bad = None;
+        walk(e, &mut |x| {
+            let Expr::Func(f, a) = x else { return };
+            let (true, Some(Expr::Func(sp, parts))) = (f == window::OVER && bad.is_none(), a.get(1)) else { return };
+            if sp != window::SPEC || !matches!(parts.first(), Some(Expr::Lit(Lit::Null)) | None) {
+                return;
+            }
+            let mut k = 0;
+            for p in parts.iter().skip(1) {
+                let Expr::Func(w, xs) = p else { continue };
+                let keys: Vec<&Expr> = if w == window::PART { xs.iter().collect() } else if w == window::ORDER { xs.iter().step_by(2).collect() } else { continue };
+                for key in keys {
+                    k += 1;
+                    if bad.is_none() {
+                        bad = loose(key, &groups, &sources, &fixed, cat, s).map(|c| (k, c));
+                    }
+                }
+            }
+        });
+        if let Some((k, c)) = bad {
+            return Err(message("PARTITION BY or ORDER BY clause of window '<unnamed window>'", k - 1, &text(&c)));
+        }
+    }
+    for (k, e) in items.iter().enumerate() {
+        if let Some(x) = loose(e, &groups, &sources, &fixed, cat, s) {
+            return Err(message("SELECT list", k, &text(&x)));
+        }
+    }
+    // HAVING: a select item's name, or what is grouped or fixed.
+    if let Some(h) = &sel.having {
+        let mut bad = None;
+        let named_item = |n: &str| aliases.iter().any(|a| a.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(n))) || items.iter().any(|i| matches!(i, Expr::Col(_, m) if m.eq_ignore_ascii_case(n)));
+        let h = window::replace(h, &mut |x| match x {
+            Expr::Col(None, n) if named_item(n) => Some(Expr::Lit(Lit::Null)),
+            _ => None,
+        });
+        if let Some(Expr::Col(_, n)) = loose(&h, &groups, &sources, &fixed, cat, s) {
+            bad = Some(n);
+        }
+        if let Some(n) = bad {
+            return Err(format!("Unknown column '{}' in 'having clause'", n));
+        }
+    }
+    // (Without GROUP BY, one row: MySQL leaves ORDER BY be.)
+    if !sel.group_by.is_empty() {
+        for (k, (e, _)) in sel.order_by.iter().enumerate() {
+            if of_select(e) {
+                continue;
+            }
+            if let Some(x) = loose(e, &groups, &sources, &fixed, cat, s) {
+                return Err(message("ORDER BY clause", k, &text(&x)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An aggregate of the outer query, inside a subquery (outer_aggs).
+const OUTER_AGG: &str = "\u{1}outer_agg";
+
+/// Does `e` hold a subquery with an aggregate of this query?
+fn has_outer_agg(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if let Expr::Subquery(sub) = x {
+            let mut look = |e: &Expr| walk(e, &mut |y| found |= matches!(y, Expr::Func(f, _) if f == OUTER_AGG));
+            sub.items.iter().for_each(|i| if let SelItem::Expr(e, _) = i { look(e) });
+            sub.filter.iter().chain(sub.having.iter()).chain(sub.order_by.iter().map(|(e, _)| e)).for_each(&mut look);
+        }
+    });
+    found
+}
+
+/// `sel` with `f` applied to each expression of its own (not of its
+/// derived tables).
+fn map_select(sel: &Select, f: &mut dyn FnMut(&Expr) -> Expr) -> Select {
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = f(e);
+        }
+    }
+    for j in b.joins.iter_mut() {
+        j.ons_mut().for_each(|e| *e = f(e));
+    }
+    b.filter = b.filter.as_ref().map(&mut *f);
+    b.having = b.having.as_ref().map(&mut *f);
+    b.order_by = b.order_by.iter().map(|(e, d)| (f(e), *d)).collect();
+    b
+}
+
+/// `sel` with each aggregate in a subquery of its select list, HAVING or
+/// ORDER BY that names columns of `ours` only (none of the subquery's own)
+/// marked OUTER_AGG: it is this query's, as MySQL's. None: there is none.
+fn outer_aggs(sel: &Select, ours: &Sources, cat: &Catalog, s: &Session) -> Option<Select> {
+    if ours.is_empty() {
+        return None;
+    }
+    let mut any = false;
+    let mut mark = |e: &Expr| -> Expr {
+        window::replace(e, &mut |x| {
+            let Expr::Subquery(sub) = x else { return None };
+            let inner = match &sub.from {
+                Some(f) => resolve_sources(f, &sub.joins, cat, s).ok()?,
+                None => Sources::default(),
+            };
+            let mut here = false;
+            let done = map_select(sub, &mut |e| {
+                window::replace(e, &mut |y| {
+                    // (With OVER it is the subquery's own.)
+                    if matches!(y, Expr::Func(n, _) if n == window::OVER) {
+                        return Some(y.clone());
+                    }
+                    if !is_agg(y) {
+                        return None;
+                    }
+                    let (mut cols, mut mine) = (0, true);
+                    walk(y, &mut |z| {
+                        if let Expr::Col(q, n) = z {
+                            if !n.starts_with('@') {
+                                cols += 1;
+                                mine &= locate(&inner, q.as_deref(), n).is_none() && locate(ours, q.as_deref(), n).is_some();
+                            }
+                        }
+                        mine &= !matches!(z, Expr::Subquery(_) | Expr::Exists(_));
+                    });
+                    (cols > 0 && mine).then(|| {
+                        here = true;
+                        Expr::Func(OUTER_AGG.into(), vec![y.clone()])
+                    })
+                })
+            });
+            any |= here;
+            here.then(|| Expr::Subquery(Box::new(done)))
+        })
+    };
+    let mut b = sel.clone();
+    for it in b.items.iter_mut() {
+        if let SelItem::Expr(e, _) = it {
+            *e = mark(e);
+        }
+    }
+    b.having = b.having.as_ref().map(&mut mark);
+    b.order_by = b.order_by.iter().map(|(e, d)| (mark(e), *d)).collect();
+    any.then_some(b)
 }
 
 /// What a sort compares for `x`: times as times, not as their texts, and
@@ -877,6 +1291,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         Expr::Func(n, a) if n == crate::eval::AS_COLUMN => a.first().and_then(of),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
+            (crate::zone::MOMENT, [x]) => of(x),
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
             (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
             ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
@@ -1416,8 +1831,8 @@ fn json_in(e: &Expr, sources: &Sources) -> Expr {
 }
 
 /// The ON conditions of a join, ready to be evaluated.
-fn typed_ons(sources: &mut Sources) -> Result<(), String> {
-    let dated = |e: &Expr| typed(e, sources, true);
+fn typed_ons(sources: &mut Sources, cat: &Catalog, s: &Session) -> Result<(), String> {
+    let dated = |e: &Expr| typed(&moments::condition(e, sources, cat, s), sources, true);
     let ons = sources.iter().map(|x| Ok((x.on.as_ref().map(dated).transpose()?, x.groups.iter().map(|g| g.on.as_ref().map(dated).transpose()).collect::<Result<Vec<_>, _>>()?, x.narrow.iter().map(dated).collect::<Result<Vec<_>, _>>()?))).collect::<Result<Vec<_>, String>>()?;
     for (x, (on, groups, narrow)) in sources.list.iter_mut().zip(ons) {
         (x.on, x.narrow) = (on, narrow);
@@ -1903,7 +2318,8 @@ fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
     if let Some(p) = prefix {
         f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
     }
-    if f.chars().any(|c| (c as u32) < 0x20) {
+    // (But for the mark of a time in the later of two equal hours.)
+    if f.chars().any(|c| (c as u32) < 0x20) && !(crate::zone::named() && crate::zone::is_later(v)) {
         return None;
     }
     let mut out = vec![1u8];
@@ -1980,7 +2396,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 }
                 // (In a key a TIMESTAMP finds its own moment.)
                 let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                // (One that is there twice, found by what is no TIMESTAMP,
+                // is both; a range goes to the later: P286.)
+                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(other);
                 let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
+                let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -1998,11 +2418,11 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     op.as_str()
                 };
                 let cond = match op {
-                    "=" => Cond::Eq(vec![v]),
+                    "=" => Cond::Eq(std::iter::once(v).chain(later).collect()),
                     // (A range under another collation is not one of the key's.)
                     _ if crate::eval::always_exact(other, ctx) => continue,
-                    "<" => Cond::Range { lo: None, hi: Some((v, false)) },
-                    "<=" => Cond::Range { lo: None, hi: Some((v, true)) },
+                    "<" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), false)) },
+                    "<=" => Cond::Range { lo: None, hi: Some((end.unwrap_or(v), true)) },
                     ">" => Cond::Range { lo: Some((v, false)), hi: None },
                     _ => Cond::Range { lo: Some((v, true)), hi: None },
                 };
@@ -2017,7 +2437,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                     continue;
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
-                let Some(vals) = vals else { continue };
+                let Some(mut vals) = vals else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() && list.iter().any(crate::zone::by_row) {
+                    vals.extend(vals.clone().iter().filter_map(crate::zone::later));
+                }
                 by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
             }
             Expr::Between { e, lo, hi, not: false } => {
@@ -2025,7 +2448,10 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if !(known(lo) && known(hi)) {
                     continue;
                 }
-                let (Some(l), Some(h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
+                    h = crate::zone::range_end(&h).unwrap_or(h);
+                }
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
             }
             _ => {}
@@ -2532,6 +2958,13 @@ impl<'a> Pick<'a> {
         Ok(row)
     }
 
+    /// The same into the row that another was read into.
+    fn decode_into(&self, b: &[u8], ncols: usize, row: &mut Vec<Value>) -> Result<(), String> {
+        crate::value::row_decode_into(b, ncols, self.need, row)?;
+        crate::zone::unmark(&self.seconds, row);
+        Ok(())
+    }
+
     fn passes(&self, b: &[u8]) -> Result<bool, String> {
         if let Some(n) = &self.most {
             if n.fetch_sub(1, Ordering::Relaxed) as isize <= 0 {
@@ -2567,7 +3000,12 @@ const PAGE: usize = 1000;
 fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<(), String> {
     let (mut lo, mut hi) = plan.ranges[0].clone();
     let mut size = want.clamp(1, PAGE as u64) as usize;
-    while lo < hi {
+    if lo >= hi {
+        return Ok(());
+    }
+    // (As long as there is more: the key of a time in the later of two equal
+    // hours may be below `lo` by its bytes, and rows were left out.)
+    loop {
         let (page, more) = rd.scan_page(&lo, &hi, size, back);
         if !visit_page(t, plan.index, &page, pick, rd, f)? || !more {
             return Ok(());
@@ -2581,7 +3019,6 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
         }
         size = (size * 4).min(PAGE);
     }
-    Ok(())
 }
 
 /// Give `f` the row of each entry (of the primary key or of an index).
@@ -2690,9 +3127,8 @@ struct Grouping<'a> {
     agg_scales: Vec<Option<u8>>,
     /// MySQL would group through a temporary table.
     temporary: bool,
-    /// With one table: the column a key or an aggregate's only argument is,
-    /// read without looking its name up on every row.
-    by_col: Vec<Option<usize>>,
+    /// With one table: the column an aggregate's only argument is, read
+    /// without looking its name up on every row.
     agg_col: Vec<Option<usize>>,
     /// The same with any number of tables: table and column.
     by_at: Vec<Option<(usize, usize)>>,
@@ -2727,7 +3163,7 @@ impl<'a> Grouping<'a> {
             _ => false,
         };
         let temporary = !by.is_empty() && !indexed;
-        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
+        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), agg_col: alone(&agg_at), by_at, agg_at }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
@@ -2846,130 +3282,303 @@ impl Groups {
     }
 }
 
-/// Loose index scan for GROUP BY g1,...,gn with MIN(v), MAX(v) or both.
-/// Key parts through v must be complete and ordered like SQL values. Seek
-/// past each group prefix instead of walking all of its readings.
-fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(Result<usize, Expr>, bool)], rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
-    let [src] = &sources[..] else { return None };
-    let t = &src.def;
-    let n = how.by.len();
-    if n == 0 || src.on.is_some() || !src.groups.is_empty() {
+/// Can the start of a key tell groups of this column apart? Of a text, equal
+/// keys are equal texts; two keys that are one group, with and without
+/// trailing spaces, meet in `Groups::feed`. Float keys normalise -0.0 to
+/// +0.0, and the first row's must be shown.
+fn heads_key(t: &TableDef, p: &Part) -> bool {
+    p.prefix.is_none() && (orders(&t.columns[p.col].kind) && !matches!(t.columns[p.col].kind, Kind::Float { .. }) || matches!(t.columns[p.col].kind, Kind::Text { .. }))
+}
+
+/// SELECT DISTINCT a, b FROM t as SELECT a, b FROM t GROUP BY a, b, where
+/// `group_extrema` may then go from one to the next.
+fn distinct_as_groups(sel: &Select, sources: &Sources) -> Option<Select> {
+    let ([src], true, true, true) = (&sources[..], sel.distinct, sel.group_by.is_empty(), sel.having.is_none()) else { return None };
+    if sel.order_by.iter().any(|(e, _)| has_agg(e) || has_outer_agg(e)) {
         return None;
     }
-    let value = how.agg_col.first().copied().flatten()?;
-    let (mut min, mut max) = (false, false);
-    for (agg, col) in how.aggs.iter().zip(&how.agg_col) {
-        if *col != Some(value) {
-            return None;
-        }
-        match agg {
-            Expr::Func(f, _) if f == "min" => min = true,
-            Expr::Func(f, _) if f == "max" => max = true,
-            _ => return None,
-        }
+    let at: Vec<usize> = sel.items.iter().map(|i| match i {
+        SelItem::Expr(Expr::Col(q, n), _) => locate(sources, q.as_deref(), n).map(|(_, c)| c),
+        _ => None,
+    }).collect::<Option<_>>()?;
+    let t = &src.def;
+    let mut one = at.clone();
+    one.sort_unstable();
+    one.dedup();
+    let starts = |parts: &[Part]| parts.len() > one.len() && one.iter().all(|c| parts[..one.len()].iter().any(|p| p.col == *c && heads_key(t, p)));
+    if !starts(&t.pk) && !t.indexes.iter().any(|ix| starts(&ix.parts) || !ix.unique && ix.parts.len() == one.len() && starts(&[&ix.parts[..], &t.pk[..1]].concat())) {
+        return None;
     }
-    // An arbitrary ungrouped column must come from the first table row,
-    // which need not be an endpoint. Accept only group keys and aggregate slots.
+    let group_by = one.iter().map(|&c| Expr::Col(Some(src.binding.clone()), t.columns[c].name.clone())).collect();
+    Some(Select { distinct: false, group_by, ..sel.clone() })
+}
+
+/// GROUP BY g1,...,gn with MIN(v), MAX(v), both or neither, or with
+/// aggregates of DISTINCT columns, over a key that starts with these columns:
+/// from one group to the next, not through all of their rows. Of a group the
+/// first and the last row that `filter` lets through are read, going inward
+/// from its ends; None if too many are refused, or groups are tiny. (Without
+/// ORDER BY the groups come in the key's order, as MySQL's.)
+#[allow(clippy::too_many_arguments)]
+fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[Expr], enough: Option<u64>, rd: &dyn Reader, ctx: &mut Ctx, charge: &Charge) -> Option<Groups> {
+    let [src] = &sources[..] else { return None };
+    let t = &src.def;
+    if src.on.is_some() || !src.groups.is_empty() || !filter.iter().all(join::pure) {
+        return None;
+    }
     let column = |e: &Expr| match e {
         Expr::Col(q, name) => locate(sources, q.as_deref(), name).map(|(_, c)| c),
         _ => None,
     };
-    let safe = |e: &Expr| matches!(e, Expr::Col(Some(q), _) if q == "\u{1}agg")
-        || column(e).is_some_and(|c| how.by_col.contains(&Some(c)));
-    let keys: Vec<_> = order.iter().map(|(o, _)| match o { Ok(i) => &lifted[*i], Err(e) => e }).collect();
-    if !lifted.iter().all(safe) || !keys.iter().all(|e| safe(e)) {
+    let mut heads: Vec<usize> = how.by.iter().map(column).collect::<Option<_>>()?;
+    heads.sort_unstable();
+    heads.dedup();
+    // A column that is neither grouped nor aggregated comes from the first
+    // row of the table, which need not be at an end.
+    let safe = |e: &Expr| {
+        let mut ok = true;
+        walk(e, &mut |x| ok &= match x {
+            Expr::Col(Some(q), _) if q == "\u{1}agg" => true,
+            Expr::Col(_, n) if n.starts_with('@') => false,
+            Expr::Col(..) => column(x).is_some_and(|c| heads.binary_search(&c).is_ok()),
+            Expr::Subquery(_) | Expr::Exists(_) => false,
+            _ => true,
+        });
+        ok
+    };
+    if !shown.iter().all(|e| safe(e)) {
         return None;
     }
-    // Secondary indexes can discover groups in a different order. Keep
-    // first-seen order, including ties and LIMIT, unless ORDER BY resolves it.
-    let sorted = how.by_col.iter().all(|c| keys.iter().any(|e| column(e) == *c));
-    // Float keys normalise -0.0 to +0.0. A tie must retain the first
-    // row's representation, which the endpoint alone cannot tell us.
+    let (mut min, mut max) = (false, false);
+    let mut value = None;
+    let mut each: Option<Vec<usize>> = None;
+    for (agg, col) in how.aggs.iter().zip(&how.agg_col) {
+        let Expr::Func(f, args) = agg else { return None };
+        if let Some(Expr::Keyword(k, _)) = args.first() {
+            if k != "DISTINCT" || !matches!(f.as_str(), "count" | "sum" | "avg") {
+                return None;
+            }
+            let mut cols: Vec<usize> = args[1..].iter().map(column).collect::<Option<_>>()?;
+            cols.sort_unstable();
+            if each.get_or_insert_with(|| cols.clone()) != &cols {
+                return None;
+            }
+            continue;
+        }
+        if col.is_none() || *value.get_or_insert(*col) != *col {
+            return None;
+        }
+        match f.as_str() {
+            "min" => min = true,
+            "max" => max = true,
+            _ => return None,
+        }
+    }
+    let value = value.flatten();
+    if let Some(cols) = each {
+        if value.is_some() {
+            return None;
+        }
+        heads.extend(cols);
+        heads.sort_unstable();
+        heads.dedup();
+    }
+    let n = heads.len();
+    if n == 0 {
+        return None;
+    }
     let exact = |p: &Part| {
         let kind = &t.columns[p.col].kind;
         p.prefix.is_none() && orders(kind) && !matches!(kind, Kind::Float { .. })
     };
-    let mut indexes = std::iter::once((0, &t.pk)).chain(t.indexes.iter().map(|ix| (ix.id, &ix.parts)));
-    let (id, parts) = indexes.find(|(id, parts)| {
-        (*id == 0 || sorted) && parts.len() > n && parts[n].col == value
-            && parts.iter().zip(&how.by_col).all(|(p, c)| Some(p.col) == *c)
-            && parts[..=n].iter().all(exact)
-    })?;
-    let desc = parts[n].desc;
-    let (front, last) = if desc { (max, min) } else { (min, max) };
+    let fits = |parts: &[Part]| {
+        parts.len() >= n + value.iter().len()
+            && heads.iter().all(|c| parts[..n].iter().any(|p| p.col == *c))
+            && parts[..n].iter().all(|p| heads_key(t, p))
+            && value.is_none_or(|v| parts[n].col == v && exact(&parts[n]))
+    };
+    let by_col = conditions(0, filter, sources, &vec![None], ctx);
+    let (which, mut ranges) = match plan_from(t, &by_col) {
+        Some(plan) => (Some(plan.index), plan.ranges),
+        None => (None, Vec::new()),
+    };
+    let mut keys = std::iter::once((None, &t.pk)).chain(t.indexes.iter().enumerate().map(|(i, ix)| (Some(i), &ix.parts)));
+    let (index, parts) = keys.find(|(i, parts)| which.is_none_or(|w| w == *i) && fits(parts))?;
+    let index = index.map(|i| &t.indexes[i]);
+    let id = index.map_or(0, |ix| ix.id);
     let mut lo = prefix(t.id, id);
     let base = lo.len();
-    let hi = prefix_end(&lo);
+    if which.is_none() {
+        let hi = prefix_end(&lo);
+        ranges.push((std::mem::take(&mut lo), hi));
+    }
+    ranges.sort();
     let mut groups = Groups::default();
-    let index = t.indexes.iter().find(|ix| ix.id == id);
-    let covering = index.is_some() && parts[..=n].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
+    let covering = index.is_some() && filter.is_empty() && parts[..n + value.iter().len()].iter().all(|p| matches!(t.columns[p.col].kind, Kind::Int { .. }));
     if explain::on() {
         explain::seeks(sources, id, n, index.is_some() && !covering);
         return Some(groups);
     }
-    let feed = |groups: &mut Groups, (key, bytes): (Vec<u8>, Vec<u8>), ctx: &mut Ctx| {
-        let vals = if covering {
+    // What is asked of the groups' columns alone holds for a whole group.
+    let (of_group, of_row): (Vec<&Expr>, Vec<&Expr>) = filter.iter().partition(|e| {
+        let mut own = true;
+        walk(e, &mut |x| if matches!(x, Expr::Col(..)) {
+            own &= column(x).is_some_and(|c| heads.binary_search(&c).is_ok() && exact(parts.iter().find(|p| p.col == c).unwrap()));
+        });
+        own
+    });
+    let ctx2 = std::cell::RefCell::new(ctx);
+    let passes = |row: &Row, conds: &[&Expr]| conds.iter().try_fold(true, |ok, c| Some(ok && truthy(&eval(c, &|q, n| lookup(sources, row, q, n), &mut ctx2.borrow_mut()).ok()?)));
+    let row_of = |key: &[u8], bytes: Vec<u8>| -> Option<Row> {
+        if covering {
             let mut at = base;
             let mut vals = vec![Value::Null; t.columns.len()];
-            for p in &parts[..=n] {
+            for p in &parts[..n + value.iter().len()] {
                 let unsigned = matches!(t.columns[p.col].kind, Kind::Int { unsigned: true, .. });
                 let (v, len) = key_integer(key.get(at..)?, p.desc, unsigned)?;
                 vals[p.col] = v;
                 at += len;
             }
-            vals
-        } else {
-            let b = match index {
-                Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, &key, &bytes)?))?,
-                None => bytes,
-            };
-            let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
-            crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
-            row
+            return Some(vec![Some(vals.into())]);
+        }
+        let b = match index {
+            Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, key, &bytes)?))?,
+            None => bytes,
         };
-        groups.feed(how, sources, &vec![Some(vals.into())], 0, ctx, charge).ok()
+        let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
+        crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
+        Some(vec![Some(row.into())])
     };
-    loop {
-        // Avoid a seek per row on high-cardinality keys. Occasionally
-        // sample a short page and abandon this plan if groups are tiny.
-        let sample = groups.list.len() % 64 == 32;
-        let limit = if sample { 16 } else { 1 };
-        let page = rd.scan(&lo, &hi, limit);
-        let Some((key, _)) = page.first() else { break };
-        let mut len = base;
-        for p in &parts[..n] {
-            len += key_part_len(key.get(len..)?, &t.columns[p.col].kind, p.desc)?;
+    // A range on `v` narrows inside each group: its bounds are the same in all.
+    let within = value.and_then(|v| Some((v, by_col.get(&v)?))).and_then(|(v, _)| {
+        let mut one = TableDef::clone(t);
+        one.pk = vec![Part { ..parts[n].clone() }];
+        one.indexes.clear();
+        let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
+        let plan = plan_from(&one, &only)?;
+        let cut = prefix(t.id, 0).len();
+        let lo = plan.ranges.iter().map(|r| &r.0).min()?.get(cut..)?.to_vec();
+        let hi = plan.ranges.iter().map(|r| &r.1).max()?.get(cut..)?.to_vec();
+        Some((lo, hi))
+    });
+    let (mut walked, mut refused) = (0, 0);
+    // The first row (from the back: the last) of a range that passes.
+    // `had`: the first of the group, which was read to find it.
+    let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
+        let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
+        let mut had = Some(had).filter(|h| !back && h.0 >= lo);
+        while lo < hi {
+            let rows = match had.take() {
+                Some(h) if h.0 < hi => vec![h.clone()],
+                Some(_) => break,
+                None if back => rd.scan_rev(&lo, &hi, page),
+                None => rd.scan(&lo, &hi, page),
+            };
+            let more = rows.len() == page;
+            for (k, v) in rows {
+                let row = row_of(&k, v)?;
+                // (Where an hour is there twice the first and the last
+                // moment need not have the smallest and the largest time.)
+                if value.is_some_and(|v| t.columns[v].stamp && crate::zone::twice(cell(&row, (0, v)))) {
+                    return None;
+                }
+                if passes(&row, &of_row)? {
+                    return Some(Some(row));
+                }
+                *refused += 1;
+                if *refused > 64 + 16 * kept {
+                    return None;
+                }
+                if back {
+                    hi = k;
+                } else {
+                    lo = k;
+                    lo.push(0);
+                }
+            }
+            if !more {
+                break;
+            }
+            page = 8;
         }
-        let group = key.get(..len)?.to_vec();
-        if sample && page.len() == limit && !page.last()?.0.starts_with(&group) {
-            return None;
-        }
-        let end = prefix_end(&group);
-        // key_encode puts a 0/1 tag before each part and complements
-        // the complete part for descending keys.
-        let mask = if desc { 0xff } else { 0 };
-        let null = *key.get(len)? == mask;
-        let first = page.into_iter().next()?;
-        // Always advance forward: the default Reader::scan_rev walks
-        // the range, so confine reverse seeks to a single group.
-        let mut nonnull = group;
-        nonnull.push(1 ^ mask);
-        let stop = prefix_end(&nonnull);
-        if last {
-            if let Some(row) = rd.scan_rev(&nonnull, &stop, 1).pop() {
-                feed(&mut groups, row, ctx)?;
-            } else {
-                // All NULL: this group must still appear exactly once.
-                feed(&mut groups, first, ctx)?;
-                lo = end;
+        Some(None)
+    };
+    for (mut lo, hi) in ranges {
+        while lo < hi {
+            // Avoid a seek per row on high-cardinality keys. Occasionally
+            // sample a short page and abandon this plan if groups are tiny.
+            let sample = walked % 64 == 32;
+            let limit = if sample { 16 } else { 1 };
+            walked += 1;
+            if enough.is_some_and(|w| groups.list.len() as u64 > w) {
+                return Some(groups);
+            }
+            let mut page = rd.scan(&lo, &hi, limit);
+            let Some((key, _)) = page.first() else { break };
+            let mut len = base;
+            for p in &parts[..n] {
+                len += key_part_len(key.get(len..)?, &t.columns[p.col].kind, p.desc)?;
+            }
+            let group = key.get(..len)?.to_vec();
+            if sample && page.len() == limit && !page.last()?.0.starts_with(&group) {
+                return None;
+            }
+            let end = prefix_end(&group);
+            // (What is left of the range in this group. Their bytes alone do
+            // not tell where a time of the later of two equal hours is.)
+            let to = if hi.starts_with(&group) { hi.clone() } else { end.clone() };
+            let from = Some(std::mem::replace(&mut lo, end)).filter(|l| l.starts_with(&group)).unwrap_or_else(|| group.clone());
+            let kept = groups.list.len();
+            let had = page.swap_remove(0);
+            if !of_group.is_empty() && !passes(&row_of(&had.0, had.1.clone())?, &of_group)? {
+                refused += 1;
+                if refused > 256 + 16 * kept {
+                    return None;
+                }
                 continue;
             }
+            let mut feed = |row: Row| groups.feed(how, sources, &row, 0, &mut ctx2.borrow_mut(), charge).ok();
+            if value.is_none() {
+                if let Some(row) = find(&from, &to, false, &had, &mut refused, kept)? {
+                    feed(row)?;
+                }
+                continue;
+            }
+            // key_encode puts a 0/1 tag before each part and complements
+            // the complete part for descending keys.
+            let desc = parts[n].desc;
+            let (front, last) = if desc { (max, min) } else { (min, max) };
+            let mask = if desc { 0xff } else { 0 };
+            let join = |tail: &[u8]| [&group[..], tail].concat();
+            let nonnull = join(&[1 ^ mask]);
+            let (mut a, mut b) = (nonnull.clone(), prefix_end(&nonnull));
+            if let Some((l, h)) = &within {
+                (a, b) = (a.max(join(l)), b.min(join(h)));
+            }
+            let (a, b) = (a.max(from.clone()), b.min(to.clone()));
+            // (Of texts that are equal the first is shown.)
+            let texts = parts[..n].iter().any(|p| !exact(p));
+            let mut found = false;
+            if front || texts {
+                if let Some(row) = find(&a, &b, false, &had, &mut refused, kept)? {
+                    found = true;
+                    feed(row)?;
+                }
+            }
+            if last && (found || !(front || texts)) {
+                if let Some(row) = find(&a, &b, true, &had, &mut refused, kept)? {
+                    found = true;
+                    feed(row)?;
+                }
+            }
+            if !found {
+                // All NULL: this group must still appear exactly once.
+                let null = join(&[mask]);
+                if let Some(row) = find(&null.clone().max(from), &prefix_end(&null).min(to), false, &had, &mut refused, kept)? {
+                    feed(row)?;
+                }
+            }
         }
-        if front {
-            let row = if null { rd.scan(&nonnull, &stop, 1).pop().unwrap_or(first) } else { first };
-            feed(&mut groups, row, ctx)?;
-        }
-        lo = end;
     }
     Some(groups)
 }
@@ -3012,8 +3621,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
             if !pick.passes(v)? {
                 return Ok(());
             }
-            crate::value::row_decode_into(v, src.def.columns.len(), pick.need, row[0].as_mut().unwrap().own())?;
-            crate::zone::unmark(&pick.seconds, row[0].as_mut().unwrap().own());
+            pick.decode_into(v, src.def.columns.len(), row[0].as_mut().unwrap().own())?;
             for c in &filter[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), &mut ctx)?) {
                     return Ok(());
@@ -3210,6 +3818,10 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // them while it runs.
         let mut deeper: Vec<(Option<String>, String)> = Vec::new();
         nested_cols(&bound, &mut deeper);
+        if crate::zone::named() {
+            // (And which of two equal hours a TIMESTAMP is of.)
+            deeper.extend(deeper.clone().into_iter().map(|(q, n)| (q, crate::zone::second_of(&n))));
+        }
         let passed: HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)> = deeper
             .into_iter()
             .filter_map(|(q, n)| {
@@ -3430,7 +4042,11 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(crate::zone::moment_lit(q, n, outer).unwrap_or(lit)), ty: format!("datetime({})", fsp) },
+                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
+                    let e = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
+                    // (zone::by_row knows it by this.)
+                    if crate::zone::named() { Expr::Func(crate::eval::AS_COLUMN.into(), vec![e]) } else { e }
+                }),
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -3605,7 +4221,7 @@ fn computed_column(e: &Expr, sources: &Sources, ctx: &Ctx, title: String) -> Col
 /// The column of a scalar subquery's one item, worked out without running
 /// it (a value of the outer query it names is of no known type: as any
 /// other computed one). None: a UNION, a star, or tables not found.
-fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Column> {
+fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx, outer: &Sources) -> Option<Column> {
     let [SelItem::Expr(item, _)] = sub.items.as_slice() else { return None };
     if !sub.union.is_empty() {
         return None;
@@ -3625,7 +4241,7 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Col
                     _ => expr_text(e),
                 });
                 let one = Select { items: vec![SelItem::Expr(e.clone(), None)], union: Vec::new(), ..(*inner).clone() };
-                let col = sub_column(&one, &c, s, ctx)?;
+                let col = sub_column(&one, &c, s, ctx, outer)?;
                 columns.push(ColDef { stamp: false, name, kind: col.shown_kind(), nullable: true, default: None, generated: None, on_update_now: false, auto_increment: false });
             }
             let name = format!("{}.{}", DERIVED_DB, t.name);
@@ -3649,7 +4265,9 @@ fn sub_column(sub: &Select, cat: &Catalog, s: &Session, ctx: &Ctx) -> Option<Col
             let c = &sources[si].def.columns[ci];
             Column { kind: Some(c.kind.clone()), ..Column::computed(String::new()) }
         }
-        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx)?,
+        Expr::Subquery(inner) => sub_column(inner, cat, s, ctx, outer)?,
+        // (An aggregate of the outer query: of its columns.)
+        Expr::Func(f, a) if f == OUTER_AGG && a.len() == 1 => computed_column(&a[0], outer, ctx, String::new()),
         _ => computed_column(&item, &sources, ctx, String::new()),
     })
 }
@@ -4776,6 +5394,7 @@ fn tables_of_select<'a>(sel: &'a Select, out: &mut Vec<&'a TableRef>) {
 }
 
 fn select_top(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    full_group_by(sel, cat, s)?;
     // Session settings read the connection's values (review of dee7926:
     // @@autocommit was always 1).
     let owned;
@@ -4841,6 +5460,26 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         }
         None => Sources::default(),
     };
+    // An aggregate in a subquery of the select list, HAVING or ORDER BY
+    // that names only this query's columns is this query's (MySQL: SELECT
+    // (SELECT SUM(c.g) FROM d LIMIT 1) FROM c is one row, the sum of c.g).
+    let marked;
+    let sel = match outer_aggs(sel, &sources, cat, s) {
+        Some(m) => {
+            marked = m;
+            &marked
+        }
+        None => sel,
+    };
+    // DISTINCT over the columns a key starts with: groups of them.
+    let columns;
+    let sel = match distinct_as_groups(sel, &sources) {
+        Some(d) => {
+            columns = d;
+            &columns
+        }
+        None => sel,
+    };
     // Output columns.
     let mut cols: Vec<Column> = Vec::new();
     let mut exprs: Vec<Expr> = Vec::new();
@@ -4890,7 +5529,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                             // A scalar subquery is of its column's type (MIN(id)
                             // an INT, NOW() a DATETIME), as MySQL: it was sent
                             // as a text or a BIGINT.
-                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
+                            Expr::Subquery(sub) => sub_column(sub, cat, s, ctx, &sources).map(|c| Column { name: title.clone(), nullable: true, ..c }).unwrap_or_else(|| computed_column(e, &sources, ctx, title)),
                             _ => computed_column(e, &sources, ctx, title),
                         }
                     }
@@ -4905,7 +5544,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     }
     // HAVING may name select aliases; without groups it filters rows, and
     // names nothing but what is selected.
-    let grouped = !sel.group_by.is_empty() || exprs.iter().any(has_agg) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
+    let grouped = !sel.group_by.is_empty() || exprs.iter().any(|e| has_agg(e) || has_outer_agg(e)) || sel.having.as_ref().is_some_and(has_outer_agg) || sel.order_by.iter().any(|(e, _)| has_outer_agg(e)) || sel.having.as_ref().is_some_and(has_agg) || sel.order_by.iter().any(|(e, _)| has_agg(e));
     let (mut unknown, mut twice) = (None, None);
     let having = sel.having.as_ref().map(|h| {
         map_cols(h, &mut |q, n| {
@@ -4934,17 +5573,17 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
     // What is compared with a date is compared as one.
-    let dated = |e: &Expr| typed(e, &sources, false);
-    let test = |e: &Expr| typed(e, &sources, true);
+    let dated = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, false);
+    let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     let sel = &Select {
-        filter: sel.filter.as_ref().map(test).transpose()?,
+        filter: sel.filter.as_ref().map(|e| typed(&moments::condition(e, &sources, cat, s), &sources, true)).transpose()?,
         having: sel.having.as_ref().map(test).transpose()?,
         group_by: sel.group_by.iter().map(dated).collect::<Result<_, _>>()?,
         order_by: sel.order_by.iter().map(|(e, d)| Ok((dated(e)?, *d))).collect::<Result<_, String>>()?,
         ..sel.clone()
     };
-    typed_ons(&mut sources)?;
+    typed_ons(&mut sources, cat, s)?;
     // Every name is checked before anything is read (an empty table or
     // LIMIT 0 hides none), and what the statement reads is noted.
     let mut need: Vec<Vec<bool>> = sources.iter().map(|x| vec![false; x.def.columns.len()]).collect();
@@ -5222,8 +5861,16 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
             // (SKIP LOCKED reads the rows themselves.)
-            let endpoints = if filter.is_empty() && having.is_none() && !subquery && !sel.lock.is_some_and(|l| l.skip) {
-                group_extrema(&how, &sources, &lifted, &order, rd, ctx, &part_charge)
+            let endpoints = if !subquery && !sel.lock.is_some_and(|l| l.skip) {
+                let shown: Vec<&Expr> = lifted.iter().chain(&having).chain(order.iter().filter_map(|(o, _)| o.as_ref().err())).collect();
+                // (The last group may not be whole: one more than asked for.)
+                let whole = having.is_none() && !rollup && sel.order_by.is_empty() && !aggs.iter().any(|a| matches!(a, Expr::Func(_, x) if matches!(x.first(), Some(Expr::Keyword(..)))));
+                let before = ctx.more.warned_yet();
+                let found = group_extrema(&how, &sources, &shown, &filter, want.filter(|_| whole), rd, ctx, &part_charge);
+                if found.is_none() {
+                    ctx.more.go_back(before);
+                }
+                found
             } else {
                 None
             };
@@ -6011,7 +6658,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     if let Some(f) = filter {
         let f = with_session(f, s);
         check_names(&f, &sources, "where clause")?;
-        conjuncts(&typed(&f, &sources, true)?, &mut conds);
+        conjuncts(&typed(&moments::condition(&f, &sources, cat, s), &sources, true)?, &mut conds);
     }
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
@@ -6310,13 +6957,13 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
 fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Catalog, ctx: &mut Ctx, s: &Session) -> Result<(Sources, Vec<Expr>), String> {
     let mut sources = resolve_sources(table, joins, cat, s)?;
     ctx.modes = modes_for(&sources);
-    typed_ons(&mut sources)?;
+    typed_ons(&mut sources, cat, s)?;
     for x in sources.iter().flat_map(|x| x.on.iter().chain(x.groups.iter().filter_map(|g| g.on.as_ref()))) {
         check_names(x, &sources, "on clause")?;
     }
     let mut conds = Vec::new();
     if let Some(f) = filter {
-        let f = typed(&with_session(f, s), &sources, true)?;
+        let f = typed(&moments::condition(&with_session(f, s), &sources, cat, s), &sources, true)?;
         check_names(&f, &sources, "where clause")?;
         conjuncts(&f, &mut conds);
     }
@@ -6894,7 +7541,9 @@ mod tests {
     }
 
     fn sess() -> Session {
-        Session { database: "app".into(), ..std::default::Default::default() }
+        // (Without ONLY_FULL_GROUP_BY: the tests read columns that are not
+        // grouped, as MySQL does in that mode.)
+        Session { database: "app".into(), modes: crate::session::LOOSE_GROUP_BY, ..std::default::Default::default() }
     }
 
     fn run(db: &Mem, sql: &str) -> Result<Outcome, String> {
@@ -6954,8 +7603,8 @@ mod tests {
     }
 
     /// Reads long ranges on three threads, a few rows at a time.
-    struct Split<'a>(&'a Mem, std::cell::Cell<bool>);
-    impl Reader for Split<'_> {
+    pub(super) struct Split<'a, R: Reader>(pub &'a R, pub std::cell::Cell<bool>);
+    impl<R: Reader> Reader for Split<'_, R> {
         fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
             self.0.get(k)
         }
@@ -7638,7 +8287,7 @@ mod tests {
                 for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)", "MAX(v), MAX(v), MIN(v)"] {
                     for tail in ["ORDER BY k", "ORDER BY 1 DESC LIMIT 2 OFFSET 1", "ORDER BY MAX(v), g"] {
                         let sql = format!("SELECT g AS k, {} FROM x GROUP BY g {}", cols, tail);
-                        assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")), "{}: {}", index, sql);
+                        assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")), "{}: {}", index, sql);
                     }
                 }
             }
@@ -7653,21 +8302,69 @@ mod tests {
         run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
         for cols in ["MIN(v)", "MAX(v)", "MIN(v), MAX(v)"] {
             let sql = format!("SELECT g, {} FROM x GROUP BY g ORDER BY g", cols);
-            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+            assert_eq!(q(&db, &sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
             assert!(reads(&db, &sql) <= 20, "ten groups need at most two index entries each");
         }
         for sql in [
-            "SELECT g, MAX(v) FROM x GROUP BY g LIMIT 1",
             "SELECT g, id, MAX(v) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v) FROM x GROUP BY g ORDER BY id, g",
             "SELECT g, MAX(v) FROM x GROUP BY g HAVING id < 5 ORDER BY g",
             "SELECT g, MAX(v), COUNT(*) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v), MIN(id) FROM x GROUP BY g ORDER BY g",
             "SELECT g, MAX(v+1) FROM x GROUP BY g ORDER BY g",
-            "SELECT g, MAX(v) FROM x WHERE v < 20 GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) FROM x WHERE id < 2000 AND id % 97 = 5 GROUP BY g ORDER BY g",
         ] {
             assert!(reads(&db, sql) >= 1000, "must scan: {}", sql);
         }
+    }
+
+    #[test]
+    fn groups_are_walked_with_conditions_texts_and_distinct() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, s VARCHAR(20), v INT, w INT, KEY gv(g,v), KEY sv(s,v DESC), KEY gs(g,s,v))").unwrap();
+        let rows = (0..3000).map(|i| format!("({},{},'{}',{},{})", i, i % 7, ["dev", "DEV", "dev ", "b", "a c", "a"][i % 6], if i % 11 == 0 { "NULL".to_string() } else { (i * 37 % 1000).to_string() }, i % 5)).collect::<Vec<_>>();
+        run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
+        let sorted = |sql: &str| {
+            let mut r = q(&db, sql);
+            r.sort();
+            r
+        };
+        for (sql, most) in [
+            ("SELECT g, MAX(v) FROM x GROUP BY g", 40),
+            ("SELECT MAX(v) m FROM x GROUP BY g HAVING m > 5 ORDER BY m DESC", 40),
+            ("SELECT g + 1, MIN(v), MAX(v) FROM x WHERE v < 500 GROUP BY g", 80),
+            ("SELECT g, MAX(v) FROM x WHERE v BETWEEN 100 AND 300 AND g IN (1, 3, 99) GROUP BY g", 40),
+            ("SELECT g, MAX(v) FROM x WHERE g > 3 AND w <> 2 GROUP BY g", 200),
+            ("SELECT g, MIN(v) FROM x WHERE v IS NULL GROUP BY g", 9999),
+            ("SELECT g, MAX(v) FROM x WHERE v <=> 37 OR v IS NULL GROUP BY g", 9999),
+            ("SELECT HEX(s), COUNT(DISTINCT s) FROM x GROUP BY s", 60),
+            ("SELECT DISTINCT s FROM x", 60),
+            ("SELECT DISTINCT g FROM x ORDER BY g DESC", 40),
+            ("SELECT DISTINCT s, g FROM x", 300),
+            ("SELECT DISTINCT g a, s g FROM x", 300),
+            ("SELECT COUNT(DISTINCT g), SUM(DISTINCT g) FROM x", 40),
+            ("SELECT g, COUNT(DISTINCT s) FROM x GROUP BY g", 300),
+            ("SELECT s, MAX(v), MIN(v) FROM x GROUP BY s", 80),
+            ("SELECT DISTINCT v FROM x", 9999),
+        ] {
+            let slow = match sql.find(" WHERE ") {
+                Some(at) => format!("{} WHERE RAND() < 2 AND ({}", &sql[..at], &sql[at + 7..]).replacen(" GROUP", ") GROUP", 1),
+                None => sql.replacen(" FROM x", " FROM x WHERE RAND() < 2", 1),
+            };
+            // (Which of equal texts is shown is not said.)
+            let fold = |r: Vec<Vec<String>>| r.into_iter().map(|r| r.into_iter().map(|c| c.to_lowercase()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>();
+            let sql_ = sql.replace("HEX(s)", "s");
+            assert_eq!(fold(sorted(&sql_)), fold(sorted(&slow.replace("HEX(s)", "s"))), "{}", sql);
+            assert_eq!(sorted(&sql_).len(), sorted(&slow).len(), "{}", sql);
+            let n = reads(&db, sql);
+            assert!(n <= most, "{} read {}", sql, n);
+        }
+        assert_eq!(q(&db, "SELECT g, MAX(v) FROM x GROUP BY g LIMIT 2 OFFSET 1").len(), 2);
+        assert!(reads(&db, "SELECT DISTINCT g FROM x LIMIT 1") < 10);
+        // The whole last row of each: the few groups lead to them.
+        let last = "SELECT x.id FROM x JOIN (SELECT g, MAX(v) m FROM x GROUP BY g HAVING g < 4) y ON y.g = x.g AND y.m = x.v ORDER BY 1";
+        assert_eq!(q(&db, last), q(&db, &last.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
+        assert!(reads(&db, last) < 150, "{}", reads(&db, last));
     }
 
     #[test]
@@ -7676,7 +8373,7 @@ mod tests {
         run(&db, "CREATE TABLE x (id INT PRIMARY KEY, g INT, v DECIMAL(20,2), UNIQUE KEY ix(g,v DESC))").unwrap();
         run(&db, "INSERT INTO x VALUES (1,1,9007199254740992.00),(2,1,NULL),(3,1,9007199254740992.01),(4,2,NULL),(5,NULL,-1.25)").unwrap();
         let sql = "SELECT g, MIN(v), MAX(v) FROM x GROUP BY g ORDER BY g";
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
     }
 
     #[test]
@@ -7685,10 +8382,10 @@ mod tests {
         run(&db, "CREATE TABLE x (g INT, h INT, v DATETIME, PRIMARY KEY (g DESC, h, v))").unwrap();
         run(&db, "INSERT INTO x VALUES (1,1,'2025-06-02'),(1,1,'2024-01-02'),(1,2,'2023-03-01'),(2,1,'2022-01-01')").unwrap();
         let sql = "SELECT g,h,MIN(v),MAX(v) FROM x GROUP BY g,h";
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
         let rows = (10..110).map(|i| format!("({},1,'2023-03-01')", i)).collect::<Vec<_>>();
         run(&db, &format!("INSERT INTO x VALUES {}", rows.join(","))).unwrap();
-        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE 1=1 GROUP")));
+        assert_eq!(q(&db, sql), q(&db, &sql.replace(" GROUP", " WHERE RAND() < 2 GROUP")));
         assert!(reads(&db, sql) < 210, "sparse groups should revert to a scan");
     }
 
