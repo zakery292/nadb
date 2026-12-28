@@ -296,8 +296,9 @@ enum Way {
     At(u32),
     Never,
     /// All rows, their keys last; how many columns are the subquery's; and
-    /// the columns outside.
-    Held(Answer, usize, Vec<(Option<String>, String, Kind)>),
+    /// the columns outside. The last: what it gives where no row is found
+    /// (aggregates give a row then too).
+    Held(Answer, usize, Vec<(Option<String>, String, Kind)>, Option<Vec<Value>>),
 }
 
 impl Linked {
@@ -323,12 +324,15 @@ impl Linked {
                 self.way = Way::At(self.calls * 2);
             }
         }
-        let Way::Held(all, cols, outer) = &self.way else { return None };
+        let Way::Held(all, cols, outer, none) = &self.way else { return None };
         let x = outer.iter().map(|(q, n, k)| near(q.as_deref(), n).filter(|_| mode_of(q.as_deref(), n).1.as_ref() == Some(k))).collect::<Option<Vec<_>>>()?;
         let sets = all.sets.borrow();
         let mut at = sets[0].2.as_ref()?.equal(&all.rows, &x)?;
         if exists {
             at.truncate(1);
+        }
+        if let (true, Some(none)) = (at.is_empty(), none) {
+            return Some(Answer::new(*cols, vec![none.clone()]));
         }
         Some(Answer::new(*cols, at.into_iter().map(|r| all.rows[r][..*cols].to_vec()).collect()))
     }
@@ -349,15 +353,36 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         walk(e, &mut |x| if let Expr::Col(q, n) = x { ok &= !n.starts_with('@') && locate(&inner, q.as_deref(), n).is_some() });
         ok
     };
+    // Aggregates: worked out for every key at once, by GROUP BY. (What
+    // depends on the order of the rows is left to each row's own read.)
+    let sums = of.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if has_agg(e)));
+    let grouped = |e: &Expr| {
+        let mut aggs = Vec::new();
+        let around = lift_aggs(e, &mut aggs);
+        let mut ok = join::pure(&around) && !may_fail(e, ctx);
+        walk(&around, &mut |x| ok &= !matches!(x, Expr::Col(q, _) if q.as_deref() != Some("\u{1}agg")));
+        walk(e, &mut |x| {
+            ok &= match x {
+                Expr::Func(f, _) => f != "group_concat" && !f.starts_with("json"),
+                Expr::Col(q, n) => !n.starts_with('@') && locate(&inner, q.as_deref(), n).is_some(),
+                Expr::Subquery(_) | Expr::Exists(_) => false,
+                _ => true,
+            }
+        });
+        ok
+    };
+    if sums && (exists || !of.items.iter().all(|i| matches!(i, SelItem::Expr(e, _) if grouped(e)))) {
+        return None; // (EXISTS of them is true without any row.)
+    }
     let mut items = if exists { Vec::new() } else { of.items.clone() };
-    if !items.iter().all(|i| match i {
+    if !sums && !items.iter().all(|i| match i {
         SelItem::Expr(e, _) => own(e),
         SelItem::Wild(_) => true,
         SelItem::Joined(_) => false,
     }) {
         return None;
     }
-    let (mut all, mut rest, mut outer, mut modes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut all, mut rest, mut outer, mut modes, mut group_by) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     conjuncts(of.filter.as_ref()?, &mut all);
     for c in all {
         if own(&c) {
@@ -388,6 +413,9 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
             (Kind::Text { mode: x, members: None, .. }, Kind::Text { mode: y, members: None, .. }) if x == y => Some(*x),
             _ => return None,
         });
+        if sums {
+            group_by.push((**mine.0).clone());
+        }
         items.push(SelItem::Expr((**mine.0).clone(), Some(format!("\0{}", outer.len()))));
         outer.push((q.clone(), name.clone(), theirs));
     }
@@ -399,7 +427,13 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
     if select(&probe, cat, rd, ctx, s).ok()?.rows.len() as u64 > most {
         return Some(Way::At(0));
     }
-    let rs = select(&Select { items, from: of.from.clone(), filter, ..Select::nothing() }, cat, rd, ctx, s).ok()?;
+    let none = if sums {
+        let no = Expr::Lit(Lit::Num("0".into()));
+        Some(select(&Select { items: of.items.clone(), from: of.from.clone(), filter: Some(no), ..Select::nothing() }, cat, rd, ctx, s).ok()?.rows.pop()?)
+    } else {
+        None
+    };
+    let rs = select(&Select { items, from: of.from.clone(), filter, group_by, ..Select::nothing() }, cat, rd, ctx, s).ok()?;
     let cols = if exists { 0 } else { rs.columns.len() - outer.len() };
     let all = answer_of(rs, true);
     let what: Vec<Expr> = (0..outer.len()).map(|i| Expr::Lit(Lit::Num(i.to_string()))).collect();
@@ -409,7 +443,7 @@ fn hold(of: &Select, near: &dyn Fn(Option<&str>, &str) -> Option<Value>, mode_of
         Ok(From::Column(at - 1))
     })
     .ok()??;
-    Some(Way::Held(all, cols, outer))
+    Some(Way::Held(all, cols, outer, none))
 }
 
 /// What a SELECT gave, as the answer of a subquery.

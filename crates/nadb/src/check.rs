@@ -606,10 +606,10 @@ fn differs(s: &Shape, toks: &[Token], dump: bool) -> Option<(&'static str, &'sta
                 }
                 let n = name.trim_start_matches("@@").trim_start_matches("session.").trim_start_matches("global.").trim_start_matches("local.");
                 // What is done, or changes no answer.
-                const DONE: [&str; 38] = [
+                const DONE: [&str; 40] = [
                     "autocommit", "foreign_key_checks", "sql_mode", "time_zone", "block_encryption_mode", "transaction_read_only", "tx_read_only", "transaction_isolation", "tx_isolation", "timestamp", "insert_id", "last_insert_id", "sql_select_limit",
                     "auto_increment_increment", "auto_increment_offset", "sql_auto_is_null", "transaction", "names", "character", "charset", "password", "character_set_client", "character_set_results", "character_set_connection", "collation_connection",
-                    "sql_notes", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
+                    "sql_notes", "max_error_count", "group_concat_max_len", "sql_log_bin", "unique_checks", "wait_timeout", "interactive_timeout", "net_write_timeout", "net_read_timeout", "sql_quote_show_create", "gtid_purged", "innodb_stats_auto_recalc", "optimizer_switch", "default_storage_engine", "sort_buffer_size",
                 ];
                 if !name.is_empty() && !name.starts_with('@') | name.starts_with("@@") && !DONE.contains(&n) {
                     return Some(("This setting is accepted and has no effect.", ""));
@@ -1233,8 +1233,8 @@ mod tests {
         assert_eq!(w, "CREATE TABLE `t` ( `id` int, n text, `at` LONGBLOB NOT NULL, PRIMARY KEY ( `id` ) ) ENGINE = InnoDB");
         assert_eq!(without_refused(b"CREATE TABLE t (id INT)"), None);
         let d = |sql: &str| differs(&s(sql), &words(sql.as_bytes()), false).is_some();
-        assert!(d("SET SESSION group_concat_max_len = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
+        assert!(d("SET SESSION tmp_table_size = 9") && d("SET a_b=1") && d("LOCK TABLES t WRITE") && d("CREATE TABLE t (id INT) ENGINE=MEMORY"));
         assert!(!d("CREATE TABLE t (id INT, engine INT) ENGINE=InnoDB") && !d("ALTER TABLE t ADD engine INT") && !d("CREATE TABLE engine (id INT)") && d("CREATE TABLE t (engine INT) ENGINE MEMORY"));
-        assert!(!d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
+        assert!(!d("SET SESSION group_concat_max_len = 9") && !d("SET NAMES utf8mb4") && !d("SET @x = 1, time_zone = '+00:00'") && !d("SET @@session.sql_mode = ''") && !d("CREATE TABLE t (id INT) ENGINE=InnoDB") && !d("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"));
     }
 }

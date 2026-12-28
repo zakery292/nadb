@@ -25,6 +25,8 @@ pub struct Extra {
     pub pause: Option<PauseFn>,
     /// Set by another thread: nobody waits for the answer any more.
     pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// group_concat_max_len; 0: its default.
+    pub concat_max: u64,
     kept: Arc<Mutex<Kept>>,
 }
 
@@ -34,6 +36,7 @@ struct Kept {
     seeded: HashMap<u64, Seeded>,
     /// What LAST_INSERT_ID(n) said last.
     last_id: Option<u64>,
+    warned: crate::warn::Warned,
 }
 
 impl std::fmt::Debug for Extra {
@@ -54,9 +57,24 @@ impl Extra {
         }
         Ok(())
     }
+    /// The session's settings.
+    pub fn session(&mut self, s: &crate::exec::Session) {
+        self.cipher = crate::session::cipher(s.modes);
+        self.concat_max = s.concat_max;
+    }
+    pub fn warn(&self, code: u16, text: impl Into<String>) {
+        self.kept().warned.add(crate::warn::Level::Warning, code, text);
+    }
+    pub fn note(&self, code: u16, text: impl Into<String>) {
+        self.kept().warned.add(crate::warn::Level::Note, code, text);
+    }
+    /// What the statement warned of so far (once).
+    pub fn warned(&self) -> crate::warn::Warned {
+        std::mem::take(&mut self.kept().warned)
+    }
     /// For a statement that begins: nothing remembered yet.
-    pub fn begin(&mut self, modes: u8) {
-        self.cipher = crate::session::cipher(modes);
+    pub fn begin(&mut self, s: &crate::exec::Session) {
+        self.session(s);
         self.kept = Arc::default();
     }
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
@@ -455,9 +473,14 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
         })),
         "sleep" => {
             let Some(pause) = &ctx.more.pause else { return Some(Err(NOT_HERE.replace("{}", "SLEEP()"))) };
+            if let Err(e) = ctx.more.go_on() {
+                return Some(Err(e));
+            }
             match arg(0).is_null().then_some(-1.0).or(as_float(arg(0))) {
                 Some(s) if s >= 0.0 => match pause(Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX)) {
                     Ok(()) => Value::Int(0),
+                    // (KILL QUERY: this one says 1, the next one ends it all.)
+                    Err(_) if ctx.more.go_on().is_err() => Value::Int(1),
                     Err(e) => return Some(Err(e)),
                 },
                 _ => return Some(Err("Incorrect arguments to sleep.".into())),

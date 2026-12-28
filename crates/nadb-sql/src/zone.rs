@@ -210,6 +210,10 @@ struct Local<'a> {
 }
 
 impl Reader for Local<'_> {
+    fn recorded(&self) -> bool {
+        self.rd.recorded()
+    }
+
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         let mut v = self.rd.get(&self.of.bound(key))?;
         if let Some(t) = self.of.table(key) {
@@ -397,6 +401,10 @@ struct Over<'a> {
 }
 
 impl Reader for Over<'_> {
+    fn recorded(&self) -> bool {
+        self.rd.recorded()
+    }
+
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         crate::exec::Layered { base: self.rd, batch: self.batch }.get(key)
     }

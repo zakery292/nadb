@@ -247,6 +247,7 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
         row
     }));
     let second_step = Select {
+        lock_of: Vec::new(),
         distinct: sel.distinct,
         items: out_items.iter().zip(&items).map(|(e, (_, t))| SelItem::Expr(e.clone(), Some(t.clone()))).collect(),
         from: Some(TableRef { db: Some(DERIVED_DB.into()), name: TABLE.into(), alias: Some(TABLE.into()), sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }),
@@ -791,7 +792,7 @@ impl Sliding {
         };
         match all {
             Part::Agg(a) => {
-                let v = a.finish()?;
+                let v = a.finish(&mut 0, ctx)?;
                 charge.add(crate::query::value_bytes(&v) - std::mem::size_of::<Value>())?;
                 Ok(v)
             }

@@ -994,20 +994,21 @@ impl<'a> Parser<'a> {
             }
             // (OF: the others are locked too.)
             if self.eat_kw("OF") {
-                self.ident()?;
+                sel.lock_of.push(self.ident()?);
                 while self.eat_sym(",") {
-                    self.ident()?;
+                    sel.lock_of.push(self.ident()?);
                 }
             }
-            if self.eat_kw("SKIP") {
-                return self.err("SKIP LOCKED is not supported yet");
+            let skip = self.eat_kw("SKIP");
+            if skip {
+                self.expect_kw("LOCKED")?;
             }
-            sel.lock = Some(RowLock { share, nowait: self.eat_kw("NOWAIT") });
+            sel.lock = Some(RowLock { share, skip, nowait: !skip && self.eat_kw("NOWAIT") });
         } else if self.eat_kw("LOCK") {
             self.expect_kw("IN")?;
             self.expect_kw("SHARE")?;
             self.expect_kw("MODE")?;
-            sel.lock = Some(RowLock { share: true, nowait: false });
+            sel.lock = Some(RowLock { share: true, nowait: false, skip: false });
         }
         Ok(sel)
     }
@@ -1338,6 +1339,8 @@ impl<'a> Parser<'a> {
             Stmt::Select(self.table_status()?.select()?)
         } else if self.is_kw("SHOW") {
             Stmt::Show(self.show()?)
+        } else if let Some(op) = self.upkeep() {
+            Stmt::Show(self.kept_up(op)?)
         } else if let Some((skip, refused)) = self.explained() {
             (0..skip).for_each(|_| { self.bump(); });
             if self.is_kw("FOR") {
@@ -1399,6 +1402,45 @@ impl<'a> Parser<'a> {
         }
         self.rows_read()?;
         Ok(Some(Parsed { stmt, start, end }))
+    }
+
+    fn upkeep(&self) -> Option<Upkeep> {
+        let op = [Upkeep::Analyze, Upkeep::Optimize, Upkeep::Check, Upkeep::Repair].into_iter().find(|o| self.is_kw(o.name()))?;
+        let i = 1 + (self.is_kw_at(1, "LOCAL") || self.is_kw_at(1, "NO_WRITE_TO_BINLOG")) as usize;
+        (self.is_kw_at(i, "TABLE") || self.is_kw_at(i, "TABLES")).then_some(op)
+    }
+
+    /// ANALYZE [LOCAL] TABLE a, b ...
+    fn kept_up(&mut self, op: Upkeep) -> R<Show> {
+        while !(self.eat_kw("TABLE") || self.eat_kw("TABLES")) {
+            self.bump();
+        }
+        let mut tables = Vec::new();
+        loop {
+            let first = self.ident()?;
+            let (db, name) = if self.eat_sym(".") { (Some(first), self.ident()?) } else { (None, first) };
+            tables.push(TableRef { db, name, alias: None, sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        if op == Upkeep::Analyze && (self.is_kw("UPDATE") || self.is_kw("DROP")) {
+            return self.err("ANALYZE TABLE ... HISTOGRAM is not supported yet");
+        }
+        // (nadb has one way to check, which leaves nothing out.)
+        let words: &[&str] = match op {
+            Upkeep::Check => &["QUICK", "FAST", "MEDIUM", "EXTENDED", "CHANGED"],
+            Upkeep::Repair => &["QUICK", "EXTENDED", "USE_FRM"],
+            _ => &[],
+        };
+        loop {
+            if op == Upkeep::Check && self.is_kw("FOR") && self.is_kw_at(1, "UPGRADE") {
+                self.bump();
+                self.bump();
+            } else if !words.iter().any(|w| self.eat_kw(w)) {
+                return Ok(Show::Upkeep(op, tables));
+            }
+        }
     }
 
     /// EXPLAIN | DESCRIBE | DESC before a statement (not a table): the words

@@ -277,8 +277,13 @@ impl Ctx {
         self.invalid(by_zero, 1);
     }
     fn invalid(&self, is: bool, what: u8) {
-        if let Some(f) = self.div0.as_ref().filter(|_| is) {
-            f.store(what, std::sync::atomic::Ordering::Relaxed);
+        if !is {
+            return;
+        }
+        match &self.div0 {
+            Some(f) => f.store(what, std::sync::atomic::Ordering::Relaxed),
+            None if what == 1 => self.more.warn(1365, "Division by 0"),
+            None => self.more.warn(3020, "Invalid argument for logarithm"),
         }
     }
     /// CURRENT_TIMESTAMP at the column's precision.
@@ -713,7 +718,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                 "-" => match v {
                     Value::UInt(u) if u <= 1 << 63 => Value::Int((u as i64).wrapping_neg()),
                     Value::UInt(u) => return Err(format!("BIGINT value is out of range in '-({})'", u)),
-                    v => arith("-", Value::Int(0), v)?,
+                    v => {
+                        if let Some(t) = crate::warn::not_a_number(&v, false) {
+                            ctx.more.warn(1292, format!("Truncated incorrect DOUBLE value: '{}'", t));
+                        }
+                        arith("-", Value::Int(0), v)?
+                    }
                 },
                 "not" => boolv(truth(&v).map(|b| !b)),
                 "~" => match v {
@@ -780,9 +790,17 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
                     (false, false) => (compare(&x, &y) == Some(Ordering::Equal)) as i64,
                     _ => 0,
                 }),
-                "|" | "&" | "^" | "<<" | ">>" => crate::funcs::bitwise(op, &x, &y, (matches!(**a, Expr::Lit(_)), matches!(**b, Expr::Lit(_))))?,
+                "|" | "&" | "^" | "<<" | ">>" => {
+                    for t in [&x, &y].into_iter().filter(|v| matches!(v, Value::Text(_))).filter_map(|v| crate::warn::not_a_number(v, true)) {
+                        ctx.more.warn(1292, format!("Truncated incorrect INTEGER value: '{}'", t));
+                    }
+                    crate::funcs::bitwise(op, &x, &y, (matches!(**a, Expr::Lit(_)), matches!(**b, Expr::Lit(_))))?
+                }
                 _ => {
                     let divides = divides(op, &x, &y);
+                    for t in [&x, &y].into_iter().filter_map(|v| crate::warn::not_a_number(v, false)) {
+                        ctx.more.warn(1292, format!("Truncated incorrect {} value: '{}'", if op == "div" { "DECIMAL" } else { "DOUBLE" }, t));
+                    }
                     let r = arith_as(op, x, y, &|| has_quotient(a) || has_quotient(b))?;
                     ctx.divided(divides && r.is_null());
                     r
@@ -877,7 +895,12 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             if v.is_null() {
                 return Ok(Value::Null);
             }
-            cast(v, ty)?
+            let was = (matches!(v, Value::Text(_) | Value::Bytes(_)) || ty.ends_with(')')).then(|| v.clone());
+            let r = cast(v, ty)?;
+            for (code, text) in was.map_or(Vec::new(), |v| crate::warn::of_cast(&v, ty, &r)) {
+                ctx.more.warn(code, text);
+            }
+            r
         }
         Expr::Json { e, path, unquote } => {
             let v = [ev(e, ctx)?, Value::Text(path.clone())];
@@ -923,13 +946,31 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             }
             field_like(name, &vals, mode)
         }
+        // Only what is asked for is worked out: IF(n = 0, 0, a / n) divides
+        // by no zero.
+        Expr::Func(name, args) if name == "if" && args.len() == 3 => {
+            let yes = truth(&ev(&args[0], ctx)?) == Some(true);
+            ev(&args[if yes { 1 } else { 2 }], ctx)?
+        }
+        Expr::Func(name, args) if name == "coalesce" && !args.is_empty() || name == "ifnull" && args.len() == 2 => {
+            let mut v = Value::Null;
+            for a in args {
+                v = ev(a, ctx)?;
+                if !v.is_null() {
+                    break;
+                }
+            }
+            v
+        }
         Expr::Func(name, args) => {
             let held = crate::query::Passing::new();
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(ev(a, ctx)?);
             }
+            let told = crate::warn::before(name, &vals);
             let v = func(name, vals, ctx)?;
+            told.into_iter().filter(|w| v.is_null() || !w.if_null).for_each(|w| ctx.more.warn(w.code, w.text));
             held.keep(&v)?;
             v
         }

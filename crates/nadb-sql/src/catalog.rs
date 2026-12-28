@@ -505,6 +505,9 @@ pub trait Reader {
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.visit(start, end, &mut |k, v| !keep(v) || f(k, v))
     }
+    /// The row just read is not one the statement wants (SKIP LOCKED leaves
+    /// it to others).
+    fn refused(&self, _key: &[u8]) {}
     /// Read a long range on several threads (nadb-store `View::parallel`);
     /// false, having done nothing, if this reader or range is not for that.
     fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
