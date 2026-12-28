@@ -145,25 +145,6 @@ fn balanced(op: &str, mut parts: Vec<Expr>) -> Expr {
 
 type R<T> = Result<T, ParseError>;
 
-/// A number of more than 38 characters in at most 38 digits: without zeros
-/// in front, rounded after the 30th decimal or later. None: that would lose
-/// more.
-fn fitting(n: &str) -> Option<String> {
-    let (i, f) = n.split_once('.').unwrap_or((n, ""));
-    let i = i.trim_start_matches('0');
-    let room = 38usize.checked_sub(i.len())?.min(30);
-    if f.len() <= room {
-        return Some(if f.is_empty() { format!("0{}", i) } else { format!("{}.{}", if i.is_empty() { "0" } else { i }, f) });
-    }
-    if room < 30 {
-        return None;
-    }
-    let v: i128 = format!("{}{}", i, &f[..room]).parse().ok()?;
-    let up = f.as_bytes()[room] >= b'5';
-    let d = format!("{:0>31}", v + i128::from(up));
-    (d.len() <= 38).then(|| format!("{}.{}", &d[..d.len() - 30], &d[d.len() - 30..]))
-}
-
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str) -> R<Self> {
         let toks = tokenize(src).map_err(|e| ParseError { pos: e.pos, msg: e.msg })?;
@@ -2394,11 +2375,6 @@ impl<'a> Parser<'a> {
         }
         Ok(match self.bump() {
             Tok::Num(n) if n.parse::<f64>().is_ok_and(f64::is_infinite) => return self.err(&format!("Illegal double '{}' value found during parsing", n)),
-            // More digits than nadb reckons with.
-            Tok::Num(n) if n.len() > 38 && !n.starts_with("0x") && !n.starts_with("0X") && !n.contains(['e', 'E']) => match fitting(&n) {
-                Some(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
-                None => return self.err(&format!("DECIMAL value is out of range in '{}': nadb has 38 digits", n)),
-            },
             Tok::Num(n) => Lit::Num(if neg { format!("-{}", n) } else { n }),
             Tok::Str(s) if !neg => Lit::Str(s),
             Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
@@ -2765,7 +2741,7 @@ impl<'a> Parser<'a> {
             let e = self.prefixed(Self::expr_unary)?;
             // Fold -number into a literal so values stay values.
             if let (Expr::Lit(Lit::Num(n)), false) = (&e, crate::binfn::is_hex(&e)) {
-                return Ok(Expr::Lit(Lit::Num(format!("-{}", n))));
+                return Ok(Expr::Lit(Lit::Num(n.strip_prefix('-').map_or_else(|| format!("-{}", n), String::from))));
             }
             return Ok(Expr::Unary("-", Box::new(e)));
         }
@@ -3313,23 +3289,6 @@ UNLOCK TABLES;";
         let Expr::Binary(op, _, r) = e else { panic!() };
         assert_eq!(op, "or");
         assert!(matches!(*r, Expr::Binary(ref o, _, _) if o == "and"));
-    }
-
-    #[test]
-    fn numbers_of_many_digits() {
-        let nines = "9".repeat(38);
-        for (n, want) in [
-            (format!("00000000000{}", nines), Some(format!("0{}", nines))),
-            (format!("{}9", nines), None),
-            (format!("1.{}", "1".repeat(40)), Some(format!("1.{}", "1".repeat(30)))),
-            (format!("0.{}", "9".repeat(40)), Some(format!("1.{}", "0".repeat(30)))),
-            (format!("0.{}6", "0".repeat(29)), Some(format!("0.{}6", "0".repeat(29)))),
-            (format!("1234567890.{}", "1".repeat(40)), None),
-        ] {
-            assert_eq!(super::fitting(&n), want, "{}", n);
-        }
-        assert!(crate::parse_script(&format!("SELECT {}1", nines)).unwrap_err().msg.contains("value is out of range in"));
-        assert!(crate::parse_script(&format!("SELECT {}1e0, 0x{}", nines, "ab".repeat(30))).is_ok());
     }
 
     #[test]

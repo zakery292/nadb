@@ -1,6 +1,7 @@
 //! Values, column kinds, conversion into a column, and the two encodings:
 //! memcomparable key bytes (byte order = value order) and row bytes.
 
+use crate::big::{Num, DIGITS};
 use std::cmp::Ordering;
 
 use crate::ast::{Base, Type};
@@ -12,6 +13,8 @@ pub enum Value {
     UInt(u64),
     /// Scaled integer and scale: Dec(12345, 2) = 123.45
     Dec(i128, u8),
+    /// A decimal too large for that, never a smaller one (big.rs).
+    Big(Box<Num>),
     Float(f64),
     Text(String),
     Bytes(Vec<u8>),
@@ -292,7 +295,7 @@ impl Kind {
             Base::MediumInt => Kind::Int { bits: 24, unsigned: t.unsigned },
             Base::Int => Kind::Int { bits: 32, unsigned: t.unsigned },
             Base::BigInt => Kind::Int { bits: 64, unsigned: t.unsigned },
-            Base::Decimal => Kind::Dec { precision: a(0).unwrap_or(10).min(38) as u8, scale: a(1).unwrap_or(0).min(30) as u8, unsigned: t.unsigned },
+            Base::Decimal => Kind::Dec { precision: a(0).filter(|p| *p > 0).unwrap_or(10).min(65) as u8, scale: a(1).unwrap_or(0).min(30) as u8, unsigned: t.unsigned },
             Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24), unsigned: t.unsigned },
             Base::Double => Kind::Float { single: false, unsigned: t.unsigned },
             Base::Bit => Kind::Bit { bits: a(0).unwrap_or(1).min(64) as u8 },
@@ -358,10 +361,10 @@ pub fn parse_number(s: &str) -> Option<Value> {
     if let Some((i, f)) = t.split_once('.') {
         let neg = i.starts_with('-');
         let digits = format!("{}{}", i.trim_start_matches(['-', '+']), f);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || f.len() > 30 {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let mut v: i128 = digits.parse().ok()?;
+        let Some(mut v) = digits.parse::<i128>().ok().and_then(small).filter(|_| f.len() <= 36) else { return Some(big_number(t)) };
         if neg {
             v = -v;
         }
@@ -373,12 +376,55 @@ pub fn parse_number(s: &str) -> Option<Value> {
     if let Ok(v) = t.parse::<u64>() {
         return Some(Value::UInt(v));
     }
-    // Larger whole numbers are decimals, up to the 38 digits one holds.
+    // Larger whole numbers are decimals.
     let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
-    if (19..=38).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
-        return t.parse().ok().map(|v| Value::Dec(v, 0));
+    if digits.len() >= 19 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(t.parse().ok().and_then(small).map_or_else(|| big_number(t), |v| Value::Dec(v, 0)));
     }
     None
+}
+
+/// (What keys keep for `Big`, and has no negative or no next one.)
+pub(crate) fn small(v: i128) -> Option<i128> {
+    (v != i128::MAX && v != i128::MIN).then_some(v)
+}
+
+/// A decimal of any length; past what MySQL reckons with, the largest a
+/// column may have.
+fn big_number(t: &str) -> Value {
+    Num::parse(t).map_or_else(|| largest(DIGITS, 0, t.starts_with('-')), Num::value)
+}
+
+/// The largest decimal a type has, or the lowest.
+pub(crate) fn largest(precision: u8, scale: u8, low: bool) -> Value {
+    let v = match pow10_checked(precision.into()) {
+        Some(p) => Value::Dec(p - 1, scale),
+        None => {
+            let t = "9".repeat(precision.into());
+            let (i, f) = t.split_at(t.len() - scale as usize);
+            Num::parse(&format!("0{}.{}", i, f)).map_or(Value::Null, Num::value)
+        }
+    };
+    if low { v.minus() } else { v }
+}
+
+/// An exact number with `to` digits after the point, rounded half away from
+/// zero. None: no exact number, or too large.
+pub(crate) fn with_places(v: &Value, to: u8) -> Option<Value> {
+    let (x, s) = match v {
+        Value::Int(i) => (i128::from(*i), 0),
+        Value::UInt(u) => (i128::from(*u), 0),
+        Value::Dec(x, s) => (*x, *s),
+        Value::Big(n) => return n.round(to.into(), false).map(Num::value),
+        _ => return None,
+    };
+    if s >= to {
+        return Some(Value::Dec(rescale(x, s, to), to));
+    }
+    match pow10_checked(u32::from(to - s)).and_then(|m| x.checked_mul(m)).and_then(small) {
+        Some(x) => Some(Value::Dec(x, to)),
+        None => Num::scaled(x, s)?.round(to.into(), false).map(Num::value),
+    }
 }
 
 fn pow10_checked(n: u32) -> Option<i128> {
@@ -400,7 +446,7 @@ pub(crate) fn rescale(v: i128, from: u8, to: u8) -> i128 {
             let d = pow10((from - to) as u32);
             let q = v / d;
             let r = (v % d).abs();
-            if r * 2 >= d {
+            if r >= d - r {
                 q + v.signum()
             } else {
                 q
@@ -412,6 +458,15 @@ pub(crate) fn rescale(v: i128, from: u8, to: u8) -> i128 {
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    /// An exact number with its sign changed.
+    pub(crate) fn minus(self) -> Value {
+        match self {
+            Value::Dec(v, s) => Value::Dec(-v, s),
+            Value::Big(n) => Value::Big(Box::new(n.minus())),
+            v => v,
+        }
     }
 
     pub fn as_f64(&self) -> Option<f64> {
@@ -428,6 +483,7 @@ impl Value {
                     self.to_text().and_then(|t| t.parse::<f64>().ok())
                 }
             }
+            Value::Big(n) => Some(n.to_f64()),
             Value::Float(v) => Some(*v),
             Value::Text(t) => Some(float_text(t).or_else(|| parse_number(t)?.as_f64()).unwrap_or(0.0).clamp(f64::MIN, f64::MAX)),
             Value::Json(t) => crate::jsonfn::as_number(t).as_f64(),
@@ -440,7 +496,8 @@ impl Value {
         match self {
             Value::Int(i) => Some(i128::from(*i)),
             Value::UInt(i) => Some(i128::from(*i)),
-            Value::Dec(m, s) => 10i128.checked_pow(u32::from(*s)).map(|p| (m + m.signum() * p / 2) / p),
+            Value::Dec(m, s) => Some(rescale(*m, *s, 0)),
+            Value::Big(n) => Some(n.to_i128()),
             Value::Float(f) => Some(f.round() as i128),
             _ => None,
         }
@@ -451,6 +508,8 @@ impl Value {
             Value::Int(v) => Some(*v as i128),
             Value::UInt(v) => Some(*v as i128),
             Value::Dec(v, s) => Some(rescale(*v, *s, 0)),
+            // (What an i128 does not hold is its end.)
+            Value::Big(n) => Some(n.to_i128()),
             // (Half to even, as MySQL rounds a DOUBLE: 2.5e0 is 2.)
             Value::Float(v) => Some(v.round_ties_even() as i128),
             Value::Text(t) => parse_number(t).and_then(|v| v.as_i128()),
@@ -475,6 +534,7 @@ impl Value {
                     format!("{}{}.{}", if neg { "-" } else { "" }, i, f)
                 }
             }
+            Value::Big(n) => n.text(),
             Value::Float(v) => {
                 if v.fract() == 0.0 && v.abs() < 1e15 {
                     format!("{}", *v as i64)
@@ -539,14 +599,17 @@ impl Value {
                 Ok(if unsigned { Value::UInt(v as u64) } else { Value::Int(v as i64) })
             }
             Kind::Dec { precision, scale, unsigned } => {
+                let past = |v: Value| format!("{} is out of range for {}", v.to_text().unwrap_or_default(), kind.describe());
                 let (v, s) = match self {
+                    Value::Big(n) if *unsigned && n.negative() => return Err(format!("{} unsigned", past(Value::Big(n)))),
+                    v @ Value::Big(_) => return with_places(&v, *scale).filter(|r| !Num::of(r).is_some_and(|n| n.past(*precision, *scale))).ok_or_else(|| past(v)),
                     Value::Dec(v, s) => (v, s),
                     Value::Int(v) => (v as i128, 0),
                     Value::UInt(v) => (v as i128, 0),
                     Value::Float(f) => {
                         // By the digits it shows, as MySQL: 0.285e0 is 0.29
                         // (it is a little less than that).
-                        if let Some(d @ (Value::Dec(..) | Value::Int(_) | Value::UInt(_))) = parse_number(&f.to_string()) {
+                        if let Some(d @ (Value::Dec(..) | Value::Big(_) | Value::Int(_) | Value::UInt(_))) = parse_number(&f.to_string()) {
                             return d.coerce(kind);
                         }
                         let s = *scale;
@@ -559,11 +622,14 @@ impl Value {
                     Value::Bytes(_) | Value::Json(_) | Value::Null => return Err("not a number".into()),
                 };
                 if *unsigned && v < 0 {
-                    return Err(format!("{} is out of range for {} unsigned", Value::Dec(v, s).to_text().unwrap_or_default(), kind.describe()));
+                    return Err(format!("{} unsigned", past(Value::Dec(v, s))));
+                }
+                if *precision > 38 {
+                    return with_places(&Value::Dec(v, s), *scale).filter(|r| !Num::of(r).is_some_and(|n| n.past(*precision, *scale))).ok_or_else(|| past(Value::Dec(v, s)));
                 }
                 let r = rescale(v, s, *scale);
                 if r.unsigned_abs() >= pow10(*precision as u32) as u128 {
-                    return Err(format!("{} is out of range for {}", Value::Dec(r, *scale).to_text().unwrap(), kind.describe()));
+                    return Err(past(Value::Dec(r, *scale)));
                 }
                 Ok(Value::Dec(r, *scale))
             }
@@ -803,7 +869,14 @@ pub fn key_encode(out: &mut Vec<u8>, v: &Value, kind: &Kind, prefix: Option<u32>
             match v {
                 Value::Int(i) => out.extend_from_slice(&((*i as u64) ^ (1 << 63)).to_be_bytes()),
                 Value::UInt(u) => out.extend_from_slice(&u.to_be_bytes()),
-                Value::Dec(d, _) => out.extend_from_slice(&((*d as u128) ^ (1 << 127)).to_be_bytes()),
+                // (The first and the last of these say that a larger number
+                // follows: indexes from before there were any stay as they are.)
+                Value::Dec(d, _) if *d != i128::MAX && *d != i128::MIN => out.extend_from_slice(&((*d as u128) ^ (1 << 127)).to_be_bytes()),
+                Value::Dec(..) | Value::Big(_) => {
+                    let n = Num::of(v).expect("a decimal");
+                    out.extend_from_slice(&[if n.negative() { 0 } else { 0xff }; 16]);
+                    out.extend_from_slice(&n.key());
+                }
                 Value::Float(f) => {
                     let f = if *f == 0.0 { 0.0 } else { *f }; // -0 == 0
                     let b = f.to_bits();
@@ -861,14 +934,18 @@ pub(crate) fn key_integer(b: &[u8], desc: bool, unsigned: bool) -> Option<(Value
 
 /// Length of one part encoded by `key_encode` at the start of `b`, or None
 /// if `b` is cut short. Ints, years, bits and floats take 8 bytes, decimals
-/// 16; text and bytes are escaped up to their (0, 1) terminator.
+/// 16 (48 past an i128); text and bytes are escaped up to their (0, 1) terminator.
 pub fn key_part_len(b: &[u8], kind: &Kind, desc: bool) -> Option<usize> {
     let at = |i: usize| b.get(i).map(|x| if desc { !*x } else { *x });
     match at(0)? {
         0 => Some(1),
         _ => match kind {
             Kind::Int { .. } | Kind::Bit { .. } | Kind::Year | Kind::Float { .. } => (b.len() >= 9).then_some(9),
-            Kind::Dec { .. } => (b.len() >= 17).then_some(17),
+            Kind::Dec { .. } => {
+                let x = b.get(1..17)?;
+                let n = if x[0] == x[1] && matches!(x[0], 0 | 0xff) && x.iter().all(|y| *y == x[0]) { 49 } else { 17 };
+                (b.len() >= n).then_some(n)
+            }
             _ => {
                 let mut i = 1;
                 loop {
@@ -986,6 +1063,10 @@ pub fn row_encode(vals: &[Value]) -> Vec<u8> {
                 o.extend_from_slice(&x.to_le_bytes());
                 o.push(*s);
             }
+            Value::Big(n) => {
+                o.push(7);
+                n.write(&mut o);
+            }
             Value::Float(x) => {
                 o.push(4);
                 o.extend_from_slice(&x.to_le_bytes());
@@ -1012,6 +1093,7 @@ pub enum Raw<'a> {
     Int(i64),
     UInt(u64),
     Dec(i128, u8),
+    Big([u8; 2], &'a [u8]),
     Float(f64),
     Text(&'a [u8]),
     Bytes(&'a [u8]),
@@ -1023,6 +1105,7 @@ impl Raw<'_> {
             Raw::Int(x) => Value::Int(x),
             Raw::UInt(x) => Value::UInt(x),
             Raw::Dec(x, s) => Value::Dec(x, s),
+            Raw::Big(head, b) => Num::read(head, b).ok_or("corrupt row")?.value(),
             Raw::Float(x) => Value::Float(x),
             Raw::Text(s) => Value::Text(std::str::from_utf8(s).map_err(|_| "corrupt row".to_string())?.to_string()),
             Raw::Bytes(b) => Value::Bytes(b.to_vec()),
@@ -1055,6 +1138,12 @@ pub fn row_cells<'a>(b: &'a [u8], f: &mut impl FnMut(usize, Raw<'a>) -> Result<b
                 Raw::Dec(x, take::<1>(&mut b)?[0])
             }
             4 => Raw::Float(f64::from_le_bytes(take(&mut b)?)),
+            7 => {
+                let head = take(&mut b)?;
+                let (s, rest) = b.split_at_checked(Num::len(head).ok_or_else(bad)?).ok_or_else(bad)?;
+                b = rest;
+                Raw::Big(head, s)
+            }
             t @ (5 | 6) => {
                 let l = u32::from_le_bytes(take(&mut b)?) as usize;
                 if l > b.len() {
@@ -1184,7 +1273,9 @@ mod tests {
 
     #[test]
     fn row_round_trip() {
-        let vals = vec![Value::Int(-1), Value::Null, Value::Dec(12345, 2), Value::Text("héllo".into()), Value::Bytes(vec![0, 1]), Value::Float(2.5), Value::UInt(9)];
+        let big = parse_number("-1234567890123456789012345678901234567890.5").unwrap();
+        assert!(matches!(big, Value::Big(_)));
+        let vals = vec![Value::Int(-1), Value::Null, Value::Dec(12345, 2), big, Value::Text("héllo".into()), Value::Bytes(vec![0, 1]), Value::Float(2.5), Value::UInt(9)];
         assert_eq!(row_decode(&row_encode(&vals), vals.len()).unwrap(), vals);
     }
 }
@@ -1282,6 +1373,35 @@ mod float_tests {
         // A constant beside a YEAR is one, but not in a list of numbers.
         for (cond, n) in [("y = 5", "2"), ("'5' = y", "2"), ("y = 0", "3"), ("y = '0'", "3"), ("y IN (5,99)", "0"), ("y IN ('5','99')", "4"), ("y > 99", "8"), ("y BETWEEN 1 AND 5", "3"), ("y <> 5", "12"), ("y + 0 = 5", "0")] {
             assert_eq!(d.q(&format!("SELECT COUNT(*) FROM e WHERE {}", cond)), n, "{}", cond);
+        }
+    }
+
+    /// Keys of decimals past an i128 stand round the ones there always were.
+    #[test]
+    fn keys_of_large_decimals() {
+        let k = Kind::Dec { precision: 65, scale: 2, unsigned: false };
+        let max = i128::MAX.to_string();
+        let texts = ["-999999999999999999999999999999999999999999999999999999999999999.99".to_string(), format!("-{}00.01", max), format!("-{}00.00", max), "-1701411834604692317316873037158841057.28".into(), "-1701411834604692317316873037158841057.27".into(), "-1701411834604692317316873037158841057.26".into(), "-1".into(), "0".into(), "0.01".into(), "1701411834604692317316873037158841057.26".into(), "1701411834604692317316873037158841057.27".into(), "1701411834604692317316873037158841057.28".into(), format!("{}00.00", max), format!("{}00.01", max), "999999999999999999999999999999999999999999999999999999999999999.99".into()];
+        let vals: Vec<Value> = texts.iter().map(|t| Value::Text(t.clone()).coerce(&k).unwrap()).collect();
+        for desc in [false, true] {
+            let keys: Vec<Vec<u8>> = vals.iter().map(|v| {
+                let mut o = Vec::new();
+                key_encode(&mut o, v, &k, None, desc);
+                assert_eq!(key_part_len(&o, &k, desc), Some(o.len()), "{:?}", v);
+                assert!(key_part_len(&o[..o.len() - 1], &k, desc).is_none());
+                o
+            }).collect();
+            assert!(keys.windows(2).all(|w| if desc { w[0] > w[1] } else { w[0] < w[1] }), "{:?}", keys);
+        }
+        for (v, from, want) in [(i128::MAX - 1, 38, 2), (149_999_999_999_999_999_999_999_999_999_999_999_999, 38, 1), (-(i128::MAX - 1), 38, -2), (i128::MAX - 1, 39, 0), (5, 1, 1), (4, 1, 0)] {
+            assert_eq!(rescale(v, from, 0), want, "{} {}", v, from);
+        }
+        // What was there before keeps its bytes.
+        let mut o = Vec::new();
+        key_encode(&mut o, &Value::Dec(-1, 2), &k, None, false);
+        assert_eq!(o, [&[1u8, 0x7f][..], &[0xff; 15]].concat());
+        for (t, scale) in [("1e63", 2), ("9999999999999999999999999999999999999999999999999999999999999999", 2)] {
+            assert!(Value::Text(t.into()).coerce(&Kind::Dec { precision: 65, scale, unsigned: false }).unwrap_err().contains("out of range"), "{}", t);
         }
     }
 }
