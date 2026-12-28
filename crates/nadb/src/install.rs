@@ -363,7 +363,7 @@ fn able(what: &str) -> Result<(), String> {
 }
 
 pub fn install(id: Option<String>, file: Option<String>, key_file: Option<String>, dry: bool) -> Result<(), String> {
-    let file = file.ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run] (the file: docs/11-setup.md)")?;
+    let file = file.ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run] (the file: docs/13-setup.md)")?;
     if !dry {
         able("install")?;
     }

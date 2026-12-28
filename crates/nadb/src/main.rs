@@ -1,7 +1,7 @@
 //! nadb — Not Another Database (experimental).
 //!
 //!   nadb try    [--dir DIR] [--port N]       a cluster of three on this machine, to look at (Ctrl-C or nadb try --stop ends it)
-//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run]   this machine as node N: a systemd service (docs/11-setup.md)
+//!   nadb install --id N --config FILE [--key-file FILE] [--dry-run]   this machine as node N: a systemd service (docs/13-setup.md)
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
@@ -36,7 +36,7 @@
 //! --tls-cert FILE --tls-key FILE: the certificate those are shown (PEM), in place
 //! of the one the node makes for itself.
 //! --http-origin URL[,URL]: other pages that may use the HTTP API.
-//! --config FILE: these from a file, one `name = value` a line (docs/11-setup.md);
+//! --config FILE: these from a file, one `name = value` a line (docs/13-setup.md);
 //! what stands on the command line wins. Every command that talks to a cluster takes it.
 
 mod cluster;

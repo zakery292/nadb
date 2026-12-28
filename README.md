@@ -7,7 +7,7 @@ A small, true-quorum, high-availability SQL database, started for a production I
 - the MySQL wire protocol: `mysql2`, Sequelize and `mysqldump` files work; not all of MySQL does yet
 
 **What is done and what is next: [`docs/ROADMAP.md`](docs/ROADMAP.md).**
-Design: `docs/00` to `12`; start with `00-testing-charter.md` and `02-write-path.md`.
+Design: `docs/00` to `13`; start with `00-testing-charter.md` and `02-write-path.md`.
 
 Do not keep data in it that you cannot lose, and do not expose it to an
 untrusted network: there is no encryption yet, so whoever can listen there
@@ -26,7 +26,7 @@ sudo ./nadb install --id 0 --config nadb.conf --key-file cluster.key   # this ma
 ```
 
 The settings file, what `install` does (`--dry-run` shows it) and how to undo it:
-[`docs/11-setup.md`](docs/11-setup.md).
+[`docs/13-setup.md`](docs/13-setup.md).
 
 ## Layout
 

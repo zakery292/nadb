@@ -1,9 +1,14 @@
 # The files of a release: on a pushed tag v1.2.3, and on nothing else. Never on
-# pull_request: that would run anybody's code where this runs.
+# pull_request: that would run anybody's code with the right to write releases.
+# Only on GitHub's own machines, never on one of ours: the repository is public.
 #
 # It ends with a DRAFT release; a person looks at it and publishes it.
-# No actions of others are used, so there are none to pin. For that reason it is
-# one job too: handing files from job to job takes such an action.
+# No actions of others are used, so there are none to pin: files go from job to
+# job through the draft.
+#
+# The programs need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later),
+# which is why they are built on Ubuntu 22.04. Static ones (musl) run anywhere,
+# but were half as fast with many connections: its allocator.
 name: release
 
 on:
@@ -16,100 +21,136 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 env:
-  # Whole programs, without glibc: they run on any Linux.
-  TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-  CARGO_TERM_COLOR: never
-  CARGO_PROFILE_RELEASE_STRIP: debuginfo
-  # Both are linked by the linker that comes with Rust, and the C in `ring` is
-  # compiled by clang, which knows both processors, without a C library's
-  # headers (ring does so by itself for aarch64).
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
-  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
-  CC_x86_64_unknown_linux_musl: clang
-  CC_aarch64_unknown_linux_musl: clang
-  AR_x86_64_unknown_linux_musl: ar
-  AR_aarch64_unknown_linux_musl: ar
-  CFLAGS_x86_64_unknown_linux_musl: -nostdlibinc -ffreestanding -DRING_CORE_NOSTDLIBINC=1
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
-  release:
-    # THE one place that says where it runs: Linux on x86_64 with git, rustup,
-    # clang, binutils, dpkg-deb and gh (GitHub's ubuntu images have them all).
-    runs-on: ubuntu-24.04
+  draft:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: The tag is the version in Cargo.toml
+        id: version
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          version=$(git show FETCH_HEAD:Cargo.toml | sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::the tag is $TAG and Cargo.toml has $version: set the version, commit, and tag that commit"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: The draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Run again: into the draft that is there, never into a published one.
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case $draft in
+            none) gh release create "$TAG" --draft --verify-tag --title "nadb $VERSION" --notes "Experimental. For Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later). How to install it: docs/13-setup.md" ;;
+            true) ;;
+            *) echo "::error::$TAG is published already"; exit 1 ;;
+          esac
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, on: ubuntu-22.04 }
+          - { arch: aarch64, on: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 120
     permissions:
-      contents: write # the draft; only the last step is given the token
-    defaults:
-      run:
-        shell: bash -euo pipefail {0}
+      contents: write # into the draft; only the last step is given the token
+    outputs:
+      # (One name for each: jobs of a matrix share their outputs.)
+      x86_64: ${{ steps.files.outputs.x86_64 }}
+      aarch64: ${{ steps.files.outputs.aarch64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.draft.outputs.version }}
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
     steps:
       - name: The source of the tag
         run: |
           git init -q .
           git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF"
           git checkout -q --force FETCH_HEAD
-          git clean -qffdx
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: The tag is the version in Cargo.toml
-        run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml has $version: set the version, commit, and tag that commit"
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-
-      - name: Tools
-        # The only download beside the crates: Rust's own library for the two targets.
-        run: |
-          rustup target add $TARGETS
-          rustc --version; clang --version | head -1; ld --version | head -1
+          rustc --version; gcc --version | head -1; ldd --version | head -1
 
       - name: Tests
         run: cargo test --release --locked -p nadb -p nadb-sql -p nadb-store -p nadb-core
 
       - name: Build
-        run: |
-          for t in $TARGETS; do cargo build --release --locked -p nadb --target "$t"; done
+        run: cargo build --release --locked -p nadb
 
       - name: Look at what was built
         run: |
-          for t in $TARGETS; do
-            f=target/$t/release/nadb
-            if readelf -lW "$f" | grep -q INTERP; then echo "::error::$f needs a C library"; exit 1; fi
-            readelf -hW "$f" | grep Machine
-          done
-          # (The one for aarch64 cannot run here.)
-          bin=target/x86_64-unknown-linux-musl/release/nadb
-          test "$("$bin" version)" = "nadb $VERSION (x86_64)"
+          bin=target/release/nadb
+          readelf -dW "$bin" | grep NEEDED
+          least=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "needs $least"
+          test -n "$least"
+          if [ "$(printf '%s\n' GLIBC_2.35 "$least" | sort -V | tail -1)" != GLIBC_2.35 ]; then
+            objdump -T "$bin" | grep "$least"
+            echo "::error::it needs $least; more than 2.35 is not on Ubuntu 22.04 and Debian 12"
+            exit 1
+          fi
+          test "$("$bin" version)" = "nadb $VERSION ($ARCH)"
           "$bin" try --dir "$RUNNER_TEMP/try" > "$RUNNER_TEMP/try.out" 2>&1 &
           for _ in $(seq 60); do grep -q Console "$RUNNER_TEMP/try.out" && break; sleep 1; done
-          cat "$RUNNER_TEMP/try.out" | sed 's/password .*/password (not shown)/'
+          sed 's/password .*/password (not shown)/' "$RUNNER_TEMP/try.out"
           "$bin" status --config "$RUNNER_TEMP/try/nadb.conf" | grep peacekeeper
           "$bin" try --stop --dir "$RUNNER_TEMP/try"
           rm -rf "$RUNNER_TEMP/try"
 
       - name: Files
+        id: files
         run: |
-          rm -rf dist && mkdir dist
-          for t in $TARGETS; do
-            arch=${t%%-*}
-            cp "target/$t/release/nadb" "dist/nadb-$VERSION-linux-$arch"
-            scripts/make-deb.sh "target/$t/release/nadb" "$VERSION" "$arch" dist
-          done
-          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+          mkdir dist
+          cp target/release/nadb "dist/nadb-$VERSION-linux-$ARCH"
+          scripts/make-deb.sh target/release/nadb "$VERSION" "$ARCH" dist
+          cd dist
+          { echo "$ARCH<<END"; sha256sum -- *; echo END; } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Draft release
+      - name: Into the draft
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" --clobber dist/*
+
+  sums:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: SHA256SUMS over both
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # As the machines that built them wrote them down.
+          SUMS: |
+            ${{ needs.build.outputs.x86_64 }}
+            ${{ needs.build.outputs.aarch64 }}
         run: |
-          # Run again: into the draft that is there, never into a published one.
-          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)
-          case $draft in
-            none) gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "nadb $VERSION" --notes "Experimental. How to install it: docs/11-setup.md" dist/* ;;
-            true) gh release upload "$GITHUB_REF_NAME" --clobber dist/* ;;
-            *) echo "::error::$GITHUB_REF_NAME is published already"; exit 1 ;;
-          esac
+          sed '/^$/d' <<< "$SUMS" | sort -k2 > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 4
+          mkdir files
+          gh release download "$TAG" --dir files --pattern 'nadb*'
+          (cd files && sha256sum --check --strict ../SHA256SUMS)
+          gh release upload "$TAG" --clobber SHA256SUMS

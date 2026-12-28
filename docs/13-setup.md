@@ -1,4 +1,4 @@
-# 11. Setup: from the download to a cluster
+# 13. Setup: from the download to a cluster
 
 Status: built: `nadb try`, the settings file, `nadb install` and
 `nadb uninstall` (one machine at a time), and the release files. Not built:
@@ -10,7 +10,9 @@ nadb is one file: server, commands and web console. It needs nothing else.
     sha256sum --check --ignore-missing SHA256SUMS
     chmod +x nadb-*-linux-x86_64 && mv nadb-*-linux-x86_64 nadb
 
-The files for Linux are static and run on any distribution. The `.deb` puts
+The files are for Linux with glibc 2.35 or newer: Ubuntu 22.04, Debian 12 and
+later. (Not Alpine: a static program was half as fast with many
+connections.) The `.deb` puts
 the same program into `/usr/bin` and its unit beside it; it starts nothing.
 
 ## 1. To look at: `nadb try`
@@ -120,7 +122,7 @@ they need of it: the nodes, the key and `tls`.
 ## 5. Making a release
 
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the
-tag. `.github/workflows/release.yml` runs the tests, builds static programs
-for x86_64 and aarch64 and the packages, writes `SHA256SUMS` and puts all of it
-into a draft release, which a person looks at and publishes. The program for
-aarch64 is built there but not run.
+tag. `.github/workflows/release.yml` tests and builds on GitHub's own machines, x86_64
+and aarch64 each on its own kind, on Ubuntu 22.04 for its older glibc. It puts the
+programs, the packages and `SHA256SUMS` into a draft release, which a person
+looks at and publishes.
