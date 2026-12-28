@@ -90,7 +90,7 @@ by counting what the reference application's code uses.
 
 | When | What |
 |---|---|
-| Now | M5.2 (syntax), temporary tables, warnings, `SKIP LOCKED`, `KILL`, the isolation levels (accepted today without effect: the first to go), named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, character sets that hold only what they can |
+| Now | M5.2 (syntax), temporary tables, warnings, `SKIP LOCKED`, `KILL`, named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, character sets that hold only what they can |
 | When a real database needs it, in the order the checker finds | Triggers; stored procedures and functions; events; following a running MySQL (S3); partitions; full-text search; `JSON_TABLE`; `EXPLAIN FORMAT=JSON` and `ANALYZE`; decimals over 38 digits |
 | Never | Spatial types, XA (transactions over several databases), standing in as a MySQL replication source |
 
@@ -105,7 +105,7 @@ What is missing is here or under Known gaps in docs/10; the list itself grows wi
 | ⬜ M5.4 | Triggers, stored procedures, stored functions, events |
 | ⬜ M5.5 | `JSON_TABLE`, full-text search, spatial types |
 | ⬜ M5.6 | Decimals of 39 to 65 digits, named time zones |
-| ⬜ M5.7 | `SKIP LOCKED`, `KILL`, warnings, `group_concat_max_len` and the isolation level (accepted today without effect) |
+| ⬜ M5.7 | `SKIP LOCKED`, `KILL`, warnings, `group_concat_max_len`; ✅ isolation levels that have their effect |
 | ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; `ANALYZE`, `OPTIMIZE` and `CHECK TABLE`; `SHOW COLLATION`; `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
 | ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
 

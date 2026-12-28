@@ -691,7 +691,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "collation_connection" | "collation_server" | "collation_database" | "default_collation_for_utf8mb4" => t("utf8mb4_0900_ai_ci"),
         "autocommit" => i(1),
         "max_allowed_packet" => i(64 << 20),
-        "transaction_isolation" | "tx_isolation" => t("REPEATABLE-READ"),
+        "transaction_isolation" | "tx_isolation" => t(crate::session::Isolation::default().name()),
         "transaction_read_only" | "tx_read_only" | "read_only" | "super_read_only" => i(0),
         "time_zone" => t("SYSTEM"),
         "system_time_zone" => t("UTC"),

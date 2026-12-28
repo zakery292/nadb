@@ -60,16 +60,37 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 
 Kept on the Peacekeeper (`server.rs`, `Tx`). A transaction's writes collect
 in its own batch; its statements read through that batch, so it sees its own
-writes and nobody else does until COMMIT. Every read of shared state inside
+writes and nobody else does until COMMIT. Writes and locking reads are of the
+present at every level and lock what they touch (`rowlocks.rs`), so
+`SET n = n + 1` never loses a change. The isolation level decides what plain
+SELECTs see:
+
+| Level | A plain SELECT reads | COMMIT looks at it again |
+|---|---|---|
+| READ UNCOMMITTED, READ COMMITTED | the present, each time (never what is not committed) | no |
+| REPEATABLE READ | the moment of the transaction's first SELECT, and its own writes | no |
+| SERIALIZABLE (the default) | one moment until it writes, then the present | yes |
+
+At REPEATABLE READ, as in MySQL, a value read by a plain SELECT may be old by
+the time it is written back: read it `FOR UPDATE`. A row that others changed
+since that moment and the transaction then writes itself is seen as written.
+`WITH CONSISTENT SNAPSHOT` takes the moment at once, and `ROLLBACK TO` a
+savepoint set before the first read gives a new one. Checked beside MySQL
+8.0.45: the parts `isolation` and `locks` of `compare.js`.
+
+At SERIALIZABLE every read of shared state inside
 the transaction (point reads with the value seen, scanned pages with a hash)
 is recorded. COMMIT runs when everything before it is applied, reads them
 all again, and writes the batch as one log entry only if nothing changed:
 otherwise it fails with 1213 (SQLSTATE 40001) and the transaction is rolled
-back, which drivers and ORMs already retry. This is optimistic and
-serializable: no lost updates, no write skew. It aborts some interleavings
-that MySQL would serialize by waiting on row locks; it never blocks.
+back: the application must run it again (few libraries do that by
+themselves; Sequelize 6 does not). This is optimistic and
+serializable: no lost updates, no write skew. MySQL's SERIALIZABLE refuses
+about as many, as deadlocks: 64 clients that read and then raise one of
+eight counters had 5,630 refusals for 1,449 done in 4 s, MySQL 4,966 for
+1,384; at REPEATABLE READ neither has any, and nadb does 4,725.
 
-- Until it writes or runs a locking read, a transaction's SELECTs all read
+- At SERIALIZABLE, until it writes or runs a locking read, a transaction's SELECTs all read
   one moment (a store view and the catalog of its first SELECT), and its
   COMMIT is not checked: a transaction that only reads always commits, however
   many others write (before: 0 of 301 reports beside a writer committed).
@@ -78,8 +99,7 @@ that MySQL would serialize by waiting on row locks; it never blocks.
   changed rows. MySQL keeps the first moment then; both are what a
   transaction begun at that moment would see. From the first write or
   locking read on, it reads the present and COMMIT checks every read, as
-  above. `WITH CONSISTENT SNAPSHOT` takes the moment at the first SELECT, not
-  at BEGIN; READ COMMITTED is accepted and gives the same single moment.
+  above.
 - Auto-increment ids handed out inside open transactions are reserved, so
   concurrent inserting transactions do not collide on ids (an id is never
   handed out twice, also when the same transaction inserts again later).
@@ -315,8 +335,8 @@ it is the default: nadb would forget it.
 - **READ ONLY** as in MySQL: `START TRANSACTION READ ONLY`, `SET [SESSION]
   TRANSACTION READ ONLY` and `transaction_read_only`. INSERT, UPDATE, DELETE,
   REPLACE and `SELECT ... FOR UPDATE` are 1792. A CREATE or ALTER commits the
-  transaction and runs, unless the session is read only. The isolation level is
-  accepted and changes nothing: transactions are serializable.
+  transaction and runs, unless the session is read only. The isolation level
+  has its effect (above); `SET GLOBAL` of another than the default is 1235.
 - **sql_mode.** Honoured: `NO_AUTO_VALUE_ON_ZERO`, and with a STRICT mode
   `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` (1292) and `ERROR_FOR_DIVISION_BY_ZERO`
   (1365, 3020 for a logarithm, in a write). `ONLY_FULL_GROUP_BY`,

@@ -95,6 +95,42 @@ pub fn time_zone(text: &str) -> Result<(String, i32), String> {
     Ok((format!("{}{:02}:{:02}", if min < 0 { '-' } else { '+' }, min.abs() / 60, min.abs() % 60), min))
 }
 
+/// What a transaction's plain SELECTs see, and whether COMMIT looks at what
+/// they read again. (Writes and locking reads are of the present, at every
+/// level, and lock.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// As READ COMMITTED: nadb shows nobody what is not committed.
+    ReadUncommitted,
+    /// Each SELECT reads the present.
+    ReadCommitted,
+    /// All SELECTs read the moment of the first.
+    RepeatableRead,
+    /// As REPEATABLE READ until it writes; then all it reads must still be
+    /// so at COMMIT.
+    Serializable,
+}
+
+impl Isolation {
+    pub const ALL: [Isolation; 4] = [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::RepeatableRead, Isolation::Serializable];
+
+    pub fn name(self) -> &'static str {
+        ["READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"][self as usize]
+    }
+
+    /// The name, or its number, as @@transaction_isolation takes them.
+    pub fn read(v: &str) -> Option<Isolation> {
+        Isolation::ALL.into_iter().find(|i| i.name().eq_ignore_ascii_case(v) || v.parse() == Ok(*i as u8))
+    }
+}
+
+/// Of a connection that does not say.
+impl std::default::Default for Isolation {
+    fn default() -> Isolation {
+        Isolation::Serializable
+    }
+}
+
 /// `@@name` (without scope, or of the session) as the connection has it;
 /// None: not one of these.
 pub fn variable(name: &str, s: &Session) -> Option<Value> {
@@ -104,6 +140,7 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "autocommit" => Value::Int(!s.manual_commit as i64),
         "foreign_key_checks" => Value::Int(!s.no_fk_checks as i64),
         "transaction_read_only" | "tx_read_only" => Value::Int(s.read_only as i64),
+        "transaction_isolation" | "tx_isolation" => Value::Text(s.isolation.name().into()),
         "last_insert_id" | "identity" => Value::UInt(s.last_insert_id),
         "sql_mode" => Value::Text(s.sql_mode.clone().unwrap_or_else(|| DEFAULT_SQL_MODE.into())),
         "block_encryption_mode" => Value::Text(crate::aes::MODES[usize::from(cipher(s.modes))].into()),

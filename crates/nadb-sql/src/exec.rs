@@ -146,6 +146,7 @@ pub struct Session {
     pub offset: i32,
     /// SET SESSION TRANSACTION READ ONLY (@@transaction_read_only).
     pub read_only: bool,
+    pub isolation: crate::session::Isolation,
 }
 
 pub fn qualify(s: &Session, name: &str) -> String {
@@ -184,6 +185,20 @@ pub(crate) fn index_entry(t: &TableDef, ix: &IdxDef, vals: &[Value], pk: &[u8]) 
         k.extend_from_slice(pk);
         (k, Vec::new(), false)
     }
+}
+
+/// The entries of a row's indexes that come and go when the row `old` (as
+/// stored) under `key` is seen as `new`.
+pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<&[u8]>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let (Some(id), true) = (key.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)), key.get(4..6) == Some(&[0, 0])) else { return Vec::new() };
+    let Some(t) = cat.tables.values().find(|t| t.id == id).filter(|t| !t.indexes.is_empty() && old != new) else { return Vec::new() };
+    let of = |row: Option<&[u8]>| -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        let vals = row.and_then(|r| row_decode(r, t.columns.len()).ok());
+        vals.iter().flat_map(|v| t.indexes.iter().map(move |ix| index_entry(t, ix, v, &key[6..]))).map(|(k, v, _)| (k, v)).collect()
+    };
+    let (was, is) = (of(old), of(new));
+    let gone = was.keys().filter(|k| !is.contains_key(*k)).map(|k| (k.clone(), None));
+    gone.chain(is.iter().filter(|(k, v)| was.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), Some(v.clone())))).collect()
 }
 
 pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {

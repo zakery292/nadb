@@ -2743,10 +2743,10 @@ impl Conn {
                     return false;
                 }
                 self.set.next = access.or(self.set.next);
-                return self.begin_tx(more, true);
+                return self.begin_tx(more, true, crate::settings::with_snapshot(sql));
             }
             Ok(Some(Stmt::Commit | Stmt::Rollback)) if self.sql.tx.is_none() => {
-                self.set.next = None;
+                (self.set.next, self.set.next_isolation) = (None, None);
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -2809,7 +2809,7 @@ impl Conn {
                     }
                 };
                 use crate::settings::Change;
-                if self.sql.tx.is_some() && changes.iter().any(|c| matches!(c, Change::ReadOnly { next: true, .. })) {
+                if self.sql.tx.is_some() && changes.iter().any(|c| matches!(c, Change::ReadOnly { next: true, .. } | Change::Isolation { next: true, .. })) {
                     self.err(1568, "25001", "Transaction characteristics can't be changed while a transaction is in progress");
                     return false;
                 }
@@ -2831,6 +2831,8 @@ impl Conn {
                         Change::TimeZone(n, off) => self.set.time_zone = (n, off),
                         Change::ReadOnly { next: true, on } => self.set.next = Some(on),
                         Change::ReadOnly { on, .. } => (self.set.read_only, self.set.next) = (on, None),
+                        Change::Isolation { next: true, level } => self.set.next_isolation = Some(level),
+                        Change::Isolation { level, .. } => (self.set.isolation, self.set.next_isolation) = (level, None),
                         Change::Autocommit(false) => self.autocommit = false,
                         Change::Autocommit(true) if !self.autocommit => {
                             // Turning autocommit back on commits the open transaction.
@@ -2847,7 +2849,7 @@ impl Conn {
                 return true;
             }
             Ok(Some(Stmt::Savepoint(_) | Stmt::RollbackTo(_) | Stmt::ReleaseSavepoint(_))) => {
-                if !self.autocommit && self.sql.tx.is_none() && !self.begin_tx(more, false) {
+                if !self.autocommit && self.sql.tx.is_none() && !self.begin_tx(more, false, false) {
                     return false;
                 }
                 if self.sql.tx.is_none() {
@@ -2917,7 +2919,7 @@ impl Conn {
         }
         let is_write = matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))));
         // autocommit=0: every statement is in a transaction until COMMIT.
-        if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false) {
+        if !self.autocommit && !ddl && self.sql.tx.is_none() && !self.begin_tx(more, false, false) {
             return false;
         }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
@@ -2931,24 +2933,40 @@ impl Conn {
         }
         let done = self.answer(&ans, binary, more, is_write);
         if done && self.sql.tx.is_none() {
-            self.set.next = None; // it was a transaction of its own
+            (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }
         done
     }
 
     /// Open a transaction on the Peacekeeper. `reply`: answer OK here.
-    fn begin_tx(&mut self, more: bool, reply: bool) -> bool {
+    fn begin_tx(&mut self, more: bool, reply: bool, snapshot: bool) -> bool {
         let id = new_tx_id(self.id);
         self.tx_read_only = self.set.next_read_only();
         self.set.next = None;
         self.sql.tx = Some(id);
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
+        // (The next transaction's level is said at its BEGIN only.)
+        let usual = self.set.isolation;
+        let level = self.set.next_isolation.take().unwrap_or(usual);
+        self.set.isolation = level;
+        self.sql.opts = self.set.frame();
         let ans = self.sql.run(&db, "BEGIN");
+        self.set.isolation = usual;
+        self.sql.opts = self.set.frame();
         if !ans.contains("\"ok\":true") {
             self.sql.tx = None;
             return self.answer(&ans, false, more, false);
         }
         self.in_tx = true;
+        if snapshot && level == nadb_sql::session::Isolation::RepeatableRead {
+            // (The first read sets the moment that all of them see.)
+            let ans = self.sql.run(&db, "SELECT 1");
+            if !ans.contains("\"ok\":true") {
+                let _ = self.sql.run(&db, "ROLLBACK");
+                (self.sql.tx, self.in_tx) = (None, false);
+                return self.answer(&ans, false, more, false);
+            }
+        }
         if reply {
             self.ok(0, 0, more, "");
         }

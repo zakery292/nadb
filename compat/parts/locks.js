@@ -7,6 +7,7 @@
 // runs again, on both, with three times the patience, and only that counts.
 const { compare, text } = require('../lib/compare');
 
+const RR = 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ', RC = 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED';
 const SCENARIOS = {
   'wait, then see the new row': [['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['a', 'UPDATE rl SET v=11 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'UPDATE rl SET v=v+1 WHERE id=1'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
   'rollback frees': [['a', 'BEGIN'], ['a', 'UPDATE rl SET v=99 WHERE id=1'], ['b', 'UPDATE rl SET v=v+5 WHERE id=1'], ['?b'], ['a', 'ROLLBACK'], ['?b'], ['a', 'SELECT v FROM rl WHERE id=1']],
@@ -22,6 +23,13 @@ const SCENARIOS = {
   'a lost connection frees': [['d', 'BEGIN'], ['d', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'UPDATE rl SET v=77 WHERE id=1'], ['?b'], ['!d'], ['?b']],
   'a queue, first come first served': [['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'UPDATE rl SET v=v+1 WHERE id=1'], ['c', 'UPDATE rl SET v=v+1 WHERE id=1'], ['?c'], ['a', 'UPDATE rl SET v=100 WHERE id=1'], ['a', 'COMMIT'], ['?b'], ['?c'], ['a', 'SELECT v FROM rl WHERE id=1']],
   'a plain read first, then a lock': [['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=2'], ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'UPDATE rl SET v=5 WHERE id=1'], ['?b'], ['a', 'UPDATE rl SET v=6 WHERE id=1'], ['a', 'COMMIT'], ['?b'], ['a', 'SELECT v FROM rl WHERE id=1']],
+  // What was read is old, what is written is not: no change is lost.
+  'REPEATABLE READ: read, others write, add': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'UPDATE rl SET v=v+5 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=1'], ['a', 'UPDATE rl SET v=v+1 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=1'], ['a', 'COMMIT'], ['b', 'SELECT v FROM rl WHERE id=1']],
+  'REPEATABLE READ: a locking read sees the present': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'UPDATE rl SET v=15 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'UPDATE rl SET v=16 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b']],
+  'REPEATABLE READ: an insert meets a row it does not see': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM rl'], ['b', 'INSERT INTO rl VALUES (70,1,1)'], ['a', 'SELECT COUNT(*) FROM rl WHERE id=70'], ['a', 'INSERT INTO rl VALUES (70,1,2)'], ['a', 'UPDATE rl SET v=9 WHERE id=70'], ['a', 'SELECT * FROM rl WHERE id=70'], ['a', 'COMMIT']],
+  'REPEATABLE READ: write what was read (the last wins)': [['a', RR], ['b', RR], ['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'SELECT v FROM rl WHERE id=1'], ['a', 'UPDATE rl SET v=11 WHERE id=1'], ['b', 'UPDATE rl SET v=12 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
+  'READ COMMITTED: each read is of the present': [['a', RC], ['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'BEGIN'], ['b', 'UPDATE rl SET v=33 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=1'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1'], ['a', 'UPDATE rl SET v=v+1 WHERE id=1'], ['a', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
+  'READ COMMITTED: two add to the same row': [['a', RC], ['b', RC], ['a', 'BEGIN'], ['b', 'BEGIN'], ['a', 'UPDATE rl SET v=v+1 WHERE id=1'], ['b', 'UPDATE rl SET v=v+1 WHERE id=1'], ['?b'], ['a', 'COMMIT'], ['?b'], ['b', 'COMMIT'], ['a', 'SELECT v FROM rl WHERE id=1']],
 };
 const WAITS = { done: 'waits' };
 const sleep = (ms) => new Promise((f) => setTimeout(f, ms));

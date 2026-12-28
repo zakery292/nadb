@@ -31,6 +31,7 @@ use nadb_sql::ast::Stmt;
 use nadb_sql::catalog::{Catalog, Reader};
 use nadb_sql::eval::Ctx;
 use crate::overlay::{Overlay, OverlayReader, Recent, Watched};
+use nadb_sql::session::Isolation;
 use crate::rowlocks::Locks;
 use nadb_sql::exec::{self, Batch, Session};
 use crate::wal::{self, Wal};
@@ -881,6 +882,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 };
                 // (Published above: shared, not a copy per read.)
                 let cat = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone().unwrap_or_default();
+                let (level, later) = tx.and_then(|id| txs.get(&id)).map(|t| (t.level, (t.level == Isolation::RepeatableRead && t.snap.is_some()).then(|| t.later.clone()))).unwrap_or_default();
                 let (view, cat) = match tx.and_then(|id| txs.get_mut(&id)).filter(|_| matches!(stmt, Stmt::Select(_))) {
                     Some(t) => t.reads_from(view, cat, &StoreReader { store: &store, at: store.applied() }),
                     None => (view, cat),
@@ -921,10 +923,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let vr = ViewReader(view);
                         let none = HashMap::new();
                         let tb: std::sync::Arc<Batch> = tx_batch.unwrap_or_default();
-                        // In a transaction every read is checked again at COMMIT
-                        // (serializable): a value read then written back stays right.
+                        // In a SERIALIZABLE transaction every read is checked again at
+                        // COMMIT: a value read then written back stays right.
                         let log = std::cell::RefCell::new(TxLog::default());
-                        let rd = TxReader { base: &vr, batch: &tb, reserved: &none, log: tx.filter(|_| !matches!(stmt, Stmt::Show(_))).map(|_| &log) };
+                        let logged = tx.is_some() && level == Isolation::Serializable;
+                        let moved = later.filter(|_| matches!(stmt, Stmt::Select(_)) && !tb.is_empty()).map(|l| l.lock().unwrap_or_else(|p| p.into_inner()).seen_from(&vr, &tb, &cat)).unwrap_or_default();
+                        let then = TxReader { base: &vr, batch: &moved, reserved: &none, log: None };
+                        let rd = TxReader { base: if moved.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
@@ -933,7 +938,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }))
                         .unwrap_or_else(|p| Err(panic_detail(p)));
                         drop(rd);
-                        if let Some(id) = tx {
+                        if let Some(id) = tx.filter(|_| logged) {
                             let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
                         }
                         let _ = reply.send(match res {
@@ -1015,7 +1020,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), snap: None, wrote: false });
+                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, wrote: false });
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -1040,8 +1045,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             // a 768 MiB leader).
                                             if let Some(i) = find(t, n) {
                                                 t.savepoints.remove(i);
+                                                t.unread -= (i < t.unread) as usize;
                                             }
                                             t.savepoints.push((n.clone(), t.undo.len()));
+                                            if t.level == Isolation::RepeatableRead && t.snap.is_none() && !t.wrote {
+                                                t.unread = t.savepoints.len();
+                                            }
                                             t.recount();
                                             t.undo_seen.clear();
                                             "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
@@ -1053,11 +1062,18 @@ pub fn serve(opts: ServeOpts) -> ! {
                                                     // Writes after it are undone; it stays, later ones go.
                                                     t.rollback_to(t.savepoints[i].1);
                                                     t.savepoints.truncate(i + 1);
+                                                    // Back to before its first read: the next is
+                                                    // the first again, as MySQL.
+                                                    if i < t.unread {
+                                                        (t.snap, t.later, t.wrote) = (None, Default::default(), false);
+                                                    }
+                                                    t.unread = t.unread.min(i + 1);
                                                 } else {
                                                     // RELEASE drops it and every later one, as MySQL's SQL
                                                     // layer does (checked on 8.0.46: SAVEPOINT a; SAVEPOINT b;
                                                     // RELEASE SAVEPOINT a; ROLLBACK TO b -> 1305).
                                                     t.savepoints.truncate(i);
+                                                    t.unread = t.unread.min(i);
                                                     t.after_release();
                                                 }
                                                 "{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".to_string()
@@ -1125,7 +1141,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                             if let Some(t) = tx.and_then(|id| txs.get_mut(&id)) {
                                 t.used = Instant::now();
                                 // From here its reads are of the present, and COMMIT checks them.
-                                (t.wrote, t.snap) = (true, None);
+                                // (Other levels keep the moment, or have none.)
+                                t.wrote = true;
+                                if t.level == Isolation::Serializable {
+                                    t.snap = None;
+                                }
                             }
                             sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
                         }
@@ -2268,6 +2288,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                                 Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
                                 Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
+                                Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
                                 Some(("zone", v)) => who.time_zone = v.to_string(),
                                 Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
                                 Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
@@ -2968,6 +2989,44 @@ struct Tx {
     snap: Option<(nadb_store::View, std::sync::Arc<Catalog>)>,
     /// It ran a write or a locking read.
     wrote: bool,
+    /// So many of its savepoints were set before it read or wrote.
+    unread: usize,
+    level: Isolation,
+    /// REPEATABLE READ: its writes since `snap`, seen from there.
+    later: std::sync::Arc<std::sync::Mutex<Later>>,
+}
+
+/// A transaction's own writes were made to the rows of the present; its
+/// SELECTs read an earlier moment. A row that others changed in between is
+/// seen as written, but the moment has index entries of a row that nobody
+/// sees, and lacks some of the row written: the difference, by row.
+#[derive(Default)]
+struct Later {
+    /// Rows written (or undone) that were not looked at yet.
+    rows: Vec<Vec<u8>>,
+    found: HashMap<Vec<u8>, Vec<(Vec<u8>, Option<Vec<u8>>)>>,
+    all: std::sync::Arc<Batch>,
+}
+
+impl Later {
+    fn seen_from(&mut self, then: &dyn Reader, own: &Batch, cat: &Catalog) -> std::sync::Arc<Batch> {
+        let mut changed = false;
+        for k in std::mem::take(&mut self.rows) {
+            let mut moved = match own.changes.get(&k) {
+                Some(new) => exec::entries_moved(cat, &k, then.get(&k).as_deref(), new.as_deref()),
+                None => Vec::new(),
+            };
+            // (What the write itself did to the index is in its own writes.)
+            moved.retain(|(e, _)| !own.changes.contains_key(e));
+            changed |= if moved.is_empty() { self.found.remove(&k).is_some() } else { self.found.insert(k, moved).is_none() || true };
+        }
+        if changed {
+            let mut all = Batch::default();
+            all.changes.extend(self.found.values().flatten().cloned());
+            self.all = std::sync::Arc::new(all);
+        }
+        self.all.clone()
+    }
 }
 
 fn change_bytes(k: &[u8], v: &Option<Vec<u8>>) -> usize {
@@ -3037,7 +3096,12 @@ impl Tx {
     /// that moment moves on to the present: it could as well have begun
     /// now, and a write after it meets fewer rows changed since.
     fn reads_from(&mut self, view: nadb_store::View, cat: std::sync::Arc<Catalog>, now: &dyn Reader) -> (nadb_store::View, std::sync::Arc<Catalog>) {
-        if self.wrote {
+        match (self.level, &self.snap) {
+            (Isolation::ReadUncommitted | Isolation::ReadCommitted, _) => return (view, cat),
+            (Isolation::RepeatableRead, Some((v, c))) => return (v.clone(), c.clone()),
+            _ => {}
+        }
+        if self.wrote && self.level == Isolation::Serializable {
             return (view, cat);
         }
         if let Some((v, c)) = &self.snap {
@@ -3050,8 +3114,17 @@ impl Tx {
         (view, cat)
     }
 
+    /// Rows of its own that its SELECTs see from an earlier moment.
+    fn moved<'a>(&self, keys: impl Iterator<Item = &'a Vec<u8>>) {
+        if self.level == Isolation::RepeatableRead && self.snap.is_some() {
+            let rows = keys.filter(|k| k.get(4..6) == Some(&[0, 0]) && !k.starts_with(&[0; 4]));
+            self.later.lock().unwrap_or_else(|p| p.into_inner()).rows.extend(rows.cloned());
+        }
+    }
+
     /// A statement's writes, saving what they replace while a savepoint is open.
     fn absorb(&mut self, changes: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+        self.moved(changes.keys());
         let batch = std::sync::Arc::make_mut(&mut self.batch);
         for (k, v) in changes {
             if !self.savepoints.is_empty() && self.undo_seen.insert(k.clone()) {
@@ -3066,6 +3139,7 @@ impl Tx {
 
     /// Put back the writes as they were when the undo log was `pos` long.
     fn rollback_to(&mut self, pos: usize) {
+        self.moved(self.undo[pos..].iter().map(|(k, _)| k));
         let batch = std::sync::Arc::make_mut(&mut self.batch);
         while self.undo.len() > pos {
             let (k, prior) = self.undo.pop().unwrap();

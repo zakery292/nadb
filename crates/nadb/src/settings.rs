@@ -4,6 +4,7 @@
 
 use nadb_sql::lexer::{tokenize, Tok};
 use nadb_sql::session as rules;
+use nadb_sql::session::Isolation;
 use nadb_sql::value::Value;
 
 /// The settings kept beside autocommit and foreign_key_checks.
@@ -15,6 +16,8 @@ pub struct Settings {
     pub read_only: bool,
     /// SET TRANSACTION READ ONLY | WRITE: of the next transaction only.
     pub next: Option<bool>,
+    pub isolation: Isolation,
+    pub next_isolation: Option<Isolation>,
     /// The bits of block_encryption_mode in `Session::modes`.
     pub cipher: u8,
 }
@@ -30,6 +33,9 @@ impl Settings {
         if modes != 0 {
             o += &format!(" mode:{}", modes);
         }
+        if self.isolation != Isolation::default() {
+            o += &format!(" iso:{}", self.isolation as u8);
+        }
         o
     }
     pub fn modes(&self) -> u8 {
@@ -44,6 +50,7 @@ impl Settings {
         s.sql_mode = self.sql_mode.clone();
         (s.time_zone, s.offset) = self.time_zone.clone();
         s.read_only = self.read_only;
+        s.isolation = self.isolation;
     }
 }
 
@@ -56,6 +63,7 @@ pub enum Change {
     TimeZone(String, i32),
     /// Of the session, or of the next transaction only.
     ReadOnly { next: bool, on: bool },
+    Isolation { next: bool, level: Isolation },
 }
 
 /// Settings that would change answers, and do not: only their default is
@@ -132,8 +140,16 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                     out.push(Change::ReadOnly { next: scope == Scope::None, on });
                 }
             }
-            // (ISOLATION LEVEL ...: nadb's transactions are serializable,
-            // which is every level at least.)
+            if word(p.first()) == "ISOLATION" {
+                let words: Vec<String> = p[1..].iter().map(|i| word(Some(i))).collect();
+                let level = words.split_first().filter(|(l, _)| *l == "LEVEL").and_then(|(_, w)| Isolation::ALL.into_iter().find(|i| i.name() == w.join("-")));
+                let Some(level) = level else { return Err(syntax("SET TRANSACTION ISOLATION LEVEL takes READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ or SERIALIZABLE".into())) };
+                if scope == Scope::Global {
+                    global("transaction_isolation", level != Isolation::default())?;
+                } else {
+                    out.push(Change::Isolation { next: scope == Scope::None, level });
+                }
+            }
             continue;
         }
         let mut name = word(p.first()).to_ascii_lowercase();
@@ -147,18 +163,24 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             // (@@transaction_read_only = ...: the next transaction only.)
             if s == "next" && matches!(n, "transaction_read_only" | "tx_read_only") {
                 name = "next".into();
+            } else if s == "next" && matches!(n, "transaction_isolation" | "tx_isolation") {
+                name = "next_isolation".into();
             } else {
                 name = n.to_string();
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "transaction_read_only" | "tx_read_only" | "next") {
+        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
             return Err(syntax(format!("SET {} needs a value", name)));
         }
-        let shown = if name == "next" { "transaction_read_only".to_string() } else { name.clone() };
+        let shown = match name.as_str() {
+            "next" => "transaction_read_only".to_string(),
+            "next_isolation" => "transaction_isolation".to_string(),
+            n => n.to_string(),
+        };
         let bad = |v: &str| (1231, "42000", format!("Variable '{}' can't be set to the value of '{}'", shown, v));
         // The value: a word, or an expression.
         let mut text = &sql[toks[p[2]].start..toks[p[p.len() - 1]].end];
@@ -193,6 +215,9 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
             "foreign_key_checks" => Change::ForeignKeys(if default { true } else { on()? }),
             "transaction_read_only" | "tx_read_only" | "next" => Change::ReadOnly { next: name == "next", on: if default { false } else { on()? } },
+            "transaction_isolation" | "tx_isolation" | "next_isolation" => {
+                Change::Isolation { next: name == "next_isolation", level: if default { Isolation::default() } else { Isolation::read(&shown_value).ok_or_else(|| bad(&shown_value))? } }
+            }
             "block_encryption_mode" => Change::Cipher(rules::cipher_bits(if default { nadb_sql::aes::MODES[0] } else { &shown_value }).map_err(|e| if e.contains("not supported") { (1235, "42000", e) } else { (1231, "42000", e) })?),
             "sql_mode" => {
                 if !matches!(v, Value::Text(_)) && !default {
@@ -214,6 +239,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             let is_default = match &change {
                 Change::Autocommit(on) | Change::ForeignKeys(on) => *on,
                 Change::ReadOnly { on, .. } => !on,
+                Change::Isolation { level, .. } => *level == Isolation::default(),
                 Change::SqlMode(m) => m == rules::DEFAULT_SQL_MODE,
                 Change::TimeZone(_, off) => *off == 0,
                 Change::Cipher(m) => *m == 0,
@@ -276,9 +302,16 @@ pub fn writes(st: &nadb_sql::ast::Stmt) -> bool {
     }
 }
 
+/// START TRANSACTION WITH CONSISTENT SNAPSHOT (among its parts).
+pub fn with_snapshot(sql: &str) -> bool {
+    let toks = tokenize(sql).unwrap_or_default();
+    toks.iter().any(|t| matches!(&t.tok, Tok::Word(w) if w.eq_ignore_ascii_case("SNAPSHOT")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nadb_sql::session::Isolation as Level;
     use nadb_sql::ast::Stmt;
 
     /// Values here are constants only; `@v` is the variable v.
@@ -334,7 +367,12 @@ mod tests {
         assert_eq!(set("SET time_zone='Europe/Paris'"), Err(1298));
         assert_eq!(set("SET time_zone=5"), Err(1232));
         assert_eq!(set("SET TRANSACTION READ ONLY"), Ok(vec![ReadOnly { next: true, on: true }]));
-        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"), Ok(vec![ReadOnly { next: false, on: false }]));
+        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"), Ok(vec![Isolation { next: false, level: Level::ReadCommitted }, ReadOnly { next: false, on: false }]));
+        assert_eq!(set("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"), Ok(vec![Isolation { next: true, level: Level::ReadUncommitted }]));
+        assert_eq!(set("SET @@transaction_isolation='read-committed'"), Ok(vec![Isolation { next: true, level: Level::ReadCommitted }]));
+        assert_eq!(set("SET transaction_isolation=2"), Ok(vec![Isolation { next: false, level: Level::RepeatableRead }]));
+        assert_eq!(set("SET SESSION transaction_isolation='READ COMMITTED'").unwrap_err().0, 1231);
+        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL NOPE").unwrap_err().0, 1064);
         assert_eq!(set("SET @@transaction_read_only=1"), Ok(vec![ReadOnly { next: true, on: true }]));
         assert_eq!(set("SET transaction_read_only=ON"), Ok(vec![ReadOnly { next: false, on: true }]));
         assert_eq!(begins("start transaction with consistent snapshot, read only;"), Ok(Some(true)));
