@@ -708,3 +708,115 @@ kk> SELECT id FROM w_rows.txt WHERE h + 0 = 1
 kk> SHOW WARNINGS
 kk> SELECT id FROM w_rows.txt ORDER BY id FOR UPDATE SKIP LOCKED
 kk> SELECT id FROM w_rows.x FOR UPDATE SKIP LOCKED
+# SELECT on the table is not seen for the columns of a table that is written,
+# where the rights to write are all on the database (or everywhere): only
+# SELECT on the database, or on the column.
+root> CREATE USER w_a IDENTIFIED BY 'Pw_1x'
+root> CREATE TABLE w_rows.at (a INT PRIMARY KEY, b INT, c INT)
+root> CREATE TABLE w_rows.au (a INT PRIMARY KEY, x INT)
+root> CREATE SQL SECURITY INVOKER VIEW w_rows.ai AS SELECT a, b, c AS k FROM w_rows.at WHERE b > 0
+root> GRANT INSERT, UPDATE, DELETE ON w_rows.* TO w_a
+root> GRANT SELECT ON w_rows.at TO w_a
+root> GRANT SELECT ON w_rows.au TO w_a
+root> GRANT SELECT ON w_rows.ai TO w_a
+aa+ w_a Pw_1x w_rows
+aa> SELECT b FROM at FOR UPDATE
+aa> DELETE FROM at
+aa> DELETE FROM at WHERE b = -1
+aa> DELETE FROM at WHERE 1 = 0 ORDER BY b LIMIT 1
+aa> DELETE x FROM at x JOIN at y ON x.c = y.c WHERE 1 = 0
+aa> DELETE x FROM at x JOIN at y ON y.b = 1 WHERE 1 = 0
+aa> DELETE x FROM at x JOIN at y USING (b)
+aa> DELETE x, y FROM at x JOIN at y WHERE y.b = -1
+aa> DELETE FROM at WHERE EXISTS (SELECT 1 FROM au z WHERE z.x = at.b)
+aa> DELETE FROM at WHERE EXISTS (SELECT 1 FROM au z WHERE z.x = 1)
+aa> DELETE FROM at WHERE a = 1 AND 1 = 0
+aa> DELETE FROM at WHERE b = -12345
+aa> DELETE IGNORE FROM at
+aa> DELETE IGNORE FROM at WHERE b = 2
+aa> DELETE IGNORE FROM at WHERE b = -12345
+aa> UPDATE IGNORE at SET b = 1 WHERE b = 2
+aa> UPDATE at SET b = 1 WHERE b = -12345
+aa> UPDATE at SET b = 1 ORDER BY c LIMIT 1
+aa> UPDATE at SET b = 1
+aa> UPDATE at SET b = DEFAULT
+aa> UPDATE at SET b = b
+aa> UPDATE at SET b = 1 WHERE b = 1
+aa> UPDATE at SET b = 1 WHERE EXISTS (SELECT x FROM au)
+aa> UPDATE at x JOIN au y ON y.x = 1 SET x.b = 1
+aa> UPDATE at x JOIN au y USING (a) SET x.b = 1
+aa> UPDATE at x JOIN (SELECT x FROM au) y ON y.x = 1 SET x.b = 1
+# (MySQL does not mind a column of a derived table that nothing uses.)
+aa= UPDATE at x JOIN (SELECT x FROM au) y SET x.b = 1
+aa> UPDATE at x JOIN (SELECT * FROM au) y SET x.b = 1
+aa> UPDATE at x JOIN au y SET x.b = 1 WHERE EXISTS (SELECT x FROM au)
+aa> UPDATE at x JOIN au y SET x.b = 1 WHERE EXISTS (SELECT * FROM au)
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = 5
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = b
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE b = VALUES(b)
+aa> INSERT INTO at (a) VALUES (1) AS n (z) ON DUPLICATE KEY UPDATE b = z
+aa> INSERT INTO at (a) SELECT b FROM at WHERE 1 = 0
+aa> INSERT INTO at SET a = 2, b = a
+aa> REPLACE INTO at SET a = 2, b = a
+aa> DELETE FROM ai
+aa> DELETE FROM ai WHERE b = -1
+root> REVOKE SELECT ON w_rows.ai FROM w_a
+root> GRANT SELECT (a, b, k) ON w_rows.ai TO w_a
+aa> DELETE FROM ai WHERE b = -1
+aa> UPDATE ai SET b = 1 WHERE k = -1
+aa> INSERT INTO ai (a) VALUES (1) ON DUPLICATE KEY UPDATE b = b
+root> GRANT SELECT (b) ON w_rows.at TO w_a
+aa> DELETE FROM at WHERE b = -1
+aa> DELETE FROM at WHERE c = -1
+aa> DELETE FROM ai WHERE b = -1
+aa> DELETE FROM ai WHERE k = -1
+# ... if one of them is on the table, it is seen. (MySQL reads the rights on
+# a connection's database at USE.)
+root> REVOKE UPDATE ON w_rows.* FROM w_a
+root> GRANT UPDATE ON w_rows.at TO w_a
+aa> USE w_rows
+aa> INSERT INTO at (a) VALUES (1) ON DUPLICATE KEY UPDATE c = c
+aa> UPDATE at SET c = 1 WHERE c = 1
+aa> INSERT INTO at SET a = 2, b = a
+root> GRANT SELECT ON w_rows.* TO w_a
+aa> USE w_rows
+aa> INSERT INTO at SET a = 2, b = a
+aa> DELETE FROM at WHERE c = -1
+# The new row reads itself with SELECT on its columns.
+root> CREATE USER w_b IDENTIFIED BY 'Pw_1x'
+root> GRANT INSERT, UPDATE ON w_rows.at TO w_b
+ab+ w_b Pw_1x w_rows
+ab> INSERT INTO at SET a = 3, b = a
+ab> INSERT INTO at (a, b) VALUES (3, DEFAULT)
+ab> INSERT INTO at (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a
+root> CREATE VIEW w_rows.av AS SELECT a, b FROM w_rows.at
+root> GRANT INSERT, UPDATE ON w_rows.av TO w_b
+# (nadb does not run the alias through a view.)
+ab= INSERT INTO av (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a
+ab> INSERT INTO av (a) VALUES (3) ON DUPLICATE KEY UPDATE b = VALUES(a)
+root> GRANT SELECT (a) ON w_rows.at TO w_b
+ab> INSERT INTO at SET a = 4, b = a
+ab> INSERT INTO at (a) VALUES (3) AS n ON DUPLICATE KEY UPDATE b = n.a + 1
+# SHOW COLUMNS, DESCRIBE and SHOW INDEX: of the rights on a database SELECT.
+root> CREATE USER w_c IDENTIFIED BY 'Pw_1x'
+root> GRANT INSERT, UPDATE, DELETE, CREATE ON w_rows.* TO w_c
+ac+ w_c Pw_1x w_rows
+ac> SHOW COLUMNS FROM at
+ac> SHOW FULL COLUMNS FROM ai
+ac> DESCRIBE at b
+ac> SHOW INDEX FROM at
+ac> SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'w_rows' AND TABLE_NAME = 'at'
+root> GRANT UPDATE (b) ON w_rows.at TO w_c
+ac> SHOW COLUMNS FROM at
+root> GRANT DELETE ON w_rows.ai TO w_c
+ac> SHOW COLUMNS FROM ai
+root> GRANT SELECT ON w_rows.* TO w_c
+ac> USE w_rows
+ac> SHOW COLUMNS FROM ai
+# With DELETE and UPDATE on the table itself SELECT on it is seen.
+root> CREATE USER w_d IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT, UPDATE, DELETE ON w_rows.at TO w_d
+ad+ w_d Pw_1x w_rows
+ad> DELETE FROM at WHERE b = -1
+ad> DELETE IGNORE FROM at WHERE b = -1
+ad> UPDATE at SET b = 1 WHERE b = -1

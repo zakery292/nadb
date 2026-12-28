@@ -69,6 +69,17 @@ conditions, `GROUP BY`, `ORDER BY`, `HAVING`, window clauses, subqueries and
 the columns a write sets. MySQL lets a forbidden column stand in a derived
 table or CTE as long as nothing outside uses it; nadb refuses that (1143).
 
+One rule of MySQL is easy to trip over, and nadb has it too. Where the rights
+to write are all on the database (or global), SELECT on the *table* does not
+count for the columns that an UPDATE, a DELETE or an INSERT reads of the table
+it writes: `UPDATE ON app.*` with `SELECT ON app.orders` refuses
+`UPDATE orders SET n = n + 1` (1143). SELECT on the database or on the columns
+counts, and so does SELECT on the table once one of the rights to write is
+there too. An UPDATE of several tables asks this of every table it names.
+
+`SHOW COLUMNS`, `DESCRIBE` and `SHOW INDEX` take any right on the table or a
+column of it; of the rights on its database only SELECT.
+
 Deliberately **not** copied from MySQL:
 - Host-qualified users (`'bob'@'10.%'`). Source-network limits are an
   attribute of the user instead, so `bob` is one user, not several.

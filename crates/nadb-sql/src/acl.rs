@@ -426,6 +426,11 @@ impl Access {
         self.allows(privilege, db, Some(tbl)) || self.cols(db, tbl).any(|c| c.col.eq_ignore_ascii_case(col) && has(&c.privs, privilege))
     }
 
+    /// ... but not on its table: on the database or everywhere, or on itself.
+    pub fn column_beside(&self, privilege: &str, db: &str, tbl: &str, col: &str) -> bool {
+        self.allows(privilege, db, None) || self.cols(db, tbl).any(|c| c.col.eq_ignore_ascii_case(col) && has(&c.privs, privilege))
+    }
+
     /// `privilege` on some column.
     pub fn some_column(&self, privilege: &str, db: &str, tbl: &str) -> bool {
         self.allows(privilege, db, Some(tbl)) || self.cols(db, tbl).any(|c| has(&c.privs, privilege))
@@ -439,6 +444,13 @@ impl Access {
     /// May it know of the table? Any right on it or a column of it.
     pub fn sees(&self, db: &str, tbl: &str) -> bool {
         crate::infoschema::is_info_schema(db) || self.on_table(db, tbl) || self.cols(db, tbl).next().is_some()
+    }
+
+    /// May it list the columns and keys of the table (SHOW, DESCRIBE)? Any
+    /// right on the table or a column of it; of one on the database, SELECT.
+    pub fn describes(&self, db: &str, tbl: &str) -> bool {
+        self.sees(db, tbl) && (crate::infoschema::is_info_schema(db) || self.allows("SELECT", db, None) || self.cols(db, tbl).next().is_some()
+            || self.grants.iter().any(|(d, t, p)| d == db && t == tbl && p.iter().any(|p| of_data(p) && p != CREATE_TEMPORARY)))
     }
 
     pub fn sees_db(&self, db: &str) -> bool {

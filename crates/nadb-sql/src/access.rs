@@ -33,7 +33,7 @@ pub fn check(st: &Stmt, cat: &Catalog, acl: &Acl, s: &Session, a: &Access) -> R 
     if a.all {
         return Ok(());
     }
-    Check { cat, acl, db: &s.database, a, depth: 0 }.stmt(st)
+    Check { cat, acl, db: &s.database, a, depth: 0, asked: &[], exists: None }.stmt(st)
 }
 
 /// A SELECT that reads the moment its transaction began with (`then`) has
@@ -77,6 +77,11 @@ struct Src<'c> {
     db: String,
     tbl: String,
     cols: Cols<'c>,
+    /// The rights to write that MySQL asked of it before its columns are
+    /// read (none: only SELECT): see `above`.
+    asked: &'static [&'static str],
+    /// Is it changed itself? Then so is what is under it, if it is a view.
+    target: bool,
 }
 
 enum Cols<'c> {
@@ -84,6 +89,8 @@ enum Cols<'c> {
     Of(&'c crate::catalog::TableDef),
     /// A subquery's: what it reads was looked at there.
     Named(Vec<String>),
+    /// The new row of an INSERT: a name of it, and the column it is for.
+    Row(Vec<(String, String)>),
     /// Not known here: a name that nothing else has may be one of these.
     Any,
 }
@@ -94,6 +101,10 @@ struct Check<'c> {
     db: &'c str,
     a: &'c Access,
     depth: usize,
+    /// `Src::asked` of every table named: an UPDATE of several asks each.
+    asked: &'static [&'static str],
+    /// The SELECT of the EXISTS looked at (its * reads nothing).
+    exists: Option<&'c Select>,
 }
 
 impl<'c> Check<'c> {
@@ -197,7 +208,7 @@ impl<'c> Check<'c> {
         if a.all {
             return Ok(());
         }
-        f(&Check { cat: self.cat, acl: self.acl, db: "", a, depth: self.depth + 1 }, v).map_err(|_| broken(v))
+        f(&Check { cat: self.cat, acl: self.acl, db: "", a, depth: self.depth + 1, asked: &[], exists: None }, v).map_err(|_| broken(v))
     }
 
     /// What writing `cols` (None: whole rows) through db.tbl takes, if it is a
@@ -279,7 +290,47 @@ impl<'c> Check<'c> {
                 }
             }
         };
-        Src { binding, db: db.into(), tbl: tbl.into(), cols }
+        Src { binding, db: db.into(), tbl: tbl.into(), cols, asked: self.asked, target: false }
+    }
+
+    /// MySQL looks for the rights to write on the database first. Are they
+    /// all there, it does not look at those on the table: then SELECT on the
+    /// table is not seen when its columns are read, only on the database or
+    /// on the column.
+    fn above(&self, t: &Src) -> bool {
+        !t.asked.is_empty() && !self.own(&t.db, &t.tbl) && t.asked.iter().all(|w| self.a.allows(w, &t.db, None))
+    }
+
+    /// SELECT on a column of a table that a name stands for.
+    fn reads(&self, t: &Src, col: &str) -> R {
+        if !self.column("SELECT", &t.db, &t.tbl, col) || self.above(t) && !self.a.column_beside("SELECT", &t.db, &t.tbl, col) {
+            return Err(self.on_column("SELECT", &t.tbl, col));
+        }
+        if t.target { self.reads_under(t, col) } else { Ok(()) }
+    }
+
+    /// ... on what is under it, if it is a column of a view. (That the view
+    /// may be read was asked before.)
+    fn reads_under(&self, t: &Src, col: &str) -> R {
+        self.within(&t.db, &t.tbl, &|inner, v| {
+            let sel = v.query_text();
+            let mut res = Ok(());
+            for (q, n) in columns_under(v, col) {
+                let scope = sel.from.iter().flat_map(|f| inner.scope(f, &sel.joins)).filter(|s| q.map_or_else(|| matches!(&s.cols, Cols::Of(d) if d.column(n).is_some()), |q| q.eq_ignore_ascii_case(&s.binding)));
+                for s in scope {
+                    res = res.and_then(|_| inner.reads(&Src { asked: t.asked, target: true, ..s }, n));
+                }
+            }
+            res
+        })
+    }
+
+    /// Is SELECT on the whole of it enough to read any column, whatever is
+    /// asked beside?
+    fn plain(&self, db: &str, tbl: &str) -> bool {
+        is_info_schema(db) || self.own(db, tbl)
+            || self.a.allows("SELECT", db, Some(tbl)) && self.view_at(&format!("{}.{}", db, tbl)).is_none()
+                && (self.a.allows("SELECT", db, None) || !["INSERT", "UPDATE", "DELETE"].iter().any(|w| self.a.allows(w, db, None)))
     }
 
     fn scope(&self, table: &'c TableRef, joins: &'c [Join]) -> Vec<Src<'c>> {
@@ -311,6 +362,7 @@ impl<'c> Check<'c> {
         let mut titles: Vec<&str> = Vec::new();
         for i in &sel.items {
             match i {
+                SelItem::Wild(_) if self.exists.is_some_and(|q| std::ptr::eq(q, sel)) && !self.asked.is_empty() => {}
                 SelItem::Wild(of) => self.star(of.as_deref(), scopes)?,
                 SelItem::Joined(_) => self.star(None, scopes)?,
                 SelItem::Expr(e, alias) => {
@@ -349,7 +401,7 @@ impl<'c> Check<'c> {
                 let has = |side: &[Src], n: &str| side.iter().any(|t| match &t.cols {
                     Cols::Of(d) => d.column(n).is_some(),
                     Cols::Named(c) => c.iter().any(|c| c.eq_ignore_ascii_case(n)),
-                    Cols::Any => true,
+                    Cols::Any | Cols::Row(_) => true,
                 });
                 for (side, other) in [(l, r), (r, l)] {
                     for t in side {
@@ -370,6 +422,9 @@ impl<'c> Check<'c> {
         for t in scopes.last().into_iter().flatten().filter(|t| of.is_none_or(|w| w.eq_ignore_ascii_case(&t.binding))) {
             if let Cols::Of(def) = &t.cols {
                 self.every("SELECT", (&t.db, &t.tbl), def)?;
+                if self.above(t) {
+                    def.shown().iter().try_for_each(|c| self.reads(t, &c.name))?;
+                }
             }
         }
         Ok(())
@@ -389,7 +444,8 @@ impl<'c> Check<'c> {
             res = match x {
                 Expr::Col(q, n) if n == "*" => self.star(q.as_deref(), scopes),
                 Expr::Col(q, n) => self.read(q.as_deref(), n, scopes),
-                Expr::Subquery(q) | Expr::Exists(q) => self.names(q, scopes),
+                Expr::Exists(q) => Check { exists: Some(q), ..*self }.names(q, scopes),
+                Expr::Subquery(q) => self.names(q, scopes),
                 _ => Ok(()),
             };
         });
@@ -403,7 +459,9 @@ impl<'c> Check<'c> {
             return Ok(());
         }
         // (Of a name of three parts, the table's: that may ask one too many.)
-        let q = q.filter(|q| !q.starts_with(USING_LEFT)).map(|q| q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q));
+        // (MySQL asks nothing of what USING compares beyond SELECT.)
+        let using = q.is_some_and(|q| q.starts_with(USING_LEFT));
+        let q = q.filter(|_| !using).map(|q| q.rsplit(crate::query::upsert::OF_DB).next().unwrap_or(q));
         let mut lacks = None;
         for scope in scopes.iter().rev() {
             let (mut found, mut maybe) = (false, false);
@@ -411,10 +469,18 @@ impl<'c> Check<'c> {
                 match &t.cols {
                     Cols::Of(def) if def.column(n).is_some() => {
                         found = true;
-                        if !self.column("SELECT", &t.db, &t.tbl, n) {
+                        if !using {
+                            self.reads(t, n)?;
+                        } else if !self.column("SELECT", &t.db, &t.tbl, n) {
                             return Err(self.on_column("SELECT", &t.tbl, n));
                         }
                     }
+                    // (A value of the new row, by the column it is for.)
+                    Cols::Row(names) => if let Some((_, col)) = names.iter().find(|c| c.0.eq_ignore_ascii_case(n)) {
+                        found = true;
+                        // (Of a view MySQL asks only what is under it.)
+                        if self.view_at(&format!("{}.{}", t.db, t.tbl)).is_some() { self.reads_under(t, col)? } else { self.reads(t, col)? }
+                    },
                     // (Whether there is such a column is not said.)
                     Cols::Of(_) if !self.allows("SELECT", &t.db, &t.tbl) => drop(lacks.get_or_insert_with(|| t.tbl.clone())),
                     Cols::Of(_) => {}
@@ -482,8 +548,10 @@ impl<'c> Check<'c> {
                 for t in tables_updated(u) {
                     self.through("UPDATE", self.of(t), Some(&set_of(t)))?;
                 }
-                let reads = u.sets.iter().map(|(_, _, e)| e).chain(&u.filter).chain(u.order_by.iter().map(|(e, _)| e));
-                self.changes(&u.table, &u.joins, &tables_updated(u), scope, reads.collect())
+                let reads = u.sets.iter().map(|(_, _, e)| e).filter(|e| !is_default(e)).chain(&u.filter).chain(u.order_by.iter().map(|(e, _)| e));
+                let one = u.joins.is_empty() && u.table.sub.is_none();
+                let several = Check { asked: if one { &[] } else { &["UPDATE"] }, ..*self };
+                several.changes(&u.table, &u.joins, &tables_updated(u), &["UPDATE"], reads.collect())
             }
             Stmt::Delete(d) => {
                 let of = tables_deleted(d, self.db);
@@ -491,8 +559,7 @@ impl<'c> Check<'c> {
                     self.need("DELETE", self.of(t))?;
                     self.through("DELETE", self.of(t), None)?;
                 }
-                let scope = self.scope(&d.table, &d.joins);
-                self.changes(&d.table, &d.joins, &of, scope, d.filter.iter().chain(d.order_by.iter().map(|(e, _)| e)).collect())
+                self.changes(&d.table, &d.joins, &of, &["DELETE"], d.filter.iter().chain(d.order_by.iter().map(|(e, _)| e)).collect())
             }
             Stmt::CreateTable(ct) => {
                 let t = self.split(&ct.name);
@@ -533,7 +600,7 @@ impl<'c> Check<'c> {
                 // Its tables are in its own database unless they say, and
                 // none is temporary (1352).
                 let depth = self.depth + usize::from(t.0 != self.db);
-                Check { cat: self.cat, acl: self.acl, db: t.0, a: self.a, depth }.select(&v.select)
+                Check { cat: self.cat, acl: self.acl, db: t.0, a: self.a, depth, asked: &[], exists: None }.select(&v.select)
             }
             Stmt::DropTable { temporary: true, .. } => Ok(()),
             Stmt::DropView { names, .. } => names.iter().try_for_each(|n| self.need_there("DROP", self.split(n))),
@@ -624,52 +691,62 @@ impl<'c> Check<'c> {
         if let Some((sel, true)) = sel {
             self.names(sel, &mut Vec::new())?;
         }
-        let of_rows = tables_in_exprs(i.rows.iter().flatten());
-        if !of_rows.is_empty() && self.tables(&of_rows)? {
-            // (A plain name is the row's own column.)
-            for e in i.rows.iter().flatten() {
-                let mut res = Ok(());
-                walk(e, &mut |x| if let (Ok(()), Expr::Subquery(q) | Expr::Exists(q)) = (&res, x) {
-                    res = self.names(q, &mut Vec::new());
-                });
-                res?;
-            }
+        // What the new row reads of itself takes SELECT, as if of the table.
+        let asked: &[&str] = if i.replace { &["INSERT", "DELETE"] } else if i.on_duplicate.is_empty() { &["INSERT"] } else { &["INSERT", "UPDATE"] };
+        let target = || Src { binding: t.1.to_lowercase(), db: t.0.into(), tbl: t.1.into(), cols: def.map_or(Cols::Any, Cols::Of), asked, target: true };
+        let some = self.tables(&tables_in_exprs(i.rows.iter().flatten()))?;
+        let plain = self.plain(t.0, t.1);
+        if some || !plain {
+            let mut scopes = vec![vec![target()]];
+            i.rows.iter().flatten().filter(|e| !is_default(e)).try_for_each(|e| self.expr(e, &mut scopes))?;
         }
         if i.on_duplicate.is_empty() {
             return Ok(());
         }
         self.write("UPDATE", t, Some(i.on_duplicate.iter().map(|(c, _)| c.as_str())))?;
         self.tables(&tables_in_exprs(i.on_duplicate.iter().map(|(_, e)| e)))?;
-        if self.allows("SELECT", t.0, t.1) && i.select.is_none() && !i.on_duplicate.iter().any(|(_, e)| asks(e)) {
+        if plain && i.select.is_none() && !i.on_duplicate.iter().any(|(_, e)| asks(e)) {
             return Ok(());
         }
-        let mut scope = vec![Src { binding: t.1.to_lowercase(), db: t.0.into(), tbl: t.1.into(), cols: def.map_or(Cols::Any, Cols::Of) }];
+        let mut scope = vec![target()];
         if let Some((name, names)) = &i.row_alias {
-            scope.push(Src { binding: name.to_lowercase(), db: String::new(), tbl: String::new(), cols: Cols::Named(names.clone().unwrap_or_default()) });
+            let of: Vec<String> = match i.columns.as_ref().filter(|c| !c.is_empty()) {
+                Some(c) => c.clone(),
+                None => def.iter().flat_map(|d| d.shown()).map(|c| c.name.clone()).collect(),
+            };
+            let cols = Cols::Row(names.clone().unwrap_or_else(|| of.clone()).into_iter().zip(of).collect());
+            scope.push(Src { binding: name.to_lowercase(), cols, ..target() });
         }
         if let Some(sel) = i.select.as_ref().filter(|s| s.from.is_some()) {
             scope.extend(self.scope(sel.from.as_ref().unwrap(), &sel.joins));
         }
         let mut scopes = vec![scope];
-        i.on_duplicate.iter().try_for_each(|(_, e)| self.expr(e, &mut scopes))
+        i.on_duplicate.iter().filter(|(_, e)| !is_default(e)).try_for_each(|(_, e)| self.expr(e, &mut scopes))
     }
 
     /// The rest of an UPDATE or DELETE: SELECT on the columns it reads, of
-    /// the tables it changes (`of`) and of those joined to them.
-    fn changes(&self, table: &'c TableRef, joins: &'c [Join], of: &[&TableRef], scope: Vec<Src<'c>>, reads: Vec<&'c Expr>) -> R {
+    /// the tables it changes (`of`, for which `asked` was) and of those
+    /// joined to them.
+    fn changes(&self, table: &'c TableRef, joins: &'c [Join], of: &[&TableRef], asked: &'static [&'static str], reads: Vec<&'c Expr>) -> R {
         self.tables(&tables_in_exprs(reads.iter().copied()))?;
         let whole = |t: &TableRef| is_info_schema(self.db_of(t)) || self.allows("SELECT", self.db_of(t), &t.name);
         let joined = tables_joined(table, joins);
         let others: Vec<&TableRef> = joined.iter().copied().filter(|t| !of.iter().any(|o| std::ptr::eq(*o, *t))).collect();
         self.tables(&others)?;
         // (A view may be named where it cannot be changed.)
-        if joined.iter().all(|t| whole(t)) && !reads.iter().any(|e| asks(e)) {
+        if joined.iter().all(|t| whole(t) && self.plain(self.db_of(t), &t.name)) && !reads.iter().any(|e| asks(e)) {
             return Ok(());
         }
         for (at, t) in std::iter::once(table).chain(joins.iter().map(|j| &j.table)).enumerate() {
             if let Some(q) = &t.sub {
                 let mut near = if t.lateral { vec![self.scope(table, &joins[..at.max(1) - 1])] } else { Vec::new() };
                 self.names(q, &mut near)?;
+            }
+        }
+        let mut scope = self.scope(table, joins);
+        for (s, t) in scope.iter_mut().zip(std::iter::once(table).chain(joins.iter().map(|j| &j.table))) {
+            if of.iter().any(|o| std::ptr::eq(*o, t)) {
+                (s.asked, s.target) = (asked, true);
             }
         }
         let mut scopes = vec![scope];
@@ -726,7 +803,7 @@ impl<'c> Check<'c> {
             Show::CreateDatabase { name, .. } => if self.a.sees_db(name) { Ok(()) } else { Err(self.on_db(name)) },
             Show::Columns { table, .. } | Show::Index(table) => {
                 let t = self.of(table);
-                if self.a.sees(t.0, t.1) || !there(t) { Ok(()) } else { Err(self.on_table("SELECT", t.1)) }
+                if self.a.describes(t.0, t.1) || !there(t) { Ok(()) } else { Err(self.on_table("SELECT", t.1)) }
             }
             // The definition: a view's is for those who may read all of it.
             Show::CreateTable(table) | Show::CreateView(table) => {
@@ -742,6 +819,20 @@ impl<'c> Check<'c> {
             _ => Ok(()),
         }
     }
+}
+
+/// The word DEFAULT for a value: no column.
+fn is_default(e: &Expr) -> bool {
+    matches!(e, Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT"))
+}
+
+/// The names that a column of a view stands for, in its SELECT.
+fn columns_under<'v>(v: &'v View, col: &str) -> Vec<(Option<&'v str>, &'v str)> {
+    let mut out = Vec::new();
+    if let Some(SelItem::Expr(e, _)) = v.def.columns.iter().position(|d| d.name.eq_ignore_ascii_case(col)).and_then(|i| v.query_text().items.get(i)) {
+        walk(e, &mut |x| if let Expr::Col(q, n) = x { out.push((q.as_deref(), n.as_str())) });
+    }
+    out
 }
 
 /// Is there a subquery in it?
@@ -966,6 +1057,69 @@ mod tests {
             ("EXPLAIN UPDATE inv SET b = 1", 1356),
             ("EXPLAIN UPDATE all_ SET y = 1", 1345),
         ] {
+            assert_eq!(code(&db, sql), want, "{}", sql);
+        }
+    }
+
+    /// As measured on MySQL 8.0: SELECT on the table is not seen where the
+    /// rights to write are all on the database.
+    #[test]
+    fn select_on_the_table_beside_rights_to_write_on_the_database() {
+        let writes = ("ann", "app", "*", "INSERT,UPDATE,DELETE");
+        let reads = [("ann", "app", "t", "SELECT"), ("ann", "app", "u", "SELECT"), ("ann", "app", "i", "SELECT")];
+        let cases = [
+            ("DELETE FROM t", 0),
+            ("DELETE FROM t WHERE b = 1", 1143),
+            ("DELETE FROM t ORDER BY b LIMIT 1", 1143),
+            ("DELETE x FROM t x JOIN t y ON x.b = y.b", 1143),
+            ("DELETE x FROM t x JOIN t y ON y.b = 1", 0),
+            ("DELETE x FROM t x JOIN t y USING (b)", 0),
+            ("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x = t.b)", 1143),
+            ("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x = 1)", 0),
+            ("UPDATE t SET b = 1", 0),
+            ("UPDATE t SET b = DEFAULT", 0),
+            ("UPDATE t SET b = b", 1143),
+            ("UPDATE t SET b = 1 WHERE EXISTS (SELECT x FROM u)", 0),
+            // An UPDATE of several tables asks UPDATE of each.
+            ("UPDATE t JOIN u ON u.x = 1 SET t.b = 1", 1143),
+            ("UPDATE t JOIN (SELECT * FROM u) y SET t.b = 1", 1143),
+            ("UPDATE t JOIN u SET t.b = 1 WHERE EXISTS (SELECT x FROM u)", 1143),
+            ("UPDATE t JOIN u SET t.b = 1 WHERE EXISTS (SELECT * FROM u)", 0),
+            ("INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE b = 5", 0),
+            ("INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE b = b", 1143),
+            ("INSERT INTO t (a) VALUES (1) AS n (z) ON DUPLICATE KEY UPDATE b = z", 1143),
+            ("INSERT INTO t (a, b) VALUES (1, a)", 1143),
+            ("INSERT INTO t (a, b) VALUES (1, DEFAULT)", 0),
+            ("INSERT INTO t (a) SELECT b FROM t", 0),
+            ("DELETE FROM i WHERE d = 1", 1143),
+            ("INSERT INTO i (a) VALUES (1) ON DUPLICATE KEY UPDATE d = VALUES(a)", 1143),
+            ("INSERT INTO i (a) VALUES (1) AS n ON DUPLICATE KEY UPDATE d = n.a", 1356),
+            ("SELECT b FROM t FOR UPDATE", 0),
+        ];
+        let view = "CREATE SQL SECURITY INVOKER VIEW i AS SELECT a, d FROM t WHERE b > 0";
+        let db = setup(&[&[writes][..], &reads].concat(), &[]);
+        db.ok(view);
+        for (sql, want) in cases {
+            assert_eq!(code(&db, sql), want, "{}", sql);
+        }
+        // On the view's columns: then it is the table under it.
+        let db = setup(&[writes, reads[0]], &[("ann", "app", "i", "a", "SELECT"), ("ann", "app", "i", "d", "SELECT"), ("ann", "app", "t", "a", "SELECT")]);
+        db.ok(view);
+        for (sql, want) in [("DELETE FROM i WHERE d = 1", 1356), ("DELETE FROM i WHERE a = 1", 0), ("DELETE FROM t WHERE a = 1", 0), ("DELETE FROM t WHERE b = 1", 1143), ("DELETE FROM i", 0)] {
+            assert_eq!(code(&db, sql), want, "{}", sql);
+        }
+        // SELECT on the database, or a right to write on the table: seen.
+        for more in [("ann", "app", "*", "INSERT,UPDATE,DELETE,SELECT"), ("ann", "app", "t", "INSERT,UPDATE,DELETE")] {
+            let mut grants = reads.to_vec();
+            if more.2 == "*" { grants.push(more) } else { grants[0] = ("ann", "app", "t", "SELECT,INSERT,UPDATE,DELETE") }
+            let db = setup(&grants, &[]);
+            for sql in ["DELETE FROM t WHERE b = 1", "UPDATE t SET b = b", "INSERT INTO t (a, b) VALUES (1, a)"] {
+                assert_eq!(code(&db, sql), 0, "{} {}", more.2, sql);
+            }
+        }
+        // To list a table's columns, a right on the database must be SELECT.
+        let db = setup(&[writes, ("ann", "app", "t", "DELETE")], &[]);
+        for (sql, want) in [("SHOW COLUMNS FROM u", 1142), ("SHOW INDEX FROM u", 1142), ("SHOW COLUMNS FROM t", 0)] {
             assert_eq!(code(&db, sql), want, "{}", sql);
         }
     }
