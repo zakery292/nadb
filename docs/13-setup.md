@@ -1,8 +1,8 @@
 # 13. Setup: from the download to a cluster
 
-Status: built: `nadb try`, `nadb setup` in the terminal, the settings file,
-`nadb install` and `nadb uninstall`, and the release files. Not built: the
-same guide in a browser, and adding or replacing a node of a running cluster.
+Status: built: `nadb try`, `nadb setup` in the terminal and in a browser, the settings file,
+`nadb install` and `nadb uninstall`, and the release files. Not built:
+adding or replacing a node of a running cluster.
 
 nadb is one file: server, commands and web console. It needs nothing else.
 
@@ -70,7 +70,25 @@ first account. A machine that has a node or data on it is never touched.
   `nadb uninstall --data` on each machine.
 - **The key** is made by setup, goes through ssh into `/etc/nadb/cluster.key` of each machine and is in no other
   file. Keep a copy of it somewhere safe.
+- **`tls = require`** in the plan is fine: the first account is made over TLS.
 - **Firewalls** are not changed. Red says which ports are closed.
+
+**In a browser:**
+
+    ./nadb setup --web
+
+prints one address and leads through the same steps on a page. It is for the machine
+where setup runs: it listens on 127.0.0.1 only. If the browser is on another one,
+`ssh -L PORT:127.0.0.1:PORT user@machine` there first, with the port of the address on both
+sides; the text says it in full. `--web PORT` names a port, `--plan FILE` takes the
+machines from your file, `--user NAME` names the account.
+
+- The address opens once. Every request needs its token, and other web sites in the
+  same browser are refused.
+- The cluster key never goes to the page. A password that was made up is shown there
+  once; if the page was closed before, the terminal says it at the end.
+- It ends when the cluster runs, or after 30 minutes without a click. Ctrl-C ends it at any time. The
+  same command goes on from there, and the page can undo it too.
 
 Without questions:
 

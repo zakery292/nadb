@@ -114,3 +114,5 @@ no digits are lost. Binary values (`{"hex": ...}`) are shown as hex.
 - `check.html`, `check.css`, `js/check.js`, `js/check-report.js`: the page of `nadb check --page` and
   its report (doc 12). They are built into the program and no part of the console
 - `js/util.js`: DOM helpers, formatting, fetch with timeout, the JSON re-indenter
+- `setup.html`, `setup.css`, `js/setup.js`: the page of `nadb setup --web` (docs/13), served by
+  `crates/nadb/src/setup_page.rs` and not by a node.

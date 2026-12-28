@@ -23,6 +23,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 chmod +x nadb-*-linux-x86_64 && mv nadb-*-linux-x86_64 nadb
 ./nadb try                              # three nodes on this machine, to look at
 ./nadb setup                            # a real cluster on machines that ssh reaches: asks, looks, shows the plan, does it
+./nadb setup --web                      # the same as a page in your browser
 ```
 
 For Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12). What `setup` does, how to
