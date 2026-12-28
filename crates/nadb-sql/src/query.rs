@@ -8872,6 +8872,16 @@ mod tests {
             select(&sel, &cat, &db, &mut ctx, &quiet).unwrap();
             assert_eq!(ctx.more.warned().n, (sql == "SELECT LN(0) IS NULL") as u64, "{}", sql);
         }
+        // A long IN list of literals: as each item compared in turn.
+        for (sql, want) in [
+            ("SELECT id, v * 1 IN (1,2,3,4,5,100) FROM c ORDER BY id", "1,1 2,0 3,NULL 4,1"),
+            ("SELECT id, v * 1 NOT IN (1,2,3,4,5,NULL) FROM c ORDER BY id", "1,0 2,NULL 3,NULL 4,NULL"),
+            ("SELECT id, v + 0.0 IN (1,2,3,4,5.0,100) FROM c ORDER BY id", "1,1 2,0 3,NULL 4,1"),
+            ("SELECT id, CONCAT(s, '') IN ('A','x','y','z','w') FROM c ORDER BY id", "1,1 2,0 3,NULL 4,0"),
+            ("SELECT id, v * 1 IN ('5','x','y','z','100') FROM c ORDER BY id", "1,1 2,0 3,NULL 4,1"),
+        ] {
+            assert_eq!(run_q(sql).0, want, "{}", sql);
+        }
         // A part that warns says it for each row, as MySQL's select list.
         assert_eq!(run_q("SELECT v + ('4x' + 0) FROM c"), ("9 1 NULL 104".into(), 4));
         assert_eq!(run_q("SELECT v + 1/0 FROM c"), ("NULL NULL NULL NULL".into(), 4));

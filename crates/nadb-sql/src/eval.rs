@@ -737,6 +737,82 @@ fn eval_seen(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
     v
 }
 
+/// `e IN (list)`, each item worked out and compared in turn.
+fn eval_in(e: &Expr, list: &[Expr], not: bool, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
+    let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
+    // Collations first: a mix is refused whatever the values are.
+    let all: Vec<&Expr> = std::iter::once(e).chain(list.iter()).collect();
+    let m = mode_all(&all, "IN", ctx)?;
+    let v = ev(e, ctx)?;
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    for item in list {
+        let mut w = ev(item, ctx)?;
+        if is_numeric(&v) {
+            crate::binfn::as_number(item, &mut w);
+        }
+        match compare_in(&v, &w, m) {
+            Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
+            None => saw_null = true,
+            _ => {}
+        }
+    }
+    Ok(if saw_null { Value::Null } else { Value::Int(not as i64) })
+}
+
+/// A long IN list of literals, as a statement compares with it: its
+/// values, how text compares, and the whole numbers sorted.
+struct InList {
+    e: Expr,
+    list: Vec<Expr>,
+    mode: Option<TextMode>,
+    vals: Vec<Value>,
+    ints: Option<Vec<i64>>,
+}
+
+const IN_SLOTS: usize = 64;
+
+thread_local! {
+    static IN_LISTS: std::cell::RefCell<Vec<Option<(usize, u64, Rc<InList>)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The list of `e IN (list)` made ready once for the statement, on this
+/// thread (None: as before, for a mode that is an error or warns).
+fn in_list(e: &Expr, list: &[Expr], ctx: &mut Ctx) -> Result<Option<Rc<InList>>, String> {
+    let (at, serial) = (list.as_ptr() as usize, ctx.more.serial);
+    let slot = (at >> 4) % IN_SLOTS;
+    let found = IN_LISTS.with_borrow_mut(|l| {
+        if l.is_empty() {
+            l.resize(IN_SLOTS, None);
+        }
+        // (The same list, not another one made where a dropped one was.)
+        match &l[slot] {
+            Some((a, s, p)) if *a == at && *s == serial && p.list == list && p.e == *e => Some(p.clone()),
+            _ => None,
+        }
+    });
+    if found.is_some() {
+        return Ok(found);
+    }
+    let all: Vec<&Expr> = std::iter::once(e).chain(list.iter()).collect();
+    let before = ctx.more.warned();
+    let mode = mode_all(&all, "IN", ctx);
+    let said = ctx.more.warned();
+    ctx.more.put_warned(before);
+    // (One that warns, or fails, is worked out for each row as before.)
+    let Ok(mode) = mode.map_err(|_| ()).and_then(|m| if said.n > 0 { Err(()) } else { Ok(m) }) else { return Ok(None) };
+    let vals: Vec<Value> = list.iter().map(|x| if let Expr::Lit(l) = x { lit_value(l) } else { Value::Null }).collect();
+    let ints = vals.iter().map(|v| if let Value::Int(i) = v { Some(*i) } else { None }).collect::<Option<Vec<i64>>>().map(|mut v| {
+        v.sort_unstable();
+        v
+    });
+    let p = Rc::new(InList { e: e.clone(), list: list.to_vec(), mode, vals, ints });
+    IN_LISTS.with_borrow_mut(|l| l[slot] = Some((at, serial, p.clone())));
+    Ok(Some(p))
+}
+
 fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx) -> Result<Value, String> {
     let ev = |x: &Expr, ctx: &mut Ctx| eval(x, row, ctx);
     if let (true, Expr::Func(f, a)) = (crate::zone::named(), e) {
@@ -906,21 +982,20 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 }
             }
         }
-        Expr::In { e, list, not } => {
-            // Collations first: a mix is refused whatever the values are.
-            let all: Vec<&Expr> = std::iter::once(e.as_ref()).chain(list.iter()).collect();
-            let m = mode_all(&all, "IN", ctx)?;
+        Expr::In { e, list, not } if list.len() > 4 && ctx.more.serial != 0 && list.iter().all(|x| matches!(x, Expr::Lit(_)) && !crate::binfn::is_hex(x)) => {
+            let Some(p) = in_list(e, list, ctx)? else {
+                return eval_in(e, list, *not, row, ctx);
+            };
             let v = ev(e, ctx)?;
             if v.is_null() {
                 return Ok(Value::Null);
             }
+            if let (Value::Int(i), Some(ints)) = (&v, &p.ints) {
+                return Ok(Value::Int((ints.binary_search(i).is_ok() != *not) as i64));
+            }
             let mut saw_null = false;
-            for item in list {
-                let mut w = ev(item, ctx)?;
-                if is_numeric(&v) {
-                    crate::binfn::as_number(item, &mut w);
-                }
-                match compare_in(&v, &w, m) {
+            for w in &p.vals {
+                match compare_in(&v, w, p.mode) {
                     Some(Ordering::Equal) => return Ok(Value::Int(!not as i64)),
                     None => saw_null = true,
                     _ => {}
@@ -932,6 +1007,7 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 Value::Int(*not as i64)
             }
         }
+        Expr::In { e, list, not } => return eval_in(e, list, *not, row, ctx),
         Expr::Between { e, lo, hi, not } => {
             let (v, mut l, mut h) = (ev(e, ctx)?, ev(lo, ctx)?, ev(hi, ctx)?);
             if is_numeric(&v) {
