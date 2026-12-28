@@ -109,7 +109,7 @@ fn a_clean_stop_waits_for_nobody_and_a_crash_does() {
     net.run(3_000);
     assert_eq!(net.leader(), Some(1));
     // The witness is in step, and node 0 may know of a write that 1 lost.
-    let mut net = Net { nodes: std::mem::take(&mut net.nodes), ..crashed };
+    let mut net = Net { now: net.now, nodes: std::mem::take(&mut net.nodes), ..crashed };
     net.start(1, false);
     assert!(!net.nodes[&1].may_stop_clean());
     net.run(5_000);
