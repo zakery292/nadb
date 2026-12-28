@@ -1044,7 +1044,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // A read of a few rows by key does not wait behind long ones, nor
                 // does one of the accounts (a MySQL connection makes them
                 // before a statement: inserts waited seconds for them).
-                let short = ahead >= queries.2 && matches!(&stmt, Stmt::Select(sel) if nadb_sql::query::is_point_read(sel, &cat, &opts.session(&db)));
+                let short = ahead >= queries.2 && matches!(&stmt, Stmt::Select(sel) if looked(false, || nadb_sql::query::is_point_read(sel, &cat, &opts.session(&db))));
                 let slot = Slot::take(&querying);
                 let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
                 let mut ctx = Ctx::new(wall, random_seed());
@@ -1540,7 +1540,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut seen = crate::rowlocks::Ranges::default();
                 // A panic in a statement fails that statement, not the loop
                 // (review of 56dc6bc: an overflow in SUBSTRING killed a thread).
-                let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !nadb_sql::query::is_point_write(&r.stmt, cat, &session);
+                let trial = r.back.is_none() && matches!(r.stmt, Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) && !looked(true, || nadb_sql::query::is_point_write(&r.stmt, cat, &session));
                 let most = if trial && tried_here(&r.stmt, cat, &r.opts, &session) { TRIAL_ROWS } else { usize::MAX };
                 let step: Result<bool, String> = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_store::cpu::within(most, || {
                 let tb = r.tx.and_then(|id| txs.get(&id)).map(|t| &*t.batch).unwrap_or(&empty_batch);
@@ -3350,7 +3350,14 @@ fn searches_beside(st: &Stmt, opts: &SqlOpts, cat: Option<&Catalog>, db: &str) -
 const TRIAL_ROWS: usize = 512;
 
 fn tried_here(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> bool {
-    !opts.long && opts.temp().is_none() && nadb_sql::query::is_plain_write(st, cat, session)
+    !opts.long && opts.temp().is_none() && looked(false, || nadb_sql::query::is_plain_write(st, cat, session))
+}
+
+/// A look at a statement on the loop's own thread (which plan, which
+/// thread): if it fails, `or`, the careful answer. The statement then runs
+/// where a failure costs it alone, never the node (P315).
+fn looked(or: bool, f: impl FnOnce() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(or)
 }
 
 /// Does a write look for its rows on a thread (it may take long)?
@@ -3362,7 +3369,7 @@ fn on_a_thread(st: &Stmt, cat: &Catalog, opts: &SqlOpts, session: &Session) -> b
         Stmt::AlterStep => true,
         _ => false,
     };
-    looks && !nadb_sql::query::is_point_write(st, cat, session) && !tried_here(st, cat, opts, session)
+    looks && !looked(true, || nadb_sql::query::is_point_write(st, cat, session)) && !tried_here(st, cat, opts, session)
 }
 
 /// Is this the COMMIT of a transaction that wrote, and read so much that a
@@ -4730,6 +4737,13 @@ mod display_tests {
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    #[test]
+    fn a_look_that_fails_gives_the_careful_answer() {
+        assert!(looked(true, || panic!("a plan of the loop's thread")));
+        assert!(!looked(false, || panic!("a plan of the loop's thread")));
+        assert!(looked(false, || true) && !looked(true, || false));
+    }
 
     #[test]
     fn a_panicking_worker_gives_its_slot_back() {
