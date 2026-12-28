@@ -758,7 +758,7 @@ pub(crate) fn planning<'c>(cat: &'c Catalog, s: &Session) -> Cow<'c, Catalog> {
     arranged(cat, s).map_or(Cow::Borrowed(cat), Cow::Owned)
 }
 
-fn held(t: &TableDef, cat: &Catalog, s: &Session) -> bool {
+pub(crate) fn held(t: &TableDef, cat: &Catalog, s: &Session) -> bool {
     cat.rows.is_none() && s.access.as_ref().is_some_and(|a| held_to(a, &cat.acl, t).is_some())
 }
 
@@ -877,7 +877,10 @@ impl Guarded<'_> {
         let rk = row_key(&g.of, &pk);
         let Some(row) = self.rd.get(&rk) else { return false };
         let ok = g.passes(&row);
-        if ok && keep {
+        // (Only looked at: it is read again if the statement comes to it.)
+        if self.rd.takes() {
+            self.rd.refused(&rk);
+        } else if ok && keep {
             let mut held = self.held.borrow_mut();
             held.0 += row.len();
             if held.0 <= HELD {
@@ -906,6 +909,8 @@ impl Guarded<'_> {
                 }
                 if self.admits(g, &k, &v, true) {
                     out.push((g.shown(&k), v));
+                } else if is_row(&k) {
+                    self.rd.refused(&k);
                 }
             }
             let Some(last) = last.filter(|_| more) else { return (out, false) };
@@ -939,6 +944,22 @@ impl Guarded<'_> {
 }
 
 impl Reader for Guarded<'_> {
+    fn recorded(&self) -> bool {
+        self.rd.recorded()
+    }
+    fn refused(&self, k: &[u8]) {
+        match self.of(k) {
+            None => self.rd.refused(k),
+            Some(g) => {
+                if let Some(g) = g {
+                    self.rd.refused(&g.real(k))
+                }
+            }
+        }
+    }
+    fn takes(&self) -> bool {
+        self.rd.takes()
+    }
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         let Some(g) = self.of(k) else { return self.rd.get(k) };
         let g = g?;
@@ -946,7 +967,12 @@ impl Reader for Guarded<'_> {
         if let Some(row) = self.held.borrow_mut().1.remove(&k) {
             return Some(row);
         }
-        self.rd.get(&k).filter(|v| self.admits(&g, &k, v, false))
+        let v = self.rd.get(&k)?;
+        if !self.admits(&g, &k, &v, false) {
+            self.rd.refused(&k);
+            return None;
+        }
+        Some(v)
     }
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
         match self.of(start) {

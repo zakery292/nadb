@@ -700,6 +700,24 @@ impl<'c> Check<'c> {
                 }
                 Ok(())
             }
+            // CHECK takes SELECT, the others INSERT too; on a column is enough.
+            Show::Upkeep(op, tables) => {
+                for t in tables {
+                    let (db, tbl) = self.of(t);
+                    if is_info_schema(db) || self.own(db, tbl) {
+                        continue;
+                    }
+                    for what in ["SELECT", "INSERT"].into_iter().take(if *op == Upkeep::Check { 1 } else { 2 }) {
+                        if !self.some_column(what, db, tbl) {
+                            self.need(what, (db, tbl))?;
+                        }
+                    }
+                    if *op == Upkeep::Check && self.view_at(&format!("{}.{}", db, tbl)).is_some() {
+                        self.tables(&[t])?; // (what it reads)
+                    }
+                }
+                Ok(())
+            }
             Show::Tables { db, .. } => {
                 let db = db.as_deref().unwrap_or(self.db);
                 if db.is_empty() || self.a.sees_db(db) { Ok(()) } else { Err(self.on_db(db)) }

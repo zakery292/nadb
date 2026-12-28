@@ -820,3 +820,95 @@ fn temporary_tables() {
     let z = Session { temp: Some(3), time_zone: "+02:00".into(), offset: 120, ..who(&d, "u", None, &[("user_id", "ann")]) };
     run(&z, &[("CREATE TEMPORARY TABLE t AS SELECT * FROM t", "ok 2"), ("SELECT at FROM t WHERE id = 1", "2026-01-01 02:00:00")]);
 }
+
+/// A correlated subquery many rows ask is read once for all of them
+/// (members.rs): of the allowed rows, and of the columns granted.
+#[test]
+fn subqueries_asked_by_many_rows() {
+    let d = db();
+    d.ok("CREATE TABLE p (id INT PRIMARY KEY, k INT)");
+    for t in ["t", "mine"] {
+        d.ok(&format!("CREATE TABLE {} (id INT PRIMARY KEY, k INT, i INT, v INT, owner VARCHAR(20), KEY (i))", t));
+    }
+    for n in 0..200 {
+        let row = format!("({}, {}, {}, {}, '{}')", n, n % 50, n % 50, n, if n % 3 == 0 { "ann" } else { "bob" });
+        d.ok(&format!("INSERT INTO p VALUES ({}, {})", n, n % 60));
+        d.ok(&format!("INSERT INTO t VALUES {}", row));
+        if n % 3 == 0 {
+            d.ok(&format!("INSERT INTO mine VALUES {}", row));
+        }
+    }
+    protect(&d, "t", false);
+    policy(&d, "t", ("own", Cmd::All, false, "", "owner = session('user_id')", ""));
+    d.ok("CREATE VIEW w AS SELECT * FROM t");
+    let s = who(&d, "u", None, &[("user_id", "ann")]);
+    let bob = who(&d, "u", None, &[("user_id", "bob")]);
+    for k in ["k", "i"] {
+        for ask in [
+            "(SELECT COUNT(*) FROM $ x WHERE x.@ = p.k)",
+            "(SELECT SUM(v) + MAX(v) FROM $ x WHERE x.@ = p.k)",
+            "(SELECT IFNULL(MIN(v), -1) FROM $ x WHERE x.@ = p.k AND v > 20)",
+            "EXISTS (SELECT 1 FROM $ x WHERE x.@ = p.k)",
+            "NOT EXISTS (SELECT COUNT(*) FROM $ x WHERE x.@ = p.k)",
+            "(SELECT MAX(v) FROM $ x WHERE x.@ = p.k AND owner <> 'ann')",
+        ] {
+            let sql = |t: &str| format!("SELECT id, {} FROM p ORDER BY id", ask.replace('$', t).replace('@', k));
+            let want = d.q(&sql("mine"));
+            assert_eq!(d.ask(&sql("t"), &s), want, "{}", ask);
+            assert_eq!(d.ask(&sql("w"), &s), want, "{}", ask);
+            assert!(!ask.starts_with("(SELECT COUNT") || d.ask(&sql("t"), &bob) != want);
+        }
+    }
+    // The columns, in the same places.
+    sys(&d, "CREATE TABLE column_grants (user VARCHAR(80) NOT NULL, host VARCHAR(255) NOT NULL, db VARCHAR(64) NOT NULL, tbl VARCHAR(64) NOT NULL, col VARCHAR(64) NOT NULL, privs VARCHAR(512) NOT NULL, PRIMARY KEY (user, host, db, tbl, col))");
+    sys(&d, "INSERT INTO users VALUES ('c', '%')");
+    sys(&d, "INSERT INTO grants VALUES ('c', '%', 'app', 'p', 'SELECT')");
+    for c in ["k", "i", "id"] {
+        sys(&d, &format!("INSERT INTO column_grants VALUES ('c', '%', 'app', 't', '{}', 'SELECT')", c));
+    }
+    let s = who(&d, "c", None, &[("user_id", "ann")]);
+    for k in ["k", "i"] {
+        let sql = |what: &str, t: &str| format!("SELECT id, (SELECT {} FROM {} x WHERE x.{} = p.k) FROM p ORDER BY id", what, t, k);
+        assert_eq!(d.ask(&sql("MAX(id)", "t"), &s), d.q(&sql("MAX(id)", "mine")));
+        assert_eq!([refused(&d, "c", &sql("MAX(id)", "t")), refused(&d, "c", &sql("MAX(v)", "t"))], [None, Some(1143)]);
+    }
+}
+
+/// SHOW WARNINGS and CHECK TABLE say nothing of hidden rows.
+#[test]
+fn what_is_said_of_hidden_rows() {
+    let d = db();
+    d.ok("CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20), v VARCHAR(20), KEY kv (v))");
+    d.ok("INSERT INTO t VALUES (1, 'ann', 'mine1x'), (2, 'bob', 'secret'), (3, 'ann', '7')");
+    protect(&d, "t", false);
+    policy(&d, "t", ("own", Cmd::All, false, "", "owner = session('user_id')", ""));
+    d.ok("CREATE VIEW few AS SELECT * FROM t WHERE id > 1");
+    let s = who(&d, "u", None, &[("user_id", "ann")]);
+    let said = |sql: &str, s: &Session| {
+        let mut ctx = Ctx::new(NOW, 42);
+        let Stmt::Select(sel) = Db::stmt(sql) else { panic!() };
+        select(&sel, &d.cat(), &d, &mut ctx, s).unwrap();
+        ctx.more.warned().list.into_iter().map(|w| w.text).collect::<Vec<_>>().join("; ")
+    };
+    for sql in ["SELECT v + 0 FROM t", "SELECT id FROM t WHERE v + 0 > 5", "SELECT id FROM t WHERE CAST(v AS SIGNED) + 0 > 5 ORDER BY v + 0"] {
+        assert!(!said(sql, &s).contains("secret") && said(sql, &s).contains("'mine1x'"), "{}", said(sql, &s));
+        assert!(said(sql, &d.s).contains("'secret'"));
+    }
+    // A row the view leaves out.
+    let through = said("SELECT id FROM few WHERE v + 0 > 5", &s);
+    assert!(!through.contains("mine1x") && !through.contains("secret"), "{}", through);
+    let w = said("SELECT id FROM few WHERE v + 0 = v", &who(&d, "boss", None, &[]));
+    assert!(w.contains("'secret'"), "{}", w);
+    // An index entry of a hidden row is gone, and one is there without a row.
+    let t = d.cat().get("app.t").unwrap().clone();
+    let (a, b) = (prefix(t.id, t.indexes[0].id), prefix(t.id, t.indexes[0].id + 1));
+    let check = |s: &Session| {
+        let Stmt::Show(Show::Upkeep(op, tables)) = Db::stmt("CHECK TABLE t") else { panic!() };
+        let rs = crate::upkeep::run(op, &tables, &d.cat(), &d, &mut Ctx::new(NOW, 42), s).unwrap();
+        rs.rows.iter().map(|r| r[3].to_text().unwrap()).collect::<Vec<_>>().join("; ")
+    };
+    assert_eq!((check(&s), check(&d.s)), ("OK".into(), "OK".into()));
+    let entry = Reader::scan(&d, &a, &b, 9).into_iter().last().unwrap().0;
+    d.apply(&crate::exec::Batch { changes: [(entry, None)].into() });
+    assert_eq!((&check(&s)[..], &check(&d.s)[..]), ("Corrupt", "index 'kv' lacks the entries of 1 rows; Corrupt"));
+}

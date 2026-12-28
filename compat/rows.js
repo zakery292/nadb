@@ -310,6 +310,50 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
     is('after CONVERT TO', (await get(c, 'SELECT DISTINCT owner FROM k', ann))[0], ['ann']);
   }
 
+  // --- warnings, CHECK TABLE, KILL
+  await R(`DROP TABLE IF EXISTS ${DB}.said, ${DB}.q`, `CREATE TABLE ${DB}.said (id INT PRIMARY KEY, owner VARCHAR(20), v VARCHAR(20), k INT, KEY (k))`, `INSERT INTO ${DB}.said VALUES (1,'ann','mine1x',1),(2,'bob','hidden2x',2),(3,'ann','3',3)`, `ALTER TABLE ${DB}.said ENABLE ROW SECURITY`, `CREATE POLICY own ON ${DB}.said USING (owner = session('user_id'))`);
+  {
+    const heard = async (x, q) => { await x.query(q); return JSON.stringify((await x.query('SHOW WARNINGS'))[0]); };
+    for (const q of ['SELECT v + 0 FROM said', 'SELECT id FROM said WHERE v + 0 > 5', 'SELECT CAST(v AS SIGNED) FROM said ORDER BY v + 0', 'SELECT SUM(v + 0) FROM said', 'UPDATE IGNORE said SET k = k WHERE CAST(v AS SIGNED) = 77']) {
+      const w = await heard(c, hint(ann) + q);
+      is(`warnings: ${q}`, [w.includes('mine1x'), w.includes('hidden')], [true, false]);
+    }
+    is('warnings: a token is in none', (await heard(c, `${hint(ann)}SELECT 'x' && 1`)).includes(ann.slice(0, 20)), false);
+    const dup = await heard(c, `${hint(ann)}INSERT IGNORE INTO said VALUES (2, 'ann', 'z', 9)`);
+    is('warnings: a hidden duplicate', [dup.includes('Duplicate'), dup.includes('hidden')], [true, false]);
+    is('CHECK TABLE', (await c.query(`${hint(ann)}CHECK TABLE said`))[0].map((r) => r.Msg_text), ['OK']);
+    is('ANALYZE TABLE without SELECT', await err((await open('w_rs_svc', 'p')).query('ANALYZE TABLE nadb_system.users')), 1142);
+    const [x, y] = [await open('w_rs_svc', 'p'), await open('w_rs_plain', 'p')];
+    const id = (z) => col(z, 'SELECT CONNECTION_ID()').then((r) => r[0]);
+    is('KILL of another account', [await err(y.query(`KILL ${await id(x)}`)), await err(y.query(`KILL QUERY ${await id(x)}`)), await err(y.query(`KILL ${await id(root)}`))], [1095, 1095, 1095]);
+    is('KILL: it is still there', await ids(x, ann), [1, 3]);
+    is('KILL: none of that id', await err(y.query('KILL 4000000000')), 1094);
+    is('PROCESSLIST: its own', (await y.query('SHOW PROCESSLIST'))[0].every((r) => r.User === 'w_rs_plain'), true);
+    const its = await id(x);
+    const slow = err(x.query(`${hint(ann)}SELECT SLEEP(20) FROM said`));
+    await new Promise((r) => setTimeout(r, 400));
+    is('KILL QUERY of its own', [await err((await open('w_rs_svc', 'p')).query(`KILL QUERY ${its}`)), (await slow) in { 0: 1, 1317: 1 }], [0, true]);
+    is('KILL by an administrator', [await err(root.query(`KILL ${its}`)), (await err(x.query('SELECT 1'))) !== 0], [0, true]);
+  }
+
+  // --- SKIP LOCKED: not what is hidden, neither shown nor held
+  await R(`CREATE TABLE ${DB}.q (id INT PRIMARY KEY, owner VARCHAR(20), k INT, KEY (k))`, `INSERT INTO ${DB}.q VALUES (1,'ann',1),(2,'bob',2),(3,'ann',3),(4,'bob',4),(5,'ann',5),(7,'ann',7)`, `ALTER TABLE ${DB}.q ENABLE ROW SECURITY`, `CREATE POLICY own ON ${DB}.q USING (owner = session('user_id'))`);
+  for (const by of ['id', 'k']) {
+    const [x, y, z] = [await open('w_rs_svc', 'p'), await open('w_rs_svc', 'p'), await open('w_rs_svc', 'p')];
+    const r2 = await mysql.createConnection({ host, port: Number(port), user: process.env.NADB_USER || 'root', password: process.env.NADB_PWD || '', database: DB });
+    for (const t of [x, y, z, r2]) await t.query('BEGIN');
+    const next = (t, who, tail = 'LIMIT 1') => col(t, `${who ? hint(who) : ''}SELECT id FROM q WHERE ${by} > 0 ORDER BY ${by} ${tail} FOR UPDATE SKIP LOCKED`);
+    is(`SKIP LOCKED by ${by}: one each`, [await next(x, ann), await next(y, ann)], [[1], [3]]);
+    is(`SKIP LOCKED by ${by}: hidden ones are free`, await col(r2, `SELECT id FROM q WHERE owner = 'bob' ORDER BY id FOR UPDATE SKIP LOCKED`), [2, 4]);
+    is(`SKIP LOCKED by ${by}: the rest`, await next(z, ann, ''), [5, 7]);
+    is(`SKIP LOCKED by ${by}: of the other's`, await next(z, bob, ''), []);
+    for (const t of [x, y, z]) await t.query('ROLLBACK');
+    await x.query('BEGIN');
+    is(`SKIP LOCKED by ${by}: held hidden ones say nothing`, [await next(x, ann, ''), await col(y, `${hint(ann)}SELECT COUNT(*) FROM q FOR UPDATE SKIP LOCKED`)], [[1, 3, 5, 7], [0]]);
+    for (const t of [x, r2]) await t.query('ROLLBACK');
+    for (const t of [x, y, z, r2]) await t.end();
+  }
+
   // --- a transaction that reads an earlier moment: rights and policies of now
   for (const level of ['REPEATABLE READ', 'READ COMMITTED', 'SERIALIZABLE']) {
     const T = `${DB}.m`;

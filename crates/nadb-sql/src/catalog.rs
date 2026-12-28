@@ -459,6 +459,11 @@ pub type ParWork<'a> = dyn Fn(&mut ParRows) + Sync + 'a;
 pub const PAGE_BYTES: usize = 1 << 20;
 
 pub trait Reader {
+    /// Every row read is kept for a transaction's COMMIT: read no more than
+    /// is needed.
+    fn recorded(&self) -> bool {
+        false
+    }
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
     /// Keys in [start, end), at most `limit`.
     fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> Vec<(Vec<u8>, Vec<u8>)>;
@@ -503,6 +508,14 @@ pub trait Reader {
     /// range on several threads.
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         self.visit(start, end, &mut |k, v| !keep(v) || f(k, v))
+    }
+    /// The row just read is not one the statement wants (SKIP LOCKED leaves
+    /// it to others).
+    fn refused(&self, _key: &[u8]) {}
+    /// Every row read is the statement's from then on, unless `refused`: do
+    /// not read ahead.
+    fn takes(&self) -> bool {
+        false
     }
     /// Read a long range on several threads (nadb-store `View::parallel`);
     /// false, having done nothing, if this reader or range is not for that.

@@ -50,6 +50,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Character sets | A column holds what its set holds: ascii 7-bit, latin1 as MySQL's (Windows-1252), utf8mb3 and ucs2 no characters past U+FFFF, utf8mb4 everything; other sets everything. A text it cannot hold is refused (1366, `Incorrect string value: '\xC3\xA9' for column 'v' at row n`) by INSERT, UPDATE, a generated column and ALTER, in every sql_mode (MySQL stores `?` with a warning under IGNORE or without strict mode). `CONVERT(x USING cs)` and `CAST(x AS CHAR CHARACTER SET cs)` give `?` for those characters. Inside, text is UTF-8 whatever the set: `HEX`, `LENGTH` of a latin1 column and the `_latin1` / `_ascii` introducers count UTF-8 bytes (MySQL: the set's). `CONVERT TO CHARACTER SET binary` makes byte columns (latin1 text its latin1 bytes); ENUM and SET then stay text (MySQL: bytes). A foreign key's columns must go together (3780): integers of one size and sign, texts of one set and collation (two collations that compare alike, as two `_ci` of one set, are taken), at CREATE and ALTER with checks on; tables made before keep working |
 | Too large | Whole numbers past 64 bits, and decimals past 38 digits (MySQL: 65), are error 1690, never a wrong number |
 | Decimals | Exact, with MySQL's digits: `AVG(int)` has 4, `/` adds 4, `(1/3)*3` is 1.0000. A text in a sum is the number it starts with |
+| Sums of DOUBLEs | `SUM` and `AVG` of DOUBLE values are exact (the rounding of each addition is not kept); MySQL adds one by one, so its last digits can differ: `SUM(m - CAST('4.5' AS DOUBLE))` -50.17 where MySQL gives -50.170000000000016, 0 where it gives -4.44e-16. DECIMAL sums are MySQL's to the digit, a GROUP BY that MySQL runs through a temporary table included (its running sum is held at the argument's digits) |
 | `COLLATE` in a query | Decides the comparison or the order; no index then |
 | User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
@@ -432,7 +433,59 @@ without FULL, 64 KiB with it), with `<secret>` for passwords.
 An account sees its own connections. nadb has no PROCESS privilege: who may
 manage accounts (CREATE USER on `*.*`) sees all, as does everyone while there
 are no accounts. The table cannot be joined with others yet (1235), and does
-not exist for `nadb sql` and the HTTP API. `KILL` is not supported.
+not exist for `nadb sql` and the HTTP API.
+
+## KILL
+
+`KILL [CONNECTION | QUERY] id` is for the connections of the node that is
+asked, by the id they have there. An account may end its own; the others
+(1095) take the right to manage accounts, as SHOW PROCESSLIST.
+
+- The statement ends with 1317 within a fraction of a second (`GET_LOCK`: a
+  second), also one that waits for a row. Its transaction stays open after
+  `KILL QUERY`, with what it wrote before; `KILL` closes the connection and
+  rolls it back. `SELECT SLEEP(n)` alone gives 1 and no error, as in MySQL.
+- A `CREATE`, `ALTER` or `DROP` that runs cannot be stopped: `KILL` is refused
+  then (1235). A `COMMIT`, and an INSERT of rows that are being written, are
+  carried to their end and answer so.
+- A client that goes away has the same effect: a write of its that still
+  waits for a row does not happen later.
+
+## Warnings
+
+`SHOW WARNINGS`, `SHOW ERRORS` (both with `LIMIT`), `SHOW COUNT(*) WARNINGS |
+ERRORS`, `@@warning_count`, `@@error_count` and the count in the OK and EOF
+packets tell of the last statement; every other statement begins a new list.
+1024 are kept, the others counted; `sql_notes = 0` leaves notes out.
+There is a warning, with MySQL's code and words, for:
+
+- what a write did not do: rows left out by `INSERT IGNORE`, tables that
+  `IF EXISTS` did not find and `IF NOT EXISTS` found;
+- `/`, `%`, `DIV` by 0 and the logarithm of 0 or less in a query;
+- a text that is no number or date where one is asked for: in `+ - * / %`,
+  `|` and its like, `CAST`, the rounding functions and those of dates; a text
+  that `CAST` cuts; a `GROUP_CONCAT` that is cut;
+- old ways of writing: `&&`, `||`, `!`, `BINARY x`, `VALUES(c)`, `:=`,
+  `SQL_CALC_FOUND_ROWS`, `utf8`, `utf8mb3`, widths of integers, `ZEROFILL`;
+- a `sql_mode` with one of strict mode's parts without the others.
+
+There is **none** where MySQL has one for: a text compared with a number, or
+taken for true or false (`WHERE t = 5`, `AND '5a'`); a second index on the same
+columns (1831); `HOUR`, `UNIX_TIMESTAMP` and `TIMESTAMPDIFF` of a text that is
+no date; a `DECIMAL` that is cut to its type's largest; the statement as MySQL
+rewrote it, after `EXPLAIN` (1003); `CREATE DATABASE IF NOT EXISTS` and `DROP
+DATABASE IF EXISTS` (nadb knows databases by their tables). A query that sorts
+or leaves rows out may work a value out more or fewer times than MySQL, and
+warns as often. `max_error_count` over 1024 is refused.
+
+## ANALYZE, OPTIMIZE, CHECK, REPAIR TABLE
+
+They answer with MySQL's rows. `CHECK TABLE` reads every row, looks its
+entries up in each index and counts the entries, whatever words follow it
+(`QUICK`, `FAST`: 120,000 rows with an index in 0.3 s); it reads one node's
+copy, the Peacekeeper's. nadb keeps no statistics, so `ANALYZE` has nothing to
+do; nor has `OPTIMIZE`, which says so in a note. Histograms are refused (1235),
+and `CHECKSUM TABLE`.
 
 ## Settings of a connection
 
@@ -558,9 +611,10 @@ of them only in the type of a column) and 52 by accepted ones. How to run both: 
 ## Known gaps (open)
 
 - **Accepted, but not done** (no error, so easy to miss; found by the feature
-  list): `SET` of anything but the settings above (such as
-  `group_concat_max_len`: GROUP_CONCAT is not cut); named time zones in `CONVERT_TZ`
+  list): `SET` of anything but the settings above; named time zones in `CONVERT_TZ`
   give NULL, as in MySQL without zone tables.
+- `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE v = t.v`, with a column of the
+  SELECT: refused; `VALUES(column)` works.
 - A number of more than 38 digits is refused (1690); digits after the 30th
   decimal are rounded away where MySQL shows them. `SQL_CALC_FOUND_ROWS` belongs to
   the statement's first SELECT; MySQL also takes it in brackets before a UNION and

@@ -670,6 +670,65 @@ impl Iterator for TableIter {
     }
 }
 
+/// Records in engine order that can be continued elsewhere.
+pub trait Versions: Iterator<Item: std::borrow::Borrow<Rec>> {
+    /// Go on at the first record at or after (key, version).
+    fn goto(&mut self, key: &[u8], ver: Version);
+}
+
+/// Of each key its newest record at or below `at` only. A row changed ten
+/// thousand times has as many records: after a few it goes past them (P253:
+/// each UPDATE of such a row walked through all).
+pub struct Visible<I> {
+    it: I,
+    at: Version,
+    key: Option<Vec<u8>>,
+}
+
+const STEPS: usize = 4;
+
+impl<I: Versions> Visible<I> {
+    pub fn new(it: I, at: Version) -> Visible<I> {
+        Visible { it, at, key: None }
+    }
+}
+
+impl<I: Versions> Iterator for Visible<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        use std::borrow::Borrow;
+        let mut steps = 0;
+        loop {
+            let item = self.it.next()?;
+            let r: &Rec = item.borrow();
+            let done = self.key.as_ref() == Some(&r.key);
+            if !done && r.ver <= self.at {
+                self.key.get_or_insert_with(Vec::new).clone_from(&r.key);
+                return Some(item);
+            }
+            steps += 1;
+            let to = if done { 0 } else { self.at };
+            if steps >= STEPS && to < r.ver {
+                steps = 0;
+                self.it.goto(&r.key, to);
+            }
+        }
+    }
+}
+
+impl Versions for TableIter {
+    fn goto(&mut self, key: &[u8], ver: Version) {
+        *self = self.t.clone().seek(key, ver);
+    }
+}
+
+impl Versions for LevelIter {
+    fn goto(&mut self, key: &[u8], ver: Version) {
+        self.i = self.tables.partition_point(|t| t.last_key.as_slice() < key);
+        self.cur = self.tables.get(self.i).map(|t| t.seek(key, ver));
+    }
+}
+
 /// One level of disjoint tables (sorted by key) read as a single stream,
 /// opening one table at a time.
 pub struct LevelIter {

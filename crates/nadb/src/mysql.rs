@@ -14,6 +14,7 @@
 //!
 //! Not yet: TLS.
 
+use nadb_sql::warn::{Level, Warned, Warning};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -777,7 +778,7 @@ fn local_ctx() -> nadb_sql::eval::Ctx {
 }
 
 /// SLEEP and BENCHMARK on a connection's own thread: until the client is gone.
-fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
+fn patience(s: &TcpStream, stop: nadb_store::cpu::Stop) -> Option<nadb_sql::funcs::PauseFn> {
     use std::time::{Duration, Instant};
     let s = s.try_clone().ok()?;
     let looked = std::sync::Mutex::new(Instant::now());
@@ -791,10 +792,14 @@ fn patience(s: &TcpStream) -> Option<nadb_sql::funcs::PauseFn> {
             } else {
                 nadb_store::cpu::blocking(|| std::thread::sleep(left.min(STEP)));
             }
+            if stop.load(Ordering::Relaxed) {
+                return Err(nadb_store::cpu::STOPPED.into());
+            }
             let mut looked = looked.lock().unwrap_or_else(|e| e.into_inner());
             if looked.elapsed() >= STEP {
                 *looked = Instant::now();
                 if crate::is_gone(&s) {
+                    stop.store(true, Ordering::Relaxed);
                     return Err("Query execution was interrupted".into());
                 }
             }
@@ -867,6 +872,9 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("circularity in the window dependency graph", 3580, "HY000"),
         ("' is defined twice", 3591, "HY000"),
         ("as window function is not supported yet", 1235, "42000"),
+        ("histogram is not supported yet", 1235, "42000"),
+        ("in locking clause.", 3568, "HY000"),
+        ("to database 'information_schema'", 1044, "42000"),
         ("<window function>(distinct ..)", 1235, "42000"),
         ("groups is not supported yet", 1235, "42000"),
         ("can't group on '", 1056, "42000"),
@@ -1045,6 +1053,17 @@ fn state_of(code: u16) -> &'static str {
 
 /// Error text as MySQL writes it where drivers parse it (Sequelize reads
 /// the value and key out of "Duplicate entry 'v' for key 'k'").
+/// What the words of a statement make MySQL warn of (if it can be read).
+fn said_by_words(sql: &str) -> Warned {
+    if !crate::warnings::may_warn(sql) {
+        return Warned::default();
+    }
+    match nadb_sql::lexer::tokenize(sql) {
+        Ok(t) => nadb_sql::deprecated::notes(&t),
+        Err(_) => Warned::default(),
+    }
+}
+
 fn mysql_message(detail: &str) -> String {
     match detail.strip_prefix("duplicate entry") {
         Some(rest) => format!("Duplicate entry{}", rest),
@@ -1068,7 +1087,7 @@ struct Prepared {
 
 /// Per connection (MySQL: max_prepared_stmt_count, max_allowed_packet).
 /// First words of MySQL's statements that nadb does not run (all of them).
-const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "KILL", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
+const KNOWN: &[&str] = &["ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "DROP", "RENAME", "REPLACE", "CALL", "LOAD", "DO", "HANDLER", "PREPARE", "EXECUTE", "DEALLOCATE", "CHECKSUM", "CHECK", "REPAIR", "OPTIMIZE", "ANALYZE", "WITH", "VALUES", "TABLE", "INSTALL", "UNINSTALL", "XA", "RESET", "PURGE", "CHANGE", "SIGNAL", "RESIGNAL", "GET", "CACHE", "SHUTDOWN", "RESTART", "CLONE", "IMPORT", "HELP", "BINLOG"];
 const MAX_STMTS: usize = 1024;
 const MAX_STMT_TEXT: usize = 64 << 20;
 const MAX_LONG_DATA: usize = 64 << 20;
@@ -1091,6 +1110,10 @@ struct Conn {
     open_checked: Option<std::time::Instant>,
     /// Close after answering (the login no longer holds).
     closing: bool,
+    /// What SHOW WARNINGS shows: of the last statement that was none of
+    /// these questions; and how many there were (all, errors) before it.
+    warned: Warned,
+    warned_before: (u64, u64),
     /// The user variables that the next answer's last row sets: column,
     /// counted from the last one?, name; and whether that row is certain.
     assigns: Option<(Vec<(usize, bool, String)>, bool)>,
@@ -1262,11 +1285,13 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
                 let Ok(w) = s.try_clone() else { return };
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default());
+                let reach = crate::processes::Reach { stop: Default::default(), key: new_tx_id(id), client: s.try_clone().ok().map(std::sync::Arc::new) };
+                let key = Some((reach.key, reach.stop.clone()));
+                let process = crate::processes::Entry::new(id, s.peer_addr().map(|a| a.to_string()).unwrap_or_default(), reach);
                 let client = s.try_clone().ok();
                 let mut c = Conn {
                     io: Io { r: BufReader::with_capacity(1 << 16, s), w, seq: 0, out: Vec::new() },
-                    sql: SqlConn { via: Some(me), client, ..SqlConn::new(members) },
+                    sql: SqlConn { via: Some(me), client, key, ..SqlConn::new(members) },
                     db: String::new(),
                     user: String::new(),
                     host: "%".into(),
@@ -1282,6 +1307,8 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     in_tx: false,
                     autocommit: true,
                     set: Default::default(),
+                    warned: Default::default(),
+                    warned_before: (0, 0),
                     tx_read_only: false,
                     vars: HashMap::new(),
                     vars_held: Default::default(),
@@ -1407,12 +1434,13 @@ impl Conn {
         let mut ctx = local_ctx();
         let long = nadb_sql::query::waits(sel);
         if long {
-            ctx.more.pause = patience(self.io.r.get_ref());
+            ctx.more.pause = patience(self.io.r.get_ref(), self.process.stopper());
         }
         let _cpu = long.then(nadb_store::cpu::Share::join);
+        ctx.more.stop = Some(self.process.stopper());
         let (s, cat) = (self.session(), nadb_sql::catalog::Catalog::default());
         let rs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nadb_sql::query::select(sel, &cat, &Empty, &mut ctx, &s))).unwrap_or_else(|p| Err(crate::server::panic_detail(p)))?;
-        Ok(crate::server::result_json(&rs, 0, 0, ctx.more.last_id()))
+        Ok(crate::server::result_json(&rs, 0, 0, &ctx.more))
     }
 
     /// The value of an expression that reads tables, as a literal; or the
@@ -1651,9 +1679,9 @@ impl Conn {
             if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
                 return Ok(v);
             }
-            let s = self.io.r.get_ref();
-            if crate::is_gone(s) {
-                self.closing = true;
+            let gone = crate::is_gone(self.io.r.get_ref());
+            if gone || self.process.stopper().load(Ordering::Relaxed) {
+                self.closing |= gone;
                 return Err((1317, "70100", "Query execution was interrupted".into()));
             }
         }
@@ -1662,6 +1690,7 @@ impl Conn {
     fn session(&self) -> nadb_sql::exec::Session {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), roles: Some(self.roles.clone()), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
+        s.warnings = self.warned_before;
         s
     }
 
@@ -1679,6 +1708,7 @@ impl Conn {
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
         let user = hex(&self.user);
         format!(" id:{} rc:{} fr:{} cid:{} user:{} host:{}{}{}{}{}", self.last_insert_id, self.row_count, self.rows_found, self.id, user, hex(&self.host), if self.autocommit { "" } else { " manual" }, if self.set.read_only { " ro" } else { "" }, if self.set.time_zone.0.is_empty() { String::new() } else { format!(" zone:{}", self.set.time_zone.0) }, self.set.sql_mode.as_ref().map(|m| format!(" sm:{}", hex(m))).unwrap_or_default())
+            + &format!(" wc:{},{},{},{}", self.warned_before.0, self.warned_before.1, !self.set.no_notes as u8, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN))
     }
 
     fn ok(&mut self, affected: u64, insert_id: u64, more: bool, info: &str) {
@@ -1687,13 +1717,51 @@ impl Conn {
         lenenc(&mut p, affected);
         lenenc(&mut p, insert_id);
         p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
-        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(&self.warnings().to_le_bytes());
         p.extend_from_slice(info.as_bytes());
         self.io.put(&p);
     }
 
+    /// The number the protocol has room for.
+    fn warnings(&self) -> u16 {
+        self.warned.n.min(u16::MAX as u64) as u16
+    }
+
+    /// The warnings an answer carries: the statement's, with what MySQL
+    /// calls them.
+    fn hear(&mut self, w: Warned) {
+        let (mut left, mut n) = (Warned::default(), w.n);
+        for x in w.list {
+            if x.level == Level::Note && self.set.no_notes {
+                n -= 1;
+                continue;
+            }
+            let code = if x.code == 0 { error_code("statement", &x.text).0 } else { x.code };
+            left.add(x.level, code, mysql_message(&x.text));
+        }
+        left.n = n;
+        self.warned.append(left);
+    }
+
+    fn hear_json(&mut self, j: &J) {
+        let Some(w) = j.get("warned") else { return };
+        let mut heard = Warned { n: w.get("n").map_or(0, |n| n.u64()), errors: w.get("errors").map_or(0, |n| n.u64()), list: Vec::new() };
+        if let Some(J::Arr(list)) = w.get("list") {
+            for x in list {
+                if let J::Arr(x) = x {
+                    if let [level, code, text] = &x[..] {
+                        let level = level.str().and_then(Level::read).unwrap_or(Level::Warning);
+                        heard.list.push(Warning { level, code: code.u64() as u16, text: text.str().unwrap_or("").into() });
+                    }
+                }
+            }
+        }
+        self.hear(heard);
+    }
+
     fn err(&mut self, code: u16, state: &str, msg: &str) {
         self.row_count = -1;
+        self.warned.add(Level::Error, code, msg);
         let mut p = vec![0xff];
         p.extend_from_slice(&code.to_le_bytes());
         p.push(b'#');
@@ -1703,7 +1771,8 @@ impl Conn {
     }
 
     fn eof(&mut self, more: bool) {
-        let mut p = vec![0xfe, 0, 0];
+        let mut p = vec![0xfe];
+        p.extend_from_slice(&self.warnings().to_le_bytes());
         p.extend_from_slice(&(self.status() | if more { ST_MORE_RESULTS } else { 0 }).to_le_bytes());
         self.io.put(&p);
     }
@@ -2214,6 +2283,7 @@ impl Conn {
                     self.in_tx = false;
                     self.autocommit = true;
                     self.set = Default::default();
+                    self.warned = Default::default();
                     self.sql.opts.clear();
                     self.vars.clear();
                     self.vars_held = Default::default();
@@ -2257,6 +2327,7 @@ impl Conn {
                     } else {
                     let sql = crate::rawtext::text(body).unwrap_or_default().into_owned();
                     let at = placeholders(&sql);
+                    self.warned = said_by_words(&sql);
                     let id = self.next_stmt;
                     self.next_stmt += 1;
                     let n = at.len();
@@ -2266,7 +2337,7 @@ impl Conn {
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
                     r.extend_from_slice(&(n as u16).to_le_bytes());
                     r.push(0);
-                    r.extend_from_slice(&0u16.to_le_bytes());
+                    r.extend_from_slice(&self.warnings().to_le_bytes());
                     self.io.put(&r);
                     if n > 0 {
                         let t = col_type(None, &[]);
@@ -2434,6 +2505,11 @@ impl Conn {
         }
     }
 
+    /// (nadb has no PROCESS and no CONNECTION_ADMIN: this stands for both.)
+    fn manages_accounts(&mut self) -> bool {
+        self.read_accounts(&mut Vec::new()).is_ok_and(|acl| self.my_access(&acl).allows("CREATE USER", "*", None))
+    }
+
     /// SHOW PROCESSLIST, or a query on information_schema.PROCESSLIST: from
     /// this node's connections, here. An account sees its own; one that may
     /// manage accounts (CREATE USER on *.*: nadb has no PROCESS) sees all.
@@ -2462,10 +2538,7 @@ impl Conn {
             }
         };
         let who = (self.user.clone(), self.host.clone());
-        let all = match self.read_accounts(&mut Vec::new()) {
-            Ok(acl) => self.my_access(&acl).allows("CREATE USER", "*", None),
-            Err(_) => false,
-        };
+        let all = self.manages_accounts();
         let rows = crate::processes::rows((!all).then_some((&who.0, &who.1)));
         let (cat, s, mut ctx) = (nadb_sql::catalog::Catalog::default(), self.session(), local_ctx());
         let run = || match of {
@@ -2490,6 +2563,15 @@ impl Conn {
 
     /// One statement; false if it answered with an error.
     fn one(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        self.with_token(sql, binary, more, false)
+    }
+
+    /// A statement that another one became: what was said so far stays.
+    fn one_inner(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        self.with_token(sql, binary, more, true)
+    }
+
+    fn with_token(&mut self, sql: &str, binary: bool, more: bool, told: bool) -> bool {
         let command = if binary { "Execute" } else { "Query" };
         // The token first: it is in no text from here on.
         let (sql, token) = match crate::rowsec::take_hint(sql) {
@@ -2508,7 +2590,7 @@ impl Conn {
         // (EXECUTE runs another statement: with the token it came with.)
         let new = token.is_some();
         let before = if new { std::mem::replace(&mut self.token_here, token) } else { None };
-        let done = self.one_here(&sql, binary, more);
+        let done = if told { self.one_told(&sql, binary, more) } else { self.one_here(&sql, binary, more) };
         if new {
             self.token_here = before;
         }
@@ -2516,6 +2598,35 @@ impl Conn {
     }
 
     fn one_here(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        if let Some(ask) = crate::warnings::asked(sql) {
+            let ask = match ask {
+                _ if binary => {
+                    self.err(1295, "HY000", "This command is not supported in the prepared statement protocol yet");
+                    return false;
+                }
+                Err(e) => {
+                    self.err(1064, "42000", &e);
+                    return false;
+                }
+                Ok(ask) => ask,
+            };
+            let rs = crate::warnings::answer(&ask, &self.warned, self.set.errors_kept.unwrap_or(crate::warnings::SHOWN));
+            // (The list stays; the packets of this answer say 0.)
+            let kept = std::mem::take(&mut self.warned);
+            let done = self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), false, more, false);
+            self.warned = kept;
+            return done;
+        }
+        self.warned_before = (self.warned.n, self.warned.errors);
+        self.warned = Warned::default();
+        // (Of a prepared statement, PREPARE said it.)
+        if !binary {
+            self.warned = said_by_words(sql);
+        }
+        self.one_told(sql, binary, more)
+    }
+
+    fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         // Logged in while no account existed: valid only while that is
         // still so (review of 431126e: such a session could drop the first
         // account and reopen the port). Checked before every statement;
@@ -2544,12 +2655,24 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                Ok(Some(Some(text))) => return self.one(&text, binary, more),
+                Ok(Some(Some(text))) => return self.one_inner(&text, binary, more),
                 Err((code, state, msg)) => {
                     self.err(code, state, &msg);
                     return false;
                 }
             }
+        }
+        if first == "KILL" {
+            return match self.kill(sql) {
+                Ok(()) => {
+                    self.ok(0, 0, more, "");
+                    true
+                }
+                Err((code, state, msg)) => {
+                    self.err(code, state, &msg);
+                    false
+                }
+            };
         }
         if acct.is_none() {
             match crate::uservars::plan(sql) {
@@ -2560,13 +2683,13 @@ impl Conn {
                 }
                 Some(Ok(crate::uservars::Plan::Items(items))) => {
                     return match self.assigned(items) {
-                        Ok(text) => self.one(&text, binary, more),
+                        Ok(text) => self.one_inner(&text, binary, more),
                         Err(ans) => self.answer(&ans, false, more, false),
                     };
                 }
                 Some(Ok(crate::uservars::Plan::Reads { sql, sets, many })) => {
                     self.assigns = Some((sets, many));
-                    let done = self.one(&sql, binary, more);
+                    let done = self.one_inner(&sql, binary, more);
                     self.assigns = None;
                     return done;
                 }
@@ -2601,6 +2724,9 @@ impl Conn {
                 None => self.run_checked(&db, &text),
             };
             if crate::field(&ans, "ok") == Some("true") {
+                if let Some(j) = parse_json(&ans).filter(|_| ans.contains("\"warned\"")) {
+                    self.hear_json(&j);
+                }
                 if let Some(n) = crate::field(&ans, "said_id").and_then(|n| n.parse().ok()) {
                     self.last_insert_id = n;
                 }
@@ -2631,7 +2757,7 @@ impl Conn {
             let may = !matches!(st, Stmt::Insert(i) if i.select.is_none());
             match if may && contains_ci(sql, "PROCESSLIST") { self.processlist(st) } else { None } {
                 None => {}
-                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, None), binary, more, false),
+                Some(Ok(rs)) => return self.answer(&crate::server::result_json(&rs, 0, 0, &Default::default()), binary, more, false),
                 Some(Err(e)) => {
                     let (code, state) = error_code("statement", &e);
                     self.err(code, state, &e);
@@ -2745,8 +2871,19 @@ impl Conn {
                 for c in changes {
                     match c {
                         Change::ForeignKeys(on) => self.sql.nofk = !on,
-                        Change::SqlMode(m) => self.set.sql_mode = Some(m),
+                        Change::SqlMode(m) => {
+                            let has = |n: &str| m.split(',').any(|w| w == n);
+                            let parts = ["NO_ZERO_DATE", "NO_ZERO_IN_DATE", "ERROR_FOR_DIVISION_BY_ZERO"].into_iter().filter(|n| has(n)).count();
+                            if parts != if has("STRICT_TRANS_TABLES") || has("STRICT_ALL_TABLES") { 3 } else { 0 } {
+                                self.warned.add(Level::Warning, 3135, "'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.");
+                            }
+                            self.set.sql_mode = Some(m)
+                        }
                         Change::Cipher(m) => self.set.cipher = m,
+                        Change::ConcatMax(n) => self.set.concat_max = if n == nadb_sql::session::CONCAT_MAX { 0 } else { n },
+                        Change::Notes(on) => self.set.no_notes = !on,
+                        Change::ErrorsKept(n) => self.set.errors_kept = Some(n),
+                        Change::Adjusted(name, v) => self.warned.add(Level::Warning, 1292, format!("Truncated incorrect {} value: '{}'", name, v)),
                         Change::TimeZone(n, off) => self.set.time_zone = (n, off),
                         Change::ReadOnly { next: true, on } => self.set.next = Some(on),
                         Change::ReadOnly { on, .. } => (self.set.read_only, self.set.next) = (on, None),
@@ -2764,6 +2901,7 @@ impl Conn {
                     }
                 }
                 self.sql.opts = self.set.frame();
+                self.hear(ctx.more.warned());
                 self.ok(0, 0, more, "");
                 return true;
             }
@@ -2831,7 +2969,8 @@ impl Conn {
             _ => {}
         }
         // DDL commits what is open first (as MySQL).
-        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl()) && !self.end_tx("COMMIT", more) {
+        // (And CHECK TABLE and its like.)
+        if self.sql.tx.is_some() && matches!(&parsed, Ok(Some(st)) if st.is_ddl() || matches!(st, Stmt::Show(nadb_sql::ast::Show::Upkeep(..)))) && !self.end_tx("COMMIT", more) {
             return false;
         }
         let ddl = matches!(&parsed, Ok(Some(st)) if st.is_ddl());
@@ -2864,6 +3003,49 @@ impl Conn {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
         }
         done
+    }
+
+    /// KILL [CONNECTION | QUERY] id: of this node's connections (their ids
+    /// are the node's own). An account may end its own; one that may manage
+    /// accounts (CREATE USER on *.*: nadb has no CONNECTION_ADMIN) all.
+    fn kill(&mut self, sql: &str) -> Result<(), (u16, &'static str, String)> {
+        let toks = nadb_sql::lexer::tokenize(sql).map_err(|e| (1064, "42000", e.msg))?;
+        let word = |i: usize| match toks.get(i).map(|t| &t.tok) {
+            Some(nadb_sql::lexer::Tok::Word(w)) => w.to_ascii_uppercase(),
+            _ => String::new(),
+        };
+        let query = word(1) == "QUERY";
+        let text = sql[toks[if query || word(1) == "CONNECTION" { 1 } else { 0 }].end..].trim();
+        if text.is_empty() {
+            return Err((1064, "42000", "You have an error in your SQL syntax near '': KILL needs a connection's id".into()));
+        }
+        let text = put_vars(text, &self.vars).unwrap_or_else(|| text.to_string());
+        let v = self.value_of(&text, &mut local_ctx()).map_err(|e| if e.starts_with("only an expression") { (1235, "42000", "KILL takes an expression without a subquery".to_string()) } else { let (c, s) = error_code("statement", &e); (c, s, e) })?;
+        let id = nadb_sql::eval::as_float(&v).unwrap_or(0.0) as i64 as u32;
+        let interrupted = || (1317, "70100", nadb_store::cpu::STOPPED.to_string());
+        if id == self.id {
+            self.closing |= !query;
+            return Err(interrupted());
+        }
+        let none = || (1094, "HY000", format!("Unknown thread id: {}", id));
+        let t = crate::processes::find(id).ok_or_else(none)?;
+        if (t.user != self.user || t.account_host != self.host) && !self.manages_accounts() {
+            return Err((1095, "HY000", format!("You are not owner of thread {}", id)));
+        }
+        if let Some(sql) = &t.runs {
+            // (Accounts and SET are done at once.)
+            let ddl = nadb_sql::Parser::new(sql).and_then(|mut p| p.next_stmt()).is_ok_and(|s| s.is_some_and(|s| s.stmt.is_ddl()));
+            if ddl {
+                return Err((1235, "42000", format!("connection {} changes a table: that cannot be stopped yet, and goes on also without its connection", id)));
+            }
+            if crate::processes::stop(id) {
+                self.sql.line(&format!("STOP {:x}", t.reach.key));
+            }
+        }
+        if let Some(c) = t.reach.client.filter(|_| !query) {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+        Ok(())
     }
 
     /// Open a transaction on the Peacekeeper. `reply`: answer OK here.
@@ -2937,6 +3119,7 @@ impl Conn {
             self.err(code, state, &mysql_message(&detail));
             return false;
         }
+        self.hear_json(&j);
         let Some(J::Arr(cols)) = j.get("columns") else {
             let mut affected = j.get("affected").map(|v| v.u64()).unwrap_or(0);
             if self.found_rows {
@@ -2951,7 +3134,15 @@ impl Conn {
             // No id generated: the packet carries the last row's own
             // AUTO_INCREMENT value, as MySQL; LAST_INSERT_ID() does not change.
             let packet_id = if id > 0 { id } else { said.unwrap_or_else(|| j.get("insert_id").map(|v| v.u64()).unwrap_or(0)) };
-            let info = j.get("note").and_then(|n| n.str()).unwrap_or("").to_string();
+            let info = j.get("note").and_then(|n| n.str()).unwrap_or("");
+            // (Other notes are nadb's own: they are not for the packet.)
+            let mut info = info.strip_suffix("Warnings: 0").map(|i| format!("{}Warnings: {}", i, self.warned.n)).unwrap_or_default();
+            // (Rows left as they are count as duplicates with CLIENT_FOUND_ROWS only.)
+            let same = j.get("matched").map_or(0, |v| v.u64()).saturating_sub(affected);
+            if let Some((head, tail)) = info.split_once("Duplicates: ").filter(|_| !self.found_rows && same > 0) {
+                let (n, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+                info = format!("{}Duplicates: {} {}", head, n.parse::<u64>().unwrap_or(0).saturating_sub(same), rest);
+            }
             self.ok(affected, packet_id, more, &info);
             return true;
         };

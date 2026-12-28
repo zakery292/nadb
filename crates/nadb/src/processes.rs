@@ -21,6 +21,43 @@ struct Process {
     command: &'static str,
     since: Instant,
     info: Option<String>,
+    reach: Reach,
+}
+
+/// What KILL needs of a connection.
+#[derive(Clone)]
+pub struct Reach {
+    /// Its statement is to end.
+    pub stop: nadb_store::cpu::Stop,
+    /// Its statements' name at the Peacekeeper (`k:<key>` on each frame).
+    pub key: u64,
+    pub client: Option<Arc<std::net::TcpStream>>,
+}
+
+/// A connection as KILL finds it.
+pub struct Target {
+    pub user: String,
+    pub account_host: String,
+    /// The statement it runs now.
+    pub runs: Option<String>,
+    pub reach: Reach,
+}
+
+pub fn find(id: u32) -> Option<Target> {
+    let p = lock(&ALL).get(&id).cloned()?;
+    let p = lock(&p);
+    Some(Target { user: p.user.clone(), account_host: p.account_host.clone(), runs: p.info.clone().filter(|_| p.command != "Sleep"), reach: p.reach.clone() })
+}
+
+/// KILL QUERY: tell the statement it runs, if it runs one.
+pub fn stop(id: u32) -> bool {
+    let Some(p) = lock(&ALL).get(&id).cloned() else { return false };
+    let p = lock(&p);
+    let busy = p.info.is_some();
+    if busy {
+        p.reach.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    busy
 }
 
 static ALL: Mutex<BTreeMap<u32, Arc<Mutex<Process>>>> = Mutex::new(BTreeMap::new());
@@ -39,10 +76,15 @@ impl Drop for Entry {
 }
 
 impl Entry {
-    pub fn new(id: u32, peer: String) -> Entry {
-        let p = Arc::new(Mutex::new(Process { user: "unauthenticated user".into(), account_host: String::new(), peer, db: String::new(), command: "Connect", since: Instant::now(), info: None }));
+    pub fn new(id: u32, peer: String, reach: Reach) -> Entry {
+        let p = Arc::new(Mutex::new(Process { user: "unauthenticated user".into(), account_host: String::new(), peer, db: String::new(), command: "Connect", since: Instant::now(), info: None, reach }));
         lock(&ALL).insert(id, p.clone());
         Entry(id, p)
+    }
+
+    /// Set by KILL: the statement it runs is to end.
+    pub fn stopper(&self) -> nadb_store::cpu::Stop {
+        lock(&self.1).reach.stop.clone()
     }
 
     /// Logged in.
@@ -69,6 +111,10 @@ impl Entry {
         let mut p = lock(&self.1);
         if p.db != db {
             p.db = db.into();
+        }
+        if p.info.is_none() {
+            // (A KILL QUERY was for the statement before.)
+            p.reach.stop.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         (p.command, p.since, p.info) = (command, Instant::now(), info);
     }
@@ -158,7 +204,8 @@ mod tests {
 
     #[test]
     fn an_account_sees_its_own_connections() {
-        let (a, b) = (Entry::new(4_000_000_001, "h:1".into()), Entry::new(4_000_000_002, "h:2".into()));
+        let reach = || Reach { stop: Default::default(), key: 1, client: None };
+        let (a, b) = (Entry::new(4_000_000_001, "h:1".into(), reach()), Entry::new(4_000_000_002, "h:2".into(), reach()));
         a.login("pl_a", "%");
         a.runs("Query", "d", &"é".repeat(MAX_INFO));
         let of = |u: Option<(&str, &str)>| rows(u).into_iter().filter(|r| matches!(r[0], Value::UInt(i) if i > 4_000_000_000)).collect::<Vec<_>>();
@@ -171,7 +218,16 @@ mod tests {
         assert_eq!((one.len(), &one[0][0]), (1, &Value::UInt(4_000_000_001)));
         assert!(of(Some(("pl_a", "10.%"))).is_empty());
         assert_eq!(of(Some(("pl_b", "%")))[0][3..], [Value::Null, Value::Text("Sleep".into()), Value::Int(0), Value::Text("".into()), Value::Null]);
+        // KILL QUERY reaches the statement that runs, not the one after it.
+        let told = |e: &Entry| e.stopper().load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!stop(4_000_000_002) && !told(&b));
+        assert!(stop(4_000_000_001) && told(&a));
+        a.sleeps("d");
+        a.runs("Query", "d", "SELECT 1");
+        assert!(!told(&a));
+        assert_eq!(find(4_000_000_001).unwrap().runs.as_deref(), Some("SELECT 1"));
         drop(a);
+        assert!(find(4_000_000_001).is_none() && !stop(4_000_000_001));
         assert_eq!(of(None).len(), 1);
     }
 }

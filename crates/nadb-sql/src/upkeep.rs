@@ -1,0 +1,141 @@
+//! ANALYZE, OPTIMIZE, CHECK and REPAIR TABLE. nadb keeps no statistics that
+//! grow old, and its store gives space back by itself: the first two have
+//! nothing to do, and say so. CHECK reads all of the table.
+
+use crate::ast::{TableRef, Upkeep};
+use crate::catalog::{prefix, Catalog, Reader, TableDef};
+use crate::eval::Ctx;
+use crate::exec::{index_entry, Session};
+use crate::query::ResultSet;
+use crate::value::{row_decode, Value};
+
+pub fn run(op: Upkeep, tables: &[TableRef], cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
+    let mut rows = Vec::new();
+    for (i, t) in tables.iter().enumerate() {
+        let db = t.db.clone().unwrap_or_else(|| s.database.clone());
+        let name = format!("{}.{}", db, t.name);
+        if db.is_empty() {
+            return Err("No database selected".into());
+        }
+        if tables[..i].iter().any(|o| o.name == t.name && o.db.as_ref().unwrap_or(&s.database) == &db) {
+            return Err(format!("Not unique table/alias: '{}'", t.name));
+        }
+        let mut say = |kind: &str, text: String| rows.push([name.as_str(), op.name(), kind, &text].map(|x| Value::Text(x.into())).to_vec());
+        if crate::infoschema::is_info_schema(&db) {
+            if op != Upkeep::Check {
+                return Err(format!("Access denied for user '{}'@'{}' to database 'information_schema'", s.user, s.host));
+            }
+            say("status", "OK".into());
+            continue;
+        }
+        let Some(def) = cat.get(&name) else {
+            if cat.views.contains_key(&name) {
+                if op != Upkeep::Check {
+                    say("Error", format!("'{}' is not BASE TABLE", name));
+                    say("status", "Operation failed".into());
+                    continue;
+                }
+                // Can it be read at all? (What it reads may have gone.)
+                let quoted = name.split('.').map(|p| format!("`{}`", p.replace('`', "``"))).collect::<Vec<_>>().join(".");
+                let read = crate::parse_script(&format!("SELECT * FROM {} LIMIT 0", quoted)).map_err(|e| e.msg).and_then(|mut p| match p.remove(0).stmt {
+                    crate::ast::Stmt::Select(sel) => crate::query::select(&sel, cat, rd, ctx, s).map(|_| ()),
+                    _ => Ok(()),
+                });
+                match read {
+                    Ok(()) => say("status", "OK".into()),
+                    Err(e) => {
+                        ctx.more.go_on()?;
+                        say("Error", e);
+                        say("error", "Corrupt".into());
+                    }
+                }
+                continue;
+            }
+            say("Error", format!("Table '{}' doesn't exist", name));
+            say("status", "Operation failed".into());
+            continue;
+        };
+        match op {
+            Upkeep::Analyze => say("status", "OK".into()),
+            Upkeep::Optimize => {
+                say("note", "nadb gives space back by itself: there is nothing to optimize".into());
+                say("status", "OK".into());
+            }
+            Upkeep::Repair => say("note", "The storage engine for the table doesn't support repair".into()),
+            Upkeep::Check => {
+                let wrong = check(def, rd, ctx)?;
+                if wrong.is_empty() {
+                    say("status", "OK".into());
+                } else {
+                    // (How many: that counts rows a policy hides.)
+                    if !crate::query::policy::held(def, cat, s) {
+                        wrong.into_iter().for_each(|w| say("error", w));
+                    }
+                    say("error", "Corrupt".into());
+                }
+            }
+        }
+    }
+    Ok(crate::query::simple(&["Table", "Op", "Msg_type", "Msg_text"], rows))
+}
+
+/// Every row can be read and has its entry in each index; no index has more.
+fn check(t: &TableDef, rd: &dyn Reader, ctx: &Ctx) -> Result<Vec<String>, String> {
+    let (mut rows, mut bad, mut missing) = (0u64, 0u64, vec![0u64; t.indexes.len()]);
+    let mut stopped = Ok(());
+    rd.visit(&prefix(t.id, 0), &prefix(t.id, 1), &mut |k, v| {
+        rows += 1;
+        if rows % 1024 == 0 {
+            stopped = ctx.more.go_on();
+        }
+        match row_decode(v, t.columns.len()) {
+            Err(_) => bad += 1,
+            Ok(vals) => {
+                for (ix, n) in t.indexes.iter().zip(&mut missing) {
+                    let (key, value, _) = index_entry(t, ix, &vals, &k[6..]);
+                    *n += (rd.get(&key) != Some(value)) as u64;
+                }
+            }
+        }
+        stopped.is_ok()
+    });
+    stopped?;
+    let mut out = Vec::new();
+    if bad > 0 {
+        out.push(format!("{} rows cannot be read", bad));
+    }
+    for (ix, missing) in t.indexes.iter().zip(missing) {
+        ctx.more.go_on()?;
+        if missing > 0 {
+            out.push(format!("index '{}' lacks the entries of {} rows", ix.name, missing));
+        }
+        let n = rd.count(&prefix(t.id, ix.id), &prefix(t.id, ix.id + 1)) as u64;
+        if n + missing > rows {
+            out.push(format!("index '{}' has {} entries without a row", ix.name, n + missing - rows));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Db;
+
+    #[test]
+    fn checks_what_is_there() {
+        let d = Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), n INT, KEY kv (v), UNIQUE KEY kn (n))");
+        d.ok("INSERT INTO t VALUES (1,'a',1),(2,'a',NULL),(3,NULL,NULL)");
+        let t = d.cat().get(&crate::exec::qualify(&d.s, "t")).unwrap().clone();
+        let check = |d: &Db| super::check(&t, d, &Default::default()).unwrap();
+        assert!(check(&d).is_empty());
+        let entry = crate::catalog::Reader::scan(&d, &crate::catalog::prefix(t.id, t.indexes[0].id), &crate::catalog::prefix(t.id, t.indexes[0].id + 1), 1).remove(0);
+        d.apply(&crate::exec::Batch { changes: [(entry.0.clone(), None)].into() });
+        assert_eq!(check(&d), ["index 'kv' lacks the entries of 1 rows"]);
+        let mut stray = entry.0.clone();
+        stray.push(9);
+        d.put(entry.0, entry.1.clone());
+        d.put(stray, entry.1);
+        assert_eq!(check(&d), ["index 'kv' has 1 entries without a row"]);
+    }
+}

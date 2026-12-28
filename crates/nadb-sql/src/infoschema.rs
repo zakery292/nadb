@@ -114,6 +114,16 @@ pub struct InfoSchema<'a> {
 }
 
 impl Reader for InfoSchema<'_> {
+    fn recorded(&self) -> bool {
+        self.base.recorded()
+    }
+    fn refused(&self, k: &[u8]) {
+        self.base.refused(k)
+    }
+    fn takes(&self) -> bool {
+        self.base.takes()
+    }
+
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         if virtual_key(k) {
             self.rows.get(k).cloned()

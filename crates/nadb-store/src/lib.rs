@@ -279,7 +279,7 @@ impl View {
     pub fn scan_rev_page(&self, start: &[u8], end: &[u8], limit: usize, bytes: usize) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in &self.mems {
-            srcs.push(Box::new(m.back(end).map(Arc::unwrap_or_clone)));
+            srcs.push(Box::new(m.back_visible(end, self.at).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
             srcs.push(Box::new(table::back(vec![t.clone()], end)));
@@ -420,7 +420,7 @@ impl View {
             return;
         }
         enum Source<'a> {
-            Mem(mem::MemIter, Option<Arc<Rec>>),
+            Mem(table::Visible<mem::MemIter>, Option<Arc<Rec>>),
             Disk(table::Keys<'a>),
         }
         impl Source<'_> {
@@ -445,7 +445,7 @@ impl View {
 
         let mut sources = Vec::new();
         for m in &self.mems {
-            sources.push(Source::Mem(m.seek(start, Version::MAX), None));
+            sources.push(Source::Mem(table::Visible::new(m.seek(start, Version::MAX), self.at), None));
         }
         for t in &self.l0 {
             sources.push(Source::Disk(table::Keys::new(std::slice::from_ref(t), start)));
@@ -584,13 +584,13 @@ impl View {
         let end: Option<Vec<u8>> = end.map(|e| e.to_vec());
         let mut srcs: Vec<Box<dyn Iterator<Item = Rec>>> = Vec::new();
         for m in self.mems {
-            srcs.push(Box::new(m.seek(start, Version::MAX).map(Arc::unwrap_or_clone)));
+            srcs.push(Box::new(table::Visible::new(m.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
-            srcs.push(Box::new(t.seek(start, u64::MAX)));
+            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
         }
         for lv in self.levels {
-            srcs.push(Box::new(LevelIter::new(lv, start)));
+            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv, start), at)));
         }
         let mut decided: Option<Vec<u8>> = None;
         Merge::new(srcs).take_while(move |r| end.as_ref().map_or(true, |e| r.key < *e)).filter_map(move |r| {
@@ -1353,15 +1353,15 @@ impl Store {
         }
         // Walk memtables in place: copying their whole range per call cost
         // ~0.4 s per page while a big load had a large memtable (dev restore).
-        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(self.mem.seek(start, Version::MAX).map(Arc::unwrap_or_clone))];
+        let mut srcs: Vec<Box<dyn Iterator<Item = Rec> + '_>> = vec![Box::new(table::Visible::new(self.mem.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone))];
         if let Some(imm) = &self.imm {
-            srcs.push(Box::new(imm.seek(start, Version::MAX).map(Arc::unwrap_or_clone)));
+            srcs.push(Box::new(table::Visible::new(imm.seek(start, Version::MAX), at).map(Arc::unwrap_or_clone)));
         }
         for t in &self.l0 {
-            srcs.push(Box::new(t.seek(start, u64::MAX)));
+            srcs.push(Box::new(table::Visible::new(t.seek(start, u64::MAX), at)));
         }
         for lv in &self.levels {
-            srcs.push(Box::new(LevelIter::new(lv.clone(), start)));
+            srcs.push(Box::new(table::Visible::new(LevelIter::new(lv.clone(), start), at)));
         }
         let mut out = Vec::new();
         let mut decided: Option<Vec<u8>> = None;

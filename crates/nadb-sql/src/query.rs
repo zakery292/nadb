@@ -71,7 +71,7 @@ impl Column {
         })
     }
 
-    fn computed(name: String) -> Column {
+    pub fn computed(name: String) -> Column {
         Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None, whole: None, sort: Sort::Unknown }
     }
 }
@@ -733,7 +733,7 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "max_connections" => i(1000),
         "explicit_defaults_for_timestamp" => i(1),
         "sql_auto_is_null" | "sql_safe_updates" => i(0),
-        "group_concat_max_len" => i(1024),
+        "group_concat_max_len" => Some(Value::UInt(crate::session::CONCAT_MAX)),
         "block_encryption_mode" => t(crate::aes::MODES[0]),
         "div_precision_increment" => i(4),
         "port" => i(3306),
@@ -741,7 +741,9 @@ pub fn system_variable(name: &str) -> Option<Value> {
         "server_id" => i(1),
         "foreign_key_checks" | "unique_checks" => i(1),
         "sql_select_limit" => Some(Value::UInt(u64::MAX)),
-        "warning_count" | "error_count" => i(0),
+        "warning_count" | "error_count" => Some(Value::UInt(0)),
+        "sql_notes" => i(1),
+        "max_error_count" => Some(Value::UInt(crate::warn::SHOWN as u64)),
         "identity" | "last_insert_id" => i(0),
         _ => None,
     }
@@ -2472,11 +2474,24 @@ fn scan_ordered(t: &TableDef, plan: &Plan, back: bool, want: u64, pick: &Pick, r
 fn visit_page(t: &TableDef, index: Option<usize>, page: &[(Vec<u8>, Vec<u8>)], pick: &Pick, rd: &dyn Reader, f: &mut dyn FnMut(&[u8], Vec<Value>) -> Result<bool, String>) -> Result<bool, String> {
     for (k, v) in page {
         let go = match index {
-            None => pick.row(v, t.columns.len())?.map_or(Ok(true), |vals| f(&k[6..], vals))?,
+            None => match pick.row(v, t.columns.len())? {
+                Some(vals) => f(&k[6..], vals)?,
+                None => {
+                    rd.refused(k);
+                    true
+                }
+            },
             Some(i) => {
                 let pk = pk_of_entry(t, &t.indexes[i], k, v).ok_or("index entry is unreadable")?;
-                let Some(bytes) = rd.get(&row_key(t, &pk)) else { continue };
-                pick.row(&bytes, t.columns.len())?.map_or(Ok(true), |vals| f(&pk, vals))?
+                let key = row_key(t, &pk);
+                let Some(bytes) = rd.get(&key) else { continue };
+                match pick.row(&bytes, t.columns.len())? {
+                    Some(vals) => f(&pk, vals)?,
+                    None => {
+                        rd.refused(&key);
+                        true
+                    }
+                }
             }
         };
         if !go {
@@ -2557,6 +2572,10 @@ struct Grouping<'a> {
     aggs: &'a [Expr],
     /// The collation MIN and MAX compare under.
     agg_modes: Vec<Option<TextMode>>,
+    /// The scale of a SUM's or AVG's argument (AggState::Sum).
+    agg_scales: Vec<Option<u8>>,
+    /// MySQL would group through a temporary table.
+    temporary: bool,
     /// With one table: the column a key or an aggregate's only argument is,
     /// read without looking its name up on every row.
     by_col: Vec<Option<usize>>,
@@ -2576,11 +2595,29 @@ impl<'a> Grouping<'a> {
         let agg_at: Vec<_> = aggs.iter().map(arg).collect();
         let alone = |at: &Vec<Option<(usize, usize)>>| at.iter().map(|a| a.filter(|_| sources.len() == 1).map(|(_, c)| c)).collect();
         let mode = |e: &Expr| if matches!(e, Expr::Func(f, _) if f == "min" || f == "max") { crate::eval::expr_mode(e, ctx) } else { None };
-        Grouping { by, modes, aggs, agg_modes: aggs.iter().map(mode).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
+        let scale = |e: &Expr| match e {
+            Expr::Func(f, args) if f == "avg" || f == "sum" => match args.last().and_then(|x| num_kind(x, sources)) {
+                Some(Kind::Dec { scale, .. }) => Some(scale),
+                _ => None,
+            },
+            _ => None,
+        };
+        // MySQL groups through a temporary table unless an index of the one
+        // table starts with the GROUP BY's columns (EXPLAIN: Using temporary).
+        let cells: Option<Vec<(usize, usize)>> = by_at.iter().copied().collect();
+        let indexed = match (&cells, sources.first()) {
+            (Some(c), Some(src)) if sources.len() == 1 && !c.is_empty() => {
+                let want: std::collections::HashSet<usize> = c.iter().map(|(_, col)| *col).collect();
+                std::iter::once(&src.def.pk).chain(src.def.indexes.iter().map(|ix| &ix.parts)).any(|parts| parts.len() >= want.len() && parts[..want.len()].iter().all(|p| want.contains(&p.col) && p.prefix.is_none()))
+            }
+            _ => false,
+        };
+        let temporary = !by.is_empty() && !indexed;
+        Grouping { by, modes, aggs, temporary, agg_modes: aggs.iter().map(mode).collect(), agg_scales: aggs.iter().map(scale).collect(), by_col: alone(&by_at), agg_col: alone(&agg_at), by_at, agg_at }
     }
 
     fn states(&self) -> Result<Vec<AggState>, String> {
-        self.aggs.iter().zip(&self.agg_modes).map(|(e, m)| AggState::new(e, *m)).collect()
+        self.aggs.iter().zip(&self.agg_modes).zip(&self.agg_scales).map(|((e, m), d)| AggState::new(e, *m).map(|a| a.with_scale(*d).held(self.temporary))).collect()
     }
 
     /// Its parts can be computed apart and put together: no value depends on
@@ -3001,6 +3038,7 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         // (A write's subqueries still name views.)
         let expanded;
         let sel = if crate::views::named(sel, cat, s) {
+            ctx.more.through_views(s);
             expanded = crate::views::expand(sel, cat, s)?;
             &expanded
         } else {
@@ -3436,7 +3474,7 @@ pub fn uses_subquery(sel: &Select) -> bool {
 }
 
 pub fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
-    ctx.more.cipher = crate::session::cipher(s.modes);
+    ctx.more.session(s);
     // A statement's WITH results live while its outermost SELECT runs.
     let _scope = CteScope::enter();
     policy::enter(cat, rd, s, |cat, rd| crate::zone::read(cat, rd, ctx, s, |rd, ctx| {
@@ -3462,6 +3500,7 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
     };
     let expanded;
     let sel = if crate::views::named(sel, cat, s) {
+        ctx.more.through_views(s);
         expanded = crate::views::expand(sel, cat, s)?;
         &expanded
     } else {
@@ -3490,6 +3529,10 @@ fn select_here(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
 /// a 2.5 M row table: 0.8 s against 4.2 s).
 fn count_whole_table(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session) -> Option<Result<ResultSet, String>> {
     let f = sel.from.as_ref()?;
+    // (SKIP LOCKED counts the rows no one holds.)
+    if sel.lock.is_some_and(|l| l.skip) {
+        return None;
+    }
     if f.sub.is_some() || !sel.joins.is_empty() || sel.filter.is_some() || !sel.group_by.is_empty() || sel.having.is_some() || sel.distinct || !sel.union.is_empty() {
         return None;
     }
@@ -3797,6 +3840,16 @@ fn derived_key(k: &[u8]) -> bool {
 }
 
 impl Reader for Derived<'_> {
+    fn recorded(&self) -> bool {
+        self.base.recorded()
+    }
+    fn refused(&self, k: &[u8]) {
+        self.base.refused(k)
+    }
+    fn takes(&self) -> bool {
+        self.base.takes()
+    }
+
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         if derived_key(k) {
             self.rows.get(k).cloned()
@@ -4169,7 +4222,7 @@ pub fn strongest_lock(sel: &Select) -> Option<RowLock> {
     let mut add = |l: RowLock| {
         got = Some(match got {
             None => l,
-            Some(g) => RowLock { share: g.share && l.share, nowait: g.nowait || l.nowait },
+            Some(g) => RowLock { share: g.share && l.share, nowait: g.nowait || l.nowait, skip: g.skip || l.skip },
         })
     };
     each_select_in(sel, &mut |s| {
@@ -4178,6 +4231,55 @@ pub fn strongest_lock(sel: &Select) -> Option<RowLock> {
         }
     });
     got
+}
+
+/// SKIP LOCKED anywhere in it: the tables (by id) whose rows it passes over
+/// if another holds them. Refused where a table would have to be read both
+/// ways, or some parts wait and others do not.
+pub fn skips(sel: &Select, cat: &Catalog, s: &Session) -> Result<Option<std::collections::HashSet<u32>>, String> {
+    let mut unknown = None;
+    each_select_in(sel, &mut |q| {
+        for n in &q.lock_of {
+            if !q.from.iter().chain(q.joins.iter().map(|j| &j.table)).any(|t| n.eq_ignore_ascii_case(t.alias.as_deref().unwrap_or(&t.name))) {
+                unknown.get_or_insert_with(|| format!("Unresolved table name `{}` in locking clause.", n));
+            }
+        }
+    });
+    if let Some(e) = unknown {
+        return Err(e);
+    }
+    if !strongest_lock(sel).is_some_and(|l| l.skip) {
+        return Ok(None);
+    }
+    let (mut over, mut all) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut wrong = None;
+    each_select_in(sel, &mut |q| {
+        if q.lock.is_some_and(|l| !l.skip) {
+            wrong = Some("SKIP LOCKED in a statement that also has a locking clause without it is not supported yet".to_string());
+        }
+        let skip = q.lock.is_some_and(|l| l.skip);
+        for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
+            let of = q.lock_of.iter().any(|n| n.eq_ignore_ascii_case(t.alias.as_deref().unwrap_or(&t.name)));
+            if t.sub.is_some() || t.shared.is_some() {
+                continue;
+            }
+            let name = crate::exec::qualify(s, &t.db.as_ref().map_or(t.name.clone(), |d| format!("{}.{}", d, t.name)));
+            match cat.get(&name) {
+                Some(d) if skip && (q.lock_of.is_empty() || of) => {
+                    over.insert(d.id);
+                }
+                Some(d) => {
+                    all.insert(d.id);
+                }
+                None if skip && cat.views.contains_key(&name) => wrong = Some("SKIP LOCKED on a view is not supported yet".into()),
+                None => {}
+            }
+        }
+    });
+    if over.intersection(&all).next().is_some() {
+        wrong = Some("a table read both with SKIP LOCKED and without it is not supported yet".into());
+    }
+    wrong.map_or(Ok(Some(over)), Err)
 }
 
 /// The tables a SELECT reads in the parts that lock for writing (FOR
@@ -4729,7 +4831,8 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         if sources.is_empty() {
             groups.feed(&how, &sources, &Vec::new(), 0, ctx, &charge)?;
         } else {
-            let endpoints = if filter.is_empty() && having.is_none() && !subquery {
+            // (SKIP LOCKED reads the rows themselves.)
+            let endpoints = if filter.is_empty() && having.is_none() && !subquery && !sel.lock.is_some_and(|l| l.skip) {
                 group_extrema(&how, &sources, &lifted, &order, rd, ctx, &part_charge)
             } else {
                 None
@@ -4794,9 +4897,12 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
                 (plain.0.iter().map(of).collect::<Vec<_>>(), plain.1.as_ref().map(of), plain.2.iter().map(|(o, d)| (o.as_ref().map(|i| *i).map_err(of), *d)).collect::<Vec<_>>())
             })
             .collect();
+        // Rows each GROUP_CONCAT has put together (its warning tells which).
+        let mut cut_at: Vec<u64> = Vec::new();
         for (row, states, rolled) in groups {
             let (lifted, having, order) = by_level.get(rolled).unwrap_or(&plain);
-            let done: Vec<Value> = states.into_iter().map(|s| s.finish()).collect::<Result<_, _>>()?;
+            cut_at.resize(states.len(), 0);
+            let done: Vec<Value> = states.into_iter().zip(&mut cut_at).map(|(s, at)| s.finish(at, ctx)).collect::<Result<_, _>>()?;
             // In a ROLLUP row, the rolled-up GROUP BY columns are NULL.
             let gone = &group_exprs[group_exprs.len() - rolled..];
             let gone_cols: Vec<(usize, usize)> = gone.iter().filter_map(|g| if let Expr::Col(q, n) = g { locate(&sources, q.as_deref(), n) } else { None }).collect();
@@ -4981,7 +5087,11 @@ enum AggState {
     /// (exactly: the sum does not depend on the order of the rows).
     /// `kept`: with DISTINCT, each value taken and its key, so another
     /// part's can be put in (ROLLUP subtotals, threads).
-    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)> },
+    /// `scale`: the digits after the point the argument's type has (AVG
+    /// divides with 4 more of them, as MySQL, whatever the values have).
+    /// `held`: the running sum is rounded to these digits after each row,
+    /// as MySQL's in the field of its temporary table (Grouping::new).
+    Sum { acc: Option<Value>, float: Option<crate::fsum::FSum>, n: u64, avg: bool, distinct: Option<std::collections::HashSet<String>>, kept: Vec<(String, Value)>, scale: Option<u8>, held: Option<u8> },
     /// `at`: the place of the row it is from (of equals, the first is kept).
     MinMax { best: Option<Value>, at: u64, max: bool, mode: Option<TextMode> },
     /// Parts with their ORDER BY keys; the keys' directions; the separator.
@@ -5050,6 +5160,21 @@ fn concat_args_raw(args: &[Expr]) -> (Vec<&Expr>, Vec<(&Expr, bool)>, Option<Str
 }
 
 impl AggState {
+    pub(crate) fn with_scale(mut self, d: Option<u8>) -> AggState {
+        if let AggState::Sum { scale, .. } = &mut self {
+            *scale = d;
+        }
+        self
+    }
+
+    /// The running sum held at the argument's digits (a temporary table's).
+    fn held(mut self, on: bool) -> AggState {
+        if let AggState::Sum { scale, held, distinct: None, .. } = &mut self {
+            *held = scale.filter(|_| on);
+        }
+        self
+    }
+
     /// `mode`: the collation MIN and MAX compare under.
     fn new(e: &Expr, mode: Option<TextMode>) -> Result<AggState, String> {
         let Expr::Func(name, args) = e else { return Err("not an aggregate".into()) };
@@ -5057,8 +5182,8 @@ impl AggState {
         let set = || distinct.then(std::collections::HashSet::new);
         Ok(match name.as_str() {
             "count" => AggState::Count { n: 0, distinct: set() },
-            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new() },
-            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new() },
+            "sum" => AggState::Sum { acc: None, float: None, n: 0, avg: false, distinct: set(), kept: Vec::new(), scale: None, held: None },
+            "avg" => AggState::Sum { acc: None, float: None, n: 0, avg: true, distinct: set(), kept: Vec::new(), scale: None, held: None },
             "min" => AggState::MinMax { best: None, at: 0, max: false, mode },
             "max" => AggState::MinMax { best: None, at: 0, max: true, mode },
             "json_arrayagg" | "json_objectagg" => {
@@ -5186,7 +5311,14 @@ impl AggState {
     fn take(&mut self, v: &Value, at: u64, charge: &Charge) -> Result<(), String> {
         match self {
             AggState::Count { n, .. } => *n += 1,
-            AggState::Sum { acc, float, n, .. } => add_to(acc, float, n, v, charge)?,
+            AggState::Sum { acc, float, n, held, .. } => {
+                add_to(acc, float, n, v, charge)?;
+                if let (Some(d), Some(Value::Dec(m, s))) = (*held, acc.as_mut()) {
+                    if *s > d {
+                        (*m, *s) = (crate::value::rescale(*m, *s, d), d);
+                    }
+                }
+            }
             AggState::MinMax { best, at: from, max, mode } => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 let o = best.as_ref().map(|b| crate::eval::compare_in(v, b, *mode));
@@ -5296,21 +5428,21 @@ impl AggState {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, String> {
+    fn finish(self, rows: &mut u64, ctx: &Ctx) -> Result<Value, String> {
         let what = match &self {
             AggState::Sum { avg: true, .. } => "avg",
             AggState::Var { root: true, .. } => "std",
             AggState::Var { .. } => "variance",
             _ => "sum",
         };
-        match self.value() {
+        match self.value(rows, ctx) {
             // (Answered as NULL, it would look like no rows.)
             Value::Float(f) if !f.is_finite() => Err(format!("DOUBLE value is out of range in '{}()'", what)),
             v => Ok(v),
         }
     }
 
-    fn value(self) -> Value {
+    fn value(self, rows: &mut u64, ctx: &Ctx) -> Value {
         match self {
             AggState::Sum { acc, float: Some(mut f), n, avg, .. } => {
                 if let Some(a) = acc {
@@ -5326,7 +5458,17 @@ impl AggState {
                 Value::UInt(u) => Value::Dec(u as i128, 0),
                 other => other,
             },
-            AggState::Sum { acc: Some(a), n, avg: true, .. } => arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null),
+            AggState::Sum { acc: Some(a), n, avg: true, scale, .. } => {
+                // The sum with the digits its type has: 1.5 of a DECIMAL(12,4)
+                // is divided as 1.5000 (review: AVG(k * 2.33) lost its last
+                // digits where the values had fewer than the type).
+                let a = match (a, scale) {
+                    (Value::Dec(m, s), Some(d)) if d > s && d <= 30 => m.checked_mul(10i128.pow((d - s) as u32)).map_or(Value::Dec(m, s), |m| Value::Dec(m, d)),
+                    (Value::Int(i), Some(d)) if d > 0 && d <= 30 => (i as i128).checked_mul(10i128.pow(d as u32)).map_or(Value::Int(i), |m| Value::Dec(m, d)),
+                    (a, _) => a,
+                };
+                arith("/", a, Value::Int(n as i64)).unwrap_or(Value::Null)
+            }
             AggState::MinMax { best, .. } => best.unwrap_or(Value::Null),
             AggState::Var { n, m2, sample, root, .. } => {
                 let div = if sample { n.saturating_sub(1) } else { n };
@@ -5369,10 +5511,51 @@ impl AggState {
                             std::cmp::Ordering::Equal
                         });
                     }
-                    crate::binfn::joined(parts.iter().map(|(_, p)| p), &sep)
+                    cut(crate::binfn::joined(parts.iter().map(|(_, p)| p), &sep), parts.iter().map(|(_, p)| p), sep.len(), rows, ctx)
                 }
             }
         }
+    }
+}
+
+/// What group_concat_max_len leaves of a GROUP_CONCAT. `rows`: those put
+/// together so far, of all groups (MySQL names the row it cut).
+fn cut<'a>(v: Value, parts: impl Iterator<Item = &'a Value>, sep: usize, rows: &mut u64, ctx: &Ctx) -> Value {
+    let max = if ctx.more.concat_max == 0 { crate::session::CONCAT_MAX } else { ctx.more.concat_max };
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    let len = match &v {
+        Value::Text(t) => t.len(),
+        Value::Bytes(b) => b.len(),
+        _ => 0,
+    };
+    let before = *rows;
+    let mut end = 0;
+    for (i, p) in parts.enumerate() {
+        end += if i > 0 { sep } else { 0 };
+        end += match p {
+            Value::Text(t) => t.len(),
+            Value::Bytes(b) => b.len(),
+            p => p.to_text().map_or(0, |t| t.len()),
+        };
+        *rows = before + i as u64 + 1;
+        if end > max {
+            break;
+        }
+    }
+    if len <= max {
+        return v;
+    }
+    ctx.more.warn(1260, format!("Row {} was cut by GROUP_CONCAT()", rows));
+    match v {
+        Value::Text(mut t) => {
+            t.truncate((0..=max).rev().find(|&i| t.is_char_boundary(i)).unwrap_or(0));
+            Value::Text(t)
+        }
+        Value::Bytes(mut b) => {
+            b.truncate(max);
+            Value::Bytes(b)
+        }
+        v => v,
     }
 }
 
@@ -5490,6 +5673,7 @@ fn matching(t: &TableRef, for_: policy::Use, filter: &Option<Expr>, order_by: &[
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     // Through a view: the same UPDATE of its table, its rows checked.
     if let Some((u, checks)) = crate::views::update_through(u, cat, s)? {
+        ctx.more.through_views(s);
         return crate::checks::with_view_checks(cat, checks, || update(&u, cat, rd, ctx, s));
     }
     crate::views::refuse_write(std::iter::once(&u.table).chain(u.joins.iter().map(|j| &j.table)), "UPDATE", cat, s)?;
@@ -5687,7 +5871,7 @@ fn with_derived<T>(table: &TableRef, joins: &[Join], cat: &Catalog, rd: &dyn Rea
     if all_tables(table, joins).all(|t| t.sub.is_none()) {
         return then(table, joins, cat, rd, ctx);
     }
-    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false };
+    let head = Select { distinct: false, items: Vec::new(), from: Some(table.clone()), joins: joins.to_vec(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false };
     let (head, ov) = derive(&head, cat, rd, ctx, s)?;
     then(head.from.as_ref().unwrap(), &head.joins, &ov.cat, &ov, ctx)
 }
@@ -5990,6 +6174,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
 
 pub fn delete(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     if let Some(d) = crate::views::delete_through(d, cat, s)? {
+        ctx.more.through_views(s);
         return delete(&d, cat, rd, ctx, s);
     }
     crate::views::refuse_write(std::iter::once(&d.table).chain(d.joins.iter().map(|j| &j.table)), "DELETE", cat, s)?;
@@ -6039,7 +6224,7 @@ fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
 }
 
-fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
+pub(crate) fn simple(names: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
     ResultSet { columns: names.iter().map(|n| Column::computed(n.to_string())).collect(), rows, charge: None, found: None }
 }
 
@@ -6171,10 +6356,10 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
         }
         Show::Variables { like, global } => {
             const NAMES: &[&str] = &[
-                "autocommit", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
+                "autocommit", "group_concat_max_len", "max_error_count", "sql_notes", "character_set_client", "character_set_connection", "character_set_database", "character_set_results", "character_set_server", "collation_connection", "collation_database", "collation_server",
                 "interactive_timeout", "license", "lower_case_table_names", "max_allowed_packet", "net_write_timeout", "sql_mode", "system_time_zone", "time_zone", "transaction_isolation", "transaction_read_only", "version", "version_comment", "wait_timeout",
             ];
-            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
+            let rows = NAMES.iter().filter(|n| like_match(like, n)).filter_map(|n| (if *global { None } else { crate::session::variable(&format!("@@{}", n), s) }).or_else(|| system_variable(n)).map(|v| vec![text(*n), text(if *n == "autocommit" { if *global || !s.manual_commit { "ON".into() } else { "OFF".into() } } else if *n == "sql_notes" { if *global || !s.no_notes { "ON".into() } else { "OFF".into() } } else { v.to_text().unwrap_or_default() })])).collect();
             simple(&["Variable_name", "Value"], rows)
         }
         Show::Only { show, keep } => {
@@ -6202,6 +6387,7 @@ pub fn show_stmt(sh: &Show, cat: &Catalog, s: &Session) -> Result<ResultSet, Str
             rs
         }
         Show::Processlist { .. } => return Err("SHOW PROCESSLIST is not supported here: a node's MySQL port answers it, for its own connections".into()),
+        Show::Upkeep(..) => return Err("CHECK TABLE runs by upkeep::run".into()),
         Show::Explain { .. } => return Err("EXPLAIN runs by query::explain::explain".into()),
         Show::Other(w) => match w.as_str() {
             "WARNINGS" | "ERRORS" => simple(&["Level", "Code", "Message"], Vec::new()),

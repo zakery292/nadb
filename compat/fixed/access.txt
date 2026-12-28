@@ -647,3 +647,39 @@ root> GRANT ALL ON w_rows.y TO w_t
 root> SHOW GRANTS FOR w_t
 root> REVOKE CREATE TEMPORARY TABLES ON w_rows.* FROM w_t
 root= SHOW GRANTS FOR w_t
+# CHECK takes SELECT; ANALYZE, OPTIMIZE and REPAIR also INSERT.
+root> CREATE USER w_k IDENTIFIED BY 'Pw_1x'
+root> GRANT SELECT ON w_rows.x TO w_k
+root> GRANT SELECT (id) ON w_rows.y TO w_k
+root> GRANT SELECT ON w_rows.vx TO w_k
+kk+ w_k Pw_1x
+kk> CHECK TABLE w_rows.x
+kk> ANALYZE TABLE w_rows.x
+kk> OPTIMIZE TABLE w_rows.x
+kk> REPAIR TABLE w_rows.x
+kk> CHECK TABLE w_rows.y
+kk> ANALYZE TABLE w_rows.y
+kk> CHECK TABLE w_rows.ix
+kk> CHECK TABLE w_rows.vx
+kk> CHECK TABLE w_rows.x, w_rows.ix
+kk> CHECK TABLE w_rows.none
+root> GRANT INSERT ON w_rows.x TO w_k
+kk> ANALYZE TABLE w_rows.x
+kk> CHECK TABLE w_rows.x
+kk> ANALYZE TABLE w_rows.x, w_rows.y
+root> GRANT INSERT ON w_rows.y TO w_k
+kk> ANALYZE TABLE w_rows.y
+kk> SHOW WARNINGS
+kk> SELECT s + 'a' FROM w_rows.y
+kk> SHOW WARNINGS
+root> CREATE TABLE w_rows.txt (id INT PRIMARY KEY, s VARCHAR(9), h VARCHAR(9))
+root> INSERT INTO w_rows.txt VALUES (1, 'a', 'hid'), (2, '5', 'den')
+root> GRANT SELECT (id, s) ON w_rows.txt TO w_k
+kk> SELECT s + 0 FROM w_rows.txt
+kk> SHOW WARNINGS
+kk> SELECT h + 0 FROM w_rows.txt
+kk> SHOW WARNINGS
+kk> SELECT id FROM w_rows.txt WHERE h + 0 = 1
+kk> SHOW WARNINGS
+kk> SELECT id FROM w_rows.txt ORDER BY id FOR UPDATE SKIP LOCKED
+kk> SELECT id FROM w_rows.x FOR UPDATE SKIP LOCKED

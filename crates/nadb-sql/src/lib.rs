@@ -15,6 +15,7 @@ pub mod fk;
 pub mod alter;
 pub mod dates;
 pub mod commontype;
+pub mod deprecated;
 pub mod describe;
 pub mod ddl;
 pub mod fsum;
@@ -36,8 +37,10 @@ pub mod split;
 pub mod temporary;
 #[cfg(test)]
 mod testkit;
+pub mod upkeep;
 pub mod value;
 pub mod views;
+pub mod warn;
 mod zone;
 
 pub use parser::{parse_script, ParseError, Parsed, Parser};

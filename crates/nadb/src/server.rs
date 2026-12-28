@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
@@ -63,6 +63,8 @@ pub(crate) enum Ev {
     TxReads { tx: u64, log: TxLog },
     /// A connection that had a transaction has ended.
     Closed { conn: u64 },
+    /// Statements were told to stop: those that wait for a row do not look.
+    Stopped,
     /// An UPDATE or DELETE found its rows (`Running::away`).
     Wrote { seq: u64, done: Written },
 }
@@ -426,6 +428,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             Some(Ev::Sql { .. }) => "sql received",
             Some(Ev::TxReads { .. }) => "transaction reads",
             Some(Ev::Closed { .. }) => "ending a connection",
+            Some(Ev::Stopped) => "ending statements that wait",
             Some(Ev::Wrote { .. }) => "rows of a write found",
             Some(Ev::Client { .. }) => "client command",
             Some(Ev::SnapshotReq { .. }) => "snapshot request",
@@ -531,6 +534,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                     tx_dropped.insert(tx, tx_too_large());
                 }
             }
+            Some(Ev::Stopped) => waiting.retain(|w| {
+                let on = !w.opts.stop.load(Ordering::Relaxed);
+                if !on {
+                    let _ = w.reply.send(stopped_json());
+                }
+                on
+            }),
             Some(Ev::Closed { conn }) => {
                 // Nobody can end them any more: their locks would stay.
                 txs.retain(|_, t| t.conn != conn);
@@ -932,11 +942,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let back = ev_tx.clone();
                 let asked = Instant::now();
                 // SLEEP and BENCHMARK: as long as the client waits.
+                let stop = opts.stop.clone();
                 ctx.more.pause = Some(std::sync::Arc::new(move |d: Duration| {
                     if d.is_zero() {
                         nadb_store::cpu::rows(64);
                     } else {
-                        nadb_store::cpu::blocking(|| std::thread::sleep(d.min(SQL_WAIT.saturating_sub(asked.elapsed()))));
+                        let until = Instant::now() + d.min(SQL_WAIT.saturating_sub(asked.elapsed()));
+                        nadb_store::cpu::blocking(|| {
+                            while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                                std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                            }
+                        });
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(nadb_store::cpu::STOPPED.into());
                     }
                     if asked.elapsed() < SQL_WAIT { Ok(()) } else { Err("Query execution was interrupted, maximum statement execution time exceeded".into()) }
                 }));
@@ -944,6 +963,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let _ = line.send(Box::new(move || {
                         // (Its client has stopped waiting for the answer.)
                         if asked.elapsed() > SQL_WAIT || opts.stop.load(Ordering::Relaxed) {
+                            let _ = reply.send(stopped_json());
                             return;
                         }
                         // A long query runs on CPU shared with the others.
@@ -985,6 +1005,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) => nadb_sql::query::select(sel, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(nadb_sql::ast::Show::Explain { stmt, refused }) => nadb_sql::query::explain::explain(stmt, refused.as_deref(), &cat, &rd, &mut ctx, &session),
+                            Stmt::Show(nadb_sql::ast::Show::Upkeep(op, tables)) => nadb_sql::upkeep::run(*op, tables, &cat, &rd, &mut ctx, &session),
                             Stmt::Show(sh) => nadb_sql::query::show_stmt(sh, &cat, &session),
                             _ => unreachable!(),
                         }))
@@ -994,7 +1015,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = back.send(Ev::TxReads { tx: id, log: log.into_inner() });
                         }
                         let _ = reply.send(match res {
-                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), ctx.more.last_id()),
+                            Ok(rs) => result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more),
                             Err(e) => format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)),
                         });
                         drop(slot);
@@ -1077,6 +1098,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                             let _ = reply.send(no);
                             continue;
                         }
+                    }
+                    // (Not BEGIN and COMMIT: the connection counts on them.)
+                    if opts.stop.load(Ordering::Relaxed) && matches!(stmt, Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)) {
+                        let _ = reply.send(stopped_json());
+                        continue;
                     }
                     let tx = opts.tx;
                     if let (Some(t), Some(cat)) = (tx.and_then(|id| txs.get_mut(&id)), cat) {
@@ -1169,7 +1195,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             if let Some(t) = txs.get_mut(&id) {
                                 t.used = Instant::now();
                             }
-                            sql_running = Some(Running { db, text, stmt, prep: None, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: Some(id) });
+                            sql_running = Some(Running { db, text, stmt, prep: None, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: Some(id), skip: None });
                         }
                         (Stmt::Commit, Some(id)) => match txs.remove(&id) {
                             None => {
@@ -1191,7 +1217,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                             let _ = reply.send(outcome_json(&exec::Outcome::default(), None));
                                         } else {
                                             // Proposed by the statement path below, like any batch.
-                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
+                                            sql_running = Some(Running { db, text, stmt: Stmt::Commit, prep: None, next_row: 0, batch: b, out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx: None, opts: SqlOpts { conn: opts.conn, ..SqlOpts::default() }, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                                         }
                                     }
                                 }
@@ -1217,7 +1243,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 }
                                 t.writes_as(&opts, &stmt, cat, &db);
                             }
-                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None });
+                            sql_running = Some(Running { db, text, stmt, prep, next_row: 0, batch: Batch::default(), out: exec::Outcome::default(), ctx: Ctx::new(wall, random_seed()), reply, tx, opts, away: None, back: None, at: 0, reserved: HashMap::new(), rows: None, commit: None, skip: None });
                         }
                     }
                 }
@@ -1275,6 +1301,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                     },
                 }
             }
+            if let Some(r) = sql_running.as_mut().filter(|r| r.away.is_none() && r.skip.is_none()) {
+                if let Stmt::Select(sel) = &r.stmt {
+                    match nadb_sql::query::skips(sel, catalog.as_ref().unwrap(), &r.opts.session(&r.db)) {
+                        Ok(None) => {}
+                        Ok(Some(tables)) => r.skip = Some(Arc::new(crate::skip::Skip::new(tables, txs.iter().filter(|(id, _)| Some(**id) != r.tx).map(|(_, t)| &t.locks), locks_exclusive(&r.stmt)))),
+                        Err(e) => {
+                            let _ = r.reply.send(format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", esc(&e)));
+                            sql_running = None;
+                            continue;
+                        }
+                    }
+                }
+            }
             // An UPDATE or DELETE that must look for its rows does so on a
             // thread, over a frozen view: no write starts until it is back,
             // so what it read still holds, and heartbeats and reads go on.
@@ -1294,6 +1333,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let (stmt, text, mut ctx, reserved) = (r.stmt.clone(), r.text.clone(), r.ctx.clone(), ai_reserved.clone());
                         let in_tx = r.tx.and_then(|id| txs.get(&id)).map(|t| t.batch.clone());
                         let note = r.tx.is_some();
+                        let skip = r.skip.clone();
                         // (An ALTER goes on without its client.)
                         let stop = (!stmt.is_ddl() && !matches!(stmt, Stmt::AlterStep)).then(|| r.opts.stop.clone());
                         ctx.more.stop = stop.clone();
@@ -1306,8 +1346,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 let none = Batch::default();
                                 let at = view.at;
                                 let vr = ViewReader(view);
+                                let own = in_tx.as_deref().unwrap_or(&none);
+                                if let Some(skip) = &skip {
+                                    let rd = TxReader { base: &vr, batch: own, reserved: &reserved, log: note.then_some(&log) };
+                                    return pass_over(skip, &TxReader { log: None, ..rd }, &rd, |rd| carry_out(&stmt, &text, &cat, rd, &mut ctx, &session, at));
+                                }
                                 let vr = Watched { base: &vr, seen: Default::default() };
-                                let rd = TxReader { base: &vr, batch: in_tx.as_deref().unwrap_or(&none), reserved: &reserved, log: note.then_some(&log) };
+                                let rd = TxReader { base: &vr, batch: own, reserved: &reserved, log: note.then_some(&log) };
                                 let res = carry_out(&stmt, &text, &cat, &rd, &mut ctx, &session, at);
                                 (res, vr.seen.into_inner())
                             }));
@@ -1361,6 +1406,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let done = exec::commit_step(ins, c, cat, &rd, &mut r.batch, Duration::from_millis(5));
                         if let Ok(true) = done {
                             r.out = c.outcome().clone();
+                            r.out.note = exec::insert_note(ins, ins.rows.len(), &r.out);
                         }
                         done
                     }
@@ -1376,6 +1422,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                                     r.out.affected += o.affected;
                                     r.out.matched += o.matched.max(o.affected);
                                     r.out.said_id = o.said_id;
+                                    r.out.warned.append(o.warned);
                                     if o.insert_id > 0 {
                                         r.out.insert_id = o.insert_id;
                                     }
@@ -1395,7 +1442,20 @@ pub fn serve(opts: ServeOpts) -> ! {
                                 break;
                             }
                         }
+                        if res.is_ok() && r.next_row >= ins.rows.len() {
+                            r.out.warned.append(r.ctx.more.warned());
+                            r.out.note = exec::insert_note(ins, ins.rows.len(), &r.out);
+                        }
                         res.map(|_| r.next_row >= ins.rows.len())
+                    }
+                    other if r.skip.is_some() => {
+                        let plain = TxReader { log: None, ..rd };
+                        let (res, took) = pass_over(r.skip.as_ref().unwrap(), &plain, &rd, |rd| carry_out(other, &r.text, cat, rd, &mut r.ctx, &session, base.at));
+                        seen = took;
+                        res.map(|done| {
+                            (r.batch, r.out, r.rows) = done;
+                            true
+                        })
                     }
                     other => carry_out(other, &r.text, cat, &rd, &mut r.ctx, &session, base.at).map(|done| {
                         (r.batch, r.out, r.rows) = done;
@@ -1419,7 +1479,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let mut want = Locks::default();
                 if !matches!(step, Ok(false)) && (r.tx.is_some() || !txs.is_empty()) && !matches!(r.stmt, Stmt::Commit) && !r.stmt.is_ddl() && !r.stmt.of_temporary() {
                     want = wanted(&r, &tx_log.borrow());
-                    if r.tx.is_none() {
+                    if r.skip.is_some() {
+                        want = Locks::default(); // the rows it was given
+                    }
+                    if r.tx.is_none() || r.skip.is_some() {
                         want.read(&seen, locks_exclusive(&r.stmt));
                     }
                 }
@@ -1464,7 +1527,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                 match step {
                     // (Also what it failed for: the row it is a duplicate of
                     // may be on its way out.)
-                    Ok(true) | Err(_) if !want.is_empty() && !blockers(&txs, &want, r.tx).is_empty() => {
+                    // (Another took one of them meanwhile: look again.)
+                    Ok(true) if r.skip.is_some() && !blockers(&txs, &want, r.tx).is_empty() => {
+                        sql_queue.push_front((r.db, r.text, r.stmt, None, r.reply, SqlOpts { tries: r.opts.tries + 1, ..r.opts }));
+                    }
+                    Ok(true) | Err(_) if r.skip.is_none() && !want.is_empty() && !blockers(&txs, &want, r.tx).is_empty() => {
                         let waits: Vec<(u64, &Locks)> = waiting.iter().filter_map(|w| Some((w.opts.tx?, &w.want))).collect();
                         if nowait {
                             answer(&r.reply, "{\"ok\":false,\"error\":\"statement\",\"detail\":\"Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.\"}".into(), &mut deferred);
@@ -2279,6 +2346,39 @@ fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut 
 /// An answer to wait for, how long, and what ends its statement then.
 type Waited = (mpsc::Receiver<crate::answer::Answer>, Duration, nadb_store::cpu::Stop);
 
+/// The statements of one connection that may still run.
+type Stops = Arc<Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>>;
+
+fn stop_all(s: &Stops) {
+    s.lock().unwrap_or_else(|p| p.into_inner()).iter().filter_map(std::sync::Weak::upgrade).for_each(|s| s.store(true, Ordering::Relaxed));
+}
+
+/// By the key a MySQL port gave its connection: what KILL stops.
+static KNOWN: Mutex<BTreeMap<u64, Stops>> = Mutex::new(BTreeMap::new());
+
+struct Known(u64, Stops);
+
+impl Known {
+    fn new(key: u64, stops: &Stops) -> Known {
+        KNOWN.lock().unwrap_or_else(|p| p.into_inner()).insert(key, stops.clone());
+        Known(key, stops.clone())
+    }
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        let mut all = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+        // (It may have a newer connection already.)
+        if all.get(&self.0).is_some_and(|s| Arc::ptr_eq(s, &self.1)) {
+            all.remove(&self.0);
+        }
+    }
+}
+
+fn stopped_json() -> String {
+    format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED)
+}
+
 struct ClientSlot;
 impl Drop for ClientSlot {
     fn drop(&mut self) {
@@ -2325,7 +2425,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             // The term its named locks were given in (0: it holds none).
             let mut since = 0;
             // Its statements that may still run.
-            let mut stops: Vec<std::sync::Weak<std::sync::atomic::AtomicBool>> = Vec::new();
+            let stops = Stops::default();
+            let mut known: Option<Known> = None;
             'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -2361,6 +2462,15 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                 let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
                     let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
                     (None, Duration::from_secs(10))
+                } else if let Some(key) = l.strip_prefix("STOP ") {
+                    // KILL, from the MySQL port the connection is on.
+                    let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
+                    if let Some(of) = of {
+                        stop_all(&of);
+                        let _ = ev.send(Ev::Stopped);
+                    }
+                    let _ = tx_reply.send(if keep.leader_term.load(Ordering::Relaxed) == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
+                    (None, Duration::from_secs(10))
                 } else if let Some(rest) = l.strip_prefix("LOAD ") {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
@@ -2391,6 +2501,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                             // From a node's own MySQL port, which counts what
                             // it sends its client itself.
                             route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
+                        } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
+                            known.get_or_insert_with(|| Known::new(k, &stops));
                         } else if let Some((u, h)) = t.strip_prefix("as:").and_then(|t| t.split_once('@')) {
                             // (Unreadable: an account that may do nothing.)
                             let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -2416,6 +2528,13 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                                 Some(("temp", v)) => who.temp = v.parse().ok(),
                                 Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
+                                Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
+                                Some(("wc", v)) => {
+                                    let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                                    if let [all, errors, notes, kept] = n[..] {
+                                        (who.warnings, who.no_notes, who.errors_kept) = ((all, errors), notes == 0, Some(kept));
+                                    }
+                                }
                                 Some(("zone", v)) => who.time_zone = v.to_string(),
                                 Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
                                 Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
@@ -2513,8 +2632,11 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     break;
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                stops.retain(|s| s.strong_count() > 0);
-                stops.push(Arc::downgrade(&stop));
+                {
+                    let mut stops = stops.lock().unwrap_or_else(|p| p.into_inner());
+                    stops.retain(|s| s.strong_count() > 0);
+                    stops.push(Arc::downgrade(&stop));
+                }
                 if writer.as_ref().unwrap().0.send((rx, wait, stop.clone())).is_err() {
                     break;
                 }
@@ -2522,7 +2644,8 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             // (Of a MySQL port: its client is gone. Others may have sent all
             // they had to, and read on.)
             if route.load(Ordering::Relaxed) != 0 {
-                stops.iter().filter_map(std::sync::Weak::upgrade).for_each(|s| s.store(true, Ordering::Relaxed));
+                stop_all(&stops);
+                let _ = ev.send(Ev::Stopped);
             }
             // Finish writing the answers still owed, then close.
             if let Some((wtx, h)) = writer {
@@ -2715,7 +2838,9 @@ pub fn esc_into(o: &mut String, s: &str) {
 
 pub(crate) fn random_seed() -> u64 {
     let mut b = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    // (Kept open: every statement asks for one.)
+    static SOURCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    if let Some(mut f) = SOURCE.get_or_init(|| std::fs::File::open("/dev/urandom").ok()).as_ref() {
         use std::io::Read;
         if f.read_exact(&mut b).is_ok() {
             return u64::from_le_bytes(b);
@@ -2761,7 +2886,8 @@ impl Reader for ViewReader {
 
 /// A query result: columns (name, table, type) and rows of JSON values.
 /// `said`: what LAST_INSERT_ID(n) said in it (Extra::last_id).
-pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, said: Option<u64>) -> String {
+pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &nadb_sql::funcs::Extra) -> String {
+    let said = more.last_id();
     use nadb_sql::value::Kind;
     let cols: Vec<String> = rs
         .columns
@@ -2801,7 +2927,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, said: Opt
         }
         rows.push(']');
     }
-    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}{}{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), rs.found.map_or(String::new(), |n| format!(",\"found\":{}", n)), said.map_or(String::new(), |n| format!(",\"said_id\":{}", n)), at, ms)
+    format!("{{\"ok\":true,\"columns\":[{}],\"rows\":[{}],\"count\":{}{}{}{},\"at\":{},\"ms\":{}}}", cols.join(","), rows, rs.rows.len(), rs.found.map_or(String::new(), |n| format!(",\"found\":{}", n)), said.map_or(String::new(), |n| format!(",\"said_id\":{}", n)), crate::warnings::json(&more.warned()), at, ms)
 }
 
 /// Store reads and the block cache, for STATUS.
@@ -2926,14 +3052,15 @@ fn entry_too_large(bytes: usize) -> String {
 
 fn outcome_json(o: &exec::Outcome, index: Option<u64>) -> String {
     format!(
-        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}}}",
+        "{{\"ok\":true,\"affected\":{},\"matched\":{},\"last_insert_id\":{},\"insert_id\":{},\"index\":{}{}{}{}}}",
         o.affected,
         o.matched.max(o.affected),
         o.last_insert_id,
         o.insert_id,
         index.map(|i| i.to_string()).unwrap_or("null".into()),
         o.said_id.map(|n| format!(",\"said_id\":{}", n)).unwrap_or_default(),
-        o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default()
+        o.note.as_ref().map(|n| format!(",\"note\":\"{}\"", esc(n))).unwrap_or_default(),
+        crate::warnings::json(&o.warned)
     )
 }
 
@@ -2992,6 +3119,8 @@ struct Running {
     /// elected another Peacekeeper: P202.) It is open, with its locks, until
     /// that is done.
     commit: Option<u64>,
+    /// SKIP LOCKED: what it passes over.
+    skip: Option<Arc<crate::skip::Skip>>,
 }
 
 impl Running {
@@ -3056,9 +3185,22 @@ fn wanted(r: &Running, log: &TxLog) -> Locks {
 fn carry_out(st: &Stmt, text: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &exec::Session, at: u64) -> Result<(Batch, exec::Outcome, Option<String>), String> {
     let t0 = Instant::now();
     match st {
-        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), ctx.more.last_id())))),
+        Stmt::Select(sel) => nadb_sql::query::select(sel, cat, rd, ctx, s).map(|rs| (Batch::default(), exec::Outcome::default(), Some(result_json(&rs, at, t0.elapsed().as_millis(), &ctx.more)))),
         _ => exec::execute(st, text, cat, rd, ctx, s).map(|(b, o)| (b, o, None)),
     }
+}
+
+/// `carry_out` of a SELECT ... SKIP LOCKED, and the rows it was given (which
+/// `noted` then has read, for COMMIT).
+fn pass_over<T>(skip: &crate::skip::Skip, plain: &dyn Reader, noted: &dyn Reader, run: impl FnOnce(&dyn Reader) -> T) -> (T, crate::rowlocks::Ranges) {
+    let rd = crate::skip::SkipReader { skip, plain, noted, took: Default::default() };
+    let res = run(&rd);
+    let mut took = crate::rowlocks::Ranges::default();
+    for k in rd.took.into_inner() {
+        noted.get(&k);
+        took.note(&k, &[k.as_slice(), &[0]].concat());
+    }
+    (res, took)
 }
 
 const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\"the transaction is no longer open (the Peacekeeper changed, it was idle for 10 minutes, or it never began); it was rolled back\"}";
@@ -3798,6 +3940,10 @@ struct TxReader<'a> {
 }
 
 impl Reader for TxReader<'_> {
+    fn recorded(&self) -> bool {
+        self.log.is_some()
+    }
+
     fn get(&self, k: &[u8]) -> Option<Vec<u8>> {
         // An AUTO_INCREMENT counter is past every id handed out: this
         // transaction's, committed ones and those reserved by other open
