@@ -371,8 +371,8 @@ mod tests {
         assert_eq!(set("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"), Ok(vec![Isolation { next: true, level: Level::ReadUncommitted }]));
         assert_eq!(set("SET @@transaction_isolation='read-committed'"), Ok(vec![Isolation { next: true, level: Level::ReadCommitted }]));
         assert_eq!(set("SET transaction_isolation=2"), Ok(vec![Isolation { next: false, level: Level::RepeatableRead }]));
-        assert_eq!(set("SET SESSION transaction_isolation='READ COMMITTED'").unwrap_err().0, 1231);
-        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL NOPE").unwrap_err().0, 1064);
+        assert_eq!(set("SET SESSION transaction_isolation='READ COMMITTED'").unwrap_err(), 1231);
+        assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL NOPE").unwrap_err(), 1064);
         assert_eq!(set("SET @@transaction_read_only=1"), Ok(vec![ReadOnly { next: true, on: true }]));
         assert_eq!(set("SET transaction_read_only=ON"), Ok(vec![ReadOnly { next: false, on: true }]));
         assert_eq!(begins("start transaction with consistent snapshot, read only;"), Ok(Some(true)));
