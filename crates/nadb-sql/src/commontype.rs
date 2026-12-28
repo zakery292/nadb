@@ -14,7 +14,7 @@ const DOUBLE: Kind = Kind::Float { single: false, unsigned: false };
 /// `e` with values of mixed number types made one type.
 pub(crate) fn as_numbers(e: &Expr, sources: &Sources) -> Expr {
     let mut any = false;
-    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi")));
+    crate::query::walk(e, &mut |x| any |= matches!(x, Expr::Case { .. }) || matches!(x, Expr::Cast { e, .. } if is_double_cast(e)) || matches!(x, Expr::Func(n, _) if one_of(n) || matches!(n.as_str(), "round" | "truncate" | "pi" | "floor" | "ceil" | "ceiling")));
     if !any {
         return e.clone();
     }
