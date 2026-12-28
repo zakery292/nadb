@@ -440,7 +440,13 @@ impl Plan {
         };
         let part = part.iter().map(|e| key(e, false, inner)).collect::<Result<Vec<_>, _>>()?;
         let sorts: Vec<(&Expr, bool)> = order.chunks(2).map(|c| (&c[0], matches!(c.get(1), Some(Expr::Lit(Lit::Bool(true)))))).collect();
-        let order = sorts.iter().map(|(e, d)| key(e, *d, inner)).collect::<Result<Vec<_>, _>>()?;
+        // (By a TIMESTAMP: by its moment. An INTERVAL counts on the clock.)
+        let stamp = |e: &Expr| super::cell_of(e, sources).is_some_and(|(si, c)| sources[si].def.columns[c].stamp);
+        let by_clock = matches!(frame, Expr::Func(_, f) if matches!(f.first(), Some(Expr::Lit(Lit::Str(u))) if u == "range") && f.iter().any(|x| matches!(x, Expr::Func(i, _) if i == crate::parser::INTERVAL)));
+        let order = sorts.iter().map(|(e, d)| {
+            let k = key(e, *d, inner)?;
+            Ok(if stamp(e) && crate::zone::named() && !by_clock { Key { at: inner.at(&crate::zone::moment(e, true)), ..k } } else { k })
+        }).collect::<Result<Vec<_>, String>>()?;
 
         let number = |e: Option<&Expr>, or: usize| match e {
             None => Ok(or),

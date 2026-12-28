@@ -355,6 +355,7 @@ fn resolve_sources(sel_from: &TableRef, joins: &[Join], cat: &Catalog, s: &Sessi
             return Err(format!("Not unique table/alias: '{}'", shown(self::binding(t))));
         }
         hinted(t, &def)?;
+        let def = crate::zone::with_seconds(def);
         out.push(Source { def, binding, using: Vec::new(), db, short: t.name.clone(), left, on, groups: Vec::new(), outer: left, narrow: Vec::new(), need: None });
         Ok(())
     };
@@ -1095,6 +1096,11 @@ pub(crate) fn num_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
             ("pow" | "power" | "exp" | "sqrt" | "ln" | "log" | "log2" | "log10" | "pi" | "rand", _) => Some(FLOAT),
             ("std" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp", _) => Some(FLOAT),
             ("sign" | "field" | "find_in_set" | "regexp_like" | "regexp_instr", _) => Some(INT),
+            ("unix_timestamp", [x]) => match (date_kind(x, sources), x) {
+                (Some(Kind::DateTime { fsp }), _) if fsp > 0 => Some(Kind::Dec { precision: 11 + fsp, scale: fsp, unsigned: false }),
+                (None, Expr::Lit(Lit::Str(t))) => t.rsplit_once('.').map(|(_, f)| f.len().min(6) as u8).filter(|f| *f > 0).map(|f| Kind::Dec { precision: 11 + f, scale: f, unsigned: false }),
+                _ => None,
+            },
             ("truncate", [x]) => part(x),
             ("truncate", [x, d]) => match (part(x)?, d) {
                 (Kind::Dec { scale: s, .. }, Expr::Lit(Lit::Num(d))) => Some(dec(d.parse::<u8>().unwrap_or(0).min(s))),
@@ -1909,6 +1915,7 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             c.name.starts_with(crate::catalog::HIDDEN_EXPR) && c.generated.as_ref().is_some_and(|(g, _)| same_expr(e, g, &|q, n, m| n.eq_ignore_ascii_case(m) && locate(sources, q, n).is_some_and(|(s, _)| s == si)))
         }),
     };
+    let look = |q: Option<&str>, n: &str| value_in(sources, bound, q, n);
     let val = |e: &Expr, ctx: &mut Ctx| eval(e, &|q, n| value_in(sources, bound, q, n).or_else(|| n.starts_with("@@").then(|| system_variable(n)).flatten()), ctx).ok();
     for c in conds {
         match c {
@@ -1923,7 +1930,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if exact_key(&sources[si].def.columns[col].kind) && matches!(crate::eval::expr_mode(other, ctx), Some(TextMode::Folded { .. })) {
                     continue;
                 }
-                let Some(v) = val(other, ctx) else { continue };
+                // (In a key a TIMESTAMP finds its own moment.)
+                let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
+                let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
                     by_col.entry(col).or_default().push(Cond::Eq(Vec::new()));
@@ -2390,12 +2399,14 @@ impl Test {
         let mut whole = None; // the value, once a comparison needs it
         let mut cmp = |to: &Value| -> Result<Option<O>, String> {
             if let (Raw::Text(a), Value::Text(b)) = (cell, to) {
+                let clock = crate::zone::clock_text(a);
+                let a = clock.as_deref().unwrap_or(a);
                 if a.is_ascii() && b.is_ascii() {
                     return Ok(Some(compare_ascii(a, b.as_bytes(), self.mode)));
                 }
             }
             if whole.is_none() {
-                whole = Some(cell.value()?);
+                whole = Some(crate::zone::clock(cell.value()?));
             }
             Ok(crate::eval::compare_in(whole.as_ref().unwrap(), to, self.mode))
         };
@@ -2444,6 +2455,8 @@ fn compare_ascii(a: &[u8], b: &[u8], mode: Option<TextMode>) -> std::cmp::Orderi
 #[derive(Default)]
 struct Pick<'a> {
     need: Option<&'a [bool]>,
+    /// zone::unmark; empty but in a named zone.
+    seconds: Vec<(usize, usize)>,
     /// By column, ascending.
     tests: Vec<Test>,
     /// Rows it may still look at (None: any number); the next is an error.
@@ -2458,7 +2471,7 @@ impl<'a> Pick<'a> {
         let mut tests: Vec<Test> = conds.map_while(|c| Test::new(c, si, sources, ctx)).collect();
         let n = tests.len();
         tests.sort_by_key(|t| t.col);
-        (Pick { need: sources[si].need.as_deref(), tests, most: None }, n)
+        (Pick { need: sources[si].need.as_deref(), tests, most: None, seconds: crate::zone::seconds_in(&sources[si].def) }, n)
     }
 
     fn row(&self, b: &[u8], ncols: usize) -> Result<Option<Vec<Value>>, String> {
@@ -2466,7 +2479,9 @@ impl<'a> Pick<'a> {
     }
 
     fn decode(&self, b: &[u8], ncols: usize) -> Result<Vec<Value>, String> {
-        row_decode_some(b, ncols, self.need)
+        let mut row = row_decode_some(b, ncols, self.need)?;
+        crate::zone::unmark(&self.seconds, &mut row);
+        Ok(row)
     }
 
     fn passes(&self, b: &[u8]) -> Result<bool, String> {
@@ -2860,7 +2875,9 @@ fn group_extrema(how: &Grouping, sources: &Sources, lifted: &[Expr], order: &[(R
                 Some(ix) => rd.get(&row_key(t, &pk_of_entry(t, ix, &key, &bytes)?))?,
                 None => bytes,
             };
-            row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?
+            let mut row = row_decode_some(&b, t.columns.len(), src.need.as_deref()).ok()?;
+            crate::zone::unmark(&crate::zone::seconds_in(t), &mut row);
+            row
         };
         groups.feed(how, sources, &vec![Some(vals.into())], 0, ctx, charge).ok()
     };
@@ -2934,9 +2951,9 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     };
     let parts = std::sync::Mutex::new(Some(Vec::new()));
     let (list, base) = (&sources.list, &*ctx);
-    let zone = crate::zone::offset();
+    let zone = crate::zone::here();
     let work = |rows: &mut crate::catalog::ParRows| {
-        let _zone = crate::zone::Zone::new(zone);
+        let _zone = zone.enter();
         let sources = Sources { list: list.clone(), found: Vec::new().into() };
         let src = &sources[0];
         let mut ctx = Ctx { rng: 0, ..base.clone() };
@@ -2948,6 +2965,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
                 return Ok(());
             }
             crate::value::row_decode_into(v, src.def.columns.len(), pick.need, row[0].as_mut().unwrap().own())?;
+            crate::zone::unmark(&pick.seconds, row[0].as_mut().unwrap().own());
             for c in &filter[tested..] {
                 if !truthy(&eval(c, &|q, n| lookup(&sources, &row, q, n), &mut ctx)?) {
                     return Ok(());
@@ -3241,7 +3259,7 @@ fn nested_cols(sel: &Select, out: &mut Vec<(Option<String>, String)>) {
 }
 
 /// A SELECT's own expressions (list, joins, WHERE, GROUP BY, HAVING, ORDER BY).
-fn select_exprs(sel: &Select) -> Vec<&Expr> {
+pub(crate) fn select_exprs(sel: &Select) -> Vec<&Expr> {
     let mut v: Vec<&Expr> = sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None }).collect();
     v.extend(sel.filter.iter().chain(sel.having.iter()).chain(sel.group_by.iter()).chain(sel.order_by.iter().map(|(e, _)| e)).chain(sel.joins.iter().flat_map(|j| j.ons())));
     v
@@ -3363,7 +3381,8 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             }
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
-                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) },
+                // (A TIMESTAMP of the later of two equal hours: zone::sought.)
+                Some(Kind::DateTime { fsp }) => Expr::Cast { e: Box::new(crate::zone::moment_lit(q, n, outer).unwrap_or(lit)), ty: format!("datetime({})", fsp) },
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -4918,6 +4937,7 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
             src.need = Some(n);
         }
     }
+    select_exprs(sel).into_iter().for_each(crate::tz::prepare);
     let calm_write = !select_exprs(sel).into_iter().any(|e| join::may_fail(e, ctx));
     if sel.lock.is_none() && calm_write {
         join::tighten(&mut sources, sel.filter.as_ref(), ctx);
@@ -5019,7 +5039,13 @@ fn select_from(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         return Ok(ResultSet { columns: cols, rows: Vec::new(), charge: Some(charge), found: None, flags: Vec::new() });
     }
     if !grouped {
-        let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| alias_of(e).ok_or(e.clone())).collect();
+        // (By a TIMESTAMP: by its moment.)
+        let stamp = |e: &Expr| !sel.distinct && cell_of(e, &sources).is_some_and(|(si, c)| sources[si].def.columns[c].stamp);
+        let order_exprs: Vec<Result<usize, Expr>> = sel.order_by.iter().map(|(e, _)| match alias_of(e) {
+            Some(i) if crate::zone::named() && stamp(&exprs[i]) => Err(crate::zone::moment(&exprs[i], true)),
+            Some(i) => Ok(i),
+            None => Err(crate::zone::moment(e, stamp(e))),
+        }).collect();
         let out_at: Vec<_> = exprs.iter().map(|e| cell_of(e, &sources)).collect();
         let key_at: Vec<_> = order_exprs.iter().map(|o| o.as_ref().err().and_then(|e| cell_of(e, &sources))).collect();
         let make = |sources: &Sources, row: &Row, ctx: &mut Ctx| -> Result<Vec<Value>, String> { exprs.iter().zip(&out_at).map(|(e, at)| value_at(e, *at, sources, row, ctx)).collect() };
@@ -5923,9 +5949,11 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
     }
     order_by.iter().try_for_each(|(e, _)| check_names(e, &sources, "order clause"))?;
     let order_by: &[(Expr, bool)] = &order_by.iter().map(|(e, d)| (as_json(&as_members(&by_number(e, &sources), &sources), &sources), *d)).collect::<Vec<_>>();
+    let order_by = &order_by.iter().map(|(e, d)| (crate::zone::moment(e, cell_of(e, &sources).is_some_and(|(_, c)| sources[0].def.columns[c].stamp)), *d)).collect::<Vec<_>>();
+    let def = crate::zone::without_seconds(&sources[0].def);
     if explain::on() {
         explain::written(&sources, &conds, order_by, rd, ctx)?;
-        return Ok((sources[0].def.clone(), Vec::new()));
+        return Ok((def, Vec::new()));
     }
     let plan = plan_for(&sources[0], 0, &conds, &sources, &vec![None], ctx);
     let mut out: Vec<(Vec<u8>, Vec<Value>, Vec<Value>)> = Vec::new();
@@ -5944,7 +5972,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         })();
         match r {
             Ok(Some(keys)) => {
-                out.push((pk.to_vec(), row.into_iter().next().unwrap().unwrap().into_own(), keys));
+                out.push((pk.to_vec(), crate::zone::mark(&sources[0].def, row.into_iter().next().unwrap().unwrap().into_own(), &[]), keys));
                 Ok(!(early && limit.is_some_and(|l| out.len() as u64 >= l)))
             }
             Ok(None) => Ok(true),
@@ -5971,7 +5999,7 @@ fn matching(t: &TableRef, filter: &Option<Expr>, order_by: &[(Expr, bool)], limi
         });
     }
     let n = limit.map(|l| l as usize).unwrap_or(usize::MAX);
-    Ok((sources[0].def.clone(), out.into_iter().take(n).map(|(pk, v, _)| (pk, v)).collect()))
+    Ok((def, out.into_iter().take(n).map(|(pk, v, _)| (pk, v)).collect()))
 }
 
 pub fn update(u: &Update, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
@@ -6042,6 +6070,10 @@ fn settable(t: &TableDef, ci: usize) -> Result<(), String> {
 fn assigned(t: &TableDef, ci: usize, e: &Expr, look: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &mut Ctx, s: &Session, at: At) -> Result<Value, String> {
     let v = match e {
         Expr::Col(None, n) if n.eq_ignore_ascii_case("DEFAULT") => default_value(&t.columns[ci], ctx)?,
+        // (A TIMESTAMP set to itself stays the moment it is.)
+        Expr::Col(q, n) if t.columns[ci].stamp && crate::zone::named() && t.column(n) == Some(ci) && crate::zone::is_second(q.as_deref(), n, look) => {
+            return Ok(look(q.as_deref(), n).filter(crate::zone::is_later).or_else(|| look(q.as_deref(), &crate::zone::second_of(n))).unwrap_or(Value::Null));
+        }
         _ => eval(e, &look, ctx)?,
     };
     if at.ignore {
@@ -6222,6 +6254,11 @@ fn open_join(table: &TableRef, joins: &[Join], filter: &Option<Expr>, cat: &Cata
     Ok((sources, conds))
 }
 
+/// The primary key of a row that was read.
+fn read_key(t: &TableDef, row: &[Value]) -> Vec<u8> {
+    if crate::zone::named() && crate::zone::has_stamp(t) { pk_bytes(t, &crate::zone::mark(t, row.to_vec(), &[])) } else { pk_bytes(t, row) }
+}
+
 fn updatable(src: &Source, verb: &str) -> Result<(), String> {
     if src.db == DERIVED_DB || src.db == "information_schema" {
         return Err(format!("The target table {} of the {} is not updatable", src.short, verb));
@@ -6293,7 +6330,7 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             let mut fresh: Vec<Option<Vec<u8>>> = Vec::with_capacity(found.len());
             let mut work: Option<Row> = None;
             for f in &found {
-                let pk = row[f.si].as_ref().map(|r| pk_bytes(&sources[f.si].def, r));
+                let pk = row[f.si].as_ref().map(|r| read_key(&sources[f.si].def, r));
                 fresh.push(pk.filter(|pk| match f.at.get(pk) {
                     // (The first table's row is read as changed from then on,
                     // the others' as they were: what MySQL does.)
@@ -6313,7 +6350,11 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
             for (si, ci, e) in &sets {
                 if found.iter().zip(&fresh).any(|(f, new)| f.si == *si && new.is_some()) {
                     let v = assigned(&sources[*si].def, *ci, e, &|q, n| lookup(&sources, &work, q, n), &mut c2, s, At { row: n, ignore: u.ignore, insert: false })?;
-                    work[*si].as_mut().unwrap().own()[*ci] = v;
+                    let r = work[*si].as_mut().unwrap().own();
+                    r[*ci] = v;
+                    if let Some((_, h)) = crate::zone::seconds_in(&sources[*si].def).iter().find(|(c, _)| c == ci) {
+                        r[*h] = Value::Null;
+                    }
                 }
             }
             for (f, pk) in found.iter_mut().zip(fresh) {
@@ -6328,8 +6369,11 @@ fn update_joined(u: &Update, w: &mut Rewrites, ctx: &mut Ctx) -> Result<(), Stri
         Ok((sources, found))
     })?;
     for f in found {
+        let read = &sources[f.si].def;
+        let def = crate::zone::without_seconds(read);
         for (pk, old, new) in f.rows {
-            w.row(&sources[f.si].def, &f.set, &pk, old, new, ctx)?;
+            let (old, new) = (crate::zone::mark(read, old, &[]), crate::zone::mark(read, new, &f.set));
+            w.row(&def, &f.set, &pk, old, new, ctx)?;
         }
     }
     Ok(())
@@ -6350,7 +6394,7 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         join_rows(&sources, &conds, true, rd, ctx, &mut |row| {
             for f in &mut found {
                 let Some(r) = &row[f.si] else { continue };
-                let pk = pk_bytes(&sources[f.si].def, r);
+                let pk = read_key(&sources[f.si].def, r);
                 if !f.at.contains_key(&pk) {
                     charge.add(row_bytes(r) + 2 * pk.len() + 96)?;
                     f.at.insert(pk.clone(), f.rows.len());
@@ -6375,8 +6419,11 @@ fn delete_joined(d: &Delete, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &
         };
         let next = found.iter().position(|f| !is_parent(f)).unwrap_or(0);
         let f = found.remove(next);
+        let read = &sources[f.si].def;
+        let def = crate::zone::without_seconds(read);
         for (pk, vals, _) in f.rows {
-            out.affected += delete_row(cat, &sources[f.si].def, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
+            let vals = crate::zone::mark(read, vals, &[]);
+            out.affected += delete_row(cat, &def, &pk, &vals, rd, &mut batch, ctx, s, d.ignore)?;
         }
     }
     Ok((batch, out))
@@ -6463,6 +6510,9 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     for (ci, c) in t.columns.iter().enumerate() {
         if c.on_update_now && !set.contains(&ci) {
             vals[ci] = Value::Text(ctx.now.clone()).coerce(&c.kind)?;
+            if c.stamp {
+                vals[ci] = crate::zone::present(std::mem::replace(&mut vals[ci], Value::Null));
+            }
         }
     }
     for (ci, c) in t.columns.iter().enumerate() {

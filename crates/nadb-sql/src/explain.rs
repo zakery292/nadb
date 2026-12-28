@@ -711,6 +711,10 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
     if let Some(why) = refused {
         return Err(why.to_string());
     }
+    crate::tz::reading(cat, rd, || explain_here(st, cat, rd, ctx, s))
+}
+
+fn explain_here(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session) -> Result<ResultSet, String> {
     struct Off;
     impl Drop for Off {
         fn drop(&mut self) {
@@ -720,7 +724,7 @@ pub fn explain(st: &Stmt, refused: Option<&str>, cat: &Catalog, rd: &dyn Reader,
         }
     }
     let _off = Off;
-    let _zone = crate::zone::Zone::new(s.offset);
+    let _zone = crate::zone::enter(s, &ctx.now)?;
     trace(|t| *t = Trace::default());
     ON.set(true);
     let rd = &NoRows(rd);

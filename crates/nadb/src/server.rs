@@ -2502,6 +2502,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
                                 Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
                                 Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
+                                Some(("tn", v)) => (who.time_zone, who.offset) = (String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned(), nadb_sql::tz::NAMED),
                                 Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
                                 Some(("temp", v)) => who.temp = v.parse().ok(),
                                 Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),

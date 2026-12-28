@@ -894,6 +894,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         ("unknown character set: '", 1115, "42000"),
         ("of grouping function is not in group by", 3602, "HY000"),
         ("truncated incorrect ", 1292, "22007"),
+        ("unknown or incorrect time zone: '", 1298, "HY000"),
     ] {
         if d.contains(text) {
             return (code, state);
@@ -1345,7 +1346,7 @@ impl Conn {
     /// MySQL; review of 4a7b71c: SET @a = NOW(6), @b = NOW(6) differed).
     fn value_of(&self, text: &str, ctx: &mut nadb_sql::eval::Ctx) -> Result<nadb_sql::value::Value, String> {
         match nadb_sql::parse_script(&format!("SELECT ({})", text)).map(|mut s| s.remove(0).stmt) {
-            Ok(nadb_sql::ast::Stmt::Select(sel)) if !nadb_sql::query::uses_subquery(&sel) => {
+            Ok(nadb_sql::ast::Stmt::Select(sel)) if self.reads_nothing(&sel) => {
                 nadb_sql::query::select(&sel, &nadb_sql::catalog::Catalog::default(), &Empty, ctx, &self.session()).map(|r| r.rows[0][0].clone())
             }
             _ => Err("only an expression without a subquery can be set to a user variable yet".into()),
@@ -1659,10 +1660,38 @@ impl Conn {
         }
     }
 
+    /// The name of a time zone as the cluster's tables have it.
+    fn zone_named(&mut self, name: &str) -> Result<String, (u16, &'static str, String)> {
+        let unknown = || (1298, "HY000", format!("Unknown or incorrect time zone: '{}'", name));
+        // (Not in the connection's transaction, which may be of before.)
+        let tx = self.sql.tx.take();
+        let ans = self.sql.run("mysql", &format!("SELECT Name FROM time_zone_name WHERE Name = {}", crate::auth::lit(name)));
+        self.sql.tx = tx;
+        let j = parse_json(&ans);
+        if let Some(J::Arr(rows)) = j.as_ref().and_then(|j| j.get("rows")) {
+            let first = if let Some(J::Arr(r)) = rows.first() { r.first().and_then(|n| n.str()) } else { None };
+            return first.map(String::from).ok_or_else(unknown);
+        }
+        if ans.contains("does not exist") {
+            return Err(unknown());
+        }
+        Err((1105, "HY000", j.and_then(|j| j.get("detail").and_then(|d| d.str()).map(String::from)).unwrap_or(ans)))
+    }
+
+    /// Can a SELECT without a table be answered here? (Named time zones are
+    /// in tables, too.)
+    fn reads_nothing(&self, sel: &nadb_sql::ast::Select) -> bool {
+        !nadb_sql::query::uses_subquery(sel) && !nadb_sql::tz::reads(sel, self.set.time_zone.1)
+    }
+
+    /// (What is run here does not ask the time: `reads_nothing`.)
     fn session(&self) -> nadb_sql::exec::Session {
         let mut s = nadb_sql::exec::Session { database: self.db.clone(), last_insert_id: self.last_insert_id, row_count: self.row_count, found_rows: self.rows_found, connection_id: self.id as u64, user: self.user.clone(), host: self.host.clone(), no_fk_checks: self.sql.nofk, manual_commit: !self.autocommit, ..Default::default() };
         self.set.fill(&mut s);
         s.warnings = self.warned_before;
+        if s.offset == nadb_sql::tz::NAMED {
+            s.offset = 0;
+        }
         s
     }
 
@@ -1959,6 +1988,18 @@ impl Conn {
     /// with their definer's rights (or the caller's: SQL SECURITY INVOKER):
     /// the node says what that takes, and runs it once that was checked.
     fn run_checked(&mut self, db: &str, sql: &str) -> String {
+        let ans = self.run_as_asked(db, sql);
+        // MySQL always has the tables of the time zones; here they come with
+        // the first statement that names one (mysql_tzinfo_to_sql | mysql).
+        if self.sql.tx.is_none() && ans.starts_with("{\"ok\":false") && ans.contains("mysql.time_zone") && ans.contains("exist") {
+            if nadb_sql::tz::TABLES.iter().all(|t| self.sql.run("mysql", t).contains("\"ok\":true")) {
+                return self.run_as_asked(db, sql);
+            }
+        }
+        ans
+    }
+
+    fn run_as_asked(&mut self, db: &str, sql: &str) -> String {
         let refuse = |code: u16, msg: &str| format!("{{\"ok\":false,\"error\":\"statement\",\"code\":{},\"detail\":\"{}\"}}", code, crate::server::esc(msg));
         match self.my_grants() {
             Ok(None) => return self.sql.run(db, sql),
@@ -2842,7 +2883,7 @@ impl Conn {
                     return false;
                 }
                 if let nadb_sql::ast::Stmt::Select(sel) = &st {
-                    if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) {
+                    if sel.from.is_none() && self.reads_nothing(sel) {
                         local = Some(self.select_here(sel));
                     }
                 }
@@ -2997,6 +3038,18 @@ impl Conn {
                     }
                 };
                 use crate::settings::Change;
+                let mut changes = changes;
+                for c in &mut changes {
+                    if let Change::TimeZone(n, nadb_sql::tz::NAMED) = c {
+                        match self.zone_named(n) {
+                            Ok(name) => *n = name,
+                            Err((code, state, e)) => {
+                                self.err(code, state, &e);
+                                return false;
+                            }
+                        }
+                    }
+                }
                 if self.sql.tx.is_some() && changes.iter().any(|c| matches!(c, Change::ReadOnly { next: true, .. } | Change::Isolation { next: true, .. })) {
                     self.err(1568, "25001", "Transaction characteristics can't be changed while a transaction is in progress");
                     return false;
@@ -3074,7 +3127,7 @@ impl Conn {
                 }
                 return self.answer(&ans, false, more, false);
             }
-            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && !nadb_sql::query::uses_subquery(sel) => {
+            Ok(Some(Stmt::Select(sel))) if sel.from.is_none() && self.reads_nothing(sel) => {
                 // Session-only: answer here, with this connection's session.
                 match self.select_here(sel) {
                     Ok(json) => return self.answer(&json, binary, more, false),
