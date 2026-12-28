@@ -95,6 +95,11 @@ fn default_text(d: &Default, kind: &Kind) -> Option<String> {
     })
 }
 
+/// An ENUM (its default is its first member where it may not be NULL)?
+pub(crate) fn is_enum(k: &Kind) -> bool {
+    matches!(k, Kind::Text { members: Some(m), .. } if !m.set)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().fold("0x".to_string(), |s, x| s + &format!("{:02X}", x))
 }

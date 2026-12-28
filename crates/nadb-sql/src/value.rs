@@ -190,7 +190,8 @@ pub enum Kind {
     Float { single: bool, unsigned: bool },
     /// max_chars None = unbounded text types (bounded by bytes).
     /// `cs`: the characters its character set holds (P236).
-    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members>, cs: Charset },
+    /// `fixed`: CHAR(n), which keeps no spaces at the end of a value.
+    Text { max_chars: Option<u32>, max_bytes: Option<u64>, mode: TextMode, members: Option<Members>, cs: Charset, fixed: bool },
     /// `fixed`: BINARY(n), whose values are padded with zero bytes to n
     /// (P191), not VARBINARY or a BLOB.
     Bytes { max: Option<u64>, fixed: bool },
@@ -219,6 +220,18 @@ impl std::ops::Deref for Members {
 impl Members {
     fn at(&self, name: &str) -> Option<usize> {
         self.names.iter().position(|y| y.eq_ignore_ascii_case(name))
+    }
+
+    /// Is `t` one of them, or a number of one (LOAD DATA writes those)?
+    pub(crate) fn read(&self, t: &str) -> Option<String> {
+        if self.set && t.is_empty() || self.at(t.trim_end_matches(' ')).is_some() {
+            return self.find(t.trim_end_matches(' '));
+        }
+        let t = t.trim_end_matches(' ');
+        self.find(t).filter(|x| !x.is_empty()).or_else(|| match t.trim_start().parse::<i128>().ok()? {
+            0 => Some(String::new()),
+            n => self.named(n),
+        })
     }
 
     /// The value `t` names, as it is stored: members compare without case,
@@ -283,12 +296,12 @@ impl Kind {
             Base::Float => Kind::Float { single: a(0).is_none_or(|p| p <= 24), unsigned: t.unsigned },
             Base::Double => Kind::Float { single: false, unsigned: t.unsigned },
             Base::Bit => Kind::Bit { bits: a(0).unwrap_or(1).min(64) as u8 },
-            Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None, cs: crate::value::Charset::Full },
-            Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None, cs: crate::value::Charset::Full },
-            Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None, cs: crate::value::Charset::Full },
-            Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None, cs: crate::value::Charset::Full },
-            Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None, cs: crate::value::Charset::Full },
-            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }), cs: crate::value::Charset::Full },
+            Base::Char | Base::Varchar => Kind::Text { max_chars: Some(a(0).unwrap_or(1)), max_bytes: None, mode, members: None, cs: crate::value::Charset::Full, fixed: t.base == Base::Char },
+            Base::TinyText => Kind::Text { max_chars: None, max_bytes: Some(255), mode, members: None, cs: crate::value::Charset::Full, fixed: false },
+            Base::Text => Kind::Text { max_chars: None, max_bytes: Some(65_535), mode, members: None, cs: crate::value::Charset::Full, fixed: false },
+            Base::MediumText => Kind::Text { max_chars: None, max_bytes: Some(16_777_215), mode, members: None, cs: crate::value::Charset::Full, fixed: false },
+            Base::LongText => Kind::Text { max_chars: None, max_bytes: None, mode, members: None, cs: crate::value::Charset::Full, fixed: false },
+            Base::Enum | Base::Set => Kind::Text { max_chars: None, max_bytes: None, mode, members: Some(Members { set: t.base == Base::Set, names: t.members.clone() }), cs: crate::value::Charset::Full, fixed: false },
             // (BINARY is BINARY(1).)
             Base::Binary => Kind::Bytes { max: Some(a(0).unwrap_or(1) as u64), fixed: true },
             Base::Varbinary => Kind::Bytes { max: a(0).map(|n| n as u64), fixed: false },
@@ -483,6 +496,15 @@ impl Value {
         }
     }
 
+    /// `coerce` for a value looked up in a key of `kind`: a text stays as it
+    /// is, so that 'a ' does not find the 'a' of a CHAR where the two differ.
+    pub fn sought(self, kind: &Kind) -> Result<Value, String> {
+        match (&self, kind) {
+            (Value::Text(_), Kind::Text { members: None, .. }) => Ok(self),
+            _ => self.coerce(kind),
+        }
+    }
+
     /// Convert into a column of `kind` (strict: out-of-range and too-long are errors).
     pub fn coerce(self, kind: &Kind) -> Result<Value, String> {
         if self.is_null() {
@@ -508,7 +530,7 @@ impl Value {
                 };
                 let v = match &self {
                     Value::Bytes(b) if matches!(kind, Kind::Bit { .. }) => b.iter().fold(0i128, |a, x| (a << 8) | *x as i128),
-                    _ => self.as_i128().ok_or_else(|| format!("{:?} is not a number", self.to_text().unwrap_or_default()))?,
+                    _ => self.as_i128().ok_or_else(|| no_number(&self.to_text().unwrap_or_default(), "integer"))?,
                 };
                 let (lo, hi): (i128, i128) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
                 if v < lo || v > hi {
@@ -532,7 +554,7 @@ impl Value {
                     }
                     Value::Text(t) => match parse_number(&t) {
                         Some(n) => return n.coerce(kind),
-                        None => return Err(format!("{:?} is not a number", t)),
+                        None => return Err(no_number(&t, "decimal")),
                     },
                     Value::Bytes(_) | Value::Json(_) | Value::Null => return Err("not a number".into()),
                 };
@@ -558,7 +580,7 @@ impl Value {
                 }
                 Ok(Value::Float(if *single { f as f32 as f64 } else { f }))
             }
-            Kind::Text { max_chars, max_bytes, members, cs, .. } => {
+            Kind::Text { max_chars, max_bytes, members, cs, fixed, .. } => {
                 let self_number = if members.is_some() { self.as_number() } else { None };
                 let t = match self {
                     Value::Bytes(b) => String::from_utf8(b).map_err(|_| "binary data is not valid UTF-8 text".to_string())?,
@@ -568,13 +590,22 @@ impl Value {
                     let by_number = |n: i128| m.named(n).ok_or_else(|| format!("{} is not one of the allowed values", n));
                     return match self_number {
                         Some(n) => by_number(n),
-                        None => m.find(&t).or_else(|| t.trim().parse().ok().filter(|&n: &i128| n > 0).and_then(|n| m.named(n))).ok_or_else(|| format!("{:?} is not one of the allowed values", t)),
+                        None => m.read(&t).ok_or_else(|| format!("{:?} is not one of the allowed values", t)),
                     }
                     .map(Value::Text);
                 }
                 // A character the column's set has not: MySQL's 1366 (strict).
                 if let Some(i) = cs.first_bad(&t) {
                     return Err(format!("Incorrect string value: '{}'", printable(&t.as_bytes()[i..])));
+                }
+                // CHAR(n) keeps no spaces at the end; those too many for any
+                // other text column are cut off (MySQL: a note, no error).
+                let mut t = t;
+                if *fixed {
+                    t.truncate(t.trim_end_matches(' ').len());
+                }
+                if let Some(end) = spaces_from(&t, kind) {
+                    t.truncate(end);
                 }
                 if let Some(mc) = max_chars {
                     if t.chars().count() > *mc as usize {
@@ -614,14 +645,46 @@ impl Value {
             Kind::DateTime { fsp } => crate::dates::store_date(&self.to_text().unwrap_or_default(), Some(*fsp)).map(Value::Text),
             Kind::Time { fsp } => crate::dates::store_time(&self, *fsp).map(Value::Text),
             Kind::Year => {
-                let v = self.as_i128().ok_or("not a year")?;
-                if v != 0 && !(1901..=2155).contains(&v) {
-                    return Err(format!("{} is not a valid year", v));
+                let t = if let Value::Text(t) = &self { Some(t.as_str()) } else { None };
+                if t.is_some_and(crate::adjust::a_moment) {
+                    return Err("a date or time as a YEAR is not supported yet".into());
                 }
-                Ok(Value::UInt(v as u64))
+                let n = match t {
+                    Some(t) => parse_number(t).and_then(|n| n.as_i128()).ok_or_else(|| no_number(t, "integer"))?,
+                    None => self.as_i128().ok_or("bytes as a YEAR are not supported yet")?,
+                };
+                year_of(n, t).map(Value::UInt).ok_or_else(|| format!("{} is out of range for year", n))
             }
         }
     }
+}
+
+/// Where a text too long for a column of `kind` is cut, if only spaces go.
+pub(crate) fn spaces_from(t: &str, kind: &Kind) -> Option<usize> {
+    let Kind::Text { max_chars, max_bytes, members: None, .. } = kind else { return None };
+    if !t.ends_with(' ') || t.len() as u64 <= max_chars.map_or(u64::MAX, u64::from).min(max_bytes.unwrap_or(u64::MAX)) {
+        return None;
+    }
+    let mut end = max_chars.and_then(|n| t.char_indices().nth(n as usize)).map_or(t.len(), |x| x.0);
+    if let Some(n) = max_bytes.filter(|n| end as u64 > *n) {
+        end = n as usize;
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    (end < t.len() && t[end..].bytes().all(|b| b == b' ')).then_some(end)
+}
+
+/// The year a number stands for in a YEAR column: 1 to 69 are 2001 to 2069,
+/// 70 to 99 are 1970 to 1999; 0 written as a text is 2000, but '0000' is 0.
+pub(crate) fn year_of(n: i128, text: Option<&str>) -> Option<u64> {
+    let y = match n {
+        0 if text.is_some_and(|t| t.trim().len() != 4) => 2000,
+        1..=69 => n + 2000,
+        70..=99 => n + 1900,
+        _ => n,
+    };
+    (y == 0 || (1901..=2155).contains(&y)).then_some(y as u64)
 }
 
 /// A character without its case and accent (Latin ranges): up to three.
@@ -833,14 +896,29 @@ pub fn generated_error(column: &str, e: String) -> String {
     }
 }
 
+const TRUNCATED: &str = "Data truncated";
+
+/// A text that is no number: MySQL tells an integer with more after it
+/// apart from no integer at all.
+fn no_number(t: &str, what: &str) -> String {
+    match crate::adjust::leading_number(t) {
+        (Some(_), _) if what == "integer" => TRUNCATED.into(),
+        _ => format!("Incorrect {} value: '{}'", what, crate::warn::shown(t)),
+    }
+}
+
 /// A value a column refuses, in MySQL's words where MySQL has them: a
 /// text or bytes too long is "Data too long for column 'c' at row n"
 /// (1406; it was "column c: ... is longer than ...", 1105).
 pub fn column_error(column: &str, e: String, row: usize) -> String {
-    if e.contains(" is longer than ") {
+    if e.contains(" is longer than ") || e.contains(" is out of range for bits") {
         format!("Data too long for column '{}' at row {}", column, row)
-    } else if e.starts_with("Incorrect string value: '") {
+    } else if e.starts_with("Incorrect ") && e.contains(" value: '") || e == TRUNCATED {
         format!("{} for column '{}' at row {}", e, column, row)
+    } else if e.ends_with(" is not one of the allowed values") || e.ends_with(" is not a floating-point number") {
+        format!("{} for column '{}' at row {}", TRUNCATED, column, row)
+    } else if e.contains(" is out of range for ") {
+        format!("Out of range value for column '{}' at row {}", column, row)
     } else {
         format!("column {}: {}", column, e)
     }
@@ -862,7 +940,7 @@ pub fn type_name(kind: &Kind) -> String {
         Kind::Dec { precision, scale, unsigned } => format!("decimal({},{}){}", precision, scale, if *unsigned { " unsigned" } else { "" }),
         Kind::Float { single, unsigned } => format!("{}{}", if *single { "float" } else { "double" }, if *unsigned { " unsigned" } else { "" }),
         Kind::Text { members: Some(m), .. } => format!("{}({})", if m.set { "set" } else { "enum" }, m.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")),
-        Kind::Text { max_chars: Some(n), .. } => format!("varchar({})", n),
+        Kind::Text { max_chars: Some(n), fixed, .. } => format!("{}char({})", if *fixed { "" } else { "var" }, n),
         Kind::Text { max_bytes, .. } => match max_bytes {
             Some(n) if *n <= 255 => "tinytext".into(),
             Some(n) if *n <= 65_535 => "text".into(),
@@ -1072,7 +1150,7 @@ mod tests {
         let dk = Kind::Dec { precision: 10, scale: 2, unsigned: false };
         assert!(key(&Value::Dec(-150, 2), &dk) < key(&Value::Dec(-1, 2), &dk));
         assert!(key(&Value::Dec(-1, 2), &dk) < key(&Value::Dec(0, 2), &dk));
-        let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None, cs: crate::value::Charset::Full };
+        let tk = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::Exact { pad: false }, members: None, cs: crate::value::Charset::Full, fixed: false };
         let ts = ["", "a", "a\0", "a\0b", "ab", "b"];
         for w in ts.windows(2) {
             assert!(key(&Value::Text(w[0].into()), &tk) < key(&Value::Text(w[1].into()), &tk), "{:?} {:?}", w[0], w[1]);
@@ -1082,12 +1160,12 @@ mod tests {
 
     #[test]
     fn folded_text_is_case_and_accent_blind() {
-        let k = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_unicode_ci"), members: None, cs: crate::value::Charset::Full };
+        let k = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_unicode_ci"), members: None, cs: crate::value::Charset::Full, fixed: false };
         assert_eq!(key(&Value::Text("Bob@Example.com".into()), &k), key(&Value::Text("bob@example.com".into()), &k));
         assert_eq!(key(&Value::Text("Café ".into()), &k), key(&Value::Text("cafe".into()), &k)); // PAD SPACE collation
-        let k9 = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_0900_ai_ci"), members: None, cs: crate::value::Charset::Full };
+        let k9 = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_0900_ai_ci"), members: None, cs: crate::value::Charset::Full, fixed: false };
         assert_ne!(key(&Value::Text("cafe ".into()), &k9), key(&Value::Text("cafe".into()), &k9)); // NO PAD
-        let kb = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_bin"), members: None, cs: crate::value::Charset::Full };
+        let kb = Kind::Text { max_chars: Some(50), max_bytes: None, mode: TextMode::from_collation("utf8mb4_bin"), members: None, cs: crate::value::Charset::Full, fixed: false };
         assert_ne!(key(&Value::Text("A".into()), &kb), key(&Value::Text("a".into()), &kb));
     }
 
@@ -1099,7 +1177,7 @@ mod tests {
         assert!(Value::Int(10_000).coerce(&d).is_err());
         assert!(Value::Int(300).coerce(&Kind::Int { bits: 8, unsigned: true }).is_err());
         assert_eq!(Value::Text("2026-1-2 3:04:05.123456".into()).coerce(&Kind::DateTime { fsp: 3 }).unwrap(), Value::Text("2026-01-02 03:04:05.123".into()));
-        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }), cs: crate::value::Charset::Full };
+        let e = Kind::Text { max_chars: None, max_bytes: None, mode: TextMode::Exact { pad: true }, members: Some(Members { set: false, names: vec!["info".into(), "warning".into()] }), cs: crate::value::Charset::Full, fixed: false };
         assert_eq!(Value::Text("WARNING".into()).coerce(&e).unwrap(), Value::Text("warning".into()));
         assert!(Value::Text("nope".into()).coerce(&e).is_err());
     }
@@ -1137,5 +1215,73 @@ mod float_tests {
         let d = Kind::Dec { precision: 10, scale: 2, unsigned: true };
         assert!(Value::Dec(-1, 3).coerce(&d).is_err(), "-0.001 is refused before it rounds to 0");
         assert!(Value::Int(1).coerce(&d).is_ok());
+    }
+
+    /// CHAR(n), ENUM and YEAR as MySQL 8.0.45 stores and finds them.
+    #[test]
+    fn char_keeps_no_spaces_at_the_end() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE c (id INT PRIMARY KEY, a CHAR(5), b CHAR(5) COLLATE utf8mb4_bin, z CHAR(5) COLLATE utf8mb4_0900_bin, n BINARY(5), v VARCHAR(5), UNIQUE KEY ua (a), UNIQUE KEY ub (b), KEY kz (z))");
+        d.ok("INSERT INTO c VALUES (1,'ab ','ab ','ab ','ab ','ab '),(2,' x','x  ','x ','x','x'),(3,'abcde   ','','  ','','')");
+        assert_eq!(d.q("SELECT id, CONCAT(a,'|'), CONCAT(b,'|'), LENGTH(z), HEX(n), LENGTH(v) FROM c ORDER BY id"), "1|ab||ab||2|6162200000|3, 2| x||x||1|7800000000|1, 3|abcde||||0|0000000000|0");
+        for (sql, key) in [("(4,'AB ',NULL)", "AB' for key 'c.ua"), ("(4,NULL,'ab  ')", "ab' for key 'c.ub")] {
+            assert_eq!(d.err(&format!("INSERT INTO c (id,a,b) VALUES {}", sql)), format!("Duplicate entry '{}'", key));
+        }
+        // 0900 collations tell 'ab ' from 'ab', the others do not.
+        for (cond, ids) in [("a = 'ab'", "1"), ("a = 'ab '", ""), ("a LIKE 'ab '", ""), ("b = 'ab  '", "1"), ("z = 'ab'", "1"), ("z = 'ab '", ""), ("z IN ('ab ','')", "3"), ("a BETWEEN 'ab ' AND 'ac'", "3")] {
+            assert_eq!(d.q(&format!("SELECT id FROM c WHERE {}", cond)), ids, "{}", cond);
+        }
+        assert_eq!(d.err("INSERT INTO c (id,a) VALUES (4,'abcd f')"), "Data too long for column 'a' at row 1");
+        let o = d.ok("INSERT INTO c (id,a,v) VALUES (4,'q    ','abcd    ')");
+        assert_eq!(o.warned.list.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["Data truncated for column 'v' at row 1"]);
+        assert_eq!(d.q("SELECT CONCAT(v,'|') FROM c WHERE id = 4"), "abcd |");
+        // To VARCHAR nothing comes back, to CHAR the spaces go, and with
+        // them the difference between two keys.
+        d.ok("ALTER TABLE c MODIFY a VARCHAR(9), ADD UNIQUE KEY uv (v)");
+        d.ok("UPDATE c SET v = 'ab' WHERE id = 2");
+        assert_eq!(d.err("ALTER TABLE c MODIFY v CHAR(5)"), "Duplicate entry 'ab' for key 'c.uv'");
+        assert_eq!(d.err("ALTER TABLE c MODIFY v VARCHAR(4)"), "Data truncated for column 'v' at row 4");
+    }
+
+    #[test]
+    fn rows_of_an_older_version_are_told_and_mended() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE c (a VARCHAR(5) PRIMARY KEY, b INT, KEY (b, a))");
+        d.ok("INSERT INTO c VALUES ('x ',1),('y',2)");
+        let key = crate::catalog::catalog_table_key("app.c");
+        let sql = String::from_utf8(crate::catalog::Reader::get(&d, &key).unwrap()).unwrap();
+        d.put(key, sql.replace("VARCHAR", "CHAR").into_bytes());
+        assert_eq!((d.q("SELECT b FROM c WHERE a = 'x'"), d.q("SELECT LENGTH(a) FROM c WHERE b = 1")), ("".into(), "2".into()));
+        let old = || {
+            let t = d.cat().get("app.c").unwrap().clone();
+            crate::catalog::Reader::scan(&d, &crate::catalog::prefix(t.id, 0), &crate::catalog::prefix(t.id, 1), 9).iter().filter(|(_, v)| crate::upkeep::holds_spaces(&t, v)).count()
+        };
+        assert_eq!(old(), 1);
+        d.ok("ALTER TABLE c FORCE");
+        assert_eq!((d.q("SELECT b FROM c WHERE a = 'x'"), d.q("SELECT LENGTH(a) FROM c WHERE b = 1"), old()), ("1".into(), "1".into(), 0));
+    }
+
+    #[test]
+    fn enums_and_years_as_written() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE e (id INT PRIMARY KEY, e ENUM('a','b '), s SET('a','b'), y YEAR, KEY (y))");
+        for bad in ["''", "' '", "' a'", "0", "'c'", "3"] {
+            assert_eq!(d.err(&format!("INSERT INTO e (id,e) VALUES (1,{})", bad)), "Data truncated for column 'e' at row 1", "{}", bad);
+        }
+        d.ok("INSERT INTO e (id,e,s) VALUES (1,'a ',''),(2,'b','a,b '),(3,'0','a '),(4,'1 ','0')");
+        assert_eq!(d.q("SELECT e, s FROM e ORDER BY id"), "a|, b|a,b, |a, a|");
+        d.ok("DELETE FROM e");
+        let given = ["5", "99", "70", "69", "0", "'0'", "'00'", "'000'", "'0000'", "'99'", "' 7 '", "1.5", "'5.4'", "0.4"];
+        for (i, y) in given.iter().enumerate() {
+            d.ok(&format!("INSERT INTO e (id,y) VALUES ({},{})", i, y));
+        }
+        assert_eq!(d.q("SELECT y FROM e ORDER BY id"), "2005, 1999, 1970, 2069, 0, 2000, 2000, 2000, 0, 1999, 2007, 2002, 2005, 0");
+        for (bad, why) in [("100", "Out of range value"), ("-1", "Out of range value"), ("2156", "Out of range value"), ("99.6", "Out of range value"), ("''", "Incorrect integer value: ''"), ("'a'", "Incorrect integer value: 'a'"), ("'5a'", "Data truncated")] {
+            assert_eq!(d.err(&format!("INSERT INTO e (id,y) VALUES (99,{})", bad)), format!("{} for column 'y' at row 1", why));
+        }
+        // A constant beside a YEAR is one, but not in a list of numbers.
+        for (cond, n) in [("y = 5", "2"), ("'5' = y", "2"), ("y = 0", "3"), ("y = '0'", "3"), ("y IN (5,99)", "0"), ("y IN ('5','99')", "4"), ("y > 99", "8"), ("y BETWEEN 1 AND 5", "3"), ("y <> 5", "12"), ("y + 0 = 5", "0")] {
+            assert_eq!(d.q(&format!("SELECT COUNT(*) FROM e WHERE {}", cond)), n, "{}", cond);
+        }
     }
 }

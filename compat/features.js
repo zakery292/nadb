@@ -182,6 +182,8 @@ const FEATURES = {
   ],
   Schema: [
     ['Column types', '', "CREATE TABLE fnew (id BIGINT UNSIGNED PRIMARY KEY, a TINYINT(1), b FLOAT, c CHAR(3), d ENUM('x','y'), e SET('p','q'), f BLOB, g TIMESTAMP NULL, h YEAR, k BINARY(2))", "INSERT INTO fnew VALUES (1, 1, 1.5, 'abc', 'y', 'p,q', 'zz', '2026-01-05 10:00:00', 2026, 'ab')", 'SELECT id, a, b, c, d, e, HEX(f) f, g, h, HEX(k) k FROM fnew'],
+    ['CHAR drops trailing spaces', 'M5.7', 'CREATE TABLE fnew (id INT PRIMARY KEY, c CHAR(5), b BINARY(4), UNIQUE KEY (c))', "INSERT INTO fnew VALUES (1, 'ab  ', 'ab'), (2, 'abcde  ', '')", "SELECT id, CONCAT(c, '|') x, LENGTH(c) l, HEX(b) h FROM fnew WHERE c = 'ab' OR c = 'ab ' OR id = 2 ORDER BY id"],
+    ['ENUM and YEAR as written', 'M5.7', "CREATE TABLE fnew (id INT PRIMARY KEY, e ENUM('x','y '), y YEAR)", "INSERT INTO fnew VALUES (1, 'y ', 5), (2, 'x', '0'), (3, NULL, 99)", 'SELECT * FROM fnew WHERE y <> 99 ORDER BY id'],
     ['BIT columns', '', 'CREATE TABLE fnew (id INT PRIMARY KEY, a BIT(4))', "INSERT INTO fnew VALUES (1, b'101'), (2, 3)", 'SELECT id, a + 0 x FROM fnew ORDER BY id'],
     ['Spatial types', '', 'CREATE TABLE fnew (id INT PRIMARY KEY, p POINT)', 'INSERT INTO fnew VALUES (1, ST_GeomFromText(\'POINT(1 2)\'))', 'SELECT ST_AsText(p) x FROM fnew'],
     ['Generated columns', '', 'CREATE TABLE fnew (id INT PRIMARY KEY, a INT, b INT AS (a * 2) STORED, c INT AS (a + 1) VIRTUAL)', 'INSERT INTO fnew (id, a) VALUES (1, 5)', 'SELECT * FROM fnew'],

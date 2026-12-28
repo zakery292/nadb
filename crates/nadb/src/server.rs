@@ -285,6 +285,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     nadb_sql::alter::CHUNKED.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut sql_inflight: std::collections::VecDeque<(u64, String, crate::answer::Reply)> = std::collections::VecDeque::new();
     let mut overlay = Overlay::default();
+    let mut looked_for_spaces = false;
     // The last entry a client was told of: a read sees at least that
     // (MAX: a new Peacekeeper, which must have applied all it holds).
     let mut acked = u64::MAX;
@@ -853,6 +854,12 @@ pub fn serve(opts: ServeOpts) -> ! {
                     catalog = Some(Catalog::load(&base).unwrap_or_else(|e| die(&format!("catalog: {}", e))));
                 }
                 publish_catalog(&shared_catalog, catalog.as_ref().unwrap());
+                if !looked_for_spaces {
+                    looked_for_spaces = true;
+                    if let (Ok(view), Some(cat)) = (store.view(store.applied()), &catalog) {
+                        look_for_spaces(view, cat, opts.dir.join(SPACES_LOOKED));
+                    }
+                }
             }
             // Reads (SELECT, SHOW) run on their own threads over a frozen
             // view while the loop goes on: past the writes that wait, seeing
@@ -1773,6 +1780,40 @@ pub fn serve(opts: ServeOpts) -> ! {
                 die("store thread stopped");
             }
         }
+    }
+}
+
+/// There once no table held a row that `look_for_spaces` looks for.
+const SPACES_LOOKED: &str = "char-spaces-looked";
+
+/// Tell of the rows an older version wrote with spaces at the end of a CHAR
+/// (nadb_sql::upkeep), beside all other work. A node looks when it first
+/// becomes the Peacekeeper, from when on all rows are written as they
+/// should be, and not again once there are none.
+fn look_for_spaces(view: nadb_store::View, cat: &Catalog, done: std::path::PathBuf) {
+    if done.exists() {
+        return;
+    }
+    let tables: Vec<_> = cat.all().filter(|t| nadb_sql::upkeep::may_hold_spaces(t)).cloned().collect();
+    let started = thread::Builder::new().name("char-spaces".into()).stack_size(SMALL_STACK).spawn(move || {
+        crate::prio::background();
+        let mut clean = true;
+        for t in tables {
+            let mut n = 0u64;
+            for (_, v) in view.clone().range(&nadb_sql::catalog::prefix(t.id, 0), Some(&nadb_sql::catalog::prefix(t.id, 1))) {
+                n += nadb_sql::upkeep::holds_spaces(&t, &v) as u64;
+            }
+            if n > 0 {
+                clean = false;
+                eprintln!("nadb: {}: {}", t.name, nadb_sql::upkeep::spaces_told(&t, n));
+            }
+        }
+        if clean {
+            let _ = std::fs::write(&done, "");
+        }
+    });
+    if let Err(e) = started {
+        no_thread("char-spaces", &e);
     }
 }
 
@@ -2839,7 +2880,7 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
             )
         })
         .collect();
-    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None, cs: nadb_sql::value::Charset::Full };
+    let any = Kind::Text { max_chars: None, max_bytes: None, mode: nadb_sql::value::TextMode::Exact { pad: false }, members: None, cs: nadb_sql::value::Charset::Full, fixed: false };
     let mut rows = String::new();
     for (i, r) in rs.rows.iter().enumerate() {
         if i > 0 {
