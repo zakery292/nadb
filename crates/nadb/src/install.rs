@@ -1495,7 +1495,7 @@ mod tests {
     /// The line comes before the folder: without it nothing is touched.
     #[test]
     fn no_folder_without_its_line() {
-        let mut b = Box_::new("first");
+        let mut b = Box_::new("line-first");
         b.m.run = Some("r".into());
         let steps = b.plan("0", "k").unwrap().steps;
         std::fs::create_dir_all(b.m.at(&record("r"))).unwrap();
