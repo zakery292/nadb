@@ -9,9 +9,10 @@
 
 pub const SYSTEM_DB: &str = "nadb_system";
 pub const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (user VARCHAR(80) COLLATE utf8mb4_bin NOT NULL, host VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT '%', plugin VARCHAR(64) NOT NULL DEFAULT 'mysql_native_password', auth_string VARCHAR(64) NOT NULL DEFAULT '', created DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT '', PRIMARY KEY (user, host))";
-/// `id`: random, new with each CREATE USER, so that an account made again is
-/// another one (login.rs). Tables from before it get it with the next account;
-/// those already there keep ''.
+/// `id`: random, new with each CREATE USER and each new password, so that an
+/// account made again, or a password set back, is not what it was (login.rs).
+/// Tables from before it get it with the next of these; the other accounts
+/// keep ''.
 pub const ADD_ID: &str = "ALTER TABLE users ADD COLUMN id VARCHAR(32) COLLATE utf8mb4_bin NOT NULL DEFAULT ''";
 /// Is this the error of a users table from before `id`?
 pub fn no_id(e: &str) -> bool {

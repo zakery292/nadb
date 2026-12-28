@@ -2231,6 +2231,16 @@ impl Conn {
         };
         let changed = |j: &J| j.get("matched").or_else(|| j.get("affected")).map(|v| v.u64()).unwrap_or(0);
         let failed = |op: &str, u: &str, h: &str| format!("Operation {} failed for '{}'@'{}'", op, u, h);
+        let new_id = || crate::link::random::<16>().map(|b| crate::server::hex(&b)).map_err(|e| (1105, e.to_string()));
+        // A statement that writes users.id: a table from before gets it first.
+        let with_id = |c: &mut Conn, sql: &str| match run(c, sql) {
+            Err(e) if crate::auth::no_id(&e) => {
+                // (Its answer does not matter: another node may have been first.)
+                let _ = run(c, ADD_ID);
+                run(c, sql)
+            }
+            r => r,
+        };
         let me = (self.user.clone(), self.host.clone());
         let mut answer: Option<String> = None;
         let res: Result<(), (u16, String)> = (|| match &st {
@@ -2238,15 +2248,9 @@ impl Conn {
                 self.need("CREATE USER", "*", None)?;
                 let first = self.accounts().map_err(|e| (1105, e))?.is_none();
                 run(self, CREATE_USERS).map_err(|e| (1105, e))?;
-                let id = crate::server::hex(&crate::link::random::<16>().map_err(|e| (1105, e.to_string()))?);
+                let id = new_id()?;
                 let sql = format!("INSERT INTO users (user, host, plugin, auth_string, id) VALUES ({}, {}, 'mysql_native_password', {}, {})", lit(user), lit(host), lit(&native_hash(password)), lit(&id));
-                let mut made = run(self, &sql);
-                if made.as_ref().is_err_and(|e| crate::auth::no_id(e)) {
-                    // (Its answer does not matter: another node may have been first.)
-                    let _ = run(self, ADD_ID);
-                    made = run(self, &sql);
-                }
-                match made {
+                match with_id(self, &sql) {
                     Ok(_) => {}
                     Err(e) if e.to_lowercase().contains("duplicate") => return if *if_not_exists { Ok(()) } else { Err((1396, failed("CREATE USER", user, host))) },
                     Err(e) => return Err((1105, e)),
@@ -2342,8 +2346,8 @@ impl Conn {
                 Ok(())
             }
             UserStmt::Alter { user, host, password, if_exists } => {
-                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(user), lit(host));
-                match run(self, &sql) {
+                let sql = format!("UPDATE users SET auth_string = {}, id = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(&new_id()?), lit(user), lit(host));
+                match with_id(self, &sql) {
                     Ok(j) if changed(&j) > 0 || *if_exists => Ok(()),
                     Ok(_) => Err((1396, failed("ALTER USER", user, host))),
                     Err(e) if e.contains("does not exist") && *if_exists => Ok(()),
@@ -2353,8 +2357,8 @@ impl Conn {
             }
             UserStmt::SetPassword { user, password } => {
                 let (u, h) = user.clone().unwrap_or_else(|| (self.user.clone(), self.host.clone()));
-                let sql = format!("UPDATE users SET auth_string = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(&u), lit(&h));
-                match run(self, &sql) {
+                let sql = format!("UPDATE users SET auth_string = {}, id = {} WHERE user = {} AND host = {}", lit(&native_hash(password)), lit(&new_id()?), lit(&u), lit(&h));
+                match with_id(self, &sql) {
                     Ok(j) if changed(&j) > 0 => Ok(()),
                     Ok(_) => Err((1133, format!("Can't find any matching row in the user table for '{}'@'{}'", u, h))),
                     Err(e) => Err((1105, e)),

@@ -412,11 +412,13 @@ for _ in range(20):  # (until all of it falls into one second)
     a = sql(drop, password="root-pw")[1]; old = login("twin", "twin-pw"); b = sql(drop, password="root-pw")[1]
     if a == b: break
 time.sleep(1.3); ok("also when all of that is within the same second", a == b and web("/api/status", old)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str), a)
+t = login("twin", "twin-pw"); sql("ALTER USER twin IDENTIFIED BY 'other'; ALTER USER twin IDENTIFIED BY 'twin-pw'", password="root-pw"); time.sleep(1.3)
+ok("a password changed and changed back ends it as well", web("/api/status", t)[1]["error"] == "ended" and isinstance(login("twin", "twin-pw"), str))
 sql("ALTER TABLE nadb_system.users DROP COLUMN id", password="root-pw"); time.sleep(1.3)
 old = login("reader", "reader-pw", node=1); good = isinstance(old, str) and web("/api/status", old)[0] == 200
 ok("accounts from before they had ids log in", good and sql("SELECT 1", "reader", "reader-pw")[0])
-for u in ("twin", "reader"): sql(f"DROP USER {u}; CREATE USER {u} IDENTIFIED BY '{u}-pw'", password="root-pw")
-time.sleep(1.3); ok("the next CREATE USER gives them, and an old token ends", web("/api/status", old)[1]["error"] == "ended" and sql("SELECT COUNT(DISTINCT id) FROM nadb_system.users WHERE id <> ''", password="root-pw")[1] == "2")
+sql("ALTER USER reader IDENTIFIED BY 'reader-pw'; DROP USER twin; CREATE USER twin IDENTIFIED BY 'twin-pw'", password="root-pw")
+time.sleep(1.3); ok("a new password (or CREATE USER) gives them, and an old token ends", web("/api/status", old)[1]["error"] == "ended" and sql("SELECT COUNT(DISTINCT id) FROM nadb_system.users WHERE id <> ''", password="root-pw")[1] == "2")
 root = login("root", "root-pw")
 times = {"root": [], "nobody": []}
 for i in range(4):

@@ -8,8 +8,9 @@
 //! User, host, stamp and mac are in hex; the mac is an HMAC-SHA-256 over all
 //! before it, with a key made from the cluster key. The stamp is one over
 //! the account, its password hash, when it was created and the random id it
-//! was given then, as the cluster has them now: another password or DROP
-//! USER ends every token given before. Nodes keep no list of tokens.
+//! was given then or with its last new password, as the cluster has them
+//! now: a new password (also the same again, or an earlier one) or DROP USER
+//! ends every token given before. Nodes keep no list of tokens.
 //!
 //! Accounts and grants are read from the Peacekeeper at most once a second
 //! and only while somebody asks. While there is none to ask, what was last
@@ -40,7 +41,8 @@ struct Account {
     host: String,
     hash: String,
     created: String,
-    /// Random, of this CREATE USER; empty if that was before there were ids.
+    /// Random, of its CREATE USER or last new password; empty if that was
+    /// before there were ids.
     id: String,
     /// None: there is no grants table, so everybody may do everything (as
     /// on the MySQL port).
