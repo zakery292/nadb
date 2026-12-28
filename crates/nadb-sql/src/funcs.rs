@@ -414,14 +414,23 @@ pub fn func(name: &str, a: &[Value], ctx: &mut Ctx) -> Option<Result<Value, Stri
         },
         "aes_encrypt" | "aes_decrypt" => return Some(cipher(name, a, ctx.more.cipher)),
         "uncompressed_length" => whole(bytes(arg(0)).map(|b| if b.len() <= 4 { 0 } else { i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x3FFF_FFFF) })),
-        "uncompress" => blob(bytes(arg(0)).and_then(|b| {
+        "uncompress" => {
+            let Some(b) = bytes(arg(0)) else { return Some(Ok(Value::Null)) };
+            let long = b.get(..4).map_or(0, |l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) & 0x3FFF_FFFF) as usize;
             if b.is_empty() {
-                return Some(b);
+                return Some(Ok(Value::Bytes(b)));
             }
-            let long = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) & 0x3FFF_FFFF;
             // (No longer than max_allowed_packet.)
-            if long > 64 << 20 { None } else { crate::inflate::zlib(&b[4..], long as usize) }
-        })),
+            if b.len() < 4 || long > 64 << 20 {
+                return Some(Ok(Value::Null));
+            }
+            // There must be room before a byte of it is made (P229).
+            let room = crate::query::Charge::default();
+            if let Err(e) = room.add(long) {
+                return Some(Err(e));
+            }
+            blob(crate::inflate::zlib(&b[4..], long))
+        }
         "format_bytes" => made(as_float(arg(0)).map(|x| {
             let units = [(60, "EiB"), (50, "PiB"), (40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")].map(|(p, u)| ((1u64 << p) as f64, u));
             in_units(x, &units, 4, "bytes")

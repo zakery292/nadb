@@ -131,6 +131,59 @@ impl Drop for Charge {
     }
 }
 
+thread_local! {
+    static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PASSING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Around one function call and its arguments. Large values on the way
+/// through nested calls count against the result pool until the outermost
+/// call is done (P229: eight LENGTH(UNCOMPRESS(?)) of 64 KiB held 64 MiB
+/// each, in no budget, and a 768 MiB node was killed).
+pub struct Passing(());
+
+impl Passing {
+    /// Values from here on are counted.
+    const LARGE: usize = 1 << 20;
+
+    pub fn new() -> Passing {
+        CALLS.set(CALLS.get() + 1);
+        Passing(())
+    }
+
+    pub fn keep(&self, v: &Value) -> Result<(), String> {
+        let n = match v {
+            Value::Text(t) | Value::Json(t) => t.len(),
+            Value::Bytes(b) => b.len(),
+            _ => 0,
+        };
+        if n < Passing::LARGE {
+            return Ok(());
+        }
+        let c = Charge::default();
+        c.add(n)?;
+        // (Given back in drop.)
+        PASSING.set(PASSING.get() + n);
+        std::mem::forget(c);
+        Ok(())
+    }
+}
+
+impl std::default::Default for Passing {
+    fn default() -> Passing {
+        Passing::new()
+    }
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        CALLS.set(CALLS.get() - 1);
+        if CALLS.get() == 0 && PASSING.get() > 0 {
+            RESULT_LIVE.fetch_sub(PASSING.take(), Ordering::AcqRel);
+        }
+    }
+}
+
 /// Memory one value holds, roughly.
 pub fn value_bytes(v: &Value) -> usize {
     std::mem::size_of::<Value>()

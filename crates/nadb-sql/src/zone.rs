@@ -35,6 +35,11 @@ impl Drop for Zone {
     }
 }
 
+fn two(t: &mut [u8], at: usize, n: i64) {
+    t[at] = b'0' + (n / 10) as u8;
+    t[at + 1] = b'0' + (n % 10) as u8;
+}
+
 /// Move `YYYY-MM-DD HH:MM...` by whole minutes, where it lies (its length
 /// and its seconds stay). False: it is no such text, or a zero date, or
 /// would leave the years 1 to 9999.
@@ -47,13 +52,22 @@ pub(crate) fn shift(t: &mut [u8], minutes: i32) -> bool {
     if mo == 0 || d == 0 {
         return false;
     }
-    let at = days_of(y, mo, d) * 1440 + h * 60 + mi + i64::from(minutes);
-    let (y, mo, d) = civil(at.div_euclid(1440));
-    if !(1..=9999).contains(&y) {
-        return false;
+    let mut m = h * 60 + mi + i64::from(minutes);
+    // (A long read moves every row: P190. Most stay on their day.)
+    if !(0..1440).contains(&m) || y == 0 {
+        let at = days_of(y, mo, d) * 1440 + m;
+        let (y, mo, d) = civil(at.div_euclid(1440));
+        if !(1..=9999).contains(&y) {
+            return false;
+        }
+        m = at.rem_euclid(1440);
+        two(t, 0, y / 100);
+        two(t, 2, y % 100);
+        two(t, 5, mo as i64);
+        two(t, 8, d as i64);
     }
-    let m = at.rem_euclid(1440);
-    t[..16].copy_from_slice(format!("{:04}-{:02}-{:02} {:02}:{:02}", y, mo, d, m / 60, m % 60).as_bytes());
+    two(t, 11, m / 60);
+    two(t, 14, m % 60);
     true
 }
 
@@ -160,6 +174,11 @@ impl Stamps {
         }
         k
     }
+    /// Has the index these keys are of a TIMESTAMP in it?
+    fn in_keys(&self, t: &TableDef, start: &[u8]) -> bool {
+        let stamp = |parts: &[crate::catalog::Part]| parts.iter().any(|p| t.columns[p.col].stamp);
+        start.get(4..6) != Some(&[0, 0]) || stamp(&t.pk)
+    }
     fn local(&self, t: &TableDef, k: &mut Vec<u8>, v: &mut Vec<u8>) {
         self.value(t, k, v, self.east);
         self.key(t, k, self.east);
@@ -210,27 +229,70 @@ impl Reader for Local<'_> {
     }
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         let Some(t) = self.of.table(start) else { return self.rd.visit(start, end, f) };
-        let (mut k2, mut v2) = (Vec::new(), Vec::new());
-        self.rd.visit(&self.of.bound(start), &self.of.bound(end), &mut |k, v| {
-            k2.clear();
-            k2.extend_from_slice(k);
-            v2.clear();
-            v2.extend_from_slice(v);
-            self.of.local(t, &mut k2, &mut v2);
-            f(&k2, &v2)
-        });
+        let mut moved = Moved::new(&self.of, t, start);
+        self.rd.visit(&self.of.bound(start), &self.of.bound(end), &mut |k, v| moved.show(k, v, f));
     }
     fn visit_where(&self, start: &[u8], end: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         match self.of.table(start) {
             None => self.rd.visit_where(start, end, keep, f),
-            Some(_) => self.visit(start, end, &mut |k, v| !keep(v) || f(k, v)),
+            Some(t) => {
+                // The store tests the rows, on several threads: each moves a
+                // row of its own (and only the rows kept are moved again).
+                let first = start.get(4..6) == Some(&[0, 0]);
+                let of = &self.of;
+                let local = |v: &[u8]| {
+                    thread_local!(static ROW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+                    let _zone = Zone::new(of.east);
+                    let mut row = ROW.take();
+                    row.clear();
+                    row.extend_from_slice(v);
+                    of.value(t, if first { &[0; 6] } else { &[1; 6] }, &mut row, of.east);
+                    let kept = keep(&row);
+                    ROW.set(row);
+                    kept
+                };
+                let mut moved = Moved::new(&self.of, t, start);
+                self.rd.visit_where(&self.of.bound(start), &self.of.bound(end), &local, &mut |k, v| moved.show(k, v, f));
+            }
         }
     }
     fn parallel(&self, start: &[u8], end: &[u8], work: &ParWork) -> bool {
-        self.of.table(start).is_none() && self.rd.parallel(start, end, work)
+        let Some(t) = self.of.table(start) else { return self.rd.parallel(start, end, work) };
+        let of = &self.of;
+        self.rd.parallel(&of.bound(start), &of.bound(end), &|rows| {
+            let mut moved = Moved::new(of, t, start);
+            work(&mut |f| rows(&mut |at, k, v| moved.show(k, v, &mut |k, v| f(at, k, v))))
+        })
     }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.rd.count(&self.of.bound(start), &self.of.bound(end))
+    }
+}
+
+/// Rows a store lends, one after another, in local time.
+struct Moved<'a> {
+    of: &'a Stamps,
+    t: &'a TableDef,
+    keys: bool,
+    k: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl<'a> Moved<'a> {
+    fn new(of: &'a Stamps, t: &'a TableDef, start: &[u8]) -> Moved<'a> {
+        Moved { of, t, keys: of.in_keys(t, start), k: Vec::new(), v: Vec::new() }
+    }
+    fn show(&mut self, k: &[u8], v: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> bool {
+        self.v.clear();
+        self.v.extend_from_slice(v);
+        self.of.value(self.t, k, &mut self.v, self.of.east);
+        if !self.keys {
+            return f(k, &self.v);
+        }
+        self.k.clear();
+        self.k.extend_from_slice(k);
+        self.of.key(self.t, &mut self.k, self.of.east);
+        f(&self.k, &self.v)
     }
 }
 
@@ -474,5 +536,28 @@ mod tests {
             at(&mut d, tz);
             assert_eq!(d.q(&sql(&shifted(&a, min), &shifted(&b, min))), want, "{} {}", tz, sql(&a, &b));
         }
+    }
+
+    /// The store's own tests of the rows and its threads see local time too
+    /// (P190).
+    #[test]
+    fn long_reads_in_local_time() {
+        let mut d = Db::new();
+        d.ok("CREATE TABLE z (ts TIMESTAMP, id INT, s VARCHAR(5), dt DATETIME, PRIMARY KEY (ts, id), KEY (s))");
+        let row = |i: i64| format!("('2026-{:02}-{:02} {:02}:{:02}:00', {}, 'n{}', '2026-01-01')", 1 + i / 2800 % 12, 1 + i / 100 % 28, i % 24, i % 60, i, i % 7);
+        for k in 0..4 {
+            d.ok(&format!("INSERT INTO z VALUES {}", (k * 500..k * 500 + 500).map(row).collect::<Vec<_>>().join(", ")));
+        }
+        for zone in ["+00:00", "+05:30", "-11:00"] {
+            at(&mut d, zone);
+            let shift = format!("CONVERT_TZ(ts, '{}', '+00:00')", zone);
+            assert_eq!(d.q("SELECT COUNT(*) FROM z WHERE s = 'n5' AND id >= 0"), "285", "{}", zone);
+            assert_eq!(d.q(&format!("SELECT COUNT(*), SUM(id) FROM z WHERE HOUR({}) = 3", shift)), "84|83916", "{}", zone);
+            assert_eq!(d.q(&format!("SELECT MIN({s}), MAX({s}) FROM z WHERE dt = '2026-01-01'", s = shift)), "2026-01-01 00:00:00|2026-01-20 23:59:00", "{}", zone);
+        }
+        at(&mut d, "+05:30");
+        assert_eq!(d.q("SELECT ts, id FROM z WHERE id = 23"), "2026-01-02 04:53:00|23");
+        assert_eq!(d.q("SELECT id FROM z WHERE ts = '2026-01-02 04:53:00'"), "23");
+        assert_eq!(d.q("SELECT ts FROM z WHERE s = 'n2' AND id = 23"), "2026-01-02 04:53:00");
     }
 }

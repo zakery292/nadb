@@ -37,6 +37,31 @@ pub fn known_collation(c: &str) -> bool {
     !c.contains(' ') && ALL.contains(&format!(" {} ", c))
 }
 
+/// The character sets of MySQL 8.0.
+const CHARSETS: &str = " armscii8 ascii big5 binary cp1250 cp1251 cp1256 cp1257 cp850 cp852 cp866 cp932 dec8 eucjpms euckr gb18030 gb2312 gbk geostd8 greek hebrew hp8 keybcs2 koi8r koi8u latin1 latin2 latin5 latin7 macce macroman sjis swe7 tis620 ucs2 ujis utf16 utf16le utf32 utf8 utf8mb3 utf8mb4 ";
+
+/// A character set and a collation as a column or table is given them: do
+/// they exist, and do they belong together (P231)? The collations of the
+/// character sets known_collation does not list go by their name.
+pub(crate) fn charset_pair(cs: Option<&str>, co: Option<&str>) -> Result<(), String> {
+    let known = |c: &str| !c.is_empty() && !c.contains(' ') && CHARSETS.contains(&format!(" {} ", c));
+    let same = |c: &str| if c == "utf8" { "utf8mb3".to_string() } else { c.to_string() };
+    let cs = cs.map(str::to_ascii_lowercase).filter(|c| c != "default");
+    if let Some(c) = cs.as_deref().filter(|c| !known(c)) {
+        return Err(format!("Unknown character set: '{}'", c));
+    }
+    let Some(co) = co.map(str::to_ascii_lowercase).filter(|c| c != "default") else { return Ok(()) };
+    let of = co.split('_').next().unwrap_or("");
+    let listed = matches!(of, "ascii" | "binary" | "latin1" | "utf8" | "utf8mb3" | "utf8mb4");
+    if !known(of) || (listed && !known_collation(&co)) || (!listed && !(co.ends_with("_ci") || co.ends_with("_bin") || co.ends_with("_cs"))) {
+        return Err(format!("Unknown collation: '{}'", co));
+    }
+    match cs {
+        Some(cs) if same(&cs) != same(of) => Err(format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", co, cs)),
+        _ => Ok(()),
+    }
+}
+
 impl TextMode {
     pub fn from_collation(c: &str) -> TextMode {
         let c = c.to_ascii_lowercase();

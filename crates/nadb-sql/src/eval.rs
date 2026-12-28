@@ -905,11 +905,14 @@ pub fn eval(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &m
             field_like(name, &vals, mode)
         }
         Expr::Func(name, args) => {
+            let held = crate::query::Passing::new();
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(ev(a, ctx)?);
             }
-            func(name, vals, ctx)?
+            let v = func(name, vals, ctx)?;
+            held.keep(&v)?;
+            v
         }
     })
 }

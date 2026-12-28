@@ -277,6 +277,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::CreateTable(ct) if ct.select.is_some() => return create_as(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) if ct.like.is_some() => return create_like(ct, cat, rd, ctx, s),
         Stmt::CreateTable(ct) => {
+            crate::alter::charsets(ct)?;
             let name = qualify(s, &ct.name);
             if cat.get(&name).is_some() || cat.views.contains_key(&name) {
                 if ct.if_not_exists {

@@ -589,6 +589,7 @@ impl Work {
                 }
             }
             AlterAction::Convert { charset, collate } => {
+                crate::value::charset_pair(Some(charset), collate.as_deref())?;
                 let charset = if charset.eq_ignore_ascii_case("DEFAULT") { "utf8mb4".to_string() } else { charset.to_ascii_lowercase() };
                 let collate = collate.as_deref().map(str::to_ascii_lowercase).unwrap_or_else(|| default_collation(&charset));
                 if !collate.starts_with(&format!("{}_", charset)) && !(charset == "binary" && collate == "binary") {
@@ -801,6 +802,7 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
     let Some(Stmt::CreateTable(new_ct)) = crate::parse_script(&sql).map_err(|e| format!("ALTER TABLE built a statement nadb cannot read back ({}): {}", e, sql))?.into_iter().next().map(|p| p.stmt) else {
         return Err("ALTER TABLE built no CREATE TABLE".into());
     };
+    charsets(&new_ct)?;
     crate::catalog::check_column_exprs(&new_ct)?;
     let new = Arc::new(TableDef::new(&new_ct, old.id, &name)?);
     crate::checks::validate(&new, cat)?;
@@ -1375,6 +1377,14 @@ fn charset_of(collation: &str) -> String {
     collation.split('_').next().unwrap_or(collation).to_ascii_lowercase()
 }
 
+/// Every character set and collation a CREATE TABLE names must be MySQL's.
+pub(crate) fn charsets(ct: &CreateTable) -> Result<(), String> {
+    let one = |keys: [&str; 2]| keys.iter().find_map(|k| ct.option(k));
+    crate::value::charset_pair(one(["DEFAULT CHARSET", "CHARSET"]), one(["COLLATE", "DEFAULT COLLATE"]))?;
+    // ("_bin": BINARY on a column, of whatever set it has.)
+    ct.columns.iter().try_for_each(|c| crate::value::charset_pair(c.charset.as_deref(), c.collate.as_deref().filter(|c| *c != "_bin")))
+}
+
 /// The most bytes a character takes in a character set.
 fn charset_bytes(cs: &str) -> u64 {
     match cs.to_ascii_lowercase().as_str() {
@@ -1502,16 +1512,22 @@ pub(crate) fn like_sql(sql: &str, def: &TableDef, short: &str) -> Result<String,
     w.fks.clear();
     w.made.clear();
     // (Every AUTO_INCREMENT=n of the options goes: the copy starts at 1.)
-    let mut opts = String::new();
-    let mut rest = w.options.as_str();
-    while let Some(i) = rest.to_ascii_uppercase().find("AUTO_INCREMENT") {
-        opts.push_str(&rest[..i]);
-        let after = rest[i + "AUTO_INCREMENT".len()..].trim_start();
-        let after = after.strip_prefix('=').unwrap_or(after).trim_start();
-        rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    // By token, so that a COMMENT that says so keeps its text (P230).
+    let toks = crate::lexer::tokenize(&w.options).map_err(|e| format!("{:?}", e))?;
+    let is = |i: usize, s: &str| toks.get(i).is_some_and(|t| w.options[t.start..t.end].eq_ignore_ascii_case(s));
+    let (mut opts, mut from, mut i) = (String::new(), 0, 0);
+    while i < toks.len() {
+        if !is(i, "AUTO_INCREMENT") {
+            i += 1;
+            continue;
+        }
+        opts.push_str(w.options[from..toks[i].start].trim_end());
+        i += if is(i + 1, "=") { 3 } else { 2 };
+        from = toks.get(i).map_or(w.options.len(), |t| t.start).min(w.options.len());
+        opts.push(' ');
     }
-    opts.push_str(rest);
-    w.options = opts.split_whitespace().collect::<Vec<_>>().join(" ");
+    opts.push_str(&w.options[from..]);
+    w.options = opts.trim().to_string();
     Ok(w.sql())
 }
 
@@ -1526,4 +1542,41 @@ pub(crate) fn with_fk_indexes(ct: &CreateTable, def: &TableDef) -> Result<Option
     }
     w.name_checks();
     Ok(Some(w.sql()))
+}
+
+#[cfg(test)]
+mod like_tests {
+    /// P230: only the option goes, not the words in a comment.
+    #[test]
+    fn like_keeps_the_comment() {
+        let d = crate::testkit::Db::new();
+        for (n, o) in ["COMMENT='keep  AUTO_INCREMENT=99   here' AUTO_INCREMENT=7", "AUTO_INCREMENT 7, COMMENT 'keep  AUTO_INCREMENT=99   here'"].iter().enumerate() {
+            d.ok(&format!("CREATE TABLE a{} (id INT PRIMARY KEY AUTO_INCREMENT) ENGINE=InnoDB {}", n, o));
+            d.ok(&format!("CREATE TABLE b{} LIKE a{}", n, n));
+            assert_eq!(d.cat().tables.values().find(|t| t.name.ends_with(&format!("b{}", n))).unwrap().comment.as_deref(), Some("keep  AUTO_INCREMENT=99   here"));
+            d.ok(&format!("INSERT INTO b{} VALUES (NULL)", n));
+            assert_eq!(d.q(&format!("SELECT id FROM b{}", n)), "1");
+        }
+    }
+
+    /// P231. Errors as MySQL 8.0.45.
+    #[test]
+    fn unknown_character_sets_are_refused() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE t (v VARCHAR(5))");
+        for (sql, want) in [
+            ("CREATE TABLE x (a VARCHAR(5) CHARACTER SET madeup)", "Unknown character set: 'madeup'"),
+            ("CREATE TABLE x (a VARCHAR(5)) DEFAULT CHARSET=madeup", "Unknown character set: 'madeup'"),
+            ("CREATE TABLE x (a VARCHAR(5) COLLATE made_ci)", "Unknown collation: 'made_ci'"),
+            ("CREATE TABLE x (a VARCHAR(5)) COLLATE=utf8mb4_nope_ci", "Unknown collation: 'utf8mb4_nope_ci'"),
+            ("CREATE TABLE x (a VARCHAR(5)) CHARSET=latin1 COLLATE=utf8mb4_bin", "COLLATION 'utf8mb4_bin' is not valid for CHARACTER SET 'latin1'"),
+            ("ALTER TABLE t CONVERT TO CHARACTER SET madeup", "Unknown character set: 'madeup'"),
+            ("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE nope", "Unknown collation: 'nope'"),
+            ("ALTER TABLE t DEFAULT CHARSET=madeup", "Unknown character set: 'madeup'"),
+            ("ALTER TABLE t ADD w TEXT COLLATE nope", "Unknown collation: 'nope'"),
+        ] {
+            assert_eq!(d.err(sql), want, "{}", sql);
+        }
+        d.ok("CREATE TABLE y (a VARCHAR(5) CHARACTER SET gbk COLLATE gbk_chinese_ci, b TEXT CHARACTER SET utf8 COLLATE utf8mb3_bin) DEFAULT CHARACTER SET = utf8 COLLATE = utf8_general_ci");
+    }
 }

@@ -69,7 +69,8 @@ pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut r = Bits { b: body, at: 0, held: 0, n: 0 };
-    let mut out: Vec<u8> = Vec::new();
+    // (No growth by doubling: the caller has room for `most`, no more.)
+    let mut out: Vec<u8> = Vec::with_capacity(most);
     loop {
         let last = r.take(1)? == 1;
         let (lit, dist) = match r.take(2)? {
@@ -129,8 +130,11 @@ pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
                     if d > out.len() || out.len() + n > most {
                         return None;
                     }
-                    for _ in 0..n {
-                        out.push(out[out.len() - d]);
+                    // (A copy may reach into itself: what is there repeats.)
+                    let (from, end) = (out.len() - d, out.len() + n);
+                    while out.len() < end {
+                        let k = (out.len() - from).min(end - out.len());
+                        out.extend_from_within(from..from + k);
                     }
                 }
             }
@@ -143,9 +147,13 @@ pub fn zlib(b: &[u8], most: usize) -> Option<Vec<u8>> {
     let at = r.at - (r.n / 8) as usize;
     let sum = u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?);
     let (mut x, mut y) = (1u32, 0u32);
-    for v in &out {
-        x = (x + u32::from(*v)) % 65_521;
-        y = (y + x) % 65_521;
+    // (5,552 bytes: the most before a u32 may overflow.)
+    for part in out.chunks(5552) {
+        for v in part {
+            x += u32::from(*v);
+            y += x;
+        }
+        (x, y) = (x % 65_521, y % 65_521);
     }
     (sum == y << 16 | x).then_some(out)
 }
