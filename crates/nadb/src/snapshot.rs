@@ -167,7 +167,7 @@ pub fn swap(dir: &Path) -> io::Result<()> {
     // Deleting a big store takes a while: not on the caller's thread.
     // (Start-up removes what is left.)
     if old.exists() {
-        let _ = std::thread::Builder::new().name("remove-old".into()).spawn(move || {
+        let _ = nadb_store::threads::detached(std::thread::Builder::new().name("remove-old".into()), move || {
             let _ = disk::remove_dir_all(&old);
         });
     }

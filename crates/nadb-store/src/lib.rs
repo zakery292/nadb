@@ -23,6 +23,7 @@ pub mod disk;
 mod gaps;
 mod mem;
 mod table;
+pub mod threads;
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -759,7 +760,7 @@ impl View {
                 .map(|w| {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Part>(2);
                     let stop_by = stop_by.clone();
-                    std::thread::Builder::new().spawn_scoped(s, move || {
+                    threads::helper(s, move || {
                         let _cpu = shares.then(cpu::Share::join);
                         let _stop = cpu::stop_by(stop_by);
                         let _due = cpu::due_by(due);
@@ -892,7 +893,7 @@ static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 /// Free something big on another thread (here, if there is none to be had).
 fn free<T: Send + 'static>(big: T) {
-    let _ = std::thread::Builder::new().name("free".into()).spawn(move || drop(big));
+    let _ = threads::detached(std::thread::Builder::new().name("free".into()), move || drop(big));
 }
 
 /// This read's share of them, given back on drop.
@@ -907,7 +908,7 @@ impl Helpers {
             let _pause = cpu::PauseOnDrop;
             for _ in 0..self.0 {
                 // (A thread that cannot be started: the others do its part.)
-                let help = std::thread::Builder::new().spawn_scoped(s, || {
+                let help = threads::helper(s, || {
                     let _cpu = shares.then(cpu::Share::join);
                     let _stop = cpu::stop_by(stop_by.clone());
                     let _due = cpu::due_by(due);

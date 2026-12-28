@@ -560,9 +560,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let term = term.unwrap();
                         let slot = Slot::take(&serving);
                         // (Not started: the receiver sees its channel close and asks again.)
-                        let started = thread::Builder::new()
-                            .name("snapshot-send".into())
-                            .spawn(move || {
+                        let started = nadb_store::threads::detached(thread::Builder::new().name("snapshot-send".into()), move || {
                                 crate::prio::background();
                                 match crate::snapshot::send(view, term, &tx) {
                                     Ok(rows) => eprintln!("nadb: snapshot at index {} sent ({} rows)", at, rows),
@@ -1980,9 +1978,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             eprintln!("nadb: log is behind node {}'s log base {}: copying its state", from, index);
                             install = Some(Install::Fetching);
                             let (ev_tx, dir) = (ev_tx.clone(), opts.dir.clone());
-                            let started = thread::Builder::new()
-                                .name("snapshot-fetch".into())
-                                .spawn(move || {
+                            let started = nadb_store::threads::detached(thread::Builder::new().name("snapshot-fetch".into()), move || {
                                     let result = crate::snapshot::fetch(&addr, &dir).map_err(|e| e.to_string());
                                     let _ = ev_tx.send(Ev::SnapFetched { index, result });
                                 });
@@ -2045,7 +2041,7 @@ fn look_for_spaces(view: nadb_store::View, cat: &Catalog, done: std::path::PathB
         return;
     }
     let tables: Vec<_> = cat.all().filter(|t| nadb_sql::upkeep::may_hold_spaces(t)).cloned().collect();
-    let started = thread::Builder::new().name("char-spaces".into()).stack_size(SMALL_STACK).spawn(move || {
+    let started = nadb_store::threads::detached(thread::Builder::new().name("char-spaces".into()).stack_size(SMALL_STACK), move || {
         crate::prio::background();
         let mut clean = true;
         for t in tables {
@@ -2455,7 +2451,7 @@ fn peer_listener(l: TcpListener, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: 
 
 /// One connection to the peer port, on a thread of its own.
 fn peer(stream: Stream, proven: Option<NodeId>, ev: SyncSender<Ev>, wake: SyncSender<Ev>, ids: Vec<NodeId>, keep: Arc<Keepalive>) {
-    let started = thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK).spawn(move || {
+    let started = nadb_store::threads::detached(thread::Builder::new().name("peer".into()).stack_size(SMALL_STACK), move || {
         let _ = stream.sock().set_nodelay(true);
         if crate::link::wants_handshake(&stream) {
             return;
@@ -2967,7 +2963,7 @@ fn client(mut stream: Stream, home: Home) {
                 let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
                 let mut w = std::mem::replace(&mut w, BufWriter::new(Routed(r.get_ref().clone(), route.clone())));
                 let owed = owed.clone();
-                let h = crate::limits::thread("client-writer", SMALL_STACK, move || {
+                let h = crate::limits::joined("client-writer", SMALL_STACK, move || {
                     for (rx, wait, stop) in wrx {
                         let _settle = Owed(&owed);
                         let resp = rx

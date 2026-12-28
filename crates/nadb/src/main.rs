@@ -388,10 +388,11 @@ pub fn find_leader(c: &[Member]) -> Option<Member> {
     let (tx, rx) = std::sync::mpsc::channel();
     for m in c.iter().cloned() {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        nadb_store::threads::detached(std::thread::Builder::new(), move || {
             let r = request(&m.client_addr(), "STATUS");
             let _ = tx.send((m, r));
-        });
+        })
+        .expect("start a thread");
     }
     drop(tx);
     while let Ok((m, r)) = rx.recv_timeout(if best.is_some() { Duration::from_millis(100) } else { Duration::from_secs(15) }) {

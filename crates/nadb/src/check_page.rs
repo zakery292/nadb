@@ -397,7 +397,7 @@ fn serving(port: u16) -> Result<(), String> {
                     continue;
                 }
                 let t = s.clone();
-                std::thread::spawn(move || {
+                nadb_store::threads::detached(std::thread::Builder::new(), move || {
                     struct Leaves<'a>(&'a AtomicUsize);
                     impl Drop for Leaves<'_> {
                         fn drop(&mut self) {
@@ -406,7 +406,8 @@ fn serving(port: u16) -> Result<(), String> {
                     }
                     let _leaves = Leaves(&t.clients);
                     let _ = c.set_nonblocking(false).and_then(|_| answer_one(&t, c));
-                });
+                })
+                .expect("start a thread");
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -682,7 +683,7 @@ fn start(s: &Arc<Shared>, ask: &str) -> Result<(), String> {
     *st = State { key: st.key.take(), child: Some(child.id()), since: Some(Instant::now()), ..State::default() };
     drop(st);
     let s = s.clone();
-    std::thread::spawn(move || {
+    nadb_store::threads::detached(std::thread::Builder::new(), move || {
         let mut last = String::new();
         for l in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
             if l.starts_with('{') {
@@ -703,7 +704,8 @@ fn start(s: &Arc<Shared>, ask: &str) -> Result<(), String> {
         // What was dropped has done its work.
         let _ = std::fs::remove_file(&report);
         let _ = s.clear();
-    });
+    })
+    .expect("start a thread");
     Ok(())
 }
 

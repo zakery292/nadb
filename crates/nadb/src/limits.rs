@@ -76,14 +76,26 @@ fn spare(space: u64, stack: usize) -> u64 {
 /// space is short: then an error, as when the system starts none. Asking the
 /// system until it says no is too late: a thread whose signal stack does not
 /// fit ends the process (review of 80e1ed8: twenty requests under 1 GiB).
-pub fn thread<T: Send + 'static>(name: &str, stack: usize, work: impl FnOnce() -> T + Send + 'static) -> std::io::Result<JoinHandle<T>> {
+pub fn thread(name: &str, stack: usize, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    fits(stack)?;
+    nadb_store::threads::detached(Builder::new().name(name.into()).stack_size(stack), work)
+}
+
+/// The same for one that the caller joins. (Else `thread`: see
+/// nadb_store::threads.)
+pub fn joined(name: &str, stack: usize, work: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+    fits(stack)?;
+    Builder::new().name(name.into()).stack_size(stack).spawn(work)
+}
+
+fn fits(stack: usize) -> std::io::Result<()> {
     if let Some(s) = space() {
         let used = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmSize:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0) << 10;
         if used + spare(s, stack) > s {
             return Err(Error::new(ErrorKind::OutOfMemory, format!("{} MiB of the address space limit of {} MiB are in use", used >> 20, s >> 20)));
         }
     }
-    Builder::new().name(name.into()).stack_size(stack).spawn(work)
+    Ok(())
 }
 
 /// As many open files as the system lets this process have; how many that is.
