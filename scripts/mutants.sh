@@ -34,7 +34,8 @@ try "recovering node may vote (4d1w)" "(self.recovery.is_none() || self.kind == 
 try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
                 if self.kind == NodeKind::Data && self.now >= self.election_due {"
 try "no current-term commit rule (3d)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 3d
-try "no current-term commit rule (4d1w)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 4d1w
+# Rare in this shape: 4 of 3000 seeds, the first is 504.
+N=$((N * 4)) try "no current-term commit rule (4d1w)" "if self.term_at(i) == Some(self.term) && default_ok(i)" "if default_ok(i)" --topology 4d1w
 try "compaction ignores durable commit" ".min(self.flushed).min(self.durable_index())" ".min(self.flushed)" --mode chaos
 # Equivalent (0 expected): compaction is also capped at the applied index, which only ever covers committed, matching entries.
 try same "follower trusts durable past its matched log" "self.durable_known.max(durable.min(self.verified.1))" "self.durable_known.max(durable)"

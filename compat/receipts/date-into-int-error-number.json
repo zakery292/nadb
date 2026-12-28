@@ -1,0 +1,41 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ERROR 1264: Out of range value for column 'a' at row 1",
+  "2, 2024-01-01"
+ ],
+ "made": "2026-12-28T23:10Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (a INT, c DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (2, '2024-01-01')"
+  ],
+  [
+   "A",
+   "ALTER TABLE t MODIFY a TINYINT"
+  ],
+  [
+   "A",
+   "UPDATE t SET a = c"
+  ],
+  [
+   "A",
+   "SELECT * FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ERROR 1265: Data truncated for column 'a' at row 1",
+  "2, 2024-01-01"
+ ]
+}

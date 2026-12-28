@@ -1,0 +1,29 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "413492000"
+ ],
+ "made": "2026-12-28T23:10Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (a FLOAT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (4.134917993754883E8)"
+  ],
+  [
+   "A",
+   "SELECT a FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "413491800"
+ ]
+}

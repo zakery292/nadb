@@ -1,0 +1,109 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "1",
+  "ok, 1 row(s)",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "1 / 2",
+  "2",
+  "ok, 2 row(s)",
+  "1, 7, 1 / 2, 007, 1"
+ ],
+ "made": "2026-12-28T23:10Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, v INT, hit INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 7, 0), (2, 8, 0)"
+  ],
+  [
+   "A",
+   "prepare find",
+   "SELECT id FROM t WHERE v = ? ORDER BY id"
+  ],
+  [
+   "A",
+   "prepare mark",
+   "UPDATE t SET hit = hit + 1 WHERE v = ?"
+  ],
+  [
+   "A",
+   "execute find",
+   [
+    "007"
+   ]
+  ],
+  [
+   "A",
+   "execute mark",
+   [
+    "007"
+   ]
+  ],
+  [
+   "B",
+   "UPDATE t SET hit = 0"
+  ],
+  [
+   "B",
+   "DROP TABLE t"
+  ],
+  [
+   "B",
+   "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16), hit INT)"
+  ],
+  [
+   "B",
+   "INSERT INTO t VALUES (1, '7', 0), (2, '007', 0)"
+  ],
+  [
+   "A",
+   "execute find",
+   [
+    "007"
+   ]
+  ],
+  [
+   "A",
+   "SELECT id FROM t WHERE v = '007' ORDER BY id"
+  ],
+  [
+   "A",
+   "execute mark",
+   [
+    "007"
+   ]
+  ],
+  [
+   "A",
+   "SELECT id, v, hit FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "1",
+  "ok, 1 row(s)",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "1 / 2",
+  "2",
+  "ok, 2 row(s)",
+  "1, 7, 1 / 2, 007, 1"
+ ]
+}

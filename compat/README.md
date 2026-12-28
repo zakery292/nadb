@@ -8,6 +8,7 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node compare.js NADB MYSQL` | Random and fixed statements on both, every answer side by side. About a minute and a half |
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
+| `node receipts.js NADB MYSQL` | The proof of every "MySQL does that too": see `receipts/` |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
@@ -78,3 +79,10 @@ instead (tables, columns, through a role) and compares which statements are
 refused. It creates and drops the database `w_rows` and accounts named `w_*`,
 so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
 `MYSQL_PWD`.
+
+## Receipts
+
+**Who says "MySQL does the same" or "MySQL is wrong there" puts a receipt into `receipts/`, in the same commit.** Without one it
+counts as a fault of nadb. Add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
+and add the two files it makes. They hold what was sent, what each server answered, and MySQL's version; nobody types them. GitHub runs all
+of them again on every push, on its own MySQL, and fails if either server answers otherwise.

@@ -1,0 +1,95 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "ok",
+  "1, 100 / 2, 100 / 3, 100",
+  "ok",
+  "1, 100 / 2, 100 / 3, 100",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok",
+  "1, 80 / 2, 110 / 3, 120",
+  "310"
+ ],
+ "made": "2026-12-28T23:10Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, n INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 100), (2, 100), (3, 100)"
+  ],
+  [
+   "A",
+   "BEGIN"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ],
+  [
+   "B",
+   "BEGIN"
+  ],
+  [
+   "B",
+   "SELECT * FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "UPDATE t SET n = 90 WHERE id = 1"
+  ],
+  [
+   "A",
+   "UPDATE t SET n = 110 WHERE id = 2"
+  ],
+  [
+   "A",
+   "COMMIT"
+  ],
+  [
+   "B",
+   "UPDATE t SET n = 80 WHERE id = 1"
+  ],
+  [
+   "B",
+   "UPDATE t SET n = 120 WHERE id = 3"
+  ],
+  [
+   "B",
+   "COMMIT"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT SUM(n) FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "ok",
+  "1, 100 / 2, 100 / 3, 100",
+  "ok",
+  "1, 100 / 2, 100 / 3, 100",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok",
+  "1, 80 / 2, 110 / 3, 120",
+  "310"
+ ]
+}
