@@ -44,7 +44,7 @@ mod years;
 mod behind;
 #[path = "about.rs"]
 pub(crate) mod about;
-pub use about::BOUND;
+pub use about::{named, titled as variable_titled, BOUND, VARIABLE};
 #[path = "upsert.rs"]
 pub(crate) mod upsert;
 #[path = "members.rs"]
@@ -86,6 +86,17 @@ impl Column {
 
     pub fn computed(name: String) -> Column {
         Column { name, table: String::new(), org_table: String::new(), db: String::new(), org_name: String::new(), kind: None, nullable: true, mode: None, whole: None, sort: Sort::Unknown }
+    }
+}
+impl Column {
+    /// The collation of its texts, if they are a table's or are known to have
+    /// one that is not the connection's.
+    pub fn collation(&self) -> Option<String> {
+        match (&self.kind, self.mode) {
+            (Some(Kind::Text { mode, cs, .. }), _) => named(*mode, *cs),
+            (None, Some(mode)) => Some(mode.collation().into()),
+            _ => None,
+        }
     }
 }
 
@@ -1386,7 +1397,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         },
         Expr::Cast { ty, .. } => crate::eval::cast_kind(ty).filter(|k| matches!(k, Kind::Date | Kind::DateTime { .. } | Kind::Time { .. })),
         // (The proposed value of a column, in ON DUPLICATE KEY UPDATE.)
-        Expr::Func(n, a) if n == crate::eval::AS_COLUMN || n == "values" => a.first().and_then(of),
+        Expr::Func(n, a) if n == crate::eval::AS_COLUMN || n == crate::eval::OF_COLLATION || n == "values" => a.first().and_then(of),
         Expr::Case { arms, otherwise, .. } => same(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>()),
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             (crate::zone::MOMENT, [x]) => of(x),

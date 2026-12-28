@@ -970,7 +970,7 @@ impl<'a> Parser<'a> {
                     let (end, next) = (self.toks[self.p - 1].end, &self.toks[self.p]);
                     let name = matches!(&self.toks[self.p - 1].tok, Tok::Word(w) if !w.starts_with('@')) && !matches!(next.tok, Tok::End | Tok::Sym(";"));
                     let blanks = self.src.get(end..next.start).filter(|t| name && t.bytes().all(|c| c.is_ascii_whitespace())).map_or(0, str::len);
-                    self.src[from..end + blanks].replace("|\u{1}", "||")
+                    crate::query::about::as_written(self.src[crate::query::about::title_from(self.src, from)..end + blanks].replace("|\u{1}", "||"))
                 }).or_else(|| self.first_text(from));
                 self.windows |= before;
                 let alias = if self.eat_kw("AS") {

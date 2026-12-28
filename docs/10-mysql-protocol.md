@@ -61,7 +61,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | Order of a joined UPDATE | `UPDATE a JOIN b ... SET a.x = b.v, b.v = ...` where several rows of a join one row of b: every row gets the values from before the statement, as standard SQL. MySQL writes the first table of its plan at once and the later rows read the new value, so its answer turns on the plan it picks |
 | ONLY_FULL_GROUP_BY | On in the default sql_mode, as MySQL 8.0: in a query that groups or aggregates, the select list, ORDER BY and the windows' PARTITION BY and ORDER BY may show only what is grouped, aggregated or fixed by the groups: a GROUP BY column, a column WHERE (or an inner join's ON) sets equal to a constant or to a fixed column, all columns of a table whose primary key, or unique key of NOT NULL columns (or columns an equality fixes), is fixed, also through a merged derived table; a LEFT JOIN's ON fixes only its own table. 1140 without GROUP BY, 1055 with it, 1054 for a HAVING column that is neither selected nor grouped, 3065 for DISTINCT with an ORDER BY column not selected (every mode). An aggregate in a subquery that names only the outer query's columns is the outer query's (`SELECT (SELECT SUM(c.g) FROM d LIMIT 1) FROM c` is one row). Without the mode, ungrouped columns show their group's first row. Where nadb cannot tell (deeper subqueries, a named window) it lets the query run |
 | `COLLATE` in a query | Decides the comparison or the order; no index then. A collation of another character set than the text's is 1253 |
-| User variables | At most 16 MiB in one connection. `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
+| User variables | At most 16 MiB in one connection. A text keeps the collation of what it is given, as strong as a column's (`u = @v` is 1267 where the two differ). `SET @x = <expression without a subquery>`, read in any statement. `SELECT @a := ...`: in a SELECT that reads no table, item by item; in one that reads tables where the variable stands nowhere else and it is certain which row MySQL assigns last (one row, or an `ORDER BY` of columns over one table). All else is refused (1235): counters over rows (use a window function), `:=` inside an expression or a write |
 | `CAST` | All types, with MySQL's rounding, limits and column types |
 | `HAVING` | Also without GROUP BY, where it filters rows and may name only what is selected (by its title or its column). With GROUP BY a name is the grouped column before what is selected; one that is neither is refused (1054), but for a column grouped twice or equal to a grouped one through USING |
 | `GREATEST`, `LEAST` | Numbers, texts and dates; texts by the collation of the columns among them, bytes next to bytes |
@@ -808,9 +808,9 @@ other latin1 ones would be ordered wrongly. `nadb check` finds them in a dump.
 
 Other than MySQL:
 
-- A user variable has no collation of its own: after `SET @v = 'a' COLLATE
-  utf8mb4_bin`, `'A' = @v` is 1 (MySQL: 0), and `u = @v` is answered under the
-  column's where MySQL says 1267.
+- A user variable holding a number has no strength beside texts: `u =
+  CONCAT(@n)` is answered where MySQL says 1267. `d > @v` (all but `=`) with a
+  text that is no date is 1525 (MySQL compares it as it would a column's text).
 - A view's own constants take the collation of the connection that reads it
   (MySQL: of the one that made it).
 - What a column of a derived table, or a function nadb does not know the collation

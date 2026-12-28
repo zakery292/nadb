@@ -1669,6 +1669,23 @@ impl Conn {
         }
     }
 
+    /// The literal of what `text` gave, with its collation if it is a text's:
+    /// a variable keeps it.
+    fn collated(&self, text: &str, lit: String) -> String {
+        if !lit.starts_with('\'') {
+            return lit;
+        }
+        let of = |t: &str| match self.value_of(&format!("COLLATION({})", t), &mut local_ctx()) {
+            // (A date's text is of the server's own, as in MySQL.)
+            Ok(nadb_sql::value::Value::Text(c)) => Some(if c == "binary" { "latin1_swedish_ci".to_string() } else { c }),
+            _ => None,
+        };
+        match of(text).or_else(|| of("''")) {
+            Some(c) => crate::uservars::tagged(lit, &c),
+            None => lit,
+        }
+    }
+
     /// `SELECT @a := 1, @a + 1`: each item in order, the variables set as it
     /// goes; what is left to select.
     fn assigned(&mut self, items: Vec<crate::uservars::Item>) -> Result<String, String> {
@@ -1690,11 +1707,11 @@ impl Conn {
                 continue;
             };
             let v = match self.value_of(&text, &mut ctx) {
-                Ok(v) => nadb_sql::query::literal_text(&v),
+                Ok(v) => self.collated(&text, nadb_sql::query::literal_text(&v)),
                 Err(e) if e.starts_with("only an expression") => self.value_read(&text)?,
                 Err(e) => return Err(refuse(error_code("statement", &e).0, &e)),
             };
-            out.push(format!("{} AS {}", v, crate::uservars::quoted(&i.alias.unwrap_or(i.title))));
+            out.push(format!("{} AS {}", crate::uservars::parts(&v).0, crate::uservars::quoted(&i.alias.unwrap_or(i.title))));
             match crate::uservars::seen(start.get(&name), &v) {
                 Some(t) => {
                     odd.remove(&name);
@@ -1704,6 +1721,7 @@ impl Conn {
                     odd.insert(name.clone());
                 }
             }
+            let v = crate::uservars::after(self.vars.get(&name), v);
             let was = self.vars.insert(name.clone(), v);
             if let Err(e) = self.hold_vars() {
                 match was {
@@ -1754,7 +1772,27 @@ impl Conn {
         let row = j.as_ref().and_then(|j| if let Some(J::Arr(r)) = j.get("rows") { r.first() } else { None });
         let Some(J::Arr(row)) = row else { return Err(ans) };
         let kind = j.as_ref().and_then(|j| if let Some(J::Arr(c)) = j.get("columns") { c.first()?.get("type")?.str().map(String::from) } else { None }).unwrap_or_default();
-        Ok(literal(row.first(), &kind))
+        let col = j.as_ref().and_then(|j| if let Some(J::Arr(c)) = j.get("columns") { c.first() } else { None });
+        Ok(self.kept(literal(row.first(), &kind), col))
+    }
+
+    /// The literal of a value of an answer, with the collation of its column.
+    fn kept(&self, lit: String, col: Option<&J>) -> String {
+        if !lit.starts_with('\'') {
+            return lit;
+        }
+        let kind = col.and_then(|c| c.get("type")).and_then(|c| c.str()).unwrap_or_default();
+        if ["date", "time"].iter().any(|k| kind.starts_with(k)) {
+            return crate::uservars::tagged(lit, "latin1_swedish_ci");
+        }
+        if kind == "json" {
+            return crate::uservars::tagged(lit, "utf8mb4_bin");
+        }
+        match col.and_then(|c| c.get("collation")).and_then(|c| c.str()) {
+            Some(c) => crate::uservars::tagged(lit, c),
+            None if col.and_then(|c| c.get("table")).and_then(|t| t.str()).is_some_and(|t| !t.is_empty()) => crate::uservars::tagged(lit, "utf8mb4_0900_ai_ci"),
+            None => self.collated("''", lit),
+        }
     }
 
     /// PREPARE name FROM 'text' | @v, EXECUTE name [USING @a, ...] and
@@ -1776,7 +1814,7 @@ impl Conn {
         let key = name.to_lowercase();
         let unknown = |to: &str| (1243, "HY000", format!("Unknown prepared statement handler ({}) given to {}", name, to));
         let var = |t: Option<&Tok>| match t {
-            Some(Tok::Word(v)) if v.starts_with('@') && !v.starts_with("@@") => Ok(self.vars.get(&v.to_ascii_lowercase()).cloned().unwrap_or("NULL".into())),
+            Some(Tok::Word(v)) if v.starts_with('@') && !v.starts_with("@@") => Ok(self.vars.get(&v.to_ascii_lowercase()).map_or("NULL", |v| crate::uservars::parts(v).0).to_string()),
             _ => Err(syntax()),
         };
         match w {
@@ -3022,7 +3060,7 @@ impl Conn {
                 }
             }
         }
-        let with_vars = if acct.is_some() { None } else { put_vars(sql, &self.vars) };
+        let with_vars = if acct.is_some() { None } else { put_named(sql, &self.vars, true) };
         let sql = with_vars.as_deref().unwrap_or(sql);
         if self.sql.lost_locks() {
             self.err(1053, "08S01", crate::LOCKS_LOST);
@@ -3176,7 +3214,7 @@ impl Conn {
                             Ok(v) => Ok(v),
                             Err(ans) => return self.answer(&ans, false, more, false),
                         },
-                        v => v.map(|v| nadb_sql::query::literal_text(&v)),
+                        v => v.map(|v| self.collated(&text, nadb_sql::query::literal_text(&v))),
                     };
                     match local {
                         Ok(v) => set.push((name, v)),
@@ -3219,7 +3257,10 @@ impl Conn {
                 }
                 if !set.is_empty() {
                     let before = self.vars.clone();
-                    self.vars.extend(set);
+                    for (name, v) in set {
+                        let v = crate::uservars::after(self.vars.get(&name), v);
+                        self.vars.insert(name, v);
+                    }
                     if let Err(e) = self.hold_vars() {
                         self.vars = before;
                         let _ = self.hold_vars();
@@ -3558,7 +3599,8 @@ impl Conn {
                 let before = self.vars.clone();
                 for ((_, _, name), &i) in sets.into_iter().zip(&assigned) {
                     let kind = cols.get(i).and_then(|c| c.get("type")?.str().map(String::from)).unwrap_or_default();
-                    self.vars.insert(name, literal(last.get(i), &kind));
+                    let v = crate::uservars::after(self.vars.get(&name), self.kept(literal(last.get(i), &kind), cols.get(i)));
+                    self.vars.insert(name, v);
                 }
                 if let Err(e) = self.hold_vars() {
                     self.vars = before;
@@ -3577,7 +3619,8 @@ impl Conn {
                 let before = self.vars.clone();
                 for (i, name) in names.into_iter().enumerate() {
                     let kind = cols[i].get("type").and_then(|t| t.str()).unwrap_or_default();
-                    self.vars.insert(name, literal(row.get(i), kind));
+                    let v = crate::uservars::after(self.vars.get(&name), self.kept(literal(row.get(i), kind), cols.get(i)));
+                    self.vars.insert(name, v);
                 }
                 if let Err(e) = self.hold_vars() {
                     self.vars = before;
@@ -3775,7 +3818,11 @@ mod tests {
             assert_eq!(bind(q, &at, &places(q, &at), &vec!["'5'".to_string(); at.len()]), want);
         }
         let vars = HashMap::from([("@x".to_string(), "'a'".to_string()), ("@n".to_string(), "(1)".to_string())]);
-        assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(@n) b, (1) + 1 c");
+        assert_eq!(put_vars("SELECT COLLATION(@x) a, CHARSET(@n) b, @n + 1 c", &vars).unwrap(), "SELECT COLLATION(CAST('a' AS CHAR)) a, CHARSET(CAST((1) AS BINARY)) b, (1) + 1 c");
+        assert_eq!(put_vars("SELECT COLLATION(@none)", &vars).unwrap(), "SELECT COLLATION(CAST(NULL AS BINARY))");
+        let vars = HashMap::from([("@b".to_string(), crate::uservars::tagged("'a'".into(), "utf8mb4_bin"))]);
+        assert_eq!(put_vars("SELECT 'A' = @b", &vars).unwrap(), "SELECT 'A' = CAST('a' AS nadb variable utf8mb4_bin)");
+        assert_eq!(put_named("SELECT UPPER(@B)", &vars, true).unwrap(), "SELECT UPPER(/*nadb @B*/CAST('a' AS nadb variable utf8mb4_bin)/*nadb*/)");
     }
 
     #[test]
@@ -3987,10 +4034,17 @@ fn literal(v: Option<&J>, kind: &str) -> String {
 /// `sql` with the user variables that are set put in as literals. One that
 /// is selected keeps its name as the column's title.
 fn put_vars(sql: &str, vars: &HashMap<String, String>) -> Option<String> {
+    put_named(sql, vars, false)
+}
+
+/// `titles`: with the names beside the values, for the titles of an answer.
+fn put_named(sql: &str, vars: &HashMap<String, String>, titles: bool) -> Option<String> {
     use nadb_sql::lexer::Tok;
-    if vars.is_empty() || !sql.contains('@') {
+    if !sql.contains('@') || vars.is_empty() && !["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|f| contains_ci(sql, f)) {
         return None;
     }
+    // (No comment within one.)
+    let titles = titles && !sql.contains("/*!");
     let toks = nadb_sql::lexer::tokenize(sql).ok()?;
     // (SET names the variables themselves, also in a dump's /*!40014 SET ...*/.)
     if matches!(&toks[0].tok, Tok::Word(w) if w.eq_ignore_ascii_case("SET")) {
@@ -4002,21 +4056,25 @@ fn put_vars(sql: &str, vars: &HashMap<String, String>) -> Option<String> {
             Tok::Sym("(") => depth += 1,
             Tok::Sym(")") => depth -= 1,
             Tok::Word(w) => {
-                let Some(v) = vars.get(&w.to_ascii_lowercase()) else { continue };
+                let about = w.starts_with('@') && i > 1 && toks[i - 1].tok == Tok::Sym("(") && matches!(&toks[i - 2].tok, Tok::Word(f) if ["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|x| f.eq_ignore_ascii_case(x)));
+                let Some(v) = vars.get(&w.to_ascii_lowercase()).map(String::as_str).or((about && !w.starts_with("@@")).then_some("NULL")) else { continue };
+                let (v, coll) = crate::uservars::parts(v);
                 let word = |t: &Tok, x: &str| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(x));
                 let first = i > 0 && word(&toks[i - 1].tok, "SELECT");
                 let item = depth == 0 && word(&toks[0].tok, "SELECT") && !toks[..i].iter().any(|t| word(&t.tok, "FROM")) && (first || i > 0 && matches!(toks[i - 1].tok, Tok::Sym(",")));
                 let last = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::End | Tok::Sym("," | ";")) || word(&t.tok, "FROM"));
                 out.push_str(&sql[at..t.start]);
                 // (Not a LIMIT: MySQL takes no variable there.)
-                let about = i > 1 && toks[i - 1].tok == Tok::Sym("(") && ["CHARSET", "COLLATION", "COERCIBILITY"].iter().any(|f| word(&toks[i - 2].tok, f));
-                out.push_str(&match place(&toks, i) {
+                let value = match place(&toks, i) {
                     Place::Item => "NULL".into(),
                     // (Its own collation: not that of a constant.)
-                    _ if about && v.starts_with('\'') => format!("CAST({} AS CHAR)", v),
-                    _ if about => sql[t.start..t.end].to_string(),
-                    _ => v.clone(),
-                });
+                    _ if coll.is_some() => format!("CAST({} AS {}{})", v, nadb_sql::query::VARIABLE, coll.unwrap_or_default()),
+                    _ if about => format!("CAST({} AS {})", v, if v.starts_with('\'') { "CHAR" } else { "BINARY" }),
+                    // (Bytes, not the number that 0x41 is in a sum.)
+                    _ if v.len() > 2 && v.starts_with("0x") => format!("CAST({} AS BINARY)", v),
+                    _ => v.to_string(),
+                };
+                out.push_str(&if titles && !(item && last) { nadb_sql::query::variable_titled(&sql[t.start..t.end], &value) } else { value });
                 if item && last {
                     out.push_str(&format!(" AS `{}`", w));
                 }

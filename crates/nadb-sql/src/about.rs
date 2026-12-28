@@ -33,6 +33,7 @@ fn meets(e: &Expr, sources: &Sources) -> bool {
         }
         Expr::Func(n, _) if n == crate::eval::INTRODUCED || n == "collate" => look = true,
         Expr::Subquery(_) => look = true,
+        Expr::Cast { ty, .. } if ty.starts_with(VARIABLE) => look = true,
         // (CONVERT(x USING latin1): bytes of its own.)
         Expr::Cast { ty, .. } if ty.contains("char") || ty.starts_with("using ") && ty != "using utf8mb4" => look = true,
         Expr::Func(..) | Expr::Cast { .. } | Expr::Keyword(..) => other = true,
@@ -50,6 +51,62 @@ fn asks(e: &Expr) -> bool {
 /// The type that marks a bound parameter where `given` looks at it: MySQL gives
 /// it the type of the others there, which only they tell.
 pub const BOUND: &str = "nadb bound";
+
+/// The type that marks a user variable's text, its collation after it: MySQL
+/// compares a variable as strongly as a column. Read here, then taken off.
+pub const VARIABLE: &str = "nadb variable ";
+
+/// The text and the collation of a user variable.
+fn variable(e: &Expr) -> Option<(&Expr, &str)> {
+    let Expr::Cast { e, ty } = e else { return None };
+    Some((e, ty.strip_prefix(VARIABLE)?))
+}
+
+/// `e` with its user variables as what is left of them once the collations of
+/// what is compared are known: their text, marked where it still matters (it
+/// has letters, and is not of the connection's collation).
+fn bare(e: &Expr) -> Expr {
+    super::map_all(e, &|x| {
+        let (t, c) = variable(x)?;
+        let plain = matches!(t, Expr::Lit(Lit::Str(t)) if t.bytes().all(|b| b.is_ascii_digit() || b"-:.+/".contains(&b)));
+        Some(if matches!(t, Expr::Lit(Lit::Null)) || plain || TextMode::from_collation(c) == crate::rare::texts() { t.clone() } else { Expr::Func(crate::eval::OF_COLLATION.into(), vec![t.clone(), Expr::Lit(Lit::Str(c.into()))]) })
+    })
+}
+
+/// What a front end puts around the value of the user variable `name`, so
+/// that a title has the name: `/*nadb @x*/'a'/*nadb*/`.
+pub fn titled(name: &str, value: &str) -> String {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_$.".contains(&b)) { format!("{}{}*/{}{}", OPENS, name, value, CLOSES) } else { value.to_string() }
+}
+
+const OPENS: &str = "/*nadb ";
+const CLOSES: &str = "/*nadb*/";
+
+/// Where the title begins of what begins at `from`: with the name of a
+/// variable, if one stands first.
+pub(crate) fn title_from(src: &str, from: usize) -> usize {
+    let name = |i: &usize| src[*i..from].strip_suffix("*/").is_some_and(|t| !t.contains("*/"));
+    src[..from].rfind(OPENS).filter(name).unwrap_or(from)
+}
+
+/// A title as it was written: with the names of its variables.
+pub(crate) fn as_written(t: String) -> String {
+    let (mut out, mut rest) = (String::new(), t.as_str());
+    while let Some((head, tail)) = rest.split_once(OPENS) {
+        let Some((name, more)) = tail.split_once("*/") else { break };
+        out.push_str(head);
+        out.push_str(name);
+        // (The last one's end is after the last word of the title.)
+        rest = more.split_once(CLOSES).map_or("", |x| x.1);
+    }
+    out + rest
+}
+
+fn has_variable(e: &Expr) -> bool {
+    let mut any = false;
+    walk(e, &mut |x| any |= variable(x).is_some());
+    any
+}
 
 fn is_bound(e: &Expr) -> bool {
     matches!(e, Expr::Cast { ty, .. } if ty == BOUND)
@@ -209,7 +266,13 @@ pub(super) fn ons(sources: &mut Sources, cat: &Catalog, ctx: &mut Ctx, s: &Sessi
 
 /// DEFAULT(c) in the values of an INSERT: the value itself.
 pub(crate) fn of_table<'a>(e: &'a Expr, t: &crate::catalog::TableDef, ctx: &mut Ctx) -> Result<std::borrow::Cow<'a, Expr>, String> {
-    if matches!(e, Expr::Lit(_)) || !asks(e) {
+    if matches!(e, Expr::Lit(_)) {
+        return Ok(std::borrow::Cow::Borrowed(e));
+    }
+    if has_variable(e) {
+        return of_table(&bare(e), t, ctx).map(|e| std::borrow::Cow::Owned(e.into_owned()));
+    }
+    if !asks(e) {
         return Ok(std::borrow::Cow::Borrowed(e));
     }
     let short = t.name.rsplit('.').next().unwrap_or(&t.name);
@@ -277,6 +340,17 @@ fn charset_of(collation: &str) -> &str {
 
 fn made(name: &str, level: u8, ascii: bool) -> Option<Coll> {
     Some(Coll { name: name.into(), level, ascii })
+}
+
+/// The collation of a column of texts, where its type tells it.
+pub fn named(mode: TextMode, cs: Charset) -> Option<String> {
+    Some(match cs {
+        Charset::Full => mode.collation().into(),
+        Charset::Latin1 => if mode.cased() { "latin1_bin" } else { "latin1_swedish_ci" }.into(),
+        Charset::Ascii => if mode.cased() { "ascii_bin" } else { "ascii_general_ci" }.into(),
+        Charset::Mb3 => mode.collation().replace("utf8mb4", "utf8mb3"),
+        _ => return None,
+    })
 }
 
 /// The connection's.
@@ -404,10 +478,23 @@ fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
         let won = meet(args, op, at).unwrap_or_else(|e| {
             wrong.borrow_mut().get_or_insert(e);
             None
-        })?;
+        });
+        // (A variable is its text again: the collation is known, or is none.)
+        let texts: Vec<Expr>;
+        let vars = args.iter().any(|x| has_variable(x));
+        let of: Vec<&Expr>;
+        let args = if vars {
+            texts = args.iter().map(|x| variable(x).map_or_else(|| bare(x), |v| v.0.clone())).collect();
+            of = texts.iter().collect();
+            of.as_slice()
+        } else {
+            args
+        };
+        let same = || vars.then(|| args.iter().map(|x| (*x).clone()).collect());
+        let Some(won) = won else { return same() };
         let mode = TextMode::from_collation(&won.name);
         if crate::eval::mode_all(args, op, &ctx).is_ok_and(|m| m.unwrap_or_else(crate::rare::texts) == mode) {
-            return None;
+            return same();
         }
         let mark = |x: &Expr| Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str(won.name.clone()))]);
         let mut done: Vec<Expr> = args.iter().map(|x| if crate::eval::expr_mode(x, &ctx).is_some_and(|m| m != mode) { mark(x) } else { (*x).clone() }).collect();
@@ -416,7 +503,29 @@ fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
         }
         Some(done)
     };
+    // One of several texts, as it is sorted and told apart: under what MySQL
+    // makes of their collations (utf8mb4_bin of two that do not go together).
+    let settled = |x: &Expr, text: Expr| -> Expr {
+        let several = matches!(x, Expr::Case { .. }) || matches!(x, Expr::Func(n, _) if matches!(n.as_str(), "if" | "ifnull" | "coalesce" | "greatest" | "least" | "elt" | "concat" | "concat_ws"));
+        // (JSON among them is not taken as a text.)
+        let mut json = false;
+        walk(x, &mut |y| json |= is_json(y, at.sources));
+        match (several && !json).then(|| collation(x, at)).flatten() {
+            Some(c) if c.level < 5 && c.name != "binary" && crate::eval::expr_mode(&text, &ctx).unwrap_or_else(crate::rare::texts) != TextMode::from_collation(&c.name) => {
+                Expr::Func(crate::eval::OF_COLLATION.into(), vec![text, Expr::Lit(Lit::Str(c.name))])
+            }
+            _ => text,
+        }
+    };
     let done = super::map_all(e, &|x| match x {
+        Expr::Func(n, a) if super::is_agg(x) => {
+            if let ("min" | "max", [y]) = (n.as_str(), a.as_slice()) {
+                if let Some(c) = collation(y, at).filter(|c| c.level == 1) {
+                    wrong.borrow_mut().get_or_insert(format!("Illegal mix of collations ({0},NONE) and ({0},NONE) for operation '{1}'", c.name, n));
+                }
+            }
+            Some(Expr::Func(n.clone(), a.iter().map(|y| settled(y, if has_variable(y) { bare(y) } else { y.clone() })).collect()))
+        }
         Expr::Binary(o, a, b) if matches!(o.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" | "<=>") => {
             let [a, b] = under(&[a, b], if o == "!=" { "<>" } else { o })?.try_into().ok()?;
             Some(Expr::Binary(o.clone(), Box::new(a), Box::new(b)))
@@ -461,7 +570,7 @@ fn mixes(e: &Expr, at: &Around) -> Result<Expr, String> {
         Expr::Cast { e, ty } if ty.starts_with("binary") => Some(Expr::Cast { e: Box::new(in_charset(e, at)?), ty: ty.clone() }),
         _ => None,
     });
-    wrong.into_inner().map_or(Ok(done), Err)
+    wrong.into_inner().map_or_else(|| Ok(settled(e, if has_variable(&done) { bare(&done) } else { done })), Err)
 }
 
 /// None: not known here.
@@ -511,12 +620,9 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
             return match t.columns[c].kind {
                 // (Of a derived table: how strong it is there is not known.)
                 Kind::Text { .. } if at.sources[i].db == super::DERIVED_DB => None,
-                Kind::Text { mode, cs, .. } => match (mode, cs) {
-                    (_, Charset::Full) => made(mode.collation(), 2, false),
-                    (_, Charset::Latin1) => made(if mode.cased() { "latin1_bin" } else { "latin1_swedish_ci" }, 2, false),
-                    (_, Charset::Ascii) => made(if mode.cased() { "ascii_bin" } else { "ascii_general_ci" }, 2, true),
-                    (_, Charset::Mb3) => made(&mode.collation().replace("utf8mb4", "utf8mb3"), 2, false),
-                    _ => {
+                Kind::Text { mode, cs, .. } => match named(mode, cs) {
+                    Some(name) => made(&name, 2, cs == Charset::Ascii),
+                    None => {
                         let shown = at.cat.create_sql.contains_key(&t.name).then(|| crate::describe::columns(at.cat, t).0)?;
                         made(&shown.into_iter().nth(c)?.collation?, 2, false)
                     }
@@ -544,6 +650,7 @@ fn collation(e: &Expr, at: &Around) -> Option<Coll> {
         Expr::Exists(_) => return binary(5),
         Expr::Json { unquote, .. } => return made("utf8mb4_bin", if *unquote { 4 } else { 2 }, false),
         Expr::Cast { ty, .. } if ty == crate::eval::LITERAL_BYTES => return binary(4),
+        Expr::Cast { .. } if variable(e).is_some() => return variable(e).and_then(|(t, c)| made(c, 2, matches!(t, Expr::Lit(Lit::Str(t)) if t.is_ascii()))),
         Expr::Cast { ty, .. } => {
             let cs = ty.strip_prefix("using ").or_else(|| ty.split_once("character set ").map(|x| x.1)).or_else(|| ty.split_once("charset ").map(|x| x.1));
             let word = ty.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
@@ -683,6 +790,45 @@ mod tests {
     }
 
     // (Answers of MySQL 8.0.45.)
+    #[test]
+    fn titles_name_the_variables() {
+        let v = super::titled;
+        assert_eq!(super::as_written(format!("UPPER({}) + {}", v("@x", "'a*/b'"), v("@n", "(5)"))), "UPPER(@x) + @n");
+        let sql = format!("SELECT {} = 1, 2", v("@x", "'a'"));
+        let from = super::title_from(&sql, sql.find("'a'").unwrap());
+        assert_eq!((&sql[..from], super::as_written(sql[from..sql.find(", 2").unwrap()].into())), ("SELECT ", "@x = 1".to_string()));
+        assert_eq!(super::as_written("1 + /*nadb @n*/(5)".into()), "1 + @n");
+        assert_eq!(super::title_from("SELECT /* a */ b", 15), 15);
+        assert_eq!(super::as_written("a /*nadb b".into()), "a /*nadb b");
+        assert_eq!(v("@a*/b", "1"), "1");
+    }
+
+    /// (Measured on MySQL 8.0.45: a variable is as strong as a column.)
+    #[test]
+    fn variables_have_a_collation() {
+        let d = Db::new();
+        d.ok("CREATE TABLE v (id INT PRIMARY KEY, u VARCHAR(9) COLLATE utf8mb4_unicode_ci, c VARCHAR(9), d DATE, KEY (c))");
+        d.ok("INSERT INTO v VALUES (1,'a','a','2026-01-02'),(2,'A','A','2026-01-03')");
+        let var = |t: &str, c: &str| format!("CAST('{}' AS {}{})", t, super::VARIABLE, c);
+        let (x, y, u) = (var("a", "utf8mb4_0900_ai_ci"), var("a", "utf8mb4_bin"), var("a", "utf8mb4_unicode_ci"));
+        for (e, want) in [
+            (format!("'A' = {}", x), "1"), (format!("'A' = {}", y), "0"), (format!("{} = {}", x, y), "1"), (format!("COLLATION(CONCAT({}, 'b'))", y), "utf8mb4_bin"), (format!("COERCIBILITY({})", y), "2"),
+            (format!("(SELECT COUNT(*) FROM v WHERE u = {})", u), "2"), (format!("(SELECT COUNT(*) FROM v WHERE u = {})", y), "1"), (format!("(SELECT COUNT(*) FROM v WHERE c = {})", x), "2"),
+            (format!("(SELECT COUNT(*) FROM v WHERE d >= {})", var("2026-01-03", "latin1_swedish_ci")), "1"),
+        ] {
+            assert_eq!(d.q(&format!("SELECT {} q", e)), want, "{}", e);
+        }
+        // One of two texts whose collations do not go together: as utf8mb4_bin.
+        for one in ["IF(id = 1, c, u)", "CASE id WHEN 1 THEN c ELSE u END", "COALESCE(IF(id = 1, c, NULL), u)"] {
+            assert_eq!(d.q(&format!("SELECT COUNT(DISTINCT {}) FROM v", one)), "2", "{}", one);
+            assert_eq!(d.q(&format!("SELECT {} x, COUNT(*) FROM v GROUP BY x ORDER BY x", one)), "A|1, a|1", "{}", one);
+        }
+        assert_eq!(d.q(&format!("SELECT COUNT(DISTINCT IF(id = 1, {}, {})) FROM v", x.replace("'a'", "'A'"), u)), "2");
+        assert!(d.q("SELECT MAX(IF(id = 1, c, u)) FROM v").contains("Illegal mix"));
+        let e = d.q(&format!("SELECT id FROM v WHERE u = {}", x));
+        assert!(e.contains("Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='"), "{}", e);
+    }
+
     #[test]
     fn collations_that_meet() {
         let d = Db::new();

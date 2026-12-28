@@ -227,7 +227,7 @@ fn select(sql: &str, toks: &[Token], at: &[(usize, i32)]) -> Option<Plan> {
 /// what a later item reads. MySQL reads it by the type it had before; None
 /// where that would turn it into another value.
 pub fn seen(was: Option<&String>, now: &str) -> Option<String> {
-    let class = |t: &str| match t.trim_matches(['(', ')']) {
+    let class = |t: &str| match parts(t).0.trim_matches(['(', ')']) {
         "NULL" => 'n',
         _ if t.starts_with('\'') => 't',
         n if n.starts_with("0x") => 'b',
@@ -240,6 +240,28 @@ pub fn seen(was: Option<&String>, now: &str) -> Option<String> {
         (a, b) if a == b => Some(now.to_string()),
         ('t', 'i' | 'd' | 'f') => Some(format!("CONCAT({})", now)),
         _ => None,
+    }
+}
+
+/// A text's literal with the collation that a variable keeps with it.
+pub fn tagged(lit: String, collation: &str) -> String {
+    if lit.starts_with('\'') || lit == "NULL" { format!("{}\u{1}{}", lit, collation) } else { lit }
+}
+
+/// `now` as the value of a variable that was `was`: NULL leaves it the
+/// collation it had.
+pub fn after(was: Option<&String>, now: String) -> String {
+    match was.and_then(|w| parts(w).1) {
+        Some(c) if now == "NULL" => tagged(now, c),
+        _ => now,
+    }
+}
+
+/// The literal, and the collation if one is kept.
+pub fn parts(v: &str) -> (&str, Option<&str>) {
+    match v.rsplit_once('\u{1}') {
+        Some((lit, c)) if !v.ends_with('\'') && (v.starts_with('\'') || lit == "NULL") => (lit, Some(c)),
+        _ => (v, None),
     }
 }
 
@@ -256,6 +278,18 @@ pub fn quoted(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collations_of_variables() {
+        assert_eq!(parts(&tagged("'a\u{1}b'".into(), "utf8mb4_bin")), ("'a\u{1}b'", Some("utf8mb4_bin")));
+        for v in ["'a\u{1}b'", "(5)", "NULL"] {
+            assert_eq!(parts(v), (v, None));
+        }
+        let was = tagged("'a'".into(), "utf8mb4_bin");
+        assert_eq!(parts(&after(Some(&was), "NULL".into())), ("NULL", Some("utf8mb4_bin")));
+        assert_eq!(after(Some(&"(5)".to_string()), "NULL".into()), "NULL");
+        assert_eq!(tagged("(5)".into(), "binary"), "(5)");
+    }
 
     #[test]
     fn plans() {

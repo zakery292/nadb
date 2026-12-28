@@ -3259,11 +3259,13 @@ pub fn result_json(rs: &nadb_sql::query::ResultSet, at: u64, ms: u128, more: &na
         .enumerate()
         .map(|(i, c)| {
             format!(
-                "{{\"name\":\"{}\",\"table\":\"{}\",{}\"type\":{}}}",
+                "{{\"name\":\"{}\",\"table\":\"{}\",{}{}\"type\":{}}}",
                 esc(&c.name),
                 esc(nadb_sql::fullname::shown(&c.table)),
                 // MySQL's flags (P250): both protocols' column definitions.
                 rs.flags.get(i).map_or(String::new(), |f| format!("\"flags\":{},", f)),
+                // (Of a table's texts, for a variable that is given one.)
+                c.collation().filter(|x| c.table.is_empty() || x != "utf8mb4_0900_ai_ci").map_or(String::new(), |c| format!("\"collation\":\"{}\",", c)),
                 match (&c.kind, c.sort) {
                     // (PI() is shown with 6 digits.)
                     (Some(Kind::Float { single: false, .. }), nadb_sql::commontype::Sort::Digits(d)) => format!("\"double({})\"", d),

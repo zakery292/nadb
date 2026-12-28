@@ -185,6 +185,7 @@ fn column_mode(e: &Expr, f: &dyn Fn(Option<&str>, &str) -> Option<TextMode>) -> 
         },
         // BINARY x and CAST(x AS BINARY): byte by byte.
         Expr::Cast { ty, .. } if ty == LITERAL_BYTES => None,
+        Expr::Cast { ty, .. } if ty.starts_with(crate::query::about::VARIABLE) => Some(TextMode::from_collation(&ty[crate::query::about::VARIABLE.len()..])),
         Expr::Cast { ty, .. } if ty.split('(').next().is_some_and(|h| h.trim() == "binary") => Some(TextMode::Exact { pad: false }),
         Expr::Func(n, a) if n == OF_COLLATION => match a.get(1) {
             Some(Expr::Lit(Lit::Str(c))) => Some(TextMode::from_collation(c)),
@@ -1091,9 +1092,14 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 Some(o) => Some(ev(o, ctx)?),
                 None => None,
             };
+            // (All of them under one collation, as MySQL.)
+            let mode = match (&base, operand) {
+                (Some(Value::Text(_)), Some(o)) => mode_all(&std::iter::once(&**o).chain(arms.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case", ctx)?,
+                _ => None,
+            };
             for (w, t) in arms {
                 let hit = match &base {
-                    Some(b) => compare(b, &ev(w, ctx)?) == Some(Ordering::Equal),
+                    Some(b) => compare_in(b, &ev(w, ctx)?, mode) == Some(Ordering::Equal),
                     None => truth(&ev(w, ctx)?) == Some(true),
                 };
                 if hit {
@@ -1156,6 +1162,11 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 ev(e, ctx)?;
             }
             Value::Int(0)
+        }
+        Expr::Func(name, args) if name == "nullif" && args.len() == 2 => {
+            let (x, y) = (ev(&args[0], ctx)?, ev(&args[1], ctx)?);
+            let mode = if matches!((&x, &y), (Value::Text(_), Value::Text(_))) { mode_all(&[&args[0], &args[1]], name, ctx)? } else { None };
+            if compare_in(&x, &y, mode) == Some(Ordering::Equal) { Value::Null } else { x }
         }
         Expr::Func(name, args) if name == "strcmp" && args.len() == 2 => {
             let mode = mode_all(&[&args[0], &args[1]], name, ctx)?.unwrap_or_else(crate::rare::texts);
@@ -1354,7 +1365,7 @@ pub(crate) fn cast(v: Value, ty: &str) -> Result<Value, String> {
         let args: Vec<u64> = ty.split(['(', ',', ')']).skip(1).filter_map(|n| n.trim().parse().ok()).collect();
         crate::alter::decimal_args(&args, "")?;
     }
-    if ty == crate::query::about::BOUND {
+    if ty == crate::query::about::BOUND || ty.starts_with(crate::query::about::VARIABLE) {
         return Ok(v);
     }
     let Some(kind) = cast_kind(ty) else {
