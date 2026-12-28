@@ -346,6 +346,13 @@ Writes go to the real table: unique keys and foreign keys see all rows.
   statement reads through a view, a warning about a value that was no number
   or date shows `...` in its place, as the view may hide that row or column
   (accounts that manage accounts see it).
+- **What can be told all the same.** That a hidden row is there or was changed
+  shows in what the others may do: a value refused by a unique key, a wait for
+  a row that is locked, and at SERIALIZABLE a COMMIT refused (1213) because a
+  hidden row in a range that was read has changed meanwhile (P327). It says
+  that there was a change, not in which row or what. PostgreSQL is the same in
+  this. A row that becomes visible has to be a conflict, so what is read is
+  noted before the policy, not after.
 - **`IGNORE`** passes over a key that is taken, by a hidden row too (the warning
   shows the value sent). A row that a policy refuses is an error with it too.
 - **On the way between nodes** every statement carries whose it is, its roles
