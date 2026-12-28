@@ -63,8 +63,9 @@ module.exports = [
   { id: 'range-below-zero', part: 'windows', kind: 'accepted', sql: /ORDER BY u( DESC)? RANGE/, mysql: /^ERR 1690 BIGINT UNSIGNED/,
     reason: 'RANGE n PRECEDING on an unsigned column: MySQL fails where the bound would be below 0' },
   { id: 'min-of-its-own-order', part: 'windows', kind: 'wrong', sql: /M(IN|AX)\((ABS\(x\)|[^()]+)\) OVER \((?:[^()]|\([^()]*\))*ORDER BY \2(?= |,|\)|$)/,
-    when: (d, sql) => every(d, (c) => c.nadb !== null && (c.mysql === null || (c.mysql === '0' && /COALESCE\(M(IN|AX)/.test(sql)))),
-    reason: 'MIN or MAX ordered by its own argument: MySQL gives NULL when the first row is NULL, though aggregates skip NULL' },
+    // (With WHERE r IS NOT NULL around it such rows are missing in MySQL's.)
+    when: (d, sql) => /\) q WHERE r IS NOT NULL ORDER BY r, id LIMIT \d+$/.test(sql) || every(d, (c) => c.nadb !== null && (c.mysql === null || (c.mysql === '0' && /COALESCE\(M(IN|AX)/.test(sql)))),
+    reason: 'MIN or MAX ordered by its own argument: MySQL gives NULL where the row\'s own value is NULL, though aggregates skip NULL (MIN(x+0) is right)' },
   { id: 'distinct-not-exists', part: 'nesting', kind: 'wrong', sql: /^SELECT DISTINCT q0\.y, q0\.x FROM ns2 q0 WHERE (q0\.\S+ \S+ \S+ (AND|OR) )?NOT EXISTS/, when: (d) => !!d.lengths && d.lengths[0] > d.lengths[1],
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
