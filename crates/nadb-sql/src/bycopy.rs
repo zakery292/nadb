@@ -174,6 +174,9 @@ mod tests {
             assert_eq!((o.affected, o.note), (copied as u64 * 3, Some(super::records(copied as u64 * 3))), "{}", sql);
         }
         let d = Db::new();
+        d.ok("CREATE TABLE k (id INT PRIMARY KEY)");
+        d.ok("ALTER TABLE k DROP PRIMARY KEY");
+        assert!(d.err("INSERT INTO k VALUES (NULL)").contains("cannot be null"));
         d.ok("CREATE TABLE a (id INT PRIMARY KEY, n INT, g INT AS (id + 1) VIRTUAL, s INT AS (id + 1) STORED)");
         for sql in ["ALTER TABLE a MODIFY g INT", "ALTER TABLE a MODIFY n INT AS (id) VIRTUAL", "ALTER TABLE a MODIFY s INT AS (id + 1) VIRTUAL"] {
             assert!(d.err(sql).contains("Changing the STORED status"), "{}", sql);

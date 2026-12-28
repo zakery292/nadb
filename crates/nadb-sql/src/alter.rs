@@ -278,7 +278,11 @@ impl Work {
             match e {
                 Elem::Column(n) => {
                     let auto_increment = ct.columns.iter().any(|c| c.name == *n && c.auto_increment);
-                    let (src, primary, unique) = strip_inline(src)?;
+                    let (mut src, primary, unique) = strip_inline(src)?;
+                    // (Without its key it stays NOT NULL.)
+                    if !old.hidden_key() && old.pk.iter().any(|p| old.columns[p.col].name == *n) && ct.columns.iter().any(|c| c.name == *n && c.null.is_none()) {
+                        src.push_str(" NOT NULL");
+                    }
                     if primary && w.primary.is_none() {
                         w.primary = Some(single(IndexKind::Primary, n));
                     }

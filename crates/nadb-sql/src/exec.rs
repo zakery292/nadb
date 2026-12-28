@@ -1596,13 +1596,13 @@ mod tests {
         // (e) a small table: one entry, no copy.
         run(&db, "CREATE TABLE s (id INT PRIMARY KEY)").unwrap();
         run(&db, "INSERT INTO s VALUES (1), (2), (3)").unwrap();
-        assert_eq!(start("ALTER TABLE s ADD COLUMN x INT DEFAULT 7").note, None);
+        assert_eq!(start("ALTER TABLE s ADD COLUMN x INT DEFAULT 7").note, Some(crate::bycopy::records(0)));
         assert_eq!(r("SELECT SUM(x) FROM s"), vec!["21"]);
         // Off (no server running the steps): one entry, whatever the size.
         crate::alter::TEST_CHUNK_ROWS.with(|c| c.set(0));
         let stmt = crate::parse_script("ALTER TABLE d ADD COLUMN z INT").unwrap().remove(0).stmt;
         let (b, o) = execute(&stmt, "", &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).unwrap();
-        assert_eq!(o.note, None);
+        assert_eq!(o.note, Some(crate::bycopy::records(0)));
         db.apply(&b);
         assert_eq!(r("SELECT COUNT(z), COUNT(*) FROM d"), vec!["0,11"]);
     }

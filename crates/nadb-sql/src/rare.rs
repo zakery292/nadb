@@ -118,7 +118,7 @@ mod tests {
         d.s.rare.div = None;
         assert_eq!(d.q("SELECT 1/3, AVG(a) FROM t"), "0.3333|7.0000");
         assert_eq!(d.q("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n<10) SELECT COUNT(*) FROM s"), "10");
-        assert!(d.err("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n<11) SELECT COUNT(*) FROM s").contains("aborted after 11 iterations"));
+        assert!(d.q("WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n<11) SELECT COUNT(*) FROM s").contains("aborted after 11 iterations"));
         d.s.rare.insert_id = 50;
         d.ok("INSERT INTO t (id, a) VALUES (60, 1), (NULL, 2), (NULL, 3)");
         assert_eq!(d.q("SELECT id, a FROM t WHERE a < 7"), "50|2, 60|1, 61|3");

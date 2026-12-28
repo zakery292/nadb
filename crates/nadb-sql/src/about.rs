@@ -405,6 +405,6 @@ mod tests {
             assert_eq!(d.q(&format!("SELECT CONCAT(CHARSET({0}), ' ', COLLATION({0}), ' ', COERCIBILITY({0})) FROM c", e)), want, "{}", e);
         }
         assert!(d.q("SELECT COLLATION(@x)").contains("not supported yet"));
-        assert!(d.q("SELECT COLLATION(_latin1'a')").contains("not supported yet"));
+        assert!(crate::parse_script("SELECT COLLATION(_latin1'a')").is_err_and(|e| e.msg.contains("not supported yet")));
     }
 }
