@@ -201,3 +201,26 @@ fn source_and_html() {
     assert_ne!(nadb(&["t.sql", "--page", "1"]).0, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A file that is half here is not checked (P267: the rest came after the
+/// report, which said that all is well).
+#[test]
+fn a_half_file_is_not_checked() {
+    let mut p = Page::open("half");
+    p.enter();
+    let mut c = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    let (first, rest) = ("SELECT 1;\n", "SELECT nope FROM nowhere;\n");
+    write!(c, "PUT /file?path=half.sql HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nOrigin: http://127.0.0.1:{0}\r\nX-Nadb-Check: {1}\r\nContent-Length: {2}\r\n\r\n{3}", p.port, p.key, first.len() + rest.len(), first).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let ask = br#"{"sql":["half.sql"]}"#;
+    assert_eq!(p.ask("POST /start", ask).0, 409);
+    assert_eq!(p.ask("POST /new", b"").0, 409);
+    c.write_all(rest.as_bytes()).unwrap();
+    let mut a = String::new();
+    c.read_to_string(&mut a).unwrap();
+    assert!(a.contains("200 OK"), "{}", a);
+    assert_eq!(p.ask("POST /start", ask).0, 200);
+    p.until("done");
+    let r = p.ask("GET /report.json", b"").1;
+    assert!(r.contains("nowhere"), "{}", r);
+}

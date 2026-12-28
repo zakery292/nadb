@@ -202,8 +202,9 @@ pub fn serve(opts: ServeOpts) -> ! {
     {
         let ev_tx = ev_tx.clone();
         let l = TcpListener::bind(("0.0.0.0", me.client_port)).unwrap_or_else(|e| die(&format!("bind client port {}: {}", me.client_port, e)));
-        let (shared, me_id, keep) = (shared_catalog.clone(), me.id, keep.clone());
-        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, ev_tx, shared, me_id, keep)).unwrap();
+        let home = Home { ev: ev_tx, shared: shared_catalog.clone(), me: me.id, keep: keep.clone(), locks: Default::default() };
+        let _ = crate::direct::HOME.set((me.client_addr(), home.clone()));
+        thread::Builder::new().name("client-listen".into()).stack_size(SMALL_STACK).spawn(move || client_listener(l, home)).unwrap();
     }
     if let Some(addr) = &opts.http {
         let ev_tx = ev_tx.clone();
@@ -874,6 +875,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 });
                 let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, opts) = sql_queue.remove(i).unwrap();
+                begin_with(&mut txs, &opts, &shared_catalog);
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
                 let tx_batch = match tx {
@@ -1050,6 +1052,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let rd = OverlayReader { base: &base, overlay: &overlay };
             if sql_running.is_none() {
                 if let Some((db, text, stmt, prep, reply, opts)) = at.and_then(|i| sql_queue.remove(i)) {
+                    begin_with(&mut txs, &opts, &shared_catalog);
                     let mine = match own_catalog(&mut temps, &shared_catalog, &rd, &opts, &db) {
                         Ok(c) => c,
                         Err(e) => {
@@ -1078,7 +1081,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     match (&stmt, tx) {
                         (Stmt::Begin, Some(id)) => {
                             let began_with = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
-                            txs.insert(id, Tx { batch: Default::default(), log: TxLog::default(), catalog_gen: current, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn: opts.conn, locks: Default::default(), unread: 0, level: opts.who.as_ref().map(|w| w.isolation).unwrap_or_default(), later: Default::default(), snap: None, views: HashSet::new(), wrote: false });
+                            txs.insert(id, Tx::new(current, began_with, opts.conn, opts.who.as_ref().map(|w| w.isolation).unwrap_or_default()));
                             relook = true;
                             let _ = reply.send("{\"ok\":true,\"affected\":0,\"last_insert_id\":0,\"index\":null}".into());
                         }
@@ -2300,24 +2303,6 @@ const MAX_CLIENTS: usize = 4000;
 
 const NO_ROOM: &[u8] = b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"the server cannot start another thread now; try again\"}\n";
 
-/// Gives a connection's named locks back when it ends.
-struct EndLocks<'a>(&'a crate::locks::Locks, u64);
-impl Drop for EndLocks<'_> {
-    fn drop(&mut self) {
-        self.0.end(self.1);
-    }
-}
-
-/// Rolls back what a connection left open.
-struct EndTx<'a>(&'a mpsc::SyncSender<Ev>, u64, bool);
-impl Drop for EndTx<'_> {
-    fn drop(&mut self) {
-        if self.2 {
-            let _ = self.0.send(Ev::Closed { conn: self.1 });
-        }
-    }
-}
-
 /// `LOCK <get|release|all|free|used> <name in hex, or -> <ms to wait> <id>`,
 /// from a MySQL port (mysql.rs), answered on the connection's own thread.
 fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut u64, keep: &Keepalive) -> String {
@@ -2379,17 +2364,196 @@ impl Drop for ClientSlot {
     }
 }
 
-fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me: NodeId, keep: Arc<Keepalive>) {
-    let locks = Arc::new(crate::locks::Locks::default());
+/// What a connection to this node's statements needs of it.
+#[derive(Clone)]
+pub(crate) struct Home {
+    ev: SyncSender<Ev>,
+    shared: SharedCatalog,
+    me: NodeId,
+    keep: Arc<Keepalive>,
+    locks: Arc<crate::locks::Locks>,
+}
+
+impl Home {
+    /// The term this node leads in, 0 when it does not.
+    fn term(&self) -> u64 {
+        self.keep.leader_term.load(Ordering::Relaxed)
+    }
+}
+
+/// One connection that asks for statements: over the client port, or of this
+/// node's own MySQL port (direct.rs). What it left open ends with it.
+pub(crate) struct Asker {
+    home: Home,
+    conn: u64,
+    /// The term its named locks were given in (0: it holds none).
+    since: u64,
+    had_tx: bool,
+    /// Its statements that may still run.
+    stops: Stops,
+    known: Option<Known>,
+    /// From a MySQL port: 1 another node's, 2 this one's.
+    route: Arc<std::sync::atomic::AtomicU8>,
+}
+
+pub(crate) enum Asked {
+    /// Give this to the loop (None: it is answered), and wait so long.
+    This(Option<Ev>, Duration),
+    /// Not a request of these.
+    Else,
+    /// Its named locks ended with the term they were given in.
+    Ended,
+    /// Not to be made sense of: close.
+    Broken,
+}
+
+pub(crate) const NO_ANSWER: &str = "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}";
+pub(crate) const NOT_LEADER: &str = "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}";
+
+impl Asker {
+    pub(crate) fn new(home: Home) -> Asker {
+        static CONNS: AtomicU64 = AtomicU64::new(1);
+        Asker { home, conn: CONNS.fetch_add(1, Ordering::Relaxed), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default() }
+    }
+
+    /// Its named locks are gone, also if this node leads again.
+    pub(crate) fn lost(&self) -> bool {
+        self.since != 0 && self.since != self.home.term()
+    }
+
+    pub(crate) fn give(&self, ev: Ev) -> bool {
+        self.home.ev.send(ev).is_ok()
+    }
+
+    pub(crate) fn runs(&self, stop: &nadb_store::cpu::Stop) {
+        let mut stops = self.stops.lock().unwrap_or_else(|p| p.into_inner());
+        stops.retain(|s| s.strong_count() > 0);
+        stops.push(Arc::downgrade(stop));
+    }
+
+    /// Nobody waits for its statements any more.
+    pub(crate) fn stop(&self) {
+        stop_all(&self.stops);
+        let _ = self.home.ev.send(Ev::Stopped);
+    }
+
+    /// `l`, a line of the client port; `body` gives so many bytes after it.
+    pub(crate) fn ask(&mut self, l: &str, body: &mut dyn FnMut(usize) -> Option<String>, reply: &crate::answer::Reply, stop: &nadb_store::cpu::Stop) -> Asked {
+        // "SQL <bytes> <database> [tx:<id>] ..." then exactly <bytes> of statement text.
+        let (ev, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
+            let _ = reply.send(lock_request(rest, &self.home.locks, self.conn, &mut self.since, &self.home.keep));
+            (None, Duration::from_secs(10))
+        } else if let Some(key) = l.strip_prefix("STOP ") {
+            // KILL, from the MySQL port the connection is on.
+            let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
+            if let Some(of) = of {
+                stop_all(&of);
+                let _ = self.home.ev.send(Ev::Stopped);
+            }
+            let _ = reply.send(if self.home.term() == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
+            (None, Duration::from_secs(10))
+        } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+            // Connections with temporary tables ended.
+            let tx = SqlOpts { conn: self.conn, ..SqlOpts::default() };
+            (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: reply.clone(), tx }), SQL_WAIT)
+        } else if let Some(rest) = l.strip_prefix("SQL ") {
+            let mut it = rest.split_whitespace();
+            let n: usize = match it.next().and_then(|n| n.parse().ok()) {
+                Some(n) if n <= 64 << 20 => n,
+                _ => return Asked::Broken,
+            };
+            let db = crate::name_of_wire(it.next().unwrap_or("main"));
+            let mut tx = SqlOpts { conn: self.conn, stop: stop.clone(), ..SqlOpts::default() };
+            for t in it {
+                if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
+                    tx.tx = Some(id);
+                    self.had_tx = true;
+                } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
+                    // From a node's own MySQL port, which counts what
+                    // it sends its client itself.
+                    self.route.store(if node == self.home.me { 2 } else { 1 }, Ordering::Relaxed);
+                } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
+                    self.known.get_or_insert_with(|| Known::new(k, &self.stops));
+                } else if let Some(v) = t.strip_prefix("views:") {
+                    tx.views = Some(v.to_string());
+                } else if let Some(l) = t.strip_prefix("begin:") {
+                    tx.begin = Isolation::read(l);
+                } else if t == "nofk" {
+                    tx.nofk = true;
+                } else {
+                    let who = tx.who.get_or_insert_default();
+                    match t.split_once(':') {
+                        Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
+                        Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
+                        Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
+                        Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
+                        Some(("tn", v)) => (who.time_zone, who.offset) = (String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned(), nadb_sql::tz::NAMED),
+                        Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
+                        Some(("temp", v)) => who.temp = v.parse().ok(),
+                        Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
+                        Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
+                        Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
+                        Some(("wc", v)) => {
+                            let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                            if let [all, errors, notes, kept] = n[..] {
+                                (who.warnings, who.no_notes, who.errors_kept) = ((all, errors), notes == 0, Some(kept));
+                            }
+                        }
+                        Some(("zone", v)) => who.time_zone = v.to_string(),
+                        Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
+                        Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
+                        Some((w @ ("user" | "host"), v)) => {
+                            let b = unhex(v).unwrap_or_default();
+                            *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
+                        }
+                        _ if t == "ro" => who.read_only = true,
+                        _ => who.manual_commit |= t == "manual",
+                    }
+                }
+            }
+            let Some(text) = body(n) else { return Asked::Broken };
+            // (Its locks ended with the term they were given in, also if
+            // this node leads again.)
+            if self.lost() {
+                return Asked::Ended;
+            }
+            let stmt = nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
+            let prep = match &stmt {
+                // (Not into a temporary table: the shared catalog has none.
+                // Nor at a time that SET timestamp says.)
+                Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &self.home.shared, &tx.session(&db)),
+                _ => None,
+            };
+            // (To copy a large table takes as long as it takes.)
+            let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
+            (Some(Ev::Sql { db, text, stmt, prep, reply: reply.clone(), tx }), wait)
+        } else {
+            return Asked::Else;
+        };
+        Asked::This(ev, wait)
+    }
+}
+
+impl Drop for Asker {
+    fn drop(&mut self) {
+        self.known = None;
+        // What it left open is rolled back, its named locks are given back.
+        if self.had_tx {
+            let _ = self.home.ev.send(Ev::Closed { conn: self.conn });
+        }
+        self.home.locks.end(self.conn);
+    }
+}
+
+fn client_listener(l: TcpListener, home: Home) {
     for mut stream in l.incoming().flatten() {
         if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
             CLIENTS.fetch_sub(1, Ordering::AcqRel);
             let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
             continue;
         }
-        let ev = ev.clone();
-        let shared = shared.clone();
-        let (keep, locks) = (keep.clone(), locks.clone());
+        let ev = home.ev.clone();
+        let mut asker = Asker::new(home.clone());
         crate::locks::keepalive(&stream);
         let slot = ClientSlot;
         let spare = stream.try_clone();
@@ -2399,7 +2563,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             let _ = stream.set_nodelay(true);
             let _ = stream.set_write_timeout(Some(crate::mysql::WRITE_TIMEOUT));
             let Ok(write_half) = stream.try_clone() else { return };
-            let route = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let route = asker.route.clone();
             let mut w = BufWriter::new(Routed(write_half, route.clone()));
             let mut r = BufReader::with_capacity(1 << 20, stream);
             let mut line = String::new();
@@ -2411,15 +2575,6 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
             // STATUS, GET, ...) waits until it is zero, so it sees every
             // statement sent before it on the connection.
             let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let conn = CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _locks = EndLocks(&locks, conn);
-            let mut had_tx = EndTx(&ev, conn, false);
-            // The term its named locks were given in (0: it holds none).
-            let mut since = 0;
-            // Its statements that may still run.
-            let stops = Stops::default();
-            let mut known: Option<Known> = None;
             'conn: loop {
                 line.clear();
                 match r.read_line(&mut line) {
@@ -2451,102 +2606,23 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                 }
                 let (tx_reply, rx) = crate::answer::channel();
                 let stop = nadb_store::cpu::Stop::default();
-                // "SQL <bytes> <database> [tx:<id>]" then exactly <bytes> of statement text.
-                let (ev_msg, wait) = if let Some(rest) = l.strip_prefix("LOCK ") {
-                    let _ = tx_reply.send(lock_request(rest, &locks, conn, &mut since, &keep));
-                    (None, Duration::from_secs(10))
-                } else if let Some(key) = l.strip_prefix("STOP ") {
-                    // KILL, from the MySQL port the connection is on.
-                    let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
-                    if let Some(of) = of {
-                        stop_all(&of);
-                        let _ = ev.send(Ev::Stopped);
-                    }
-                    let _ = tx_reply.send(if keep.leader_term.load(Ordering::Relaxed) == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
-                    (None, Duration::from_secs(10))
-                } else if let Some(rest) = l.strip_prefix("LOAD ") {
-                    // A piece of a backup being restored (backup.rs).
-                    let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
-                    let tx = SqlOpts { conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
-                } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
-                    // Connections with temporary tables ended.
-                    let tx = SqlOpts { conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: tx_reply, tx }), SQL_WAIT)
-                } else if let Some(rest) = l.strip_prefix("SQL ") {
-                    let mut it = rest.split_whitespace();
-                    let n: usize = match it.next().and_then(|n| n.parse().ok()) {
-                        Some(n) if n <= 64 << 20 => n,
-                        _ => return,
-                    };
-                    let db = crate::name_of_wire(it.next().unwrap_or("main"));
-                    let mut tx = SqlOpts { conn, stop: stop.clone(), ..SqlOpts::default() };
-                    for t in it {
-                        if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {
-                            tx.tx = Some(id);
-                            had_tx.2 = true;
-                        } else if let Some(node) = t.strip_prefix("via:").and_then(|t| t.parse::<NodeId>().ok()) {
-                            // From a node's own MySQL port, which counts what
-                            // it sends its client itself.
-                            route.store(if node == me { 2 } else { 1 }, Ordering::Relaxed);
-                        } else if let Some(k) = t.strip_prefix("k:").and_then(|t| u64::from_str_radix(t, 16).ok()) {
-                            known.get_or_insert_with(|| Known::new(k, &stops));
-                        } else if let Some(v) = t.strip_prefix("views:") {
-                            tx.views = Some(v.to_string());
-                        } else if t == "nofk" {
-                            tx.nofk = true;
-                        } else {
-                            let who = tx.who.get_or_insert_default();
-                            match t.split_once(':') {
-                                Some(("id", v)) => who.last_insert_id = v.parse().unwrap_or(0),
-                                Some(("rc", v)) => who.row_count = v.parse().unwrap_or(0),
-                                Some(("fr", v)) => who.found_rows = v.parse().unwrap_or(0),
-                                Some(("tz", v)) => who.offset = v.parse().unwrap_or(0),
-                                Some(("tn", v)) => (who.time_zone, who.offset) = (String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned(), nadb_sql::tz::NAMED),
-                                Some(("mode", v)) => who.modes = v.parse().unwrap_or(0),
-                                Some(("temp", v)) => who.temp = v.parse().ok(),
-                                Some(("iso", v)) => who.isolation = Isolation::read(v).unwrap_or_default(),
-                                Some(("ts", v)) => who.stamp = v.parse().unwrap_or(0),
-                                Some(("gc", v)) => who.concat_max = v.parse().unwrap_or(0),
-                                Some(("wc", v)) => {
-                                    let n: Vec<u64> = v.split(',').filter_map(|n| n.parse().ok()).collect();
-                                    if let [all, errors, notes, kept] = n[..] {
-                                        (who.warnings, who.no_notes, who.errors_kept) = ((all, errors), notes == 0, Some(kept));
-                                    }
-                                }
-                                Some(("zone", v)) => who.time_zone = v.to_string(),
-                                Some(("sm", v)) => who.sql_mode = Some(String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned()),
-                                Some(("cid", v)) => who.connection_id = v.parse().unwrap_or(0),
-                                Some((w @ ("user" | "host"), v)) => {
-                                    let b = unhex(v).unwrap_or_default();
-                                    *(if w == "user" { &mut who.user } else { &mut who.host }) = String::from_utf8_lossy(&b).into_owned();
-                                }
-                                _ if t == "ro" => who.read_only = true,
-                                _ => who.manual_commit |= t == "manual",
-                            }
-                        }
-                    }
-                    let mut body = vec![0u8; n];
-                    if std::io::Read::read_exact(&mut r, &mut body).is_err() {
-                        return;
-                    }
-                    // (Its locks ended with the term they were given in, also if
-                    // this node leads again.)
-                    if since != 0 && since != keep.leader_term.load(Ordering::Relaxed) {
-                        let _ = r.get_ref().write_all(b"{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}\n");
+                let mut body = |n: usize| {
+                    let mut b = vec![0u8; n];
+                    std::io::Read::read_exact(&mut r, &mut b).ok()?;
+                    Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+                };
+                let (ev_msg, wait) = match asker.ask(&l, &mut body, &tx_reply, &stop) {
+                    Asked::This(m, wait) => (m, wait),
+                    Asked::Broken => return,
+                    Asked::Ended => {
+                        let _ = r.get_ref().write_all(NOT_LEADER.as_bytes()).and_then(|_| r.get_ref().write_all(b"\n"));
                         break;
                     }
-                    let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                    let stmt = nadb_sql::Parser::new(&text).and_then(|p| p.in_db(&db).next_stmt()).map(|o| o.map(|p| p.stmt)).map_err(|e| e.to_string());
-                    let prep = match &stmt {
-                        // (Not into a temporary table: the shared catalog has none.
-                        // Nor at a time that SET timestamp says.)
-                        Ok(Some(Stmt::Insert(ins))) if ins.rows.len() >= 256 && tx.temp().is_none() && tx.who.as_ref().is_none_or(|w| w.stamp == 0) => prepare_on_threads(ins, &shared, &tx.session(&db)),
-                        _ => None,
-                    };
-                    // (To copy a large table takes as long as it takes.)
-                    let wait = if matches!(stmt, Ok(Some(Stmt::AlterTable(_)))) { Duration::from_secs(86_400) } else { SQL_WAIT };
-                    (Some(Ev::Sql { db, text, stmt, prep, reply: tx_reply, tx }), wait)
+                    Asked::Else => if let Some(rest) = l.strip_prefix("LOAD ") {
+                    // A piece of a backup being restored (backup.rs).
+                    let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
+                    let tx = SqlOpts { conn: asker.conn, ..SqlOpts::default() };
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -2561,6 +2637,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     // answers within a loop turn or two.
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
                     (Some(Ev::Client { line: l, reply: tx_reply }), Duration::from_secs(if slow { 1800 } else { 10 }))
+                }
                 };
                 // (Started before the first request is handed over: if it cannot
                 // start, nothing has been done that the client is not told of.)
@@ -2578,7 +2655,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                                 .recv_timeout(wait)
                                 .unwrap_or_else(|_| {
                                     stop.store(true, Ordering::Relaxed);
-                                    "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}".into()
+                                    NO_ANSWER.into()
                                 });
                             // A client that stopped reading (write timeout) or went
                             // away: close the connection, which also ends the reader.
@@ -2603,20 +2680,15 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                     break;
                 }
                 owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                {
-                    let mut stops = stops.lock().unwrap_or_else(|p| p.into_inner());
-                    stops.retain(|s| s.strong_count() > 0);
-                    stops.push(Arc::downgrade(&stop));
-                }
+                asker.runs(&stop);
                 if writer.as_ref().unwrap().0.send((rx, wait, stop.clone())).is_err() {
                     break;
                 }
             }
             // (Of a MySQL port: its client is gone. Others may have sent all
             // they had to, and read on.)
-            if route.load(Ordering::Relaxed) != 0 {
-                stop_all(&stops);
-                let _ = ev.send(Ev::Stopped);
+            if asker.route.load(Ordering::Relaxed) != 0 {
+                asker.stop();
             }
             // Finish writing the answers still owed, then close.
             if let Some((wtx, h)) = writer {
@@ -3173,6 +3245,8 @@ const TX_LOST: &str = "{\"ok\":false,\"error\":\"transaction_lost\",\"detail\":\
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SqlOpts {
     tx: Option<u64>,
+    /// `tx` begins here, if it has not yet.
+    begin: Option<Isolation>,
     nofk: bool,
     /// Sent with a statement that asks for them.
     who: Option<Box<Session>>,
@@ -3295,6 +3369,23 @@ struct Tx {
     level: Isolation,
     /// REPEATABLE READ: its writes since `snap`, seen from there.
     later: std::sync::Arc<std::sync::Mutex<Later>>,
+}
+
+/// A statement that its transaction begins with. (When it is taken up: a table
+/// made just before must be in the catalog the transaction starts from.)
+fn begin_with(txs: &mut HashMap<u64, Tx>, opts: &SqlOpts, shared: &SharedCatalog) {
+    if let (Some(id), Some(level)) = (opts.tx, opts.begin) {
+        txs.entry(id).or_insert_with(|| {
+            let (gen, cat) = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            Tx::new(gen, cat, opts.conn, level)
+        });
+    }
+}
+
+impl Tx {
+    fn new(catalog_gen: u64, began_with: Option<std::sync::Arc<Catalog>>, conn: u64, level: Isolation) -> Tx {
+        Tx { batch: Default::default(), log: TxLog::default(), catalog_gen, began_with, used: Instant::now(), savepoints: Vec::new(), undo: Vec::new(), undo_seen: HashSet::new(), bytes: 0, conn, locks: Default::default(), unread: 0, level, later: Default::default(), snap: None, views: HashSet::new(), wrote: false }
+    }
 }
 
 /// A transaction's own writes were made to the rows of the present; its

@@ -3275,23 +3275,13 @@ impl Conn {
         let id = new_tx_id(self.id);
         self.tx_read_only = self.set.next_read_only();
         self.set.next = None;
-        self.sql.tx = Some(id);
-        let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
-        // (The next transaction's level is said at its BEGIN only.)
-        let usual = self.set.isolation;
-        let level = self.set.next_isolation.take().unwrap_or(usual);
-        self.set.isolation = level;
-        self.sql.opts = self.set.frame();
-        let ans = self.sql.run(&db, "BEGIN");
-        self.set.isolation = usual;
-        self.sql.opts = self.set.frame();
-        if !ans.contains("\"ok\":true") {
-            self.sql.tx = None;
-            return self.answer(&ans, false, more, false);
-        }
+        // (The next transaction's level is said with its first statements only.)
+        let level = self.set.next_isolation.take().unwrap_or(self.set.isolation);
+        (self.sql.tx, self.sql.begin, self.sql.begun) = (Some(id), Some(level.name()), false);
         self.in_tx = true;
         if snapshot && level == nadb_sql::session::Isolation::RepeatableRead {
             // (The first read sets the moment that all of them see.)
+            let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
             let ans = self.sql.run(&db, "SELECT 1");
             if !ans.contains("\"ok\":true") {
                 let _ = self.sql.run(&db, "ROLLBACK");
@@ -3307,6 +3297,11 @@ impl Conn {
 
     /// COMMIT or ROLLBACK the open transaction; on an error, answer it.
     fn end_tx(&mut self, what: &str, more: bool) -> bool {
+        if self.sql.begin.is_some() && !self.sql.begun {
+            // Nothing was asked in it.
+            (self.sql.tx, self.sql.begin, self.in_tx) = (None, None, false);
+            return true;
+        }
         let db = if self.db.is_empty() { "main".to_string() } else { self.db.clone() };
         let ans = self.sql.run(&db, what);
         self.sql.tx = None;
