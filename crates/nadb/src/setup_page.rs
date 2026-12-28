@@ -11,7 +11,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -156,8 +155,10 @@ fn clean(j: J) -> J {
 }
 
 pub fn serve(port: u16, plan: Option<String>, user: Option<String>) -> Result<(), String> {
-    if let Some(f) = &plan {
-        read_plan(f)?;
+    match &plan {
+        Some(f) => drop(read_plan(f)?),
+        // (A link in its place is told now, not after all the answers.)
+        None => drop(setup::saved(setup::SAVED)?),
     }
     let l = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("port {}: {}", port, e))?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
@@ -203,6 +204,15 @@ fn read_plan(file: &str) -> Result<Wanted, String> {
     Wanted::read(text).map_err(|e| format!("{}: {}", file, e))
 }
 
+/// The plan there is, if one is.
+fn plan_of(s: &Shared) -> Result<Option<Wanted>, String> {
+    if let Some(f) = &s.given {
+        return read_plan(f).map(Some);
+    }
+    let Some((text, _)) = setup::saved(s.file())? else { return Ok(None) };
+    Wanted::read(text).map(Some).map_err(|e| format!("{}: {}", s.file(), e))
+}
+
 /// The machines as the page shows them.
 fn nodes_of(w: &Wanted) -> J {
     let one = |n: &setup::Node| {
@@ -214,16 +224,17 @@ fn nodes_of(w: &Wanted) -> J {
 
 /// The plan that is there already, if one is.
 fn form(s: &Shared) -> J {
-    let there = Path::new(s.file()).exists();
-    let (w, wrong) = match there.then(|| read_plan(s.file())) {
-        Some(Ok(w)) => (Some(w), None),
-        Some(Err(e)) => (None, Some(e)),
-        None => (None, None),
+    let (w, wrong) = match plan_of(s) {
+        Ok(w) => (w, None),
+        Err(e) => (None, Some(e)),
     };
+    // The person's own file goes as it is, as in the terminal.
+    let own = s.given.is_none() && matches!(setup::saved(s.file()), Err(_) | Ok(Some((_, false))));
     let get = |n: &str| w.as_ref().and_then(|w| w.get(n)).map(String::from);
     obj([
         ("file", s.file().into()),
         ("given", s.given.is_some().into()),
+        ("own", own.into()),
         ("wrong", wrong.into()),
         ("nodes", w.as_ref().map(nodes_of).into()),
         ("mysql", get("mysql").into()),
@@ -261,24 +272,20 @@ fn save(file: &str, j: &J) -> Result<(), String> {
         return Err(format!("the folder for the data: written in full, as {}", setup::DATA));
     }
     let mut text = setup::written(&nodes, &at("mysql", "the port for MySQL clients")?, &at("http", "the port of the web console")?, dir);
-    let old = std::fs::read_to_string(file).unwrap_or_default();
-    for l in old.lines() {
+    let had = setup::saved(file)?.map(|h| h.0);
+    for l in had.iter().flat_map(|h| h.lines()).filter(|l| !l.starts_with(setup::MADE)) {
         let name = crate::conf::plain(l).split('=').next().unwrap_or("").trim();
-        let asked = name.starts_with("node.") || name.starts_with("ssh.") || matches!(name, "" | "cluster" | "mysql" | "http" | "dir");
+        let asked = name.starts_with("node.") || name.starts_with("ssh.") || matches!(name, "cluster" | "mysql" | "http" | "dir") || l.trim().is_empty();
         if !asked {
             text += &format!("{}\n", l);
         }
     }
-    Wanted::read(text.clone())?;
-    if text != old {
-        std::fs::write(file, text).map_err(|e| format!("{}: {}", file, e))?;
-    }
-    Ok(())
+    setup::keep(file, had.as_deref(), &text)
 }
 
 /// Start `work` on the plan, unless something is at work.
 fn start(s: &Arc<Shared>, phase: Phase, work: fn(&Shared, &Wanted) -> (Phase, Option<String>)) -> Result<(), String> {
-    let w = read_plan(s.file())?;
+    let w = plan_of(s)?.ok_or("name a machine first")?;
     let mut st = s.state();
     if st.busy {
         return Err("something is at work already".into());
@@ -630,13 +637,24 @@ mod tests {
         let save_as = |j: &str| save(&file, &J::parse(j).unwrap());
         let ok = r#"{"nodes":[{"to":"root@db1","address":"10.0.0.1","kind":"data"},{"to":"local","address":"10.0.0.2","kind":"witness","ports":"7101:7201"}],"mysql":"3306","http":"10.0.0.1:7300","dir":"/var/lib/nadb"}"#;
         std::fs::write(&file, "# mine\ntls = require\nnode.7 = data 10.0.0.9:1:2\nmysql = 0.0.0.0:1\n").unwrap();
+        // The person's own is not replaced; what setup made is, and what was added stays.
+        assert!(save_as(ok).unwrap_err().contains("not written by nadb setup"));
+        let mine = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{} x\n{}", setup::MADE, mine)).unwrap();
         save_as(ok).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.ends_with("node.0 = data 10.0.0.1:7100:7200\nssh.0 = root@db1\nnode.1 = witness 10.0.0.2:7101:7201\nssh.1 = local\nmysql = 0.0.0.0:3306\nhttp = 10.0.0.1:7300\ntls = require\n"), "{}", text);
+        assert!(text.ends_with("node.0 = data 10.0.0.1:7100:7200\nssh.0 = root@db1\nnode.1 = witness 10.0.0.2:7101:7201\nssh.1 = local\nmysql = 0.0.0.0:3306\nhttp = 10.0.0.1:7300\n# mine\ntls = require\n"), "{}", text);
+        save_as(ok).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         for (from, to, says) in [("root@db1", "-oX=y", "machine 1"), ("10.0.0.1\"", "10.0.0.1\\nid = 3\"", "machine 1"), ("3306", "80", "MySQL"), ("/var/lib/nadb", "/a\\nui = /", "folder"), ("7101:7201", "7101:x", "machine 2"), ("\"local\"", "\"root@db1\"", "same machine")] {
             let e = save_as(&ok.replacen(from, to, 1)).unwrap_err();
             assert!(e.contains(says), "{}: {}", to, e);
         }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // Nor does it go through a link, before anybody said yes (P447).
+        let link = dir.join("link.conf");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(save(link.to_str().unwrap(), &J::parse(ok).unwrap()).unwrap_err().contains("is a link"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }

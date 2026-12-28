@@ -341,7 +341,7 @@ fn hidden(path: &str) -> bool {
 
 /// A folder for data. (It is written into the unit, and `uninstall --data`
 /// deletes it: no surprises.)
-fn good_dir(dir: &str) -> Result<(), String> {
+pub fn good_dir(dir: &str) -> Result<(), String> {
     let plain = dir.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
     let parts: Vec<&str> = dir.split('/').skip(1).collect();
     if !dir.starts_with('/') || !plain || parts.len() < 2 || parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
@@ -396,6 +396,41 @@ enum KeyFrom<'a> {
     Later,
 }
 
+/// What the node itself would refuse is refused before anything changes.
+/// `here`: this is the node's machine; its memory and its names count.
+pub fn good_settings(settings: &[(String, String)], file: &str, here: bool) -> Result<(), String> {
+    let get = |n: &str| settings.iter().find(|s| s.0 == n).map(|s| s.1.as_str());
+    let address = |a: &str| if here { std::net::ToSocketAddrs::to_socket_addrs(a).is_ok() } else { a.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()) };
+    good_dir(get("dir").unwrap_or(DATA))?;
+    for n in ["tls-cert", "tls-key", "ui"] {
+        if let Some(p) = get(n).filter(|p| !p.starts_with('/') || hidden(p)) {
+            return Err(format!("{} = {}: the service cannot see that; put it into {} (readable for the group nadb) and write its path in full", n, p, ETC));
+        }
+    }
+
+    let own = |n: &str| get(n).map(String::from);
+    let values = || -> Result<(), String> {
+        crate::durability(own("durability"))?;
+        crate::election_ms(own("election-ms"))?;
+        crate::min_free(own("min-free-mb"))?;
+        // (Of the memory that the unit gives it.)
+        get("cache-mb").map(|c| crate::cache_bytes(c, crate::limits::memory().filter(|_| here).map(|m| m / 5 * 4))).transpose()?;
+        if get("tls").is_some_and(|t| !matches!(t, "on" | "require" | "off")) {
+            return Err("--tls takes on, require or off".into());
+        }
+        if get("tls-cert").is_some() != get("tls-key").is_some() {
+            return Err("tls-cert and tls-key go together".into());
+        }
+        for n in ["http", "mysql"] {
+            if get(n).is_some_and(|a| !address(a)) {
+                return Err(format!("{} takes ADDRESS:PORT, as 0.0.0.0:3306 (every address of the machine)", n));
+            }
+        }
+        Ok(())
+    };
+    values().map_err(|e| format!("{}: {}. Nothing was changed", file, e.trim_start_matches("--")))
+}
+
 /// What makes this machine node `id`. Nothing is changed here.
 fn plan(m: &Machine, id: Option<&str>, file: &str, key: KeyFrom, program: &Path) -> Result<Plan, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("--config {}: {}", file, e))?;
@@ -405,36 +440,8 @@ fn plan(m: &Machine, id: Option<&str>, file: &str, key: KeyFrom, program: &Path)
     let members = crate::cluster::parse(get("cluster").ok_or_else(|| format!("{} names no nodes: write a line for each, as node.0 = data 10.0.0.1:7100:7200", file))?)?;
     let me = members.iter().find(|n| n.id.to_string() == id).cloned().ok_or_else(|| format!("there is no node.{} in {}", id, file))?;
     let dir = get("dir").unwrap_or(DATA);
-    good_dir(dir)?;
+    good_settings(&settings, file, true)?;
     m.no_link(dir)?;
-    for n in ["tls-cert", "tls-key", "ui"] {
-        if let Some(p) = get(n).filter(|p| !p.starts_with('/') || hidden(p)) {
-            return Err(format!("{} = {}: the service cannot see that; put it into {} (readable for the group nadb) and write its path in full", n, p, ETC));
-        }
-    }
-
-    // What the node itself would refuse is refused before anything changes.
-    let own = |n: &str| get(n).map(String::from);
-    let values = || -> Result<(), String> {
-        crate::durability(own("durability"))?;
-        crate::election_ms(own("election-ms"))?;
-        crate::min_free(own("min-free-mb"))?;
-        // (Of the memory that the unit gives it.)
-        get("cache-mb").map(|c| crate::cache_bytes(c, crate::limits::memory().map(|m| m / 5 * 4))).transpose()?;
-        if get("tls").is_some_and(|t| !matches!(t, "on" | "require" | "off")) {
-            return Err("--tls takes on, require or off".into());
-        }
-        if get("tls-cert").is_some() != get("tls-key").is_some() {
-            return Err("tls-cert and tls-key go together".into());
-        }
-        for n in ["http", "mysql"] {
-            if get(n).is_some_and(|a| std::net::ToSocketAddrs::to_socket_addrs(a).is_err()) {
-                return Err(format!("{} takes ADDRESS:PORT, as 0.0.0.0:3306 (every address of the machine)", n));
-            }
-        }
-        Ok(())
-    };
-    values().map_err(|e| format!("{}: {}. Nothing was changed", file, e.trim_start_matches("--")))?;
 
     let named: Vec<&str> = settings.iter().filter(|s| s.0 == "key-file").map(|s| s.1.as_str()).collect();
     let key = match key {

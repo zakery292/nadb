@@ -63,6 +63,8 @@ first account. A machine that has a node or data on it is never touched.
 - **Broken off?** The same command goes on. Each machine has a record of what
   was made there (`/etc/nadb/run-...`); nothing is kept where setup runs but your answers,
   in `nadb-setup.conf`.
+  A file of that name that setup did not write goes as it is and is never changed;
+  a link or another user's file there is refused.
 - **Undo:** `nadb setup --undo` takes away what this setup made, and nothing else.
   It starts only when every machine of the plan answers: one that does not may be
   in use already.

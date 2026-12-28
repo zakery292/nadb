@@ -136,28 +136,52 @@ fn folder(dir: &Path) -> Result<(), String> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(err)
 }
 
+/// Is what stands there the person's own, and there only? None: nothing is
+/// there. Err: why it is not; what is written to it could end up elsewhere.
+pub fn own(at: &Path) -> std::io::Result<Option<Result<(), &'static str>>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = match std::fs::symlink_metadata(at) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        m => m?,
+    };
+    Ok(Some(if m.is_symlink() {
+        Err("is a link")
+    } else if m.uid() != std::fs::metadata("/proc/self")?.uid() {
+        Err("belongs to another user")
+    } else if !m.is_dir() && !m.is_file() {
+        Err("is no file")
+    } else if m.is_file() && m.nlink() != 1 {
+        Err("has a second name (a hard link)")
+    } else {
+        Ok(())
+    }))
+}
+
 /// (Asked once others cannot get in.) A link in the folder would carry the
 /// password to where somebody else reads it (review of 8b1be8c).
 fn all_own(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
-    let me = std::fs::metadata("/proc/self").map_err(err)?.uid();
     for f in std::fs::read_dir(dir).map_err(err)? {
         let f = f.map_err(err)?;
-        let m = std::fs::symlink_metadata(f.path()).map_err(err)?;
-        if !(m.is_dir() || m.is_file() && m.nlink() == 1) || m.uid() != me {
+        if let Some(Err(_)) = own(&f.path()).map_err(err)? {
             return Err(format!("{} is not a file of nadb try's own (a link, or another user's); nothing was started. Remove it or name another folder with --dir", f.path().display()));
         }
     }
     Ok(())
 }
 
-/// Always a new file: never into one that is there, whoever can read that.
-fn write(to: &Path, text: &str) -> Result<(), String> {
+/// Always a new file that takes the place of the old one when it is whole:
+/// never into one that is there, whoever can read that.
+pub fn write(to: &Path, text: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let new = to.with_extension("new");
-    let _ = std::fs::remove_file(&new);
-    std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&new).and_then(|mut f| f.write_all(text.as_bytes())).and_then(|_| std::fs::rename(&new, to)).map_err(|e| format!("{}: {}", to.display(), e))
+    let err = |e: std::io::Error| format!("{}: {}", to.display(), e);
+    let name = to.file_name().ok_or_else(|| format!("{} is no file", to.display()))?.to_string_lossy();
+    let new = to.with_file_name(format!("{}.{}.new", name, crate::server::hex(&crate::link::random::<6>().map_err(err)?)));
+    let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&new).map_err(err)?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&new, to)).map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        err(e)
+    })
 }
 
 fn conf_text(base: u16, key: &Path) -> String {
@@ -363,6 +387,11 @@ mod tests {
         write(&d.join("client.cnf"), "secret").unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
         assert_eq!(std::fs::symlink_metadata(d.join("client.cnf")).unwrap().permissions().mode() & 0o7777, 0o600);
+        // One that breaks off leaves the old one, and nothing beside it.
+        std::fs::remove_file(d.join("client.cnf")).unwrap();
+        std::fs::create_dir_all(d.join("client.cnf/x")).unwrap();
+        assert!(write(&d.join("client.cnf"), "new").is_err());
+        assert!(d.join("client.cnf/x").exists() && !std::fs::read_dir(&d).unwrap().flatten().any(|f| f.path().extension().is_some_and(|e| e == "new")));
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::remove_file(&out).unwrap();
     }

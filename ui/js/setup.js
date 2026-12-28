@@ -93,13 +93,14 @@ function fillIn(f) {
   $('http').value = port(f.http, '7300');
   $('dir').value = f.dir;
   $('from-file').hidden = !f.nodes && !f.wrong;
-  $('from-file').textContent = f.given ? `These are the machines of ${f.file}. To change something, change it in that file.` : `These are your answers of last time (${f.file}). With them that setup goes on.`;
+  const fixed = f.given || f.own;
+  $('from-file').textContent = f.own ? `${f.file} in this folder was not written by nadb setup, so it goes as it is. To answer here instead, move it away and load this page again.` : f.given ? `These are the machines of ${f.file}. To change something, change it in that file.` : `These are your answers of last time (${f.file}). With them that setup goes on.`;
   if (f.wrong) $('from-file').textContent = `What was in ${f.file} cannot be read: ${f.wrong}`;
-  for (const i of $('ask').querySelectorAll('input, select, .machine button')) i.disabled = f.given;
-  $('add').hidden = f.given;
-  $('more').hidden = f.given;
+  for (const i of $('ask').querySelectorAll('input, select, .machine button')) i.disabled = fixed;
+  $('add').hidden = fixed;
+  $('more').hidden = fixed;
   $('undo-old').hidden = !f.nodes;
-  $('ask').dataset.given = f.given ? 'yes' : '';
+  $('ask').dataset.given = fixed ? 'yes' : '';
 }
 
 $('ask').addEventListener('submit', told(async () => {

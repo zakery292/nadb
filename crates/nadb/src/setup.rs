@@ -619,10 +619,39 @@ pub struct Answer {
     pub ports: String,
 }
 
+/// The first line of a file with answers.
+pub const MADE: &str = "# Written by nadb setup.";
+
+/// What is in the file for the answers, and whether setup made it. A link or
+/// another user's is refused: nobody said that it is meant.
+pub fn saved(file: &str) -> Result<Option<(String, bool)>, String> {
+    let err = |e: std::io::Error| format!("{}: {}", file, e);
+    match crate::trial::own(Path::new(file)).map_err(err)? {
+        None => Ok(None),
+        Some(Err(why)) => Err(format!("{} {}: nadb setup keeps its answers in a file of its own there. Nothing was changed. Move it away, or if it is your plan, name the file: --plan FILE", file, why)),
+        Some(Ok(())) => std::fs::read_to_string(file).map(|t| Some((t.clone(), t.starts_with(MADE)))).map_err(err),
+    }
+}
+
+/// The answers into their file, if they make a plan. `had`: what was in it
+/// when they were given. Only what setup made is replaced.
+pub fn keep(file: &str, had: Option<&str>, text: &str) -> Result<(), String> {
+    crate::install::good_settings(&Wanted::read(text.into())?.settings, file, false)?;
+    let there = saved(file)?;
+    if there.as_ref().map(|t| t.0.as_str()) != had {
+        return Err(format!("{} was changed in the meantime, and is left as it is. Start again to go on with it", file));
+    }
+    match there {
+        Some((t, _)) if t == text => Ok(()),
+        Some((_, false)) => Err(format!("{} was not written by nadb setup, and is left as it is. Move it away, or go on with what is in it", file)),
+        _ => crate::trial::write(Path::new(file), text),
+    }
+}
+
 /// The answers as a settings file, as one could write it.
 pub fn written(nodes: &[Answer], mysql: &str, http: &str, dir: &str) -> String {
     let nodes: String = nodes.iter().enumerate().map(|(n, a)| format!("node.{} = {} {}:{}\nssh.{} = {}\n", n, a.kind, a.address, a.ports, n, a.to.0)).collect();
-    format!("# Written by nadb setup. The same again: nadb setup --plan {}\n{}mysql = {}\nhttp = {}\n{}", SAVED, nodes, mysql, http, if dir == DATA { String::new() } else { format!("dir = {}\n", dir) })
+    format!("{} The same again: nadb setup --plan {}\n{}mysql = {}\nhttp = {}\n{}", MADE, SAVED, nodes, mysql, http, if dir == DATA { String::new() } else { format!("dir = {}\n", dir) })
 }
 
 pub const PORTS: &str = "7100:7200";
@@ -663,7 +692,7 @@ fn guide() -> Result<String, String> {
     }
     let mysql = ask_for("Port for MySQL clients", "3306", good_port)?;
     let http = ask_for("Port of the web console", "7300", good_port)?;
-    let dir = ask("Folder for the data", DATA)?;
+    let dir = ask_for("Folder for the data", DATA, |d| crate::install::good_dir(d).map(|_| d.to_string()))?;
     Ok(written(&nodes, &format!("0.0.0.0:{}", mysql), &format!("0.0.0.0:{}", http), &dir))
 }
 
@@ -685,9 +714,10 @@ pub fn run(a: Ask) -> Result<(), String> {
         crate::reach::good_user(u)?;
     }
     crate::check::on_stop();
+    let had = if a.plan.is_none() { saved(SAVED)? } else { None };
     let file = match &a.plan {
         Some(f) => f.clone(),
-        None if Path::new(SAVED).exists() => {
+        None if had.is_some() => {
             if person && !a.undo && ask(&format!("There is a {} in this folder. Go on with it? (yes, or no and move it away)", SAVED), "yes")? != "yes" {
                 return Err("nothing was changed".into());
             }
@@ -695,8 +725,7 @@ pub fn run(a: Ask) -> Result<(), String> {
         }
         None if person && !a.undo => {
             let text = guide()?;
-            Wanted::read(text.clone())?;
-            std::fs::write(SAVED, text).map_err(|e| format!("{}: {}", SAVED, e))?;
+            keep(SAVED, None, &text)?;
             println!("\nYour answers are in {}.", SAVED);
             SAVED.into()
         }
@@ -826,6 +855,55 @@ mod tests {
             let e = Wanted::read(THREE.replace(from, to)).err().unwrap();
             assert!(e.contains(says), "{}: {}", to, e);
         }
+    }
+
+    /// Reviewer's finding P447: the answers went through a link into another file.
+    #[test]
+    fn the_answers_go_into_a_file_of_their_own() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("nadb-setup-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (at, other) = (d.join(SAVED), d.join("other"));
+        let file = at.to_str().unwrap();
+        let read = |f: &Path| std::fs::read_to_string(f).unwrap();
+        let made = |port: &str| format!("{} x\n{}", MADE, THREE.replace("3306", port));
+        std::fs::write(&other, "tls = require\n").unwrap();
+        // A link, one that leads nowhere, a second name.
+        for how in 0..3 {
+            match how {
+                0 => symlink(&other, &at).unwrap(),
+                1 => symlink(d.join("nowhere"), &at).unwrap(),
+                _ => std::fs::hard_link(&other, &at).unwrap(),
+            }
+            for e in [saved(file).unwrap_err(), keep(file, None, &made("3306")).unwrap_err(), keep(file, Some("tls = require\n"), &made("3306")).unwrap_err()] {
+                assert!(e.contains(if how < 2 { "is a link" } else { "second name" }) && e.contains("--plan"), "{}", e);
+            }
+            assert_eq!(read(&other), "tls = require\n");
+            assert!(!d.join("nowhere").exists());
+            std::fs::remove_file(&at).unwrap();
+        }
+        // What makes no plan is not written.
+        for (from, to, says) in [("ssh.1 = db2\n", "", "ssh.1"), ("mysql", "cache-mb = 1\nmysql", "cache-mb"), ("mysql", "tls = maybe\nmysql", "tls takes"), ("mysql", "dir = /etc/x\nmysql", "/etc/x"), ("0.0.0.0:3306", "3306", "ADDRESS:PORT")] {
+            let e = keep(file, None, &THREE.replace(from, to)).unwrap_err();
+            assert!(e.contains(says) && !at.exists(), "{}: {}", to, e);
+        }
+        // Its own: written, for the owner only, and replaced.
+        keep(file, None, &made("3306")).unwrap();
+        assert_eq!(std::fs::metadata(&at).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert!(keep(file, None, &made("3307")).unwrap_err().contains("in the meantime"));
+        keep(file, Some(&made("3306")), &made("3307")).unwrap();
+        assert_eq!(saved(file).unwrap(), Some((made("3307"), true)));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        // The person's own stays, and may be gone on with.
+        std::fs::write(&at, THREE).unwrap();
+        assert!(keep(file, Some(THREE), &made("3307")).unwrap_err().contains("not written by nadb setup"));
+        keep(file, Some(THREE), THREE).unwrap();
+        assert_eq!(saved(file).unwrap(), Some((THREE.into(), false)));
+        // Another user's. (Not to be had if this runs as root.)
+        if std::fs::metadata("/etc/hostname").is_ok() && crate::trial::own(Path::new("/etc")).unwrap().is_some_and(|o| o.is_err()) {
+            assert!(saved("/etc/hostname").unwrap_err().contains("another user"));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
