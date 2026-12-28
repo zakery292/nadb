@@ -114,16 +114,20 @@ from anywhere: before an upgrade look for hosts other than `%` in
 `nadb_system.users`, that of the administrator first.
 
 The same on the MySQL port and for the console and HTTP API. A token of the
-HTTP API is of the account chosen at the login, and is refused where that
-account could not log in from (401 `elsewhere`). `KILL`, `SHOW PROCESSLIST`,
+HTTP API is of the account chosen at the login, and is refused (401
+`elsewhere`) from an address where a new login would get another account, or
+none. The same for an open connection: once an account that says its host more
+closely is made, or its own is dropped, its statements are refused (1045) but
+for COMMIT and ROLLBACK, until it connects again. (MySQL goes on with the
+rights of the new account.) So who makes `'root'@'localhost'` while connected
+as `'root'@'%'` from there has to connect again. `KILL`, `SHOW PROCESSLIST`,
 `DEFINER`, `SET PASSWORD` and `ALTER USER CURRENT_USER()` mean the account
 chosen too, and so does `current_user()` in a policy (`bob@192.0.2.%`).
 
 Deliberately **not** copied from MySQL:
 - Grants of another account of the same name. MySQL looks up grants on
   databases and tables by the client's host once more, so where the account
-  chosen has none, those of `'bob'@'%'` count for `'bob'@'192.0.2.%'` too, and a new
-  account takes over the open connections of a less specific one. In nadb an
+  chosen has none, those of `'bob'@'%'` count for `'bob'@'192.0.2.%'` too. In nadb an
   account has what it was granted and what its roles have, nothing else.
 - Implicit user creation by `GRANT`. A grant to an unknown user is an error.
 - Anonymous users. None, ever.

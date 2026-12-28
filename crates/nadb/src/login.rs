@@ -38,6 +38,7 @@ pub const TOKEN_SECS: u64 = 3600;
 /// Accounts read this long ago are read again.
 const FRESH: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 struct Account {
     user: String,
     host: String,
@@ -339,13 +340,18 @@ fn judge(keys: &[Key], known: Option<&Known>, may_open: bool, bearer: Option<&st
     if t.expires <= now {
         return Err(EXPIRED);
     }
-    // (A login does not go with its token to where it could not be made.)
+    // (A login does not go with its token to where it could not be made ...)
     if !crate::hosts::fits(&t.host, ip) {
         return Err(ELSEWHERE);
     }
     let Some(known) = known else { return Ok(Who::StatusOnly) };
     let a = known.iter().find(|a| a.user == t.user && a.host == t.host && a.hash != LOCKED).ok_or(ENDED)?;
     hmac::verify(&key.token, account_bytes(a).as_bytes(), &t.stamp).map_err(|_| ENDED)?;
+    // (... nor to where another account of that name is the one: a role too,
+    // which lets nobody in.)
+    if !crate::hosts::choose(known, |a| (&a.user, &a.host), &t.user, ip).is_some_and(|c| std::ptr::eq(c, a)) {
+        return Err(ELSEWHERE);
+    }
     Ok(Who::Account(a.access.clone()))
 }
 
@@ -542,6 +548,13 @@ mod tests {
             assert_eq!(word(judge(&keys, Some(&known), false, Some(&t), ip.parse().unwrap(), 1)), want, "{} {}", host, ip);
             assert_eq!(word(judge(&keys, None, false, Some(&t), ip.parse().unwrap(), 1)), if want == "in" { "status" } else { want });
         }
+        // Nor to where another of that name is the one, a role too.
+        let t = token(&keys[0], &a("%"), 1000);
+        let see = |known: &[Account], ip: &str| word(judge(&keys, Some(&Arc::new(known.to_vec())), false, Some(&t), ip.parse().unwrap(), 1));
+        for narrow in [a("192.0.2.9"), a("192.0.2.%"), Account { hash: LOCKED.into(), ..a("192.0.2.9") }] {
+            assert_eq!((see(&[a("%"), narrow.clone()], "192.0.2.9"), see(&[a("%"), narrow], "192.0.3.9")), ("elsewhere", "in"));
+        }
+        assert_eq!(see(&[a("%"), a("app.example.org"), Account { user: "other".into(), ..a("192.0.2.9") }], "192.0.2.9"), "in");
     }
 
     #[test]

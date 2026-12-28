@@ -845,8 +845,11 @@ h2= SELECT a FROM az
 h2> SELECT CURRENT_USER(), USER()
 h1> SELECT CURRENT_USER()
 # (MySQL looks for grants by the client's host each time, so a new account takes
-# those of a connection from before. In nadb it keeps its account's.)
+# over a connection from before. nadb runs no more of its statements: 1045.)
 h1= SELECT b FROM at WHERE 1 = 0
+h1= SELECT a FROM at WHERE 1 = 0
+h1= SHOW GRANTS
+h1= UPDATE at SET a = 1 WHERE 1 = 0
 root> CREATE USER w_h@'%.%.%.%' IDENTIFIED BY 'patternpass'
 root> CREATE USER w_h@'192.0.2.%' IDENTIFIED BY 'elsewhere'
 h3+ w_h patternpass
@@ -859,12 +862,16 @@ h2> SET PASSWORD = 'narrow3'
 h3+ w_h narrow3
 h3+ w_h narrow2
 root> DROP USER w_h@'HERE'
+# (Now it is '%.%.%.%'.)
+h1= SELECT b FROM at WHERE 1 = 0
+h2= SELECT a FROM at WHERE 1 = 0
 h3+ w_h narrow3
 h3+ w_h broadpass
 h3+ w_h patternpass
 h3> SELECT CURRENT_USER(), USER()
 h3> SHOW GRANTS
 root> DROP USER w_h@'%.%.%.%'
+h1> SELECT b FROM at WHERE 1 = 0
 h3+ w_h patternpass
 h3+ w_h elsewhere
 h3+ w_h broadpass

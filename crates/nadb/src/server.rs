@@ -2657,6 +2657,9 @@ impl Asker {
                     // (Unreadable: an account that may do nothing.)
                     let name = |v: &str| unhex(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                     tx.acts = Some(Box::new(((name(u), name(h)), String::new())));
+                } else if let Some(ip) = t.strip_prefix("ip:") {
+                    // (Unreadable: nowhere.)
+                    tx.from = Some(ip.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()));
                 } else if let (Some(v), Some(acts)) = (t.strip_prefix("roles:"), tx.acts.as_mut()) {
                     acts.1 = String::from_utf8_lossy(&unhex(v).unwrap_or_default()).into_owned();
                 } else if let Some(v) = t.strip_prefix("token:") {
@@ -3512,6 +3515,8 @@ pub(crate) struct SqlOpts {
     /// The account it is run for, and its active roles as CURRENT_ROLE()
     /// says them. None: the cluster's own, which may do everything.
     acts: Option<Box<(nadb_sql::acl::Who, String)>>,
+    /// Where its client is (None: a port of an older version does not say).
+    from: Option<std::net::IpAddr>,
     /// Sent by the MySQL port of an older version, for an account with
     /// limits. It checked them itself, but for what views read.
     old_port: bool,
@@ -3600,6 +3605,12 @@ impl SqlOpts {
                 return if over { Err(bad_token("the token was refused: it has expired".into())) } else { r.clone() };
             }
             _ => {}
+        }
+        // (What is done may be ended by an account that is no longer the one.)
+        if let Some(ip) = self.from.filter(|_| !matches!(stmt, Stmt::Commit | Stmt::Rollback)) {
+            if let Err(text) = crate::hosts::still(acl, &acts.0, ip) {
+                return Err(Denied { code: 1045, text });
+            }
         }
         let (mut a, mut roles) = (acl.access(&acts.0, Some(&acts.1)), acts.1.clone());
         let mut claims = None;

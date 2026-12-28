@@ -1147,6 +1147,7 @@ struct Conn {
     host: String,
     /// Where the client is, as USER() says it.
     from: String,
+    ip: std::net::IpAddr,
     /// Logged in while no account existed (re-checked per statement).
     open_login: bool,
     /// When an open login last confirmed there are still no accounts.
@@ -1369,6 +1370,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     user: String::new(),
                     host: "%".into(),
                     from: String::new(),
+                    ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
                     open_login: false,
                     open_checked: None,
                     closing: false,
@@ -1951,7 +1953,8 @@ impl Conn {
             }
         };
         self.user = login.user;
-        self.from = crate::hosts::name(crate::link::ip_of(self.io.w.sock()));
+        self.ip = crate::link::ip_of(self.io.w.sock());
+        self.from = crate::hosts::name(self.ip);
         if let Some(db) = login.db {
             self.db = db;
         }
@@ -1969,7 +1972,7 @@ impl Conn {
             }
         };
         if let Some(accounts) = accounts {
-            let found = crate::hosts::choose(&accounts, |a| (&a.0, &a.1), &self.user, crate::link::ip_of(self.io.w.sock())).cloned();
+            let found = crate::hosts::choose(&accounts, |a| (&a.0, &a.1), &self.user, self.ip).cloned();
             // (Also for a name that is not there: that is not to be told.)
             if plugin != "mysql_native_password" {
                 // The client answered for another plugin (MySQL 8 clients
@@ -2068,7 +2071,7 @@ impl Conn {
             return String::new();
         }
         let hex = |s: &str| s.bytes().map(|b| format!("{:02x}", b)).collect::<String>();
-        format!(" as:{}@{} roles:{}{}", hex(&self.user), hex(&self.host), hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
+        format!(" as:{}@{} ip:{} roles:{}{}", hex(&self.user), hex(&self.host), self.ip, hex(&self.roles), self.token_now().map(|t| format!(" token:{}", t.text())).unwrap_or_default())
     }
 
     /// The token that counts now: the statement's, else the open
@@ -2234,6 +2237,11 @@ impl Conn {
         }
     }
 
+    /// Is its account still the one for its address?
+    fn still(&self, acl: &nadb_sql::acl::Acl) -> Result<(), (u16, String)> {
+        if self.open_login { Ok(()) } else { crate::hosts::still(acl, &(self.user.clone(), self.host.clone()), self.ip).map_err(|e| (1045, e)) }
+    }
+
     /// What this connection may do, by `acl`.
     fn my_access(&self, acl: &nadb_sql::acl::Acl) -> std::sync::Arc<nadb_sql::acl::Access> {
         let who = (self.user.clone(), self.host.clone());
@@ -2247,6 +2255,7 @@ impl Conn {
     fn ask_accounts(&mut self, st: &crate::auth::UserStmt) -> Result<Option<String>, (u16, String)> {
         use crate::auth::UserStmt;
         let acl = self.read_accounts(&mut Vec::new()).map_err(|e| (1105, format!("accounts cannot be read now ({}); try again", e)))?;
+        self.still(&acl)?;
         let me = self.my_access(&acl);
         let plan = crate::accounts::Plan { acl: &acl, me: &me, db: &self.db, before_grants: false, columns: None, table: None };
         let no = |d: nadb_sql::access::Denied| (d.code, d.text);
@@ -2318,6 +2327,7 @@ impl Conn {
         // may do everything; that is written out below.)
         let mut missing = Vec::new();
         let before = self.read_accounts(&mut missing).map_err(|e| (1105, e))?;
+        self.still(&before)?;
         let was = self.my_access(&before);
         let row = if let UserStmt::Row(r) = st { Some(&**r) } else { None };
         // (Making accounts and changing row security are apart: neither
@@ -2373,6 +2383,9 @@ impl Conn {
             let res = (|| {
                 run(&mut self.sql, "BEGIN")?;
                 let acl = self.read_accounts(&mut Vec::new()).map_err(|e| ("retry".to_string(), e))?;
+                if let Err(no) = self.still(&acl) {
+                    return Ok(Err(no));
+                }
                 let me = if before_grants { was.clone() } else { self.my_access(&acl) };
                 let plan = crate::accounts::Plan { acl: &acl, me: &me, db: &self.db, before_grants, columns: columns.clone(), table: table.clone() };
                 let writes = match plan.writes(st) {
@@ -2658,7 +2671,7 @@ impl Conn {
 
     /// (nadb has no PROCESS and no CONNECTION_ADMIN: this stands for both.)
     fn manages_accounts(&mut self) -> bool {
-        self.read_accounts(&mut Vec::new()).is_ok_and(|acl| self.my_access(&acl).allows("CREATE USER", "*", None))
+        self.read_accounts(&mut Vec::new()).is_ok_and(|acl| self.still(&acl).is_ok() && self.my_access(&acl).allows("CREATE USER", "*", None))
     }
 
     /// SHOW PROCESSLIST, or a query on information_schema.PROCESSLIST: from

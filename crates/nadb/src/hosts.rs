@@ -139,6 +139,17 @@ pub fn choose<'a, T>(accounts: &'a [T], who: impl Fn(&T) -> (&str, &str), user: 
     accounts.iter().filter(|a| who(a).0 == user && fits(who(a).1, ip)).min_by(|a, b| order(who(a).1, who(b).1))
 }
 
+/// Is `me` still the account of `acl` that a login from `ip` would get? One
+/// made since may say the host more closely: then what was opened with `me`
+/// goes on no more, or the narrower account could be walked around.
+pub fn still(acl: &nadb_sql::acl::Acl, me: &nadb_sql::acl::Who, ip: IpAddr) -> Result<(), String> {
+    let all: Vec<_> = acl.accounts.iter().filter(|a| a.1.exists).map(|a| a.0).collect();
+    match choose(&all, |w| (&w.0, &w.1), &me.0, ip) {
+        Some(w) if *w == me => Ok(()),
+        _ => Err(format!("Access denied for user '{}'@'{}': '{}'@'{}', the account of this connection, is no longer the one for this address: connect again", me.0, name(ip), me.0, me.1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

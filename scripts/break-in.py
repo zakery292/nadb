@@ -402,6 +402,29 @@ rows = lambda frm, t, tok: web_at(frm, f"/api/rows?table=shop.{t}", tok)[0]
 ok("each token has the rights of its own account", [rows("127.0.0.1", "items", narrow), rows("127.0.0.1", "wages", narrow), rows("127.9.9.9", "wages", broad)] == [200, 403, 200])
 s, j = web_at("127.9.9.9", "/api/status", narrow); ok("a token goes nowhere that its account may not", (s, j["error"]) == (401, "elsewhere"), j.get("detail", ""))
 
+# Opened with the broad account, where a narrower one is the one.
+class Open:
+    def __init__(s, frm, password):
+        s.p = subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=REQUIRED", f"--bind-address={frm}", "-h127.0.0.1", f"-P{MYSQL[0]}", "-ubob", "-N", "-B", "--unbuffered", "--force", "shop"], env=os.environ | {"MYSQL_PWD": password}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def ask(s, text):
+        s.p.stdin.write(text + ";\nSELECT 'done';\n"); s.p.stdin.flush(); out = []
+        while (l := s.p.stdout.readline().strip()) not in ("done", ""): out.append(re.sub(r"(ERROR \d+).*", r"\1", l))
+        return " ".join(out)
+ok("a token from another address has nothing of the broad account", [web_at(f, "/api/status", broad)[1].get("error") for f in ("127.0.0.1", "127.0.6.9")] == ["elsewhere"] * 2 and [rows(f, "wages", broad) for f in ("127.0.0.1", "127.0.6.9", "127.9.9.9")] == [401, 401, 200])
+c, t = Open("127.9.9.9", "broad-pw"), broad
+ok("(a connection of the broad account reads)", "ERROR" not in c.ask("SELECT COUNT(*) FROM wages"))
+c.ask("BEGIN; SELECT COUNT(*) FROM wages")
+for host in ("127.9.9.9", "127.9.0.0/16", "127.9.%"):
+    sql(f"CREATE USER bob@'{host}' IDENTIFIED BY 'new-pw'", password="root-pw")
+    mine = [c.ask(q) for q in ("SELECT COUNT(*) FROM wages", "SELECT COUNT(*) FROM items", "SHOW GRANTS", "SHOW TABLES", "DO (SELECT 1 FROM wages LIMIT 1)", "SET @a = (SELECT 1 FROM wages LIMIT 1)", "SET PASSWORD = 'mine'")]
+    time.sleep(1.3); there = web_at("127.9.9.9", "/api/status", t)[1].get("error")
+    ok(f"once bob@{host} is made, an open connection and a token of bob@% end", mine == ["ERROR 1045"] * len(mine) and there == "elsewhere", (mine, there))
+    sql(f"DROP USER bob@'{host}'", password="root-pw"); time.sleep(1.3)
+    ok("... and go on when it is dropped", "ERROR" not in c.ask("SELECT COUNT(*) FROM wages") and web_at("127.9.9.9", "/api/status", t)[0] == 200)
+sql("CREATE ROLE bob@'127.9.9.9'", password="root-pw"); time.sleep(1.3)
+ok("a role of that name lets nobody in either", at("127.9.9.9", "broad-pw") == "ERROR 3118" and c.ask("SELECT COUNT(*) FROM wages") == "ERROR 1045" and web_at("127.9.9.9", "/api/status", t)[0] == 401)
+sql("DROP ROLE bob@'127.9.9.9'", password="root-pw"); c.p.stdin.close(); c.p.wait()
+
 step("the HTTP API")
 for path in ("/api/status", "/api/tables", "/api/count?table=shop.items", "/api/rows?table=shop.items"):
     ok(f"{path} without a login", web(path)[0] == 401)
