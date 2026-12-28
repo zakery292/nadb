@@ -2537,4 +2537,32 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         let t = cat.get("app.np").unwrap();
         assert!(t.column(crate::catalog::HIDDEN_ROW).is_none() && t.columns.len() == 2);
     }
+
+    /// P242, P243: a key on an expression refuses what MySQL refuses there
+    /// (the list of CHECK and generated columns, also inside a CAST), and
+    /// its column has the expression's type, all arguments told.
+    #[test]
+    fn expression_keys_refuse_and_type_as_mysql() {
+        let db = Mem::default();
+        let r = |sql: &str| -> Vec<String> { rows(&db, sql).into_iter().map(|r| r.join(",")).collect() };
+        for (sql, e) in [
+            ("CREATE TABLE v1 (id INT PRIMARY KEY, KEY rb ((CAST(RANDOM_BYTES(4) AS BINARY(4)))))", "Expression of functional index 'rb' contains a disallowed function."),
+            ("CREATE TABLE v2 (id INT PRIMARY KEY, KEY cr ((CAST(CURRENT_ROLE() AS CHAR(50)))))", "Expression of functional index 'cr' contains a disallowed function."),
+            ("CREATE TABLE v3 (id INT PRIMARY KEY, KEY ((CAST(CURRENT_USER() AS CHAR(40)))))", "Expression of functional index 'functional_index' contains a disallowed function."),
+            ("CREATE TABLE v4 (id INT PRIMARY KEY, x VARCHAR(9), KEY ((CAST(SYSDATE() AS CHAR(5)))))", "Expression of functional index 'functional_index' contains a disallowed function."),
+            ("CREATE TABLE v5 (id INT PRIMARY KEY, x VARCHAR(9), KEY ((CAST(@a AS CHAR(5)))))", "Default value expression of column 'functional_index' cannot refer user or system variables."),
+            ("CREATE TABLE v6 (id INT PRIMARY KEY, g VARBINARY(4) AS (RANDOM_BYTES(4)))", "Expression of generated column 'g' contains a disallowed function: random_bytes."),
+        ] {
+            assert_eq!(run(&db, sql).unwrap_err(), e, "{}", sql);
+        }
+        run(&db, "CREATE TABLE d (id INT PRIMARY KEY, d VARBINARY(4) DEFAULT (RANDOM_BYTES(4)))").unwrap();
+        // IFNULL(int, text) is text: both rows go in, the key finds them.
+        run(&db, "CREATE TABLE m (id INT PRIMARY KEY, a INT, b VARCHAR(8), KEY f ((IFNULL(a, b))), KEY g ((COALESCE(b, a))))").unwrap();
+        run(&db, "INSERT INTO m VALUES (1, NULL, 'abc'), (2, 5, NULL), (3, NULL, NULL)").unwrap();
+        assert_eq!(r("SELECT id FROM m WHERE IFNULL(a, b) = 'abc'"), vec!["1"]);
+        assert_eq!(r("SELECT id FROM m WHERE COALESCE(b, a) = '5'"), vec!["2"]);
+        run(&db, "CREATE TABLE n (id INT PRIMARY KEY, a INT, d DOUBLE, KEY f ((COALESCE(a, d))), KEY h ((IF(a > 0, a, d))))").unwrap();
+        run(&db, "INSERT INTO n VALUES (1, NULL, 2.5), (2, 3, NULL)").unwrap();
+        assert_eq!(r("SELECT id FROM n WHERE COALESCE(a, d) = 2.5"), vec!["1"]);
+    }
 }
