@@ -2621,8 +2621,12 @@ impl<'a> Parser<'a> {
             self.expect_sym("(")?;
             let mut row = Vec::new();
             if !matches!(self.peek(), Tok::Sym(")")) {
+                row.reserve(columns.as_ref().map_or(0, |c: &Vec<String>| c.len()));
                 loop {
-                    row.push(self.expr()?);
+                    row.push(match self.plain_value() {
+                        Some(v) => v,
+                        None => self.expr()?,
+                    });
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -2668,6 +2672,27 @@ impl<'a> Parser<'a> {
     }
 
     /// `[[database.]table.]column` of the table of an INSERT.
+    /// A number, a text or NULL that is all of a value in VALUES (...), as
+    /// `expr` reads it: going down through every operator for each of the
+    /// millions in a dump took half of its load.
+    fn plain_value(&mut self) -> Option<Expr> {
+        let neg = matches!(self.peek(), Tok::Sym("-"));
+        let at = self.p + usize::from(neg);
+        if !matches!(self.toks.get(at + 1)?.tok, Tok::Sym("," | ")")) {
+            return None;
+        }
+        let v = match &mut self.toks[at].tok {
+            // (Too large a number, and -0x1F, are `expr`'s.)
+            Tok::Num(n) if n.len() < 40 && n.bytes().all(|b| b.is_ascii_digit() || b == b'.') => Lit::Num(if neg { format!("-{}", n) } else { std::mem::take(n) }),
+            Tok::Str(s) if !neg => Lit::Str(std::mem::take(s)),
+            Tok::Word(w) if !neg && w.eq_ignore_ascii_case("NULL") => Lit::Null,
+            _ => return None,
+        };
+        self.p = at + 1;
+        self.height = self.height.max(1 + usize::from(neg));
+        Some(Expr::Lit(v))
+    }
+
     fn insert_column(&mut self, table: &str) -> R<String> {
         let mut path = vec![self.ident()?];
         while path.len() < 3 && self.eat_sym(".") {
@@ -3430,6 +3455,25 @@ mod tests {
 
     /// Deep statements are refused, long ones are not (one list of 5,000 ORs
     /// overflowed a thread's stack, which ends the process).
+    #[test]
+    fn a_plain_value_is_what_expr_reads() {
+        let mut taken = 0;
+        for v in ["0", "-0", "7", "-7", "1.50", "-1.50", ".5", "5.", "1.2.3", "1e5", "-1e5", "1e999", "0x1F", "-0x1F", "0b101", "''", "'a'", "'it''s\\n'", "-'a'", "'a' 'b'", "\"q\"", "NULL", "null", "-NULL", "TRUE", "DEFAULT", "x'41'", "N'a'", "+5", "--5", "a", "1+1", "123456789012345678901234567890123456789", "1234567890123456789012345678901234567890", "NULL IS NULL"] {
+            for end in [",", ")"] {
+                let text = format!("{}{} 9", v, end);
+                let (Ok(mut a), Ok(mut b)) = (Parser::new(&text), Parser::new(&text)) else { panic!("{text}") };
+                let Some(fast) = a.plain_value() else {
+                    assert_eq!(a.p, 0);
+                    continue;
+                };
+                taken += 1;
+                assert_eq!(fast, b.expr().unwrap(), "{text}");
+                assert_eq!((a.p, a.height, a.pos()), (b.p, b.height, b.pos()), "{text}");
+            }
+        }
+        assert_eq!(taken, 2 * 16);
+    }
+
     #[test]
     fn nesting_is_limited_and_long_lists_are_not() {
         // On a stack as the server's (main.rs); a test's own is 2 MiB.

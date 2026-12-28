@@ -215,7 +215,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             out.push(Token { tok: Tok::Word(src[start..i].to_string()), start, end: i });
             continue;
         }
-        match SYMS.iter().find(|s| src[i..].starts_with(*s)) {
+        // (Nothing longer begins with one of these, and a bulk INSERT has
+        // one for every value.)
+        let one = match c {
+            b',' => Some(&","),
+            b'(' => Some(&"("),
+            b')' => Some(&")"),
+            _ => None,
+        };
+        match one.or_else(|| SYMS.iter().find(|s| src[i..].starts_with(*s))) {
             Some(s) => {
                 i += s.len();
                 out.push(Token { tok: Tok::Sym(s), start, end: i });

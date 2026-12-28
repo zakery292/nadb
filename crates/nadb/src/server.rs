@@ -1848,7 +1848,11 @@ pub fn serve(opts: ServeOpts) -> ! {
         if !long_turn && now() >= next_tick && !matches!(install, Some(Install::Draining { .. } | Install::Committing)) {
             outs.extend(node.step(now(), Input::Tick));
             next_tick = now() + 1_000;
-            crate::accounts::set_in_step(node.kind() == NodeKind::Data && (node.is_leader() || apply_q.is_empty() && node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1))));
+            let led = node.is_leader() || node.leader_hint().and_then(|l| heard.get(&l)).is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            if led {
+                crate::mysql::LED.now();
+            }
+            crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (node.is_leader() || apply_q.is_empty()));
         }
         for out in outs {
             match out {

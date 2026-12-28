@@ -1437,12 +1437,36 @@ impl Drop for Open {
 }
 
 const FULL: (u16, &str, &str) = (1040, "08004", "Too many connections");
+/// (1053 is MySQL's for a server that is going down: a client or a proxy
+/// goes to another one.)
+const ALONE: (u16, &str, &str) = (1053, "08S01", "This node has had no Peacekeeper with a majority for some seconds; try another node");
 
-/// ER_CON_COUNT_ERROR, sent in place of the greeting.
-fn refuse(mut s: &TcpStream) {
+/// When this node last led or heard from the one that does.
+pub static LED: Led = Led(std::sync::atomic::AtomicU64::new(0));
+/// Longer than an election takes: until then a new client waits, as those
+/// that are connected do.
+const ALONE_AFTER: Duration = Duration::from_secs(3);
+
+pub struct Led(std::sync::atomic::AtomicU64);
+
+impl Led {
+    fn clock() -> u64 {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+    pub fn now(&self) {
+        self.0.store(Self::clock(), Ordering::Relaxed);
+    }
+    fn alone(&self) -> bool {
+        Self::clock().saturating_sub(self.0.load(Ordering::Relaxed)) >= ALONE_AFTER.as_millis() as u64
+    }
+}
+
+/// An error, sent in place of the greeting.
+fn refuse(mut s: &TcpStream, why: (u16, &str, &str)) {
     let mut p = vec![0xff];
-    p.extend_from_slice(&FULL.0.to_le_bytes());
-    p.extend_from_slice(format!("#{}{}", FULL.1, FULL.2).as_bytes());
+    p.extend_from_slice(&why.0.to_le_bytes());
+    p.extend_from_slice(format!("#{}{}", why.1, why.2).as_bytes());
     let mut f = (p.len() as u32).to_le_bytes()[..3].to_vec();
     f.push(0);
     f.extend_from_slice(&p);
@@ -1490,9 +1514,14 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
     // once must not push itself out.)
     let gate = Gate::new(crate::limits::unanswered(most));
     crate::links::sweep(members.clone());
+    LED.now();
     for s in l.incoming().flatten() {
+        if LED.alone() {
+            refuse(&s, ALONE);
+            continue;
+        }
         if OPEN.load(Ordering::Acquire) >= most {
-            refuse(&s);
+            refuse(&s, FULL);
             continue;
         }
         let members = members.clone();
@@ -1566,7 +1595,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
             });
         if let Err(e) = spawned {
             crate::server::no_thread("mysql-conn", &e);
-            refuse(&spare);
+            refuse(&spare, FULL);
         }
     }
 }
@@ -1976,9 +2005,10 @@ impl Conn {
         const OF: [&str; 9] = ["variables", "view", "last_insert_id", "row_count", "found_rows", "connection_id", "user", "@@", "schema"];
         let low = sql.as_bytes();
         let has = |w: &str| low.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes()));
-        // (Not in a bulk INSERT: it is long, and searched for nothing.)
+        // (All of them in one pass: a bulk INSERT is long.)
+        let named = || low.iter().enumerate().any(|(i, b)| matches!(b.to_ascii_lowercase(), b'v' | b'l' | b'r' | b'f' | b'c' | b'u' | b'@' | b's') && OF.iter().any(|w| low.get(i..i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))));
         let show = sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show"));
-        if sql.len() > 1 << 20 || !(show || OF.iter().any(|w| has(w))) {
+        if sql.len() > 1 << 20 || !(show || named()) {
             return String::new();
         }
         let hex = |s: &str| crate::server::hex(s.as_bytes());
