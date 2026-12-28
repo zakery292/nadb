@@ -2151,7 +2151,7 @@ fn client_listener(l: TcpListener, ev: SyncSender<Ev>, shared: SharedCatalog, me
                         Some(n) if n <= 64 << 20 => n,
                         _ => return,
                     };
-                    let db = it.next().unwrap_or("main").to_string();
+                    let db = crate::name_of_wire(it.next().unwrap_or("main"));
                     let mut tx = SqlOpts { conn, ..SqlOpts::default() };
                     for t in it {
                         if let Some(id) = t.strip_prefix("tx:").and_then(|t| t.parse::<u64>().ok()) {

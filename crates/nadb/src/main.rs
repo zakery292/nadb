@@ -519,6 +519,41 @@ fn print_scan(r: &str) {
     println!("({} rows as of index {})", rows.len(), field(r, "at").unwrap_or("?"));
 }
 
+/// A database's name as one word of a frame's first line. A client chooses
+/// it: a space or a line's end in it would be read as more words, or as
+/// another frame, which nobody's rights are asked for.
+fn wire_name(db: &str) -> String {
+    if db.is_empty() {
+        return "main".into();
+    }
+    db.chars().map(|c| if c == '%' || c.is_whitespace() || c.is_control() { c.to_string().bytes().map(|b| format!("%{:02x}", b)).collect() } else { c.to_string() }).collect()
+}
+
+/// The name `wire_name` wrote.
+pub(crate) fn name_of_wire(w: &str) -> String {
+    let b = w.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod wire_tests {
+    #[test]
+    fn a_name_is_one_word() {
+        for db in ["main", "a b", "x\nSQL 9 main\nDROP", "50%25", "%", "\u{2028}\r\t", "caf\u{e9}"] {
+            let w = super::wire_name(db);
+            assert_eq!(w.split_whitespace().count(), 1, "{:?}", db);
+            assert_eq!(w.lines().count(), 1);
+            assert_eq!(super::name_of_wire(&w), db);
+        }
+    }
+}
+
 /// A connection for SQL frames that follows the Peacekeeper across failovers.
 pub struct SqlConn {
     members: Vec<Member>,
@@ -564,7 +599,7 @@ impl SqlConn {
         let tx = format!("{}{}{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
         let (w, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         // Header and text written apart: no copy of a large statement.
-        let head = format!("SQL {} {}{}\n", text.len(), db, tx);
+        let head = format!("SQL {} {}{}\n", text.len(), wire_name(db), tx);
         w.write_all(head.as_bytes())?;
         w.write_all(text.as_bytes())?;
         let mut line = String::new();
@@ -582,7 +617,7 @@ impl SqlConn {
         }
         let opts = format!("{}{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
-        let mut frame = format!("SQL {} {}{}\n", text.len(), db, opts).into_bytes();
+        let mut frame = format!("SQL {} {}{}\n", text.len(), wire_name(db), opts).into_bytes();
         frame.extend_from_slice(text.as_bytes());
         w.write_all(&frame)
     }
