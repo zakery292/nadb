@@ -215,8 +215,36 @@ pub fn entries_moved(cat: &Catalog, key: &[u8], old: Option<&[u8]>, new: Option<
     gone.chain(is.iter().filter(|(k, v)| was.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), Some(v.clone())))).collect()
 }
 
-pub(crate) fn show(vals: &[Value], parts: &[Part]) -> String {
-    parts.iter().map(|p| vals[p.col].to_text().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("-")
+/// MySQL's 1062, which applications read the key out of. The values as it
+/// shows them: a prefix as long as the key's, bytes that are no letters as
+/// \xNN, 64 bytes in all, and nothing after a zero byte.
+pub(crate) fn duplicate(t: &TableDef, ix: Option<&IdxDef>, vals: &[Value]) -> String {
+    let shown = |p: &Part| {
+        let kind = &t.columns[p.col].kind;
+        let bytes = |b: &[u8]| b.iter().map(|&c| if (0x20..0x7f).contains(&c) { char::from(c).to_string() } else { format!("\\x{:02X}", c) }).collect::<String>();
+        let cut = |n: usize| p.prefix.map_or(n, |x| n.min(x as usize));
+        match (&vals[p.col], kind) {
+            (Value::UInt(n), Kind::Bit { bits }) => bytes(&n.to_be_bytes()[8 - (*bits as usize).div_ceil(8)..]),
+            (Value::Bytes(b), Kind::Bytes { fixed, .. }) => {
+                let b = &b[..cut(b.len())];
+                bytes(if *fixed { &b[..b.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1)] } else { b })
+            }
+            (Value::Float(f), _) => {
+                // (A FLOAT has 6 digits.)
+                let f = if matches!(kind, Kind::Float { single: true, .. }) { format!("{:.5e}", f).parse().unwrap_or(*f) } else { *f };
+                if f != 0.0 && !(1e-4..1e15).contains(&f.abs()) { format!("{:e}", f) } else { f.to_string() }
+            }
+            // (Its messages are utf8mb3.)
+            (Value::Text(s), _) => s.chars().take(cut(usize::MAX)).map(|c| if c.len_utf8() > 3 { '?' } else { c }).collect(),
+            (v, _) => v.to_text().unwrap_or_else(|| "NULL".into()),
+        }
+    };
+    let all = ix.map_or(&t.pk, |ix| &ix.parts).iter().map(shown).collect::<Vec<_>>().join("-");
+    let mut end = all.find('\0').unwrap_or(all.len()).min(64);
+    while !all.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("Duplicate entry '{}' for key '{}.{}'", &all[..end], t.name.split_once('.').map_or(&*t.name, |x| x.1), ix.map_or("PRIMARY", |ix| &ix.name))
 }
 
 /// A DEFAULT the column cannot hold: 1067, as MySQL, when the table is
@@ -670,9 +698,9 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &
         let dup = {
             let l = Layered { base: rd, batch };
             if l.get(&rk).is_some() {
-                Some(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)))
+                Some(duplicate(&t, None, &vals))
             } else {
-                entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, ix)| format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name))
+                entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, ix)| duplicate(&t, Some(ix), &vals))
             }
         };
         if let Some(d) = dup {
@@ -999,12 +1027,9 @@ pub fn commit_step(ins: &ast::Insert, c: &mut Committing, cat: &Catalog, rd: &dy
         let dup = {
             let l = Layered { base: rd, batch };
             if l.get(&r.rk).is_some() {
-                Some(format!("duplicate entry '{}' for the primary key", show(&r.vals, &t.pk)))
+                Some(duplicate(&t, None, &r.vals))
             } else {
-                r.entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, i)| {
-                    let ix = &t.indexes[*i];
-                    format!("duplicate entry '{}' for key '{}'", show(&r.vals, &ix.parts), ix.name)
-                })
+                r.entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()).map(|(_, _, _, i)| duplicate(&t, Some(&t.indexes[*i]), &r.vals))
             }
         };
         if let Some(d) = dup {
@@ -1427,7 +1452,7 @@ mod tests {
         run(&db, "INSERT INTO c (p, up, v) VALUES (8, 1, 'x9')").unwrap();
         assert_eq!(r("SELECT MAX(id) FROM c"), vec!["9"], "the AUTO_INCREMENT counter moved");
         let e = run(&db, "INSERT INTO c (p, v) VALUES (1, 'x9')");
-        assert!(e.as_ref().is_err_and(|e| e.to_lowercase().contains("duplicate entry 'x9'")), "{:?}", e);
+        assert!(e.as_ref().is_err_and(|e| e.contains("Duplicate entry 'x9'")), "{:?}", e);
         // The old id goes to the sweep.
         assert_ne!(Catalog::load(&db).unwrap().get("app.c").unwrap().id, old_id);
         while crate::ddl::sweep(&db).1.affected > 0 {
@@ -1590,6 +1615,47 @@ mod tests {
         let (mut same_err, mut parallel) = (0, 0);
         for sql in &stmts {
             let stmt = crate::parse_script(sql).unwrap().remove(0).stmt;
+    /// Measured on MySQL 8.0.45: applications read the key out of the text.
+    #[test]
+    fn duplicate_entries_are_told_as_mysql_does() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE du (id INT PRIMARY KEY, v VARCHAR(200), b VARBINARY(20), f DOUBLE, s FLOAT, i BIT(9), t TEXT, z BINARY(6), n INT, UNIQUE uv (v), UNIQUE ub (b), UNIQUE uf (f), UNIQUE us (s), UNIQUE ui (i), UNIQUE ut (t(4)), UNIQUE uz (z), UNIQUE un (n, b), UNIQUE ux ((n + 1)))");
+        d.ok("INSERT INTO du VALUES (1, 'Abc', x'00ff41', 1.5e20, 1.1, 5, 'some text', 'abc', 5), (2, CONCAT('a', REPEAT('é', 50)), NULL, 7.5e-9, NULL, NULL, NULL, NULL, NULL), (3, '😀x', NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+        for (cols, vals, value, key) in [
+            ("v", "'abc'", "abc", "uv"),
+            ("v", "CONCAT('A', REPEAT('é', 50))", "Aééééééééééééééééééééééééééééééé", "uv"),
+            ("v", "'😀x'", "?x", "uv"),
+            ("b", "x'00ff41'", "\\x00\\xFFA", "ub"),
+            ("f", "1.5e20", "1.5e20", "uf"),
+            ("f", "7.5e-9", "7.5e-9", "uf"),
+            ("s", "1.1", "1.1", "us"),
+            ("i", "5", "\\x00\\x05", "ui"),
+            ("t", "'SOMEthing'", "SOME", "ut"),
+            ("z", "'abc'", "abc", "uz"),
+            ("n", "5", "6", "ux"),
+        ] {
+            assert_eq!(d.err(&format!("INSERT INTO du (id, {}) VALUES (9, {})", cols, vals)), format!("Duplicate entry '{}' for key 'du.{}'", value, key));
+        }
+        assert_eq!(d.err("UPDATE du SET id = 1 WHERE id = 3"), "Duplicate entry '1' for key 'du.PRIMARY'");
+        d.ok("CREATE TABLE two (a INT, b INT)");
+        d.ok("INSERT INTO two VALUES (1, 2), (1, 2)");
+        assert_eq!(d.err("ALTER TABLE two ADD UNIQUE k (a, b)"), "Duplicate entry '1-2' for key 'two.k'");
+        assert_eq!(d.err("ALTER TABLE two ADD PRIMARY KEY (b)"), "Duplicate entry '2' for key 'two.PRIMARY'");
+    }
+
+    /// Unique keys are looked at in MySQL's order, not as written.
+    #[test]
+    fn the_row_a_key_meets_first() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE o (id INT PRIMARY KEY, a VARCHAR(20), c INT, UNIQUE ka (a(2)), UNIQUE kc (c), b INT NOT NULL UNIQUE, KEY n (c), e INT UNIQUE)");
+        assert_eq!(d.cat().get("app.o").unwrap().indexes.iter().map(|i| (i.name.clone(), i.id)).collect::<Vec<_>>(), [("b".into(), 4), ("kc".into(), 2), ("e".into(), 5), ("ka".into(), 1), ("n".into(), 3)]);
+        d.ok("INSERT INTO o VALUES (1,'abc',1,1,1),(2,'xyz',2,2,2),(3,'def',3,3,3)");
+        d.ok("INSERT INTO o VALUES (4,'abc',3,2,1) ON DUPLICATE KEY UPDATE a = 'hit'");
+        assert_eq!(d.q("SELECT id FROM o WHERE a = 'hit'"), "2");
+        assert_eq!(d.err("INSERT INTO o VALUES (4,'abc',3,9,1)"), "Duplicate entry '3' for key 'o.kc'");
+        assert_eq!(d.err("INSERT INTO o VALUES (4,'abc',9,9,1)"), "Duplicate entry '1' for key 'o.e'");
+    }
+
             let Stmt::Insert(ins) = &stmt else { unreachable!() };
             let cat = Catalog::load(&a).unwrap();
             let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
@@ -1653,7 +1719,7 @@ mod tests {
             assert!(run(&db, sql).unwrap_err().contains(want), "{}", sql);
         }
         let e = run(&db, "INSERT INTO users (email) VALUES ('bob@X.COM')").unwrap_err();
-        assert!(e.contains("duplicate entry") && e.contains("uq_email"), "{}", e);
+        assert!(e.contains("Duplicate entry") && e.contains("uq_email"), "{}", e);
         run(&db, "INSERT IGNORE INTO users (email) VALUES ('BOB@x.com'),('cat@x.com')").unwrap();
         let e = run(&db, "INSERT INTO users (id, email) VALUES (100, NULL)").unwrap_err();
         assert!(e.contains("cannot be NULL"), "{}", e);
@@ -1707,7 +1773,7 @@ mod tests {
         // Into itself: the query reads what was there before (MySQL too).
         assert_eq!(run(&db, "INSERT INTO a SELECT id + 100, v, t FROM a").unwrap().affected, 3);
         assert_eq!(rows(&db, "SELECT COUNT(*) FROM a"), vec![vec!["6".to_string()]]);
-        assert!(run(&db, "INSERT INTO a SELECT * FROM a").unwrap_err().contains("duplicate entry"));
+        assert!(run(&db, "INSERT INTO a SELECT * FROM a").unwrap_err().contains("Duplicate entry"));
         assert_eq!(run(&db, "INSERT IGNORE INTO a SELECT * FROM a").unwrap().affected, 0);
         // A parenthesized query, a union, ON DUPLICATE KEY after the query.
         run(&db, "INSERT INTO b (id, v) (SELECT id, 0 FROM a WHERE id < 3) ON DUPLICATE KEY UPDATE v = VALUES(v) + 1").unwrap();
@@ -1778,7 +1844,7 @@ mod tests {
         run(&db, "CREATE TABLE h (PRIMARY KEY (id)) ENGINE=InnoDB AS SELECT * FROM a WHERE 1 = 0").unwrap();
         assert_eq!(Catalog::load(&db).unwrap().get("app.h").unwrap().columns.len(), 6);
         // One batch: a row that fails leaves no table (as MySQL 8).
-        assert!(run(&db, "CREATE TABLE g (id INT PRIMARY KEY) AS SELECT 1 AS id UNION ALL SELECT 1").unwrap_err().contains("duplicate"));
+        assert!(run(&db, "CREATE TABLE g (id INT PRIMARY KEY) AS SELECT 1 AS id UNION ALL SELECT 1").unwrap_err().contains("Duplicate"));
         assert!(Catalog::load(&db).unwrap().get("app.g").is_none());
         assert!(run(&db, "CREATE TABLE f (PRIMARY KEY (id)) AS SELECT id, id FROM a").unwrap_err().contains("Duplicate column name"));
         assert!(run(&db, "CREATE TABLE e AS SELECT 1").unwrap_err().contains("already exists"));
@@ -2578,7 +2644,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         };
         run(&db, "CREATE TABLE fx (id INT PRIMARY KEY, v VARCHAR(20), j JSON, n INT, KEY lv ((LOWER(v))), UNIQUE KEY un ((n * 2)), KEY jc ((CAST(j->>'$.a' AS CHAR(10))), id))").unwrap();
         run(&db, "INSERT INTO fx VALUES (1, 'Abc', '{\"a\":\"x\"}', 1), (2, 'abc', '{\"a\":\"y\"}', 2), (3, 'Q', '{\"a\":\"x\"}', 3)").unwrap();
-        assert!(run(&db, "INSERT INTO fx VALUES (4, 'z', NULL, 1)").unwrap_err().to_ascii_lowercase().starts_with("duplicate entry '2' for key"));
+        assert!(run(&db, "INSERT INTO fx VALUES (4, 'z', NULL, 1)").unwrap_err().starts_with("Duplicate entry '2' for key"));
         assert_eq!(r("SELECT * FROM fx WHERE id = 1"), vec!["1,Abc,{\"a\": \"x\"},1"], "no hidden column in *");
         assert_eq!(r("SELECT id FROM fx WHERE LOWER(v) = 'abc' ORDER BY id"), vec!["1", "2"]);
         assert_eq!(r("SELECT id FROM fx WHERE fx.n * 2 = 4"), vec!["2"]);
@@ -2586,7 +2652,7 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         let cat = Catalog::load(&db).unwrap();
         let t = cat.get("app.fx").unwrap();
         assert_eq!(t.shown().len(), 4);
-        assert!(run(&db, "UPDATE fx SET n = 2 WHERE id = 3").unwrap_err().to_ascii_lowercase().starts_with("duplicate entry '4'"));
+        assert!(run(&db, "UPDATE fx SET n = 2 WHERE id = 3").unwrap_err().starts_with("Duplicate entry '4'"));
         run(&db, "UPDATE fx SET n = 10, v = 'QQ' WHERE id = 3").unwrap();
         assert_eq!(r("SELECT id FROM fx WHERE LOWER(v) = 'qq'"), vec!["3"], "the key follows an UPDATE");
         assert_eq!(r("SELECT id FROM fx WHERE n * 2 = 20"), vec!["3"]);

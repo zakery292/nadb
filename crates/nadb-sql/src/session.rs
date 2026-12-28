@@ -246,6 +246,6 @@ mod tests {
         d.s.modes = mode_bits("NO_AUTO_VALUE_ON_ZERO");
         d.ok("INSERT INTO t VALUES (0, 1/0, '2026-00-01', '0000-00-00')");
         assert_eq!(d.q("SELECT * FROM t ORDER BY id"), "0|NULL|2026-00-01|0000-00-00 00:00:00, 1|1|NULL|NULL, 7|NULL|NULL|NULL");
-        assert!(d.err("INSERT INTO t (id) VALUES (0)").contains("duplicate entry '0'"));
+        assert!(d.err("INSERT INTO t (id) VALUES (0)").contains("Duplicate entry '0'"));
     }
 }

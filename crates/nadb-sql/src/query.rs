@@ -23,7 +23,7 @@ use crate::ast::*;
 use crate::commontype::{as_conditions, as_numbers, as_united, shown_digits, unite, Sort};
 use crate::catalog::*;
 use crate::eval::{arith, compare, eval, lit_value, Ctx};
-use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, show, Batch, Layered, Outcome, Session};
+use crate::exec::{default_value, index_entry, pk_bytes, remove_row, row_key, Batch, Layered, Outcome, Session};
 use crate::value::*;
 
 #[path = "window.rs"]
@@ -6113,7 +6113,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
     remove_row(t, &old_rk, rd, batch)?;
     let l = Layered { base: rd, batch };
     if new_pk != old_pk && l.get(&new_rk).is_some() {
-        return Err(format!("duplicate entry '{}' for the primary key", show(&vals, &t.pk)));
+        return Err(crate::exec::duplicate(t, None, &vals));
     }
     let entries: Vec<(Vec<u8>, Vec<u8>, bool, usize)> = t
         .indexes
@@ -6125,8 +6125,7 @@ pub(crate) fn rewrite_row(t: &TableDef, old_pk: &[u8], old: &[Value], mut vals: 
         })
         .collect();
     if let Some((_, _, _, i)) = entries.iter().find(|(k, _, u, _)| *u && l.get(k).is_some()) {
-        let ix = &t.indexes[*i];
-        return Err(format!("duplicate entry '{}' for key '{}'", show(&vals, &ix.parts), ix.name));
+        return Err(crate::exec::duplicate(t, Some(&t.indexes[*i]), &vals));
     }
     batch.put(new_rk, row_encode(&vals));
     for (k, v, _, _) in entries {
@@ -7611,7 +7610,7 @@ mod tests {
         run(&db, "INSERT INTO users (id, email) VALUES (2, 'zz@x') ON DUPLICATE KEY UPDATE age = 50, name = CONCAT(name, age)").unwrap();
         assert_eq!(q(&db, "SELECT name, age, email FROM users WHERE id = 2"), vec![vec!["Bob50", "50", "b@x"]]);
         // An update that collides with another row's unique key is refused.
-        assert!(run(&db, "INSERT INTO users (id, email) VALUES (2, 'q@x') ON DUPLICATE KEY UPDATE email = 'c@x'").unwrap_err().contains("duplicate"));
+        assert!(run(&db, "INSERT INTO users (id, email) VALUES (2, 'q@x') ON DUPLICATE KEY UPDATE email = 'c@x'").unwrap_err().contains("Duplicate"));
         // Several rows, some new, some not, one statement.
         let o = run(&db, "INSERT INTO users (email, age) VALUES ('f@x', 1), ('b@x', 2), ('f@x', 3) ON DUPLICATE KEY UPDATE age = VALUES(age)").unwrap();
         assert_eq!(o.affected, 1 + 2 + 2);
@@ -7767,7 +7766,7 @@ mod tests {
         run(&db, "UPDATE u SET email = 'c@x' WHERE id = 3").unwrap();
         run(&db, "ALTER TABLE u ADD UNIQUE INDEX ue (email)").unwrap();
         let r = run(&db, "INSERT INTO u (email, score, n) VALUES ('a@x', 0, 9)");
-        assert!(r.is_err_and(|e| e.to_lowercase().contains("duplicate entry")));
+        assert!(r.is_err_and(|e| e.contains("Duplicate entry")));
         // The new index is used and agrees with the data.
         assert_eq!(q(&db, "SELECT id FROM u WHERE email = 'c@x'"), vec![vec!["3"]]);
         // MODIFY / CHANGE: type change keeps the values; rename follows into keys.
@@ -7814,11 +7813,11 @@ mod tests {
         run(&db, "ALTER TABLE p MODIFY tag BIGINT, MODIFY code VARCHAR(20) COLLATE utf8mb4_0900_ai_ci").unwrap();
         let keys: Vec<(String, String)> = q(&db, "SHOW INDEX FROM p").into_iter().map(|r| (r[2].clone(), r[4].clone())).collect();
         assert_eq!(keys, vec![("PRIMARY".to_string(), "code".to_string()), ("tag".to_string(), "tag".to_string())]);
-        assert!(run(&db, "INSERT INTO p VALUES ('x', 1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        assert!(run(&db, "INSERT INTO p VALUES ('x', 1)").unwrap_err().contains("Duplicate entry"));
         run(&db, "CREATE TABLE app.solo (code INT PRIMARY KEY)").unwrap();
         run(&db, "INSERT INTO solo VALUES (1)").unwrap();
         run(&db, "ALTER TABLE solo CHANGE code newcode BIGINT").unwrap();
-        assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().to_lowercase().contains("duplicate entry"));
+        assert!(run(&db, "INSERT INTO solo VALUES (1)").unwrap_err().contains("Duplicate entry"));
         assert!(run(&db, "ALTER TABLE solo MODIFY newcode BIGINT PRIMARY KEY").is_ok(), "restating the same inline key is fine");
         // Review (cf94b03): quoted text keeps its spacing through a rebuild.
         run(&db, "CREATE TABLE app.spaces (id INT PRIMARY KEY, txt VARCHAR(40) DEFAULT 'hello   world' COMMENT 'keep   gaps', u INT  UNIQUE  DEFAULT 7 COMMENT 'a  b')").unwrap();
@@ -7898,8 +7897,8 @@ mod tests {
         assert_eq!(q(&db, "SELECT COUNT(*) FROM users WHERE age = 30"), vec![vec!["0"]], "old index entries are gone");
         let o = run(&db, "UPDATE users SET name = 'Bob' WHERE id = 2").unwrap();
         assert_eq!((o.matched, o.affected), (1, 0), "unchanged rows match but do not change");
-        assert!(run(&db, "UPDATE users SET email = 'a@x' WHERE id = 2").unwrap_err().contains("duplicate"), "unique key");
-        assert!(run(&db, "UPDATE users SET id = 1 WHERE id = 2").unwrap_err().contains("duplicate"), "primary key");
+        assert!(run(&db, "UPDATE users SET email = 'a@x' WHERE id = 2").unwrap_err().contains("Duplicate"), "unique key");
+        assert!(run(&db, "UPDATE users SET id = 1 WHERE id = 2").unwrap_err().contains("Duplicate"), "primary key");
         run(&db, "UPDATE users SET id = 10 WHERE id = 2").unwrap();
         assert_eq!(q(&db, "SELECT name, email FROM users WHERE id = 10"), vec![vec!["Bob", "b@x"]]);
         assert_eq!(q(&db, "SELECT id FROM users WHERE email = 'b@x'"), vec![vec!["10"]], "unique entry follows the new key");

@@ -369,6 +369,7 @@ impl TableDef {
                 IndexKind::Fulltext | IndexKind::Spatial => return Err("FULLTEXT / SPATIAL indexes are not supported".into()),
             }
         }
+        let ids_listed = indexes.len() + 1;
         for (i, c) in ct.columns.iter().enumerate() {
             if c.inline_primary && pk.is_none() {
                 pk = Some(vec![Part { col: i, prefix: None, desc: false }]);
@@ -395,6 +396,21 @@ impl TableDef {
         for p in &pk {
             columns[p.col].nullable = false; // primary key columns are NOT NULL
         }
+        // In MySQL's order, which decides the row that ON DUPLICATE KEY UPDATE
+        // meets first: unique ones that cannot be NULL, other unique ones,
+        // those on a prefix, the rest. (Their numbers stay those of the list.)
+        let written = |id: u16| {
+            let n = usize::from(id) - 1;
+            let at = |f: &dyn Fn(&ast::Elem) -> bool| ct.elements.iter().position(|(e, _)| f(e));
+            match ct.indexes.iter().enumerate().filter(|(_, ix)| ix.kind != IndexKind::Primary).nth(n) {
+                Some((i, _)) => at(&|e| *e == ast::Elem::Index(i)),
+                None => ct.columns.iter().filter(|c| c.inline_unique).nth(n + 1 - ids_listed).and_then(|c| at(&|e| matches!(e, ast::Elem::Column(x) if *x == c.name))),
+            }
+        };
+        indexes.sort_by_cached_key(|ix| {
+            let any = |f: &dyn Fn(&Part) -> bool| ix.unique && ix.parts.iter().any(f);
+            (!ix.unique, any(&|p| columns[p.col].nullable), any(&|p| p.prefix.is_some()), written(ix.id), ix.id)
+        });
         let mut t = TableDef {
             id,
             name: full_name.to_string(),

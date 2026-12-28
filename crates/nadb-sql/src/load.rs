@@ -107,7 +107,7 @@ mod tests {
         assert!(Catalog::load(&to).unwrap().unfinished.is_none());
         assert_eq!(to.scan(&[], &LAST_KEY, usize::MAX), *all);
         assert!(go(&to, "one", Step::Rows(all.clone())).is_err());
-        assert!(to.err("INSERT INTO t (a) VALUES ('x')").contains("duplicate entry"));
+        assert!(to.err("INSERT INTO t (a) VALUES ('x')").contains("Duplicate entry"));
         to.ok("INSERT INTO t (a) VALUES ('z')");
         assert_eq!(to.q("SELECT id, a FROM t ORDER BY id"), "1|x, 2|y, 3|z");
         // The mark itself is never loaded.

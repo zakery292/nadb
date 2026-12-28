@@ -946,7 +946,7 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
         _ if d == "division by 0" => (1365, "22012"),
         _ if d == "invalid argument for logarithm" => (3020, "2201E"),
         _ if d.starts_with("unknown or incorrect time zone") => (1298, "HY000"),
-        _ if d.contains("duplicate entry") => (1062, "23000"),
+        _ if d.starts_with("duplicate entry '") => (1062, "23000"),
         _ if d.starts_with("savepoint ") && d.ends_with("does not exist") => (1305, "42000"),
         _ if d.contains("subquery returns more than 1 row") => (1242, "21000"),
         _ if d.contains("have a different number of columns") => (1222, "21000"),
@@ -1030,8 +1030,6 @@ pub fn error_code(kind: &str, detail: &str) -> (u16, &'static str) {
     }
 }
 
-/// Error text as MySQL writes it where drivers parse it (Sequelize reads
-/// the value and key out of "Duplicate entry 'v' for key 'k'").
 /// What the words of a statement make MySQL warn of (if it can be read).
 fn said_by_words(sql: &str) -> Warned {
     if !crate::warnings::may_warn(sql) {
@@ -1040,13 +1038,6 @@ fn said_by_words(sql: &str) -> Warned {
     match nadb_sql::lexer::tokenize(sql) {
         Ok(t) => nadb_sql::deprecated::notes(&t),
         Err(_) => Warned::default(),
-    }
-}
-
-fn mysql_message(detail: &str) -> String {
-    match detail.strip_prefix("duplicate entry") {
-        Some(rest) => format!("Duplicate entry{}", rest),
-        None => detail.to_string(),
     }
 }
 
@@ -1712,7 +1703,7 @@ impl Conn {
                 continue;
             }
             let code = if x.code == 0 { error_code("statement", &x.text).0 } else { x.code };
-            left.add(x.level, code, mysql_message(&x.text));
+            left.add(x.level, code, x.text);
         }
         left.n = n;
         self.warned.append(left);
@@ -3287,7 +3278,7 @@ impl Conn {
                 Some(c) if c > 0 => (c as u16, "42000"),
                 _ => error_code(&kind, &detail),
             };
-            self.err(code, state, &mysql_message(&detail));
+            self.err(code, state, &detail);
             return false;
         }
         self.hear_json(&j);
@@ -3568,8 +3559,7 @@ mod tests {
         assert_eq!(computed_long(col_type(Some("longtext"), &[]), "").code, 251);
         assert_eq!(computed_long(col_type(Some("longtext"), &[]), "t").code, 252);
         assert_eq!(computed_long(col_type(Some("text"), &[]), "").code, 252);
-        assert_eq!(error_code("statement", "duplicate entry 'a' for key 'ue'").0, 1062);
-        assert_eq!(mysql_message("duplicate entry 'a' for key 'ue'"), "Duplicate entry 'a' for key 'ue'");
+        assert_eq!(error_code("statement", "Duplicate entry 'a' for key 't.ue'").0, 1062);
         assert_eq!(error_code("syntax", "x").0, 1064);
         let mut out = Vec::new();
         binary_value(&mut out, &J::Str("2026-01-02 03:04:05.5".into()), &col_type(Some("datetime(1)"), &[]));
