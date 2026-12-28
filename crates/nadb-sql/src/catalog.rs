@@ -541,6 +541,12 @@ pub trait Reader {
     fn parallel(&self, _start: &[u8], _end: &[u8], _work: &ParWork) -> bool {
         false
     }
+    /// About how many entries are in [start, end), without reading them:
+    /// coarse, to be compared with another such number. None: not known, or
+    /// this reader records what is read (then few rows matter most).
+    fn about(&self, _start: &[u8], _end: &[u8]) -> Option<u64> {
+        None
+    }
     /// How many keys are in [start, end). Readers over a store walk the
     /// keys; others page through `scan` (so overlays see their own writes
     /// and record what they read).

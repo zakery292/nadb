@@ -36,7 +36,7 @@ const moments = (sql) => {
   return sql.replace(new RegExp(`\\b(${col})(=|<=>)(${col})\\b`, 'g'), (_, a, o, b) => `${u(a)}${o}${u(b)}`)
     .replace(new RegExp(`\\b(${col}) (NOT )?IN \\(SELECT (${col}) `), (_, a, n, b) => `${u(a)} ${n || ''}IN (SELECT ${u(b)} `)
     .replace('(g, ts) IN (SELECT g, ts ', '(g, UNIX_TIMESTAMP(ts)) IN (SELECT g, UNIX_TIMESTAMP(ts) ')
-    .replace(/(?<![(\w.])((?:\w\.)?ts)(?=<|>|=)|(?<=[<>=])(\w\.ts)\b/g, (x) => `CAST(${x} AS DATETIME)`)
+    .replace(/(?<![(\w.])((?:\w\.)?(?:ts|t3))(?=<|>|=| IN \('| BETWEEN )|(?<=[<>=])(\w\.ts)\b/g, (x) => `CAST(${x} AS DATETIME)`)
     .replace('PARTITION BY ts', 'PARTITION BY CONCAT(ts)').replace(/\bm[ig]\b/g, 'mn'); // (`mn`: the same rows, no key)
 };
 

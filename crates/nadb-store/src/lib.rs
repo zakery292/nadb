@@ -337,6 +337,18 @@ impl View {
         None
     }
 
+    /// About how many records are in [start, end), of all versions: from the
+    /// index in memory, nothing is read. Coarse (blocks of some hundred), to
+    /// be compared with another such number.
+    pub fn about(&self, start: &[u8], end: &[u8]) -> u64 {
+        let levels = self.levels.iter().map(|l| {
+            let from = l.partition_point(|t| t.last_key.as_slice() < start);
+            l[from..].iter().take_while(|t| t.first_key.as_slice() < end).map(|t| t.about(start, end)).sum::<u64>()
+        });
+        let mems = self.mems.iter().map(|m| m.about(start, end));
+        levels.chain(mems).chain(self.l0.iter().map(|t| t.about(start, end))).sum()
+    }
+
     /// Exact live-key count for [start, end).
     pub fn count_range(&self, start: &[u8], end: &[u8]) -> usize {
         let total = std::sync::atomic::AtomicUsize::new(0);

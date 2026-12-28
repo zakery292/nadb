@@ -589,7 +589,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                             } else if sql_queue.len() >= 1024 {
                                 let _ = reply.send("{\"ok\":false,\"error\":\"busy\"}".into());
                             } else {
-                                if is_small(&stmt) {
+                                if is_small(&db, &stmt) {
                                     small_at = Some(Instant::now());
                                 }
                                 sql_queue.push_back((db, text, stmt, prep, reply, tx));
@@ -883,7 +883,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             while small_ones && released.is_empty() && sql_queue.len() < 1024 {
                 match ev_rx.try_recv() {
                     Ok(Ev::Sql { db, text, stmt: Ok(Some(stmt)), prep, reply, tx }) if !matches!(stmt, Stmt::Other(_)) => {
-                        if is_small(&stmt) {
+                        if is_small(&db, &stmt) {
                             small_at = Some(Instant::now());
                         }
                         sql_queue.push_back((db, text, stmt, prep, reply, tx))
@@ -3020,6 +3020,9 @@ impl Reader for ViewReader {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         self.0.parallel(start, end, work)
     }
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        Some(self.0.about(start, end))
+    }
     fn count(&self, start: &[u8], end: &[u8]) -> usize {
         self.0.count_range(start, end)
     }
@@ -3128,9 +3131,9 @@ fn is_bulk(st: &Stmt) -> bool {
 /// One that somebody waits for beside INSERTs of many rows. (Not nadb's own:
 /// each connection reads its account again every second, and with 64 of them
 /// the INSERTs were held back with nothing beside them. P293.)
-fn is_small(st: &Stmt) -> bool {
+fn is_small(db: &str, st: &Stmt) -> bool {
     let own = match st {
-        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref() == Some("nadb_system")),
+        Stmt::Select(s) => s.from.as_ref().is_some_and(|t| t.db.as_deref().unwrap_or(db) == "nadb_system"),
         Stmt::EndTemporary { .. } => true,
         _ => false,
     };
@@ -4108,6 +4111,10 @@ impl Reader for TxReader<'_> {
     fn parallel(&self, start: &[u8], end: &[u8], work: &nadb_sql::catalog::ParWork) -> bool {
         // (Staged writes and the record of reads are one thread's.)
         self.batch.is_empty() && self.log.is_none() && self.base.parallel(start, end, work)
+    }
+
+    fn about(&self, start: &[u8], end: &[u8]) -> Option<u64> {
+        if self.batch.is_empty() && self.log.is_none() { self.base.about(start, end) } else { None }
     }
 
     fn visit(&self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {

@@ -516,8 +516,12 @@ compared by `compat/parts/moments.js`):
   `GROUP BY`, `DISTINCT`, `UNION`, `COUNT(DISTINCT ts)`, `PARTITION BY`,
   `MIN` and `MAX`. (By a key, or when it sorts, MySQL gives two groups that
   both read 01:30.)
-- **A time in the statement**, `ts = '2026-10-25 01:30:00'`, finds by a key the
-  first of the two and without one both, as in MySQL.
+- **A time in the statement** or in a parameter, `ts = '2026-10-25 01:30:00'`,
+  `IN`, `BETWEEN`, `<=`, is what the clock says too: both moments, by a key and
+  without one, so an UPDATE or DELETE changes the same rows whatever the plan.
+  (MySQL finds only the first of the two by a key.) `ts` written with an offset,
+  `'2026-10-25 01:30:00+00:00'`, is turned into the time of the zone first; to find
+  one of the two, compare `UNIX_TIMESTAMP(ts)`.
 
 ## CHECK constraints
 
@@ -634,9 +638,7 @@ not look again.) To mend a table:
   list): `SET` of anything but the settings above.
 - Named time zones, in the hour that is twice: MySQL's own answer depends on
   whether it reads by an index (then a time is the first moment that reads so)
-  or not (then both). nadb does as MySQL for `=`, `<` ... and `IN` of constants;
-  which index is read may differ. Joins, subqueries and groups have one answer:
-  see "Named time zones".
+  or not (then both). nadb has one answer, by an index too: see "Named time zones".
   A parameter with an offset of its own (`+00:00`) keeps its moment (MySQL: only a
   literal). `=` a time that is missing finds nothing (MySQL by an index: the moment of the
   jump). Zones that count leap seconds (`right/...`) are refused.

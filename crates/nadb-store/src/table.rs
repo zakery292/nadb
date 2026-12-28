@@ -512,6 +512,13 @@ impl Table {
         self.index[from..].iter().map(|e| (e.key.as_slice(), e.len as usize)).take_while(move |(k, _)| *k < end)
     }
 
+    /// About how many records are in [start, end): by whole blocks.
+    pub(super) fn about(&self, start: &[u8], end: &[u8]) -> u64 {
+        let at = |key: &[u8]| self.index.partition_point(|e| e.key.as_slice() < key);
+        let blocks = at(end).saturating_sub(at(start)) as u64;
+        blocks * self.count / (self.index.len() as u64).max(1)
+    }
+
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let nbits = self.bloom.len() as u64 * 64;
         let h = fnv64(key);

@@ -642,6 +642,7 @@ impl Buffer {
         if by_index.is_some_and(|p| plan.as_ref().is_none_or(|q| p.score > q.score)) {
             return None;
         }
+        let plan = plan.filter(|p| !super::too_wide(&sources[j].def, p, rd));
         let (mut probe, mut mine, mut modes) = (Vec::new(), Vec::new(), Vec::new());
         for c in conds {
             let Expr::Binary(op, a, b) = c else { continue };
@@ -810,7 +811,7 @@ impl<'b> Joins<'b> {
                 if step.spare.get().is_none() {
                     let most = step.found.get().saturating_mul(6);
                     // (Counted first, which is cheaper than to give up.)
-                    let ranges = match plan_for(src, j, &own(j, &step.conds, sources), sources, &vec![None; sources.len()], ctx) {
+                    let ranges = match plan_worth(src, j, &own(j, &step.conds, sources), sources, &vec![None; sources.len()], self.rd, ctx) {
                         Some(p) => merge_ranges(&p.ranges),
                         None => vec![(prefix(id, 0), prefix(id, 1))],
                     };
@@ -869,7 +870,7 @@ impl<'b> Joins<'b> {
             step.probed.set(step.probed.get() + 1);
         }
         let settled = matches!((&key, step.agreed.get()), (Some(Key::Bytes(_)), Some(true)));
-        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else { plan_for(src, j, &step.conds, sources, row, ctx) };
+        let plan = if settled && !(first && j > 0 && step.probed.get() == 2) { None } else if j == 0 { plan_worth(src, j, &step.conds, sources, row, self.rd, ctx) } else { plan_for(src, j, &step.conds, sources, row, ctx) };
         if let (Some(f), Some(Key::Bytes(_)), None) = (&step.fast, &key, step.agreed.get()) {
             step.agreed.set(Some(plan.as_ref().is_some_and(|p| f.is(p))));
         }
@@ -1444,7 +1445,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     let t = &sources[0].def;
     let n = sources.len();
     let none: Row = vec![None; n];
-    let (start, end) = match plan_for(&sources[0], 0, &own(0, filter, sources), sources, &none, ctx) {
+    let (start, end) = match plan_worth(&sources[0], 0, &own(0, filter, sources), sources, &none, rd, ctx) {
         None => (prefix(t.id, 0), prefix(t.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),
@@ -1468,7 +1469,7 @@ fn lead(sources: &Sources, filter: &[Expr], how: &Lead, rd: &dyn Reader, ctx: &m
     if let &[x] = &x[..] {
         let j = order.iter().position(|&o| o == x).unwrap();
         let few = BY_INDEX / MANY;
-        let ranges = match plan_for(&sources[j], j, &own(j, filter, sources), sources, &none, ctx) {
+        let ranges = match plan_worth(&sources[j], j, &own(j, filter, sources), sources, &none, rd, ctx) {
             Some(p) => merge_ranges(&p.ranges),
             None => vec![(prefix(sources[j].def.id, 0), prefix(sources[j].def.id, 1))],
         };

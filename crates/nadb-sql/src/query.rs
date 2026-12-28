@@ -2359,12 +2359,26 @@ fn text_key(kind: &Kind) -> TextKey {
 /// text probe; None when it cannot narrow (not text, control characters).
 fn text_form(v: &Value, prefix: Option<u32>) -> Option<Vec<u8>> {
     let Value::Text(t) = v else { return None };
-    let mut f = fold(t.trim_end_matches(' '));
+    // (The mark of the later of two hours is one of a time's own.)
+    form_bytes(fold(t.trim_end_matches(' ')), prefix, crate::zone::named() && crate::zone::is_later(v))
+}
+
+/// The same for a key of `kind`: under a binary collation the text as it is.
+/// (Without its spaces at the end, and with none that has control
+/// characters: where shorter texts are padded, those come before a space.)
+fn text_form_of(v: &Value, kind: &Kind) -> Option<Vec<u8>> {
+    match (v, kind) {
+        (Value::Text(t), Kind::Text { mode: TextMode::Exact { .. }, .. }) => form_bytes(t.trim_end_matches(' ').to_string(), None, false),
+        _ => text_form(v, None),
+    }
+}
+
+fn form_bytes(mut f: String, prefix: Option<u32>, marked: bool) -> Option<Vec<u8>> {
     if let Some(p) = prefix {
         f = f.chars().take(p as usize).collect::<String>().trim_end_matches(' ').to_string();
     }
     // (But for the mark of a time in the later of two equal hours.)
-    if f.chars().any(|c| (c as u32) < 0x20) && !(crate::zone::named() && crate::zone::is_later(v)) {
+    if f.chars().any(|c| (c as u32) < 0x20) && !marked {
         return None;
     }
     let mut out = vec![1u8];
@@ -2466,9 +2480,9 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 // (In a key a TIMESTAMP finds its own moment.)
                 let own = if op == "=" && sources[si].def.columns[col].stamp { crate::zone::sought(other, &look) } else { None };
                 // (One that is there twice, found by what is no TIMESTAMP,
-                // is both; a range goes to the later: P286.)
-                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(other);
-                let Some(v) = own.or_else(|| val(other, ctx)) else { continue };
+                // is both; a range goes to the later: P286, P302.)
+                let twice = own.is_none() && sources[si].def.columns[col].stamp && crate::zone::named();
+                let Some(v) = own.or_else(|| val(other, ctx).map(|v| if twice { crate::zone::clock(v) } else { v })) else { continue };
                 let (later, end) = if twice { (crate::zone::later(&v), crate::zone::range_end(&v)) } else { (None, None) };
                 if v.is_null() {
                     // col = NULL / col < NULL is never true.
@@ -2507,7 +2521,8 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 }
                 let vals: Option<Vec<Value>> = list.iter().map(|x| val(x, ctx)).collect();
                 let Some(mut vals) = vals else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && list.iter().any(crate::zone::by_row) {
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    vals = vals.into_iter().map(crate::zone::clock).collect();
                     vals.extend(vals.clone().iter().filter_map(crate::zone::later));
                 }
                 by_col.entry(col).or_default().push(Cond::Eq(vals.into_iter().filter(|v| !v.is_null()).collect()));
@@ -2517,8 +2532,14 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
                 if !(known(lo) && known(hi)) {
                     continue;
                 }
-                let (Some(l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
-                if sources[si].def.columns[col].stamp && crate::zone::named() && crate::zone::by_row(hi) {
+                // (Under another collation it is not one range of the key's.)
+                let folded = exact_key(&sources[si].def.columns[col].kind);
+                if [lo, hi].iter().any(|x| if folded { matches!(crate::eval::expr_mode(x, ctx), Some(TextMode::Folded { .. })) } else { crate::eval::always_exact(x, ctx) }) {
+                    continue;
+                }
+                let (Some(mut l), Some(mut h)) = (val(lo, ctx), val(hi, ctx)) else { continue };
+                if sources[si].def.columns[col].stamp && crate::zone::named() {
+                    (l, h) = (crate::zone::clock(l), crate::zone::clock(h));
                     h = crate::zone::range_end(&h).unwrap_or(h);
                 }
                 by_col.entry(col).or_default().push(Cond::Range { lo: Some((l, true)), hi: Some((h, true)) });
@@ -2526,9 +2547,13 @@ fn conditions(si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &m
             // s LIKE 'dev%': every match begins with 'dev' in the form the key
             // holds, and so does every key of a range from 'dev' to 'dev'.
             Expr::Like { e, pat, not: false } => {
-                let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { mode: TextMode::Folded { .. }, members: None, .. })) else { continue };
+                let Some(col) = colof(e).filter(|c| matches!(&sources[si].def.columns[*c].kind, Kind::Text { members: None, .. })) else { continue };
+                let exact = exact_key(&sources[si].def.columns[col].kind);
+                if exact && matches!(crate::eval::expr_mode(pat, ctx), Some(TextMode::Folded { .. })) {
+                    continue;
+                }
                 let Some(Value::Text(p)) = Some(pat).filter(|p| known(p)).and_then(|p| val(p, ctx)) else { continue };
-                let start: String = fold(&p).chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
+                let start: String = if exact { p.to_string() } else { fold(&p) }.chars().take_while(|c| !matches!(c, '%' | '_' | '\\')).collect();
                 if !start.trim_end_matches(' ').is_empty() {
                     let v = Value::Text(start.into());
                     by_col.entry(col).or_default().push(Cond::Range { lo: Some((v.clone(), true)), hi: Some((v, true)) });
@@ -2608,27 +2633,31 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
         // Bounds on the first of them. Wider is fine: rows are checked again.
         let (mut lo, mut hi) = (pre.clone(), prefix_end(&pre));
         let mut range = false;
-        if let Some(p) = first.filter(|p| !p.desc) {
+        if let Some(p) = first {
             let kind = &t.columns[p.col].kind;
             let key = |v: &Value| -> Option<Vec<u8>> {
-                let mut k = pre.clone();
-                if text_key(kind) == TextKey::No {
-                    key_encode(&mut k, &exact(v, kind)?, kind, None, false);
-                } else {
-                    k.extend(text_form(v, None)?);
+                if text_key(kind) != TextKey::No {
+                    return text_form(v, None);
                 }
+                let mut k = Vec::new();
+                key_encode(&mut k, &exact(v, kind)?, kind, None, false);
                 Some(k)
             };
+            let (mut low, mut high): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
             for c in by_col.get(&p.col).into_iter().flatten() {
                 let Cond::Range { lo: l, hi: h } = c else { continue };
                 if let Some(k) = l.as_ref().and_then(|(v, _)| key(v)) {
-                    lo = lo.max(k);
-                    range = true;
+                    low = low.max(Some(k));
                 }
-                if let Some(k) = h.as_ref().and_then(|(v, _)| key(v)) {
-                    hi = hi.min(prefix_end(&k));
-                    range = true;
+                if let Some(k) = h.as_ref().and_then(|(v, _)| key(v)).map(|k| prefix_end(&k)) {
+                    high = Some(high.map_or(k.clone(), |h| h.min(k)));
                 }
+            }
+            if low.is_some() || high.is_some() {
+                range = true;
+                let (from, to) = text_range(low, high, p.desc);
+                lo = [&pre[..], &from.unwrap_or_default()].concat();
+                hi = to.map_or(hi, |to| [&pre[..], &to].concat());
             }
         }
         let score = (fixed.len(), range, false);
@@ -2647,6 +2676,24 @@ fn ordered_plan(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>, order: &[(usiz
 
 fn plan_for(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, ctx: &mut Ctx) -> Option<Plan> {
     plan_from(&src.def, &conditions(si, conds, sources, bound, ctx))
+}
+
+/// `plan_for`, but None where the plan would read so much of an index that
+/// reading the rows as they lie costs less: each entry leads to a row
+/// elsewhere, some four times the work of a row read in passing.
+fn plan_worth(src: &Source, si: usize, conds: &[Expr], sources: &Sources, bound: &Row, rd: &dyn Reader, ctx: &mut Ctx) -> Option<Plan> {
+    plan_for(src, si, conds, sources, bound, ctx).filter(|p| !too_wide(&src.def, p, rd))
+}
+
+/// An index of fewer entries is read either way in no time.
+const WIDE_FROM: u64 = 20_000;
+
+fn too_wide(t: &TableDef, p: &Plan, rd: &dyn Reader) -> bool {
+    let Some(ix) = p.index.map(|i| &t.indexes[i]) else { return false };
+    let start = prefix(t.id, ix.id);
+    let Some(all) = rd.about(&start, &prefix_end(&start)).filter(|&n| n >= WIDE_FROM) else { return false };
+    let read: u64 = merge_ranges(&p.ranges).iter().filter_map(|(a, b)| rd.about(a, b)).sum();
+    read * 4 > all
 }
 
 fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
@@ -2681,10 +2728,10 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
             if tk == TextKey::Never {
                 break;
             }
-            if tk == TextKey::Exact && (eq.is_none() || p.prefix.is_some()) {
+            if tk == TextKey::Exact && (p.prefix.is_some() || eq.is_none() && !matches!(kind, Kind::Text { members: None, .. })) {
                 break;
             }
-            if !matches!(tk, TextKey::No | TextKey::Exact) {
+            if !matches!(tk, TextKey::No | TextKey::Exact) || tk == TextKey::Exact && eq.is_none() {
                 // Text: equal under `compare` = same folded form, trailing
                 // spaces aside. Unless the key is exactly that form, read
                 // every key that starts with it followed by a byte below
@@ -2724,14 +2771,14 @@ fn plan_from(t: &TableDef, by_col: &HashMap<usize, Vec<Cond>>) -> Option<Plan> {
                 for c in conds.into_iter().flatten() {
                     if let Cond::Range { lo: l, hi: h } = c {
                         if let Some((v, _)) = l {
-                            match text_form(v, None) {
+                            match text_form_of(v, kind) {
                                 Some(f) if lo.as_ref().is_none_or(|x| f > *x) => lo = Some(f),
                                 Some(_) => {}
                                 None => ok = false,
                             }
                         }
                         if let Some((v, _)) = h {
-                            match text_form(v, None) {
+                            match text_form_of(v, kind) {
                                 Some(f) => {
                                     let e = prefix_end(&f);
                                     if hi.as_ref().is_none_or(|x| e < *x) {
@@ -3550,6 +3597,10 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         one.pk = vec![Part { ..parts[n].clone() }];
         one.indexes.clear();
         let only: HashMap<usize, Vec<Cond>> = conditions(0, filter, sources, &vec![None], &mut ctx2.borrow_mut()).into_iter().filter(|(c, _)| *c == v).collect();
+        // (Both of two equal hours: no one range.)
+        if only.values().flatten().any(|c| matches!(c, Cond::Eq(v) if v.iter().any(crate::zone::is_later))) {
+            return None;
+        }
         let plan = plan_from(&one, &only)?;
         let of = prefix(t.id, 0);
         let lo = plan.ranges.iter().map(|r| &r.0).min()?.strip_prefix(&of[..])?.to_vec();
@@ -3558,12 +3609,15 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         Some((lo, hi))
     });
     let (mut walked, mut refused) = (0, 0);
+    // In a named zone the bytes of two keys do not tell which time is later
+    // (with KEY (ts DESC) groups were left out): the reader knows.
+    let odd = crate::zone::named() && crate::zone::has_stamp(t);
     // The first row (from the back: the last) of a range that passes.
     // `had`: the first of the group, which was read to find it.
     let find = |lo: &[u8], hi: &[u8], back: bool, had: &(Vec<u8>, Vec<u8>), refused: &mut usize, kept: usize| -> Option<Option<Row>> {
         let (mut lo, mut hi, mut page) = (lo.to_vec(), hi.to_vec(), 1);
-        let mut had = Some(had).filter(|h| !back && h.0 >= lo);
-        while lo < hi {
+        let mut had = Some(had).filter(|h| !back && !odd && h.0 >= lo);
+        while odd || lo < hi {
             let rows = match had.take() {
                 Some(h) if h.0 < hi => vec![h.clone()],
                 Some(_) => break,
@@ -3599,8 +3653,8 @@ fn group_extrema(how: &Grouping, sources: &Sources, shown: &[&Expr], filter: &[E
         }
         Some(None)
     };
-    for (mut lo, hi) in ranges {
-        while lo < hi {
+    for (mut lo, hi) in ranges.into_iter().filter(|(lo, hi)| lo < hi) {
+        while odd || lo < hi {
             // Avoid a seek per row on high-cardinality keys. Occasionally
             // sample a short page and abandon this plan if groups are tiny.
             let sample = walked % 64 == 32;
@@ -3705,7 +3759,7 @@ fn group_parallel(how: &Grouping, sources: &Sources, filter: &[Expr], subquery: 
     if subquery || !how.splits() || !filter.iter().all(pure) {
         return None;
     }
-    let (start, end) = match plan_for(src, 0, filter, sources, &vec![None], ctx) {
+    let (start, end) = match plan_worth(src, 0, filter, sources, &vec![None], rd, ctx) {
         None => (prefix(src.def.id, 0), prefix(src.def.id, 1)),
         Some(p) if p.index.is_none() => match &merge_ranges(&p.ranges)[..] {
             [(a, b)] => (a.clone(), b.clone()),
@@ -4149,11 +4203,7 @@ fn bind_outer(sel: &Select, cat: &Catalog, s: &Session, outer: &dyn Fn(Option<&s
             Some(match modes.1.as_ref().and_then(|f| f(q, n)) {
                 Some(Kind::Date) => Expr::Cast { e: Box::new(lit), ty: "date".into() },
                 // (A TIMESTAMP of the later of two equal hours: zone::sought.)
-                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| {
-                    let e = Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) };
-                    // (zone::by_row knows it by this.)
-                    if crate::zone::named() { Expr::Func(crate::eval::AS_COLUMN.into(), vec![e]) } else { e }
-                }),
+                Some(Kind::DateTime { fsp }) => crate::zone::moment_lit(q, n, fsp, outer).unwrap_or_else(|| Expr::Cast { e: Box::new(lit), ty: format!("datetime({})", fsp) }),
                 // (Leader, after d9a81b0: (SELECT b.t < '5:0:0') read the
                 // text as a text, not as a time as next to the column.)
                 Some(Kind::Time { fsp }) => Expr::Func(crate::eval::AS_COLUMN.into(), vec![Expr::Cast { e: Box::new(lit), ty: format!("time({})", fsp) }]),
@@ -4955,6 +5005,9 @@ impl Reader for Derived<'_> {
     }
     fn parallel(&self, s: &[u8], e: &[u8], work: &crate::catalog::ParWork) -> bool {
         !derived_key(s) && self.base.parallel(s, e, work)
+    }
+    fn about(&self, s: &[u8], e: &[u8]) -> Option<u64> {
+        if derived_key(s) { None } else { self.base.about(s, e) }
     }
     fn visit_where(&self, s: &[u8], e: &[u8], keep: &(dyn Fn(&[u8]) -> bool + Sync), f: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
         if derived_key(s) {
@@ -8451,6 +8504,32 @@ mod tests {
     }
 
     #[test]
+    fn ranges_of_a_binary_text_key() {
+        let db = Mem::default();
+        for (n, coll) in ["utf8mb4_bin", "utf8mb4_0900_bin"].iter().enumerate() {
+            for (m, desc) in ["", " DESC"].iter().enumerate() {
+                let t = format!("t{}{}", n, m);
+                let cols = format!("(id INT PRIMARY KEY, b VARCHAR(12) COLLATE {}", coll);
+                run(&db, &format!("CREATE TABLE {} {}, KEY b(b{}))", t, cols, desc)).unwrap();
+                run(&db, &format!("CREATE TABLE {}p {})", t, cols)).unwrap();
+                let texts = ["dev", "DEV", "dev ", "dev1", "de", "", "zz", "d\u{e9}v", "a b", "a", "a\\t", "a\\tb", "d", "Z", "\u{1F600}x", "de\\0v"];
+                let rows = (0..320).map(|i| format!("({},'{}')", i, texts[i % 16])).collect::<Vec<_>>().join(",");
+                for x in [t.clone(), format!("{}p", t)] {
+                    run(&db, &format!("INSERT INTO {} VALUES {}", x, rows)).unwrap();
+                }
+                for (c, most) in [
+                    ("b LIKE 'dev%'", 130), ("b LIKE 'zz%'", 45), ("b LIKE 'DE%'", 45), ("b LIKE 'q%'", 5), ("b LIKE 'd_v'", 300), ("b LIKE 'a %'", 170), ("b > 'dev'", 330), ("b >= 'zz'", 90), ("b < 'Z'", 250), ("b <= 'a'", 330),
+                    ("b < 'a '", 330), ("b > 'a'", 700), ("b BETWEEN 'dev' AND 'dev1'", 130), ("b BETWEEN 'DEV' AND 'dev'", 700), ("b > 'a\\t'", 700), ("b < ''", 700), ("b >= 'd' AND b < 'e'", 330), ("b LIKE 'Z%' COLLATE utf8mb4_0900_ai_ci", 330),
+                ] {
+                    let sql = format!("SELECT id FROM {} WHERE {} ORDER BY id", t, c);
+                    assert_eq!(q(&db, &sql), q(&db, &sql.replace(&t, &format!("{}p", t))), "{} {} {}", c, coll, desc);
+                    assert!(reads(&db, &sql) <= most, "{}: {}", c, reads(&db, &sql));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn texts_and_dates_in_a_descending_key() {
         let db = Mem::default();
         let cols = "id INT PRIMARY KEY, g INT, d DATE, m DATETIME(3), s VARCHAR(12), n VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, e ENUM('x','b','a')";
@@ -8479,6 +8558,12 @@ mod tests {
         for (sql, most) in [
             ("SELECT m FROM a WHERE g = 2 ORDER BY m DESC LIMIT 3", 20),
             ("SELECT m FROM a WHERE g = 2 ORDER BY m LIMIT 9", 40),
+            ("SELECT m FROM a WHERE g = 2 AND m < '2026-01-20' ORDER BY m DESC LIMIT 3", 20),
+            ("SELECT m FROM a WHERE g = 2 AND m > '2026-01-20' ORDER BY m LIMIT 3", 20),
+            ("SELECT m FROM a WHERE g = 2 AND m >= '2026-01-20 10:00:00' AND m <= '2026-01-22' ORDER BY m DESC", 60),
+            ("SELECT d FROM a WHERE d > '2026-04-01' ORDER BY d LIMIT 3", 30),
+            ("SELECT d FROM a WHERE d <= '2026-04-01' ORDER BY d DESC LIMIT 3", 20),
+            ("SELECT d FROM a WHERE d < '2026-01-02' ORDER BY d DESC", 99),
             ("SELECT id FROM a WHERE s = 'zz' ORDER BY id LIMIT 3", 20),
             ("SELECT id FROM a WHERE e = 'x' ORDER BY id DESC LIMIT 3", 20),
             ("SELECT x.id, y.id FROM b x JOIN a y ON y.d = x.d WHERE x.id < 9 ORDER BY 1, 2", 900),
@@ -8651,6 +8736,28 @@ mod tests {
         // Without rows ALL is true and ANY false, also for a NULL.
         assert_eq!(r("SELECT NULL > ALL (SELECT x FROM a WHERE id=9), NULL > ANY (SELECT x FROM a WHERE id=9), NULL > ALL (SELECT id FROM a)"), "1,0,NULL");
         assert_eq!(r("SELECT 1 = ANY (SELECT x FROM a), 11 > SOME (SELECT x FROM a), 100 > ALL (SELECT x FROM a), 1 > ALL (SELECT x FROM a)"), "NULL,1,NULL,0");
+        // LIMIT in a subquery of IN, ANY, SOME or ALL is MySQL 8.0's 1235,
+        // through a UNION and in the brackets of a list of one too; a
+        // scalar subquery and a derived table may have one.
+        for sql in [
+            "SELECT id FROM a WHERE x IN (SELECT x FROM b LIMIT 1)",
+            "SELECT id FROM a WHERE x NOT IN (SELECT x FROM b ORDER BY x LIMIT 0)",
+            "SELECT id FROM a WHERE x = ANY (SELECT x FROM b LIMIT 1)",
+            "SELECT id FROM a WHERE x <> ALL (SELECT x FROM b LIMIT 1 OFFSET 1)",
+            "SELECT x IN (SELECT x FROM b UNION SELECT 5 LIMIT 1) FROM a",
+            "SELECT id FROM a WHERE x IN ((SELECT x FROM b LIMIT 1))",
+            "SELECT id FROM a WHERE x > ALL (SELECT x FROM b LIMIT 1)",
+        ] {
+            assert!(err(sql).contains("doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'"), "{}: {}", sql, err(sql));
+        }
+        assert_eq!(r("SELECT id FROM a WHERE x IN (SELECT x FROM (SELECT x FROM b ORDER BY id LIMIT 1) t)"), "1");
+        assert_eq!(r("SELECT id FROM a WHERE x IN ((SELECT x FROM b ORDER BY id LIMIT 1), 40) ORDER BY id"), "1 4");
+        // A subquery whose first member is in brackets.
+        assert_eq!(r("SELECT id FROM a WHERE x IN ((SELECT x FROM b WHERE id = 1) UNION SELECT 40) ORDER BY id"), "1 4");
+        assert_eq!(r("SELECT id FROM a WHERE x = ANY ((SELECT x FROM b WHERE id = 1) UNION (SELECT 40)) ORDER BY id"), "1 4");
+        assert_eq!(r("SELECT COUNT(*) FROM a WHERE EXISTS ((SELECT 1 FROM b WHERE id = 9) UNION SELECT 1)"), "4");
+        assert_eq!(r("SELECT ((SELECT x FROM b WHERE id = 1) UNION SELECT 3 LIMIT 1), ((SELECT 7)), ((SELECT 7) + 1)"), "10,7,8");
+        assert!(err("SELECT id FROM a WHERE x IN ((SELECT x FROM b WHERE id = 1) LIMIT 1)").contains("LIMIT & IN/ALL/ANY/SOME"));
         assert_eq!(r("SELECT 'a%c' LIKE 'a|%c' ESCAPE '|', 'abc' LIKE 'a|%c' ESCAPE '|', 'a|' LIKE 'a||' ESCAPE '|'"), "1,0,1");
         assert_eq!(r("SELECT * FROM a JOIN b USING (id) ORDER BY id"), "1,10,p%q,10,7 2,20,b_c,21,8");
         assert_eq!(r("SELECT * FROM a NATURAL RIGHT JOIN b ORDER BY id"), "1,10,7,p%q 2,21,8,NULL 5,50,9,NULL");

@@ -247,6 +247,37 @@ impl<'a> Parser<'a> {
     fn sel_at(&self, n: usize) -> bool {
         self.is_kw_at(n, "SELECT") || self.is_kw_at(n, "WITH") || self.is_kw_at(n, "TABLE") || (self.is_kw_at(n, "VALUES") && self.is_kw_at(n + 1, "ROW"))
     }
+    /// A query from token `n` on: one as `sel_at` says, or one whose first
+    /// member is in brackets, `(SELECT ...) UNION ...` or `(SELECT ...)
+    /// LIMIT 1` (where a bracket alone would be a value, `((SELECT 1))`).
+    fn query_at(&self, n: usize) -> bool {
+        if self.sel_at(n) {
+            return true;
+        }
+        let mut k = n;
+        while matches!(self.peek_at(k), Tok::Sym("(")) {
+            k += 1;
+        }
+        if k == n || !self.sel_at(k) {
+            return false;
+        }
+        let (mut depth, mut i) = (0usize, n);
+        loop {
+            match self.peek_at(i) {
+                Tok::Sym("(") => depth += 1,
+                Tok::Sym(")") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::End => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        ["UNION", "EXCEPT", "INTERSECT", "ORDER", "LIMIT"].iter().any(|w| self.is_kw_at(i + 1, w))
+    }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.bump();
@@ -2762,7 +2793,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("IN") {
             self.expect_sym("(")?;
-            if self.sel_at(0) {
+            if self.query_at(0) {
                 let sel = self.select()?;
                 self.expect_sym(")")?;
                 return self.in_subquery(l, sel, not);
@@ -2943,7 +2974,7 @@ impl<'a> Parser<'a> {
         }
         match self.peek().clone() {
             Tok::Num(_) | Tok::Str(_) => Ok(Expr::Lit(self.literal()?)),
-            Tok::Sym("(") if self.sel_at(1) => {
+            Tok::Sym("(") if self.query_at(1) => {
                 self.bump();
                 let sel = self.select()?;
                 self.expect_sym(")")?;
@@ -2951,7 +2982,7 @@ impl<'a> Parser<'a> {
                 self.rows += rows::unread(&e);
                 Ok(e)
             }
-            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.sel_at(2) => {
+            Tok::Word(w) if w.eq_ignore_ascii_case("EXISTS") && matches!(self.peek_at(1), Tok::Sym("(")) && self.query_at(2) => {
                 self.bump();
                 self.bump();
                 let sel = self.select()?;
