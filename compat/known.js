@@ -96,6 +96,8 @@ module.exports = [
     when: (d) => typesAll(d, (x, y) => (/ int$/.test(x) && / int unsigned$/.test(y)) || / text, no values$/.test(x)),
     reason: 'a computed column of unsigned numbers is typed as signed' },
   { id: 'bytes-as-number-type', open: true, part: 'fixed-bytes', kind: 'type', sql: /^SELECT id,b\+1 FROM/, reason: 'a binary string in arithmetic is typed as INT, not DOUBLE' },
+  { id: 'json-search-order', open: true, part: 'json', kind: 'wrong', sql: /JSON_SEARCH\(j,'all',[^)]*\*\*/,
+    when: (d) => every(d, (c) => c.nadb && c.mysql && [...c.nadb].sort().join('') === [...c.mysql].sort().join('')), reason: 'JSON_SEARCH with ** in the path: the same places in another order' },
   { id: 'sum-of-division', open: true, part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(.*(\/|%|DIV)/, when: (d) => every(d, (c) => near(c, 2e-2)),
     reason: 'SUM and AVG of a division: the last digits differ, as the terms are rounded elsewhere' },
   { id: 'small-double-text', open: true, part: 'numbers', kind: 'wrong', sql: /^SELECT id, CONCAT\(/, when: (d) => every(d, (c) => (/e-\d+$/.test(c.mysql) && Number(c.nadb) === Number(c.mysql)) || (c.nadb === '0' && c.mysql === '-0')),
