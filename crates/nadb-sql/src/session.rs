@@ -131,6 +131,9 @@ impl std::default::Default for Isolation {
     }
 }
 
+/// group_concat_max_len of a connection that does not say.
+pub const CONCAT_MAX: u64 = 1024;
+
 /// `@@name` (without scope, or of the session) as the connection has it;
 /// None: not one of these.
 pub fn variable(name: &str, s: &Session) -> Option<Value> {
@@ -144,6 +147,11 @@ pub fn variable(name: &str, s: &Session) -> Option<Value> {
         "last_insert_id" | "identity" => Value::UInt(s.last_insert_id),
         "sql_mode" => Value::Text(s.sql_mode.clone().unwrap_or_else(|| DEFAULT_SQL_MODE.into())),
         "block_encryption_mode" => Value::Text(crate::aes::MODES[usize::from(cipher(s.modes))].into()),
+        "warning_count" => Value::UInt(s.warnings.0),
+        "error_count" => Value::UInt(s.warnings.1),
+        "sql_notes" => Value::Int(!s.no_notes as i64),
+        "max_error_count" => Value::UInt(s.errors_kept.unwrap_or(crate::warn::SHOWN as u64)),
+        "group_concat_max_len" => Value::UInt(if s.concat_max == 0 { CONCAT_MAX } else { s.concat_max }),
         "time_zone" => Value::Text(if s.time_zone.is_empty() { "SYSTEM".into() } else { s.time_zone.clone() }),
         _ => return None,
     })

@@ -540,6 +540,8 @@ pub struct Select {
     pub union: Vec<(SetOp, Select)>,
     /// FOR UPDATE, FOR SHARE.
     pub lock: Option<RowLock>,
+    /// FOR UPDATE OF these, if named.
+    pub lock_of: Vec<String>,
     /// SQL_CALC_FOUND_ROWS (of a statement's own SELECT only).
     pub calc: bool,
 }
@@ -547,7 +549,7 @@ pub struct Select {
 impl Select {
     /// One that says nothing yet.
     pub fn nothing() -> Select {
-        Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false }
+        Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false }
     }
 }
 
@@ -578,6 +580,8 @@ pub struct SetOp {
 pub struct RowLock {
     pub share: bool,
     pub nowait: bool,
+    /// SKIP LOCKED.
+    pub skip: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -620,10 +624,26 @@ pub enum Show {
     Processlist { full: bool },
     /// EXPLAIN stmt; `refused`: a form of it that is not supported.
     Explain { stmt: Box<Stmt>, refused: Option<String> },
+    /// ANALYZE | OPTIMIZE | CHECK | REPAIR TABLE t, ...
+    Upkeep(Upkeep, Vec<TableRef>),
     /// SHOW WARNINGS / STATUS / ENGINES / ...: answered with an empty set.
     Other(String),
     /// Any of the above with LIKE or WHERE after it: only the rows it keeps.
     Only { show: Box<Show>, keep: Keep },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upkeep {
+    Analyze,
+    Optimize,
+    Check,
+    Repair,
+}
+
+impl Upkeep {
+    pub fn name(self) -> &'static str {
+        ["analyze", "optimize", "check", "repair"][self as usize]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

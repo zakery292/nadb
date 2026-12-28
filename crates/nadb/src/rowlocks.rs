@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 /// Ranges of keys, `[start, end)`, none touching another.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Ranges(BTreeMap<Vec<u8>, Vec<u8>>);
 
 impl Ranges {
@@ -85,6 +85,11 @@ impl Locks {
 
     pub fn read(&mut self, seen: &Ranges, exclusive: bool) {
         seen.0.iter().for_each(|(s, e)| self.add(s, e, exclusive));
+    }
+
+    /// What another who wants a row (exclusively?) cannot have.
+    pub fn in_the_way(&self, exclusive: bool) -> impl Iterator<Item = Ranges> + '_ {
+        [Some(&self.exclusive), exclusive.then_some(&self.shared)].into_iter().flatten().filter(|r| !r.0.is_empty()).cloned()
     }
 
     pub fn is_empty(&self) -> bool {

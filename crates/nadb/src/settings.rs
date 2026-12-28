@@ -20,6 +20,11 @@ pub struct Settings {
     pub next_isolation: Option<Isolation>,
     /// The bits of block_encryption_mode in `Session::modes`.
     pub cipher: u8,
+    /// group_concat_max_len; 0: the default.
+    pub concat_max: u64,
+    /// sql_notes = 0.
+    pub no_notes: bool,
+    pub errors_kept: Option<u64>,
 }
 
 impl Settings {
@@ -36,6 +41,9 @@ impl Settings {
         if self.isolation != Isolation::default() {
             o += &format!(" iso:{}", self.isolation as u8);
         }
+        if self.concat_max != 0 {
+            o += &format!(" gc:{}", self.concat_max);
+        }
         o
     }
     pub fn modes(&self) -> u8 {
@@ -51,6 +59,7 @@ impl Settings {
         (s.time_zone, s.offset) = self.time_zone.clone();
         s.read_only = self.read_only;
         s.isolation = self.isolation;
+        (s.concat_max, s.no_notes, s.errors_kept) = (self.concat_max, self.no_notes, self.errors_kept);
     }
 }
 
@@ -61,6 +70,11 @@ pub enum Change {
     SqlMode(String),
     Cipher(u8),
     TimeZone(String, i32),
+    ConcatMax(u64),
+    Notes(bool),
+    ErrorsKept(u64),
+    /// A value was taken for the nearest that can be.
+    Adjusted(&'static str, String),
     /// Of the session, or of the next transaction only.
     ReadOnly { next: bool, on: bool },
     Isolation { next: bool, level: Isolation },
@@ -170,7 +184,7 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             }
         }
         let unchanging = UNCHANGING.iter().find(|(n, _)| *n == name);
-        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
+        if unchanging.is_none() && !matches!(name.as_str(), "autocommit" | "foreign_key_checks" | "sql_mode" | "time_zone" | "block_encryption_mode" | "group_concat_max_len" | "sql_notes" | "max_error_count" | "transaction_read_only" | "tx_read_only" | "next" | "transaction_isolation" | "tx_isolation" | "next_isolation") {
             continue;
         }
         if p.len() < 3 || !matches!(toks[p[1]].tok, Tok::Sym("=" | ":=")) {
@@ -203,7 +217,12 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             continue;
         }
         let shown_value = v.to_text().unwrap_or_else(|| "NULL".into());
-        if v.is_null() && !default {
+        let counts = match name.as_str() {
+            "group_concat_max_len" => Some(("group_concat_max_len", 4, u64::MAX, rules::CONCAT_MAX)),
+            "max_error_count" => Some(("max_error_count", 0, 65_535, crate::warnings::SHOWN)),
+            _ => None,
+        };
+        if v.is_null() && !default && counts.is_none() {
             return Err(bad("NULL"));
         }
         let on = || match (&v, shown_value.to_ascii_uppercase().as_str()) {
@@ -212,6 +231,25 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
             _ => Err(bad(&shown_value)),
         };
         let change = match name.as_str() {
+            _ if counts.is_some() => {
+                let (n, least, most, usual) = counts.unwrap();
+                let asked = match &v {
+                    _ if default => usual as i128,
+                    Value::Int(i) => *i as i128,
+                    Value::UInt(u) => *u as i128,
+                    Value::Dec(d, 0) => *d,
+                    _ => return Err((1232, "42000", format!("Incorrect argument type to variable '{}'", n))),
+                };
+                let taken = asked.clamp(least as i128, most as i128) as u64;
+                if n == "max_error_count" && taken > crate::warnings::SHOWN {
+                    return Err((1235, "42000", format!("max_error_count over {} is not supported yet", crate::warnings::SHOWN)));
+                }
+                if taken as i128 != asked && scope != Scope::Global {
+                    out.push(Change::Adjusted(n, shown_value.clone()));
+                }
+                if n == "max_error_count" { Change::ErrorsKept(taken) } else { Change::ConcatMax(taken) }
+            }
+            "sql_notes" => Change::Notes(if default { true } else { on()? }),
             "autocommit" => Change::Autocommit(if default { true } else { on()? }),
             "foreign_key_checks" => Change::ForeignKeys(if default { true } else { on()? }),
             "transaction_read_only" | "tx_read_only" | "next" => Change::ReadOnly { next: name == "next", on: if default { false } else { on()? } },
@@ -243,6 +281,10 @@ pub fn changes(sql: &str, value: &mut dyn FnMut(&str) -> Result<Value, String>) 
                 Change::SqlMode(m) => m == rules::DEFAULT_SQL_MODE,
                 Change::TimeZone(_, off) => *off == 0,
                 Change::Cipher(m) => *m == 0,
+                Change::ConcatMax(n) => *n == rules::CONCAT_MAX,
+                Change::Notes(on) => *on,
+                Change::ErrorsKept(n) => *n == crate::warnings::SHOWN,
+                Change::Adjusted(..) => true,
             };
             global(&shown, !is_default)?;
             continue;
@@ -373,6 +415,12 @@ mod tests {
         assert_eq!(set("SET transaction_isolation=2"), Ok(vec![Isolation { next: false, level: Level::RepeatableRead }]));
         assert_eq!(set("SET SESSION transaction_isolation='READ COMMITTED'").unwrap_err(), 1231);
         assert_eq!(set("SET SESSION TRANSACTION ISOLATION LEVEL NOPE").unwrap_err(), 1064);
+        assert_eq!(set("SET group_concat_max_len=99, sql_notes=0"), Ok(vec![ConcatMax(99), Notes(false)]));
+        assert_eq!(set("SET group_concat_max_len=1"), Ok(vec![Adjusted("group_concat_max_len", "1".into()), ConcatMax(4)]));
+        assert_eq!(set("SET group_concat_max_len=DEFAULT, max_error_count=5"), Ok(vec![ConcatMax(1024), ErrorsKept(5)]));
+        for (bad, code) in [("SET group_concat_max_len='9'", 1232), ("SET group_concat_max_len=@none", 1232), ("SET GLOBAL group_concat_max_len=9", 1235), ("SET max_error_count=5000", 1235)] {
+            assert_eq!(set(bad), Err(code), "{}", bad);
+        }
         assert_eq!(set("SET @@transaction_read_only=1"), Ok(vec![ReadOnly { next: true, on: true }]));
         assert_eq!(set("SET transaction_read_only=ON"), Ok(vec![ReadOnly { next: false, on: true }]));
         assert_eq!(begins("start transaction with consistent snapshot, read only;"), Ok(Some(true)));

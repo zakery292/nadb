@@ -3,6 +3,7 @@
 // A step is [connection, statement], or
 //   ['?b']  what became of the statement b is waiting on: its answer or "waits"
 //   ['!d']  the connection d is cut
+//   ['d>b', 'KILL QUERY']  d ends what b runs
 // Whether a statement waits is a matter of time, so a scenario that differs
 // runs again, on both, with three times the patience, and only that counts.
 const { compare, text } = require('../lib/compare');
@@ -35,7 +36,25 @@ const SCENARIOS = {
   'REPEATABLE READ: a unique value given up and taken': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'UPDATE ru SET u=11 WHERE id=1'], ['a', 'UPDATE ru SET u=10 WHERE id=2'], ...UNIQUE, ['a', 'SAVEPOINT s'], ['a', 'UPDATE ru SET v=9 WHERE id=1'], ...UNIQUE, ['a', 'ROLLBACK TO s'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
   'REPEATABLE READ: a unique value of a row deleted, taken by a new one': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'DELETE FROM ru WHERE id=1'], ['a', 'INSERT INTO ru VALUES (9,10,9)'], ...UNIQUE, ['a', 'DELETE FROM ru WHERE id=9'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
   'REPEATABLE READ: a unique value that others moved, then given up here': [['a', RR], ['a', 'BEGIN'], ['a', 'SELECT COUNT(*) FROM ru'], ['b', 'UPDATE ru SET u=11 WHERE id=1'], ['b', 'UPDATE ru SET u=10 WHERE id=2'], ['a', 'UPDATE ru SET v=5 WHERE id=2'], ...UNIQUE, ['a', 'UPDATE ru SET u=40 WHERE id=2'], ...UNIQUE, ['a', 'COMMIT'], ['a', 'SELECT id, u FROM ru ORDER BY id']],
+  'NOWAIT, a gap and a share': [['a', 'BEGIN'], ['a', 'SELECT v FROM rl WHERE id=1 FOR SHARE'], ['b', 'SELECT v FROM rl WHERE id=1 FOR SHARE NOWAIT'], ['b', 'SELECT v FROM rl WHERE id=1 FOR UPDATE NOWAIT'], ['b', 'SELECT v FROM rl WHERE id<4 ORDER BY id FOR UPDATE NOWAIT'], ['a', 'COMMIT'], ['b', 'SELECT v FROM rl WHERE id<4 ORDER BY id FOR UPDATE NOWAIT']],
+  'KILL frees no one but the one that waits': [['a', 'BEGIN'], ['a', 'UPDATE rl SET v=1 WHERE id=1'], ['b', 'BEGIN'], ['b', 'UPDATE rl SET v=2 WHERE id=2'], ['b', 'UPDATE rl SET v=2 WHERE id=1'], ['?b'], ['c', 'UPDATE rl SET v=3 WHERE id=2'], ['?c'], ['d>b', 'KILL QUERY'], ['?b'], ['?c'], ['b', 'COMMIT'], ['?c'], ['a', 'COMMIT'], ['a', 'SELECT * FROM rl ORDER BY id']],
 };
+// At every level: a queue of jobs, taken by several workers.
+for (const level of ['READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE']) {
+  const at = ['a', 'b', 'c'].map((c) => [c, `SET SESSION TRANSACTION ISOLATION LEVEL ${level}`]), begin = [['a', 'BEGIN'], ['b', 'BEGIN']];
+  const NEXT = 'SELECT id FROM rl WHERE v < 100 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED';
+  Object.assign(SCENARIOS, {
+    [`${level}: jobs, one each`]: [...at, ...begin, ['a', NEXT], ['b', NEXT], ['c', 'BEGIN'], ['c', NEXT], ['a', 'UPDATE rl SET v=101 WHERE id=1'], ['b', 'UPDATE rl SET v=102 WHERE id=2'], ['a', 'COMMIT'], ['b', NEXT], ['c', NEXT], ['b', 'COMMIT'], ['c', 'ROLLBACK'], ['a', NEXT], ['a', 'SELECT * FROM rl ORDER BY id']],
+    [`${level}: by an index, none left`]: [...at, ...begin, ['a', 'SELECT id FROM rl WHERE g=1 LIMIT 1 FOR UPDATE SKIP LOCKED'], ['b', 'SELECT id FROM rl WHERE g=1 LIMIT 1 FOR UPDATE SKIP LOCKED'], ['c', 'SELECT id FROM rl WHERE g=1 LIMIT 1 FOR UPDATE SKIP LOCKED'], ['b', 'COMMIT'], ['c', 'SELECT id FROM rl WHERE g=1 FOR UPDATE SKIP LOCKED'], ['a', 'COMMIT']],
+    [`${level}: by its key`]: [...at, ...begin, ['a', 'SELECT v FROM rl WHERE id=2 FOR UPDATE'], ['b', 'SELECT v FROM rl WHERE id=2 FOR UPDATE SKIP LOCKED'], ['b', 'SELECT v FROM rl WHERE id IN (1,2,3) FOR UPDATE SKIP LOCKED'], ['a', 'COMMIT'], ['b', 'SELECT v FROM rl WHERE id=2 FOR UPDATE SKIP LOCKED'], ['b', 'COMMIT']],
+    [`${level}: a changed row, and shares`]: [...at, ...begin, ['a', 'UPDATE rl SET v=11 WHERE id=1'], ['a', 'SELECT v FROM rl WHERE id=2 FOR SHARE'], ['b', 'SELECT id, v FROM rl ORDER BY id FOR SHARE SKIP LOCKED'], ['b', 'SELECT id, v FROM rl ORDER BY id FOR UPDATE SKIP LOCKED'], ['a', 'COMMIT'], ['b', 'SELECT id, v FROM rl ORDER BY id FOR UPDATE SKIP LOCKED'], ['b', 'COMMIT']],
+    [`${level}: what was skipped is not held, what was taken is`]: [...at, ...begin, ['a', NEXT], ['b', NEXT], ['c', 'UPDATE rl SET v=5 WHERE id=4'], ['?c'], ['c', 'UPDATE rl SET v=6 WHERE id=2'], ['?c'], ['b', 'COMMIT'], ['?c'], ['a', 'COMMIT']],
+    [`${level}: counted, grouped, joined`]: [...at, ...begin, ['a', 'SELECT id FROM rl WHERE id=2 FOR UPDATE'], ['b', 'SELECT COUNT(*) FROM rl FOR UPDATE SKIP LOCKED'], ['b', 'SELECT g, SUM(v) FROM rl GROUP BY g ORDER BY g FOR UPDATE SKIP LOCKED'], ['b', 'SELECT x.id, y.id FROM rl x JOIN rl y ON y.g=x.g ORDER BY x.id, y.id FOR UPDATE SKIP LOCKED'], ['a', 'COMMIT']],
+    [`${level}: last first, one with OF`]: [...at, ...begin, ['a', 'SELECT id FROM rl ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED'], ['b', 'SELECT id FROM rl ORDER BY id DESC LIMIT 2 FOR UPDATE SKIP LOCKED'], ['c', 'SELECT id FROM rl ORDER BY v DESC LIMIT 1 FOR UPDATE OF rl SKIP LOCKED'], ['c', 'SELECT id FROM rl FOR UPDATE OF nope SKIP LOCKED'], ['b', 'ROLLBACK'], ['c', 'SELECT id FROM rl ORDER BY id DESC FOR SHARE SKIP LOCKED'], ['a', 'COMMIT']],
+    ...(level.startsWith('READ') && { [`${level}: a row looked at and not wanted stays free`]: [...at, ...begin, ['a', 'SELECT id FROM rl WHERE g = 1 AND v = 20 FOR UPDATE SKIP LOCKED'], ['b', 'SELECT id FROM rl WHERE g = 1 FOR UPDATE SKIP LOCKED'], ['a', 'COMMIT']] }),
+    [`${level}: NOWAIT`]: [...at, ...begin, ['a', 'SELECT v FROM rl WHERE id=1 FOR UPDATE'], ['b', 'SELECT v FROM rl WHERE id=1 FOR UPDATE NOWAIT'], ['b', 'SELECT v FROM rl WHERE id=3 FOR UPDATE NOWAIT'], ['c', 'UPDATE rl SET v=0 WHERE id=3'], ['?c'], ['a', 'COMMIT'], ['b', 'SELECT v FROM rl WHERE id=1 FOR SHARE NOWAIT'], ['b', 'COMMIT'], ['?c']],
+  });
+}
 const WAITS = { done: 'waits' };
 const sleep = (ms) => new Promise((f) => setTimeout(f, ms));
 
@@ -64,9 +83,12 @@ async function play(steps, open, patience) {
     for (const who of ['a', 'b', 'c', 'd']) conn[who] = await open(at);
     try {
       for (const sql of ['DROP TABLE IF EXISTS rl', 'CREATE TABLE rl (id INT PRIMARY KEY, g INT, v INT, KEY (g))', 'DROP TABLE IF EXISTS ru', 'CREATE TABLE ru (id INT PRIMARY KEY, u INT, v INT, UNIQUE KEY (u))', 'INSERT INTO ru VALUES (1,10,1),(2,20,2),(3,30,3),(4,NULL,4)', 'INSERT INTO rl VALUES (1,1,10),(2,1,20),(3,2,30),(4,9,40)']) await conn.a.ask(sql);
+      const ids = {};
+      for (const c of 'abcd') ids[c] = (await conn[c].ask('SELECT CONNECTION_ID()')).rows[0][0];
       for (const [who, sql] of steps) {
         if (who[0] === '!') { conn[who[1]].close(); await sleep(patience); out.push({ done: 'cut' }); continue; }
-        const name = who.replace('?', '');
+        const name = who[0].replace('?', '') || who[1];
+        if (who[1] === '>') { last[name] = { answer: await conn[name].ask(`${sql} ${ids[who[2]]}`) }; await sleep(patience); out.push(last[name].answer); continue; }
         if (sql) { const mine = last[name] = { answer: null }; mine.work = conn[name].ask(sql).then((x) => { mine.answer = x; }); }
         await Promise.race([last[name].work, sleep(patience)]);
         out.push(last[name].answer || WAITS);

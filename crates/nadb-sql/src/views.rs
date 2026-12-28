@@ -234,7 +234,7 @@ fn star(q: &Select, of: Option<&str>, cat: &Catalog, s: &Session) -> Result<Vec<
 }
 
 fn empty() -> Select {
-    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, calc: false }
+    Select { distinct: false, items: Vec::new(), from: None, joins: Vec::new(), filter: None, group_by: Vec::new(), having: None, order_by: Vec::new(), limit: None, offset: 0, union: Vec::new(), lock: None, lock_of: Vec::new(), calc: false }
 }
 
 fn full_name(t: &TableRef, s: &Session) -> String {
@@ -399,6 +399,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
     let selected = |n: &str| items.iter().any(|i| matches!(i, SelItem::Expr(_, Some(a)) if a.eq_ignore_ascii_case(n)));
     let aliased = |n: &str| column(n).is_none() && selected(n);
     let out = Select {
+        lock_of: Vec::new(),
         distinct: sel.distinct,
         from: q.from.clone(),
         joins: q.joins.clone(),
@@ -604,7 +605,7 @@ fn each_expr(sel: &Select, f: &mut dyn FnMut(&Expr)) {
 }
 
 /// DROP VIEW: all of them or none.
-pub fn drop(names: &[String], if_exists: bool, cat: &Catalog, s: &Session) -> Result<(Batch, Outcome), String> {
+pub fn drop(names: &[String], if_exists: bool, cat: &Catalog, ctx: &Ctx, s: &Session) -> Result<(Batch, Outcome), String> {
     let mut batch = Batch::default();
     let mut missing = Vec::new();
     for n in names {
@@ -620,6 +621,7 @@ pub fn drop(names: &[String], if_exists: bool, cat: &Catalog, s: &Session) -> Re
     if !missing.is_empty() && !if_exists {
         return Err(format!("Unknown table '{}'", missing.join(",")));
     }
+    missing.iter().for_each(|n| ctx.more.note(1051, format!("Unknown table '{}'", n)));
     Ok((batch, Outcome::default()))
 }
 

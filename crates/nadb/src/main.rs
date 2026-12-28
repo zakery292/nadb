@@ -25,6 +25,7 @@ mod codec;
 mod kv;
 mod server;
 mod settings;
+mod skip;
 mod top;
 mod restore;
 mod http;
@@ -33,6 +34,7 @@ mod auth;
 mod snapshot;
 mod sysinfo;
 mod wal;
+mod warnings;
 #[cfg(test)]
 mod power_tests;
 mod limits;
@@ -585,6 +587,8 @@ pub struct SqlConn {
     /// Who waits for the answers: once gone, the connection is closed, which
     /// ends the statement.
     pub client: Option<TcpStream>,
+    /// What KILL names this connection's statements by, and what it sets.
+    pub key: Option<(u64, nadb_store::cpu::Stop)>,
 }
 
 /// How often a connection that waits for an answer looks at its client.
@@ -605,7 +609,7 @@ pub fn is_gone(s: &TcpStream) -> bool {
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, client: None }
+        SqlConn { members, conn: None, tx: None, nofk: false, opts: String::new(), who: String::new(), views: None, via: None, pinned: false, dropped: false, client: None, key: None }
     }
 
     fn connect(&mut self, addr: Option<String>) {
@@ -619,7 +623,7 @@ impl SqlConn {
     }
 
     fn once(&mut self, db: &str, text: &str) -> std::io::Result<String> {
-        let via = self.via.map(|n| format!(" via:{}", n)).unwrap_or_default();
+        let via = format!("{}{}", self.via.map(|n| format!(" via:{}", n)).unwrap_or_default(), self.key.as_ref().map(|k| format!(" k:{:x}", k.0)).unwrap_or_default());
         let views = self.views.as_ref().map(|v| format!(" views:{}", v)).unwrap_or_default();
         let tx = format!("{}{}{}{}{}{}", via, self.tx.map(|t| format!(" tx:{}", t)).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, views, self.who);
         let (w, _) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
@@ -711,6 +715,10 @@ impl SqlConn {
 
     fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
         for attempt in 0..40 {
+            // (KILL, while there is no Peacekeeper to run it.)
+            if attempt > 0 && self.key.as_ref().is_some_and(|k| k.1.load(std::sync::atomic::Ordering::Relaxed)) {
+                return format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED);
+            }
             if self.conn.is_none() {
                 self.connect(None);
                 if self.conn.is_none() {
