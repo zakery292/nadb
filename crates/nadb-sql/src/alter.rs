@@ -1203,7 +1203,7 @@ pub fn is_copying(error: &str) -> bool {
 /// The tables ALTERs are copying, by full name.
 pub fn copying(rd: &dyn Reader) -> Vec<String> {
     let p = catalog_altering_prefix();
-    rd.scan(&p, &prefix_end(&p), 64).iter().filter_map(|(_, v)| Copying::decode(v)).map(|c| c.name).collect()
+    rd.scan(&p, &prefix_end(&p), usize::MAX).iter().filter_map(|(_, v)| Copying::decode(v)).map(|c| c.name).collect()
 }
 
 /// The next step of the oldest-started copy, None when there is none.
@@ -1353,7 +1353,7 @@ pub fn refuse_while_copying(batch: &Batch, rd: &dyn Reader) -> Result<(), String
         return Ok(());
     }
     let p = catalog_altering_prefix();
-    for (k, v) in rd.scan(&p, &prefix_end(&p), 64) {
+    for (k, v) in rd.scan(&p, &prefix_end(&p), usize::MAX) {
         let Some(c) = Copying::decode(&v) else { continue };
         let rows = c.old_id.to_be_bytes();
         let has = |x: &Vec<u8>| batch.changes.contains_key(x);
