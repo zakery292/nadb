@@ -81,7 +81,22 @@ static FROM: Mutex<BTreeMap<NodeId, Vec<Weak<TcpStream>>>> = Mutex::new(BTreeMap
 /// Silent for so long, a node has lost what its clients left open here.
 const SILENT: u64 = 5_000;
 
+/// Nodes silent now. A link that one of them made after its others were cut
+/// works: only this node does not hear it (a cut in one direction). Should
+/// the rest go too, nothing tells it, so such links have to answer for
+/// themselves (found by Jepsen's faults: rows were locked for 50 s again).
+static DEAF: Mutex<BTreeSet<NodeId>> = Mutex::new(BTreeSet::new());
+
+/// (After the link's other settings: this one's are stricter.)
 pub fn came_from(id: NodeId, s: &Arc<TcpStream>) {
+    remember(id, s);
+    // (Asked after it is in the list: `cut` has it, or this sees the node.)
+    if DEAF.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+        crate::locks::answer_within(s, Duration::from_millis(SILENT));
+    }
+}
+
+fn remember(id: NodeId, s: &Arc<TcpStream>) {
     let mut f = FROM.lock().unwrap_or_else(|p| p.into_inner());
     let of = f.entry(id).or_default();
     if of.len() == of.capacity() {
@@ -133,7 +148,9 @@ pub fn watch(me: NodeId, now: impl Fn() -> u64 + Send + 'static, heard: impl Fn(
         let mut s = Silence::default();
         loop {
             std::thread::sleep(Duration::from_millis(500));
-            for id in s.look(now(), seen() == u64::from(me) + 1, &heard()) {
+            let new = s.look(now(), seen() == u64::from(me) + 1, &heard());
+            DEAF.lock().unwrap_or_else(|p| p.into_inner()).clone_from(&s.told);
+            for id in new {
                 let n = cut(id);
                 if n > 0 {
                     eprintln!("nadb: nothing heard of node {} for {} s: closing its {} links; what its clients left open here is rolled back", id, SILENT / 1000, n);

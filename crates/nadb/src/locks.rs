@@ -134,6 +134,16 @@ pub fn give_up_after(s: &std::net::TcpStream, wait: std::time::Duration) {
     let _ = (s, wait);
 }
 
+/// Close it when the other end's machine acknowledges nothing for so long,
+/// also while nobody says anything: then it is asked every second.
+pub fn answer_within(s: &std::net::TcpStream, wait: std::time::Duration) {
+    #[cfg(target_os = "linux")]
+    for (level, name, value) in [(1, 9, 1), (6, 4, 1), (6, 5, 1), (6, 6, wait.as_secs() as i32)] {
+        set(s, level, name, value);
+    }
+    give_up_after(s, wait);
+}
+
 #[cfg(target_os = "linux")]
 fn set(s: &std::net::TcpStream, level: i32, name: i32, value: i32) {
     use std::os::fd::AsRawFd;

@@ -163,6 +163,13 @@ connection when the node is back. This needs a cluster key: without one a caller
 does not prove which node it is, and only TCP's own limits help (25 s for an idle
 connection, 60 s for one with an answer under way).
 
+If only one direction is cut, the Peacekeeper hears nothing and the node's clients
+can still work: their links are closed once, the new ones they make are left alone.
+Such a link is given up when the other machine acknowledges nothing on it for 5 s,
+asked every second, so that a cut that becomes a full one keeps no rows locked either.
+(A node cut off in one direction whose process then stands still is not noticed:
+its kernel goes on answering.)
+
 A link for replication that acknowledges nothing for 2 s is made anew. TCP by
 itself would wait ever longer between its attempts, also after the network is back.
 

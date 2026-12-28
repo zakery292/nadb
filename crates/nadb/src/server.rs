@@ -2864,6 +2864,8 @@ fn client_listener(l: TcpListener, home: Home) {
     for stream in l.incoming().flatten() {
         let home = home.clone();
         crate::link::admit(&gate, stream, crate::link::Role::Client, move |stream, from| {
+            crate::locks::keepalive(stream.sock());
+            crate::locks::give_up_after(stream.sock(), crate::mysql::WRITE_TIMEOUT);
             if let Some(from) = from {
                 crate::links::came_from(from, stream.tcp());
             }
@@ -2881,8 +2883,6 @@ fn client(mut stream: Stream, home: Home) {
     }
     let ev = home.ev.clone();
     let mut asker = Asker::new(home);
-    crate::locks::keepalive(stream.sock());
-    crate::locks::give_up_after(stream.sock(), crate::mysql::WRITE_TIMEOUT);
     let slot = ClientSlot;
     let mut spare = stream.clone();
     let started = crate::limits::thread("client", crate::STACK, move || {
