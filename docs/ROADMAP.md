@@ -16,8 +16,11 @@ and node replacement are unproven (R).
 **Next goal:** two services of the reference application run on nadb in a
 development environment for a week without trouble (S1).
 
-**Order:** M → A → R → H → S. Access control waits for M because an unfinished
-driver cannot be used at all, while the test cluster is on a private network.
+**Order** (28 December 2026): most of MySQL, not all of it, then what only
+nadb has. M5's "now" list and A side by side → the checker (M6) → R → S → H.
+Ten advisers with different backgrounds and an independent tester all advised
+against completing the manual: what real programs use comes first, and the
+rest waits until a real database needs it.
 S can start in a development
 environment before H is complete. Speed (P) is good enough for S and goes on beside the rest.
 
@@ -83,7 +86,13 @@ by counting what the reference application's code uses.
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
 
-**M5. The rest of MySQL** (decided on 2026-12-27: a drop-in replacement first, then A)
+**M5. What programs use of the rest of MySQL**
+
+| When | What |
+|---|---|
+| Now | M5.2 (syntax), temporary tables, warnings, `SKIP LOCKED`, `KILL`, the isolation levels (accepted today without effect: the first to go), named time zones, `ANALYZE`/`OPTIMIZE`/`CHECK TABLE`, character sets that hold only what they can |
+| When a real database needs it, in the order the checker finds | Triggers; stored procedures and functions; events; following a running MySQL (S3); partitions; full-text search; `JSON_TABLE`; `EXPLAIN FORMAT=JSON` and `ANALYZE`; decimals over 38 digits |
+| Never | Spatial types, XA (transactions over several databases), standing in as a MySQL replication source |
 
 `compat/check.js` on 153 features: 105 the same, 8 different, 40 refused.
 Every one of the 48 is here; the list itself grows with what it misses (M5.9).
@@ -100,7 +109,20 @@ Every one of the 48 is here; the list itself grows with what it misses (M5.9).
 | ⬜ M5.8 | `EXPLAIN FORMAT=JSON` and `ANALYZE`; `ANALYZE`, `OPTIMIZE` and `CHECK TABLE`; `SHOW COLLATION`; `AUTO_INCREMENT=n` in `SHOW CREATE TABLE` |
 | ⬜ M5.9 | Measure more: every function, statement and type in MySQL 8.0's manual gets a line in `compat/features.js`, or a reason why not |
 
-M is done when M1 to M3 and M5 are empty and M4 passes. What is not built yet
+**M6. Can my database move?**
+
+| Id | What |
+|---|---|
+| ⬜ M6.1 | A checker: reads a dump, migrations and a query log, runs them on a scratch nadb, and says for each what runs, what must change (file, line, reason, what to write instead) and what it cannot know. "Unknown" never counts as a pass, there is no single percentage, settings nadb ignores are named, nothing leaves the machine |
+| ⬜ M6.2 | The same queries on a MySQL beside it: the answers compared, with locks, retries and time zones |
+| ⬜ M6.3 | Sequelize's own MySQL tests against nadb, then those of Prisma, Django, Laravel, Hibernate |
+
+**Sequelize and other ORMs** use their normal MySQL dialect: nothing to
+install, no fork, no dialect of our own (Sequelize 6 takes none, 7 only on
+wide demand). A small helper package comes with nadb's own features (a token
+for row rules, retrying a transaction), over public interfaces only.
+
+M is done when M1 to M3, the "now" list of M5 and M6 are done and M4 passes. What is not built yet
 is refused with a clear error, never answered wrongly.
 
 ## A — Access and encryption
@@ -173,6 +195,8 @@ A2 (TLS) and A1 (logins) come before any node leaves the private network.
 | ✅ P5 | `GROUP BY` with only `MIN`/`MAX` of the next index column: a seek per group (08) |
 
 ## Later, not planned
+
+A change of rights reaches open connections within a second (MySQL: at once).
 
 Placement across sites (03), an embedded engine for offline apps (05), the
 offsite vault role (09), one table over many groups (README), a TLA+ model

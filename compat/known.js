@@ -70,6 +70,8 @@ module.exports = [
     reason: 'DISTINCT on the columns of an index with NOT EXISTS: MySQL loses rows, and finds them with IGNORE INDEX' },
   { id: 'whole-key-with-average', part: 'nesting', kind: 'wrong', sql: /\bid = \(SELECT AVG\(/, when: (d) => !!d.lengths && d.lengths[0] < d.lengths[1],
     reason: 'a primary key compared with the AVG of a subquery: MySQL cuts it to a whole number and finds id 1 for 1.3333' },
+  { id: 'max-of-key-below-average', part: 'nesting', kind: 'wrong', sql: /\(SELECT MAX\((\w+\.)id\) FROM \w+ \w+ WHERE \1id < \(SELECT AVG\(/, when: (d) => every(d, (c) => c.mysql === null || (c.nadb !== null && Number(c.mysql) < Number(c.nadb))),
+    reason: 'MAX of the primary key below the AVG of a subquery: MySQL cuts 1.14 to 1 and misses id 1; MAX(id + 0), and 1.14 written out, give 1' },
   { id: 'json-last-digit', part: 'jsondocs', kind: 'wrong', when: (d) => every(d, (c) => nearly(c.nadb, c.mysql)),
     reason: 'the last digit of a double in a JSON document: MySQL reads 25e119 as 2.4999999999999998e120' },
   { id: 'time-between-no-time', part: 'fixed-times', kind: 'wrong', sql: /WHERE tm BETWEEN ('nope'|s) AND/, reason: 'TIME BETWEEN with a bound that is no time (docs/10)' },
