@@ -88,6 +88,9 @@ pub struct Param {
     /// Beside a column that was of this type, a date or a time, when the
     /// statement was prepared, and is no longer: what can be read as one stays one.
     pub dated: Option<Ty>,
+    /// In a BETWEEN with a text and a date. (Not typed as MySQL does, whatever
+    /// has been sent: after a change of its table it stays what it was.)
+    pub mixed: bool,
 }
 
 /// What a value was sent as.
@@ -128,6 +131,7 @@ struct Infer<'a> {
     year: bool,
     asked: Asked,
     beside: bool,
+    mixed: bool,
 }
 
 /// The tables and views that `st` names, `db.table`.
@@ -170,7 +174,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: imp
 /// None: they cannot be told (a table that is not there).
 pub fn infer(st: &Stmt, n: usize, cat: &Catalog, s: &Session, temps: &Temps) -> Option<Vec<Param>> {
     let none = Temps::new();
-    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false };
+    let mut i = Infer { cat: Cow::Borrowed(cat), s, temps, ctx: Ctx::new(0, 1), out: vec![Param { ty: Ty::Text, at: At::Column, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, mixed: false }; n], told: vec![false; n], unsigned: false, year: false, asked: Asked::Number, beside: false, mixed: false };
     // (A view is a table of its columns here. It reads no temporary table.)
     if !cat.views.is_empty() {
         i.temps = &none;
@@ -508,7 +512,7 @@ impl Infer<'_> {
 
     fn ty(&self, e: &Expr, of: &Sources) -> Ty {
         if let Expr::Subquery(sub) = e {
-            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, year: false, asked: Asked::Number, beside: false };
+            let mut i = Infer { cat: Cow::Borrowed(&self.cat), s: self.s, temps: self.temps, ctx: Ctx::new(0, 1), out: Vec::new(), told: Vec::new(), unsigned: false, year: false, asked: Asked::Number, beside: false, mixed: false };
             return i.select(sub, &[of], &[], None).and_then(|(_, c)| Some(column_ty(&c.first()?.kind))).unwrap_or(Ty::Text);
         }
         if let Expr::Lit(Lit::Null) = e {
@@ -632,7 +636,7 @@ impl Infer<'_> {
             // (Written once, read twice: `(?, 1) IN ((a, b), (c, d))` is two
             // comparisons here. The first says it.)
             if let Some(p) = self.out.get_mut(i).filter(|_| !std::mem::replace(&mut self.told[i], true)) {
-                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None };
+                *p = Param { ty, at, unsigned: self.unsigned && ty == Ty::Int, year: self.year && ty == Ty::Int, asked, beside: self.beside, dated: None, mixed: self.mixed };
             }
             return null_of(ty);
         }
@@ -691,8 +695,20 @@ impl Infer<'_> {
                 Expr::In { e: bx(x.remove(0)), list, not: *not }
             }
             Expr::Between { e, lo, hi, not } => {
-                let x = self.together(&[e, lo, hi], Ty::Text, At::Compare, of);
-                Expr::Between { e: bx(x[0].clone()), lo: bx(x[1].clone()), hi: bx(x[2].clone()), not: *not }
+                // (A text and a number: all three are compared as numbers, so the
+                // number says what the parameter is, wherever it stands.)
+                let (es, mut at) = ([&**e, &**lo, &**hi], [0, 1, 2]);
+                let known: Vec<(usize, Ty)> = (0..3).filter(|&i| !Self::open(es[i])).map(|i| (i, self.ty(es[i], of))).collect();
+                if let [(a, Ty::Text), (b, Ty::Int | Ty::Dec | Ty::Double)] = known[..] {
+                    at.swap(a, b);
+                }
+                let mixed = matches!(known[..], [(_, Ty::Text), (_, Ty::Date | Ty::DateTime | Ty::Time)] | [(_, Ty::Date | Ty::DateTime | Ty::Time), (_, Ty::Text)]);
+                let before = std::mem::replace(&mut self.mixed, mixed);
+                let x = self.together(&at.map(|i| es[i]), Ty::Text, At::Compare, of);
+                self.mixed = before;
+                let x = at.map(|i| bx(x[i].clone()));
+                let [e, lo, hi] = x;
+                Expr::Between { e, lo, hi, not: *not }
             }
             Expr::Like { e, pat, not } => Expr::Like { e: bx(self.stays(e, Ty::Text, At::Value, of)), pat: bx(self.stays(pat, Ty::Text, At::Value, of)), not: *not },
             Expr::Is { e, what, not } => Expr::Is { e: bx(self.settle(e, Some(if *what == Lit::Null { Ty::Text } else { Ty::Int }), At::Value, of)), what: what.clone(), not: *not },
@@ -898,7 +914,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             match (params[i].at, params[i].ty) {
                 // (Then a text that is no number is one from there on, also
                 // where the column was a number before.)
-                (At::Compare, _) if again && matches!(*ty, Ty::Int | Ty::Dec | Ty::Double) && !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
+                (At::Compare, _) if again && !params[i].mixed && matches!(*ty, Ty::Int | Ty::Dec | Ty::Double) && !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
                 (At::Start | At::Apart, Ty::Time) => {
                     let time = !day && crate::dates::cast_time(&Value::Text(v.into()), 6) != Value::Null;
                     *ty = if day && v.len() > 10 { Ty::DateTime } else if time { Ty::Time } else { Ty::Text };
@@ -927,7 +943,7 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             // (A text by an earlier value, beside a number: read as one all the
             // same. `? BETWEEN y AND d` given 'x' found nothing after a change.)
             let p = &params[i];
-            let number = types[i] == Ty::Text && p.at == At::Compare && p.dated.is_none() && sent[i] == Sent::Text && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double);
+            let number = types[i] == Ty::Text && p.at == At::Compare && p.dated.is_none() && matches!(sent[i], Sent::Text | Sent::Bytes) && matches!(p.ty, Ty::Int | Ty::Dec | Ty::Double);
             if number {
                 let v = bare(sent[i], &lits[i]);
                 return literal(becomes(p.ty, sent[i], &v), p, sent[i], &lits[i], &v);
@@ -1217,6 +1233,30 @@ mod tests {
         }
     }
 
+    /// Measured: with a text and a number beside it a parameter of a BETWEEN is
+    /// a number, in whatever order they stand. As a text it took other rows.
+    #[test]
+    fn between_a_text_and_a_number_it_is_a_number() {
+        let db = db();
+        let cat = Catalog::load(&db).unwrap();
+        for (sql, want) in [
+            ("? BETWEEN s AND i", Ty::Int),
+            ("? BETWEEN i AND s", Ty::Int),
+            ("? NOT BETWEEN s AND 5", Ty::Int),
+            ("s BETWEEN ? AND d", Ty::Dec),
+            ("s BETWEEN f AND ?", Ty::Double),
+            ("i BETWEEN s AND ?", Ty::Int),
+            ("? BETWEEN s AND s", Ty::Text),
+            ("? BETWEEN s AND NULL", Ty::Text),
+            ("s BETWEEN ? AND ?", Ty::Text),
+        ] {
+            let (text, at) = marked_text(&format!("SELECT 1 FROM pt WHERE {sql}"));
+            let st = crate::parser::parse_marked(&text, "", &at).unwrap().0.pop().unwrap().stmt;
+            let got: Vec<Ty> = infer(&st, at.len(), &cat, &Db::new().s, &Temps::new()).unwrap().iter().map(|p| p.ty).collect();
+            assert_eq!(got, vec![want; at.len()], "{sql}");
+        }
+    }
+
     /// Measured: what comes after a number where a text is taken is a text
     /// again; where nothing else says what it is, it is a number still.
     #[test]
@@ -1455,7 +1495,7 @@ mod tests {
 
     #[test]
     fn what_a_kept_type_becomes_when_its_table_changed() {
-        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None };
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: None, mixed: false };
         // (Prepared beside an INT; the column is a VARCHAR now.)
         let after = |vals: &[(Sent, &str)]| {
             let mut held = Some(vec![Ty::Int]);
@@ -1477,6 +1517,10 @@ mod tests {
             let once = |p: Param, held: &mut Option<Vec<Ty>>, v: (Sent, &str), again| write(&[p], held, &[v.0], &[v.1.to_string()], again).remove(0);
             assert_eq!(once(p(ty), &mut held, x[0], true), once(p(ty), &mut Some(vec![ty]), x[0], false));
             assert_eq!(once(p(ty), &mut held, x[0], false), once(p(ty), &mut Some(vec![ty]), x[0], false));
+            // So are bytes, as a driver sends a Buffer.
+            for v in ["X'78'", "X'31'"] {
+                assert_eq!(once(p(ty), &mut held, (Sent::Bytes, v), false), once(p(ty), &mut Some(vec![ty]), (Sent::Bytes, v), false), "{v}");
+            }
             assert_eq!(once(p(Ty::Text), &mut held, seven, true), "'007'");
         }
     }
@@ -1485,7 +1529,7 @@ mod tests {
     fn a_kept_date_beside_a_column_of_another_type() {
         // (Prepared beside a date or a time; the column is a `now`.)
         let after = |was: Ty, now: Ty, v: &str| {
-            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was) };
+            let p = Param { ty: now, at: At::Compare, unsigned: false, year: false, asked: Asked::Number, beside: false, dated: Some(was), mixed: false };
             write(&[p], &mut Some(vec![was]), &[if v.starts_with('\'') { Sent::Text } else { Sent::Int }], &[v.to_string()], true).remove(0)
         };
         for v in ["'2024-5-6'", "'20240506'", "20240506"] {
