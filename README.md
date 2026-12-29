@@ -49,6 +49,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   `--skip-triggers` (mysqldump writes triggers unless told not to). If you have loaded such a dump, load it again
   into an empty cluster. Found 29 December 2026, the fix is written and being checked. Some MySQL 8 dumps also lose
   whole tables with a text in a `CHECK`, a generated column or a default: the report says NOT CREATED.
+- **`nadb restore` passes over `SET sql_mode` in a file.** With `NO_BACKSLASH_ESCAPES` a text with a backslash is
+  stored changed, and the report still says "identical": that word means "as nadb read the file". What `mysqldump`
+  writes by itself is not hit; files made or changed by hand can be. Found 29 December 2026, being fixed.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
