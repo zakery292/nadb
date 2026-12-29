@@ -36,7 +36,7 @@ use crate::value::{row_decode, row_encode, Value};
 /// value, or an error, for the same row: `rules.txt` holds what they give,
 /// and its test fails where that changed and this did not. (No mark: 0.1.0,
 /// or older.)
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// How long a table's mark is.
 pub(crate) const MARK: usize = 12;
@@ -373,7 +373,10 @@ mod tests {
         for (n, a) in kinds.iter().enumerate() {
             for b in kinds.iter().skip(n + 1) {
                 all.extend([format!("IF(id % 2, {}, {})", a, b), format!("IFNULL({}, {}) = 5", a, b), format!("CASE WHEN COALESCE({}, {}) THEN 1 ELSE 0 END", b, a), format!("GREATEST({}, {})", a, b)]);
+                // (The type of the whole.)
+                all.extend(["IF(id % 2, #, @) = 'x'", "IFNULL(#, @) > '2'", "COALESCE(@, #) LIKE '%0'", "IF(id % 2, #, @) + 0", "LENGTH(CASE WHEN id % 2 THEN # ELSE @ END)", "IFNULL(#, @) IN ('x', '5')"].map(|f| f.replace('#', a).replace('@', b)));
             }
+            all.extend(["IFNULL(#, 0) = 'x'", "NULLIF(#, 5) + 0", "NULLIF(#, 0) = 2024", "NULLIF(#, 0) = '2024'", "IFNULL(NULLIF(#, 0), 'x')"].map(|f| f.replace('#', a)));
         }
         all.extend(
             ["d3 | 0", "SUBSTR('abcdef', s)", "INSERT('abcd', 1, s, 'x')", "SUBSTRING_INDEX('a.b.c', '.', s)", "WEEK(d, s)", "MAKEDATE(2024, s)", "MAKETIME(s, 1, 1)", "CONV(e, 10, 16)", "MAKETIME(1, 1, 60)", "MAKEDATE(-1, 1)", "FROM_DAYS(4000000)", "WEEK(d, NULL)", "DATE('2024-01-01' + INTERVAL f SECOND)", "CONCAT('2024-01-01' + INTERVAL f SECOND)", "CONCAT(big)", "JSON_ARRAY_INSERT(j, '$[0].a[5]', 9)", "j->'$.a[0]'", "JSON_CONTAINS(j, '1')", "JSON_SET(j, '$.b', d)", "STR_TO_DATE(s, '%Y-%m-%d')", "TIMEDIFF(tm, '01:00:00')", "ADDTIME(d3, tm)", "PERIOD_ADD(202401, i)", "REPLACE(s, 'x', m)", "s = e", "s < BINARY 'b'", "s COLLATE utf8mb4_bin = 'ABC'", "TRUNCATE(m, i)", "i ^ b", "m - big", "TIMESTAMPDIFF(DAY, d, d3)"]
