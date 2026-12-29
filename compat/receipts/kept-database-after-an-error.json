@@ -2,7 +2,7 @@
  "claim": "same",
  "nadb_built_from": "the commit that adds this receipt",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T04:47Z",
+ "made": "2026-12-29T06:39Z",
  "steps": [
   [
    "A",
@@ -14,19 +14,19 @@
   ],
   [
    "A",
-   "DROP DATABASE IF EXISTS nadb_receipt_b"
+   "DROP DATABASE IF EXISTS {db}_two"
   ],
   [
    "A",
-   "CREATE DATABASE nadb_receipt_b"
+   "CREATE DATABASE {db}_two"
   ],
   [
    "A",
-   "CREATE TABLE nadb_receipt_b.t (id INT PRIMARY KEY, v INT)"
+   "CREATE TABLE {db}_two.t (id INT PRIMARY KEY, v INT)"
   ],
   [
    "A",
-   "INSERT INTO nadb_receipt_b.t VALUES (1, 9)"
+   "INSERT INTO {db}_two.t VALUES (1, 9)"
   ],
   [
    "A",
@@ -44,35 +44,11 @@
   ],
   [
    "A",
-   "USE nadb_receipt_b"
+   "USE {db}_two"
   ],
   [
    "A",
-   "DROP TABLE nadb_receipt.t"
-  ],
-  [
-   "A",
-   "execute s",
-   []
-  ],
-  [
-   "A",
-   "execute w",
-   [
-    100
-   ]
-  ],
-  [
-   "A",
-   "EXECUTE p"
-  ],
-  [
-   "A",
-   "CREATE TABLE nadb_receipt.t (id INT PRIMARY KEY, v INT)"
-  ],
-  [
-   "A",
-   "INSERT INTO nadb_receipt.t VALUES (1, 11)"
+   "DROP TABLE {db}.t"
   ],
   [
    "A",
@@ -92,11 +68,35 @@
   ],
   [
    "A",
-   "SELECT v, (SELECT v FROM nadb_receipt_b.t) other FROM nadb_receipt.t"
+   "CREATE TABLE {db}.t (id INT PRIMARY KEY, v INT)"
   ],
   [
    "A",
-   "DROP DATABASE nadb_receipt_b"
+   "INSERT INTO {db}.t VALUES (1, 11)"
+  ],
+  [
+   "A",
+   "execute s",
+   []
+  ],
+  [
+   "A",
+   "execute w",
+   [
+    100
+   ]
+  ],
+  [
+   "A",
+   "EXECUTE p"
+  ],
+  [
+   "A",
+   "SELECT v, (SELECT v FROM {db}_two.t) other FROM {db}.t"
+  ],
+  [
+   "A",
+   "DROP DATABASE {db}_two"
   ]
  ],
  "nadb": [
