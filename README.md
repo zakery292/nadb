@@ -70,6 +70,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
+- **`ALTER VIEW` can let people read what they have no right to.** It forgets `SQL SECURITY INVOKER` and the
+  `DEFINER` of the view: from then on everyone who may read the view reads with the rights of whoever altered it.
+  Shown: a user without a right to a table read its rows after an administrator's `ALTER VIEW`. MySQL keeps both.
+  Look at every view that was altered with `SHOW CREATE VIEW`. Found 29 December 2026, being fixed.
 - **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
   subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
