@@ -963,7 +963,11 @@ pub fn serve(opts: ServeOpts) -> ! {
                         }
                     }
                     Cmd::Status => {
-                        let _ = reply.send(status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir));
+                        // (proven: its commit is the cluster's now, as for a
+                        // read; what a backup counts on, P482.)
+                        let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
+                        let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir);
+                        let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},", proven), 1));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));

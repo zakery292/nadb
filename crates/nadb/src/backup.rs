@@ -527,7 +527,17 @@ pub fn take(members: &[Member], to: &str, node: Option<&str>) {
         // Everything confirmed before the backup was asked for is in it: the
         // node must hold what the Peacekeeper has committed now.
         let leader = crate::find_leader(members);
-        let commit = leader.as_ref().and_then(|l| crate::request(&l.client_addr(), "STATUS").ok()).and_then(|s| field(&s, "commit")?.parse().ok());
+        // Only a commit with proof that it is the cluster's now (a lease):
+        // a Peacekeeper cut off from the others has an old one, and a backup
+        // up to it would leave out what a new one has confirmed since, without
+        // a word. (A version without the field: as before.)
+        let status = leader.as_ref().and_then(|l| crate::request(&l.client_addr(), "STATUS").ok());
+        let proven = status.as_ref().is_some_and(|s| field(s, "proven") != Some("false"));
+        let commit = status.as_ref().filter(|_| proven).and_then(|s| field(s, "commit")?.parse().ok());
+        if status.is_some() && !proven && node.is_none() {
+            last = "the Peacekeeper this machine reaches has no proof that it still leads (cut off from the others?), so what is confirmed now cannot be told".into();
+            continue;
+        }
         let from: Vec<&&Member> = match node {
             Some(n) => data.iter().filter(|m| m.id.to_string() == n).collect(),
             // A follower first: the Peacekeeper has the writes to do.

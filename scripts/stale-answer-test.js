@@ -8,7 +8,7 @@
 // sent on node 0's connection while it stands, and node 0 thawed. Its
 // answer must not be the one its old rows give (an error is fine: it
 // cannot know). Needs compat/node_modules (mysql2).
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '22900', ...only] = process.argv.slice(2);
@@ -38,8 +38,23 @@ const CASES = [
   // Typed by the old INT column, '000' finds the row v = 0; by the new
   // VARCHAR one it does not ('0' is not '000').
   ['prepare after a change', 'ALTER TABLE f.t MODIFY v VARCHAR(16)', [],
-    async (k) => { const st = await k.prepare('SELECT id FROM f.t WHERE v = ?'); try { return await st.execute(['000']); } finally { st.close(); } },
+    async (k) => { const st = await k.prepare('SELECT id FROM f.t WHERE v = ?'); try { return (await st.execute(['000']))[0]; } finally { st.close(); } },
     (r) => rows(r).some((x) => x.id === 1)],
+  // A backup from a machine that reaches only node 0 and the witness (node
+  // 1's client address does not answer there): taken up to node 0's old
+  // commit, it would leave out the confirmed write without a word.
+  ['backup', 'UPDATE f.t SET v = 1 WHERE id = 1', [],
+    async (k, x) => {
+      const file = `${x.dir}/b.nadb`, run = (args, cluster) => new Promise((r) => execFile(bin, args, { env: { ...process.env, NADB_CLUSTER: cluster }, timeout: 60000 }, (e, out, err) => r({ e, out: String(out) + String(err) })));
+      const only = [0, 1, 2].map((i) => `${i}=${kind(i)}@127.0.0.1:${peerPort(i)}:${i === 1 ? P + 99 : clientPort(i)}`).join(',');
+      const b = await run(['backup', '--to', file], only);
+      if (!fs.existsSync(file)) return { errno: 'refused', code: b.out.trim().split('\n').pop() };
+      const index = +(/index (\d+)/.exec((await run(['backup', 'verify', file], only)).out) || [])[1];
+      const st = await run(['status'], [0, 1, 2].map((i) => `${i}=${kind(i)}@127.0.0.1:${peerPort(i)}:${clientPort(i)}`).join(','));
+      const commit = +(st.out.split('\n').find((l) => /^1 /.test(l)) || '').trim().split(/\s+/)[6];
+      return { affectedRows: undefined, index, commit, code: `backup at index ${index}, node 1 has committed ${commit}` };
+    },
+    (r) => r.index != null && r.commit != null && r.index < r.commit],
   ['read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1', (r) => rows(r)[0]?.v === 0],
   ['empty write in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'DELETE FROM f.t WHERE v = 1', (r) => r.affectedRows === 0],
   ['locking read in a transaction', 'UPDATE f.t SET v = 1 WHERE id = 1', ['BEGIN'], 'SELECT v FROM f.t WHERE id = 1 FOR UPDATE', (r) => rows(r)[0]?.v === 0],
@@ -91,7 +106,7 @@ async function run([name, onNew, first, onOld, old]) {
       } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
     if (wrote == null) return [false, `${name}: node 1 confirmed nothing in 20 s`];
-    const late = within(typeof onOld === 'function' ? onOld(k) : k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
+    const late = within(typeof onOld === 'function' ? onOld(k, { dir }).then((r) => [r]) : k.query(onOld), +(process.env.ANSWER_MS || 15000)).then(([r]) => r, (e) => ({ errno: e.errno, code: e.code, message: e.message }));
     await wait(20);
     nodes[0].kill('SIGCONT');
     const got = await late;
