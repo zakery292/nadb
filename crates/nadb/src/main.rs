@@ -78,6 +78,7 @@ mod install;
 mod room;
 mod rowsec;
 mod tokens;
+mod kept;
 mod auth;
 mod snapshot;
 mod start;
@@ -1131,7 +1132,9 @@ impl SqlConn {
             return Err(ans);
         }
         let number = |of: &str, name: &str| field(of, name).and_then(|n| n.parse().ok());
-        number(&ans, "tables_at").or_else(|| number(&request_wait(&self.at, "STATUS", Duration::from_secs(2)).ok()?, "commit")).ok_or_else(String::new)
+        // (Within the statement's one limit.)
+        let left = look::until().map_or(look::limit(), |u| u.saturating_duration_since(std::time::Instant::now())).clamp(Duration::from_millis(50), Duration::from_secs(2));
+        number(&ans, "tables_at").or_else(|| number(&request_wait(&self.at, "STATUS", left).ok()?, "commit")).ok_or_else(String::new)
     }
 
     /// The same for a statement that only reads. It may go over a link that

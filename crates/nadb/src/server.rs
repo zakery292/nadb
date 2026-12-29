@@ -472,7 +472,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
-                        if b.moves_tables() {
+                        let moved = b.moved_tables();
+                        if !moved.is_empty() {
+                            crate::mysql::typed::moved(moved, entry.index);
                             tables_at = entry.index;
                         }
                         if b.touches_catalog() {
@@ -3332,6 +3334,7 @@ impl Asker {
                             *(match w { "user" => &mut who.user, "host" => &mut who.host, _ => &mut who.from }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
+                        _ if t == "nodb" => who.no_database = true,
                         _ if t == "safe" => who.safe_updates = true,
                         _ if t == "lax" => who.lax = true,
                         _ => who.manual_commit |= t == "manual",

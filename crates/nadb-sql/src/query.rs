@@ -1167,7 +1167,7 @@ fn sort_form(x: &Expr, sources: &Sources) -> Expr {
 /// Session functions and literals evaluated here (DATABASE(), USER(), ...).
 fn session_value(name: &str, args: &[Expr], s: &Session) -> Option<Value> {
     match (name, args.len()) {
-        ("database" | "schema", 0) => Some(if s.database.is_empty() { Value::Null } else { Value::Text(s.database.clone()) }),
+        ("database" | "schema", 0) => Some(if s.database.is_empty() || s.no_database { Value::Null } else { Value::Text(s.database.clone()) }),
         ("last_insert_id", 0) => Some(Value::UInt(s.last_insert_id)),
         ("connection_id", 0) => Some(Value::UInt(s.connection_id)),
         // (The account, which may be of many hosts; and who is there.)

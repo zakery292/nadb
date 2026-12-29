@@ -56,6 +56,9 @@ module.exports = [
     // (No key serves CONCAT(column), which has the column's collation.)
     confirm: (sql) => sql.replace(/WHERE (\w) /, 'WHERE CONCAT($1) ').replace(/ON x\.(\w)=y\.(\w)/, 'ON CONCAT(x.$1)=CONCAT(y.$2)'),
     reason: 'MySQL misses rows by a key (a tab or a space at the end); without the key it finds those that nadb finds' },
+  { id: 'mysql-text-by-prefix-key', receipt: 'text-by-prefix-key', part: 'collations', kind: 'wrong', sql: /^SELECT COUNT\(\*\) n, COUNT\(\w\) c, .* z FROM co WHERE \w > /,
+    confirm: (sql) => sql.replace(/ z FROM co WHERE (\w) > /, ' z FROM co WHERE CONCAT($1) > '),
+    reason: "MySQL misses rows by a key of a column's first characters (v > 'éœ-' with KEY (v(2))); without the key it finds those that nadb finds" },
   { id: 'mysql-text-by-hash', receipt: 'mysql-text-by-hash', part: 'collations', kind: 'wrong', sql: /^SELECT COUNT\(\*\) (n, MIN\(id\) i FROM co GROUP BY|FROM \(SELECT \w t FROM co UNION SELECT)/,
     confirm: (sql) => sql.replace(/^SELECT COUNT\(\*\) n/, 'SELECT SQL_BIG_RESULT COUNT(*) n')
       .replace(/^SELECT COUNT\(\*\) FROM (.*) UNION SELECT/, 'SELECT COUNT(DISTINCT t) + (COUNT(t) < COUNT(*)) FROM $1 UNION ALL SELECT'),
@@ -177,8 +180,6 @@ module.exports = [
     reason: 'UPDATE a JOIN b that sets a column of one table from a column of the other and that column too, where several rows join one: 12, 12, 12 or 12, 13, 13 or 13, 13, 13, by the order of the tables. MySQL lets its optimizer choose and gives all three; nadb goes by the order written' },
 
   // ---------- faults of nadb, what is stored or found wrongly first ----------
-  { id: 'prepared-keeps-the-database', open: true, receipt: 'prepared-keeps-the-database', part: 'modes', kind: ['wrong', 'refused', 'accepted', 'code', 'done'], sql: /^USE \S+; USE \S+_two after the prepare/,
-    reason: 'after USE a prepared statement reads AND WRITES the tables of the new database, in MySQL those of the database it was prepared in (DATABASE() too)' },
   { id: 'type-without-values', open: true, receipt: 'create-table-as-types', kind: 'type', when: (d) => typesAll(d, (x) => / text, no values$/.test(x)),
     reason: 'a computed column with only NULLs, or in an answer without rows, is typed as text; CREATE TABLE AS then makes a TEXT column of a number' },
   { id: 'exact-double-sum', open: true, receipt: 'sum-of-doubles', part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(/,
@@ -193,8 +194,6 @@ module.exports = [
     // (MySQL by the same key gives nadb's answer; by the table the right one.)
     confirm: (sql) => sql.replace(/^SELECT id FROM co WHERE (\w)/, 'SELECT id FROM co FORCE INDEX (k$1) WHERE $1'),
     reason: 'a key on the first characters, KEY (t(2)), misses equal texts with a character without weight among them. MySQL does so by the key too, but finds them without it and with IGNORE INDEX; nadb never does' },
-  { id: 'prepared-keeps-the-collation', open: true, receipt: 'prepared-keeps-the-collation', part: 'modes', kind: 'wrong', sql: /^SET NAMES utf8mb4; SET (NAMES|collation_connection)\b.* after the prepare; (EXECUTE p2|SELECT ('a' = 'A'|CONCAT\(\?, 'x'\)))/,
-    reason: 'after SET NAMES or collation_connection the texts and parameters of a prepared statement have the new collation, in MySQL that of the prepare' },
   { id: 'minus-zero', open: true, receipt: 'doubles-as-text', part: 'numbers', kind: 'wrong', sql: /^SELECT id, CONCAT\(/, when: (d) => every(d, (c) => c.nadb === '0' && c.mysql === '-0'),
     reason: 'a DOUBLE of minus zero is written as 0 in a text, MySQL writes -0' },
   { id: 'if-date-or-text', open: true, receipt: 'if-of-a-date-and-a-text', part: 'dates', kind: 'wrong', sql: /IF\(i > 0, (s, \w+|\w+, s)\)/,
@@ -237,8 +236,8 @@ module.exports = [
     reason: 'a variable holding a DECIMAL is a column of its own digits, in MySQL of 30' },
   { id: 'variable-that-is-no-date', open: true, receipt: 'date-above-a-variable-refused', part: 'fixed-text', kind: 'refused', sql: /^SELECT COUNT\(\*\) FROM uw WHERE d > @w/, nadb: /^ERR 1525 /,
     reason: "d > @v (all but =) with a text that is no date: refused with 1525, MySQL compares it as a column's text" },
-  { id: 'prepare-looks-up-no-names', open: true, receipt: 'prepare-looks-up-no-names', part: 'modes', kind: 'refused', sql: /after the prepare.*SELECT CONCAT\(\?, "dq"\)$/, nadb: /^ERR 1054 /,
-    reason: 'MySQL refuses the prepare for an unknown column, and the program prepares again under the new sql_mode; nadb refuses each execute, read with the mode of the prepare' },
+  { id: 'parameter-after-its-table-changed', open: true, part: 'modes', kind: ['digits', 'wrong'], sql: /^SELECT 1; ALTER TABLE mod_d .* after the prepare(, and back)?; SELECT id, LEAST\(t, \?\) v/,
+    reason: 'LEAST(datetime, ?) once its own table was altered and a value of another kind came: MySQL writes a date with a time and six digits, the same moment; and a number after a date is NULL there, here a text that is compared' },
   { id: 'parameter-type-without-values', open: true, part: 'params', kind: 'type', when: (d) => typesAll(d, (x, y) => /, no values$/.test(x) && /, no values$/.test(y)),
     reason: 'an answer without rows, or with only NULLs, after a statement was prepared again for the kind of a value: MySQL types it by the value it had then (docs/10)' },
   { id: 'parameter-type-after-another', open: true, part: 'params', kind: 'type', sql: /^SELECT id, (IF\(g = 1, \?, i|COALESCE\(d, \?)\)/, when: (d) => typesAll(d, (x, y) => / double$/.test(x) && / int$/.test(y) || / date$/.test(x) && / text$/.test(y)),
@@ -250,6 +249,23 @@ module.exports = [
     reason: 'a computed column of unsigned numbers is typed as signed' },
   { id: 'type-of-seconds', open: true, part: 'dates', kind: 'type', when: (d) => typesAll(d, (x, y) => /time\(\d\)/.test(x) && /time\(\d\)/.test(y) || (/ text/.test(x) && / decimal/.test(y))),
     reason: 'SEC_TO_TIME and dates made from texts say another number of digits after the second; UNIX_TIMESTAMP of a fraction is typed as text' },
+  // (The database entry of the catalog will settle this one.)
+  { id: 'database-dropped', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type'], sql: /DROP DATABASE/, when: (d) => /^ERR (1046|1049) /.test(d.mysql) && /^(ERR (1146|1050) |ok|\d+ rows)/.test(d.nadb) || /^ERR 1050 /.test(d.nadb) || every(d, (c) => /_pre$/.test(c.nadb) && [null, 'none'].includes(c.mysql) || c.column === 'd' && c.nadb === 0),
+    reason: 'a database is there as long as it has a table: DROP DATABASE of the chosen one leaves it chosen, where MySQL has none then, and says 1049 of one that is gone' },
+  { id: 'set-read-when-it-runs', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SET (nope|NAMES (nope|latin1|\?)|autocommit = \?|sql_select_limit = \?|last_insert_id) ?/,
+    reason: 'a wrong name or value in a SET is found when it runs, not at the prepare; a parameter is taken as its value, also where MySQL takes none; SET last_insert_id is refused' },
+  { id: 'column-read-when-it-runs', open: true, receipt: 'prepare-looks-up-no-names', part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SELECT nope;/, reason: 'an unknown column is found when it runs, not at the prepare' },
+  // (MySQL refuses the prepare under ANSI_QUOTES, so the driver prepares again without it.)
+  { id: 'quoted-name-read-when-it-runs', open: true, receipt: 'prepare-looks-up-no-names', part: 'modes', kind: 'refused', sql: /^SET sql_mode = 'ANSI(_QUOTES)?'; .* after the prepare.*; SELECT CONCAT\(\?, "dq"\)$/, nadb: /^ERR 1054 Unknown column 'dq'/, reason: 'an unknown column is found when it runs, not at the prepare' },
+  { id: 'prepare-of-what-nadb-has-not', open: true, part: 'unprepared', kind: ['refused', 'accepted', 'code'], sql: /^(binary|named): (CALL |ANALYZE TABLE t (UPDATE|DROP) HISTOGRAM|SELECT 1 INTO (OUT|DUMP)FILE|BEGIN SELECT|EXPLAIN (PARTITIONS|EXTENDED)|TABLE$|\/\*!99999)/,
+    reason: 'the prepare of a statement that nadb does not have, or that is none, is taken or refused in another way than in MySQL' },
+  { id: 'settings-not-kept', open: true, part: 'presets', kind: 'wrong', sql: /; prepare SET (@a = LAST_INSERT_ID\(9\)|unique_checks = 0);/, when: (d) => every(d, (c) => /^(last|last_insert_id|unique_checks)$/.test(c.column)),
+    reason: 'SET @a = LAST_INSERT_ID(9) does not set it for later statements, and @@unique_checks always says 1 (not only prepared)' },
+  { id: 'variable-of-a-quotient', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SET @a = 1 \/ 3;/, when: (d) => every(d, (c) => c.column === 'a'), reason: 'SET @a = 1/3 keeps the four digits that are shown, MySQL nine' },
+  { id: 'no-date-beside-a-date', open: true, receipt: 'prepared-no-date-beside-a-date', part: 'between', kind: ['wrong', 'type'], sql: /^its table .*\b[dt] [=<] \?.* -- with (""|"6"|"7x"|"b-7"|6|1\.5)(;|$)/, when: (d) => /^ok/.test(d.nadb) || every(d, (c) => c.nadb === null && /^[01]$/.test(c.mysql)),
+    reason: 'after a change of its table a value that is no date is NULL beside a date, in MySQL smaller than every date' },
+  { id: 'prepared-decimal-as-text', open: true, receipt: 'prepared-decimal-stored-as-text', part: 'between', kind: ['wrong', 'type', 'digits'], sql: /COALESCE|IF|CASE|LEAST/, when: (d) => /^x decimal\(\d+\)$/.test(d.nadb) && /^x decimal\(\d+\)$/.test(d.mysql) || every(d, (c) => /\.\d*0{20,}\|?$/.test(c.nadb.length > c.mysql.length ? c.nadb : c.mysql) && parseFloat(c.nadb) === parseFloat(c.mysql)),
+    reason: 'a prepared DECIMAL has 30 digits after the point, also as a text, or, after PREPARE, too few' },
   { id: 'view-text', open: true, receipt: 'view-as-it-was-written', part: 'fixed-views', kind: 'wrong', sql: /^SHOW CREATE (VIEW|TABLE) v2$/,
     reason: 'SHOW CREATE VIEW gives the query as it was written; MySQL writes it out with full names' },
   { id: 'view-columns', open: true, receipt: 'view-as-it-was-written', part: 'fixed-views', kind: 'wrong', sql: /^SHOW COLUMNS FROM v/, when: (d) => every(d, (c) => ['Null', 'Default'].includes(c.column)),

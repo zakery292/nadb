@@ -992,6 +992,14 @@ pub(crate) fn alter(a: &AlterTable, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ct
         crate::fk::check_referrers(&cat2, &new)?;
     }
     crate::bycopy::stays_virtual(&old, &new, &from)?;
+    // A default that a column of this ALTER cannot hold is refused now, not at
+    // the next INSERT (MySQL's 1067), whatever else the statement does. (One
+    // that stays as it is, is not looked at.)
+    for (c, at) in new.columns.iter().zip(&from) {
+        if at.is_none_or(|i| { let was = &old.columns[i]; was.default != c.default || was.kind != c.kind || was.nullable != c.nullable }) {
+            crate::exec::check_default(c)?;
+        }
+    }
     let by_copy = crate::bycopy::copies(a, (&ct, &old), (&new_ct, &new), &from, !s.no_fk_checks);
     if by_copy && crate::refnames::of_a_key(cat, &old, &new, &from) {
         return Err("ALGORITHM=COPY is not supported. Reason: Columns participating in a foreign key are renamed. Try ALGORITHM=INPLACE.".into());
@@ -1897,6 +1905,23 @@ mod like_tests {
             assert_eq!(d.err(sql), want, "{}", sql);
         }
         d.ok("CREATE TABLE y (a VARCHAR(5) CHARACTER SET latin1, b TEXT CHARACTER SET utf8 COLLATE utf8mb3_bin) DEFAULT CHARACTER SET = utf8 COLLATE = utf8_general_ci");
+    }
+
+    /// 1067 whatever else the statement does; a default that stays is not asked.
+    #[test]
+    fn a_default_that_does_not_fit_is_refused() {
+        let d = crate::testkit::Db::new();
+        d.ok("CREATE TABLE t (id INT PRIMARY KEY, f DATE, g ENUM('a','b'), s VARCHAR(2) DEFAULT 'ab', i TINYINT DEFAULT 5)");
+        d.ok("INSERT INTO t (id) VALUES (1)");
+        for (act, col) in [
+            ("ALTER COLUMN f SET DEFAULT 1", "f"), ("ALTER COLUMN g SET DEFAULT 'c'", "g"), ("ALTER COLUMN i SET DEFAULT 300", "i"), ("ALTER COLUMN s SET DEFAULT 'abc'", "s"),
+            ("MODIFY f DATE DEFAULT 1", "f"), ("CHANGE f h INT NOT NULL DEFAULT NULL", "h"), ("MODIFY s VARCHAR(1) DEFAULT 'ab'", "s"), ("ADD COLUMN w INT DEFAULT 'abc'", "w"),
+        ] {
+            for sql in [format!("ALTER TABLE t {}", act), format!("ALTER TABLE t {}, ADD COLUMN z INT", act), format!("ALTER TABLE t ADD COLUMN z INT NOT NULL FIRST, {}", act)] {
+                assert_eq!(d.err(&sql), format!("Invalid default value for '{}'", col), "{}", sql);
+            }
+        }
+        d.ok("ALTER TABLE t ADD COLUMN z INT DEFAULT 7, ALTER COLUMN f SET DEFAULT '2024-01-02', MODIFY i INT DEFAULT 300");
     }
 }
 

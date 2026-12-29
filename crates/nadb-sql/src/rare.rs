@@ -18,6 +18,9 @@ pub struct Rare {
     /// collation_connection, which decides where no column does: MySQL's
     /// number for it; 0: utf8mb4_0900_ai_ci.
     pub names: u16,
+    /// While a prepared statement runs, whose texts have the collation of its
+    /// prepare (`names`): what @@collation_connection says, the session's own.
+    pub shown: Option<u16>,
     /// insert_id: the next AUTO_INCREMENT value; 0: the table's own.
     pub insert_id: u64,
     /// innodb_lock_wait_timeout, in seconds; None: 50.
@@ -34,17 +37,18 @@ impl Rare {
     }
     /// The word (without its name) for a frame; None: all defaults.
     pub fn word(&self) -> Option<String> {
-        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names, self.row_wait.map_or(-1, i64::from), self.table_wait.map_or(-1, i64::from)))
+        (*self != Rare::default()).then(|| format!("{}/{}/{}/{}/{}/{}/{}/{}/{}", self.locale, self.week, self.div.map_or(-1, i64::from), self.depth.map_or(-1, i64::from), self.insert_id, self.names, self.row_wait.map_or(-1, i64::from), self.table_wait.map_or(-1, i64::from), self.shown.map_or(-1, i64::from)))
     }
     pub fn read(w: &str) -> Option<Rare> {
         let mut p = w.split('/');
         let mut next = || p.next();
-        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()?, row_wait: next().and_then(|v| v.parse().ok()), table_wait: next().and_then(|v| v.parse().ok()) })
+        Some(Rare { locale: next()?.parse().ok()?, week: next()?.parse().ok()?, div: next()?.parse().ok(), depth: next()?.parse().ok(), insert_id: next()?.parse().ok()?, names: next()?.parse().ok()?, row_wait: next().and_then(|v| v.parse().ok()), table_wait: next().and_then(|v| v.parse().ok()), shown: next().and_then(|v| v.parse().ok()) })
     }
 }
 
 /// `@@name`, if it is one of these.
 pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
+    let names = r.shown.unwrap_or(r.names);
     Some(match n {
         "lc_time_names" => Value::Text(words(r.locale)[0].into()),
         "default_week_format" => Value::UInt(r.week.into()),
@@ -53,8 +57,8 @@ pub(crate) fn variable(n: &str, r: &Rare) -> Option<Value> {
         "insert_id" => Value::UInt(r.insert_id),
         "innodb_lock_wait_timeout" => Value::UInt(r.waits(false)),
         "lock_wait_timeout" => Value::UInt(r.waits(true)),
-        "collation_connection" => Value::Text(named(r.names).into()),
-        "character_set_connection" | "character_set_client" | "character_set_results" if r.names != 0 => Value::Text(named(r.names).split('_').next().unwrap_or("").into()),
+        "collation_connection" => Value::Text(named(names).into()),
+        "character_set_connection" | "character_set_client" | "character_set_results" if names != 0 => Value::Text(named(names).split('_').next().unwrap_or("").into()),
         _ => return None,
     })
 }
@@ -175,6 +179,9 @@ mod tests {
         }
         let r = Rare { row_wait: Some(1), table_wait: Some(2), ..Rare::default() };
         assert_eq!(Rare::read(&r.word().unwrap()), Some(r));
+        let r = Rare { names: 46, shown: Some(0), ..Rare::default() };
+        assert_eq!(Rare::read(&r.word().unwrap()), Some(r));
+        assert_eq!(variable("collation_connection", &r), Some(Value::Text("utf8mb4_0900_ai_ci".into())));
         // (From a node of an older version, which has six.)
         assert_eq!(Rare::read("4/0/-1/-1/0/0"), Some(Rare { locale: 4, ..Rare::default() }));
         assert!(LOCALES.lines().all(|l| l.split('|').count() == 39));

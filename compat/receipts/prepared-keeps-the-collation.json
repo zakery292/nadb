@@ -1,8 +1,8 @@
 {
- "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "claim": "same",
+ "nadb_built_from": "the commit that adds this receipt",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T02:58Z",
  "steps": [
   [
    "A",
@@ -35,7 +35,7 @@
   "ok",
   "1, 1, utf8mb4_0900_ai_ci",
   "ok",
-  "0, 0, utf8mb4_bin"
+  "1, 1, utf8mb4_0900_ai_ci"
  ],
  "mysql": [
   "ok",
