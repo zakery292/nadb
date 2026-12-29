@@ -734,3 +734,57 @@ test('all three release stages reject statement exhaustion', async () => {
   const { verdict } = require('./value-order');
   assert.throws(() => verdict([{ q: 'E1461' }, { q: 'E1461' }, { q: 'E1461' }], null, () => {}), /1461/);
 });
+
+async function ranked(old, candidate, mysql, sql = 'SELECT v FROM t', repeat = old) {
+  const { regressions } = require('./oneof-check');
+  const item = answer => ({ sql, answer, mysql, difference: compare(answer, mysql) });
+  const map = answer => new Map([['0.0', item(answer)]]);
+  return regressions(map(old), map(candidate), 1, async () => item(repeat));
+}
+
+test('a type mismatch on OLD must not hide a wrong value on NEW', async () => {
+  const [failure] = await ranked(rows([[1]], ['text']), rows([[2]]), rows([[1]]));
+  assert.ok(failure);
+  assert.equal(failure.before.level, 1);
+  assert.equal(failure.after.wrong, 1);
+});
+
+test('missing two of two rows is worse than missing one', async () => {
+  const [failure] = await ranked(rows([[2]]), rows([]), rows([[1], [2]]));
+  assert.ok(failure);
+  assert.equal(failure.before.missing, 1);
+  assert.equal(failure.before.wrong, 0);
+  assert.equal(failure.after.missing, 2);
+  assert.deepEqual(await ranked(rows([]), rows([[2]]), rows([[1], [2]])), []);
+});
+
+test('writes cannot trade damage to one row or column for another', async () => {
+  const sql = 'lax: UPDATE oo SET o=o+1; SELECT * FROM oo ORDER BY id';
+  const table = a => ({ ...rows(a), names: ['id', 'o', 'v'], types: ['int', 'int', 'int'] });
+  const wanted = table([[1,1,0],[2,1,0]]), old = table([[1,0,0],[2,1,0]]);
+  for (const next of [[[1,1,0],[2,0,0]], [[1,1,1],[2,1,0]], [[1,1,0]], [[1,0,0],[2,1,0],[3,0,0]]]) {
+    assert.equal((await ranked(old, table(next), wanted, sql)).length, 1);
+  }
+  assert.deepEqual(await ranked(old, old, wanted, sql), []);
+  const removed = table([[2,1,0]]);
+  assert.equal((await ranked(removed, table([[1,1,0]]), wanted, sql)).length, 1);
+});
+
+test('a regression requires the same old answer on replay, including a previously wrong answer', async () => {
+  await assert.rejects(ranked(rows([[1]]), rows([]), rows([[1],[2]]), 'SELECT v FROM t', rows([[2]])), /confirm/);
+});
+
+test('a refusal ranks above only digits and below a wrong result', async () => {
+  const decimal = v => rows([[v]], ['decimal(2)']);
+  const refusal = { error: 1292 }, mysql = decimal('1.00');
+  assert.equal((await ranked(decimal('1.0'), refusal, mysql)).length, 1);
+  assert.equal((await ranked(refusal, decimal('2.00'), mysql)).length, 1);
+  assert.deepEqual(await ranked(decimal('2.00'), refusal, mysql), []);
+  assert.deepEqual(await ranked(refusal, decimal('1.0'), mysql), []);
+});
+
+test('a growing write count error and a growing extra row count are worse', async () => {
+  const packet = n => ({ done: 'ok ' + n + ' changed 0 id 0' });
+  assert.equal((await ranked(packet(2), packet(3), packet(1), 'DELETE FROM t')).length, 1);
+  assert.equal((await ranked(rows([[1],[1]]), rows([[1],[1],[1]]), rows([[1]]))).length, 1);
+});
