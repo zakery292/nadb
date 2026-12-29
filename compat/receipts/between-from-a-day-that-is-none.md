@@ -4,7 +4,7 @@ There is no 31 February. Without a key MySQL takes 0000-00-00 for it and finds t
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 4. MySQL itself gives nadb's answer of step 4 in step 3.
 
-MySQL 8.0.45, nadb built from commit 2380919 and the change of this one, 2026-12-29T08:11Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 6bdd152, 2026-12-29T10:16Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

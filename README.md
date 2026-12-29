@@ -43,11 +43,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
-- **Do not use `main` of 29 December 2026 from 09:25 UTC on for writes that compare dates with numbers.** It can delete rows
-  that the version before it and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` takes every row of that day (also
-  with `CAST(d AS DATE)`, `COALESCE`, `LAST_DAY`, `IN`, `BETWEEN`), and `d BETWEEN m AND h` takes rows it must not where `m` is a
-  `DECIMAL` and `h` a `TIME`. A date written as text, `DATE(d) = '2024-01-01 10:11:12'`, is right. Version 0.1.0 waits for
-  the repair; the commit before is 518928a, with the older faults below.
+- **Do not use what was built from `main` on 29 December 2026 between 09:25 and 11:00 UTC** (commits 1353653 to 2271498). It can
+  delete rows that every other version and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` took every row of that day. The
+  change that did it is taken out; it is in no release.
 - **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
   `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
   MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that
@@ -58,6 +56,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
   but nothing is answered either. Seen in the simulator (2 of 100 runs with crashes, power cuts and wiped disks together).
+  The way out, tried with three nodes, where one lost its files while another was down: if those files still exist, start that
+  node with them and do nothing else. If they are gone, start it with an empty directory and leave the node that `nadb status` calls
+  `recovering` running. Check that the `follower` shows the same number under `buffer` and `on-disk`, stop that one with `kill -9` (a
+  normal stop does not help) and start it again. In 6 of 6 tries the cluster went on within 2 s with every confirmed row.
+  Confirmed `instant` writes are then all there; `default` writes of the last moment before the first crash can be missing if the
+  `follower` was cut off or behind at that time.
 - **Versions before 0.1.0 can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
   missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
   confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
@@ -106,8 +110,6 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
-- **A negative number beside a `DATE` or `DATETIME` is taken for `0000-00-00`.** Without strict mode
-  `DELETE FROM t WHERE d <= -1` deletes the rows with that date, MySQL none. In strict mode it is refused, as in MySQL.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
@@ -128,25 +130,19 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions before 0.1.0 can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
-- **Versions before 0.1.0 take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
-  `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
-  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. The same with a number that
-  is no date, at the default settings too: `DELETE ... WHERE v > 20240231`, `v > -1`, `v <> 1.5` or `v <> TRUE` on a `DATE`
-  or `DATETIME` emptied the table; MySQL refuses these (1292), and so does nadb now. Fixed.
-  `v = '2024-00-31'` was refused with 1525 there and finds the row now.
-  One difference is left, without a STRICT mode: `'2024-02-31'` as a lower bound is `0000-00-00`, as in MySQL without a
-  key; by a key MySQL takes its digits, so a `DELETE ... WHERE k BETWEEN '2024-02-31' AND ...` takes more here.
-  And from a number that is no date to a date, `v BETWEEN 5 AND '2024-05-13'`, MySQL asks for `v >= 5` alone, nadb for
-  both: `BETWEEN` takes fewer rows here, and so `NOT (v BETWEEN 5 AND ...)` more. In a STRICT mode a write refuses it.
-- **Versions before 0.1.0 can empty a table by a `TIME` beside what is no time, in the default `sql_mode` too:**
-  `DELETE ... WHERE v < 6000` (there is no minute 60), `v < 8400000`, `v < 'x'`, `v NOT BETWEEN '00:00:00' AND ''`. MySQL
-  refuses these (1292), and so does nadb now, where it is a constant. **Not repaired yet:** the same from a column or an
-  expression (`v BETWEEN '00:00:00' AND CONCAT('')`), and, in a `SELECT` or without a STRICT mode, a `BETWEEN` of a `TIME`
-  with a bound that is no time or a number below 0: all three are compared as texts, and it takes other rows than MySQL.
-- **A write that MySQL refuses in a STRICT mode and nadb does not:** an `ENUM`, a `YEAR` or a `JSON` beside a constant
-  that is none of its values, a `DATE` or `DATETIME` beside `20240513.5`: `DELETE ... WHERE v <> 20240513.5` empties a
-  table with a `DATETIME`. An empty text beside a `DECIMAL` is refused now. Also where MySQL runs it:
-  `v BETWEEN '' AND 3` and `v IN ('', 5)` read `''` as 0 in MySQL (it refuses `v = ''`), nadb gives 1292 and changes nothing.
+- **A date or time column compared with what is no date or time can empty the table, at the default settings.** On a
+  `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
+  row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each
+  of these (1292) and deletes nothing. The same with `UPDATE`, and on a `TIME` with `BETWEEN` and an empty text. On a
+  `DECIMAL`, `v <> ''` deletes all rows but those with 0, MySQL refuses it. Real dates, times and numbers are compared
+  rightly. Without strict mode `d <= -1` also deletes the rows with `0000-00-00`, MySQL none. Found 29 December 2026.
+  A repair was made and taken out again: it was wrong in other comparisons. It comes back when it is wrong in none that was right.
+- **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
+  `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
+  rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
+  MySQL finds the row. Found 29 December 2026, not repaired yet.
+- **More writes that MySQL refuses in a STRICT mode and nadb does not:** an `ENUM`, a `YEAR` or a `JSON` beside a constant that is none of
+  its values, a `DATE` or `DATETIME` beside `20240513.5`: `DELETE ... WHERE v <> 20240513.5` empties a table with a `DATETIME`.
 - **`ALTER VIEW` in versions before 0.1.0 can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
@@ -182,7 +178,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
-- **39 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **40 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
