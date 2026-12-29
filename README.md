@@ -82,13 +82,13 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
-- **A `TIME` column compared with what is no time can empty the table, at the default settings.** `DELETE FROM t WHERE
-  v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60) deleted all of five rows, `v < 6000`
-  three of them; MySQL refuses each of these (1292) and deletes nothing. The same with `BETWEEN` and an empty text, and
-  with `UPDATE`. `v < 20240513101112` takes all rows too, MySQL goes by the time of day in it. Times that are times,
-  `v < 5000` or `v < '10:00:00'`, are right. Found 29 December 2026, being fixed.
-- **A negative number beside a `DATE` or `DATETIME` is taken for `0000-00-00`.** Without strict mode
-  `DELETE FROM t WHERE d <= -1` deletes the rows with that date, MySQL none. In strict mode it is refused, as in MySQL.
+- **A date or time column compared with what is no date or time can empty the table, at the default settings.** On a
+  `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
+  row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each
+  of these (1292) and deletes nothing. The same with `UPDATE`, and on a `TIME` with `BETWEEN` and an empty text. On a
+  `DECIMAL`, `v <> ''` deletes all rows but those with 0, MySQL refuses it. Real dates, times and numbers are compared
+  rightly. Without strict mode `d <= -1` also deletes the rows with `0000-00-00`, MySQL none. Found 29 December 2026,
+  being fixed. (Until about 08:30 UTC we said here that strict mode refuses the negative numbers. It does not.)
 - **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
   dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
   taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
