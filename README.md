@@ -43,6 +43,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
+- **Do not use `main` of 29 December 2026 from 09:25 UTC on for writes that compare dates with numbers.** It can delete rows
+  that the version before it and MySQL keep: `DELETE ... WHERE DATE(d) = 20240101101112` takes every row of that day (also
+  with `CAST(d AS DATE)`, `COALESCE`, `LAST_DAY`, `IN`, `BETWEEN`), and `d BETWEEN m AND h` takes rows it must not where `m` is a
+  `DECIMAL` and `h` a `TIME`. A date written as text, `DATE(d) = '2024-01-01 10:11:12'`, is right. Version 0.1.0 waits for
+  the repair; the commit before is 518928a, with the older faults below.
 - **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
   `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
   MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that
