@@ -1154,6 +1154,15 @@ pub(crate) fn fits(cat: &Catalog, name: &str, t: &Arc<TableDef>) -> Result<(), S
     Ok(())
 }
 
+/// A table made in the place of `full` has none of its policies: whoever has
+/// a grant would read every row of it, and nobody was asked.
+pub(crate) fn refuse_to_open(cat: &Catalog, full: &str) -> Result<(), String> {
+    match cat.acl.security.get(full) {
+        Some(x) if x.enabled || !x.policies.is_empty() => Err(format!("table {} has row security, and a new one in its place would be open to every account with a grant. DROP it yourself first, or take the row security off it (DROP POLICY, ALTER TABLE ... DISABLE ROW SECURITY)", full)),
+        _ => Ok(()),
+    }
+}
+
 /// After a statement that changes tables: a policy goes with its table when
 /// that is renamed or dropped, and names no column that is gone.
 pub(crate) fn follow(st: &Stmt, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<(), String> {

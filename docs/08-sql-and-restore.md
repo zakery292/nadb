@@ -334,7 +334,10 @@ so. (With MySQL's client it is gone.) The same for a view. mysqldump makes a sta
 each view first: that one replaces the old view, and stays if the real one is refused, which
 the report tells by the view's name.
 Once the new table is there the old rows are gone, also if rows of the file are refused after
-that: keep a backup.
+that: keep a backup. A table with row security or policies (doc 06) is not replaced: a dump holds
+neither, and the new table would be open to every account with a grant. The restore names it,
+leaves it as it is and ends with 1; drop the table yourself, or take its row security off first. (`nadb
+backup restore` keeps both.)
 
 **Rows without their parent**: mysqldump switches the foreign key checks off, and
 MySQL then loads such rows without a word. So does nadb, but it counts them at

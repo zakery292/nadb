@@ -67,6 +67,16 @@ sql drill <<SQL || bad "views"
 CREATE VIEW totals AS SELECT src AS id, SUM(amount) AS sent, COUNT(*) AS n FROM moves GROUP BY src;
 CREATE VIEW rich AS SELECT id, name FROM accounts WHERE balance > 1000;
 SQL
+sql drill <<SQL || bad "row security"
+CREATE TABLE secret (id INT PRIMARY KEY, owner VARCHAR(20)); INSERT INTO secret VALUES (1, 'reader'), (2, 'other');
+CREATE USER reader IDENTIFIED BY 'reader-pw'; GRANT SELECT ON drill.* TO reader;
+ALTER TABLE secret ENABLE ROW SECURITY; CREATE POLICY own ON secret FOR SELECT TO reader USING (owner = 'reader');
+SQL
+seen() { MYSQL_PWD=reader-pw mysql --no-defaults --ssl-mode=DISABLED --get-server-public-key -h127.0.0.1 -P$((P+206)) -ureader -N -B -e "SELECT GROUP_CONCAT(id) FROM drill.secret"; }
+is "what another account sees of a table with row security" "$(seen)" 1
+printf 'DROP TABLE IF EXISTS secret;\nCREATE TABLE secret (id INT PRIMARY KEY, owner VARCHAR(20));\nINSERT INTO secret VALUES (3, "x");\n' >"$DIR/secret.sql"
+refused "nadb restore over it" "has row security" n restore "$DIR/secret.sql" --db drill
+is "what it sees then" "$(seen) of $(sql drill -e 'SELECT COUNT(*) FROM secret')" "1 of 2"
 good "$(sql -e 'SELECT COUNT(*) FROM drill.bulk') bulk rows, $(sql -e 'SELECT SUM(LENGTH(v)) FROM drill.big') bytes of large values"
 
 touch "$DIR/go"
@@ -139,7 +149,7 @@ refused "a restore into a cluster that holds data" "not empty" n backup restore 
 step "writers stop; what is there, by SQL"
 stop_writers
 sums
-TABLES="accounts moves kinds big bulk totals rich"
+TABLES="accounts moves kinds big bulk totals rich secret"
 prints() { for t in $TABLES; do echo "$t $(sql drill -e "SELECT COUNT(*) FROM $t") $(sql drill -e "SELECT * FROM $t ORDER BY 1" | md5sum | cut -c1-32) $(sql drill -e "SHOW CREATE TABLE $t" | md5sum | cut -c1-32)"; done; sql -e "SHOW GRANTS"; }
 prints >"$DIR/out/before.txt"; cat "$DIR/out/before.txt" | sed 's/^/   /'
 C=$DIR/quiet.backup
@@ -173,6 +183,7 @@ sed 's/^/   /' "$DIR/out/r.txt"
 as_drill
 prints >"$DIR/out/after.txt"
 diff "$DIR/out/before.txt" "$DIR/out/after.txt" && good "every table and view: the same count, content and definition; the grants" || bad "differences"
+is "what the other account sees of the table with row security" "$(seen)" 1
 n backup --to "$DIR/d.backup" >/dev/null; n backup verify "$DIR/d.backup" >"$DIR/out/d.txt"
 diff <(sed 1,3d "$DIR/out/c.txt") <(sed 1,3d "$DIR/out/d.txt") && good "a backup of the restored cluster holds the same keys, table by table" || bad "keys differ"
 

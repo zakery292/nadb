@@ -227,7 +227,8 @@ used twice are kept for one statement only, and made of allowed rows.
 Who is held to a table's policies may not change the table itself: `ALTER`,
 `CREATE INDEX`, `RENAME`, `TRUNCATE` and `DROP` are refused (1142) whatever
 the grants, because each reads, removes or uncovers hidden rows. A policy
-follows its table through `RENAME`, and goes with `DROP`. A column a policy
+follows its table through `RENAME`, and goes with `DROP`. (`nadb restore` does not
+replace a table that has one: doc 08.) A column a policy
 names cannot be dropped or renamed (of a large table that is copied in
 pieces, this is asked at the start and again before the copy takes its place).
 

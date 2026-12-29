@@ -397,6 +397,9 @@ pub fn execute(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &mut
         return r;
     }
     if let Some(old) = in_its_place(stmt, cat, s) {
+        if let Stmt::DropTable { names, .. } = &old {
+            policy::refuse_to_open(cat, &qualify(s, &names[0]))?;
+        }
         // One change of the catalog: if the new one is refused, the old one
         // is still there.
         let (mut batch, _) = execute_made(&old, sql, cat, rd, ctx, s)?;

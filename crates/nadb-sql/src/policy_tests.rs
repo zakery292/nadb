@@ -1068,3 +1068,40 @@ fn the_end_of_what_begins_with_a_text() {
     assert_eq!(after("é".as_bytes(), TextMode::default()), None);
     assert_eq!(after(b"", TextMode::default()), None);
 }
+
+/// A restore puts a table in the place of the old one (`Session::anew`): one
+/// with row security stays, or its rows were everybody's.
+#[test]
+fn a_restore_does_not_open_a_table() {
+    let d = db();
+    d.ok("CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20))");
+    d.ok("INSERT INTO t VALUES (1, 'ann'), (2, 'bob')");
+    let v = |d: &Db| d.ask("SELECT id FROM t ORDER BY id", &who(d, "v", None, &[("user_id", "ann")]));
+    let anew = Session { database: "app".into(), anew: (true, true), ..Session::default() };
+    let made = "CREATE TABLE t (id INT PRIMARY KEY, owner VARCHAR(20))";
+    let refused = |d: &Db, sql: &str| d.run_as(sql, &anew).err().is_some_and(|e| e.starts_with("table app.t has row security") && e.contains("DROP it yourself"));
+    protect(&d, "t", false);
+    assert_eq!(v(&d), "");
+    assert!(refused(&d, made), "no policy yet: nobody sees a row");
+    policy(&d, "t", ("own", Cmd::All, false, "", "owner = session('user_id')", ""));
+    assert_eq!(v(&d), "1");
+    for sql in [made, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)", "CREATE VIEW t AS SELECT 1 AS id"] {
+        assert!(refused(&d, sql), "{}", sql);
+        assert_eq!((v(&d).as_str(), d.q("SELECT COUNT(*) FROM t").as_str()), ("1", "2"), "{}", sql);
+    }
+    // (Policies, switched off for now.)
+    sys(&d, "UPDATE row_security SET enabled = 0 WHERE tbl = 't'");
+    assert!(refused(&d, made));
+    // Taken off: then it is replaced, and so is one that never had any.
+    sys(&d, "DELETE FROM row_policies WHERE tbl = 't'");
+    d.run_as(made, &anew).unwrap();
+    assert_eq!(v(&d), "");
+    d.ok("INSERT INTO t VALUES (3, 'bob')");
+    assert_eq!(v(&d), "3");
+    // A DROP by hand goes, and takes the policies with it.
+    protect(&d, "t", false);
+    d.ok("DROP TABLE t");
+    d.ok(made);
+    d.ok("INSERT INTO t VALUES (4, 'bob')");
+    assert_eq!(v(&d), "4");
+}
