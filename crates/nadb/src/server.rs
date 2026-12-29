@@ -1425,40 +1425,38 @@ pub fn serve(opts: ServeOpts) -> ! {
                 let back = ev_tx.clone();
                 let asked = Instant::now();
                 // max_execution_time: a SELECT's reads end then.
-                let due = opts.due.filter(|_| matches!(stmt, Stmt::Select(_))).map(|d| asked + d);
-                let due = if opts.stream {
-                    opts.due.and_then(|d| opts.received.unwrap_or(asked).checked_add(d))
-                } else { due };
+                let due = opts.due.filter(|_| matches!(stmt, Stmt::Select(_)))
+                    .and_then(|d| opts.received.unwrap_or(asked).checked_add(d));
                 let stream = proven.filter(|_| opts.stream && matches!(stmt, Stmt::Select(_)) && !short)
                     .and_then(|(_, term)| crate::stream::Control::admit(keep.streams.clone(), term, limit, tx, due, view.pins(), opts.stop.clone(), (queries.2 / 2).max(1)));
                 let long_read = stream.is_some();
                 ctx.more.due = due;
                 // SLEEP and BENCHMARK: as long as the client waits.
                 let stop = opts.stop.clone();
-                let end = if long_read { due } else { Some(due.map_or(asked + SQL_WAIT, |d| d.min(asked + SQL_WAIT))) };
                 ctx.more.pause = Some(std::sync::Arc::new(move |d: Duration| {
-                    if end.is_some_and(|e| Instant::now() >= e) {
+                    if due.is_some_and(|e| Instant::now() >= e) {
                         return Err(nadb_store::cpu::TIMED_OUT.into());
                     }
                     if d.is_zero() {
                         nadb_store::cpu::rows(64);
                     } else {
-                        let until = Instant::now() + end.map_or(d, |e| d.min(e.saturating_duration_since(Instant::now())));
+                        let start = Instant::now();
+                        let wait = due.map_or(d, |e| d.min(e.saturating_duration_since(start)));
                         nadb_store::cpu::blocking(|| {
-                            while !stop.load(Ordering::Relaxed) && Instant::now() < until {
-                                std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                            while !stop.load(Ordering::Relaxed) && start.elapsed() < wait {
+                                std::thread::sleep(wait.saturating_sub(start.elapsed()).min(Duration::from_millis(100)));
                             }
                         });
                     }
                     if stop.load(Ordering::Relaxed) {
                         return Err(nadb_store::cpu::STOPPED.into());
                     }
-                    if end.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
+                    if due.is_none_or(|e| Instant::now() < e) { Ok(()) } else { Err(nadb_store::cpu::TIMED_OUT.into()) }
                 }));
                 let line = if short { &queries.1 } else { &queries.0 };
                 let _ = line.send(Box::new(move || {
                         // (Its client has stopped waiting for the answer.)
-                        if (!long_read && asked.elapsed() > SQL_WAIT) || opts.stop.load(Ordering::Relaxed) {
+                        if opts.stop.load(Ordering::Relaxed) {
                             let _ = reply.send(stopped_json());
                             return;
                         }
@@ -2834,7 +2832,7 @@ pub(crate) fn no_thread(name: &str, e: &std::io::Error) {
 /// How many reads run at once, and how many more may wait for a thread.
 const QUERY_THREADS: usize = 16;
 const QUERIES_WAITING: usize = 1000;
-/// How long a client connection waits for the answer to a statement.
+/// Base wait for writes and internal requests. Reads have no fixed lifetime.
 const SQL_WAIT: Duration = Duration::from_secs(120);
 /// How often it is told that its statement still runs or waits (a space).
 const SIGN: Duration = Duration::from_secs(30);
@@ -3139,7 +3137,7 @@ fn lock_request(rest: &str, locks: &crate::locks::Locks, conn: u64, since: &mut 
 }
 
 /// An answer to wait for, how long, and what ends its statement then.
-type Waited = (mpsc::Receiver<crate::answer::Answer>, Duration, nadb_store::cpu::Stop);
+type Waited = (mpsc::Receiver<crate::answer::Answer>, Wait, nadb_store::cpu::Stop);
 
 /// The statements of one connection that may still run.
 type Stops = Arc<Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>>;
@@ -3274,7 +3272,7 @@ pub(crate) struct Asker {
 
 pub(crate) enum Asked {
     /// Give this to the loop (None: it is answered), and wait so long.
-    This(Option<Ev>, Duration),
+    This(Option<Ev>, Wait),
     /// Not a request of these.
     Else,
     /// Its named locks ended with the term they were given in.
@@ -3283,10 +3281,50 @@ pub(crate) enum Asked {
     Broken,
 }
 
-pub(crate) const NO_ANSWER: &str = "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer in time (no majority reachable?)\"}";
+const NO_ANSWER: &str = "{\"ok\":false,\"error\":\"timeout\",\"detail\":\"no answer from the node\"}";
 pub(crate) const NOT_LEADER: &str = "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}";
 
+/// A read may compute for a long time before its first answer, even
+/// when the client accepts streams (for example, an aggregate).
+pub(crate) enum Wait {
+    Limited(Duration),
+    Read(Term),
+}
+
+impl Wait {
+    /// Poll both paths for disconnects. A read stays with the term it
+    /// started in. An interruption here must not cause a transparent retry.
+    pub(crate) fn receive(self, rx: &Receiver<crate::answer::Answer>, stop: &nadb_store::cpu::Stop,
+                          interval: Duration, mut poll: impl FnMut() -> Option<Term>) -> Option<crate::answer::Answer> {
+        let until = match self {
+            Self::Limited(d) => Some(Instant::now() + d),
+            Self::Read(_) => None,
+        };
+        loop {
+            let wait = until.map_or(interval, |u| interval.min(u.saturating_duration_since(Instant::now())));
+            match rx.recv_timeout(wait) {
+                Ok(answer) => return Some(answer),
+                Err(RecvTimeoutError::Timeout) if until.is_none_or(|u| Instant::now() < u) => {
+                    let term = poll()?;
+                    if matches!(self, Self::Read(t) if t != 0 && term != t) {
+                        stop.store(true, Ordering::Relaxed);
+                        return Some(r#"{"ok":false,"error":"connection_lost","detail":"This node is no longer the Peacekeeper for this read"}"#.into());
+                    }
+                }
+                Err(_) => {
+                    stop.store(true, Ordering::Relaxed);
+                    return Some(NO_ANSWER.into());
+                }
+            }
+        }
+    }
+}
+
 impl Asker {
+    pub(crate) fn term(&self) -> Term {
+        self.home.term()
+    }
+
     pub(crate) fn new(home: Home) -> Asker {
         static CONNS: AtomicU64 = AtomicU64::new(1);
         Asker { home, conn: CONNS.fetch_add(1, Ordering::Relaxed), since: 0, had_tx: false, stops: Default::default(), known: None, route: Default::default(), link: None, watched: None }
@@ -3337,7 +3375,7 @@ impl Asker {
                     w.store(false, Ordering::Relaxed);
                 }
             }
-            (None, Duration::from_secs(10))
+            (None, Wait::Limited(Duration::from_secs(10)))
         } else if let Some(key) = l.strip_prefix("STOP ") {
             // KILL, from the MySQL port the connection is on.
             let of = u64::from_str_radix(key, 16).ok().and_then(|k| KNOWN.lock().unwrap_or_else(|p| p.into_inner()).get(&k).cloned());
@@ -3346,11 +3384,11 @@ impl Asker {
                 let _ = self.home.ev.send(Ev::Stopped);
             }
             let _ = reply.send(if self.home.term() == 0 { "{\"ok\":false,\"error\":\"not_leader\",\"leader\":null}".into() } else { "{\"ok\":true}".to_string() });
-            (None, Duration::from_secs(10))
+            (None, Wait::Limited(Duration::from_secs(10)))
         } else if let Some((from, to)) = l.strip_prefix("TEMPS ").and_then(|r| r.split_once(' ')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
             // Connections with temporary tables ended.
             let tx = SqlOpts { conn: self.conn, ..SqlOpts::default() };
-            (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: reply.clone(), tx }), SQL_WAIT)
+            (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::EndTemporary { from, to })), prep: None, reply: reply.clone(), tx }), Wait::Limited(SQL_WAIT))
         } else if let Some(rest) = l.strip_prefix("SQL ") {
             let mut it = rest.split_whitespace();
             let word = it.next().unwrap_or("");
@@ -3476,13 +3514,14 @@ impl Asker {
             };
             // (To copy a large table takes as long as it takes.)
             let wait = match &stmt {
-                Ok(Some(Stmt::AlterTable(_))) => Duration::from_secs(86_400),
+                Ok(Some(st)) if is_read(st) => Wait::Read(self.term()),
+                Ok(Some(Stmt::AlterTable(_))) => Wait::Limited(Duration::from_secs(86_400)),
                 // (... and one that waits for a lock as long as it may.)
-                Ok(Some(st)) if locks_rows(st) || !matches!(st, Stmt::Select(_) | Stmt::Show(_)) => {
+                Ok(Some(_)) => {
                     let rare = tx.who.as_ref().map_or_else(Default::default, |w| w.rare);
-                    SQL_WAIT + Duration::from_secs(rare.waits(false).max(rare.waits(true)))
+                    Wait::Limited(SQL_WAIT + Duration::from_secs(rare.waits(false).max(rare.waits(true))))
                 }
-                _ => SQL_WAIT,
+                _ => Wait::Limited(SQL_WAIT),
             };
             (Some(Ev::Sql { db, text, stmt, prep, reply: reply.clone(), tx }), wait)
         } else {
@@ -3615,7 +3654,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // A piece of a backup being restored (backup.rs).
                     let Ok(load) = crate::backup::read_load(rest, &mut r) else { return };
                     let tx = SqlOpts { conn: asker.conn, ..SqlOpts::default() };
-                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), SQL_WAIT)
+                    (Some(Ev::Sql { db: "main".into(), text: String::new(), stmt: Ok(Some(Stmt::Load(load))), prep: None, reply: tx_reply, tx }), Wait::Limited(SQL_WAIT))
                 } else {
                     // If the writer has stopped (the client went away), the
                     // answers it dropped will never be paid: close instead.
@@ -3629,7 +3668,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     // answer; a whole table can take minutes. Anything else
                     // answers within a loop turn or two.
                     let slow = matches!(l.split_whitespace().next(), Some("COUNT" | "CHECKSUM"));
-                    (Some(Ev::Client { line: l, reply: tx_reply, who: None, current: false }), Duration::from_secs(if slow { 1800 } else { 10 }))
+                    (Some(Ev::Client { line: l, reply: tx_reply, who: None, current: false }), Wait::Limited(Duration::from_secs(if slow { 1800 } else { 10 })))
                 }
             };
             // (Started before the first request is handed over: if it cannot
@@ -3638,27 +3677,19 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                 let (wtx, wrx) = mpsc::sync_channel::<Waited>(16);
                 let mut w = std::mem::replace(&mut w, BufWriter::new(Routed(r.get_ref().clone(), route.clone())));
                 let (owed, route) = (owed.clone(), route.clone());
+                let keep = asker.home.keep.clone();
                 let h = crate::limits::joined("client-writer", SMALL_STACK, move || {
                     for (rx, wait, stop) in wrx {
                         let _settle = Owed(&owed);
-                        let until = Instant::now() + wait;
-                        let mut resp = loop {
-                            match rx.recv_timeout(SIGN.min(until.saturating_duration_since(Instant::now()))) {
-                                Ok(a) => break a,
-                                // (A MySQL port hangs up on a node that says
-                                // nothing at all: main.rs, LOOKS.)
-                                Err(RecvTimeoutError::Timeout) if Instant::now() < until => {
-                                    if route.load(Ordering::Relaxed) != 0 && (w.write_all(b" ").is_err() || w.flush().is_err()) {
-                                        let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
-                                        return;
-                                    }
-                                }
-                                Err(_) => {
-                                    stop.store(true, Ordering::Relaxed);
-                                    break NO_ANSWER.into();
-                                }
+                        // Pooled links check for silence after two looks.
+                        let interval = if matches!(wait, Wait::Read(_)) { crate::LOOK } else { SIGN };
+                        let Some(mut resp) = wait.receive(&rx, &stop, interval, || {
+                            if route.load(Ordering::Relaxed) != 0 && (w.write_all(b" ").is_err() || w.flush().is_err()) {
+                                let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
+                                return None;
                             }
-                        };
+                            Some(keep.leader_term.load(Ordering::Relaxed))
+                        }) else { return };
                         // A client that stopped reading (write timeout) or went
                         // away: close the connection, which also ends the reader.
                         if writeln!(w, "{}", resp).is_err() || w.flush().is_err()
@@ -5664,6 +5695,43 @@ fn rows_json(t: &nadb_sql::catalog::TableDef, cols: &[usize], rd: &dyn Reader, a
         "{{\"ok\":true,\"table\":\"{}\",\"at\":{},\"columns\":[{}],\"rows\":[{}],\"next\":{}{}}}",
         esc(&t.name), at, names.join(","), rows.join(","), next.unwrap_or("null".into()), if page.len() == limit && !told { ",\"more\":true" } else { "" }
     )
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn read_polls_are_not_a_deadline() {
+        let (reply, rx) = crate::answer::channel();
+        let stop = nadb_store::cpu::Stop::default();
+        let mut polls = 0;
+        let answer = Wait::Read(9).receive(&rx, &stop, Duration::ZERO, || {
+            polls += 1;
+            if polls == 130 { reply.send("done".into()).unwrap(); }
+            Some(9)
+        }).unwrap();
+        assert_eq!(answer.as_str(), "done");
+        assert!(!stop.load(Ordering::Relaxed));
+        let lost = Wait::Read(9).receive(&rx, &stop, Duration::ZERO, || Some(10)).unwrap();
+        assert!(lost.as_str().contains("no longer the Peacekeeper"));
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_deadline_and_a_closed_channel_still_end_the_wait() {
+        let (reply, rx) = crate::answer::channel();
+        let stop = nadb_store::cpu::Stop::default();
+        let a = Wait::Limited(Duration::ZERO).receive(&rx, &stop, SIGN, || unreachable!()).unwrap();
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(a.as_str(), NO_ANSWER);
+        assert!(!a.as_str().contains("majority"));
+        drop(reply);
+        stop.store(false, Ordering::Relaxed);
+        let a = Wait::Read(9).receive(&rx, &stop, SIGN, || unreachable!()).unwrap();
+        assert_eq!(a.as_str(), NO_ANSWER);
+        assert!(stop.load(Ordering::Relaxed));
+    }
 }
 
 #[cfg(test)]

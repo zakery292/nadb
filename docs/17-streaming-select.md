@@ -87,10 +87,12 @@ cancels both ends and rolls back. Drop the worker view on every exit.
 `SQL_WAIT` cutoff for streams in the worker and request waits, including
 forwarding (`server.rs:1411–1439,3381–3392`). Keep any effective
 `max_execution_time` deadline from statement start. At the MySQL port, time
-delivery from the first pending output using a monotonic clock. Stop after
+delivery on a monotonic clock only while output is pending. Exclude the
+time spent waiting for a worker or a peer to produce the next batch. Stop after
 60 s without a successful client write while output is pending. After 120 s
 of delivery, also stop if total result bytes written to the client divided
-by elapsed delivery time falls below 64 KiB/s. Check during waits and writes.
+by accumulated delivery time falls below 64 KiB/s. Check during writes and
+while waiting for the client to accept bytes.
 Heartbeats and internal transfers do not count. Cancel upstream on either
 limit.
 

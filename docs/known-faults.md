@@ -17,8 +17,11 @@ holds it. The differences from MySQL with their proof are in [`receipts`](../com
   25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an error; every row
   we could check that had been confirmed was still there. **Until it is repaired leave `--cache-mb` at its default (a quarter of the
   memory)**: with 1024 of 4096 the same kind of load made with our own rows stayed at 1.98 GB. `nadb_resident_bytes` in `/metrics` shows it.
-- **A long question ends with error 1053, "no answer in time (no majority reachable?)", after about 100 seconds**, although every node
-  is well. MySQL goes on until it has the answer. Ask in smaller parts, along the primary key.
+- **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
+  waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
+  Ask in smaller parts along the primary key. In development the wait no longer limits a read. Time spent computing
+  rows also does not count against a client's delivery rate. KILL, `max_execution_time` and loss of leadership still
+  interrupt reads. The regression test is [long-read-test.py](../scripts/long-read-test.py).
 - **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
   than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
   wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
