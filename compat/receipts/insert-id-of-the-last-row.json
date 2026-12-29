@@ -1,0 +1,72 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit b3c10b4",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T00:16Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, 1), (2, 2, 1)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "INSERT IGNORE INTO t VALUES (7, 7, 1), (9, 1, 1)"
+  ],
+  [
+   "A",
+   "INSERT IGNORE INTO t VALUES (9, 1, 1)"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k, v) SELECT 1, 5 ON DUPLICATE KEY UPDATE v = 5"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k, v) SELECT 1, 5 ON DUPLICATE KEY UPDATE id = 50"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k, v) VALUES (1, 5) ON DUPLICATE KEY UPDATE id = 60"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s), insert id 2",
+  "0",
+  "ok, 1 row(s), insert id 9",
+  "ok",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ok, 2 row(s), insert id 60",
+  "0",
+  "2, 2, 1 / 7, 7, 1 / 60, 1, 5"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s), insert id 2",
+  "0",
+  "ok, 1 row(s), insert id 9",
+  "ok",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ok, 2 row(s), insert id 60",
+  "0",
+  "2, 2, 1 / 7, 7, 1 / 60, 1, 5"
+ ]
+}

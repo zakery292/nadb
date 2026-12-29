@@ -1,0 +1,30 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit b3c10b4",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T00:16Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2026-01-01')"
+  ],
+  [
+   "A",
+   "SELECT id FROM t WHERE (d, id) IN (('1', 1), ('2026-01-01', 1))"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "ERROR 1525: Incorrect DATE value: '1'"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "1"
+ ]
+}

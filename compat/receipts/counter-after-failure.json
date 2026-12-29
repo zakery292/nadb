@@ -1,0 +1,42 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit b3c10b4",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T00:16Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (1)"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (2), (1)"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (3)"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s), insert id 1",
+  "ERROR 1062: Duplicate entry '1' for key 't.k'",
+  "ok, 1 row(s), insert id 2",
+  "1, 1 / 2, 3"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s), insert id 1",
+  "ERROR 1062: Duplicate entry '1' for key 't.k'",
+  "ok, 1 row(s), insert id 4",
+  "1, 1 / 4, 3"
+ ]
+}

@@ -1,0 +1,24 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit b3c10b4",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T00:16Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (s VARCHAR(9), g INT AS (s IN ('ü', 'a')))"
+  ],
+  [
+   "A",
+   "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'nadb_receipt' AND COLUMN_NAME = 'g'"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))"
+ ],
+ "mysql": [
+  "ok",
+  "(`s` in (_utf8mb4\\'Ã¼\\',_utf8mb4\\'a\\'))"
+ ]
+}
