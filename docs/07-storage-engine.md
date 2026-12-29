@@ -163,14 +163,19 @@ once per heartbeat). A data node fetches it over the client port
 version, read on its own thread from a frozen *view* of the store (shared
 memtable roots and table files; a table deleted by a later compaction
 stays readable through the open handle), so its event loop never scans. The
-receiver loads the rows into `store.incoming`, makes it durable and marks it.
+receiver loads the rows into `store.incoming`, makes it durable, reads all of it
+back and marks it.
 Installing then pauses the core briefly and does, in order:
 1. wait until the live store has no background job in flight;
 2. empty the log and write the new base durably, which is the commit point;
-3. swap the store directories and reopen.
+3. swap the store directories and reopen; only then the marker and the store
+   before (`store.old`) go.
 
-A crash after step 2 is finished on start-up (the marker names the base); a
-crash before it drops the copy. The copy's directory entry is synced when the
+What a start does after a crash is decided in `start.rs`, before anything is
+changed: a marked copy that is whole is installed if its index is the log base
+or past the end of the log (step 2 empties the log before it writes the base,
+and the entries that went were confirmed); else it is dropped. A copy that is
+not whole never replaces anything. The copy's directory entry is synced when the
 copy is begun, the marker goes only once the swap is on the disk, and a copy that is
 thrown away loses its marker first. The core always drops its log tail on an
 install, even a matching one, so the driver and the core never need to agree

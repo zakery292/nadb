@@ -15,13 +15,13 @@
 //! read back in full before its marker is written. What a start does with an
 //! install that was cut off: start.rs.
 
-use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nadb_core::{Index, Term};
 use nadb_store::disk::{self, File};
+use nadb_store::still::Still;
 use nadb_store::Store;
 
 use crate::codec::{fnv64, read_frame_max};
@@ -149,8 +149,8 @@ pub(crate) fn write_marker(dir: &Path, at: Index, term: Term) -> io::Result<()> 
     disk::sync_dir(&incoming_dir(dir))
 }
 
-pub(crate) fn read_marker(dir: &Path) -> Option<(Index, Term)> {
-    let b = fs::read(marker_path(dir)).ok()?;
+pub(crate) fn read_marker(dir: &Still) -> Option<(Index, Term)> {
+    let b = dir.sub("store.incoming").read(MARK).ok()??;
     if b.len() != 24 || fnv64(&b[..16]) != u64::from_le_bytes(b[16..24].try_into().unwrap()) {
         return None;
     }
@@ -162,8 +162,8 @@ pub(crate) fn read_marker(dir: &Path) -> Option<(Index, Term)> {
 /// that it is all there is looked at here again, before anything moves.
 pub fn swap(dir: &Path) -> io::Result<()> {
     let (live, old, copy) = (dir.join("store"), dir.join("store.old"), incoming_dir(dir));
-    let marked = read_marker(dir).ok_or_else(|| io::Error::other("store.incoming has no mark"))?.0;
-    let has = nadb_store::check(&copy, crate::order::OURS, false).map_err(|e| io::Error::new(e.kind(), format!("store.incoming: {e}")))?;
+    let marked = read_marker(&dir.into()).ok_or_else(|| io::Error::other("store.incoming has no mark"))?.0;
+    let has = nadb_store::check(&copy.as_path().into(), crate::order::OURS, false).map_err(|e| io::Error::new(e.kind(), format!("store.incoming: {e}")))?.checkpoint;
     if has != marked {
         return Err(io::Error::other(format!("store.incoming is marked as a copy at index {marked}, and has the rows up to {has}")));
     }
@@ -270,7 +270,7 @@ pub fn fetch(addr: &str, dir: &Path) -> io::Result<(Index, Term)> {
     store.finish_load(at)?;
     drop(store);
     // The log goes and then the store, for this one: read it as it is there.
-    let has = nadb_store::check(&inc, crate::order::OURS, true)?;
+    let has = nadb_store::check(&inc.as_path().into(), crate::order::OURS, true)?.checkpoint;
     if has != at {
         return Err(bad(&format!("the copy has the rows up to {has}, and not to {at}")));
     }

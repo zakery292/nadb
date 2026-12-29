@@ -26,14 +26,14 @@ pub fn alone(dir: &Path) -> Result<std::fs::File, String> {
 /// `nadb log --dir DIR`.
 pub fn show(dir: &Path) -> Result<String, String> {
     let err = |e: std::io::Error| format!("{}: {}", dir.display(), e);
-    let gone = parts::parts(dir).map_err(err)?.ok_or_else(|| format!("{} has no files of a node", dir.display()))?.gone;
-    let l = wal::look(dir).map_err(err)?;
+    let gone = parts::parts(&dir.into()).map_err(err)?.ok_or_else(|| format!("{} has no files of a node", dir.display()))?.gone;
+    let l = wal::look(&dir.into()).map_err(err)?;
     let mut out = String::new();
     if !gone.is_empty() {
         out += &format!("MISSING     {} (the node does not start; what follows is only what the rest says)\n", gone.join(", "));
     }
     for d in ["store", "store.incoming", "store.old"].iter().filter(|d| **d != "store" && dir.join(d).exists() || **d == "store" && !gone.iter().any(|g| g.starts_with("store"))) {
-        let is = nadb_store::check(&dir.join(d), crate::order::OURS, false).map_or_else(|e| format!("not whole: {e}"), |c| format!("rows up to entry {c}"));
+        let is = nadb_store::check(&dir.join(d).into(), crate::order::OURS, false).map_or_else(|e| format!("not whole: {e}"), |c| format!("rows up to entry {}", c.checkpoint));
         if *d != "store" || !is.starts_with("rows") {
             out += &format!("{d:<11} {is}\n");
         }
@@ -72,16 +72,16 @@ pub fn cut(dir: &Path, range: &str) -> Result<String, String> {
     }
     let _one = alone(dir)?;
     // (A log that is gone can be given up; without the rest there is no node.)
-    let gone = parts::parts(dir).map_err(err)?.map_or(Vec::new(), |p| p.gone);
+    let gone = parts::parts(&dir.into()).map_err(err)?.map_or(Vec::new(), |p| p.gone);
     let mut rest: Vec<String> = gone.into_iter().filter(|g| !g.starts_with("wal")).collect();
-    let good = |d: &str| nadb_store::check(&dir.join(d), crate::order::OURS, false).is_ok();
+    let good = |d: &str| nadb_store::check(&dir.join(d).into(), crate::order::OURS, false).is_ok();
     if rest.is_empty() && !["store", "store.incoming", "store.old"].into_iter().any(good) {
         rest.push("a store that can be opened".into());
     }
     if !rest.is_empty() {
         return Err(format!("{}: {} missing: giving up entries does not mend that. Nothing was changed", dir.display(), rest.join(", ")));
     }
-    let l = wal::look(dir).map_err(err)?;
+    let l = wal::look(&dir.into()).map_err(err)?;
     let end = l.synced.max(l.last.0);
     if from == 0 || from > to || to != end {
         return Err(format!("this log knows of entries up to {end}, so what goes is FROM..{end}. Nothing was changed"));

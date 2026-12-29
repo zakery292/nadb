@@ -3,8 +3,10 @@
 //! The log is a directory of segment files `wal/seg-<first index>`, each a
 //! sequence of records `[u32 len][body][u64 fnv64(body)]`, a body being the
 //! entry and then, as two u64, up to which index the log was synced when it
-//! was written, and how often it had been cut back until then. (Older versions
-//! wrote no such mark and pass over it.) A new
+//! was written, and how often it had been cut back until then; then the term
+//! of the entry before it, so that an older file in the place of a newer one
+//! does not pass for a part of this log. (Older versions wrote less, and pass
+//! over what they do not know.) A new
 //! segment starts once the current one passes `SEGMENT_BYTES`. Truncating a
 //! conflicting tail cuts the segment holding that entry and removes later ones.
 //!
@@ -42,6 +44,7 @@ use std::path::{Path, PathBuf};
 
 use nadb_core::{Entry, HardState, Index, Term};
 use nadb_store::disk::{self, File};
+use nadb_store::still::Still;
 
 use crate::codec::{fnv64, Dec, Enc};
 
@@ -56,6 +59,13 @@ struct Segment {
     first: Index,
     path: PathBuf,
     /// Byte offset of each entry's record: offsets[i] is index first + i.
+    offsets: Vec<u64>,
+    end: u64,
+}
+
+/// What was read of a segment's file.
+struct Read {
+    first: Index,
     offsets: Vec<u64>,
     end: u64,
 }
@@ -86,27 +96,39 @@ pub struct Wal {
     flushed: Index,
     /// Cuts of synced entries, ever.
     cuts: u64,
+    /// The counter of the vote file as last told (`voted`).
+    votes: u64,
+    /// The store's number that the log base was written with.
+    number: u64,
     mark: File,
     /// What the mark file says, and whether that is synced.
     marked: Mark,
     mark_synced: bool,
 }
 
+fn seg_name(first: Index) -> String {
+    format!("seg-{:020}", first)
+}
+
 fn seg_path(wdir: &Path, first: Index) -> PathBuf {
-    wdir.join(format!("seg-{:020}", first))
+    wdir.join(seg_name(first))
 }
 
 /// What the file `flushed` says: the log is on the disk up to this entry,
-/// and so many times synced entries were cut off it.
+/// and so many times synced entries were cut off it. The vote file was at
+/// this counter then (0 from an older version).
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Mark {
     index: Index,
     term: Term,
     cuts: u64,
+    votes: u64,
 }
 
-/// The record at `pos`: its entry, the mark in it (index, cuts), and where it ends.
-fn record(buf: &[u8], pos: usize) -> Option<(Entry, Option<(Index, u64)>, usize)> {
+/// The record at `pos`: its entry, the mark in it (index, cuts), the term of
+/// the entry before, and where it ends.
+#[allow(clippy::type_complexity)]
+fn record(buf: &[u8], pos: usize) -> Option<(Entry, Option<(Index, u64)>, Option<Term>, usize)> {
     let n = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().unwrap()) as usize;
     let start = pos + 4;
     let body = buf.get(start..start + n)?;
@@ -117,23 +139,39 @@ fn record(buf: &[u8], pos: usize) -> Option<(Entry, Option<(Index, u64)>, usize)
     let mut d = Dec::new(body);
     let e = d.entry().ok()?;
     let mark = d.u64().ok().zip(d.u64().ok());
-    Some((e, mark, start + n + 8))
+    Some((e, mark, d.u64().ok(), start + n + 8))
 }
 
-/// Read one segment's records; returns the entries and their offsets, the
-/// byte length that held good records, and whether the last has a mark.
-fn read_segment(buf: &[u8], first: Index) -> (Vec<Entry>, Vec<u64>, usize, Option<bool>) {
-    let (mut entries, mut offsets, mut pos, mut marks) = (Vec::new(), Vec::new(), 0, None);
-    while let Some((e, mark, end)) = record(buf, pos) {
-        if e.index != first + entries.len() as Index {
+/// One segment's good records.
+struct Good {
+    entries: Vec<Entry>,
+    offsets: Vec<u64>,
+    /// Where the last one ends.
+    end: usize,
+    /// Has the last one a mark?
+    marks: Option<bool>,
+    /// The most cuts one of them knows of.
+    cuts: u64,
+    /// The term of the last one.
+    term: Option<Term>,
+}
+
+/// Read one segment's records. `before`: the term of the entry before its
+/// first, if known; one that says something else does not belong here.
+fn read_segment(buf: &[u8], first: Index, before: Option<Term>) -> Good {
+    let mut g = Good { entries: Vec::new(), offsets: Vec::new(), end: 0, marks: None, cuts: 0, term: before };
+    while let Some((e, mark, after, end)) = record(buf, g.end) {
+        if e.index != first + g.entries.len() as Index || after.zip(g.term).is_some_and(|(a, t)| a != t) {
             break;
         }
-        offsets.push(pos as u64);
-        entries.push(e);
-        marks = Some(mark.is_some());
-        pos = end;
+        g.offsets.push(g.end as u64);
+        g.term = Some(e.term);
+        g.entries.push(e);
+        g.marks = Some(mark.is_some());
+        g.cuts = g.cuts.max(mark.map_or(0, |m| m.1));
+        g.end = end;
     }
-    (entries, offsets, pos, marks)
+    g
 }
 
 /// After a bad place, where entry `lost` should be: up to where the good
@@ -148,7 +186,7 @@ fn synced_after(buf: &[u8], mut pos: usize, lost: Index, cuts: u64) -> Index {
         let n = u32::from_le_bytes(head[..4].try_into().unwrap());
         let index = Index::from_le_bytes(head[12..].try_into().unwrap());
         match record(buf, pos).filter(|_| n >= 25 && (lost..far).contains(&index)) {
-            Some((_, mark, end)) => {
+            Some((_, mark, _, end)) => {
                 most = most.max(mark.map_or(lost, |(i, c)| if c < cuts { 0 } else { i }));
                 pos = end;
             }
@@ -158,29 +196,34 @@ fn synced_after(buf: &[u8], mut pos: usize, lost: Index, cuts: u64) -> Index {
     most
 }
 
+const MARK: &str = "flushed";
+
 fn mark_path(dir: &Path) -> PathBuf {
-    dir.join("flushed")
+    dir.join(MARK)
 }
 
 impl Mark {
     fn bytes(&self) -> Vec<u8> {
         let mut b = [self.index.to_le_bytes(), self.term.to_le_bytes(), self.cuts.to_le_bytes()].concat();
         b.extend_from_slice(&fnv64(&b).to_le_bytes());
+        // (Behind its own sum, over all of it: an older version neither looks
+        // here nor changes it, and what it leaves here does not fit.)
+        b.extend_from_slice(&self.votes.to_le_bytes());
+        b.extend_from_slice(&fnv64(&b).to_le_bytes());
         b
     }
 }
 
 /// The mark file; None: there is none.
-fn load_mark(dir: &Path) -> io::Result<Option<Mark>> {
-    let b = match fs::read(mark_path(dir)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+fn load_mark(dir: &Still) -> io::Result<Option<Mark>> {
+    let Some(b) = dir.read(MARK)? else { return Ok(None) };
     let word = |i: usize| b.get(8 * i..8 * i + 8).map_or(0, |w| u64::from_le_bytes(w.try_into().unwrap()));
-    let m = Mark { index: word(0), term: word(1), cuts: word(2) };
+    let mut m = Mark { index: word(0), term: word(1), cuts: word(2), votes: word(4) };
     if !b.starts_with(&m.bytes()) {
-        return Err(damaged(format!("{} is damaged", mark_path(dir).display())));
+        m.votes = 0;
+    }
+    if !b.starts_with(&m.bytes()[..32]) {
+        return Err(damaged(format!("{} is damaged", dir.show(MARK))));
     }
     Ok(Some(m))
 }
@@ -193,87 +236,99 @@ pub(crate) fn damaged(what: String) -> io::Error {
 /// What is in a log's files. Reading them changes nothing.
 pub struct Found {
     base: (Index, Term),
-    segs: Vec<Segment>,
+    /// The store's number that the base was written with (`Whole`).
+    number: u64,
+    segs: Vec<Read>,
     entries: Vec<Entry>,
     /// The first place that cannot be read on from: file, byte, and the entry
     /// that should be there.
-    bad: Option<(PathBuf, usize, Index)>,
+    bad: Option<(Index, usize, Index)>,
     /// Bytes to cut off the last of `segs`.
     torn: usize,
-    remove: Vec<PathBuf>,
+    /// Files that go, by their first entry.
+    remove: Vec<Index>,
     mark: Option<Mark>,
     /// Does the last record say how far the log was synced?
     marks: Option<bool>,
     cuts: u64,
+    /// The most cuts that a record knows of.
+    known: u64,
     /// The highest entry that anything here says was synced.
     synced: Index,
 }
 
 impl Found {
-    fn read(dir: &Path, base: (Index, Term)) -> io::Result<Found> {
-        let wdir = dir.join("wal");
-        let mut firsts: Vec<Index> = Vec::new();
-        let list = match fs::read_dir(&wdir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            l => Some(l?),
-        };
-        for ent in list.into_iter().flatten() {
-            let name = ent?.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name.strip_prefix("seg-").and_then(|n| n.parse::<Index>().ok()) {
-                firsts.push(n);
-            }
-        }
+    fn read(dir: &Still) -> io::Result<Found> {
+        let (base, number) = load_base_and(dir)?.unwrap_or(((0, 0), 0));
+        let wdir = dir.sub("wal");
+        let mut firsts: Vec<Index> = wdir.names()?.unwrap_or_default().iter().filter_map(|n| n.strip_prefix("seg-")?.parse().ok()).collect();
         firsts.sort_unstable();
         let mark = load_mark(dir)?;
         let cuts = mark.map_or(0, |m| m.cuts);
-        let mut segs: Vec<Segment> = Vec::new();
+        let mut segs: Vec<Read> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut expect = base.0 + 1; // next index the log must continue with
-        let mut bad: Option<(PathBuf, usize, Index)> = None;
+        let mut bad: Option<(Index, usize, Index)> = None;
         let mut torn = 0; // bytes to cut off the last of `segs`
         let mut remove = Vec::new();
         let mut synced = 0;
         let mut marks = None; // has the last record one?
+        let mut known = 0;
+        let mut term = None; // of the last entry read
         for (i, &first) in firsts.iter().enumerate() {
-            let path = seg_path(&wdir, first);
             if firsts.get(i + 1).is_some_and(|&nf| nf <= base.0 + 1) {
-                remove.push(path); // every entry in it is at or below the base
+                remove.push(first); // every entry in it is at or below the base
                 continue;
             }
-            let buf = fs::read(&path)?;
+            let buf = wdir.read(&seg_name(first))?.unwrap_or_default();
             if first > expect && bad.is_none() {
-                bad = Some((path.clone(), 0, expect)); // a gap
+                bad = Some((first, 0, expect)); // a gap
             }
             if let Some((_, _, lost)) = bad {
                 synced = synced.max(synced_after(&buf, 0, lost, cuts));
-                remove.push(path);
+                remove.push(first);
                 continue;
             }
-            let (es, offs, good, has) = read_segment(&buf, first);
-            marks = has.or(marks);
-            if buf[good..].iter().any(|b| *b != 0) {
-                let lost = first + es.len() as Index;
-                synced = synced.max(synced_after(&buf, good + 1, lost, cuts));
-                bad = Some((path.clone(), good, lost));
-                torn = buf.len() - good;
+            let g = read_segment(&buf, first, if first == base.0 + 1 { Some(base.1) } else { term });
+            marks = g.marks.or(marks);
+            known = known.max(g.cuts);
+            if buf[g.end..].iter().any(|b| *b != 0) {
+                let lost = first + g.entries.len() as Index;
+                synced = synced.max(synced_after(&buf, g.end + 1, lost, cuts));
+                if record(&buf, g.end).is_some_and(|(e, mark, ..)| e.index == lost && mark.is_some_and(|m| m.1 >= cuts)) {
+                    // It follows another entry than the one that is here: the
+                    // file before is an old one.
+                    synced = synced.max(lost);
+                }
+                bad = Some((first, g.end, lost));
+                torn = buf.len() - g.end;
             }
-            for e in es {
+            for e in g.entries {
+                if e.index == base.0 && e.term != base.1 {
+                    return Err(damaged(format!("the log is damaged: entry {} is of term {}, and {} says of term {}", base.0, e.term, dir.show(BASE), base.1)));
+                }
                 if e.index == expect {
                     entries.push(e);
                     expect += 1;
                 }
             }
-            segs.push(Segment { first, path, offsets: offs, end: good as u64 });
+            term = g.term;
+            segs.push(Read { first, offsets: g.offsets, end: g.end as u64 });
         }
         // (No mark in the last record: an older version wrote on, and the
         // file says nothing about that.)
         let mark = mark.filter(|_| marks != Some(false));
-        let synced = synced.max(mark.map_or(0, |m| m.index)).max(clean_mark(dir).unwrap_or(0));
-        Ok(Found { base, segs, entries, bad, torn, remove, mark, marks, cuts, synced })
+        let synced = synced.max(mark.map_or(0, |m| m.index)).max(clean_mark(dir)?.unwrap_or(0));
+        Ok(Found { base, number, segs, entries, bad, torn, remove, mark, marks, cuts, known, synced })
     }
 
     pub fn base(&self) -> (Index, Term) {
         self.base
+    }
+
+    /// The store's file number when the base was written; 0: not known.
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     pub fn last(&self) -> (Index, Term) {
@@ -281,30 +336,42 @@ impl Found {
     }
 
     /// Is all of it there that was synced?
-    fn whole(&self, dir: &Path) -> io::Result<()> {
-        let last = self.base.0 + self.entries.len() as Index;
+    fn whole(&self, dir: &Still) -> io::Result<()> {
+        let last = self.last().0;
         if self.synced > last {
-            let (path, at, lost) = self.bad.clone().unwrap_or_else(|| match self.segs.last() {
-                Some(s) if s.last() >= self.base.0 => (s.path.clone(), s.end as usize, last + 1),
-                _ => (dir.join("wal"), 0, last + 1),
-            });
-            return Err(damaged(format!("the log is damaged: {}, byte {at}, where entry {lost} should be. Entries up to {} were on this disk", path.display(), self.synced)));
+            let (path, at, lost) = match (self.bad, self.segs.last()) {
+                (Some((first, at, lost)), _) => (dir.sub("wal").show(&seg_name(first)), at, lost),
+                (None, Some(s)) if s.first + s.offsets.len() as Index > self.base.0 => (dir.sub("wal").show(&seg_name(s.first)), s.end as usize, last + 1),
+                _ => (dir.show("wal"), 0, last + 1),
+            };
+            return Err(damaged(format!("the log is damaged: {path}, byte {at}, where entry {lost} should be. Entries up to {} were on this disk", self.synced)));
         }
         let term_of = |i: Index| if i == self.base.0 { Some(self.base.1) } else { i.checked_sub(self.base.0 + 1).and_then(|i| self.entries.get(i as usize)).map(|e| e.term) };
         if let Some((i, was, is)) = self.mark.and_then(|m| Some((m.index, m.term, term_of(m.index)?))).filter(|(_, was, is)| was != is) {
             return Err(damaged(format!("the log is damaged: entry {i} is of term {is}, and the one that was on this disk of term {was}")));
         }
         if self.mark.is_none() && self.marks == Some(true) {
-            return Err(damaged(format!("{} is missing", mark_path(dir).display())));
+            return Err(damaged(format!("{} is missing", dir.show(MARK))));
+        }
+        if self.mark.is_some() && self.known > self.cuts {
+            return Err(damaged(format!("{} is older than the log: synced entries were taken back {} times, and it knows of {}", dir.show(MARK), self.known, self.cuts)));
+        }
+        Ok(())
+    }
+
+    /// Is the vote file as new as any that was seen when a mark was written?
+    pub fn check_vote_file(&self, dir: &Still) -> io::Result<()> {
+        let (now, seen) = (vote_counter(dir)?, self.mark.map_or(0, |m| m.votes));
+        if now < seen {
+            return Err(damaged(format!("{} is an older one: it was written {now} times, and there was one written {seen} times", dir.show(VOTES))));
         }
         Ok(())
     }
 }
 
 /// The log of a node about to start; an error if any of it is damaged.
-/// Changes nothing.
-pub fn read(dir: &Path) -> io::Result<Found> {
-    let found = Found::read(dir, load_base(dir)?.unwrap_or((0, 0)))?;
+pub fn read(dir: &Still) -> io::Result<Found> {
+    let found = Found::read(dir)?;
     found.whole(dir)?;
     Ok(found)
 }
@@ -320,18 +387,16 @@ pub struct Look {
     pub damage: Option<String>,
 }
 
-pub fn look(dir: &Path) -> io::Result<Look> {
-    let base = load_base(dir)?.unwrap_or((0, 0));
-    let found = Found::read(dir, base)?;
-    let last = found.entries.last().map_or(base, |e| (e.index, e.term));
-    Ok(Look { base, last, synced: found.synced, damage: found.whole(dir).err().map(|e| e.to_string()) })
+pub fn look(dir: &Still) -> io::Result<Look> {
+    let found = Found::read(dir)?;
+    Ok(Look { base: found.base, last: found.last(), synced: found.synced, damage: found.whole(dir).err().map(|e| e.to_string()) })
 }
 
 /// Give up every entry after `keep`, for good, as a person decided. What was
 /// synced is said to end there first: from then on the rest is a torn end.
 pub fn give_up_after(dir: &Path, keep: Index) -> io::Result<()> {
-    let base = load_base(dir)?.unwrap_or((0, 0));
-    let found = Found::read(dir, base)?;
+    let found = Found::read(&dir.into())?;
+    let base = found.base;
     let term = if keep == base.0 { Some(base.1) } else { found.entries.iter().find(|e| e.index == keep).map(|e| e.term) };
     let Some(term) = term else {
         return Err(io::Error::other(format!("entry {keep} cannot be read in this log")));
@@ -339,7 +404,7 @@ pub fn give_up_after(dir: &Path, keep: Index) -> io::Result<()> {
     if clean_path(dir).exists() {
         disk::remove_file(&clean_path(dir))?;
     }
-    save_mark(dir, &Mark { index: keep, term, cuts: found.cuts + 1 })?;
+    save_mark(dir, &Mark { index: keep, term, cuts: found.cuts + 1, votes: vote_counter(&dir.into())? })?;
     let (mut w, _, _) = Wal::open(dir)?;
     if w.last_index() > keep {
         w.truncate(keep + 1)?;
@@ -377,7 +442,7 @@ impl Wal {
             disk::sync_dir(&wdir)?;
             disk::sync_dir(dir)?;
         }
-        Self::open_read(dir, seg_limit, read(dir)?)
+        Self::open_read(dir, seg_limit, read(&dir.into())?)
     }
 
     /// Go on with the log that `read` found, and nothing changed since.
@@ -387,14 +452,16 @@ impl Wal {
         // (Its name too, before a segment below it goes: after a kill in the
         // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;
-        let Found { base, mut segs, mut entries, bad, torn, remove, cuts, .. } = found;
+        let Found { base, number, segs, mut entries, bad, torn, remove, cuts, mark, .. } = found;
+        let mut segs: Vec<Segment> = segs.into_iter().map(|s| Segment { first: s.first, path: seg_path(&wdir, s.first), offsets: s.offsets, end: s.end }).collect();
+        let votes = mark.map_or(0, |m| m.votes);
         let last = base.0 + entries.len() as Index;
-        if let Some((path, at, lost)) = &bad {
-            eprintln!("nadb: the log ends at entry {}: what is after it ({}, byte {at}) had not been synced yet; cut off", lost - 1, path.display());
+        if let Some((first, at, lost)) = &bad {
+            eprintln!("nadb: the log ends at entry {}: what is after it ({}, byte {at}) had not been synced yet; cut off", lost - 1, seg_path(&wdir, *first).display());
         }
         disk::create_dir_all(&wdir)?;
-        for path in remove {
-            disk::remove_file(&path)?;
+        for first in remove {
+            disk::remove_file(&seg_path(&wdir, first))?;
         }
         if torn > 0 {
             let s = segs.last().unwrap();
@@ -438,7 +505,7 @@ impl Wal {
             }
         }
         // All of that is on the disk now, and the first new record says so.
-        let marked = Mark { index: last, term: terms.last().unwrap().1, cuts };
+        let marked = Mark { index: last, term: terms.last().unwrap().1, cuts, votes };
         let p = mark_path(dir);
         if !p.exists() {
             save_mark(dir, &marked)?;
@@ -446,7 +513,7 @@ impl Wal {
         let file = File::open(&p)?;
         file.write_sector_at(&marked.bytes(), 0)?;
         file.sync_data()?;
-        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, mark: file, marked, mark_synced: true };
+        let w = Wal { dir: dir.to_path_buf(), segs, file: BufWriter::with_capacity(1 << 20, f), base, unsynced: Vec::new(), dir_dirty: false, seg_limit, room, synced, terms, flushed: last, cuts, votes, number, mark: file, marked, mark_synced: true };
         debug_assert_eq!(w.last_index(), last);
         Ok((w, base, entries))
     }
@@ -465,12 +532,19 @@ impl Wal {
 
     /// Say in the mark file that the log is on the disk up to `flushed`.
     fn write_mark(&mut self) -> io::Result<()> {
-        let now = Mark { index: self.flushed, term: self.term_at(self.flushed), cuts: self.cuts };
+        let now = Mark { index: self.flushed, term: self.term_at(self.flushed), cuts: self.cuts, votes: self.votes };
         if now != self.marked {
             self.mark.write_sector_at(&now.bytes(), 0)?;
             (self.marked, self.mark_synced) = (now, false);
         }
         Ok(())
+    }
+
+    /// The vote file was saved, durably, for the `counter`th time: the mark
+    /// says so from now on.
+    pub fn voted(&mut self, counter: u64) -> io::Result<()> {
+        self.votes = self.votes.max(counter);
+        self.write_mark()
     }
 
     /// The mark file is not synced with the log: then it is behind after a
@@ -515,7 +589,7 @@ impl Wal {
                 self.roll()?;
             }
             let mut enc = Enc::new();
-            enc.entry(e).u64(self.flushed).u64(self.cuts);
+            enc.entry(e).u64(self.flushed).u64(self.cuts).u64(self.terms.last().unwrap().1);
             let body = enc.0;
             if self.terms.last().unwrap().1 != e.term {
                 self.terms.push((e.index, e.term));
@@ -572,7 +646,8 @@ impl Wal {
     /// Entries up to `base` are now in the engine's durable state: record the
     /// new base durably, then delete segments that hold nothing above it.
     /// A base past the log's end empties it (a snapshot was installed).
-    pub fn set_base(&mut self, base: (Index, Term)) -> io::Result<()> {
+    /// `number`: the store's by then (`durable_number`), 0 if it has none.
+    pub fn set_base(&mut self, base: (Index, Term), number: u64) -> io::Result<()> {
         if base.0 <= self.base.0 {
             return Ok(());
         }
@@ -583,7 +658,8 @@ impl Wal {
             self.sync()?;
         }
         let past_end = base.0 > self.last_index();
-        save_base(&self.dir, base)?;
+        save_base_and(&self.dir, base, number)?;
+        self.number = number;
         self.base = base;
         if past_end {
             self.terms = vec![base];
@@ -621,7 +697,17 @@ impl Wal {
     pub fn install_base(&mut self, base: (Index, Term)) -> io::Result<()> {
         assert!(base.0 > self.base.0, "snapshot {} not past the log base {}", base.0, self.base.0);
         self.truncate(self.base.0 + 1)?;
-        self.set_base(base)
+        self.set_base(base, 0) // (another store takes the place of ours)
+    }
+
+    /// Writes were taken back, and the store has this number now; or another
+    /// store is used (0). One from before must not be taken for it.
+    pub fn store_is(&mut self, number: u64) -> io::Result<()> {
+        if number != self.number {
+            save_base_and(&self.dir, self.base, number)?;
+            self.number = number;
+        }
+        Ok(())
     }
 
     /// Zeros past the records, when little is left. Not in a bulk load: it
@@ -674,12 +760,8 @@ const SLOT: u64 = 512;
 /// The newest value, its counter, and whether the file has both slots.
 type Slots = Option<(u64, Vec<u8>, bool)>;
 
-fn load_two(path: &Path, len: usize) -> io::Result<Slots> {
-    let buf = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+fn load_two(dir: &Still, name: &str, len: usize) -> io::Result<Slots> {
+    let Some(buf) = dir.read(name)? else { return Ok(None) };
     let slot = |i: usize| {
         let b = buf.get(i * SLOT as usize..)?.get(..len + 16)?;
         let sum = u64::from_le_bytes(b[len + 8..].try_into().unwrap());
@@ -689,16 +771,17 @@ fn load_two(path: &Path, len: usize) -> io::Result<Slots> {
     match (slot(0), slot(1)) {
         (Some(a), Some(b)) => Ok(Some(if a.0 >= b.0 { (a.0, a.1, true) } else { (b.0, b.1, true) })),
         (None, Some((1, v))) if empty(0) => Ok(Some((1, v, false))),
-        _ => Err(damaged(format!("{} is damaged", path.display()))),
+        _ => Err(damaged(format!("{} is damaged", dir.show(name)))),
     }
 }
 
-/// `tail`: goes behind the checksum, where an older version does not look.
-fn save_two(path: &Path, prev: Slots, value: &[u8], tail: &[u8]) -> io::Result<()> {
+/// `tail` of the counter: goes behind the checksum, where an older version
+/// does not look.
+fn save_two(path: &Path, prev: Slots, value: &[u8], tail: impl Fn(u64) -> Vec<u8>) -> io::Result<()> {
     let slot = |counter: u64| {
         let mut b = [&counter.to_le_bytes()[..], value].concat();
         b.extend_from_slice(&fnv64(&b).to_le_bytes());
-        b.extend_from_slice(tail);
+        b.extend_from_slice(&tail(counter));
         b
     };
     if let Some((c, _, true)) = prev {
@@ -721,19 +804,41 @@ fn save_two(path: &Path, prev: Slots, value: &[u8], tail: &[u8]) -> io::Result<(
     disk::sync_dir(path.parent().expect("a file in the node's directory"))
 }
 
+const BASE: &str = "logbase";
+
 fn base_path(dir: &Path) -> PathBuf {
-    dir.join("logbase")
+    dir.join(BASE)
 }
 
-/// Index u64, term u64.
-pub fn load_base(dir: &Path) -> io::Result<Option<(Index, Term)>> {
+/// Behind the base: the store's number then. It counts only with the counter
+/// of its slot: an older version writes a slot and leaves this as it was.
+fn number_tail(counter: u64, number: u64) -> Vec<u8> {
+    let mut b = [counter.to_le_bytes(), number.to_le_bytes()].concat();
+    b.extend_from_slice(&fnv64(&b).to_le_bytes());
+    b
+}
+
+/// Index u64, term u64; and the store's number (0: not known).
+#[allow(clippy::type_complexity)]
+fn load_base_and(dir: &Still) -> io::Result<Option<((Index, Term), u64)>> {
     let word = |v: &[u8], i: usize| u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap());
-    Ok(load_two(&base_path(dir), 16)?.map(|(_, v, _)| (word(&v, 0), word(&v, 1))))
+    let Some((c, v, _)) = load_two(dir, BASE, 16)? else { return Ok(None) };
+    let at = ((c % 2) * SLOT) as usize + 32;
+    let tail = dir.read(BASE)?.and_then(|b| b.get(at..at + 24).map(<[u8]>::to_vec)).filter(|t| *t == number_tail(c, word(t, 1)));
+    Ok(Some(((word(&v, 0), word(&v, 1)), tail.map_or(0, |t| word(&t, 1)))))
+}
+
+pub fn load_base(dir: &Still) -> io::Result<Option<(Index, Term)>> {
+    Ok(load_base_and(dir)?.map(|b| b.0))
 }
 
 pub fn save_base(dir: &Path, base: (Index, Term)) -> io::Result<()> {
-    let p = base_path(dir);
-    save_two(&p, load_two(&p, 16)?, &[base.0.to_le_bytes(), base.1.to_le_bytes()].concat(), &[])
+    save_base_and(dir, base, 0)
+}
+
+fn save_base_and(dir: &Path, base: (Index, Term), number: u64) -> io::Result<()> {
+    let value = [base.0.to_le_bytes(), base.1.to_le_bytes()].concat();
+    save_two(&base_path(dir), load_two(&dir.into(), BASE, 16)?, &value, |c| number_tail(c, number))
 }
 
 /// A killed process may have left a file in the kernel's memory only.
@@ -745,8 +850,10 @@ fn sync_if_there(path: &Path) -> io::Result<()> {
 }
 
 fn hard_state_path(dir: &Path) -> PathBuf {
-    dir.join("hardstate")
+    dir.join(VOTES)
 }
+
+const VOTES: &str = "hardstate";
 
 /// Term u64, voted flag u8, voted id u32.
 const VOTE: usize = 13;
@@ -755,22 +862,31 @@ fn decode_vote(v: &[u8]) -> HardState {
     HardState { term: u64::from_le_bytes(v[..8].try_into().unwrap()), voted_for: (v[8] == 1).then(|| u32::from_le_bytes(v[9..13].try_into().unwrap())) }
 }
 
-fn load_vote(dir: &Path) -> io::Result<Slots> {
-    let p = hard_state_path(dir);
-    if fs::metadata(&p).is_ok_and(|m| m.len() == 21) {
+fn load_vote(dir: &Still) -> io::Result<Slots> {
+    if let Some(b) = dir.read(VOTES)?.filter(|b| b.len() == 21) {
         // The format before the two slots.
-        let b = fs::read(&p)?;
         if fnv64(&b[..VOTE]) != u64::from_le_bytes(b[VOTE..].try_into().unwrap()) {
-            return Err(damaged(format!("{} is damaged", p.display())));
+            return Err(damaged(format!("{} is damaged", dir.show(VOTES))));
         }
         return Ok(Some((0, b[..VOTE].to_vec(), false)));
     }
-    load_two(&p, VOTE)
+    load_two(dir, VOTES, VOTE)
+}
+
+/// How often the vote file was written.
+pub fn vote_counter(dir: &Still) -> io::Result<u64> {
+    Ok(load_vote(dir)?.map_or(0, |v| v.0))
+}
+
+pub fn read_vote(dir: &Still) -> io::Result<Option<HardState>> {
+    Ok(load_vote(dir)?.map(|(_, v, _)| decode_vote(&v)))
 }
 
 fn clean_path(dir: &Path) -> PathBuf {
-    dir.join("stopped-clean")
+    dir.join(CLEAN)
 }
+
+const CLEAN: &str = "stopped-clean";
 
 /// The node stops, and all it ever said is on the disk: its log ends at `last`.
 pub fn mark_clean(dir: &Path, last: (Index, Term)) -> io::Result<()> {
@@ -781,8 +897,8 @@ pub fn mark_clean(dir: &Path, last: (Index, Term)) -> io::Result<()> {
 }
 
 /// Where such a stop says that the log ends, if it was the last one.
-fn clean_mark(dir: &Path) -> Option<Index> {
-    fs::read_to_string(clean_path(dir)).ok()?.split_once(' ')?.0.parse().ok()
+fn clean_mark(dir: &Still) -> io::Result<Option<Index>> {
+    Ok(dir.read(CLEAN)?.and_then(|b| String::from_utf8_lossy(&b).split_once(' ')?.0.parse().ok()))
 }
 
 /// Whether the last stop was such a one. Asked once: the mark is gone, on the
@@ -801,7 +917,7 @@ pub fn take_clean(dir: &Path, last: (Index, Term)) -> io::Result<bool> {
 
 /// At start: what it gives is on the disk.
 pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
-    let found = load_vote(dir)?.map(|(_, v, _)| decode_vote(&v));
+    let found = read_vote(&dir.into())?;
     if found.is_some() {
         sync_if_there(&hard_state_path(dir))?;
         disk::sync_dir(dir)?;
@@ -811,30 +927,34 @@ pub fn load_hard_state(dir: &Path) -> io::Result<Option<HardState>> {
 
 /// A term is on the disk before anything of it is logged. So a log without a
 /// vote file, or with a later term, has lost a vote that was given.
-pub fn check_vote(dir: &Path, hard: &Option<HardState>, last: (Index, Term)) -> io::Result<()> {
+pub fn check_vote(dir: &Still, hard: &Option<HardState>, last: (Index, Term)) -> io::Result<()> {
     match hard {
-        None if last.0 > 0 => Err(damaged(format!("{} is missing beside a log that ends at entry {}", hard_state_path(dir).display(), last.0))),
-        Some(h) if h.term < last.1 => Err(damaged(format!("{} says term {}, and the log has entries of term {}", hard_state_path(dir).display(), h.term, last.1))),
+        None if last.0 > 0 => Err(damaged(format!("{} is missing beside a log that ends at entry {}", dir.show(VOTES), last.0))),
+        Some(h) if h.term < last.1 => Err(damaged(format!("{} says term {}, and the log has entries of term {}", dir.show(VOTES), h.term, last.1))),
         _ => Ok(()),
     }
 }
 
-pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<()> {
+/// Gives how often it was written by now, for `Wal::voted`.
+pub fn save_hard_state(dir: &Path, h: &HardState) -> io::Result<u64> {
     let mut v = h.term.to_le_bytes().to_vec();
     v.push(h.voted_for.is_some() as u8);
     v.extend_from_slice(&h.voted_for.unwrap_or(0).to_le_bytes());
     let tail: &[u8] = if dir.join(crate::parts::NODE).exists() { WHOLE } else { &[] };
-    save_two(&hard_state_path(dir), load_vote(dir)?, &v, tail)
+    let had = load_vote(&dir.into())?;
+    let counter = had.as_ref().filter(|s| s.2).map_or(3, |s| s.0 + 1);
+    save_two(&hard_state_path(dir), had, &v, |_| tail.to_vec())?;
+    Ok(counter)
 }
 
 /// Behind the vote, once the directory has all its parts (parts.rs).
 const WHOLE: &[u8; 8] = b"allparts";
 
 /// Does the last vote written say that? False without a vote file.
-pub fn vote_says_whole(dir: &Path) -> io::Result<bool> {
+pub fn vote_says_whole(dir: &Still) -> io::Result<bool> {
     let Some((c, _, true)) = load_vote(dir)? else { return Ok(false) };
     let at = ((c % 2) * SLOT) as usize;
-    Ok(fs::read(hard_state_path(dir))?.get(at..).is_some_and(|b| b.get(VOTE + 16..VOTE + 24) == Some(WHOLE)))
+    Ok(dir.read(VOTES)?.unwrap_or_default().get(at..).is_some_and(|b| b.get(VOTE + 16..VOTE + 24) == Some(WHOLE)))
 }
 
 /// Records as the versions before the marks wrote them.
@@ -988,12 +1108,12 @@ mod tests {
             w.append(&es(1, 60, 3)).unwrap();
             w.sync().unwrap();
             let before = segs(&d).len();
-            w.set_base((45, 3)).unwrap();
+            w.set_base((45, 3), 0).unwrap();
             assert!(segs(&d).len() < before, "no segment removed");
             w.append(&es(61, 70, 3)).unwrap();
             w.sync().unwrap();
             // Compacting to exactly the end keeps the segment (no data is dropped from disk).
-            w.set_base((70, 3)).unwrap();
+            w.set_base((70, 3), 0).unwrap();
             assert_eq!(w.last_index(), 70);
         }
         let (mut w, base, got) = Wal::open_with(&d, 1_000).unwrap();
@@ -1015,7 +1135,7 @@ mod tests {
             let (mut w, _, _) = Wal::open_with(&d, 1 << 20).unwrap();
             w.append(&es(1, 30, 1)).unwrap();
             w.sync().unwrap();
-            w.set_base((20, 1)).unwrap(); // one segment: nothing deleted, entries skipped on open
+            w.set_base((20, 1), 0).unwrap(); // one segment: nothing deleted, entries skipped on open
         }
         let (_, base, got) = Wal::open_with(&d, 1 << 20).unwrap();
         assert_eq!(base, (20, 1));
@@ -1050,7 +1170,7 @@ mod tests {
             let (mut w, _, _) = Wal::open(&d).unwrap();
             w.append(&es(1, 3, 1)).unwrap();
             w.sync().unwrap();
-            w.set_base((900, 5)).unwrap(); // a witness moving its base
+            w.set_base((900, 5), 0).unwrap(); // a witness moving its base
             w.append(&es(901, 901, 5)).unwrap();
             w.sync().unwrap();
         }
@@ -1116,7 +1236,7 @@ mod tests {
     fn place(d: &Path, i: Index) -> (PathBuf, usize) {
         let first = segs(d).iter().map(|n| n[4..].parse::<Index>().unwrap()).filter(|f| *f <= i).max().unwrap();
         let p = seg_path(&d.join("wal"), first);
-        let at = read_segment(&fs::read(&p).unwrap(), first).1[(i - first) as usize] as usize;
+        let at = read_segment(&fs::read(&p).unwrap(), first, None).offsets[(i - first) as usize] as usize;
         (p, at)
     }
 
@@ -1140,7 +1260,7 @@ mod tests {
         for name in segs(&d) {
             let p = d.join("wal").join(&name);
             let all = whole.iter().find(|f| f.0 == p).unwrap().1.clone();
-            let offs = read_segment(&all, index + 1).1;
+            let offs = read_segment(&all, index + 1, None).offsets;
             let end = all.iter().rposition(|x| *x != 0).unwrap() + 1;
             for (n, at) in offs.iter().map(|o| *o as usize).enumerate() {
                 index += 1;
@@ -1193,8 +1313,8 @@ mod tests {
         let d = synced_log("lostbase");
         {
             let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
-            w.set_base((10, 1)).unwrap();
-            w.set_base((20, 1)).unwrap();
+            w.set_base((10, 1), 0).unwrap();
+            w.set_base((20, 1), 0).unwrap();
         }
         let whole = image(&d);
         assert!(!segs(&d).contains(&format!("seg-{:020}", 1)));
@@ -1202,7 +1322,7 @@ mod tests {
         fs::remove_file(base_path(&d)).unwrap();
         bad.extend(went_on(&d, "no base file"));
         put_back(&d, &whole);
-        let newest = load_two(&base_path(&d), 16).unwrap().unwrap().0;
+        let newest = load_two(&Still::from(&d), BASE, 16).unwrap().unwrap().0;
         let mut b = fs::read(base_path(&d)).unwrap();
         b[((newest % 2) * SLOT) as usize + 9] ^= 1;
         fs::write(base_path(&d), &b).unwrap();
@@ -1218,7 +1338,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         save_hard_state(&d, &HardState { term: 7, voted_for: None }).unwrap();
         save_hard_state(&d, &HardState { term: 7, voted_for: Some(2) }).unwrap();
-        let newest = load_vote(&d).unwrap().unwrap().0;
+        let newest = load_vote(&Still::from(&d)).unwrap().unwrap().0;
         let p = hard_state_path(&d);
         let mut b = fs::read(&p).unwrap();
         b[((newest % 2) * SLOT) as usize + 9] ^= 1;
@@ -1226,10 +1346,10 @@ mod tests {
         let got = load_hard_state(&d);
         let _ = fs::remove_dir_all(&d);
         assert!(got.is_err(), "node 2 had the vote of term 7, and now it says {got:?}");
-        assert!(check_vote(&d, &None, (0, 0)).is_ok());
-        assert!(check_vote(&d, &None, (3, 1)).is_err());
-        assert!(check_vote(&d, &Some(HardState { term: 2, voted_for: None }), (3, 2)).is_ok());
-        assert!(check_vote(&d, &Some(HardState { term: 2, voted_for: None }), (3, 3)).is_err());
+        assert!(check_vote(&Still::from(&d), &None, (0, 0)).is_ok());
+        assert!(check_vote(&Still::from(&d), &None, (3, 1)).is_err());
+        assert!(check_vote(&Still::from(&d), &Some(HardState { term: 2, voted_for: None }), (3, 2)).is_ok());
+        assert!(check_vote(&Still::from(&d), &Some(HardState { term: 2, voted_for: None }), (3, 3)).is_err());
     }
 
     /// The mark file: below a whole log it is only old, above it or of
@@ -1239,15 +1359,15 @@ mod tests {
         let d = synced_log("mark");
         let whole = image(&d);
         let p = mark_path(&d);
-        let at = |index, term| Mark { index, term, cuts: 0 };
-        assert_eq!(load_mark(&d).unwrap(), Some(at(24, 1)));
+        let at = |index, term| Mark { index, term, cuts: 0, votes: 0 };
+        assert_eq!(load_mark(&Still::from(&d)).unwrap(), Some(at(24, 1)));
         let with = |b: Vec<u8>| {
             put_back(&d, &whole);
             fs::write(&p, b).unwrap();
             Wal::open_with(&d, 1_000).map(|(_, _, es)| es.len()).map_err(|e| e.to_string())
         };
         assert_eq!(with(at(20, 1).bytes()), Ok(24));
-        assert_eq!(load_mark(&d).unwrap(), Some(at(24, 1)));
+        assert_eq!(load_mark(&Still::from(&d)).unwrap(), Some(at(24, 1)));
         assert!(with(at(25, 1).bytes()).unwrap_err().contains("where entry 25 should be. Entries up to 25"));
         assert!(with(at(24, 2).bytes()).unwrap_err().contains("entry 24 is of term 1"));
         assert!(with(vec![7; 24]).unwrap_err().contains("flushed is damaged"));
@@ -1275,18 +1395,18 @@ mod tests {
         let whole = image(&d);
         let (mut w, _, _) = Wal::open_with(&d, 1_000).unwrap();
         w.truncate(12).unwrap();
-        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1 }));
+        assert_eq!(load_mark(&Still::from(&d)).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1, votes: 0 }));
         w.append(&es(12, 13, 2)).unwrap();
         w.file.flush().unwrap();
-        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1 }));
+        assert_eq!(load_mark(&Still::from(&d)).unwrap(), Some(Mark { index: 11, term: 1, cuts: 1, votes: 0 }));
         let b = fs::read(&w.segs.last().unwrap().path).unwrap();
         let at = *w.segs.last().unwrap().offsets.last().unwrap() as usize;
         assert_eq!(record(&b, at).unwrap().1, Some((11, 1)));
         w.sync().unwrap();
-        assert_eq!(load_mark(&d).unwrap(), Some(Mark { index: 13, term: 2, cuts: 1 }));
+        assert_eq!(load_mark(&Still::from(&d)).unwrap(), Some(Mark { index: 13, term: 2, cuts: 1, votes: 0 }));
         // The power went after the mark: the old log is still there.
         put_back(&d, &whole);
-        let low = Mark { index: 11, term: 1, cuts: 1 }.bytes();
+        let low = Mark { index: 11, term: 1, cuts: 1, votes: 0 }.bytes();
         fs::write(mark_path(&d), &low).unwrap();
         assert_eq!(Wal::open_with(&d, 1_000).unwrap().2.len(), 24);
         // Or parts of it: here the first entry cut is, and later ones are not.
@@ -1294,7 +1414,7 @@ mod tests {
         fs::write(mark_path(&d), &low).unwrap();
         let (p, from) = place(&d, 12);
         let mut b = fs::read(&p).unwrap();
-        let end = record(&b, from).unwrap().2;
+        let end = record(&b, from).unwrap().3;
         b[from..end].fill(0);
         fs::write(&p, b).unwrap();
         assert_eq!(Wal::open_with(&d, 1_000).unwrap().2.len(), 11);
@@ -1352,7 +1472,7 @@ mod tests {
                     let p = d.join("wal").join(&name);
                     let first: Index = name[4..].parse().unwrap();
                     let mut b = fs::read(&p).unwrap();
-                    let offs = read_segment(&b, first).1;
+                    let offs = read_segment(&b, first, None).offsets;
                     let end = records_end(&p) as usize;
                     for (n, at) in offs.iter().enumerate() {
                         let i = first + n as Index;
@@ -1395,7 +1515,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         for i in 1..6 {
             save_base(&d, (i * 10, i)).unwrap();
-            assert_eq!(load_base(&d).unwrap(), Some((i * 10, i)));
+            assert_eq!(load_base(&Still::from(&d)).unwrap(), Some((i * 10, i)));
         }
         // Either slot damaged: refused, the good one may be the older one.
         let p = base_path(&d);
@@ -1404,10 +1524,10 @@ mod tests {
             let mut buf = whole.clone();
             buf[slot * SLOT as usize + 9] ^= 0xff;
             fs::write(&p, &buf).unwrap();
-            assert!(load_base(&d).is_err());
+            assert!(load_base(&Still::from(&d)).is_err());
             buf[slot * SLOT as usize..][..SLOT as usize].fill(0);
             fs::write(&p, &buf).unwrap();
-            assert!(load_base(&d).is_err());
+            assert!(load_base(&Still::from(&d)).is_err());
         }
         let _ = fs::remove_dir_all(&d);
     }
@@ -1435,7 +1555,7 @@ mod tests {
         fs::write(&p, &buf).unwrap();
         assert_eq!(load_hard_state(&d).unwrap(), Some(h.clone()));
         save_hard_state(&d, &h).unwrap();
-        assert_eq!(load_vote(&d).unwrap().map(|v| (v.0, v.2)), Some((3, true)));
+        assert_eq!(load_vote(&Still::from(&d)).unwrap().map(|v| (v.0, v.2)), Some((3, true)));
         // Its second save made both; one of them empty is damage.
         let mut buf = fs::read(&p).unwrap();
         buf[SLOT as usize..].fill(0);

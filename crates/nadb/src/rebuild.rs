@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use nadb_core::{HardState, Index, Node, NodeId, NodeKind, Term};
 use nadb_store::disk::{self, File};
+use nadb_store::still::Still;
 
 use crate::cluster::Member;
 use crate::parts::{self, Dir};
@@ -70,8 +71,8 @@ pub fn begin(dir: &Path) -> io::Result<()> {
 
 /// Will a start get a copy (or found a cluster, if told so)? An error: it
 /// must not start at all.
-pub fn needs_copy(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<bool> {
-    Ok(dir.join(NOTE).try_exists()? || parts::look(dir, id, kind)? == Dir::Empty)
+pub fn needs_copy(dir: &Still, id: NodeId, kind: NodeKind) -> io::Result<bool> {
+    Ok(dir.has(NOTE)? || parts::look(dir, id, kind)? == Dir::Empty)
 }
 
 /// The first node files of a new cluster, all of them.
@@ -134,7 +135,7 @@ fn ask(m: &Member, me: NodeId, start: u64) -> Result<Said, String> {
 pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -> Result<(), String> {
     let err = |e: io::Error| format!("{}: {}", dir.display(), e);
     let others: Vec<&Member> = cluster.iter().filter(|m| m.id != me.id).collect();
-    if !needs_copy(dir, me.id, me.kind).map_err(|e| e.to_string())? {
+    if !needs_copy(&dir.into(), me.id, me.kind).map_err(|e| e.to_string())? {
         return drop_file(dir, FOUND).map_err(err);
     }
     if new_cluster || dir.join(FOUND).exists() {
@@ -152,7 +153,7 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
             Some(m) => eprintln!("nadb: told that this is a new cluster, but node {} has a log already: getting a copy from the others", m.id),
         }
     }
-    crate::start::may_be_empty(dir, others.len(), new_cluster)?;
+    crate::start::may_be_empty(&dir.into(), others.len(), new_cluster)?;
     begin(dir).map_err(err)?;
     crate::order::claim(dir)?;
     eprintln!("nadb: {} has no data of this node: it does not vote and confirms nothing until it has a copy from the others. (If this is a NEW cluster, start every node once with --new-cluster. Never do that to a node that has lost its files.)", dir.display());

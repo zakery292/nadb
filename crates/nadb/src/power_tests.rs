@@ -162,7 +162,7 @@ fn log_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
                     let to = flushed - rng.below(flushed - l.base.0);
                     l.base = (to, l.entries[to as usize - 1].as_ref().unwrap().term);
                     all.steps.push((at, l.clone()));
-                    must!(w.set_base(l.base));
+                    must!(w.set_base(l.base, rng.next_u64() >> 40));
                     all.base_synced.push((r.count(), all.steps.len() - 1));
                 }
                 92..94 => {
@@ -285,7 +285,9 @@ enum DiskOp {
     Append(Vec<Entry>),
     Truncate(Index),
     Flush(u64),
-    Base(Index, Term),
+    Base(Index, Term, u64),
+    Voted(u64),
+    StoreIs(u64),
     Install(Index, Term),
 }
 
@@ -489,11 +491,17 @@ impl Group {
                         self.net.push((at, i as NodeId, to, life, msg));
                     }
                 }
-                Output::SaveHardState(h) => wal::save_hard_state(&dir, &h).map_err(|e| e.to_string())?,
+                Output::SaveHardState(h) => {
+                    let n = wal::save_hard_state(&dir, &h).map_err(|e| e.to_string())?;
+                    self.up(i).disk.push_back(DiskOp::Voted(n));
+                }
                 Output::AppendLog { entries } => self.up(i).disk.push_back(DiskOp::Append(entries)),
                 Output::TruncateLog { from } => self.up(i).disk.push_back(DiskOp::Truncate(from)),
                 Output::Flush { seq } => self.up(i).disk.push_back(DiskOp::Flush(seq)),
-                Output::LogBase { index, term } => self.up(i).disk.push_back(DiskOp::Base(index, term)),
+                Output::LogBase { index, term } => {
+                    let up = self.up(i);
+                    up.disk.push_back(DiskOp::Base(index, term, up.store.durable_number()));
+                }
                 Output::Ack { req, index, level, .. } => {
                     if self.asked.remove(&req).is_some() {
                         self.acked[(level == Durability::Instant) as usize] += 1;
@@ -525,6 +533,7 @@ impl Group {
                     }
                     up.apply.clear();
                     up.store.rollback(to).map_err(|e| format!("node {i}: rollback to {to}: {e}"))?;
+                    up.disk.push_back(DiskOp::StoreIs(up.store.durable_number()));
                 }
                 Output::FetchSnapshot { from, index, .. } => {
                     if self.up(i).install.is_none() {
@@ -596,7 +605,9 @@ impl Group {
                 match op {
                     DiskOp::Append(es) => up.wal.append(&es).map_err(io)?,
                     DiskOp::Truncate(from) => up.wal.truncate(from).map_err(io)?,
-                    DiskOp::Base(index, term) => up.wal.set_base((index, term)).map_err(io)?,
+                    DiskOp::Base(index, term, number) => up.wal.set_base((index, term), number).map_err(io)?,
+                    DiskOp::Voted(n) => up.wal.voted(n).map_err(io)?,
+                    DiskOp::StoreIs(n) => up.wal.store_is(n).map_err(io)?,
                     DiskOp::Flush(seq) => {
                         up.wal.sync().map_err(io)?;
                         then = Some(Input::FlushDone { seq });
@@ -896,7 +907,7 @@ fn swapped(dir: &Path) {
 
 /// As `serve` opens a directory that is not empty.
 fn open(dir: &Path, id: NodeId, kind: NodeKind, seg: u64) -> std::io::Result<(HardState, Wal, (Index, Term), Vec<Entry>)> {
-    let seen = start::look(dir, id, kind)?.ok_or_else(|| std::io::Error::other("its directory is taken for an empty one"))?;
+    let seen = start::look(&dir.into(), id, kind)?.ok_or_else(|| std::io::Error::other("its directory is taken for an empty one"))?;
     start::open(dir, id, kind, seg, seen)
 }
 
@@ -932,7 +943,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     let mut store = Store::open(&dir.join("store"), opts.clone()).unwrap();
     fill(&mut store, 1..mine + 1);
     let base = store.durable_checkpoint().min(20);
-    w.set_base((base, 1)).unwrap();
+    w.set_base((base, 1), store.durable_number()).unwrap();
     let start = r.count();
     let (old, new) = (store.checkpoint(), rows(&other));
     let olds: Vec<Rows> = vec![store.view(old).unwrap().rows().collect()];
@@ -950,7 +961,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
         fill(&mut store, mine + 1..at + 6);
         news.push((store.checkpoint(), store.view(store.checkpoint()).unwrap().rows().collect()));
         if store.durable_checkpoint() >= at {
-            w.set_base((at, 1)).unwrap();
+            w.set_base((at, 1), store.durable_number()).unwrap();
         }
     }
     let done = r.count();
@@ -970,7 +981,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
                 write_image(dir, &then.cut(&mut rng));
             }
             let (_, _, base, es) = open(dir, 0, NodeKind::Data, 1000).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
-            if parts::look(dir, 0, NodeKind::Data).ok() != Some(Dir::Whole) {
+            if parts::look(&dir.into(), 0, NodeKind::Data).ok() != Some(Dir::Whole) {
                 return Err(format!("cut at {n} of {done}: its files are not whole"));
             }
             let s = Store::open(&dir.join("store"), opts.clone()).map_err(|e| format!("cut at {n} of {done}: store: {e}"))?;
@@ -1044,14 +1055,14 @@ fn rebuild_seed(seed: u64, dir: &Path) -> Res {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
             let bad = |e: String| format!("cut at {n} of {done}: {e}");
-            if rebuild::needs_copy(dir, 1, kind).map_err(|e| bad(e.to_string()))? {
+            if rebuild::needs_copy(&dir.into(), 1, kind).map_err(|e| bad(e.to_string()))? {
                 if n == done {
                     return Err(bad("it is not done at the end".into()));
                 }
                 continue;
             }
             filled += 1;
-            if !matches!(parts::look(dir, 1, kind), Ok(Dir::Whole)) {
+            if !matches!(parts::look(&dir.into(), 1, kind), Ok(Dir::Whole)) {
                 return Err(bad("its files are not whole".into()));
             }
             let (hard, _, base, es) = open(dir, 1, kind, 1000).map_err(|e| bad(e.to_string()))?;
@@ -1089,7 +1100,7 @@ fn seal_seed(seed: u64, dir: &Path) -> Res {
     let first = read_image(dir);
     let r = Recorder::start(dir);
     if older {
-        assert_eq!(parts::look(dir, 1, kind).unwrap(), Dir::Older);
+        assert_eq!(parts::look(&dir.into(), 1, kind).unwrap(), Dir::Older);
         drop(Wal::open_with(dir, 1000).unwrap());
         parts::seal(dir, 1, kind).unwrap();
     } else {
@@ -1102,14 +1113,14 @@ fn seal_seed(seed: u64, dir: &Path) -> Res {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
             let bad = |e: String| format!("cut at {n} of {done}: {e}");
-            let copy = rebuild::needs_copy(dir, 1, kind).map_err(|e| bad(e.to_string()))?;
+            let copy = rebuild::needs_copy(&dir.into(), 1, kind).map_err(|e| bad(e.to_string()))?;
             if copy && (older || n == done) {
                 return Err(bad("taken for an empty one".into()));
             }
             if copy {
                 continue;
             }
-            if n == done && parts::look(dir, 1, kind).unwrap() != Dir::Whole {
+            if n == done && parts::look(&dir.into(), 1, kind).unwrap() != Dir::Whole {
                 return Err(bad("not whole at the end".into()));
             }
             let (_, _, es) = Wal::open_with(dir, 1000).map_err(|e| bad(e.to_string()))?;

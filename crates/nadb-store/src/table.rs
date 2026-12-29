@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::Arc;
 
 use crate::disk;
+use crate::still::Still;
 
 pub type Version = u64;
 
@@ -108,8 +109,12 @@ pub struct Table {
     pub last_key: Vec<u8>,
 }
 
+pub fn table_name(id: u64) -> String {
+    format!("{:06}.sst", id)
+}
+
 pub fn table_path(dir: &Path, id: u64) -> PathBuf {
-    dir.join(format!("{:06}.sst", id))
+    dir.join(table_name(id))
 }
 
 fn bloom_bits(h: u64, i: u64, nbits: u64) -> u64 {
@@ -274,7 +279,7 @@ impl TableWriter {
         drop(self.w);
         disk::rename(&self.tmp, &table_path(&self.dir, self.id))?;
         disk::sync_dir(&self.dir)?;
-        open_table(&self.dir, self.id).map(Some)
+        open_table(&Still::from(&self.dir), self.id).map(Some)
     }
 }
 
@@ -315,8 +320,8 @@ pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>
     Ok(out)
 }
 
-pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
-    let file = File::open(table_path(dir, id))?;
+pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
+    let file = dir.open(&table_name(id))?;
     let size = file.metadata()?.len();
     if size >= 8 {
         let mut m = [0u8; 8];

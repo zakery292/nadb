@@ -25,7 +25,7 @@ fn files(d: &Path) -> Files {
 
 /// A store with all writes up to `at`, as the files in it.
 fn store(at: Index) -> Files {
-    let d = test_dir("start-store");
+    let d = test_dir(&format!("start-store-{:?}", std::thread::current().id()));
     let _ = fs::remove_dir_all(&d);
     let mut s = Store::open(&d, Options { ..order::options() }).unwrap();
     s.load(b"at".to_vec(), at, at.to_string().into_bytes());
@@ -86,7 +86,7 @@ fn every_state_of_an_install() {
     let (mut w, _, _) = Wal::open(&d).unwrap();
     w.append(&(1..=LAST).map(|i| Entry::new(1, i, vec![1; 20])).collect::<Vec<_>>()).unwrap();
     w.sync().unwrap();
-    w.set_base(BASE).unwrap();
+    w.set_base(BASE, 0).unwrap();
     w.sync_mark().unwrap();
     drop(w);
     fs::remove_dir_all(d.join("store")).unwrap();
@@ -135,7 +135,7 @@ fn every_state_of_an_install() {
                         Option::None
                     };
                     let before = files(&d);
-                    let seen = look(&d, 0, NodeKind::Data);
+                    let seen = look(&Still::from(&d), 0, NodeKind::Data);
                     assert!(files(&d) == before, "{what}: looking changed it");
                     let Some((at, base, last)) = want else {
                         let e = seen.err().unwrap_or_else(|| panic!("{what}: not refused")).to_string();
@@ -150,7 +150,7 @@ fn every_state_of_an_install() {
                         let (hard, _, b, es) = open(&d, 0, NodeKind::Data, wal::SEGMENT_BYTES, seen).unwrap_or_else(|e| panic!("{what}: {e}"));
                         assert_eq!((hard.term, b, b.0 + es.len() as Index), (TERM, base, last), "{what}");
                         assert_eq!(nadb_store::checkpoint_of(&d.join("store")).unwrap(), Some(at), "{what}");
-                        seen = look(&d, 0, NodeKind::Data).unwrap_or_else(|e| panic!("{what}, second start: {e}")).unwrap();
+                        seen = look(&Still::from(&d), 0, NodeKind::Data).unwrap_or_else(|e| panic!("{what}, second start: {e}")).unwrap();
                         assert_eq!(seen.plan, Plan::Keep, "{what}");
                     }
                     let _ = open(&d, 0, NodeKind::Data, wal::SEGMENT_BYTES, seen).unwrap();
@@ -180,6 +180,126 @@ fn swap_with_a_broken_copy() {
         let before = files(&d);
         assert!(snapshot::swap(&d).is_err());
         assert!(files(&d) == before, "{harm:?} {marked}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A node's life, and its directory at some moments of it: then one file of
+/// an earlier moment in the place of the one there is at the end. The start is
+/// refused, with nothing changed, or that file made no difference.
+fn older_file(seed: u64, d: &Path, count: &mut BTreeMap<String, [u32; 2]>) {
+    let mut rng = nadb_core::SmallRng::new(seed);
+    let opts = Options { mem_limit: 300, max_tables: 2, history: 30, table_size: 500, level_base: 1500, order: order::OURS };
+    let _ = fs::remove_dir_all(d);
+    fs::create_dir_all(d).unwrap();
+    let kind = NodeKind::Data;
+    rebuild::found(d, 0, kind).unwrap();
+    let key = |e: &Entry| format!("k{}", e.index % 9).into_bytes();
+    let val = |e: &Entry| e.payload.as_ref().unwrap().to_vec();
+    let (mut w, ..) = Wal::open_with(d, 700).unwrap();
+    let mut s = Store::open(&d.join("store"), opts.clone()).unwrap();
+    let mut log: Vec<Entry> = Vec::new();
+    let mut vote = HardState::default();
+    let mut then: Vec<Files> = Vec::new();
+    let mut base = 0;
+    let save = |v: HardState, w: &mut Wal| w.voted(wal::save_hard_state(d, &v).unwrap()).unwrap();
+    for _ in 0..70 {
+        match rng.below(10) {
+            0..4 => {
+                if vote.term == 0 {
+                    vote.term = 1;
+                    save(vote, &mut w);
+                }
+                let new: Vec<Entry> = (0..1 + rng.below(6)).map(|i| Entry::new(vote.term, log.len() as u64 + 1 + i, format!("{} {}", vote.term, rng.next_u64()).into_bytes())).collect();
+                w.append(&new).unwrap();
+                w.sync().unwrap();
+                log.extend(new);
+            }
+            4 => {
+                vote = if rng.below(2) == 0 && vote.voted_for.is_none() { HardState { voted_for: Some(1), ..vote } } else { HardState { term: vote.term + 1, voted_for: Option::None } };
+                save(vote, &mut w);
+            }
+            5 => {
+                // Another leader: the end of the log goes, now and then with
+                // rows that were in the store.
+                let to = log.len() as u64 - rng.below((log.len() as u64 - base).min(9) + 1);
+                if to >= s.applied() || to >= s.checkpoint().saturating_sub(5).max(base) && s.rollback(to).is_ok() {
+                    w.store_is(s.durable_number()).unwrap();
+                    vote = HardState { term: vote.term + 1, voted_for: Option::None };
+                    save(vote, &mut w);
+                    w.truncate(to + 1).unwrap();
+                    log.truncate(to as usize);
+                }
+            }
+            6..8 => {
+                for e in &log[s.applied() as usize..] {
+                    s.write(key(e), e.index, Some(val(e)));
+                    s.set_applied(e.index);
+                    s.run_jobs_now().unwrap();
+                }
+            }
+            8 => {
+                let to = s.durable_checkpoint().saturating_sub(rng.below(4));
+                if to > base {
+                    base = to;
+                    w.set_base((to, log[to as usize - 1].term), s.durable_number()).unwrap();
+                }
+            }
+            _ => {
+                w.sync_mark().unwrap();
+                then.push(files(d));
+            }
+        }
+    }
+    w.sync().unwrap();
+    w.sync_mark().unwrap();
+    (drop(w), drop(s));
+    let end = files(d);
+    let want: BTreeMap<Vec<u8>, Vec<u8>> = log.iter().map(|e| (key(e), val(e))).collect();
+    for (path, old) in then.iter().flatten() {
+        if end.get(path).is_none_or(|b| b == old) {
+            continue;
+        }
+        fs::remove_dir_all(d).unwrap();
+        for (p, b) in &end {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            if p.extension().is_none() && b.is_empty() && (p.ends_with("wal") || p.ends_with("store")) { fs::create_dir_all(p).unwrap() } else { fs::write(p, b).unwrap() }
+        }
+        fs::write(path, old).unwrap();
+        let name = path.strip_prefix(d).unwrap().to_str().unwrap();
+        let name = if name.starts_with("wal/") { "a segment" } else { name }.to_string();
+        let before = files(d);
+        let seen = look(&Still::from(d), 0, kind);
+        assert!(files(d) == before, "seed {seed}: an older {name}: looking changed something");
+        let n = count.entry(name.clone()).or_default();
+        let Ok(seen) = seen else {
+            n[0] += 1;
+            continue;
+        };
+        n[1] += 1;
+        let (hard, _, b, es) = open(d, 0, kind, 700, seen.unwrap()).unwrap();
+        assert_eq!(hard, vote, "seed {seed}: an older {name}");
+        // (An older segment may still have an end that was cut off, as after a
+        // power cut before the cut: never less than there was, or other.)
+        let more = log.len().saturating_sub(b.0 as usize);
+        assert!(es.len() >= more && es[..more] == log[b.0 as usize..], "seed {seed}: an older {name}: another log, base {b:?}, {} entries for {more}", es.len());
+        assert!(es.len() == more || name == "a segment" && es[more..].iter().all(|e| e.term < vote.term), "seed {seed}: an older {name}: {} entries for {more}", es.len());
+        let s = Store::open(&d.join("store"), opts.clone()).unwrap();
+        let mut got: BTreeMap<Vec<u8>, Vec<u8>> = s.scan(b"", Option::None, u64::MAX, usize::MAX).unwrap_or_else(|_| panic!("too old")).into_iter().map(|(k, _, v)| (k, v)).collect();
+        got.extend(log[(s.checkpoint() as usize).min(log.len())..].iter().map(|e| (key(e), val(e))));
+        assert!(got == want, "seed {seed}: an older {name}: other rows, store at {}, log {}..{}", s.checkpoint(), b.0, log.len());
+    }
+}
+
+#[test]
+fn one_older_file() {
+    let (d, mut count) = (test_dir("start-older"), BTreeMap::new());
+    for seed in nadb_power::seeds(150) {
+        older_file(seed, &d, &mut count);
+    }
+    eprintln!("an older file: [refused, no difference] {count:?}");
+    for f in ["hardstate", "logbase", "flushed", "a segment", "store/MANIFEST"] {
+        assert!(count.get(f).is_some_and(|n| n[0] > 0), "{f} was never refused: {count:?}");
     }
     let _ = fs::remove_dir_all(&d);
 }

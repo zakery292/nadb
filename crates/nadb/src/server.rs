@@ -79,7 +79,11 @@ enum DiskOp {
     Truncate(Index),
     Flush(u64),
     /// Log compaction: entries up to here are in the engine's durable state.
-    Base(Index, Term),
+    Base(Index, Term, u64),
+    /// The vote file was saved for the so-manieth time.
+    Voted(u64),
+    /// Rows were taken back: the number (`Whole`) the store has now.
+    StoreIs(u64),
     /// A snapshot replaces the log: empty it and record the base (commit point).
     Install(Index, Term),
     /// The node stops: make all of it durable and say so.
@@ -174,14 +178,14 @@ pub fn serve(opts: ServeOpts) -> ! {
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
     // Whatever can keep this node from starting is looked at before anything
     // is written there.
-    let look = || crate::start::look(&opts.dir, me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
+    let look = || crate::start::look(&(&opts.dir).into(), me.id, me.kind).unwrap_or_else(|e| die(&e.to_string()));
     if !opts.dir.join(crate::logtool::RUNNING).exists() {
         look(); // (or it would get this file)
     }
     let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
     let seen = look();
     if seen.is_none() {
-        crate::start::may_be_empty(&opts.dir, opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| die(&e));
+        crate::start::may_be_empty(&(&opts.dir).into(), opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| die(&e));
     }
     for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
         if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
@@ -1952,7 +1956,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 Output::SaveHardState(h) => {
-                    wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)))
+                    let n = wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)));
+                    send_disk(&disk_tx, DiskOp::Voted(n));
                 }
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
@@ -2018,6 +2023,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     apply_q.clear();
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
+                    send_disk(&disk_tx, DiskOp::StoreIs(store.durable_number()));
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
@@ -2025,7 +2031,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     forget_catalog(&shared_catalog);
                     crate::accounts::changed();
                 }
-                Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
+                Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term, store.durable_number())),
                 Output::FetchSnapshot { from, index, .. } => {
                     if install.is_none() {
                         if let Some(addr) = client_addr.get(&from).cloned() {
@@ -2220,7 +2226,9 @@ fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
         let r = match op {
             DiskOp::Append(es) => wal.append(&es),
             DiskOp::Truncate(from) => wal.truncate(from),
-            DiskOp::Base(index, term) => wal.set_base((index, term)),
+            DiskOp::Base(index, term, number) => wal.set_base((index, term), number),
+            DiskOp::Voted(counter) => wal.voted(counter),
+            DiskOp::StoreIs(number) => wal.store_is(number),
             DiskOp::Install(index, term) => wal.install_base((index, term)).map(|_| {
                 let _ = ev.send(Ev::BaseInstalled { index, term });
             }),

@@ -29,6 +29,17 @@ confirmed) and "old": a directory that a version without the file `node`
 wrote. OLD_BIN=FILE is such a version, without it these are left out. Such a
 directory is whole without `node`, `flushed` and `logbase`.
 
+Two more kinds change something instead of taking it away:
+
+  "takeover"  node 0 was cut off in the middle of taking over a copy of the
+              state, at each of its steps, and that copy is whole or not. It
+              runs if a store is left that is whole and goes with the log.
+  "aged"      one file is an older one, from before the last writes. It runs
+              if that says nothing wrong (`flushed`, which may lag), else it
+              stops.
+
+A node that stops has left every byte of its directory as it was.
+
 NADB_BIN, PORT (the first of 9, default 18800), SEED, RANDOM (so many more
 subsets, default 10). Needs the mysql client.
 """
@@ -101,7 +112,7 @@ def log_base(d):
 def template(kind):
     """Directories of three killed nodes with confirmed rows."""
     d, bin = f"{ROOT}/{kind}", OLD if kind == "old" else BIN
-    big = kind in ("big", "old")
+    big = kind in ("big", "old", "takeover", "aged")
     os.makedirs(d)
     new = ["--new-cluster"] if b"--new-cluster" in open(bin, "rb").read() else []
     for i in range(3):
@@ -109,15 +120,29 @@ def template(kind):
     write = lambda q: any(sql(i, q) == "" for i in procs if i < 2)
     assert until(30, lambda: write("CREATE DATABASE IF NOT EXISTS f; CREATE TABLE IF NOT EXISTS f.t (id INT PRIMARY KEY, v LONGTEXT)")), "no cluster"
     assert until(20, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))")), "a write was not confirmed"
+    if kind == "takeover":
+        # (Node 0 has a store with rows, and then falls behind.)
+        assert until(20, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))"))
+        time.sleep(0.5)
+        stop(0)
+    if kind.startswith("aged"):
+        assert until(20, lambda: any('"ok":true' in line(i, "PUT instant a b") for i in (0, 1)))
+        time.sleep(1)
+        stop()
+        for i in range(3):
+            shutil.copytree(f"{d}/{i}", f"{d}/early/{i}")
+        for i in range(3):
+            start(d, i, bin)
+        assert until(20, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))")), "no write after the second start"
     if big:
         # (More than 50,000 entries: the log's start goes.)
         many = []
         for n in range(8):
             with open(f"{d}/{n}.sql", "w") as f:
                 f.write("".join(f"REPLACE INTO f.t VALUES ({n * 1000 + k % 1000 + 1}, REPEAT('{k % 10}', 300));\n" for k in range(9000)))
-            many.append(subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=DISABLED", "-h127.0.0.1", f"-P{P + 6}", "-uroot"], stdin=open(f"{d}/{n}.sql")))
+            many.append(subprocess.Popen(["mysql", "--no-defaults", "--ssl-mode=DISABLED", "-h127.0.0.1", f"-P{P + 6 + (kind == 'takeover')}", "-uroot"], stdin=open(f"{d}/{n}.sql")))
         assert all(c.wait() == 0 for c in many), "writes were not confirmed"
-        assert until(40, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))") and all(log_base(f"{d}/{i}") > 0 for i in range(3)) and tables(d + "/0") and tables(d + "/1")), "no tables"
+        assert until(40, lambda: write("REPLACE INTO f.t VALUES (0, REPEAT('0', 10))") and all(log_base(f"{d}/{i}") > 0 for i in procs) and all(tables(f"{d}/{i}") for i in procs if i < 2)), "no tables"
     if kind == "stale":
         time.sleep(1)
         stop(0)
@@ -157,14 +182,117 @@ def state(d):
     out = []
     for path, _, fs in os.walk(d):
         for f in fs:
-            if f not in ("running.lock", "tls-key.pem", "tls-cert.pem"):
-                p = os.path.join(path, f)
-                out.append((p, hashlib.md5(open(p, "rb").read()).hexdigest()))
+            p = os.path.join(path, f)
+            out.append((p, hashlib.md5(open(p, "rb").read()).hexdigest()))
+        out.append((path, "directory"))
     return sorted(out)
 
 
+def fnv(b):
+    h = 0xCBF29CE484222325
+    for x in b:
+        h = (h ^ x) * 0x100000001B3 % 2**64
+    return h
+
+
+def summed(*words):
+    b = struct.pack(f"<{len(words)}Q", *words)
+    return b + struct.pack("<Q", fnv(b))
+
+
+def put(path, b):
+    with open(path, "wb") as f:
+        f.write(b)
+
+
+def log_says(d):
+    """(base, its term, last, its term) of the log in d."""
+    r = subprocess.run([BIN, "log", "--dir", d], capture_output=True, text=True).stdout
+    n = [l.split() for l in r.splitlines() if l.startswith(("log base", "last entry"))]
+    return tuple(int(x.strip("()")) for l in n for x in (l[2], l[4]))
+
+
+def checkpoint(store):
+    return struct.unpack_from("<Q", open(store + "/MANIFEST", "rb").read(), 16)[0]
+
+
+def harm(store, how):
+    """Damage a copy: how a disk or a person can."""
+    first = next((f"{store}/{f}" for f in sorted(os.listdir(store)) if f.endswith(".sst")), None) if os.path.isdir(store) else None
+    if how == "gone":
+        shutil.rmtree(store)
+    elif how == "no-table":
+        os.remove(first)
+    elif how == "no-MANIFEST":
+        os.remove(store + "/MANIFEST")
+    elif how == "bad-block":
+        b = bytearray(open(first, "rb").read())
+        b[7] ^= 1
+        put(first, bytes(b))
+    elif how == "bad-mark":
+        b = bytearray(open(store + "/SNAPSHOT", "rb").read())
+        b[2] ^= 1
+        put(store + "/SNAPSHOT", bytes(b))
+    elif how == "old-MANIFEST":
+        put(store + "/MANIFEST", open(NEW_MANIFEST, "rb").read())
+
+
+STEPS = ["copied", "marked", "base", "aside", "swapped", "settled", "removing"]
+HARMS = ["whole", "gone", "no-table", "no-MANIFEST", "old-MANIFEST", "bad-block", "bad-mark"]
+
+
+def took_over(d, step, how):
+    """Node 0 was so far with a copy of node 1's state. What must come."""
+    at = STEPS.index(step)
+    copy, live, old = f"{d}/0/store.incoming", f"{d}/0/store", f"{d}/0/store.old"
+    shutil.copytree(f"{d}/1/store", copy)
+    index, term = checkpoint(copy), log_says(f"{d}/1")[3]
+    assert log_says(f"{d}/0")[2] < index
+    # (Before it asks for a copy it has the term of the node it comes from.)
+    vote = struct.pack("<QBI", term, 0, 0)
+    slot = lambda c: struct.pack("<Q", c) + vote + struct.pack("<Q", fnv(struct.pack("<Q", c) + vote)) + b"allparts"
+    put(f"{d}/0/hardstate", slot(1000).ljust(512, b"\0") + slot(1001).ljust(512, b"\0"))
+    if at >= 1:
+        put(copy + "/SNAPSHOT", summed(index, term))
+    if at >= 2:
+        put(f"{d}/0/logbase", summed(1000, index, term).ljust(512, b"\0") + summed(1001, index, term).ljust(512, b"\0"))
+        cuts = struct.unpack_from("<Q", open(f"{d}/0/flushed", "rb").read(), 16)[0]
+        put(f"{d}/0/flushed", summed(index, term, cuts + 1).ljust(512, b"\0"))
+        shutil.rmtree(f"{d}/0/wal")
+        os.mkdir(f"{d}/0/wal")
+        put(f"{d}/0/wal/seg-{index + 1:020}", b"")
+    if at >= 3:
+        os.rename(live, old)
+    if at >= 4:
+        os.rename(copy, live)
+    if at >= 5:
+        os.remove(live + "/SNAPSHOT")
+    if at >= 6:
+        os.remove(old + "/MANIFEST")
+    harm(live if at >= 4 else copy, how)
+    if at < 2 or how == "whole" or how == "bad-mark" and at >= 4:
+        return "runs"
+    return "stops"
+
+
+def went_back(d, how):
+    """Node 0 has a copy that says it is at the log's base, and the store before it."""
+    base, term = log_says(f"{d}/0")[:2]
+    shutil.copytree(f"{d}/0/store", f"{d}/0/store.incoming")
+    os.rename(f"{d}/0/store", f"{d}/0/store.old")
+    put(f"{d}/0/store.incoming/SNAPSHOT", summed(base, term))
+    harm(f"{d}/0/store.incoming", how)
+    return "runs"
+
+
+# What an older one of each file must lead to, in a node that has tables and
+# whose log starts later, and in one without.
+AGED = {"hardstate": "stops", "logbase": "stops", "flushed": "runs", "node": "runs", "MANIFEST": "stops", "segment": "stops"}
+AGED_SMALL = AGED | {"logbase": "runs", "MANIFEST": "runs"}
+
+
 def case(kind, tmpl, rows, lost):
-    """lost: node -> the parts it lost, or "down"."""
+    """lost: node -> the parts it lost, or "down", or what was done to it."""
     d = f"{ROOT}/c"
     shutil.rmtree(d, ignore_errors=True)
     shutil.copytree(tmpl, d)
@@ -172,6 +300,24 @@ def case(kind, tmpl, rows, lost):
     for i in range(3):
         had[i] = {p for p in PARTS + CERTS if at(f"{d}/{i}", p)} - ({"logbase"} if kind == "old" else set())
         gone = lost.get(i, [])
+        if isinstance(gone, tuple):
+            what, *how = gone
+            if what == "takeover":
+                want[i] = took_over(d, *how)
+            elif what == "back":
+                want[i] = went_back(d, *how)
+            elif what == "harm":
+                harm(f"{d}/{i}/store", *how)
+                want[i] = "stops"
+            else:
+                want[i] = (AGED if kind == "aged" else AGED_SMALL)[how[0]]
+                for f in at(f"{d}/{i}", how[0]):
+                    was = f"{tmpl}/early/{i}/" + os.path.relpath(f, f"{d}/{i}")
+                    if os.path.exists(was):
+                        shutil.copy(was, f)
+                    elif how[0] == "segment":
+                        want[i] = "runs" # (none of that name)
+            continue
         want[i] = expected(had[i], gone)
         for p in gone if gone != "down" else []:
             for f in at(f"{d}/{i}", p):
@@ -209,7 +355,7 @@ def case(kind, tmpl, rows, lost):
             if state(f"{d}/{i}") != before[i]:
                 bad.append(f"node {i} changed its directory")
             names = {"segment": "wal", "table": ".sst"}
-            if not any(names.get(p, p) in said(i) for p in whole(lost[i]) & had[i]) or "docs/" not in said(i):
+            if not (isinstance(lost[i], tuple) or any(names.get(p, p) in said(i) for p in whole(lost[i]) & had[i])) or "docs/" not in said(i):
                 bad.append(f"node {i} does not say what is missing and what to do: {said(i)[:150]}")
         elif not ran:
             bad.append(f"node {i} stopped: {said(i)[:200]}")
@@ -221,6 +367,7 @@ def case(kind, tmpl, rows, lost):
     return list(dict.fromkeys(bad)), " ".join(f"{i} {want[i]}," for i in range(3)) + (" every row" if serves else " no answer")
 
 
+NEW_MANIFEST = ROOT + "/new-MANIFEST" # (as in a new, empty store)
 rng = random.Random(int(os.environ.get("SEED", "1")))
 EMPTY = PARTS
 sets = [[p] for p in PARTS + CERTS] + [[q for q in PARTS if q != p and p not in INSIDE.get(q, [])] for p in PARTS]
@@ -240,9 +387,22 @@ cases += [("stale", {a: t, b: u}) for a, b in ((1, 2),) for t in (EMPTY, "down")
 for s in [], ["hardstate"], ["wal"], ["segment"], ["store"], ["MANIFEST"], ["table"], ["wal", "logbase"], ["logbase", "segment"], EMPTY:
     cases += [("old", {i: s for i in nodes}) for nodes in ([0], [2], [0, 1, 2])]
 
+cases += [("takeover", {0: ("takeover", step, how)}) for step in STEPS for how in HARMS if not (how == "bad-mark" and step in ("copied", "settled", "removing") or how == "bad-block" and step in ("settled", "removing"))]
+# (With node 1 down nobody else has the rows.)
+for other in {}, {1: "down"}:
+    cases += [("big", {0: ("back", how)} | other) for how in HARMS[1:]] + [("small", {0: ("back", how)} | other) for how in ("gone", "no-MANIFEST", "bad-mark")]
+    cases += [("big", {0: ("harm", how)} | other) for how in ("no-table", "no-MANIFEST", "old-MANIFEST")]
+for f in AGED:
+    cases += [(kind, {i: ("older", f) for i in nodes} | other) for kind in ("aged", "aged-small") for nodes, other in (([0], {}), ([0], {1: "down"}), ([1], {0: "down"}), ([2], {}), ([0, 1, 2], {}))]
+
+os.makedirs(ROOT + "/new")
+start(ROOT + "/new", 0, BIN, "--new-cluster")
+assert until(20, lambda: os.path.exists(ROOT + "/new/0/node")), "a new node does not start"
+stop()
+shutil.copy(ROOT + "/new/0/store/MANIFEST", NEW_MANIFEST)
 templates, count, failed, seen = {}, 0, 0, set()
 for kind, lost in cases:
-    name = f"{kind}: " + ", ".join(f"node {i} " + ("down" if s == "down" else "empty" if s == EMPTY else "without " + "+".join(s) if s else "whole") for i, s in sorted(lost.items()))
+    name = f"{kind}: " + ", ".join(f"node {i} " + ("down" if s == "down" else "empty" if s == EMPTY else "without " + "+".join(s) if s else "whole") if not isinstance(s, tuple) else f"node {i} " + " ".join(s) for i, s in sorted(lost.items()))
     if name in seen or not all(w in name for w in sys.argv[1:]) or kind == "old" and not OLD:
         continue
     seen.add(name)

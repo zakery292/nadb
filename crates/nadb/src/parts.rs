@@ -9,12 +9,14 @@
 //! file, which does not say so; it may lack `node`, `flushed` and `logbase`,
 //! and gets them at its first start (`seal`).
 
+#[cfg(test)]
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
 use nadb_core::{Index, NodeId, NodeKind};
 use nadb_store::disk::{self, File};
+use nadb_store::still::Still;
 
 use crate::codec::fnv64;
 use crate::wal;
@@ -35,16 +37,8 @@ fn text(id: NodeId, kind: NodeKind) -> String {
 }
 
 /// The files of the log in `wal/`: the entries they start with.
-fn segments(dir: &Path) -> io::Result<Vec<Index>> {
-    let mut v = Vec::new();
-    match fs::read_dir(dir.join("wal")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        l => {
-            for f in l? {
-                v.extend(f?.file_name().to_string_lossy().strip_prefix("seg-").and_then(|n| n.parse::<Index>().ok()));
-            }
-        }
-    }
+fn segments(dir: &Still) -> io::Result<Vec<Index>> {
+    let mut v: Vec<Index> = dir.sub("wal").names()?.unwrap_or_default().iter().filter_map(|n| n.strip_prefix("seg-")?.parse().ok()).collect();
     v.sort_unstable();
     Ok(v)
 }
@@ -58,9 +52,9 @@ pub struct Parts {
 }
 
 /// None: nothing of a node is there.
-pub fn parts(dir: &Path) -> io::Result<Option<Parts>> {
-    let there = |f: &str| dir.join(f).try_exists();
-    let store = dir.join("store");
+pub fn parts(dir: &Still) -> io::Result<Option<Parts>> {
+    let there = |f: &str| dir.has(f);
+    let store = dir.sub("store");
     let parts = ["hardstate", "wal", "store", "flushed", "logbase", NODE];
     let traces = ["log", "store.incoming", "store.old", "stopped-clean"];
     let mut any = false;
@@ -90,7 +84,7 @@ pub fn parts(dir: &Path) -> io::Result<Option<Parts>> {
         }
     }
     if there("store")? && !moving {
-        if !store.join("MANIFEST").try_exists()? {
+        if !store.has("MANIFEST")? {
             gone.push("store/MANIFEST".into());
         } else {
             gone.extend(nadb_store::missing_tables(&store)?.into_iter().map(|t| format!("store/{t}")));
@@ -100,18 +94,18 @@ pub fn parts(dir: &Path) -> io::Result<Option<Parts>> {
 }
 
 /// Reads only. An error: the node must not start with it.
-pub fn look(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<Dir> {
+pub fn look(dir: &Still, id: NodeId, kind: NodeKind) -> io::Result<Dir> {
     let Some(Parts { marked, gone }) = parts(dir)? else { return Ok(Dir::Empty) };
     if !gone.is_empty() {
         let older = if !marked && gone.iter().any(|g| g.starts_with("store")) { format!(" (Or it is of a version from before the order of texts had a number: then {}.)", crate::order::WAY) } else { String::new() };
-        return Err(wal::damaged(format!("{} has files of a node, but not all: {} missing{older}", dir.display(), gone.join(", "))));
+        return Err(wal::damaged(format!("{} has files of a node, but not all: {} missing{older}", dir, gone.join(", "))));
     }
-    let said = if marked { String::from_utf8_lossy(&fs::read(dir.join(NODE))?).into_owned() } else { text(id, kind) };
+    let said = if marked { String::from_utf8_lossy(&dir.read(NODE)?.unwrap_or_default()).into_owned() } else { text(id, kind) };
     if said != text(id, kind) {
         let word = |k: &str| said.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("?").to_string();
         let (i, k) = (word("id "), word("kind "));
         let whose = i.parse().ok().zip(Some(if k == "data" { NodeKind::Data } else { NodeKind::Witness })).is_some_and(|(i, k)| said == text(i, k));
-        return Err(wal::damaged(if whose { format!("{} is the directory of node {i} ({k}), and not of node {id} as it is in the settings", dir.display()) } else { format!("{} is damaged", dir.join(NODE).display()) }));
+        return Err(wal::damaged(if whose { format!("{} is the directory of node {i} ({k}), and not of node {id} as it is in the settings", dir) } else { format!("{} is damaged", dir.show(NODE)) }));
     }
     Ok(if marked { Dir::Whole } else { Dir::Older })
 }
@@ -119,7 +113,7 @@ pub fn look(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<Dir> {
 /// All parts are there and on the disk: say so. (The vote file last: once it
 /// does, `node` must be there.)
 pub fn seal(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<()> {
-    if wal::load_base(dir)?.is_none() {
+    if wal::load_base(&dir.into())?.is_none() {
         wal::save_base(dir, (0, 0))?;
     }
     if !dir.join(NODE).try_exists()? {
@@ -130,7 +124,7 @@ pub fn seal(dir: &Path, id: NodeId, kind: NodeKind) -> io::Result<()> {
         disk::rename(&tmp, &dir.join(NODE))?;
         disk::sync_dir(dir)?;
     }
-    if !wal::vote_says_whole(dir)? {
+    if !wal::vote_says_whole(&dir.into())? {
         let vote = wal::load_hard_state(dir)?.ok_or_else(|| io::Error::other("no vote file to seal"))?;
         wal::save_hard_state(dir, &vote)?;
     }
@@ -178,7 +172,7 @@ mod tests {
             let (mut w, _, _) = Wal::open_with(&d, 1000).unwrap();
             w.append(&log).unwrap();
             w.sync().unwrap();
-            w.set_base((30, 1)).unwrap();
+            w.set_base((30, 1), 0).unwrap();
         }
         d
     }
@@ -226,13 +220,13 @@ mod tests {
                 all.iter().filter(|(f, _)| left(part(f, &d))).for_each(|(f, b)| fs::write(f, b).unwrap());
                 let (mut before, mut after) = (Vec::new(), Vec::new());
                 files(&d, &mut before);
-                let got = look(&d, 0, kind);
+                let got = look(&Still::from(&d), 0, kind);
                 files(&d, &mut after);
                 assert!(before == after);
                 let what: Vec<&&str> = had.iter().filter(|p| left(p)).collect();
                 if bits == 0 {
                     assert_eq!(got.unwrap(), Dir::Empty);
-                    assert!(needs_copy(&d, 0, kind).unwrap());
+                    assert!(needs_copy(&Still::from(&d), 0, kind).unwrap());
                     empty += 1;
                 } else if what.len() == had.len() {
                     assert_eq!(got.unwrap(), if older { Dir::Older } else { Dir::Whole });
@@ -241,7 +235,7 @@ mod tests {
                     let e = got.expect_err(&format!("{kind:?}, older {older}, only {what:?}")).to_string();
                     let word = |p: &str| match p { "segment" => "wal/ from entry", "MANIFEST" => "store/MANIFEST", "table" => ".sst", p => p }.to_string();
                     assert!(had.iter().any(|p| !left(p) && e.contains(&word(p))), "{e}, but it has {what:?}");
-                    assert!(needs_copy(&d, 0, kind).is_err());
+                    assert!(needs_copy(&Still::from(&d), 0, kind).is_err());
                     refused += 1;
                 }
             }
@@ -258,19 +252,19 @@ mod tests {
     #[test]
     fn log_that_starts_too_late() {
         let d = node("late", Witness, false);
-        let first = segments(&d).unwrap()[0];
+        let first = segments(&Still::from(&d)).unwrap()[0];
         fs::remove_file(d.join(format!("wal/seg-{first:020}"))).unwrap();
-        assert!(look(&d, 0, Witness).unwrap_err().to_string().contains("wal/ from entry 31 on"));
+        assert!(look(&Still::from(&d), 0, Witness).unwrap_err().to_string().contains("wal/ from entry 31 on"));
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn of_another_node() {
         let d = node("other", Data, false);
-        assert!(look(&d, 1, Data).unwrap_err().to_string().contains("the directory of node 0 (data), and not of node 1"));
-        assert!(look(&d, 0, Witness).unwrap_err().to_string().contains("node 0 (data)"));
+        assert!(look(&Still::from(&d), 1, Data).unwrap_err().to_string().contains("the directory of node 0 (data), and not of node 1"));
+        assert!(look(&Still::from(&d), 0, Witness).unwrap_err().to_string().contains("node 0 (data)"));
         fs::write(d.join(NODE), "nadb").unwrap();
-        assert!(look(&d, 0, Data).unwrap_err().to_string().contains("node is damaged"));
+        assert!(look(&Still::from(&d), 0, Data).unwrap_err().to_string().contains("node is damaged"));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -279,16 +273,16 @@ mod tests {
     fn older_is_sealed() {
         for kind in [Data, Witness] {
             let d = node("seal", kind, true);
-            assert_eq!(look(&d, 0, kind).unwrap(), Dir::Older);
+            assert_eq!(look(&Still::from(&d), 0, kind).unwrap(), Dir::Older);
             drop(Wal::open(&d).unwrap());
             seal(&d, 0, kind).unwrap();
-            assert_eq!(look(&d, 0, kind).unwrap(), Dir::Whole);
+            assert_eq!(look(&Still::from(&d), 0, kind).unwrap(), Dir::Whole);
             assert_eq!(wal::load_hard_state(&d).unwrap(), Some(HardState { term: 1, voted_for: Some(1) }));
             // From now on none of it may go.
             for f in [NODE, "flushed", "logbase"] {
                 let b = fs::read(d.join(f)).unwrap();
                 fs::remove_file(d.join(f)).unwrap();
-                assert!(look(&d, 0, kind).unwrap_err().to_string().contains(f));
+                assert!(look(&Still::from(&d), 0, kind).unwrap_err().to_string().contains(f));
                 fs::write(d.join(f), b).unwrap();
             }
             let _ = fs::remove_dir_all(&d);

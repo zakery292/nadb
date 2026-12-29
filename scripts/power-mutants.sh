@@ -15,6 +15,7 @@ PY
   NADB_POWER_SEEDS=${SEEDS:-300} timeout 900 cargo test --release -q -j "${JOBS:-2}" -p "$2" "$3" -- --nocapture >"$out" 2>&1
   local n; n=$(grep -c ': seed [0-9]*: ' "$out")
   if [ "$n" -gt 0 ]; then echo "caught: $1 ($3, $n seeds, first$(grep -m1 -o ' seed [0-9]*: .*' "$out" | cut -c1-150))"
+  elif grep -q "^test result: FAILED" "$out"; then echo "caught: $1 ($3: $(grep -m1 -A1 "panicked at" "$out" | tail -1 | cut -c1-150))"
   elif grep -q "^error" "$out" && ! grep -q "test result" "$out"; then echo "DOES NOT BUILD: $1"; grep -m1 -A6 "^error" "$out"; missed=$((missed+1))
   else echo "MISSED: $1"; missed=$((missed+1)); fi
   cp "$keep/f" "$4"
@@ -51,15 +52,15 @@ try "log: a start does not sync its directory" nadb power_cut_log $W "        di
         let active"
 try "log: a new log's directory is not synced" nadb power_cut_log $W "        disk::sync_dir(dir)?;
         let active" "        let active"
-try "log: segments go before the base is written" nadb power_cut_log $W "        save_base(&self.dir, base)?;
-        self.base = base;" "        for s in self.segs.iter().filter(|s| s.last() <= base.0) {
+try "log: segments go before the base is written" nadb power_cut_log $W "        save_base_and(&self.dir, base, number)?;
+        self.number = number;" "        for s in self.segs.iter().filter(|s| s.last() <= base.0) {
             let _ = disk::remove_file(&s.path);
         }
         disk::sync_dir(&self.wdir())?;
-        save_base(&self.dir, base)?;
-        self.base = base;"
+        save_base_and(&self.dir, base, number)?;
+        self.number = number;"
 try "log: an install writes the base before it empties the log" nadb power_cut_log $W "        self.truncate(self.base.0 + 1)?;
-        self.set_base(base)" "        self.set_base(base)?;
+        self.set_base(base, 0)" "        self.set_base(base, 0)?;
         self.truncate(self.base.0 + 1)"
 try "two slots: a save is not synced" nadb power_cut_log $W "* SLOT)?;
         return f.sync_data();" "* SLOT)?;
@@ -104,11 +105,19 @@ try "store: an error of a table's sync is ignored" nadb-store disk_errors_store 
 try "snapshot: the copy's name is not synced" nadb power_cut_install $L "        disk::sync_parent(dir)?;
 " ""
 try "snapshot: a dropped copy keeps its marker" nadb power_cut_install $S "    if marker_path(dir).exists() {" "    if false {"
-try "snapshot: the marker goes before the swap is synced" nadb power_cut_install $S "    disk::sync_dir(dir)?;
-    // (Not before: without it the copy would be thrown away on a start.)
-    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));" "    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));
-    disk::sync_dir(dir)?;"
-try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some(m) if m == base => {" "Some(m) if m.0 > 0 => {"
+Z=crates/nadb/src/start.rs
+try "snapshot: a swap is not synced" nadb power_cut_install $S "    disk::rename(&copy, &live)?;
+    disk::sync_dir(dir)" "    disk::rename(&copy, &live)"
+try "snapshot: a swap does not look at the copy" nadb start::tests::swap $S "    if has != marked {" "    if false {"
+try "start: any marked copy is taken" nadb power_cut_install $Z "Plan::Install(at, t) } else" "Plan::Finish } else"
+try "start: a copy that is ahead is dropped" nadb power_cut_install $Z "let ahead = at > base.0" "let ahead = false && at > base.0"
+try "start: a copy is not read in full" nadb start::tests::every $Z 'read("store.incoming", true)' 'read("store.incoming", false)'
+try "start: the store before is not read in full" nadb start::tests::every $Z 'read("store.old", true)' 'read("store.old", false)'
+try "start: one goes without a look at the other" nadb start::tests::every $Z 'match read("store", useful ||' 'match read("store", false && useful ||'
+try "older: the MANIFEST" nadb start::tests::one $Z "is.number < log.number()" "false"
+try "older: the vote file" nadb start::tests::one $W "        if now < seen {" "        if false {"
+try "older: a segment" nadb start::tests::one $W "after.zip(g.term).is_some_and(|(a, t)| a != t)" "after.is_some_and(|_| false)"
+try "store: tables without a name are removed" nadb-store unnamed $L "                disk::rename(&dir.join(name), &to)?;" "                let _ = &to; disk::remove_file(&dir.join(name))?;"
 # An empty directory.
 B2=crates/nadb/src/rebuild.rs
 try "rebuild: it is called whole before its files are there" nadb power_cut_rebuild $B2 "    wal::save_base(dir, base)?;

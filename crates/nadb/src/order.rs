@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 use nadb_core::NodeId;
+use nadb_store::still::Still;
 use nadb_store::{order_of, Options, Store, NO_ORDER};
 
 pub const OURS: u32 = nadb_sql::collate::VERSION;
@@ -23,7 +24,7 @@ pub fn options() -> Options {
 /// nothing changed; an empty one is marked as ours before anything is
 /// written to it. So one that has a log and no number is an old one.
 pub fn claim(dir: &Path) -> Result<(), String> {
-    if ours(dir)? {
+    if ours(&dir.into())? {
         return Ok(());
     }
     if used(dir).map_err(|e| e.to_string())? {
@@ -33,16 +34,16 @@ pub fn claim(dir: &Path) -> Result<(), String> {
 }
 
 /// Is there a store with our order? One with another is refused. Reads only.
-pub fn ours(dir: &Path) -> Result<bool, String> {
+pub fn ours(dir: &Still) -> Result<bool, String> {
     let mut known = false;
     // (A copy of a state may be about to take the store's place. A damaged
     // one says nothing here; start.rs finds that out if it is needed.)
     for (d, copy) in [("store", false), ("store.incoming", true), ("store.old", true)] {
-        let d = dir.join(d);
-        match order_of(&d) {
+        let d = dir.sub(d);
+        match order_of(d.clone()) {
             Ok(Some(OURS)) => known = true,
             Ok(Some(other)) => return Err(refusal(other)),
-            Err(e) if !copy => return Err(format!("{}: {}", d.display(), e)),
+            Err(e) if !copy => return Err(format!("{}: {}", d, e)),
             _ => {}
         }
     }
