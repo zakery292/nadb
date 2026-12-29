@@ -67,24 +67,26 @@ async function round(keepFile) {
     start(2, 100);
     // (A login waits for a Peacekeeper: connect again until there is one.)
     let w = null, wrote = null;
-    while (wrote == null && Date.now() - t0 < 20000) {
+    while (wrote == null && Date.now() - t0 < 40000) {
       try {
         w = w || await within(connect(1), 3000);
         const [r] = await within(w.query('UPDATE f.t SET v = 1 WHERE id = 1'), 2000);
         if (r.affectedRows === 1) wrote = Date.now() - t0;
       } catch { if (w) w.end().catch(() => {}); w = null; await wait(50); }
     }
-    if (w) w.end().catch(() => {});
     const late = within(k.query('SELECT v FROM f.t WHERE id = 1'), 8000).then(([r]) => r[0].v, (e) => `error ${e.code || e.message}`);
     await wait(20);
     nodes[0].kill('SIGCONT');
     const got = await late;
-    if (keepFile) {
-      say(wrote == null || wrote >= 4000, `${label}: node 1 could write only once the 5 s promise ran out (at ${wrote} ms)`);
-    } else {
-      say(wrote == null || wrote >= 4000, `${label}: the witness did not vote before the promise it gave ran out (node 1 wrote at ${wrote} ms)`);
-    }
-    say(wrote == null || got !== 0, `${label}: the thawed Peacekeeper answered ${got} after the write at ${wrote} ms`);
+    // (The write must also be there to read: a stalled cluster passes nothing.)
+    let back = null;
+    if (wrote != null) try { back = (await within(w.query('SELECT v FROM f.t WHERE id = 1'), 3000))[0][0].v; } catch (e) { back = `error ${e.code || e.message}`; }
+    if (w) w.end().catch(() => {});
+    say(wrote != null && wrote >= 4000, keepFile
+      ? `${label}: node 1 wrote, once the 5 s promise ran out (at ${wrote} ms)`
+      : `${label}: node 1 wrote, once the longest promise (30 s) was waited out, not before 4 s (at ${wrote} ms)`);
+    say(back === 1, `${label}: node 1 reads back the write: ${back}`);
+    say(got !== 0, `${label}: the thawed Peacekeeper did not answer the old value: ${got}`);
     k.end().catch(() => {});
   } finally {
     for (const n of nodes) if (n) { n.kill('SIGCONT'); n.kill('SIGKILL'); }
