@@ -151,6 +151,9 @@ module.exports = [
   { id: 'latin1-variable-in-like', receipt: 'latin1-variable-in-like', part: 'fixed-text', kind: 'wrong', sql: /^SELECT id FROM lk WHERE [abm] (LIKE @e|BETWEEN @e AND @e) ORDER BY id$/, mysql: /^0 rows/,
     confirm: (sql) => sql.replace(/\bWHERE ([abm]) /, 'WHERE CONCAT($1) '),
     reason: 'LIKE and BETWEEN with a latin1 variable that holds an é: MySQL finds nothing by a key of another set, and without the key what nadb finds' },
+  { id: 'mysql-range-by-prefix-key', receipt: 'mysql-range-by-prefix-key', part: 'collations', kind: 'wrong', sql: /^SELECT (?:id|COUNT\(\*\).*) FROM co WHERE (\w) (>=?|BETWEEN) /,
+    confirm: (sql) => sql.replace(/ FROM co WHERE (\w) (>=?|BETWEEN) /, ' FROM co IGNORE INDEX (k$1) WHERE $1 $2 '),
+    reason: 'a range from below by a key on the first characters, KEY (u(2)): MySQL misses a text with a character without weight among them, and finds it with IGNORE INDEX' },
 
   // ---------- either is allowed ----------
   { id: 'children-go-first', receipt: 'children-go-first', part: ['joinwrites', 'fixed-writes'], kind: 'accepted', sql: /^DELETE \w+, ?\w+ FROM/, mysql: /^ERR 1451 /,
@@ -181,6 +184,10 @@ module.exports = [
   { id: 'exact-double-sum', open: true, receipt: 'sum-of-doubles', part: 'numbers', kind: 'wrong', sql: /^SELECT g, (SUM|AVG)\(/,
     when: (d) => every(d, (c) => typeof c.nadb === 'number' && typeof c.mysql === 'number' && Math.abs(c.nadb - c.mysql) <= 1e-13 * Math.max(1, Math.abs(c.nadb), Math.abs(c.mysql))),
     reason: 'SUM and AVG of DOUBLEs: nadb adds without rounding in between, MySQL one by one; mostly the last digits, but 1 and 0 for 1e16, 1, -1e16' },
+  { id: 'quotient-of-many-digits', open: true, receipt: 'quotient-of-more-than-65-digits', part: 'numbers', kind: 'wrong', sql: / \/ /,
+    // (Equal to the 9th decimal, and more than 65 digits before it ends.)
+    when: (d) => every(d, (c) => [c.nadb, c.mysql].every((v) => /^-?\d{55,}\.\d{10,}$/.test(v)) && c.nadb.replace(/(\.\d{9}).*/, '$1') === c.mysql.replace(/(\.\d{9}).*/, '$1')),
+    reason: 'a quotient with more than 65 digits: MySQL cuts it after 9 decimals and fills up with 0, nadb gives all of them' },
   { id: 'time-union-digits', open: true, receipt: 'union-of-times', part: 'fixed-times', kind: 'wrong', sql: /^SELECT tm FROM tmw UNION SELECT t3/, reason: 'UNION of TIME with other fractions of a second: nadb keeps 10:00:00 and 10:00:00.000 apart, a row too many, and CREATE TABLE AS makes a TEXT column of it' },
   { id: 'prefix-key-and-no-weight', open: true, receipt: 'prefix-key-and-no-weight', part: 'collations', kind: 'wrong', sql: /^SELECT id FROM co WHERE (\w) ?(IN |=|<|>)/,
     // (MySQL by the same key gives nadb's answer; by the table the right one.)

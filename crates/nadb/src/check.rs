@@ -537,9 +537,9 @@ pub(crate) struct Shape {
     /// CREATE TRIGGER, INSERT, SELECT, ...
     pub verb: String,
     /// The object it makes or changes, lower case and without its database.
-    name: String,
+    pub name: String,
     /// The table of a trigger, and when it acts.
-    on: String,
+    pub on: String,
     /// The database that `name` (of a trigger: its table) is written with.
     db: Option<String>,
 }

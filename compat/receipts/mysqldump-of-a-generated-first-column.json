@@ -1,0 +1,36 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit a137a91",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T04:44Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE f (x INT GENERATED ALWAYS AS (y + 1) VIRTUAL, y INT PRIMARY KEY)"
+  ],
+  [
+   "A",
+   "INSERT INTO `f` (`y`) VALUES (,1)"
+  ],
+  [
+   "A",
+   "INSERT INTO `f` (`y`) VALUES (1)"
+  ],
+  [
+   "A",
+   "SELECT * FROM f"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ERROR 1064: at byte 30: expected an expression (near \",1)\")",
+  "ok, 1 row(s)",
+  "2, 1"
+ ],
+ "mysql": [
+  "ok",
+  "ERROR 1064: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ',1)' at line 1",
+  "ok, 1 row(s)",
+  "2, 1"
+ ]
+}

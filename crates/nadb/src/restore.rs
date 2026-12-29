@@ -26,6 +26,8 @@ struct TableTally {
     /// existed with a different definition (the dump's keys and types do not
     /// hold there, so writes and retries could go wrong).
     blocked: Option<String>,
+    /// Rows may go into it though the dump did not make it.
+    into_existing: bool,
     first_error: Option<String>,
     created: bool,
     /// Column sets (lower case) of the primary key and each unique key,
@@ -54,6 +56,8 @@ struct Content {
     sum: nadb_sql::canon::Sum,
     /// One sum per column of `cols`: on a difference, names the columns.
     per_col: Vec<nadb_sql::canon::Sum>,
+    /// It has a TIMESTAMP column.
+    stamps: bool,
     /// Why the sum cannot be compared, if it cannot.
     broken: Option<String>,
 }
@@ -63,6 +67,7 @@ impl Content {
         match nadb_sql::catalog::TableDef::new(ct, 0, name) {
             Ok(t) => {
                 self.shape = Some(t.shape());
+                self.stamps = t.columns.iter().any(|c| c.stamp);
                 // (The columns a dump has: no hidden row id or key column.)
                 self.all = t.shown().iter().map(|c| c.name.clone()).collect();
                 self.kinds = t.shown().iter().map(|c| (c.name.to_ascii_lowercase(), c.kind.clone())).collect();
@@ -130,7 +135,9 @@ impl Content {
 
 /// `verify_only`: write nothing; read the dump and check the database already
 /// holds exactly what it describes (same report, same exit code).
-pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
+///
+/// `into_existing`: rows go into tables too that this dump does not make.
+pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool, into_existing: bool) {
     let f = std::fs::File::open(file).unwrap_or_else(|e| die(&format!("{}: {}", file, e)));
     let total = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut stmts = Statements::new(BufReader::with_capacity(4 << 20, f));
@@ -143,12 +150,9 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     let mut conn = SqlConn::new(members.clone());
-    // As the dump itself says (SET FOREIGN_KEY_CHECKS=0): tables load in
-    // name order, children before their parents.
-    conn.nofk = true;
-    // (And SQL_MODE='NO_AUTO_VALUE_ON_ZERO': an id 0 stays 0, zero dates go
-    // in; without STRICT, so an ENUM's '' too, as MySQL loads it.)
-    conn.opts = format!(" mode:{} lax", nadb_sql::session::mode_bits("NO_AUTO_VALUE_ON_ZERO"));
+    // (As a connection to MySQL begins; then as the dump itself says.)
+    let mut reading = crate::dumpset::Reading::default();
+    conn.opts = reading.opts();
     let mut tally: BTreeMap<String, TableTally> = BTreeMap::new();
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
     let mut other_errors: Vec<String> = Vec::new();
@@ -166,16 +170,127 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     }
     // A verify writes nothing to the cluster, so it keeps no import record.
     let journal = if verify_only { None } else { Journal::start(&members, file, db) };
-    while let Some(stmt) = stmts.next() {
-        let text = stmt.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
+    // What the dump has and nadb has not (triggers, routines, events): kind, names.
+    let mut left_out: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut databases = std::collections::BTreeSet::new();
+    // DROPs that wait for the dump to make the thing again: a dump has one
+    // before each CREATE, and any other takes away what it does not know.
+    let mut drops: BTreeMap<String, (u64, Vec<&str>)> = BTreeMap::new();
+    let mut keys: Vec<Look> = Vec::new();
+    // Tables with a TIMESTAMP whose rows came before any SET time_zone.
+    let mut zoneless = std::collections::BTreeSet::new();
+    // Where and why the file was read no further, and that statement.
+    let mut stopped: Option<(u64, String, String)> = None;
+    let mut open = Open::default();
+    while let Some(piece) = stmts.next() {
+        let piece = piece.unwrap_or_else(|e| die(&format!("reading {}: {}", file, e)));
+        let (bytes, line) = (&piece.text, piece.line);
+        let seen = || excerpt(&String::from_utf8_lossy(bytes));
+        if let Some(why) = piece.stop {
+            stopped = Some((line, why, seen()));
+            break;
+        }
+        if piece.open {
+            stopped = Some((line, "the file ends within this statement: its delimiter does not come".into(), seen()));
+            break;
+        }
+        // (A value of another character set as X'...', no byte lost.)
+        let set = reading.foreign_set().filter(|_| !bytes.is_ascii());
+        let read = match set {
+            Some(cs) => Err(format!("the dump is written in {} (SET NAMES or character_set_client), nadb reads UTF-8, and this has other characters than ASCII. Write it again: mysqldump --default-character-set=utf8mb4", cs)),
+            None => reading.text(bytes),
+        };
+        let (text, bad) = match read {
+            Ok(t) => (t, None),
+            Err(e) => (String::from_utf8_lossy(bytes).into_owned(), Some(e)),
+        };
+        // (Not of the rows: they are most of the dump, and none of these.)
+        let rows = matches!(bare(&text).split(|c: char| !c.is_ascii_alphabetic()).next(), Some(w) if w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("REPLACE"));
+        if !rows {
+            let words = crate::cut::words(&text);
+            if words.is_empty() {
+                continue;
+            }
+            if let Some(why) = crate::cut::piece(&words) {
+                stopped = Some((line, why, seen()));
+                break;
+            }
+            let shape = shape_of(&text);
+            match open.saw(&words, line) {
+                Ok(true) => {
+                    stats.statements += 1;
+                    *skipped.entry("ROLLBACK".into()).or_default() += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    stopped = Some((line, why, seen()));
+                    break;
+                }
+            }
+            if let Some((kind, name)) = left(&shape) {
+                stats.statements += 1;
+                left_out.entry(kind).or_default().push(name);
+                continue;
+            }
+            if shape.verb == "SET" && bad.is_none() {
+                stats.statements += 1;
+                let before = reading.autocommit();
+                if let Err(why) = reading.set(&text) {
+                    stopped = Some((line, why, seen()));
+                    break;
+                }
+                if !before && reading.autocommit() {
+                    open.commit();
+                }
+                // (What is in flight may be sent once more: as it was read.)
+                drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+                conn.opts = reading.opts();
+                conn.nofk = !reading.foreign_keys();
+                let (plain, ansi) = reading.quotes();
+                stmts.read_as(plain, ansi);
+                *skipped.entry("SET".into()).or_default() += 1;
+                continue;
+            }
+        }
+        if let Some(e) = bad {
+            stats.statements += 1;
+            stats.unreadable += 1;
+            let shape = shape_of(&text);
+            let told = shape.verb == "CREATE VIEW" || set.is_none() && matches!(shape.verb.as_str(), "INSERT" | "REPLACE" | "CREATE TABLE");
+            if !told || e.contains("no end") {
+                stats.unreadable -= 1;
+                stopped = Some((line, e, seen()));
+                break;
+            }
+            not_sent(&mut tally, &shape, &e);
+            other_errors.push(format!("line {}: unreadable statement: {} — {}", line, e, excerpt(&text)));
+            continue;
+        }
         // Parse here too: to count rows per table, and to skip what nadb ignores without a round trip.
-        let parsed = match nadb_sql::Parser::new(&text).and_then(|mut p| p.next_stmt()) {
-            Ok(Some(p)) => p.stmt,
-            Ok(None) => continue,
+        let read = nadb_sql::Parser::new(&text).and_then(|mut p| {
+            let first = p.next_stmt()?;
+            Ok((first, !matches!(p.next_stmt(), Ok(None))))
+        });
+        let parsed = match read {
+            Ok((Some(_), true)) => {
+                stopped = Some((line, "more than one statement before the delimiter".into(), seen()));
+                break;
+            }
+            Ok((Some(p), false)) => p.stmt,
+            Ok((None, _)) => continue,
             Err(e) => {
+                let why = crate::refusal::unread(&text, &e.to_string()).unwrap_or_else(|| e.to_string());
+                // Not known to be a whole statement: what follows is not either.
+                let words = crate::cut::words(&text);
+                if piece.last || crate::cut::unknown(&words) || crate::cut::piece(&words).is_some() {
+                    stopped = Some((line, why, seen()));
+                    break;
+                }
                 stats.statements += 1;
                 stats.unreadable += 1;
-                other_errors.push(format!("unreadable statement: {} — {}", e, text.chars().take(80).collect::<String>()));
+                not_sent(&mut tally, &shape_of(&text), &why);
+                other_errors.push(format!("line {}: unreadable statement: {} — {}", line, why, excerpt(&text)));
                 continue;
             }
         };
@@ -185,7 +300,10 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
         // applied here would make the proof wrong. USE and transaction
         // markers carry no data (the target database is on the command line).
         let parsed = match parsed {
-            Stmt::Use(_) => Stmt::Other("USE".into()),
+            Stmt::Use(name) => {
+                databases.insert(name);
+                Stmt::Other("USE".into())
+            }
             Stmt::Begin => Stmt::Other("BEGIN".into()),
             Stmt::Commit => Stmt::Other("COMMIT".into()),
             Stmt::Rollback => Stmt::Other("ROLLBACK".into()),
@@ -201,8 +319,17 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
             Stmt::DropDatabase { .. } => Stmt::Other("DROP".into()),
             Stmt::Truncate(_) => Stmt::Other("TRUNCATE".into()),
             Stmt::RenameTable(_) => Stmt::Other("RENAME".into()),
+            // (A dump has rows and plain definitions; these read tables, or
+            // make one of this connection.)
+            Stmt::Insert(i) if i.select.is_some() => Stmt::Other("INSERT ... SELECT".into()),
+            Stmt::CreateTable(c) if c.select.is_some() || c.like.is_some() || c.temporary => Stmt::Other("CREATE TABLE ... SELECT, LIKE or TEMPORARY".into()),
+            Stmt::DropTable { temporary: true, .. } => Stmt::Other("DROP TEMPORARY TABLE".into()),
             other => other,
         };
+        if let Some(why) = reading.refused().filter(|_| !matches!(parsed, Stmt::Other(_))) {
+            stopped = Some((line, why, seen()));
+            break;
+        }
         // Restore loads into --db: a statement naming a database itself
         // would put rows somewhere the checks do not look.
         let named = match &parsed {
@@ -222,11 +349,14 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 // Only statements known to carry no data may be passed over;
                 // anything else (UPDATE, DELETE, a real ALTER, ...) would change
                 // what MySQL holds, so skipping it breaks parity.
-                if harmless(w, &text) {
+                let shape = shape_of(&text);
+                // (There is none of them to drop.)
+                let gone = matches!(shape.verb.as_str(), "DROP TRIGGER" | "DROP PROCEDURE" | "DROP FUNCTION" | "DROP EVENT");
+                if gone || harmless(w, bare(&text)) {
                     *skipped.entry(w.clone()).or_default() += 1;
                 } else {
-                    stats.unsupported.push(format!("{} is not supported by restore: {}", w, text.trim().chars().take(80).collect::<String>()));
-                    other_errors.push(format!("statement not supported by restore, not applied: {}", text.trim().chars().take(80).collect::<String>()));
+                    stats.unsupported.push(format!("{} is not supported by restore: {}", w, excerpt(&text)));
+                    other_errors.push(format!("line {}: statement not supported by restore, not applied: {}", line, excerpt(&text)));
                 }
                 continue;
             }
@@ -238,8 +368,8 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                 (None, 0)
             }
             Stmt::DropView { names, .. } => {
-                names.iter().for_each(|n| drop(stats.views.remove(n)));
-                (None, 0)
+                names.iter().for_each(|n| drops.entry(n.clone()).or_insert((line, Vec::new())).1.push("VIEW"));
+                continue;
             }
             Stmt::CreateTable(ct) => (Some(ct.name.clone()), 0),
             Stmt::Insert(i) => (Some(i.table.clone()), i.rows.len() as u64),
@@ -251,24 +381,66 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
                     other_errors.push(format!("the dump drops table {} after creating it: not supported, not applied", n));
                     continue;
                 }
-                (None, 0)
+                names.iter().for_each(|n| drops.entry(n.clone()).or_insert((line, Vec::new())).1.push("TABLE"));
+                continue;
             }
         };
         if let Some(t) = &table {
             let e = tally.entry(t.clone()).or_default();
             e.rows_in_dump += rows;
+            e.into_existing = into_existing;
             match &parsed {
                 Stmt::CreateTable(ct) => e.content.create(ct, &format!("{}.{}", db, t)),
-                Stmt::Insert(i) => e.content.insert(i, &mut buf),
+                Stmt::Insert(i) => {
+                    if !reading.zone_said && e.content.stamps {
+                        zoneless.insert(t.clone());
+                    }
+                    e.content.insert(i, &mut buf)
+                }
                 _ => {}
             }
         }
         if let (Stmt::Insert(_), Some(t)) = (&parsed, &table) {
-            if let Some(why) = tally.get(t).and_then(|e| e.blocked.clone()) {
+            let foreign = !verify_only && !into_existing;
+            if let Some(why) = tally.get(t).and_then(|e| e.blocked.clone().or((foreign && !e.created).then(|| "this dump does not make the table: its rows were not sent (--into-existing sends them)".into()))) {
                 let e = tally.get_mut(t).unwrap();
                 e.errors += 1;
                 e.first_error.get_or_insert(why);
                 continue;
+            }
+        }
+        // (The old table stays if the new one cannot be made in its place.)
+        if let (Stmt::CreateTable(c), true) = (&parsed, !verify_only) {
+            let why = drops.contains_key(&c.name).then(|| nadb_sql::exec::check_create(c, &format!("{}.{}", db, c.name)).err()).flatten();
+            if let (Some(why), Some(e)) = (why, tally.get_mut(&c.name)) {
+                drops.remove(&c.name);
+                e.errors += 1;
+                e.first_error = Some(format!("CREATE refused ({}); a table of this name that was there is left as it was", why));
+                e.blocked = Some(why.clone());
+                e.content.broken = Some(why);
+                continue;
+            }
+        }
+        if let (Stmt::Insert(_), Some(t)) = (&parsed, &table) {
+            if open.begun || !reading.autocommit() {
+                open.rows(line, stmts.line(), t);
+            }
+        }
+        let made = match &parsed {
+            Stmt::CreateTable(c) => {
+                keys.extend(looks(c));
+                Some(&c.name)
+            }
+            Stmt::CreateView(v) => Some(&v.name),
+            _ => None,
+        };
+        if let Some((name, (_, kinds))) = made.and_then(|n| drops.remove_entry(n)).filter(|_| !verify_only) {
+            drain(&mut conn, db, &mut tally, &mut other_errors, sent, &mut window);
+            for kind in kinds {
+                let r = conn.run(db, &format!("DROP {} IF EXISTS {}", kind, quoted(&name)));
+                if field(&r, "ok") != Some("true") {
+                    other_errors.push(format!("DROP {} {}: {}", kind, name, detail(&r)));
+                }
             }
         }
         sent += 1;
@@ -329,6 +501,62 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     stats.sent = sent;
     stats.load_s = secs;
     let views_wrong: Vec<String> = stats.views.values().filter_map(|v| view_differs(&mut conn, db, v)).collect();
+    if !verify_only {
+        // (One whose CREATE could not be read is told of already.)
+        for (name, (line, kinds)) in drops.iter().filter(|(n, _)| tally.get(*n).is_none_or(|t| t.blocked.is_none())) {
+            let said = format!("line {}: DROP {} {} not run: the dump does not make it again", line, kinds[0], name);
+            stats.unsupported.push(said.clone());
+            other_errors.push(said);
+        }
+    }
+    // Rows that a check of the keys would have refused: MySQL loads them too
+    // while the file has the checks off, and says nothing.
+    for l in keys.iter().filter(|l| tally.get(&l.table).is_some_and(|t| t.created)) {
+        let ans = conn.run(db, &l.count);
+        let n = first_cell(&ans);
+        let said = match n.as_deref() {
+            Some("0") => continue,
+            Some(n) => format!("{} of its rows in {} ({})", n, l.table, l.what),
+            None => format!("{} ({}) could not be looked at: {}", l.table, l.what, detail(&ans)),
+        };
+        if l.foreign && !reading.fk_were_off {
+            stats.unsupported.push(said.clone());
+            other_errors.push(said);
+        } else {
+            stats.remarks.push(said);
+        }
+    }
+    if !zoneless.is_empty() {
+        stats.remarks.push(format!("the file does not say its time zone (mysqldump --skip-tz-utc): the TIMESTAMP values of {} were taken as UTC. If its server had another zone they are off by as much", zoneless.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    if databases.len() > 1 {
+        let said = format!("the dump holds {} databases ({}), and all of it went to {}: dump them one by one", databases.len(), databases.into_iter().collect::<Vec<_>>().join(", "), db);
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
+    // First, and each by its name: they are what an application misses.
+    for (kind, names) in left_out.iter().rev() {
+        let said = format!("{} {}{} of the dump not loaded, nadb has none: {}", names.len(), kind, if names.len() == 1 { "" } else { "s" }, names.join(", "));
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
+    let ended = if stopped.is_some() { "the restore stopped before the file committed these rows" } else { "the file does not commit these rows" };
+    open.lose(ended);
+    for l in open.lost {
+        let said = if verify_only { l } else { format!("{}. They are in nadb now, and not taken out", l) };
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+    }
+    if stopped.is_none() && stmts.cut_off() {
+        stats.remarks.push("the file has no line \"-- Dump completed\", with which mysqldump ends: it may be cut off, look whether all tables are here".into());
+    }
+    if let Some((line, why, text)) = stopped {
+        let end = stmts.to_the_end().unwrap_or(line).max(line);
+        let said = format!("STOPPED at line {}: {}. Lines {} to {} of the file were not read, nothing in them was run. There: {}", line, why, line, end, text);
+        stats.unsupported.push(said.clone());
+        other_errors.insert(0, said);
+        stats.stopped = Some(format!("lines {} to {} not read", line, end));
+    }
     stats.settle_failed = (other_errors.len() as u64).saturating_sub(stats.unreadable + stats.unsupported.len() as u64);
     other_errors.extend(views_wrong);
     let (at_parity, json) = report(&members, db, &tally, &skipped, &other_errors, verify_only, &stats);
@@ -340,6 +568,146 @@ pub fn run(members: Vec<Member>, file: &str, db: &str, verify_only: bool) {
     }
 }
 
+/// The transaction the file is in, as MySQL would have it: what is not
+/// committed when the connection ends is not kept. (Here each statement is
+/// kept as it comes; this only tells.)
+#[derive(Default)]
+struct Open {
+    /// BEGIN; with autocommit=0 a statement begins one by itself.
+    begun: bool,
+    locked: bool,
+    /// Rows since the last commit: from and to which line, their tables.
+    rows: Option<(u64, u64, std::collections::BTreeSet<String>)>,
+    lost: Vec<String>,
+}
+
+impl Open {
+    fn commit(&mut self) {
+        (self.begun, self.rows) = (false, None);
+    }
+
+    fn rows(&mut self, from: u64, to: u64, table: &str) {
+        let r = self.rows.get_or_insert((from, to, Default::default()));
+        r.1 = to;
+        if !r.2.contains(table) {
+            r.2.insert(table.into());
+        }
+    }
+
+    fn lose(&mut self, why: &str) {
+        if let Some((from, to, tables)) = self.rows.take() {
+            self.lost.push(format!("lines {} to {}: {} (tables: {}); MySQL would not keep them", from, to, why, tables.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        self.begun = false;
+    }
+
+    /// A statement other than rows and SET. Was it a ROLLBACK?
+    fn saw(&mut self, w: &[crate::cut::Piece], line: u64) -> Result<bool, String> {
+        use crate::cut::word;
+        let has = |x: &str| (0..w.len()).any(|i| word(w, i) == x);
+        let chain = has("CHAIN") && !has("NO");
+        match word(w, 0) {
+            "ROLLBACK" if has("TO") => {
+                if self.rows.is_some() {
+                    return Err("ROLLBACK TO takes back a part of the rows before it, and nadb restore cannot follow that".into());
+                }
+                return Ok(true);
+            }
+            "ROLLBACK" => {
+                self.lose(&format!("the file takes these rows back in line {}", line));
+                self.begun = chain;
+                return Ok(true);
+            }
+            "BEGIN" => {
+                self.commit();
+                (self.begun, self.locked) = (true, false);
+            }
+            "START" if word(w, 1) == "TRANSACTION" => {
+                self.commit();
+                (self.begun, self.locked) = (true, false);
+            }
+            "COMMIT" => {
+                self.commit();
+                self.begun = chain;
+            }
+            "LOCK" if matches!(word(w, 1), "TABLES" | "TABLE") => {
+                self.commit();
+                self.locked = true;
+            }
+            "UNLOCK" => {
+                if std::mem::take(&mut self.locked) {
+                    self.commit();
+                }
+            }
+            // (They commit by themselves, before they do anything: also one
+            // that fails. TEMPORARY tables do not.)
+            "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE" | "ANALYZE" | "FLUSH" | "GRANT" | "REVOKE" if word(w, 1) != "TEMPORARY" => self.commit(),
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+/// A CREATE TABLE or INSERT that could not be read: told of at its table
+/// too, so that no table is missing from the list or passes without them.
+fn not_sent(tally: &mut BTreeMap<String, TableTally>, s: &crate::check::Shape, why: &str) {
+    if s.name.is_empty() || !matches!(s.verb.as_str(), "CREATE TABLE" | "INSERT" | "REPLACE") {
+        return;
+    }
+    let t = tally.entry(s.name.clone()).or_default();
+    t.errors += 1;
+    t.first_error.get_or_insert(why.into());
+    if s.verb == "CREATE TABLE" {
+        t.blocked = Some(why.into());
+        t.content.broken = Some("its CREATE TABLE is not one nadb takes".into());
+    }
+}
+
+fn shape_of(text: &str) -> crate::check::Shape {
+    use nadb_sql::lexer::Tok;
+    // (As far as it can be read: a label in its body is nothing to the lexer.)
+    let toks = crate::check::words(text.as_bytes());
+    let mut s = crate::check::shape(&toks);
+    // (Its name as it is written: shape() has it in lower case.)
+    let written = toks.iter().find_map(|t| match &t.tok {
+        Tok::Word(w) | Tok::Quoted(w) if w.to_lowercase() == s.name => Some(w.clone()),
+        _ => None,
+    });
+    s.name = written.unwrap_or(s.name);
+    s
+}
+
+/// Is it one of the things nadb does not have at all? Which, and its name.
+fn left(s: &crate::check::Shape) -> Option<(&'static str, String)> {
+    let kind = match s.verb.as_str() {
+        "CREATE TRIGGER" => "trigger",
+        "CREATE PROCEDURE" => "procedure",
+        "CREATE FUNCTION" => "function",
+        "CREATE EVENT" => "event",
+        _ => return None,
+    };
+    Some((kind, if s.on.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, s.on) }))
+}
+
+/// A statement without the comments before it.
+fn bare(text: &str) -> &str {
+    let mut t = text.trim();
+    loop {
+        t = match t {
+            _ if t.starts_with("--") || t.starts_with('#') => t.split_once('\n').map_or("", |x| x.1),
+            _ if t.starts_with("/*") && !t.starts_with("/*!") => t.split_once("*/").map_or("", |x| x.1),
+            _ => break,
+        }
+        .trim_start();
+    }
+    t
+}
+
+/// The start of a statement, to tell which it is.
+fn excerpt(text: &str) -> String {
+    bare(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
 fn detail(r: &str) -> String {
     field(r, "detail").or(field(r, "error")).unwrap_or(r).to_string()
 }
@@ -347,6 +715,9 @@ fn detail(r: &str) -> String {
 fn num(json: &str, key: &str) -> u64 {
     field(json, key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
+
+/// How many errors of no table the report prints.
+const TOLD: usize = 100;
 
 /// INSERTs in flight at once during a restore.
 const WINDOW: usize = 8;
@@ -464,6 +835,9 @@ fn settle(conn: &mut SqlConn, db: &str, tally: &mut BTreeMap<String, TableTally>
             // the keys that make a retry safe are the existing table's, not the
             // dump's. Trust the dump's only if the definitions are the same.
             if ok && field(&r, "note").is_some_and(|n| n.contains("already exists")) {
+                if !e.into_existing {
+                    e.blocked = Some("the table was there before and the dump does not drop it: its rows were not sent (--into-existing sends them)".into());
+                }
                 let same = e.content.shape.is_some() && existing_shape(conn, &format!("{}.{}", db, t)) == e.content.shape;
                 if !same {
                     e.keys.clear();
@@ -533,6 +907,51 @@ fn view_differs(conn: &mut SqlConn, db: &str, want: &nadb_sql::ast::CreateView) 
         _ => false,
     });
     (!same).then(|| format!("view {} is not the one the dump defines", want.name))
+}
+
+/// A key or CHECK to look at when all is loaded.
+struct Look {
+    table: String,
+    what: String,
+    count: String,
+    foreign: bool,
+}
+
+fn quoted(name: &str) -> String {
+    name.split('.').map(|n| format!("`{}`", n.replace('`', "``"))).collect::<Vec<_>>().join(".")
+}
+
+/// Its foreign keys, and the CHECKs that are not enforced (another is, on
+/// every row).
+fn looks(ct: &nadb_sql::ast::CreateTable) -> Vec<Look> {
+    let t = quoted(&ct.name);
+    let and = |v: Vec<String>| v.join(" AND ");
+    let keys = ct.foreign_keys.iter().map(|k| {
+        let own = and(k.columns.iter().map(|c| format!("c.{} IS NOT NULL", quoted(c))).collect());
+        let same = and(k.columns.iter().zip(&k.ref_columns).map(|(c, p)| format!("p.{} = c.{}", quoted(p), quoted(c))).collect());
+        Look {
+            table: ct.name.clone(),
+            what: format!("foreign key {}({}): no such row in {}", k.name.as_ref().map(|n| format!("{} ", n)).unwrap_or_default(), k.columns.join(", "), k.ref_table),
+            count: format!("SELECT COUNT(*) FROM {} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {})", t, own, quoted(&k.ref_table), same),
+            foreign: true,
+        }
+    });
+    let checks = ct.checks.iter().filter(|c| !c.enforced).map(|c| Look { table: ct.name.clone(), what: format!("CHECK {}, not enforced: {}", c.name.clone().unwrap_or_default(), c.src), count: format!("SELECT COUNT(*) FROM {} WHERE NOT ({})", t, c.src), foreign: false });
+    keys.chain(checks).collect()
+}
+
+fn first_cell(ans: &str) -> Option<String> {
+    use crate::mysql::J;
+    match crate::mysql::parse_json(ans)?.get("rows")? {
+        J::Arr(rows) => match rows.first()? {
+            J::Arr(r) => match r.first()? {
+                J::Num(n) => Some(n.to_string()),
+                v => v.str().map(String::from),
+            },
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn existing_shape(conn: &mut SqlConn, full: &str) -> Option<String> {
@@ -836,6 +1255,10 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             String::new()
         }
     );
+    println!("(Identical: nadb holds the rows of this file as nadb read it. The MySQL server it came from was not asked.)");
+    for r in &stats.remarks {
+        println!("remark: {}", r);
+    }
     println!("Feature parity (MySQL → nadb):");
     println!("  {:>5} secondary indexes  → ordered index ranges in the engine", totals[0]);
     println!("  {:>5} unique keys        → enforced on every write (case-insensitive where MySQL was)", totals[1]);
@@ -853,12 +1276,17 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         let s: Vec<String> = skipped.iter().map(|(k, v)| format!("{} ×{}", k, v)).collect();
         println!("Dump statements not needed by nadb (session settings, locks): {}", s.join(", "));
     }
-    for e in other.iter().take(10) {
+    for e in other.iter().take(TOLD) {
         println!("other error: {}", e);
+    }
+    if other.len() > TOLD {
+        println!("... and {} more like these", other.len() - TOLD);
     }
     // Automated migrations rely on the exit code: anything short of full
     // parity is a failure (the caller exits 1).
-    let verdict = if ok_tables + bad_tables == 0 {
+    let verdict = if let Some(s) = &stats.stopped {
+        Some(format!("{}; {} tables differ, {} errors", s, bad_tables, other.len()))
+    } else if ok_tables + bad_tables == 0 {
         // An empty or truncated dump must never pass as a restore.
         Some("the dump defines no tables".to_string())
     } else if bad_tables > 0 || !other.is_empty() {
@@ -883,7 +1311,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
             "\"statements\":{{\"total\":{},\"sent\":{},\"applied\":{},\"skipped\":{},\"skipped_by_kind\":{{{}}},\"unsupported\":{},\"unsupported_reasons\":[{}],\"unreadable\":{},\"failed\":{},\"unsure\":{}}},",
             "\"rows\":{{\"in_dump\":{},\"confirmed\":{},\"in_nadb\":{}}},",
             "\"features\":{{\"secondary_indexes\":{},\"unique_keys\":{},\"foreign_keys\":{},\"generated_columns\":{},\"auto_increment\":{},\"auto_timestamps\":{},\"folded_text\":{},\"choice\":{},\"json\":{}}},",
-            "\"load_s\":{:.1},\"duration_s\":{:.1},\"rows_per_s\":{:.0},\"other_errors\":[{}],\"per_table\":[{}]}}"
+            "\"load_s\":{:.1},\"duration_s\":{:.1},\"rows_per_s\":{:.0},\"other_errors\":[{}],\"remarks\":[{}],\"per_table\":[{}]}}"
         ),
         if verify_only { "verify" } else { "restore" },
         esc(db),
@@ -920,6 +1348,7 @@ fn report(members: &[Member], db: &str, tally: &BTreeMap<String, TableTally>, sk
         total_s,
         if stats.load_s > 0.0 { rows_confirmed as f64 / stats.load_s } else { 0.0 },
         jstr(&other.iter().take(10).map(|e| e.chars().take(300).collect()).collect::<Vec<_>>()),
+        jstr(&stats.remarks.iter().take(100).cloned().collect::<Vec<_>>()),
         per_table.join(",")
     );
     (verdict.is_none(), json)
@@ -941,6 +1370,10 @@ struct RunStats {
     /// Statements with no table that the cluster refused.
     settle_failed: u64,
     load_s: f64,
+    /// The lines that were not read, if the restore stopped.
+    stopped: Option<String>,
+    /// Told, and no failure.
+    remarks: Vec<String>,
 }
 
 /// The import record in replicated tables, for the console:
@@ -1161,6 +1594,24 @@ fn utc_text(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::{bare, excerpt, harmless, left, shape_of};
+
+    #[test]
+    fn what_nadb_has_not_is_told_by_its_name() {
+        let of = |s: &str| left(&shape_of(s)).map(|(k, n)| format!("{} {}", k, n));
+        assert_eq!(of("/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET NEW.v = 1; END */").unwrap(), "trigger trg (BEFORE INSERT on t)");
+        assert_eq!(of("-- x\nCREATE DEFINER=`root`@`%` PROCEDURE `pc`(IN a INT)\nBEGIN SELECT a; END").unwrap(), "procedure pc");
+        assert_eq!(of("/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`%`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY DO DELETE FROM t */").unwrap(), "event ev");
+        assert_eq!(of("CREATE TABLE t (a INT)"), None);
+        assert_eq!(excerpt("--\n-- Of routines\n--\n/* x */ SELECT\n 1"), "SELECT 1");
+        let database = "--\n-- Current Database: `a`\n--\n\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ `a` /*!40100 DEFAULT CHARACTER SET utf8mb4 */";
+        assert!(harmless("CREATE", bare(database)) && !harmless("CREATE", bare("-- a\nCREATE USER x")));
+        assert_eq!(of("CREATE PROCEDURE Lab() BEGIN l: LOOP LEAVE l; END LOOP l; END").unwrap(), "procedure Lab");
+    }
 }
 
 #[cfg(test)]

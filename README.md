@@ -54,15 +54,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **Do not load a dump with stored procedures, functions, triggers or events by `nadb restore`.** It cuts their
-  bodies at each `;` and runs pieces of them as statements: an `INSERT` in a procedure nobody called put its row
-  into a table, a `DROP TABLE` took a table away. Dump without `--routines` and `--events`, and with
-  `--skip-triggers` (mysqldump writes triggers unless told not to). If you have loaded such a dump, load it again
-  into an empty cluster. Found 29 December 2026, the fix is written and being checked. Some MySQL 8 dumps also lose
-  whole tables with a text in a `CHECK`, a generated column or a default: the report says NOT CREATED.
-- **`nadb restore` passes over `SET sql_mode` in a file.** With `NO_BACKSLASH_ESCAPES` a text with a backslash is
-  stored changed, and the report still says "identical": that word means "as nadb read the file". What `mysqldump`
-  writes by itself is not hit; files made or changed by hand can be. Found 29 December 2026, being fixed.
+- **Versions before this one can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
+  and some triggers, pieces of the body ran as statements: an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain
+  `mysqldump` was enough if a trigger had a `/* comment */` in its body. Whole tables with a text in a `CHECK`, a generated
+  column or an expression default were left out (NOT CREATED in the report). `SET sql_mode` in a file was passed over: with
+  `NO_BACKSLASH_ESCAPES` a text with a backslash was stored changed, and called identical; what `mysqldump` writes by itself
+  is not hit by that. Fixed, but not in what is loaded already: if you loaded such a dump, load it again into an empty cluster.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
@@ -95,7 +92,9 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
-- **30 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
+  not asked. Compare some rows of your own before you rely on it.
+- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored

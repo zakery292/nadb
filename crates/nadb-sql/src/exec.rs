@@ -479,6 +479,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
                 return Err(format!("table {} already exists", name));
             }
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
+            names_once(ct)?;
             crate::catalog::check_column_exprs(ct)?;
             let mut def = TableDef::new(ct, id, &name)?; // validate before writing
             // The index MySQL adds for a foreign key none serves: written
@@ -553,6 +554,31 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Other(w) => return Err(format!("{} is not a write statement nadb executes", w)),
     };
     Ok((batch, out))
+}
+
+/// No column and no key has the name of another. (Asked of a statement, not
+/// of a table that is there: one made before this must still open.)
+fn names_once(ct: &ast::CreateTable) -> Result<(), String> {
+    let twice = |names: Vec<&String>| names.iter().enumerate().find(|(i, n)| names[..*i].iter().any(|m| m.to_lowercase() == n.to_lowercase())).map(|(_, n)| n.to_string());
+    if let Some(n) = twice(ct.columns.iter().map(|c| &c.name).collect()) {
+        return Err(format!("Duplicate column name '{}'", n));
+    }
+    match twice(ct.indexes.iter().filter_map(|i| i.name.as_ref()).collect()) {
+        Some(n) => Err(format!("Duplicate key name '{}'", n)),
+        None => Ok(()),
+    }
+}
+
+/// Would this CREATE TABLE be refused, whatever tables there are? (nadb
+/// restore asks before it drops the old one.)
+pub fn check_create(ct: &ast::CreateTable, name: &str) -> Result<(), String> {
+    crate::alter::charsets(ct)?;
+    names_once(ct)?;
+    crate::catalog::check_column_exprs(ct)?;
+    let def = TableDef::new(ct, 0, name)?;
+    crate::alter::with_fk_indexes(ct, &def)?;
+    crate::checks::validate(&def, &Catalog::default())?;
+    def.columns.iter().try_for_each(check_default)
 }
 
 /// Insert `rows` (all or a slice of `ins.rows`) on top of `batch`, which may
@@ -655,6 +681,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     // (Of the whole statement, of which these rows may be a part.)
     let known = if ins.select.is_some() { 0 } else { ins.rows.len() as u64 };
     let mut out = Outcome::default();
+    let referred = ins.replace && !crate::fk::referrers(cat, &t).is_empty();
     let in_place = ins.replace && replaces_in_place(cat, &t);
     // (Of the row given, and of the one it meets by a key.)
     let gate = Gate::new(&t, Use::Inserted, cat, s)?;
@@ -878,6 +905,23 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             {
                 let l = Layered { base: rd, batch };
                 gone.extend(entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).map(|other| row_key(&t, &other)));
+            }
+            // (MySQL deletes for one key after the other and tries the row
+            // again each time, which uses up one of the ids set aside; for
+            // the last unique key it writes over the row, unless a foreign
+            // key points here.)
+            if ai_col.is_some() {
+                let l = Layered { base: rd, batch };
+                let keys: Vec<&(Vec<u8>, Vec<u8>, bool, &IdxDef)> = entries.iter().filter(|e| e.3.unique).collect();
+                let last = if referred { usize::MAX } else { keys.len() };
+                let met = std::iter::once(l.get(&rk).map(|_| rk.clone())).chain(keys.iter().map(|e| l.get(&e.0).filter(|_| e.2).map(|pk| row_key(&t, &pk))));
+                let mut deleted: Vec<Vec<u8>> = Vec::new();
+                for (n, row) in met.enumerate() {
+                    if let Some(row) = row.filter(|r| n != last && !deleted.contains(r)) {
+                        deleted.push(row);
+                        ids.tried();
+                    }
+                }
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
             for g in gone {
@@ -2666,6 +2710,9 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         ] {
             let e = run(&db, sql).unwrap_err();
             assert_eq!(e, format!("Invalid default value for '{}'", col), "{}", sql);
+        }
+        for (sql, want) in [("CREATE TABLE t2 (a INT, b INT, A INT)", "Duplicate column name 'A'"), ("CREATE TABLE t2 (a INT, KEY k (a), UNIQUE KEY K (a))", "Duplicate key name 'K'")] {
+            assert_eq!(run(&db, sql).unwrap_err(), want);
         }
         run(&db, "CREATE TABLE ok (id INT PRIMARY KEY, a INT DEFAULT '5', b DECIMAL(5,2) DEFAULT '0.00', c VARCHAR(3) DEFAULT 'abc', e ENUM('a','b') DEFAULT 'b', f BOOLEAN DEFAULT FALSE, g DATETIME DEFAULT CURRENT_TIMESTAMP, h INT NULL DEFAULT NULL)").unwrap();
     }

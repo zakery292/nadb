@@ -1342,6 +1342,7 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Func(n, args) if args.len() == 3 && matches!(n.as_str(), "date_add" | "date_sub") => {
             format!("{}({}, INTERVAL {} {})", n.to_uppercase(), expr_text(&args[0]), expr_text(&args[1]), expr_text(&args[2]).to_uppercase())
         }
+        Expr::Func(n, args) if n == crate::eval::INTRODUCED => args.first().map_or(String::new(), expr_text),
         // (Its second argument is the parser's.)
         Expr::Func(n, args) => format!("{}({})", n.to_uppercase(), args.iter().take(if n == "rand" { 1 } else { usize::MAX }).map(expr_text).collect::<Vec<_>>().join(",")),
         Expr::Json { e, path, unquote } => format!("{}{}'{}'", expr_text(e), if *unquote { "->>" } else { "->" }, path),

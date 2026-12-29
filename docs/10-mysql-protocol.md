@@ -709,7 +709,8 @@ it is the default: nadb would forget it.
 - `TIMEDIFF` of a DATETIME and the number 0 is NULL (MySQL: 838:59:59), and
   `ADDTIME(t, (SELECT d))` reads the date as a text (MySQL: its day of the month
   in days, as for a column).
-- `nadb restore` loads as a dump asks: ids of 0 and zero dates stay.
+- `nadb restore` loads as a dump asks by its own SETs: with those of mysqldump ids of 0 and
+  zero dates stay ([doc 08](08-sql-and-restore.md)).
 
 A statement that is not UTF-8 (`rawtext.rs`): a quoted value is taken as its
 bytes (`X'...'`), as mysqldump writes binary columns without `--hex-blob`;
