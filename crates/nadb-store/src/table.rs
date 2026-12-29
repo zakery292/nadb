@@ -95,6 +95,8 @@ struct IdxEntry {
 }
 
 pub struct Table {
+    /// Only this open handle keeps the marker alive. Views share the handle.
+    pub(crate) unlinked: Arc<std::sync::atomic::AtomicBool>,
     pub id: u64,
     /// Process-unique: the block cache key (ids repeat across stores).
     uid: u64,
@@ -386,7 +388,7 @@ pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
     if last_key < first_key {
         return Err(corrupt("table key range is inverted"));
     }
-    Ok(Table { id, uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
+    Ok(Table { id, unlinked: Default::default(), uid: crate::cache::next_table_uid(), file, index, bloom, count, min_ver, max_ver, size, first_key, last_key })
 }
 
 /// Check a block as read from disk and unpack it into `out`.

@@ -89,7 +89,7 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("memory.allocator_used", "nadb_allocator_used_bytes", "gauge", "Live allocations including mapped blocks, across all arenas."),
         ("memory.allocator_free", "nadb_allocator_free_bytes", "gauge", "Free bytes held in allocator arenas, including any pages returned to the kernel."),
         ("memory.statements", "nadb_statement_bytes", "gauge", "Bytes charged for results of open statements."),
-        ("memory.answers", "nadb_answer_bytes", "gauge", "Large answers still held for clients."),
+        ("memory.answers", "nadb_answer_bytes", "gauge", "Large replies and in-flight stream buffers held for clients."),
         ("memory.transactions", "nadb_transaction_bytes", "gauge", "Bytes charged to open transactions."),
         ("memory.log", "nadb_log_pending_bytes", "gauge", "Log payload bytes beyond the durable table checkpoint."),
         ("reads.gets", "nadb_store_gets_total", "counter", "Rows looked up by key."),

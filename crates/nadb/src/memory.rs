@@ -9,7 +9,8 @@ use std::time::Duration;
 const MIB: u64 = 1 << 20;
 
 /// Allow 256 MiB for the rest of the server (about 215 MiB at rest in
-/// the replacement test), both answer pools and an eighth of the cache
+/// the replacement test), the result and answer pools (the latter also
+/// covers stream reservations) and an eighth of the cache
 /// for its tables, spare buffers and allocator overhead. Small nodes can
 /// run without a cache.
 fn ceiling(limit: u64, pool: u64) -> u64 {
@@ -90,12 +91,11 @@ fn allocator() -> Option<(usize, usize)> {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn allocator() -> Option<(usize, usize)> { None }
 
-pub fn json(transactions: usize, log: usize) -> String {
+pub fn json(transactions: usize, log: usize, answers: usize) -> String {
     let alloc = (*ALLOCATOR.lock().unwrap()).map_or_else(String::new, |(used, free)| {
         format!(r#""allocator_used":{used},"allocator_free":{free},"#)
     });
     let statements = nadb_sql::query::result_bytes();
-    let answers = crate::answer::bytes();
     format!(r#"{{{alloc}"statements":{statements},"answers":{answers},"transactions":{transactions},"log":{log}}}"#)
 }
 

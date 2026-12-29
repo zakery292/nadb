@@ -16,8 +16,68 @@ test('the same answer is the same', () => {
   assert.equal(compare(rows([[1, 'a'], [2, null]]), rows([[1, 'a'], [2, null]])), null);
   assert.equal(compare({ done: 'ok 1 changed 0' }, { done: 'ok 1 changed 0' }), null);
   assert.equal(compare({ error: 1062, message: 'x' }, { error: 1062, message: 'y' }), null);
-  assert.equal(compare(rows([[0.1 + 0.2]]), rows([[0.3]])), null);
+  assert.equal(compare(rows([[0.1 + 0.2]], ['double']), rows([[0.3]], ['double'])), null);
   assert.equal(compare(rows([[Buffer.from('a')]]), rows([[Buffer.from('a')]])), null);
+});
+
+for (const [label, type, left, right] of [
+  ['INT +1 at one billion', 'int', 1000000000, 1000000001],
+  ['COUNT(*) +1 at one billion', 'int unsigned', 1000000000, 1000000001],
+  ['BIGINT +1 at 2^60', 'int', '1152921504606846976', '1152921504606846977'],
+  ['DECIMAL last digit', 'decimal(8)', '1000000000.12345678', '1000000000.12345679'],
+  ['numeric DECIMAL last digit', 'decimal(2)', 1000000000.01, 1000000000.02],
+  ['numeric text', 'text', '1000000000', '1000000001'],
+]) {
+  test('exact comparison catches ' + label, () => {
+    const answer = v => ({ rows: [[v]], types: [type], names: [label] });
+    assert.equal(kind(answer(left), answer(right), { tol: { abs: 10 } }), 'wrong');
+  });
+}
+
+test('tolerance belongs to the individual floating column on both sides', () => {
+  const x = rows([[1e9, 1e9]], ['double', 'int']);
+  const y = rows([[1e9 + 1, 1e9 + 1]], ['double', 'int']);
+  assert.deepEqual(compare(x, y).cells.map(c => c.column), ['c1']);
+  assert.equal(kind(rows([[1e9]], ['double']), rows([[1e9 + 1]])), 'wrong');
+  assert.equal(kind(rows([[1e9]]), rows([[1e9 + 1]], ['double'])), 'wrong');
+});
+
+test('stored doubles within tolerance are counted without failing', async () => {
+  const t = new Tally({ name: 'sample' }, {});
+  const a = rows([[1e9], [0], [1]], ['double']), b = rows([[1e9 + 1], [-0], [1]], ['double']);
+  assert.equal(await t.read('UPDATE t SET c=1', 'SELECT * FROM t', a, b, '7.2'), true);
+  assert.equal(t.fresh.length, 0);
+  assert.equal(t.closeFloats.length, 1);
+  assert.deepEqual(t.closeFloats[0].cells.map(c => c.row), [0, 1]);
+  assert.notEqual(t.closeFloats[0].cells[1].nadb, t.closeFloats[0].cells[1].mysql);
+  assert.equal(await t.judge('SELECT 1+2', a, b, '7.3'), true);
+  assert.equal(t.closeFloats.length, 1);
+});
+
+test('only distinct stored FLOAT bits are reported, including a direct table read', async () => {
+  const t = new Tally({ name: 'sample' }, {});
+  const column = (v, stored) => ({ ...rows([[v]], ['double']), real: [{ bytes: 4, stored }] });
+  assert.ok(await t.judge('SELECT f FROM r', column(1e9, true), column(1e9 + 1, true), '0.1'));
+  assert.ok(await t.judge('SELECT 0.0', column(-0, false), column(0, false), '0.2'));
+  assert.deepEqual(t.closeFloats, []);
+  assert.ok(await t.judge('SELECT f FROM r', column(-0, true), column(0, true), '0.3'));
+  assert.deepEqual(t.closeFloats[0].cells, [{ row: 0, column: 'c0', nadb: '80000000', mysql: '00000000' }]);
+});
+
+test('release cases and stored rows keep all BIGINT and DECIMAL digits', () => {
+  const { same } = require('./absolute');
+  const { deleted } = require('./lib/after');
+  for (const [x, y] of [['1152921504606846976', '1152921504606846977'], ['1000000000.01', '1000000000.02']]) {
+    assert.equal(same(x, y), false);
+    assert.notEqual(deleted([[1, x]], [[1, y]]), deleted([[1, x]], [[1, x]]));
+  }
+});
+
+test('the prepared release check keeps adjacent large integer parameters distinct', () => {
+  const { parameters } = require('./not-worse');
+  const [sql, args] = parameters('i IN (1152921504606846976, 1152921504606846977, 5, 1e30)');
+  assert.equal(sql, 'i IN (?, ?, ?, ?)');
+  assert.deepStrictEqual(args, ['1152921504606846976', '1152921504606846977', 5, 1e30]);
 });
 
 test('one altered answer is noticed, whatever was altered', () => {
@@ -160,7 +220,7 @@ test('value-order counts a repeated expression once and fails when only the new 
   // Run the CLI with a stand-in driver. No socket or database is needed.
   const result = require('child_process').spawnSync(process.execPath, ['-e', `
     require('mysql2/promise').createConnection = async ({ port }) => ({
-      query: async () => [[{ id: 1 }]],
+      query: async () => [${JSON.stringify(require('./value-order').ROWS)}],
       prepare: async () => ({
         execute: async () => { if (port === 24001) throw { errno: 1292 }; },
         close: async () => {},
@@ -173,7 +233,7 @@ test('value-order counts a repeated expression once and fails when only the new 
   assert.equal(result.status, 1, result.stderr);
   const counts = JSON.parse(result.stdout.split('\n')[0]);
   assert.equal(counts.newTooMany, 0);
-  assert.equal(counts.newWorse, 1176);
+  assert.equal(counts.newWorse, 1260);
 });
 
 test('TIME comparisons repeat both values across the change', () => {
@@ -194,7 +254,18 @@ function gate(t, fault, list = ['d + 1']) {
     "const owner = new Map(), fault = process.env.FAULT;",
     "require('mysql2/promise').createConnection = async ({port}) => {",
     "  const seen = new Set();",
-    "  return { query: async () => [[]], end: async () => {}, execute: async ({sql}, args) => {",
+    "  const base = Array.from({length:7}, (_, i) => [i+1]); let table, left;",
+    "  const query = async ({sql}) => {",
+    "    if (sql.startsWith('CREATE TABLE t')) table = [];",
+    "    if (sql.startsWith('INSERT INTO t')) {",
+    "      const id = table.length + 1, row = [port === 24001 && id === 1 ? 9 : id];",
+    "      if (fault === 'g') row.push('value'); table.push(row);",
+    "    }",
+    "    if (sql.startsWith('DELETE')) left = base.filter(([id]) => id !== (port === 24001 ? 1 : 2));",
+    "    if (sql === 'ROLLBACK') left = null;",
+    "    return [sql.startsWith('SELECT * FROM t') ? table : left || base];",
+    "  };",
+    "  return { query, end: async () => {}, execute: async ({sql}, args) => {",
     "    const key = port + sql;",
     "    if (owner.has(key) && owner.get(key) !== seen) throw Error('lost statement');",
     "    owner.set(key, seen); seen.add(sql);",
@@ -206,7 +277,7 @@ function gate(t, fault, list = ['d + 1']) {
     "    return [[args]];",
     "  } };",
     "};",
-    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, 'p');",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, ['g','k','c','d'].includes(fault) ? fault : 'p');",
     "require('module').runMain();",
   ].join('\n');
   return require('child_process').spawnSync(process.execPath, ['-e', driver], {
@@ -279,4 +350,219 @@ test('DELETE differences are classified by the rows lost and by refusals', () =>
       record(report, 'strict d', side, [got], [expected], true);
   }
   assert.match(describe(report), /NEW differs from MySQL: 4 of 5 cases .*too many 1, too few 1, refuses 1, runs where refused 1/);
+});
+
+// A reply saying one row changed is compatible with changing the wrong row.
+// Drive the real runner, including the path where the first replies differ.
+test('generated writes compare every table even after a different reply', async () => {
+  const { Server } = require('./lib/server');
+  const { runPart } = require('./lib/run');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  try {
+    Server.prototype.open = async function () { return this; };
+    for (const verb of ['INSERT INTO', 'UPDATE', 'DELETE FROM', 'REPLACE INTO']) for (const error of [false, true]) {
+      Server.prototype.ask = async function (sql) {
+        if (/^SELECT \* FROM t\b/.test(sql)) return rows(this.name === 'nadb' ? [[1, 0], [2, 1]] : [[1, 1], [2, 0]]);
+        if (sql.startsWith(verb) && error && this.name === 'nadb') return { error: 1292, message: 'test' };
+        return { done: 'ok 1 changed 1 id 0' };
+      };
+      const part = { name: 'planted', tables: ['t'], setup: () => [], perRound: 1, next: () => verb + ' t' };
+      const got = await runPart(part, { at: [0, 0], seed: '1', log() {} });
+      assert.ok(got.fresh.some(x => /SELECT \* FROM t/.test(x.sql)), verb + ' ' + error);
+    }
+  } finally { Object.assign(Server.prototype, save); }
+});
+
+test('oneof checks unprojected columns after a write and before rollback', async () => {
+  const part = require('./parts/oneof');
+  const at = [0, 0];
+  while (!part.next(random('1234', 'oneof', at[0])).write) at[0]++;
+  for (const error of [false, true]) {
+    const tally = new Tally(part, {});
+    const open = async (name) => ({
+      ask: async q => {
+        if (/^SELECT \* FROM oo/.test(q)) return rows([[1, 0, name === 'mysql' ? 1 : 2]]);
+        if (/^(DELETE|UPDATE)/.test(q) && error && name === 'nadb') return { error: 1292 };
+        return { done: 'ok 1 changed 1 id 0' };
+      }, close() {},
+    });
+    await part.run({ tally, opt: { seed: '1234', at, log() {} }, random, open });
+    assert.ok(tally.fresh.some(x => /SELECT \* FROM oo/.test(x.sql)));
+  }
+});
+
+test('gate inserts and deletes reveal an unexpected id, changed value or partial write', () => {
+  const { inserted, deleted } = require('./lib/after');
+  const base = [[1, 'a'], [2, 'b']];
+  assert.equal(inserted(base.slice(0, 1), [[1, 'a']]), 'ok');
+  assert.notEqual(inserted(base.slice(0, 1), [[2, 'b']]), 'ok');
+  assert.notEqual(inserted(base.slice(0, 1), [[1, 'b']]), 'ok');
+  assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[2, 'b']]));
+  assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[1, 'c']]));
+  assert.notEqual(deleted(base, [[1, 'a']], 'E1292'), deleted(base, base, 'E1292'));
+});
+
+// Exercise the real parts and their transaction order. A packet alone
+// gives no indication which of two rows a server chose.
+test('a wrong row is seen by every ordinary write generator', async () => {
+  const { Server } = require('./lib/server');
+  const { runPart } = require('./lib/run');
+  const { write } = require('./lib/after');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  const tested = [];
+  try {
+    Server.prototype.open = async function () { return this; };
+    Server.prototype.ask = async function (sql) {
+      if (/^SELECT \* FROM /.test(sql)) return rows([[1, this.name === 'nadb' ? 0 : 1], [2, this.name === 'nadb' ? 1 : 0]]);
+      return { done: 'ok 1 changed 1 id 0' };
+    };
+    for (const part of fs.readdirSync(path.join(__dirname, 'parts')).sort().flatMap(f => require('./parts/' + f))) {
+      if (part.run || !part.next) continue;
+      let made;
+      for (let n = 0; n < 6 && !made; n++) {
+        part.setup(random(1234, part.name, n, 'setup'));
+        for (let i = 0; i < Math.min(part.perRound, 100); i++) {
+          const q = part.next(random(1234, part.name, n, i), i);
+          if (write(q.sql || q)) { made = q; break; }
+        }
+      }
+      if (!made) continue;
+      tested.push(part.name);
+      const p = { ...part, second: false, setup: () => [], next: () => made };
+      const t = await runPart(p, { db: 'sample', at: [0, 0], seed: '1234', log() {} });
+      assert.ok(t.after.length, part.name);
+    }
+    assert.deepEqual(tested, ['alters', 'chars', 'collations', 'ignore', 'insertids', 'joinwrites', 'jsondocs', 'lax',
+      'marks', 'members', 'names', 'params', 'upserts', 'variables', 'warnings', 'zones']);
+  } finally { Object.assign(Server.prototype, save); }
+});
+
+test('all four write forms of not-worse see a wrong row with unchanged count', t => {
+  for (const form of ['d', 'g', 'k', 'c']) {
+    const r = gate(t, form);
+    assert.equal(r.status, 1, form + ': ' + r.stderr + r.stdout.slice(0, 200));
+    assert.match(r.stdout, /2 worse/);
+  }
+});
+
+test('value-order notices a different survivor on the first execution only', () => {
+  const r = require('child_process').spawnSync(process.execPath, ['-e', `
+    const original = ${JSON.stringify(require('./value-order').ROWS)};
+    require('mysql2/promise').createConnection = async ({port}) => {
+      let data, run;
+      return {
+        query: async q => {
+          if (q.startsWith('INSERT')) { data = structuredClone(original); run = 0; }
+          if (q.startsWith('ALTER')) for (const row of data) row.push(null);
+          if (q === 'BEGIN') run++;
+          return [run ? data.filter(([id]) => id !== (run === 1 && port === 24001 ? 1 : 2)) : structuredClone(data)];
+        },
+        prepare: async () => ({ execute: async () => {}, close: async () => {} }), end: async () => {},
+      };
+    };
+    process.argv.splice(1, 0, require.resolve('./value-order'), '24000', '24001', '24002');
+    require('module').runMain();
+  `], { cwd: __dirname, env: { ...process.env, EXPR: 'y = ?', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(JSON.parse(r.stdout.split('\n')[0]).newTooMany, 84);
+});
+
+// Scripted parts use their own connections, outside runPart's loop.
+// Only the added table read sees a fault. All write replies are equal.
+test('scripted writes check the rows on an equal packet', async () => {
+  const { Server } = require('./lib/server');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  try {
+    Server.prototype.open = async function () { return this; };
+    Server.prototype.ask = async function (q) {
+      if (/^SELECT CONNECTION_ID/.test(q)) return rows([[1]]);
+      if (/^SELECT \* FROM /.test(q)) return rows(this.name === 'nadb' ? [[1, 0], [2, 1]] : [[1, 1], [2, 0]]);
+      return { done: 'ok 1 changed 1 id 0' };
+    };
+    const open = async name => {
+      const c = new Server(name);
+      c.conn = { prepare: async () => ({ close() {} }) };
+      c.run = async () => ({ done: 'ok 1 changed 1 id 0' });
+      c.close = () => {};
+      return c;
+    };
+    for (const name of ['between', 'isolation', 'kept', 'modes', 'presets', 'locks']) {
+      const part = require('./parts/' + name);
+      const tally = new Tally(part, {});
+      const limit = name === 'presets' ? 600 : 8;
+      const seen = () => tally.fresh.some(x =>
+        /(?:UPDATE |INSERT |DELETE |EXECUTE p3 ).*; (?:before, then |run [12], then )?SELECT \* FROM /s.test(x.sql));
+      for (let n = 0; n < limit && !seen(); n++) {
+        const opt = { db: 'sample', at: [n, 0], log() {}, seed: '1234' };
+        await part.run({ tally, opt, random, open, named: q => q });
+      }
+      assert.ok(seen(), name);
+    }
+  } finally { Object.assign(Server.prototype, save); }
+});
+
+// A predicate rule cannot prove what any other column should contain.
+const readBt = 'SELECT * FROM bt ORDER BY id';
+const bt = o => ({ names: ['id', 'h', 'o'], types: ['int', 'time', 'text'], rows: [[1, '01:02:03', o]] });
+for (const [condition, rule] of [
+  ['h IN (?, ?) -- with 10203 and 5:00', 'prepared-times-in-a-list'],
+  ['h NOT BETWEEN ? AND ? -- with null and 5:00', 'between-with-null'],
+]) {
+  test('a changed o after UPDATE is independent of ' + rule, async () => {
+    const t = new Tally({ name: 'between' }, { json: true });
+    const write = "UPDATE bt SET o='x' WHERE " + condition;
+    await t.judge(write, { done: 'ok 0' }, { done: 'ok 1' }, '0.0');
+    assert.equal(t.open[rule]?.count, 1);
+    await t.judge(write + '; ' + readBt, bt('wrong'), bt('x'), '0.1');
+    assert.equal(t.fresh.length, 1);
+    assert.equal(t.open[rule].count, 1);
+    assert.equal(t.fresh[0].read, readBt);
+    assert.equal(t.fresh[0].formerly, rule);
+  });
+}
+test('a planted post-write change cannot pass as a known fault even with --allow-open', async () => {
+  const t = new Tally({ name: 'between' }, { plant: true });
+  const sql = "UPDATE bt SET o='x' WHERE h IN (?, ?); " + readBt;
+  const r = { chance: () => true, one: (...f) => f[2](), pick: a => a[0], below: () => 2 };
+  await t.judge(sql, bt('x'), bt('x'), '0.1', r);
+  assert.equal(t.planted, 1);
+  assert.equal(t.excused.length, 0);
+  assert.equal(t.missed.length, 0);
+  // Exercise the independent exit guard even if a future rule is too wide.
+  const { exitCode } = require('./compare');
+  t.excused.push({ read: readBt, id: 'between-with-null', fault: true });
+  assert.equal(exitCode([t], true), 1);
+  assert.equal(exitCode([t], false), 1);
+});
+
+test('an explicit table check is independent of the label and type of failure', async () => {
+  const t = new Tally({ name: 'between' }, { json: true });
+  const label = "UPDATE bt SET o='x' WHERE h IN (?, ?) -- with 5 and 6";
+  const after = 'SELECT id, o FROM bt ORDER BY id';
+  for (const a of [bt('bad'), { ...bt('x'), rows: [] }, { error: 1105, message: 'lost' }]) {
+    await t.read(label, after, a, bt('x'), '1.0');
+  }
+  assert.deepEqual(t.fresh.map(x => x.read), [after, after, after]);
+  assert.deepEqual(t.fresh.map(x => x.kind), ['wrong', 'wrong', 'refused']);
+  assert.deepEqual(t.open, {});
+});
+
+test('a planted ordinary answer reports the matching rule separately', async () => {
+  const { exitCode } = require('./compare');
+  const t = new Tally({ name: 'between' }, { plant: true });
+  const r = { chance: () => true, one: (...f) => f[0]() };
+  await t.judge('SELECT id FROM bt WHERE h IN (?, ?)', rows([[1]]), rows([[1]]), '0.0', r);
+  assert.equal(t.excused[0].id, 'prepared-times-in-a-list');
+  assert.ok(!t.excused[0].read);
+  assert.equal(exitCode([t], true), 0);
+  t.missed.push({ what: 'one cell' });
+  assert.equal(exitCode([t], true), 1);
+});
+
+test('a SELECT after SET is an ordinary query, even when the label joins their text', async () => {
+  const t = new Tally({ name: 'modes' }, { json: true });
+  const q = "SET sql_mode = 'ANSI_QUOTES'; SELECT * FROM (SELECT 1 x) q";
+  await t.judge(q, rows([[0]]), rows([[1]]), '0.0');
+  assert.equal(t.fresh.length, 1);
+  assert.ok(!t.fresh[0].read);
 });

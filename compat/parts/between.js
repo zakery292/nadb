@@ -1,3 +1,4 @@
+const { write } = require('../lib/after');
 // Between the prepare of a statement and its run a table changes, always:
 // another one, its own, or its own away and back. MySQL types the parameters
 // again only for the statement's own tables, and then a value that does not
@@ -43,7 +44,14 @@ module.exports = {
         sql = r.pick([`SELECT id FROM bt WHERE ${w} ORDER BY id`, `DELETE FROM bt WHERE ${w}`, `UPDATE bt SET o = 'x' WHERE ${w}`]);
         [vals, what, strict] = [where.split('?').slice(1).map(() => r.pick(FIT[y])), r.pick([...Object.keys(TYPES), ...Object.keys(all)]), r.below(2) === 1];
       }
-      for (const q of ['DROP TABLE IF EXISTS {db}.bt', MAKE, FILL]) await both(d, q);
+      const change = async q => {
+        const [a, b] = await both(d, q);
+        if (!write(q)) return;
+        await tally.judge(q, a, b, `${n}.2`, random(opt.seed, 'between', n, 2));
+        const look = 'SELECT * FROM {db}.bt ORDER BY id', [x, y] = await both(d, look);
+        await tally.read(q + '; ' + look, look, x, y, `${n}.3`, random(opt.seed, 'between', n, 3));
+      };
+      for (const q of ['DROP TABLE IF EXISTS {db}.bt', MAKE, FILL]) await change(q);
       await both(c, `SET sql_mode = '${strict ? 'STRICT_TRANS_TABLES' : ''}'`);
       const at = c.map((x) => x.conn);
       const of = named ? await both(c, `PREPARE p FROM ${JSON.stringify(sql)}`) : await Promise.all(at.map((x) => x.prepare(sql).catch((e) => ({ error: e.errno, message: e.message }))));
@@ -54,15 +62,15 @@ module.exports = {
         await tally.judge(about0, x, y, `${n}.0`, random(opt.seed, 'between', n, 0));
         continue;
       }
-      for (const q of CHANGES[what] || TYPES[what]) await both(d, q);
+      for (const q of CHANGES[what] || TYPES[what]) await change(q);
       if (named) await both(c, `SET ${vals.map((x, i) => `@v${i} = ${literal(x)}`)}`);
       const a = named ? await both(c, `EXECUTE p USING ${vals.map((_, i) => `@v${i}`)}`) : await Promise.all(c.map((x, i) => x.run(of[i], vals)));
       const about = `${what} between ${named ? 'PREPARE and EXECUTE' : 'prepare and execute'}: ${sql} -- with ${vals.map((x) => JSON.stringify(x)).join(' and ')}${strict ? ', strict' : ''}`;
       if (opt.at) opt.log(`${about}\n  -- nadb:  ${JSON.stringify(a[0])}\n  -- mysql: ${JSON.stringify(a[1])}`);
       await tally.judge(about, a[0], a[1], `${n}.0`, random(opt.seed, 'between', n, 0));
       if (!/^SELECT/.test(sql)) {
-        const t = await both(d, 'SELECT id, o FROM {db}.bt ORDER BY id');
-        await tally.judge(`${about}; SELECT id, o FROM bt ORDER BY id`, t[0], t[1], `${n}.1`, random(opt.seed, 'between', n, 1));
+        const t = await both(d, 'SELECT * FROM {db}.bt ORDER BY id');
+        await tally.read(`${about}; SELECT * FROM bt ORDER BY id`, 'SELECT * FROM bt ORDER BY id', t[0], t[1], `${n}.1`, random(opt.seed, 'between', n, 1));
       }
       if (!named) await Promise.all(of.map((s) => s.close()));
     }
