@@ -75,7 +75,7 @@ try:
         stop(2, KILL); time.sleep(1); start(2)
         check(f"round {r}: the witness was killed and started", leader(8) == left)
         stop(left, KILL); stop(2, KILL); start(left); time.sleep(0.3 * r); start(2)
-        check(f"round {r}: both were killed and started", leader(8) == left)
+        check(f"round {r}: both were killed and started", leader(20) == left)  # (they ask the third one for 10 s)
         n += 1
         check(f"round {r}: a write is taken", put(f"k{n}"))
         stop(left, TERM); start(left)

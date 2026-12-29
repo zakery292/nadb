@@ -73,12 +73,27 @@ struct Recovery {
     probe_due: Micros,
     /// Probe replies for the current nonce: node -> (recovering, last_term, last_index).
     replies: BTreeMap<NodeId, (bool, Term, Index)>,
+    /// What the healthy ones said since our start, also in earlier rounds.
+    known: BTreeMap<NodeId, (Term, Index)>,
+    /// How long a majority that crashed has heard each other, and not all others.
+    asked: Micros,
     /// Catch-up target learnt from the Peacekeeper (term, leader_last).
     target: Option<(Term, Index)>,
 }
 
 /// A nonce is the node's start (random) above these bits, a count in them.
 const NONCE_BITS: u32 = 24;
+
+/// In a nonce of a node that recovers: it reads `led` of a vote request. (No
+/// version before this one counts so far, and each sends a nonce back as it
+/// is. A decoder of before refuses `led`, so only who said this is sent it.)
+pub const READS_LED: u64 = 1 << (NONCE_BITS - 1);
+
+/// Is this probe of a node that crashed and does not vote yet? (Else it only
+/// makes itself known.)
+pub fn still_recovers(nonce: u64) -> bool {
+    nonce & ((1 << NONCE_BITS) - 1) != 0
+}
 
 #[derive(Clone, Debug)]
 struct Pending {
@@ -129,6 +144,9 @@ pub struct Node {
     together: BTreeMap<NodeId, u64>,
     /// This start of ours, as the upper bits of its nonces.
     start: u64,
+    /// It votes again because a majority had crashed, not because enough of
+    /// those that had not told it what they know.
+    went_on: bool,
     /// After recovering via probes: never vote for a log older than this.
     vote_bar: (Term, Index),
 
@@ -140,6 +158,11 @@ pub struct Node {
     /// The previous tick skipped the quorum check (it was stalled).
     quorum_skipped: bool,
     votes: BTreeSet<NodeId>,
+    /// The last term it led since it started. In memory only, on purpose: after
+    /// a crash its log may lack what it confirmed in that term.
+    led: Term,
+    /// Nodes that recover and read it, until their link ends.
+    read_led: BTreeSet<NodeId>,
     /// Pre-vote round in progress: who said yes.
     prevotes: Option<BTreeSet<NodeId>>,
     /// When we last accepted an Append from a Peacekeeper.
@@ -261,9 +284,12 @@ impl Node {
                 nonce: 0,
                 probe_due: now,
                 replies: BTreeMap::new(),
+                known: BTreeMap::new(),
+                asked: 0,
                 target: None,
             }),
             together: BTreeMap::new(),
+            went_on: false,
             start: 0,
             vote_bar: (0, 0),
             election_due: 0,
@@ -272,6 +298,8 @@ impl Node {
             last_tick: 0,
             quorum_skipped: false,
             votes: BTreeSet::new(),
+            led: 0,
+            read_led: BTreeSet::new(),
             prevotes: None,
             leader_seen: None,
             started: now,
@@ -287,7 +315,7 @@ impl Node {
         };
         n.reset_election_timer();
         n.start = n.rng.next_u64() << NONCE_BITS;
-        n.recovery.as_mut().expect("just made").nonce = n.start;
+        n.recovery.as_mut().expect("just made").nonce = n.start | READS_LED;
         n
     }
 
@@ -310,6 +338,15 @@ impl Node {
     }
     pub fn is_recovering(&self) -> bool {
         self.recovery.is_some()
+    }
+    /// The last term it led since it started (0: none).
+    pub fn led(&self) -> Term {
+        self.led
+    }
+    /// It crashed with a majority of the group, and goes on with the logs on
+    /// the disks: what was confirmed from memory only may be gone.
+    pub fn went_on(&self) -> bool {
+        self.went_on
     }
     /// Whether a stop that writes everything to disk loses nothing. (Not
     /// while catching up: the bar for its votes is in memory only.)
@@ -378,6 +415,7 @@ impl Node {
             Input::Tick => self.on_tick(),
             Input::Receive { from, msg } => self.on_message(from, msg),
             Input::LinkReset { peer } => {
+                self.read_led.remove(&peer);
                 // (A promise it echoed stays given: only the proof of its
                 // version goes with the link.)
                 if let Some(p) = self.peers.get_mut(&peer) {
@@ -605,15 +643,22 @@ impl Node {
             self.reset_election_timer();
             return;
         }
-        // A majority restarted (cold start after a site-wide outage): nobody
-        // can know more than the logs on disk, so carry on from those. (Only
-        // now that all had time to answer: one that is up knows more.)
-        let too = |r: &Recovery| r.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
-        if self.recovery.as_ref().is_some_and(|r| 1 + too(r) >= self.majority()) {
-            self.recovered();
-            return;
-        }
+        // A majority restarted (cold start after a site-wide outage), so we
+        // carry on from the logs on disk. But another one that is up may know
+        // more: it is asked for a while, and what it said is the bar for our
+        // votes. (Counted in rounds in which the majority did hear each other:
+        // while the network is down, no time passes.)
+        let (maj, others, et) = (self.majority(), self.others(), self.cfg.election_timeout);
         let rec = self.recovery.as_mut().expect("recovering");
+        let too = rec.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
+        if 1 + too >= maj {
+            if rec.asked >= self.cfg.ask_silent || others.iter().all(|p| rec.replies.contains_key(p) || rec.known.contains_key(p)) {
+                self.went_on = true;
+                self.recovered();
+                return;
+            }
+            rec.asked += et;
+        }
         rec.nonce += 1;
         rec.replies.clear();
         rec.probe_due = self.now + self.cfg.election_timeout;
@@ -644,13 +689,20 @@ impl Node {
             self.reset_election_timer();
             return;
         }
+        if self.role == Role::Candidate && self.led != 0 && self.led + 1 == self.term {
+            // Only in this term does a node that recovers vote for us: if our
+            // request got lost, or its answer, it is asked again.
+            for p in self.read_led.difference(&self.votes).copied().collect::<Vec<_>>() {
+                self.ask_vote(p);
+            }
+        }
         let mut yes = BTreeSet::new();
         yes.insert(self.id);
         self.prevotes = Some(yes);
         self.reset_election_timer();
         let (term, li, lt) = (self.term + 1, self.last_index(), self.last_term());
         for p in self.others() {
-            self.send(p, Message::PreVote { term, last_index: li, last_term: lt });
+            self.send(p, Message::PreVote { term, last_index: li, last_term: lt, led: self.led_for(p) });
         }
         if 1 >= self.majority() {
             self.prevotes = None;
@@ -659,8 +711,17 @@ impl Node {
     }
 
     /// Would we vote for this candidate if it started an election now?
-    fn pre_vote_ok(&self, term: Term, last_index: Index, last_term: Term) -> bool {
-        term > self.term && !self.promised() && self.vote_rules_ok(last_term, last_index)
+    fn pre_vote_ok(&self, term: Term, last_index: Index, last_term: Term, led: Term) -> bool {
+        term > self.term && !self.promised() && self.vote_rules_ok(term, last_index, last_term, led)
+    }
+
+    fn led_for(&self, to: NodeId) -> Term {
+        if self.read_led.contains(&to) { self.led } else { 0 }
+    }
+
+    fn ask_vote(&mut self, to: NodeId) {
+        let msg = Message::RequestVote { term: self.term, last_index: self.last_index(), last_term: self.last_term(), led: self.led_for(to) };
+        self.send(to, msg);
     }
 
     /// How long after a start this node still gives no vote: the promise
@@ -790,8 +851,12 @@ impl Node {
     /// The rules a candidate must pass for our vote, real or pre-vote. Kept in
     /// one place so the two can never drift apart (and so a planted bug here
     /// is not masked by a second copy).
-    fn vote_rules_ok(&self, last_term: Term, last_index: Index) -> bool {
-        (self.recovery.is_none() || self.kind == NodeKind::Witness)
+    ///
+    /// A data node that recovers votes for one candidate only: the one that led
+    /// the term just before and runs since (docs/02 §5, "The vote of a node
+    /// that recovers"). Nothing confirmed can be missing there.
+    fn vote_rules_ok(&self, term: Term, last_index: Index, last_term: Term, led: Term) -> bool {
+        (self.recovery.is_none() || self.kind == NodeKind::Witness || led != 0 && led + 1 == term)
             && self.up_to_date(last_term, last_index)
     }
 
@@ -814,9 +879,8 @@ impl Node {
         self.votes.clear();
         self.votes.insert(self.id);
         self.reset_election_timer();
-        let (term, li, lt) = (self.term, self.last_index(), self.last_term());
         for p in self.others() {
-            self.send(p, Message::RequestVote { term, last_index: li, last_term: lt });
+            self.ask_vote(p);
         }
         if self.votes.len() >= self.majority() {
             self.become_leader();
@@ -826,6 +890,7 @@ impl Node {
     fn become_leader(&mut self) {
         debug_assert_eq!(self.kind, NodeKind::Data);
         self.role = Role::Leader;
+        self.led = self.term;
         self.leader_hint = Some(self.id);
         self.together.clear();
         self.leader_since = self.now;
@@ -1129,11 +1194,11 @@ impl Node {
             self.become_follower(mterm, leader);
         }
         match msg {
-            Message::RequestVote { term, last_index, last_term } => {
+            Message::RequestVote { term, last_index, last_term, led } => {
                 let grant = term == self.term
                     && self.role != Role::Leader
                     && self.voted_for.map_or(true, |v| v == from)
-                    && self.vote_rules_ok(last_term, last_index);
+                    && self.vote_rules_ok(term, last_index, last_term, led);
                 if grant {
                     self.voted_for = Some(from);
                     self.save_hard_state();
@@ -1142,8 +1207,8 @@ impl Node {
                 let t = self.term;
                 self.send(from, Message::Vote { term: t, granted: grant });
             }
-            Message::PreVote { term, last_index, last_term } => {
-                let granted = self.pre_vote_ok(term, last_index, last_term);
+            Message::PreVote { term, last_index, last_term, led } => {
+                let granted = self.pre_vote_ok(term, last_index, last_term, led);
                 let current = self.term;
                 self.send(from, Message::PreVoteResp { term, granted, current });
             }
@@ -1201,6 +1266,11 @@ impl Node {
                 }
                 if nonce == start << NONCE_BITS {
                     return; // it only makes itself known (below)
+                }
+                if nonce & READS_LED != 0 {
+                    self.read_led.insert(from);
+                } else {
+                    self.read_led.remove(&from);
                 }
                 let recovering = self.together.get(&from) == Some(&start);
                 if recovering && self.recovery.is_none() {
@@ -1342,7 +1412,11 @@ impl Node {
 
     fn on_snapshot(&mut self, from: NodeId, term: Term, index: Index, last_term: Term) {
         if term < self.term {
-            return; // a stale offer; the current Peacekeeper will send its own
+            // (Said, as for an Append: a node in a later term that needs a
+            // copy would else wait for ever, offered one of a term gone by.)
+            let (t, li) = (self.term, self.last_index());
+            self.send(from, Message::AppendResp { term: t, success: false, received: li, flushed: 0, rejected: 0, echo: None });
+            return;
         }
         assert_ne!(self.role, Role::Leader, "two Peacekeepers in term {}", term);
         if self.role != Role::Follower || self.leader_hint != Some(from) {
@@ -1493,8 +1567,15 @@ impl Node {
     fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
         let f = (self.members.len() - 1) / 2;
         let Some(rec) = self.recovery.as_mut() else { return };
+        // An older round must not lower or clear a position we already heard.
         if nonce != rec.nonce {
             return;
+        }
+        // (It has crashed since: what it had in memory then may be nowhere.)
+        if recovering {
+            rec.known.remove(&from);
+        } else {
+            rec.known.insert(from, (lt, li));
         }
         rec.replies.insert(from, (recovering, lt, li));
         let healthy = rec.replies.values().filter(|(r, _, _)| !r).count();
@@ -1509,7 +1590,7 @@ impl Node {
     /// Votes again, for no log older than the best one it was told of.
     fn recovered(&mut self) {
         let Some(rec) = self.recovery.take() else { return };
-        let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).max().unwrap_or((0, 0));
+        let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).chain(rec.known.values().copied()).max().unwrap_or((0, 0));
         self.vote_bar = self.vote_bar.max(bar);
         self.reset_election_timer();
     }

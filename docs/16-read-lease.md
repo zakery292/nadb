@@ -144,7 +144,9 @@ and starts again whenever a Peacekeeper answers. So the time a statement runs
 on a Peacekeeper that answers (a long SELECT, an ALTER, a row lock, GET_LOCK
 with a wait, SLEEP, a dump, an import, a slow disk) is not counted. Then
 1205 when it did not run, 1053 when it may have. A node that has had no
-Peacekeeper with a majority for 3 s answers a new login with 1053 at once.
+Peacekeeper with a majority for 3 s answers a new login with 1053 at once, and
+says why, as far as it knows: which node crashed and which one is missing.
+The log and `nadb status` say the same.
 
 ## 16.7 Named locks
 

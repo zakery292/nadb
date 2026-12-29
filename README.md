@@ -26,7 +26,8 @@ could answer with old data; prepared statements could write other rows after a t
   the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
 - `IFNULL`, `COALESCE`, `IF`, `CASE` and `NULLIF` of values of different kinds can take the wrong rows, in a `DELETE` too.
 - At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.
-- After several failures at once the cluster can stand still although nothing is lost.
+- After several failures at once the cluster can stand still although nothing is lost. In the development version,
+  `nadb status`, the log and client errors identify the crashed and missing nodes. Keep every node’s files for recovery.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
 **The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (26 open entries, one of them
