@@ -5,12 +5,14 @@
 cd "$(dirname "$0")/.."; source ~/.cargo/env 2>/dev/null || true
 only=${1:-}; out=$(mktemp); keep=$(mktemp -d); missed=0
 W=crates/nadb/src/wal.rs; S=crates/nadb/src/snapshot.rs; L=crates/nadb-store/src/lib.rs; B=crates/nadb-store/src/table.rs; T=crates/nadb/src/power_tests.rs; N=crates/nadb-core/src/node.rs
-try() { # name, package, test, file, old, new
+try() { # name, package, test, file, old, new [, old, new ...]
   [[ "$1" == *"$only"* ]] || return 0
   cp "$4" "$keep/f"
-  python3 - "$4" "$5" "$6" <<'PY' || { echo "$1: PATTERN MISSING"; missed=$((missed+1)); return; }
-import sys; p,o,n=sys.argv[1:]; s=open(p).read()
-assert s.count(o)>=1, "pattern missing: "+o; open(p,'w').write(s.replace(o,n,1))
+  python3 - "${@:4}" <<'PY' || { echo "$1: PATTERN MISSING"; missed=$((missed+1)); return; }
+import sys; p,*rest=sys.argv[1:]; s=open(p).read()
+for o,n in zip(rest[::2],rest[1::2]):
+    assert s.count(o)>=1, "pattern missing: "+o; s=s.replace(o,n,1)
+open(p,'w').write(s)
 PY
   NADB_POWER_SEEDS=${SEEDS:-300} timeout 900 cargo test --release -q -j "${JOBS:-2}" -p "$2" "$3" -- --nocapture >"$out" 2>&1
   local n; n=$(grep -c ': seed [0-9]*: ' "$out")
@@ -19,6 +21,18 @@ PY
   elif grep -q "^error" "$out" && ! grep -q "test result" "$out"; then echo "DOES NOT BUILD: $1"; grep -m1 -A6 "^error" "$out"; missed=$((missed+1))
   else echo "MISSED: $1"; missed=$((missed+1)); fi
   cp "$keep/f" "$4"
+}
+# One that the tests cannot notice, and why. Planted all the same: once it is
+# caught, the reason is no longer true.
+spared=0
+spare() { # why, then as for try
+  local why="$1" before=$missed said; shift
+  [[ "$1" == *"$only"* ]] || return 0
+  try "$@" >"$keep/said"; said=$(cat "$keep/said")
+  case "$said" in
+    MISSED:*) missed=$before; spared=$((spared+1)); echo "expected to be missed: $1 ($why)";;
+    *) echo "$said"; [ "$missed" -gt "$before" ] || { missed=$((missed+1)); echo "NO LONGER MISSED: $1. Said until now: $why"; };;
+  esac
 }
 # The log, the hard state and the log base.
 try "mark: the mark is raised before the log is synced" nadb power_cut_log $W "        self.file.flush()?;
@@ -30,8 +44,12 @@ try "mark: a cut does not lower the mark" nadb power_cut_log $W "        if self
 try "mark: a lowered mark is not synced" nadb power_cut_log $W "            self.write_mark()?;
             self.sync_mark()?;" "            self.write_mark()?;"
 try "mark: records from before a cut count" nadb power_cut_log $W "if c < cuts { 0 } else { i }" "{ let _ = c; i }"
-try "mark: the base's name is not synced at a start" nadb power_cut_log $W "        // middle of its first save and then a power cut there was neither.)
+spare "reading the vote file, just before in start.rs, syncs the same directory" "mark: the base's name is not synced at a start" nadb power_cut_upgrade $W "        // middle of its first save and then a power cut there was neither.)
         disk::sync_dir(dir)?;" ""
+# (Only an older version's directory can be without that name.)
+try "mark: nor by the reading of the vote file" nadb power_cut_upgrade $W "        // middle of its first save and then a power cut there was neither.)
+        disk::sync_dir(dir)?;" "" "        sync_if_there(&hard_state_path(dir))?;
+        disk::sync_dir(dir)?;" "        sync_if_there(&hard_state_path(dir))?;"
 try "log: a sync does not sync the segment" nadb power_cut_log $W "        self.file.get_ref().sync_data()?;
 " ""
 try "log: a sync forgets the segments before" nadb power_cut_log $W "        for f in self.unsynced.drain(..) {
@@ -144,4 +162,4 @@ try "nodes: the log is cut at a checkpoint not yet on the disk" nadb power_cut_o
         self.durable_ckpt" "    pub fn durable_checkpoint(&self) -> Version {
         self.applied"
 rm -rf "$keep" "$out"
-echo "$missed missed"; [ "$missed" -eq 0 ]
+echo "$missed missed, $spared expected to be"; [ "$missed" -eq 0 ]

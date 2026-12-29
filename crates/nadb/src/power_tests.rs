@@ -1143,6 +1143,54 @@ fn seal_seed(seed: u64, dir: &Path) -> Res {
     Ok(())
 }
 
+/// An older version's directory has no `logbase` before its first
+/// compaction. Its process was killed in the middle of that one, at every
+/// change, and then the power is cut during the first start of this version,
+/// at every change: the log is all there.
+fn upgrade_seed(seed: u64, dir: &Path) -> Res {
+    let mut rng = SmallRng::new(seed);
+    write_image(dir, &Image::new());
+    let log: Vec<Entry> = (1..=30).map(|i| Entry::new(1, i, vec![1; 50])).collect();
+    crate::rebuild::found(dir, 1, NodeKind::Witness).unwrap();
+    parts::as_older(dir, &HardState { term: 2, voted_for: Some(0) }, &log);
+    let (second, base) = (2 + rng.below(20), 1 + rng.below(29));
+    for (from, to) in [(1, second - 1), (second, 30)] {
+        fs::write(dir.join(format!("wal/seg-{from:020}")), wal::older_records(&log[from as usize - 1..to as usize])).unwrap();
+    }
+    let mut disk = Disk::new(&read_image(dir));
+    let r = Recorder::start(dir);
+    wal::save_base(dir, (base, 1)).unwrap();
+    let old = r.stop();
+    for k in 0..=old.len() {
+        write_image(dir, &disk.now());
+        let r = Recorder::start(dir);
+        open(dir, 1, NodeKind::Witness, 1000).map_err(|e| format!("killed at {k}: {e}"))?;
+        let ops = r.stop();
+        let mut now = disk.clone();
+        for n in 0..=ops.len() {
+            for _ in 0..4 {
+                write_image(dir, &now.cut(&mut rng));
+                let (_, _, b, es) = open(dir, 1, NodeKind::Witness, 1000).map_err(|e| format!("killed at {k} of {}, cut at {n} of {}: {e}", old.len(), ops.len()))?;
+                if (b.0 != 0 && b.0 != base) || es != log[b.0 as usize..] {
+                    return Err(format!("killed at {k}, cut at {n}: base {b:?} and {} entries", es.len()));
+                }
+            }
+            if n < ops.len() {
+                now.apply(&ops[n]);
+            }
+        }
+        if k < old.len() {
+            disk.apply(&old[k]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn power_cut_upgrade() {
+    run("upgrade", &[], 40, upgrade_seed);
+}
+
 #[test]
 fn power_cut_first_start() {
     run("seal", &[0, 0, 3], 24, seal_seed);
