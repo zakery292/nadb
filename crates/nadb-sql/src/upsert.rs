@@ -501,4 +501,16 @@ mod tests {
         d.ok("INSERT INTO g (id, b) VALUES (5, 7) ON DUPLICATE KEY UPDATE a = DEFAULT, b = 8");
         assert_eq!(d.q("SELECT * FROM g ORDER BY id"), "4|5|8|6, 5|6|10|8");
     }
+
+    /// As mysqldump writes a table: 1305 of a function "introduced" before.
+    #[test]
+    fn texts_with_their_character_set_in_a_table() {
+        let d = Db::new();
+        d.ok("CREATE TABLE g (id INT PRIMARY KEY, s VARCHAR(9) DEFAULT (CONCAT(_utf8mb4'a',_utf8mb4'b')), g VARCHAR(20) AS (CONCAT(id,_utf8mb4'-',s)) STORED, CHECK (s <> _utf8mb4'x'))");
+        d.ok("ALTER TABLE g ADD COLUMN l VARCHAR(20) AS (CONCAT(s,_latin1'z' COLLATE latin1_bin))");
+        d.ok("INSERT INTO g (id) VALUES (1)");
+        assert!(d.err("INSERT INTO g (id, s) VALUES (2, 'X')").contains("is violated"));
+        assert_eq!(d.q("SELECT * FROM g"), "1|ab|1-ab|abz");
+        assert!(d.err("CREATE TABLE h (a INT, b INT AS (introduced(a, a)))").contains("FUNCTION introduced does not exist"));
+    }
 }
