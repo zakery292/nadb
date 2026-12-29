@@ -2533,7 +2533,18 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
             };
             let operands = [&e, &lo, &hi];
             let text_and_date = operands.iter().any(|x| matches!(x, Expr::Col(..)) && text(x)) && operands.iter().any(|x| kind(x).is_some());
-            if text_and_date && operands.iter().any(|x| kind(x).is_none() && num_kind(x, sources).is_some()) {
+            let winner = |x: &Expr| matches!(x, Expr::Func(n, _) if n == crate::dates::GREATEST_DATE);
+            let numeric = operands.iter().any(|x| !winner(x) && kind(x).is_none() && num_kind(x, sources).is_some());
+            // GREATEST(date, JSON) exposes text in a text range. A numeric
+            // range needs the winner's date digits for BOTH comparisons.
+            // With a typed day instead, compare all three as moments.
+            if operands.iter().any(|x| winner(x)) && numeric {
+                let digits = |x: Expr| if winner(&x) { Expr::Func(crate::dates::TIME_NUM.into(), vec![x]) } else { number(x) };
+                (e, lo, hi) = (digits(e), digits(lo), digits(hi));
+            } else if operands.iter().any(|x| winner(x)) && operands.iter().any(|x| kind(x).is_some()) {
+                let k = Kind::DateTime { fsp: 6 };
+                (e, lo, hi) = (fit(e, &k)?, fit(lo, &k)?, fit(hi, &k)?);
+            } else if text_and_date && numeric {
                 // When the third operand is numeric, compare the date's digits
                 // with the number at the start of the text.
                 let column = matches!(e, Expr::Col(..)).then(|| kind(&e)).flatten();

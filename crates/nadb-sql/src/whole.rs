@@ -49,6 +49,11 @@ fn of(e: &Expr, sources: &Sources) -> Of {
         (_, Some(Kind::DateTime { fsp })) => Of::DateTime(fsp),
         (_, Some(Kind::Time { fsp })) => Of::Time(fsp),
         _ if is_json(e, sources) => Of::Json,
+        // A date mixed with a document returns text. A neighbouring
+        // COALESCE must acquire its text type even when no collation
+        // marker was necessary on the connection.
+        (Expr::Func(n, a), _) if n == "greatest" && a.iter().any(|x| is_json(x, sources))
+            && a.iter().any(|x| matches!(date_kind(x, sources), Some(Kind::Date | Kind::DateTime { .. }))) => Of::Text,
         _ if crate::binfn::is_hex(e) => Of::Unknown,
         // (A text of a row further out.)
         (Expr::Func(n, a), _) if n == crate::eval::OF_COLLATION || n == crate::eval::OF_MEMBERS => if a.len() == 2 { of(&a[0], sources) } else { Of::Text },
