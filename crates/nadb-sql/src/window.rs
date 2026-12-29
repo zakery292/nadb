@@ -147,8 +147,8 @@ pub(super) fn select(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx
     for e in items.iter().map(|i| &i.0).chain(sel.order_by.iter().map(|o| &o.0)) {
         let mut inside = Ok(());
         walk(e, &mut |x| {
-            if matches!(x, Expr::Func(n, a) if n == ORDER && a.iter().any(|v| whole::unstable_case(v, &sources))) {
-                inside = Err("ordering CASE mixing BIT with a temporal constant is not supported yet in such a comparison".into());
+            if matches!(x, Expr::Func(n, a) if n == ORDER && a.iter().any(|v| whole::unstable_order(v, &sources))) {
+                inside = Err("ordering IF or CASE with an unstable temporal constant is not supported yet".into());
             }
             if let (true, Expr::Func(_, a)) = (is_agg(x) && inside.is_ok(), x) {
                 inside = a.iter().try_for_each(refuse);

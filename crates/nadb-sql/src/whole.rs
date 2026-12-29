@@ -46,6 +46,29 @@ pub(super) fn unstable_case(e: &Expr, sources: &Sources) -> bool {
     bits && moment
 }
 
+/// Sorting these mixed keys can give different ranks to equal constants
+/// when the same rows arrive in a different order. Keep projection and
+/// comparison separate from sort keys, including those inside windows.
+pub(super) fn unstable_order(e: &Expr, sources: &Sources) -> bool {
+    let day = |v: &Expr| matches!(v, Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_)))
+        && matches!(of(v, sources), Of::Date | Of::DateTime(_));
+    let bits = |v: &Expr| matches!(of(v, sources), Of::Bits(_));
+    match about::column(e) {
+        Expr::Func(f, a) if f == "if" && a.len() == 3 => {
+            day(&a[1]) && bits(&a[2]) || bits(&a[1]) && day(&a[2])
+        }
+        Expr::Case { operand: None, arms, otherwise: Some(last) } if arms.first().is_some_and(|(_, v)| day(v))
+            && bits(last) && arms.iter().all(|(_, v)| matches!(of(v, sources), Of::Date | Of::DateTime(_))) => true,
+        Expr::Case { operand: Some(_), arms, otherwise: None } if arms.len() == 2 => {
+            let (_, v) = &arms[1];
+            let small = matches!(&arms[0].1, Expr::Col(q, n) if matches!(super::kind_of(sources, q.as_deref(), n),
+                Some(Kind::Year | Kind::Int { bits: 8..=32, .. })));
+            small && day(v) && matches!(of(v, sources), Of::DateTime(_)) || unstable_case(e, sources)
+        }
+        _ => unstable_case(e, sources),
+    }
+}
+
 /// Under the default collation MySQL 8.0 can put equal TIME
 /// constants on opposite sides of a decimal after the first match.
 pub(super) fn unstable_clock_order(e: &Expr, sources: &Sources) -> bool {

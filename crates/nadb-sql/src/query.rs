@@ -7034,9 +7034,6 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     };
     let sel = &Select { filter: and(sel.filter.clone(), having.clone().filter(|_| !grouped)), having: having.filter(|_| grouped), ..sel.clone() };
     // What is compared with a date is compared as one.
-    if sel.order_by.iter().any(|(e, _)| whole::unstable_case(e, &sources)) {
-        return Err("ordering CASE mixing BIT with a temporal constant is not supported yet in such a comparison".into());
-    }
     let dated = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, false);
     let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
     let original = (&exprs, &sel.order_by);
@@ -7119,6 +7116,9 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     };
     // Resolve aliases and positions, but check the original arms
     // before a decimal has been cast to the common text type.
+    if original.1.iter().any(|(e, _)| whole::unstable_order(alias_of(e).map_or(e, |i| &original.0[i]), &sources)) {
+        return Err("ordering IF or CASE with an unstable temporal constant is not supported yet".into());
+    }
     if crate::rare::names() == "utf8mb4_0900_ai_ci" && original.1.iter().any(|(e, _)| {
         whole::unstable_clock_order(alias_of(e).map_or(e, |i| &original.0[i]), &sources)
     }) {

@@ -3597,6 +3597,26 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
+    fn unstable_sorts_of_temporal_constants_do_not_assign_ranks() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, b BIT(8), i INT, y YEAR, d DATE)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,0,7,2024,'2024-05-06'),(2,2,55,0,2020,NULL),(3,1,7,10,NULL,'2020-01-01')").unwrap();
+        for sql in [
+            "SELECT id FROM t ORDER BY IF(g=1,DATE'2024-05-06',b),id",
+            "SELECT id, DENSE_RANK() OVER (ORDER BY IF(g=1,b,TIMESTAMP'2024-05-06 00:00:00')) FROM t",
+            "SELECT id, CASE g WHEN 1 THEN i WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END k FROM t ORDER BY k,id",
+            "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN y WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END DESC,id",
+            "SELECT id, CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN d ELSE b END k FROM t ORDER BY 2,id",
+        ] {
+            let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!() };
+            let result = crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() });
+            assert!(result.is_err_and(|e| e.contains("not supported yet")), "{sql}");
+        }
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY IF(g=1,d,b),id").len(), 3);
+        assert_eq!(rows(&db, "SELECT IF(g=1,DATE'2024-05-06',b) FROM t ORDER BY id").len(), 3);
+    }
+
+    #[test]
     fn unstable_temporal_case_cannot_choose_rows() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
