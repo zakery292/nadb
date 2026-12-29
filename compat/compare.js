@@ -95,6 +95,9 @@ async function main() {
     return all;
   };
   const count = (list) => Object.values(list).reduce((n, k) => n + k.count, 0);
+  const closeFloats = tallies.flatMap(t => t.closeFloats);
+  console.log(`${closeFloats.length} stored floating point cases within tolerance with different bits (${closeFloats.reduce((n, x) => n + x.cells.length, 0)} cells)`);
+  for (const x of closeFloats) console.log(`  ${x.part}/${run.seed}/${x.where} ${x.sql} ${JSON.stringify(x.cells)}`);
   const seen = total('known'), open = total('open'), fresh = tallies.flatMap((t) => t.fresh), missed = sum((t) => t.missed.length);
   console.log('');
   for (const k of known) if (seen[k.id]) console.log(`${whose(k)} ${String(seen[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`);
@@ -110,7 +113,7 @@ async function main() {
   for (const [id, c] of Object.entries(excused)) console.log(`  ${id} excused ${c.afterWrite} planted reads after writes and ${c.other} other planted answers`);
   if (opt.json) {
     fs.writeFileSync(opt.json, JSON.stringify({
-      at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, known: seen, open, new: fresh,
+      at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, closeFloats, known: seen, open, new: fresh,
       ...(run.plant && { excused }),
       after: tallies.flatMap(t => t.after.map(x => ({ part: t.part.name, ...x }))),
       parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),

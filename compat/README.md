@@ -29,6 +29,25 @@ Addresses are `HOST:PORT`. Passwords are taken from the environment only:
 and rows are made up. `node compare.js --list` shows the parts and the known
 differences; `--help` shows the options.
 
+The driver returns BIGINT and DECIMAL as strings in text and prepared
+answers. The comparison keeps their digits. Whole numbers and text have
+no tolerance. Only two floating point results may use the tolerance for
+the part (by default a relative difference of at most `1e-9`).
+
+For a stored FLOAT or DOUBLE the report also counts answers within that
+tolerance with different bits. It prints the statement ID, row, column
+and hexadecimal bits of both returned values. In JSON see `closeFloats`.
+Each answer counts once even if several cells differ. This diagnostic
+alone does not fail a run. The bits describe the returned values at the
+reported precision. The text protocol may already have rounded a value.
+
+`not-worse.js` compares the returned strings and bytes, including BIGINT
+and DECIMAL digits. Its parameter generator sends numeric literals as
+JavaScript numbers, so use text or a literal SQL expression for input
+outside the exact integer range. `value-order.js` reads DECIMAL with its
+scale and checks full surviving rows. `absolute.js` uses exact equality
+for answers and groups server refusals even if the error codes differ.
+
 - `--seconds 120` runs longer, `--seed 7` asks other questions, `--only
   joins,dates` picks parts, `--jobs 1` is kinder to a small machine.
 - A difference prints its statement and a line such as `--repeat

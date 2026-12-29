@@ -16,7 +16,7 @@ test('the same answer is the same', () => {
   assert.equal(compare(rows([[1, 'a'], [2, null]]), rows([[1, 'a'], [2, null]])), null);
   assert.equal(compare({ done: 'ok 1 changed 0' }, { done: 'ok 1 changed 0' }), null);
   assert.equal(compare({ error: 1062, message: 'x' }, { error: 1062, message: 'y' }), null);
-  assert.equal(compare(rows([[0.1 + 0.2]]), rows([[0.3]])), null);
+  assert.equal(compare(rows([[0.1 + 0.2]], ['double']), rows([[0.3]], ['double'])), null);
   assert.equal(compare(rows([[Buffer.from('a')]]), rows([[Buffer.from('a')]])), null);
 });
 
@@ -52,6 +52,25 @@ test('stored doubles within tolerance are counted without failing', async () => 
   assert.notEqual(t.closeFloats[0].cells[1].nadb, t.closeFloats[0].cells[1].mysql);
   assert.equal(await t.judge('SELECT 1+2', a, b, '7.3'), true);
   assert.equal(t.closeFloats.length, 1);
+});
+
+test('only distinct stored FLOAT bits are reported, including a direct table read', async () => {
+  const t = new Tally({ name: 'sample' }, {});
+  const column = (v, stored) => ({ ...rows([[v]], ['double']), real: [{ bytes: 4, stored }] });
+  assert.ok(await t.judge('SELECT f FROM r', column(1e9, true), column(1e9 + 1, true), '0.1'));
+  assert.ok(await t.judge('SELECT 0.0', column(-0, false), column(0, false), '0.2'));
+  assert.deepEqual(t.closeFloats, []);
+  assert.ok(await t.judge('SELECT f FROM r', column(-0, true), column(0, true), '0.3'));
+  assert.deepEqual(t.closeFloats[0].cells, [{ row: 0, column: 'c0', nadb: '80000000', mysql: '00000000' }]);
+});
+
+test('release cases and stored rows keep all BIGINT and DECIMAL digits', () => {
+  const { same } = require('./absolute');
+  const { deleted } = require('./lib/after');
+  for (const [x, y] of [['1152921504606846976', '1152921504606846977'], ['1000000000.01', '1000000000.02']]) {
+    assert.equal(same(x, y), false);
+    assert.notEqual(deleted([[1, x]], [[1, y]]), deleted([[1, x]], [[1, x]]));
+  }
 });
 
 test('one altered answer is noticed, whatever was altered', () => {

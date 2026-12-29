@@ -11,7 +11,8 @@
 let mysql;
 const V = { x: 'x', one: '1', neg: '-1.5', empty: '', day: '2024-01-01', bx: Buffer.from('x'), b1: Buffer.from('1'), b15: Buffer.from('1.5'), bday: Buffer.from('2024-01-01'), i1: 1, d15: 1.5, date: new Date(Date.UTC(2024, 0, 1)), nul: null, big: 9007199254740993n };
 const COLS = { y: 'INT', n: 'DECIMAL(8,2)', f: 'DOUBLE', d: 'VARCHAR(20)', a: 'DATE', m: 'TIME' };
-const ROWS = [[1, 0, 0, 0, '0', '2024-01-01', '00:00:01'], [2, -1, -1.5, -1.5, '1', '2024-05-01', '10:00:00'], [3, 1, 1.5, 1.5, '2', null, null], [4, 10, 10, 1e3, '20', '2023-01-01', '-01:00:00'], [5, null, null, null, 'x', '2024-01-02', '00:00:00'], [6, 5, 5, 5, null, '1999-12-31', '23:59:59'], [7, 2024, 2024, 20240101, '2024-01-01', '2024-01-01', '20:24:00']];
+// DECIMAL comes back with its scale, even for an integral value.
+const ROWS = [[1, 0, '0.00', 0, '0', '2024-01-01', '00:00:01'], [2, -1, '-1.50', -1.5, '1', '2024-05-01', '10:00:00'], [3, 1, '1.50', 1.5, '2', null, null], [4, 10, '10.00', 1e3, '20', '2023-01-01', '-01:00:00'], [5, null, null, null, 'x', '2024-01-02', '00:00:00'], [6, 5, '5.00', 5, null, '1999-12-31', '23:59:59'], [7, 2024, '2024.00', 20240101, '2024-01-01', '2024-01-01', '20:24:00']];
 // An error of a server in trouble (a lock timeout, a full disk) is no answer.
 const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
 const E = [];
@@ -30,7 +31,7 @@ function histories(e) {
 }
 const { deleted } = require('./lib/after');
 async function one([n, port], part, of) {
-  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, decimalNumbers: true, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = `w_ord_${process.pid}_${part}_${require('crypto').randomBytes(8).toString('hex')}`, out = {};
+  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = `w_ord_${process.pid}_${part}_${require('crypto').randomBytes(8).toString('hex')}`, out = {};
   await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
   for (const mode of ['STRICT_TRANS_TABLES', '']) for (const [ei, e] of only.entries()) for (const [ai, [before, after, values]] of histories(e).entries()) {
     if ((ei + ai) % of !== part) continue;

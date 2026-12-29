@@ -33,10 +33,19 @@ const plans = (mysql, sql, params) => async () => {
   return [other];
 };
 
+// The result can be text or binary. Round FLOAT back to its declared
+// precision before comparing bits, including the sign of zero.
+function bits(v, bytes = 8) {
+  const b = Buffer.alloc(bytes);
+  if (bytes === 4) b.writeFloatBE(v);
+  else b.writeDoubleBE(v);
+  return b.toString('hex');
+}
+
 class Tally {
   constructor(part, opt) {
     this.part = part; this.opt = opt; this.statements = 0; this.refusedByBoth = 0;
-    this.after = []; this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
+    this.closeFloats = []; this.after = []; this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
   }
 
   // Keep the write in the report for replay. Its rules cannot justify
@@ -54,7 +63,14 @@ class Tally {
     }
     const how = { tol: this.part.tol, names: this.part.names };
     this.statements++;
-    let d = compare(a, b, how);
+    const near = [];
+    const close = (row, k, v, w) => {
+      if (!read && !b.real?.[k].stored) return;
+      const nadb = bits(v, a.real?.[k].bytes), mysql = bits(w, b.real?.[k].bytes);
+      if (nadb !== mysql) near.push({ row, column: b.names[k], nadb, mysql });
+    };
+    let d = compare(a, b, { ...how, close });
+    if (near.length) this.closeFloats.push({ part: this.part.name, where, sql, cells: near });
     if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r, read);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
