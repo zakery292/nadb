@@ -326,3 +326,17 @@ test('DELETE differences are classified by the rows lost and by refusals', () =>
   }
   assert.match(describe(report), /NEW differs from MySQL: 4 of 5 cases .*too many 1, too few 1, refuses 1, runs where refused 1/);
 });
+
+test('nested ranges and lists exercise every ordered pair in every position, positive and negative', () => {
+  const { nested } = require('./parts/oneof');
+  const seen = new Set();
+  for (let n = 0; n < 21000; n++) {
+    const { form, place, pair, neg, sql } = nested(random('1234', 'oneof', n), n);
+    assert.match(sql, / BETWEEN | IN /);
+    seen.add([form, place, pair, neg].join('/'));
+  }
+  for (const a of 'tiunfdmhjbeysvrza') for (const b of 'tiunfdmhjbeysvrza')
+    for (const f of ['greatest', 'least', 'coalesce', 'if', 'case', 'concat'])
+      for (const slot of ['value', 'lower', 'upper', 'needle', 'first', 'last'])
+        for (const neg of ['', 'NOT ']) assert.ok(seen.has([f, slot, a + ' ' + b, neg].join('/')));
+});

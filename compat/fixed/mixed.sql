@@ -32,6 +32,38 @@ UPDATE mix_a SET o = o + 1 WHERE GREATEST(d, j) BETWEEN COALESCE(n, t, t) AND e;
 SELECT id, o FROM mix_a ORDER BY id;
 ROLLBACK;
 
+-- Test both the driver and server default collations explicitly.
+SET sql_mode='';
+SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+SELECT id FROM mix_a WHERE GREATEST(d, j) BETWEEN n AND e ORDER BY id;
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE GREATEST(d, j) BETWEEN COALESCE(n, t, t) AND e;
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+CREATE TABLE mix_range (id INT PRIMARY KEY, o INT, d DATE, j JSON, n DECIMAL(8,2), e ENUM('x','0','abc'));
+INSERT INTO mix_range VALUES (3,0,'2020-01-01','[1]',9.50,'abc');
+BEGIN;
+DELETE FROM mix_range WHERE GREATEST(d,j) BETWEEN n AND e;
+SELECT id, o FROM mix_range;
+ROLLBACK;
+PREPARE hit FROM 'UPDATE mix_range SET o=o+1 WHERE GREATEST(d,j) BETWEEN ? AND ?';
+SET @lo=9.5, @hi='abc';
+BEGIN;
+EXECUTE hit USING @lo,@hi;
+SELECT id, o FROM mix_range;
+ROLLBACK;
+ALTER TABLE mix_range ADD COLUMN extra INT;
+BEGIN;
+EXECUTE hit USING @lo,@hi;
+SELECT id, o FROM mix_range;
+ROLLBACK;
+DEALLOCATE PREPARE hit;
+SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+BEGIN;
+DELETE FROM mix_range WHERE GREATEST(d,j) BETWEEN 9.5 AND 'abc';
+SELECT id, o FROM mix_range;
+ROLLBACK;
+
 -- Types of all three operands of a range.
 SELECT id FROM mix_a WHERE CASE WHEN g = 1 THEN d WHEN id > 4 THEN d ELSE u END NOT BETWEEN m AND 18446744073709551615 ORDER BY id;
 SET sql_mode='STRICT_TRANS_TABLES';
