@@ -48,7 +48,7 @@ fn with_node(name: &str, test: impl Fn(Run, &std::path::Path)) {
         c.args(args).env("NADB_CLUSTER", format!("0=D@127.0.0.1:{}:{}", p[0], p[1])).env_remove("NADB_KEY_FILE");
         c
     };
-    let mut node = nadb(&["serve", "--id", "0", "--dir"]).arg(dir.join("data")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut node = nadb(&["serve", "--new-cluster", "--id", "0", "--dir"]).arg(dir.join("data")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let run = |args: &[&str]| {
         let out = nadb(args).output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
