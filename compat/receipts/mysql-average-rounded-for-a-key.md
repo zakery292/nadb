@@ -4,7 +4,7 @@ The average of id is 5.5 and of x 1.9. MySQL looks 6 and 2 up in the index: the 
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 4, 6, 8, 10, 13, 15. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7. MySQL itself gives nadb's answer of step 8 in step 9. MySQL itself gives nadb's answer of step 10 in step 11. MySQL itself gives nadb's answer of step 13 in step 14. MySQL itself gives nadb's answer of step 15 in step 16.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

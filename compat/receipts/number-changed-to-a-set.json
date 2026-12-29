@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T01:04Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, s SMALLINT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 12)"
+  ],
+  [
+   "A",
+   "ALTER TABLE t MODIFY s SET('b', 'a', '12', 'x')"
+  ],
+  [
+   "A",
+   "SELECT s FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "12,x"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "12"
+ ]
+}

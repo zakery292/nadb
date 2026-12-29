@@ -4,7 +4,7 @@ nadb deletes the rows of the child first and always succeeds. MySQL deletes such
 
 **Claim: they differ: either is allowed.** Steps that differ: 6. MySQL itself gives nadb's answer of step 6 in step 5.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

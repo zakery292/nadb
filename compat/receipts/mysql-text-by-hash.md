@@ -4,7 +4,7 @@ The second text is '{', a space, a combining accent and a zero-width joiner: equ
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 4, 6. MySQL itself gives nadb's answer of step 4 in step 5. MySQL itself gives nadb's answer of step 6 in step 7.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

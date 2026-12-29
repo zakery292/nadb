@@ -4,7 +4,7 @@ The same number, given to JSON as a DOUBLE instead of as text, comes out as nadb
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 1. MySQL itself gives nadb's answer of step 1 in step 2.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

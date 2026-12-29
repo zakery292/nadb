@@ -4,7 +4,7 @@ Also with other modes. We had this as accepted; MySQL's error follows its rule f
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 4.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

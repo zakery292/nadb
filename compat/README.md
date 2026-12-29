@@ -9,6 +9,7 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node check.js NADB --against MYSQL` | A list: what drivers do, and the features of MySQL. About ten seconds |
 | `node bank.js NADB[,NADB...]` | Money moved between accounts by many connections, checked against a ledger; one run that has to go wrong |
 | `node receipts.js NADB MYSQL` | The proof of every "MySQL does that too": one table in [receipts](receipts/README.md) |
+| `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
@@ -112,3 +113,10 @@ A case claims one of four things, and the run has to bear it out:
 asks the same thing as step i in other words, and whether `why` is a good reason. Read those.
 
 Some of MySQL's faults hang on its plan. A receipt that forces the plan with statistics or a small table may read otherwise on another 8.0.
+
+## matrix.js
+
+It counts; it is no gate. `known.js` is not asked, nothing is excused, and it ends with 0 whatever it found (2: could not run).
+`--types A,B` takes some types, `--json FILE` writes every answer that is not equal, `--plant` spoils a tenth of the equal
+answers and ends with 1 if one is not noticed. `--write "what nadb was built from"` makes `receipts/matrix.md` anew. It has no
+expected counts: a change for the worse shows as a changed file, to whoever reads it. What it does not cover is at the end of that file.

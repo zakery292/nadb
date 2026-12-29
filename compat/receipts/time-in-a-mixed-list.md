@@ -4,7 +4,7 @@ nadb answers `tm IN (s, '10:0')` otherwise than its own `tm = s OR tm = '10:0'` 
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 3.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

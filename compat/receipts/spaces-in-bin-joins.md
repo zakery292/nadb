@@ -4,7 +4,7 @@ Compared under utf8mb4_bin, which pads with spaces, 'a' = 'a ' (step 13, on both
 
 **Claim: they differ: MySQL is wrong.** Steps that differ: 5, 7, 9, 11. MySQL itself gives nadb's answer of step 5 in step 6. MySQL itself gives nadb's answer of step 7 in step 8. MySQL itself gives nadb's answer of step 9 in step 10. MySQL itself gives nadb's answer of step 11 in step 12.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T00:41Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
