@@ -115,9 +115,13 @@ attached to each release.
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
   without rounding to three decimals. `DOUBLE` and `DECIMAL` do not have this. In work; see
   `compat/receipts`.
+- **A `BETWEEN` with a text and a date column, and a parameter, takes other rows than MySQL.** `DELETE FROM t WHERE NOT (? BETWEEN name AND day)`,
+  with `name` a text and `day` a `DATE`: too many rows for some values, too few for others, in every version until now. Found
+  29 December 2026, it is repaired together with the other comparisons of dates.
 - **After a change of its own table a prepared `DELETE` can run where MySQL refuses it.** `DELETE FROM t WHERE tm BETWEEN ? AND
   IF(?, ?, ?)`, with `tm` a `TIME` and a text that is no time among the values: MySQL refuses it (1292) for some values, nadb deletes.
   So in 58 of 232 statements we tried, on 0.1.0 and on the version before it. Prepare the statement again after the change. Found 29 December 2026.
+  The other way round it refuses `''` beside a number (1292), if a value of another kind was given before the change; MySQL runs it.
 
 ## Limits
 
@@ -214,6 +218,8 @@ attached to each release.
   how to look for it and put it back is in [doc 10](10-mysql-protocol.md), "ALTER TABLE".
 - **Versions before 0.1.0 can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
+- **Versions before 0.1.0 read the parameter of `? BETWEEN text AND number` as a text.** MySQL compares all three as numbers; a
+  `DELETE` took other rows, too many as well.
 - **`ALTER VIEW` in versions before 0.1.0 can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
