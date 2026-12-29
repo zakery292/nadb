@@ -1,0 +1,54 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit d6f5bca",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T03:47Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (k INT PRIMARY KEY, id INT AUTO_INCREMENT UNIQUE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1), (2, 2)"
+  ],
+  [
+   "A",
+   "REPLACE INTO t (id, k) VALUES (NULL, 6), (12, 6), (NULL, 2)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (50)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY k"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s), insert id 2",
+  "ok, 5 row(s), insert id 3",
+  "3",
+  "ok, 1 row(s), insert id 15",
+  "15",
+  "1, 1 / 2, 13 / 6, 12 / 50, 15"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s), insert id 2",
+  "ok, 5 row(s), insert id 3",
+  "3",
+  "ok, 1 row(s), insert id 15",
+  "15",
+  "1, 1 / 2, 13 / 6, 12 / 50, 15"
+ ]
+}

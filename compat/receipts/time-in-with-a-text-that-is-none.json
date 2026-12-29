@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit d6f5bca",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T03:47Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, s VARCHAR(20))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '10:00:00', 'abc'), (2, '11:00:00', '11:0'), (3, '12:00:00', '1:0')"
+  ],
+  [
+   "A",
+   "SELECT id FROM t WHERE tm IN (s, '10:0') ORDER BY id"
+  ],
+  [
+   "A",
+   "UPDATE t SET s = 'hit' WHERE tm IN (s, '10:0')"
+  ],
+  [
+   "A",
+   "DELETE FROM t WHERE tm IN (s, '10:0')"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "1 / 2",
+  "ok, 2 row(s)",
+  "ok, 1 row(s)",
+  "2, 11:00:00, hit / 3, 12:00:00, 1:0"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "1 / 2",
+  "ERROR 1292: Truncated incorrect time value: 'abc'",
+  "ERROR 1292: Truncated incorrect time value: 'abc'",
+  "1, 10:00:00, abc / 2, 11:00:00, 11:0 / 3, 12:00:00, 1:0"
+ ]
+}
