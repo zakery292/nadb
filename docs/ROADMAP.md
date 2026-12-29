@@ -88,6 +88,7 @@ by counting what the reference application's code uses.
 | ✅ M4.2 | `compat/check.js` also measures 767 features next to MySQL: 620 the same, 10 different, 117 refused, 3 never, 17 that are not or cannot be asked (doc 10) |
 | ✅ M4.3 | The application's migrations run from an empty database: seven services, about 1,080 statements, the same 161 tables with the same row counts as on MySQL 8.0; a second run changes nothing. It needed `SHOW COLUMNS`/`SHOW INDEX` to apply `LIKE` and `WHERE` (they were ignored, so migrations skipped their changes), `CREATE INDEX`, `DROP INDEX`, `PREPARE`/`EXECUTE`, `SET @v = (SELECT ...)`, `CHAR(n) BINARY` |
 | ✅ M4.4 | A schema describes itself as on MySQL: the 161 tables of M4.3 give the same `information_schema` columns, indexes and keys, 0 of 3,307 rows different; `SHOW CREATE TABLE` in MySQL's words, or as it was written where that would not make the same table |
+| ✅ M4.5 | Before a release, `scripts/not-worse.sh` compares two programs against MySQL in a fresh directory. It checks every case with MySQL, keeps each parameter history together and prints both versions’ totals by form and DELETE outcome. An incomplete run exits 2. A new refusal or too few deletions where the old program agreed fails the check unless explicitly listed and enabled (doc 13) |
 
 **M5. What programs use of the rest of MySQL**
 
