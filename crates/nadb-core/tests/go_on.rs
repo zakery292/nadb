@@ -50,3 +50,98 @@ fn to_a_node_that_does_not_wait_it_says_nothing() {
     assert!(n.step(MS, Input::GoOn { best: (9, 9) }).is_empty());
     assert!(!n.went_on() && !n.below_vote_bar());
 }
+
+// Two standstills from chaos. Rebuild the voting state with a common prefix
+// and synthetic entries. The third member has lost its files and cannot vote.
+#[test]
+fn the_recovering_node_with_the_only_full_copy_can_lead_after_permission() {
+    use nadb_core::Durability;
+    use std::collections::{BTreeMap, VecDeque};
+
+    for (seed, third, r, term, short, full, led) in [
+        (50, NodeKind::Witness, 0, 6, 4143, 4402, 5),
+        (113, NodeKind::Data, 2, 5, 4493, 4739, 0),
+    ] {
+        let members = vec![(0, NodeKind::Data), (1, NodeKind::Data), (2, third)];
+        let tail: Vec<_> = (short + 1..=full).map(|i| Entry::new(term, i, vec![i as u8])).collect();
+        let recovering = Node::restore(r, members.clone(), Config::default(), 0, seed + r as u64,
+            HardState { term, voted_for: Some(0) }, (short, term - 1), tail.clone());
+        // In seed 50 node 1 had led in term 5. Its election no-op is entry
+        // 4143. It has since learnt of term 6 without voting in it.
+        let other = if led != 0 {
+            let mut n = Node::restore_clean(1, members, Config::default(), 0, seed + 1,
+                HardState { term: led - 1, voted_for: None }, (short - 1, led - 1), vec![]);
+            let now = 60_000 * MS;
+            n.step(now, Input::Tick);
+            for msg in [
+                Message::PreVoteResp { term: led, granted: true, current: led - 1 },
+                Message::Vote { term: led, granted: true },
+                Message::Vote { term, granted: false },
+            ] {
+                for out in n.step(now, Input::Receive { from: r, msg }) {
+                    if let Output::Flush { seq } = out {
+                        n.step(now, Input::FlushDone { seq });
+                    }
+                }
+            }
+            n
+        } else {
+            Node::restore_clean(1, members, Config::default(), 0, seed + 1,
+                HardState { term, voted_for: None }, (short, term - 1), vec![])
+        };
+        assert_eq!(other.flushed_index(), short);
+        assert_eq!((other.term(), other.led(), other.last_term(), other.last_index()), (term, led, term - 1, short));
+        let mut nodes = BTreeMap::from([(r, recovering), (1, other)]);
+        let (mut refused, mut answered, mut ack) = (false, false, None);
+        for ms in (0..60_000).step_by(10) {
+            let now = (60_000 + ms) * MS;
+            let mut q = VecDeque::from([(r, Input::Tick), (1, Input::Tick)]);
+            if ms == 45_000 {
+                assert!(refused && answered && nodes[&r].is_recovering());
+                q.push_back((r, Input::GoOn { best: (term, full) }));
+            }
+            if ms == 55_000 {
+                assert!(nodes[&r].went_on() && nodes[&r].is_leader(), "seed {seed}");
+                q.push_back((r, Input::Write { req: 1, payload: vec![42], level: Durability::Instant }));
+            }
+            while let Some((from, input)) = q.pop_front() {
+                for output in nodes.get_mut(&from).unwrap().step(now, input) {
+                    match output {
+                        Output::Send { to, msg } if nodes.contains_key(&to) => {
+                            if ms < 45_000 {
+                                match &msg {
+                                    Message::PreVoteResp { granted, .. } => {
+                                        assert!(from == r && !granted);
+                                        refused = true;
+                                    }
+                                    Message::RecoveryResp { recovering, .. } => {
+                                        assert!(from == 1 && !recovering);
+                                        answered = true;
+                                    }
+                                    Message::RequestVote { .. } => panic!("early election in seed {seed}"),
+                                    _ => {}
+                                }
+                            }
+                            q.push_back((to, Input::Receive { from, msg }));
+                        }
+                        Output::Flush { seq } => q.push_back((from, Input::FlushDone { seq })),
+                        Output::Ack { req: 1, index, level: Durability::Instant, .. } => ack = Some(index),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(!nodes[&1].is_leader());
+            if ms < 45_000 {
+                assert!(nodes[&r].is_recovering() && nodes.values().all(|n| n.term() == term));
+            }
+        }
+        let last = ack.expect("the new write was never confirmed");
+        assert!(last > full);
+        for n in nodes.values() {
+            assert!(n.commit_index() >= last && n.flushed_index() >= last);
+            for e in &tail {
+                assert_eq!(n.entry(e.index), Some(e));
+            }
+        }
+    }
+}

@@ -114,6 +114,10 @@ def with_a_person():
         return None
     give, key = words[words.index("--give-up-node") + 1], words[words.index("--code") + 1]
     check("it gives up those without files", sorted(give.split(",")) == sorted(map(str, lost)))
+    again, preview = go_on()
+    check("the preview describes the risk at each level", all(f"`{level}`" in said for level in ("fast", "default", "instant")))
+    check("another look gives the same code and nothing has changed",
+          again == 0 and key in preview.split() and not writes() and "somebody gave a node up" not in status())
     check("not with a wrong code", go_on("--give-up-node", give, "--code", "0000-0000-00")[0] != 0)
     check("not another node", go_on("--give-up-node", str(crashed), "--code", key)[0] != 0)
     end(signal.SIGKILL, crashed)
@@ -125,12 +129,36 @@ def with_a_person():
     check("and it still stands still", not writes())
     key = go_on()[1].split()
     key = key[key.index("--code") + 1]
+    print(f"nadb go-on --give-up-node {give} --code {key}", flush=True)
     code, said = go_on("--give-up-node", give, "--code", key)
     print(said, flush=True)
     check("with the right code", code == 0)
     t = until(writes, 30)
     check("every node says so in its status", until(lambda: "somebody gave a node up" in status(), 10) is not None)
     return t
+
+
+def check_notice():
+    """All three report the decision across a restart, until it is acknowledged."""
+    def notice():
+        return next((line for line in status().splitlines() if "somebody gave a node up" in line), "")
+
+    def all_say():
+        return notice().startswith("Nodes 0, 1 and 2 say")
+
+    def restart():
+        end(signal.SIGTERM, *ALL)
+        start(*ALL)
+        check("writes resume after a clean restart", until(writes, 30) is not None)
+
+    check("all three report the decision", until(all_say, 15) is not None)
+    print(notice(), flush=True)
+    restart()
+    check("the decision is still in status", until(all_say, 15) is not None)
+    seen = subprocess.run([BIN, "status", "--seen"], env=ENV, capture_output=True, text=True)
+    check("a person clears it on every node", seen.returncode == 0 and all(f"node {i}: seen" in seen.stdout for i in ALL) and not notice())
+    restart()
+    check("it stays cleared on every node", until(lambda: all(sql(i, "SELECT 1") for i in DATA), 30) is not None and not notice())
 
 
 def after(what, t, most):
@@ -185,6 +213,8 @@ try:
         here = DATA if len(lost) == 1 else [i for i in DATA if i not in lost]
         everybody = lambda: all(sql(i, "SELECT 1") for i in here)
         check(f"nodes {here} answer", until(everybody, 60) is not None)
+        if GOON and NODES == "DDD" and not bad:
+            check_notice()
         if bad:
             print(status(), end="")
         time.sleep(3)
