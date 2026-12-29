@@ -52,6 +52,7 @@ async function run(name, port, tx, idle) {
   try {
     // (Mixed: all three at once. A new Peacekeeper with only an old witness
     // proves no read: docs/16-read-lease.md, 16.8.)
+    if (!old) await fresh.before(bin, `${dir}/1`, () => { start(1); return nodes[1]; });
     start(0); start(2);
     if (old) start(1);
     let k = null;

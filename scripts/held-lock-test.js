@@ -25,6 +25,7 @@ const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', 
   const start = (i) => (nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: P + 6 + n, user: 'root', connectTimeout: 9000 });
   try {
+    await fresh.before(bin, `${dir}/1`, () => { start(1); return nodes[1]; });
     start(0); start(2);
     let a = null;
     for (let i = 0; i < 100 && !a; i++) { try { a = await connect(0); await a.query('CREATE DATABASE f'); } catch { if (a) a.end().catch(() => {}); a = null; await wait(200); } }

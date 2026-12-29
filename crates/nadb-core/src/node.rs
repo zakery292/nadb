@@ -624,7 +624,22 @@ impl Node {
         }
     }
 
+    /// Our own vote is one too: while promised we do not stand, whatever
+    /// answers to an earlier pre-vote come in. We ask again after it.
+    fn may_stand(&mut self) -> bool {
+        if self.promised() && self.majority() > 1 {
+            self.prevotes = None;
+            let et = self.cfg.election_timeout;
+            self.election_due = self.election_due.max(self.promised_until() + self.rng.below(et));
+            return false;
+        }
+        true
+    }
+
     fn start_pre_vote(&mut self) {
+        if !self.may_stand() {
+            return;
+        }
         if (self.last_term(), self.last_index()) < self.vote_bar {
             self.reset_election_timer();
             return;
@@ -657,11 +672,15 @@ impl Node {
 
     /// Bound by a promise to a Peacekeeper (docs/16-read-lease.md): we lead,
     /// or took an Append within an election timeout, or started within one.
-    /// Meanwhile no vote, real or pre-vote, for anyone else, and no term from
-    /// a vote request: the Peacekeeper may be answering reads on that promise.
+    /// Meanwhile no vote, real or pre-vote, for anyone else or ourselves, and
+    /// no term from a vote request: it may be answering reads on that promise.
     fn promised(&self) -> bool {
+        self.role == Role::Leader || self.now < self.promised_until()
+    }
+
+    fn promised_until(&self) -> Micros {
         let et = self.cfg.election_timeout;
-        self.role == Role::Leader || self.now < self.started + et.max(self.promise_before) || self.leader_seen.is_some_and(|t| self.now < t + et)
+        (self.started + et.max(self.promise_before)).max(self.leader_seen.map_or(0, |t| t + et))
     }
 
     /// The `sent` to echo: of the newest Append of this term, if it had one.
@@ -777,6 +796,10 @@ impl Node {
     }
 
     fn start_election(&mut self) {
+        // (Asked here, where the vote is given: nothing gets around it.)
+        if !self.may_stand() {
+            return;
+        }
         if (self.last_term(), self.last_index()) < self.vote_bar {
             // Our log is behind what a majority reported; we cannot win and
             // must not try. Wait for a Peacekeeper to catch us up.
@@ -1092,8 +1115,10 @@ impl Node {
         // (a) A vote request while we are promised is refused in our own
         // term, whose term we do not take (else a pre-vote granted before
         // our last Append, and then the real vote, would end the promise).
-        if let Message::RequestVote { term, .. } = msg {
-            if term > self.term && self.promised() {
+        // Nor in just our term: we may have heard of it since the promise,
+        // from others or before a start.
+        if let Message::RequestVote { .. } = msg {
+            if self.promised() {
                 let t = self.term;
                 self.send(from, Message::Vote { term: t, granted: false });
                 return;
@@ -1219,6 +1244,7 @@ impl Node {
             self.become_follower(term, Some(from));
         } else {
             self.reset_election_timer();
+            self.prevotes = None;
         }
         if self.released != Some((term, from)) {
             self.leader_seen = Some(self.now);
@@ -1323,6 +1349,7 @@ impl Node {
             self.become_follower(term, Some(from));
         } else {
             self.reset_election_timer();
+            self.prevotes = None;
         }
         if self.released != Some((term, from)) {
             self.leader_seen = Some(self.now);

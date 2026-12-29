@@ -88,6 +88,7 @@ async function run(name, bins, body) {
   })());
   try {
     // Node 0 and the witness first, so node 0 leads; then node 1.
+    await fresh.before(bins[1], `${dir}/1`, () => { start(1, bins[1]); return nodes[1]; });
     start(0, bins[0]); start(2, bins[2]);
     if (await lead(0) !== 0) throw new Error('node 0 did not lead');
     start(1, bins[1]);
