@@ -30,7 +30,8 @@ module.exports = {
   'alter-view-keeps-its-definer': { claim: 'same', title: 'ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it does not name',
     why: 'A view reads with the rights of its definer, or, with SQL SECURITY INVOKER, of who asks. Before the repair a plain ALTER VIEW made it one of whoever altered it, with SQL SECURITY DEFINER: after an administrator altered it, everyone who may read the view read with his rights. CREATE OR REPLACE VIEW does start anew, in both.',
     steps: (() => {
-      const shown = "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'";
+      // (Whoever is logged in has another name on every server.)
+      const shown = "SELECT REPLACE(DEFINER, CURRENT_USER(), 'the one logged in') AS definer, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'";
       return all('CREATE TABLE t (id INT PRIMARY KEY, x INT)', "CREATE ALGORITHM = TEMPTABLE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT id FROM t", shown,
         ...['ALTER VIEW v AS SELECT x FROM t', 'ALTER SQL SECURITY DEFINER VIEW v AS SELECT x FROM t', "ALTER ALGORITHM = MERGE DEFINER = 'another'@'%' VIEW v AS SELECT id FROM t", 'ALTER DEFINER = CURRENT_USER VIEW v AS SELECT x FROM t', "CREATE OR REPLACE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT x FROM t WITH CASCADED CHECK OPTION", 'CREATE OR REPLACE VIEW v AS SELECT x FROM t'].flatMap((x) => [x, shown]));
     })() },
