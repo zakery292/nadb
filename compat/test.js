@@ -73,6 +73,13 @@ test('release cases and stored rows keep all BIGINT and DECIMAL digits', () => {
   }
 });
 
+test('the prepared release check keeps adjacent large integer parameters distinct', () => {
+  const { parameters } = require('./not-worse');
+  const [sql, args] = parameters('i IN (1152921504606846976, 1152921504606846977, 5, 1e30)');
+  assert.equal(sql, 'i IN (?, ?, ?, ?)');
+  assert.deepStrictEqual(args, ['1152921504606846976', '1152921504606846977', 5, 1e30]);
+});
+
 test('one altered answer is noticed, whatever was altered', () => {
   const right = rows([[1, 'a'], [2, 'b']]);
   assert.equal(kind(rows([[1, 'a'], [2, 'B']]), right), 'wrong');

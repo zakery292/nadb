@@ -31,7 +31,7 @@
 // Where MySQL refuses the table itself there is nothing to compare.
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
 const [OLD, NEW, MY, LIST, FORMS = 'gckspd', MODES = 'strict,loose'] = process.argv.slice(2);
-if (!MY) { console.error('not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODES]'); process.exit(2); }
+if (require.main === module && !MY) { console.error('not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODES]'); process.exit(2); }
 /// (Lock timeout, deadlock, shutdown, no connection or memory left, disk full, read only, killed, too slow.)
 const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
 /// (Of its own for each run: several may ask one MySQL.)
@@ -190,7 +190,8 @@ const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
 const { same, record, publish } = require('./absolute');
 let EX, mysql, total = 0;
-(async () => {
+module.exports = { parameters };
+if (require.main === module) (async () => {
   mysql = require('mysql2/promise');
   const part = process.env.GATE_PART || '0/1';
   const [index, count] = part.split('/').map(Number);
