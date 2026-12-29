@@ -71,19 +71,29 @@ const nulls = (r) => r.node === null && r.term === null && r.applied === null;
   const setup = await connect(lead.node);
   for (const q of ['CREATE DATABASE f', 'CREATE TABLE f.t (id INT PRIMARY KEY, v INT, w INT, KEY (w))', 'INSERT INTO f.t VALUES (1, 0, 0), (2, 0, 0)', 'CREATE TABLE f.log (id INT PRIMARY KEY AUTO_INCREMENT, node BIGINT, term BIGINT, applied BIGINT)']) await setup.query(q);
 
-  // Nobody writes: what `nadb status` says is what a read must say.
+  // (What a dropped temporary table leaves is swept in entries of its own, some
+  // time after its connection is gone.)
+  const quiet = async () => { for (let l = leader(), n = 0; n < 5;) { await wait(400); const m = leader(); n = m && l && m.applied === l.applied ? n + 1 : 0; l = m; } };
+  // Nobody writes: a read says what `nadb status` says. (The sweep of a
+  // temporary table may still add an entry of its own: then the read lies
+  // between the status before it and the one after, both of one term.)
   const same = (r, l) => l && r.node === l.node && r.term === l.term && r.applied === l.applied;
+  const between = (r, b, a) => b && a && b.node === a.node && b.term === a.term && r.node === b.node && r.term === b.term && r.applied >= b.applied && r.applied <= a.applied;
   for (const n of [0, 1]) {
+    await quiet();
     const c = await connect(n), l = leader();
     const text = await one(c), prepared = (await c.execute(`SELECT v, ${SERVED} FROM f.t WHERE id = ?`, [1]))[0][0];
-    const where = n === l.node ? 'the Peacekeeper' : 'the other node (forwarded)';
-    say(same(text, l), `on the port of ${where}: ${j(text)}, status ${j(l)}`);
-    say(same(prepared, l), `... prepared: ${j(prepared)}`);
     const agg = await one(c, `SELECT COUNT(*) AS n, ${SERVED} FROM f.t`), sub = await one(c, `SELECT d.v, ${SERVED} FROM (SELECT v FROM f.t WHERE id = 1) d`);
-    say(same(agg, l) && same(sub, l), `... with COUNT(*) and over a derived table: ${j([agg, sub])}`);
+    const la = leader();
+    const where = n === l.node ? 'the Peacekeeper' : 'the other node (forwarded)';
+    say(same(text, l) || between(text, l, la), `on the port of ${where}: ${j(text)}, status ${j(l)} then ${j(la)}`);
+    say(same(prepared, l) || between(prepared, l, la), `... prepared: ${j(prepared)}`);
+    say((same(agg, l) && same(sub, l)) || (between(agg, l, la) && between(sub, l, la)), `... with COUNT(*) and over a derived table: ${j([agg, sub])}`);
+    const lb = leader();
     await setup.query('UPDATE f.t SET v = v + 1 WHERE id = 2');
     const after = await one(c);
-    say(after.applied === l.applied + 1, `... after one more write: ${j(after)}`);
+    const lw = leader();
+    say(lb && after.applied === lb.applied + 1 || (lb && between(after, { ...lb, applied: lb.applied + 1 }, lw)), `... after one more write: ${j(after)}, status ${j(lb)} then ${j(lw)}`);
     const none = await one(c, `SELECT ${SERVED}`);
     say(nulls(none), `... with no table: ${j(none)}`);
     const lock = await one(c, `${READ} FOR UPDATE`);
@@ -93,15 +103,13 @@ const nulls = (r) => r.node === null && r.term === null && r.applied === null;
     say(nulls(logged), `... INSERT ... SELECT: ${j(logged)}`);
     await c.query('CREATE TEMPORARY TABLE f.x (a INT)');
     await c.query('INSERT INTO f.x VALUES (1)');
+    const tb = leader();
     const temp = await one(c, `SELECT a, ${SERVED} FROM f.x`);
     const now = leader();
-    say(same(temp, now) || nulls(temp), `... from a temporary table: ${j(temp)}, status ${j(now)}`);
+    say(same(temp, now) || between(temp, tb, now) || nulls(temp), `... from a temporary table: ${j(temp)}, status ${j(tb)} then ${j(now)}`);
     await c.end();
   }
 
-  // (What a dropped temporary table leaves is swept in entries of its own, some
-  // time after its connection is gone.)
-  const quiet = async () => { for (let l = leader(), n = 0; n < 5;) { await wait(400); const m = leader(); n = m && l && m.applied === l.applied ? n + 1 : 0; l = m; } };
 
   // In transactions, on both ports.
   for (const n of [0, 1]) for (const level of ['REPEATABLE READ', 'READ COMMITTED', 'SERIALIZABLE']) {
