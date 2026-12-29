@@ -11,6 +11,7 @@
 // and nadb then agree in every step, also with the step named in `itself`; --write needs a MySQL that shows it.
 // --plant changes each claim and each answer in turn and counts the changes that were not noticed: a test of this tool.
 // NADB_USER, NADB_PWD, MYSQL_USER, MYSQL_PWD (default root, none).
+process.env.TZ = 'UTC'; // the driver sends a Date in this machine's time zone; the same everywhere, or a receipt depends on it
 const fs = require('fs'), path = require('path'), mysql = require('mysql2/promise');
 const cases = require('./receipts/cases.js'), dir = path.join(__dirname, 'receipts');
 const args = process.argv.slice(2), opt = (n) => { const i = args.indexOf(n); return i < 0 ? null : args[i + 1]; };
