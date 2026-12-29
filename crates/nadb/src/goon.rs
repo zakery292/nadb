@@ -96,7 +96,7 @@ fn judge(members: &[(NodeId, NodeKind)], lines: &[Line]) -> Result<(Term, Index)
     let (rows, all) = (best(&mut lines.iter().filter(data)), best(&mut lines.iter()));
     if all > rows {
         return Err(format!(
-            "The witness knows of entries up to {}, and no data node that answers has them: they were confirmed, and a node that does not answer ({}) may have their rows. This command does not give them up. See nadb log compare, and docs/02-write-path.md, part 5",
+            "The witness knows of entries up to {}, and no data node that answers has them: they may have been confirmed, and a node that does not answer ({}) may have their rows. This command does not give them up. See nadb log compare, and docs/02-write-path.md, part 5",
             all.1, names(&gone)
         ));
     }

@@ -686,6 +686,9 @@ fn status(c: &[Member]) {
                 notes.push(w.to_string());
             }
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
+                notes.push(format!("node {}: {error}", m.id));
+            }
             if n("went_on") > 0 {
                 went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
             }

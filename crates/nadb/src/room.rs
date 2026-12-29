@@ -127,7 +127,8 @@ pub fn watch(me: NodeId, dir: &Path, least: Option<u64>, others: Vec<(NodeId, St
     for (id, addr) in others {
         let _ = std::thread::Builder::new().name("room".into()).stack_size(crate::server::SMALL_STACK).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
-            let Ok(s) = crate::request_wait(&addr, "STATUS", Duration::from_secs(2)) else { continue };
+            // An empty poll still retries a warning we could not save.
+            let s = crate::request_wait(&addr, "STATUS", Duration::from_secs(2)).unwrap_or_default();
             crate::waiting::heard(&s);
             // (A node of before this says nothing of it.)
             match crate::field(&s, "disk_low") {

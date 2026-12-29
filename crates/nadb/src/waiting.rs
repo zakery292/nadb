@@ -19,8 +19,11 @@ struct WentOn {
     /// Unix seconds, all after `seen`.
     times: Vec<u64>,
     seen: u64,
+    /// A peer's acknowledgement waiting for disk and the last save error.
+    /// Until then STATUS shows the warnings and only the durable 'seen'.
+    unsaved: Option<(u64, String)>,
 }
-static WENT_ON: Mutex<WentOn> = Mutex::new(WentOn { times: Vec::new(), seen: 0 });
+static WENT_ON: Mutex<WentOn> = Mutex::new(WentOn { times: Vec::new(), seen: 0, unsaved: None });
 /// Two nodes that say so within this time (s) mean the same crash.
 const SAME: u64 = 60;
 /// Held while that file is written.
@@ -112,14 +115,50 @@ pub fn load(dir: &Path) {
     }
 }
 
-/// Serialize writers. STATUS can still read the last durable state during I/O.
-fn update(dir: &Path, change: impl FnOnce(&mut WentOn) -> bool) -> io::Result<()> {
+enum Change {
+    Recovered,
+    Seen,
+    Heard { last: u64, seen: u64 },
+}
+
+/// Serialize writers without holding up STATUS during I/O. Retry pending
+/// peer updates even if the next poll has nothing new to report.
+fn update(dir: &Path, change: Change) -> io::Result<()> {
     let _one = SAVING.lock().unwrap_or_else(|p| p.into_inner());
     let mut next = kept().clone();
-    if change(&mut next) {
-        save(dir, &next)?;
-        *kept() = next;
+    let pending = next.unsaved.take();
+    if let Some((seen, _)) = pending {
+        take_over(&mut next, 0, seen);
     }
+    let changed = match change {
+        Change::Recovered => {
+            // Whatever the clock says, it is after what was seen.
+            next.times.push(unix_now().max(next.seen + 1));
+            true
+        }
+        Change::Seen => {
+            let to = unix_now().max(next.times.last().copied().unwrap_or(0));
+            take_over(&mut next, 0, to)
+        }
+        Change::Heard { last, seen } => take_over(&mut next, last, seen),
+    };
+    if !changed && pending.is_none() {
+        return Ok(());
+    }
+    if let Err(e) = save(dir, &next) {
+        if let Change::Heard { last, .. } = change {
+            // Show a new warning even if we cannot keep it yet. Never
+            // remove an earlier warning on the strength of a failed save.
+            let mut k = kept();
+            if next.times.contains(&last) && !k.times.contains(&last) {
+                k.times.push(last);
+                k.times.sort_unstable();
+            }
+            k.unsaved = Some((next.seen, e.to_string()));
+        }
+        return Err(e);
+    }
+    *kept() = next;
     Ok(())
 }
 
@@ -140,12 +179,7 @@ fn unix_now() -> u64 {
 
 /// The loop must record the warning before going on with the recovered log.
 pub fn went_on(dir: &Path) {
-    update(dir, |k| {
-        // (Whatever the clock says, it is after what was seen.)
-        let at = unix_now().max(k.seen + 1);
-        k.times.push(at);
-        true
-    }).unwrap_or_else(|e| crate::die(&format!("cannot record recovery in {}: {e}", dir.join(FILE).display())));
+    update(dir, Change::Recovered).unwrap_or_else(|e| crate::die(&format!("cannot record recovery in {}: {e}", dir.join(FILE).display())));
     eprintln!("nadb: {LOST}");
 }
 
@@ -153,7 +187,7 @@ pub fn went_on(dir: &Path) {
 pub fn heard(status: &str) {
     let Some(dir) = DIR.get() else { return };
     let n = |k| crate::field(status, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    if let Err(e) = update(dir, |k| take_over(k, n("went_on"), n("went_on_seen"))) {
+    if let Err(e) = update(dir, Change::Heard { last: n("went_on"), seen: n("went_on_seen") }) {
         eprintln!("nadb: {}: {e}. Will try again on the next status", dir.join(FILE).display());
     }
 }
@@ -175,10 +209,7 @@ fn take_over(k: &mut WentOn, last: u64, seen: u64) -> bool {
 
 /// `nadb status --seen`: all up to now. The others hear of it.
 pub fn seen(dir: &Path) -> io::Result<()> {
-    update(dir, |k| {
-        let to = unix_now().max(k.times.last().copied().unwrap_or(0));
-        take_over(k, 0, to)
-    })
+    update(dir, Change::Seen)
 }
 
 fn when(secs: u64) -> String {
@@ -189,7 +220,10 @@ fn when(secs: u64) -> String {
 /// or it was seen), how often, and up to when it was seen.
 pub fn json() -> String {
     let k = kept();
-    format!("\"waits\":\"{}\",\"went_on\":{},\"went_on_times\":{},\"went_on_seen\":{}", crate::server::esc(&now()), k.times.last().unwrap_or(&0), k.times.len(), k.seen)
+    let error = k.unsaved.as_ref().map_or_else(String::new, |(_, e)| {
+        format!("\"went_on_error\":\"not saved on this node: {}\",", crate::server::esc(e))
+    });
+    format!("\"waits\":\"{}\",{error}\"went_on\":{},\"went_on_times\":{},\"went_on_seen\":{}", crate::server::esc(&now()), k.times.last().unwrap_or(&0), k.times.len(), k.seen)
 }
 
 /// One sentence for all nodes that say so: (node, last time, how often).
@@ -229,9 +263,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nadb-went-on-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let at = 1_766_998_800;
-        *kept() = WentOn { times: vec![at - 3_600, at], seen: 5 };
+        *kept() = WentOn { times: vec![at - 3_600, at], seen: 5, unsaved: None };
         save(&d, &kept()).unwrap();
-        *kept() = WentOn { times: vec![], seen: 0 };
+        *kept() = WentOn { times: vec![], seen: 0, unsaved: None };
         load(&d); // the next start
         assert!(json().ends_with("\"went_on\":1766998800,\"went_on_times\":2,\"went_on_seen\":5"), "{}", json());
         let said = told_by(&[(0, at, 2), (2, at - 1, 1)]).unwrap();
@@ -240,7 +274,7 @@ mod tests {
         assert!(seen(&d.join("missing")).is_err());
         assert_eq!(kept().times, [at - 3_600, at]);
         seen(&d).unwrap();
-        *kept() = WentOn { times: vec![], seen: 0 };
+        *kept() = WentOn { times: vec![], seen: 0, unsaved: None };
         load(&d);
         assert!(kept().seen > at && kept().times.is_empty() && told_by(&[]).is_none());
         std::fs::remove_dir_all(&d).unwrap();
@@ -310,7 +344,7 @@ mod tests {
 
     #[test]
     fn the_others_have_it_and_that_it_was_seen() {
-        let mut k = WentOn { times: vec![], seen: 0 };
+        let mut k = WentOn { times: vec![], seen: 0, unsaved: None };
         assert!(take_over(&mut k, 1_000, 0) && k.times == [1_000]);
         assert!(!take_over(&mut k, 1_001, 0) && k.times == [1_000], "the same crash");
         assert!(take_over(&mut k, 2_000, 0) && k.times == [1_000, 2_000]);

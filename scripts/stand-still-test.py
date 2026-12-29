@@ -11,6 +11,9 @@ back, does the cluster go on, with every confirmed write?
                                          it stands still, `nadb go-on` says what
                                          can be lost, a wrong or an old code does
                                          nothing, and the right one gets it going
+  NODES=DDW LEVEL=instant GOON=1 WHO=followed scripts/stand-still-test.py
+                                         if the witness is ahead, it must
+                                         refuse and give no code
 
 NADB_BIN, PORT (the first of 15, default 19000), NODES (a letter for each, D or
 W, default DDD; with four the healthy ones are enough, so no WAYOUT), LEVEL (default, instant), WHO (led, followed: was the healthy
@@ -19,7 +22,7 @@ node the Peacekeeper? three nodes, or five with GOON). Needs the mysql client.
 Not counted as bad: with five nodes the two that lost their files wait for each
 other, for each wants to hear all others first (crates/nadb/src/rebuild.rs).
 """
-import os, shutil, signal, subprocess, sys, tempfile, threading, time
+import json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 E = os.environ.get
@@ -102,6 +105,32 @@ def check(what, good):
 def go_on(*more):
     r = subprocess.run([BIN, "go-on", *more], env=ENV, capture_output=True, text=True)
     return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def witness_ahead():
+    """A witness can have the last entries without knowing if they committed."""
+    if (NODES, LEVEL, WHO) != ("DDW", "instant", "followed"):
+        return False
+
+    def last(i):
+        addr = ENV["NADB_CLUSTER"].split(",")[i].split("@")[1].split(":")[0]
+        with socket.create_connection((addr, P + N + i), timeout=3) as link:
+            link.sendall(b"STATUS\n")
+            s = json.loads(link.makefile().readline())
+            return s["last_term"], s["last"]
+
+    witness = last(2)
+    if witness <= last(crashed):
+        return False
+    code, said = go_on()
+    print(said, flush=True)
+    why = (f"The witness knows of entries up to {witness[1]}, and no data node that answers has them: "
+           f"they may have been confirmed, and a node that does not answer (node {lost[0]}) may have their rows. "
+           "This command does not give them up. See nadb log compare, and docs/02-write-path.md, part 5.")
+    check("the witness is ahead and go-on refuses without a code",
+          code == 1 and said.splitlines()[-1:] == [why] and "--code" not in said)
+    check("it still refuses writes", not writes())
+    return True
 
 
 def with_a_person():
@@ -201,6 +230,8 @@ try:
     t = until(writes, 60)
     if GOON:
         check(after("all are back", t, 60), t is None)
+        if witness_ahead():
+            sys.exit(1 if bad else 0)
         t = with_a_person()
         check(after("a person gave them up", t, 30), t is not None)
     elif WAYOUT:
