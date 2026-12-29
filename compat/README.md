@@ -95,6 +95,17 @@ MySQL replay demonstrates that exact alternative. A broad predicate
 pattern gives no such evidence. Keep display-only changes visible
 separately when the underlying value agrees.
 
+In a seed 1234 plant run on 0.1.0 covering `between`, `kept`,
+`modes`, `presets` and `titles`, all 1,730 spoils were noticed.
+Zero planted table reads were excused. These ten other spoils still
+matched rules. The counts below are for that run only.
+
+| Rule | Excused | Proposed failure and reason |
+| --- | ---: | --- |
+| `parameter-after-its-table-changed` | 3 | Fail a lost row. The precision of LEAST cannot change the number returned by a projection. |
+| `having-a-repeated-group` | 1 | Fail an invented empty answer in place of an error. A grouping bug alone cannot establish the columns and rows of an accepted query. |
+| `set-read-when-it-runs` | 6 | Fail changed cells, row counts and missing rows unless the exact effect on the session is verified. The SET text cannot prove those effects. |
+
 ## check.js
 
 Each feature in `features.js` has a small set of statements and one result:

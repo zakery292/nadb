@@ -60,11 +60,80 @@ attached to each release.
 
 ### Which rows a write changes
 
-An equal affected count can hide a different choice of rows. On 0.1.0
-against MySQL 8.0.45, the extra table reads found **no previously
-invisible write** in these three samples of compare.js. They did show
-the state left by 1,632 writes for which an earlier answer already differed.
-These are observations, not additional entries in the allowed list.
+**A known predicate error could hide a different row after a write.**
+The checker used the SQL of a write to classify the result of reading the
+table. Even an unrelated change to another column could pass with
+`--allow-open`. The [separate read check](../compat/README.md#which-rules-can-hide-a-row-after-a-write)
+reports every such difference. No exemption was added.
+
+In particular, **a prepared DELETE on a TIME list can remove extra rows**.
+In `between/1234/184.1`, `DELETE FROM bt WHERE h IN (?, ?)` given the text
+`10203` and NULL left two rows where MySQL kept three. In
+`between/1235/138.1` only one of three survived. See also
+`between/1236/23.1` and `between/1236/103.1`. Check the keys on a
+disposable copy before using such a write.
+
+Replaying the original `between` and `jsondocs` samples on 0.1.0
+(`e9e6f71`) and main (`032c424`, identical code at `7f1645d`) against
+MySQL 8.0.45 found **21 previously excused reads of 19 writes**
+on each build. The same reads differ on the joint SQL repair (`b80289a`).
+The table gives `round.statement` within each part and seed. Both the
+single-document read and the full table differed for each JSON insert.
+One text differed in its trailing digits. These counts describe observed
+values, including formatting differences.
+
+| Part and seed | Rule that excused the read | IDs |
+| --- | --- | --- |
+| between/1234 | `no-date-beside-a-date` | 82.1, 111.1, 124.1 |
+| between/1234 | `between-with-null` | 86.1 |
+| between/1234 | `prepared-times-in-a-list` | 121.1, 175.1, 181.1, 184.1 |
+| between/1235 | `no-date-beside-a-date` | 226.1, 230.1, 247.1 |
+| between/1235 | `prepared-times-in-a-list` | 138.1 |
+| between/1236 | `no-date-beside-a-date` | 124.1 |
+| between/1236 | `between-with-null` | 77.1 |
+| between/1236 | `prepared-times-in-a-list` | 23.1, 103.1 |
+| between/1236 | `prepared-decimal-as-text` | 46.1 |
+| jsondocs/1235 | `json-last-digit` | 0.120 (twice) |
+| jsondocs/1236 | `json-last-digit` | 7.75 (twice) |
+
+The original timed samples reached 803, 1,049 and 750 statements in
+`between`, and 4,206, 7,017 and 6,164 in `jsondocs`. For this replay the
+stop condition used each original statement count. The old rule totals
+on 0.1.0 reconcile exactly with the remaining exemptions plus these reads.
+
+**A prepared write can store the name of a dropped database.**
+In `presets`, `UPDATE ... SET v = IFNULL(DATABASE(), 'none')` could
+store the previous database name after a drop. The old
+`database-dropped` exception matched both subsequent reads in each
+of 518.0, 518.1, 519.0 and 519.1. The part uses the same cases for
+all seeds. Use a short test database name so the generated name fits
+the 20-character column. A longer name can produce a length error.
+
+The same rule also covered 88 differences of error code per seed.
+Both servers refused these reads. The IDs have suffixes .0 and .1
+on rounds 506–507, 512–513, 518–519, 524–525, 648–651, 668–671,
+688–691, 708–711, 728–731, 748–751, 788–791 and 808–811.
+Rounds 506, 512, 518 and 524 each have two such reads per suffix.
+
+Across seeds 1234, 1235 and 1236 the original sample therefore had
+**45 excused reads with different values or rows** on each build
+(21 above plus 8 per seed in `presets`), and **264 excused error-code
+differences**. The 45 reads span 31 part/seed/statement IDs. Repeated
+reads and the same fixed cases under different seeds are included.
+
+For a separate timed recheck we ran 12 seconds per random part and
+21,000 rounds of `ONEOF=all` per seed. We repeated `presets` with short
+database names on all three builds. In these timed samples each build
+had 8, 10 and 9 excused reads with changed values or rows, respectively,
+plus the same 88 error-code differences per seed. Besides the fixed cases
+these were `jsondocs/1235/0.120` twice and `between/1236/23.1` once.
+The timed samples reached different numbers of statements. Use the IDs
+above to repeat particular cases regardless of machine speed.
+
+**Extra reads and extra exemptions count different things.** In the
+original three samples, reading the complete table also showed the
+state left by 1,632 writes for which an earlier answer already differed.
+An earlier checker could observe that difference and still excuse it.
 [All round ids by seed](../compat/write-cases.txt) include the 42 cases where
 oneof got equal packets and different rows. The previous id and o check
 already found all 42, including 1234/4610, 1235/4893, 1235/17003 and
