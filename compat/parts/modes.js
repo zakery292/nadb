@@ -31,12 +31,12 @@ const scenarios = [
 ];
 module.exports = {
   name: 'modes', about: 'prepared statements after a change of sql_mode, database, character set or time zone', second: true, tables: ['md', 'mo'],
-  async run({ tally, opt, random, open }) {
+  async run({ tally, opt, named, random, open }) {
     for (let s = opt.at ? opt.at[0] : 0; s < (opt.at ? opt.at[0] + 1 : scenarios.length); s++) {
       const { list, from, to } = scenarios[s];
       const steps = [from, ...TEXT, ...RUN, ...list, ...list, AFTER, to, ...RUN, ...list, ...list, AFTER, from, ...RUN, ...list, AFTER];
       const turn = steps.indexOf(to), back = steps.lastIndexOf(from);
-      const [a, b] = await Promise.all(['nadb', 'mysql'].map((at) => play(steps, at, opt.db, open)));
+      const [a, b] = await Promise.all(['nadb', 'mysql'].map((at) => play(steps, at, named, open)));
       for (const [i, step] of steps.entries()) {
         const sql = typeof step === 'string' ? step : step[0], at = i > back ? `${to} after the prepare, and back; ` : i > turn ? `${to} after the prepare; ` : '';
         if (opt.at) opt.log(`${sql}\n  -- nadb:  ${text(a[i])}\n  -- mysql: ${text(b[i])}`);
@@ -47,13 +47,13 @@ module.exports = {
 };
 module.exports.names = true;
 
-async function play(steps, at, db, open) {
+async function play(steps, at, named, open) {
   const c = await open(at), out = [];
-  const ask = (sql, params) => c.ask(sql.replace(/\{db\}/g, db), params);
+  const ask = (sql, params) => c.ask(named(sql), params);
   try {
-    for (const d of [db, `${db}_two`]) for (const sql of [`DROP TABLE IF EXISTS ${d}.md`, `CREATE TABLE ${d}.md (id INT PRIMARY KEY, k VARCHAR(10), n INT, d DATE, t TIMESTAMP NULL)`,
-      `INSERT INTO ${d}.md VALUES (1, 'k', 1, '2024-01-01', '2024-01-01 02:00:00'), (2, '${d === db ? 'one' : 'two'}', 2, NULL, '2024-05-01 02:00:00')`, `DROP TABLE IF EXISTS ${d}.mt, ${d}.mo`]) await ask(sql);
-    await ask(`CREATE TABLE ${db}.mo (id INT PRIMARY KEY)`); await ask(`CREATE TABLE ${db}_two.mt (id INT PRIMARY KEY)`);
+    for (const d of ['{db}', '{db}_two']) for (const sql of [`DROP TABLE IF EXISTS ${d}.md`, `CREATE TABLE ${d}.md (id INT PRIMARY KEY, k VARCHAR(10), n INT, d DATE, t TIMESTAMP NULL)`,
+      `INSERT INTO ${d}.md VALUES (1, 'k', 1, '2024-01-01', '2024-01-01 02:00:00'), (2, '${d === '{db}' ? 'one' : 'two'}', 2, NULL, '2024-05-01 02:00:00')`, `DROP TABLE IF EXISTS ${d}.mt, ${d}.mo`]) await ask(sql);
+    await ask('CREATE TABLE {db}.mo (id INT PRIMARY KEY)'); await ask('CREATE TABLE {db}_two.mt (id INT PRIMARY KEY)');
     for (const step of steps) out.push(typeof step === 'string' ? await ask(step) : await ask(...step));
   } finally { c.close(); }
   return out;

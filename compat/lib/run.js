@@ -107,27 +107,37 @@ const fixed = (file) => fs.readFileSync(path.join(__dirname, '..', 'fixed', file
 /** opt: { nadb, mysql, db, seed, seconds, plant, at: [round, number] or null, log } */
 async function runPart(part, opt) {
   const tally = new Tally(part, opt), t0 = Date.now();
-  if (part.second) for (const at of [opt.nadb, opt.mysql]) await makeDatabase(at, `${opt.db}_two`);
+  // (Its own: parts run side by side, and each drops the one it had. One name
+  // for all of them took it from the others, and what both servers refuse
+  // counts as the same.)
+  const two = `${opt.db}_${part.name}_two`;
+  if (part.second) for (const at of [opt.nadb, opt.mysql]) await makeDatabase(at, two);
   const nadb = await new Server('nadb', opt.nadb, opt.db).open();
   const mysql = await new Server('mysql', opt.mysql, opt.db).open().catch((e) => { nadb.close(); throw e; });
   tally.mysql = mysql;
-  const named = (sql) => sql.replace(/\{db\}/g, opt.db);
+  const named = (sql) => sql.replace(/\{db\}_two/g, two).replace(/\{db\}/g, opt.db);
   const both = (sql, params) => Promise.all([nadb.ask(named(sql), params), mysql.ask(named(sql), params)]);
   const drop = async () => { for (const t of [...(part.tables || [])].reverse()) await both(`DROP TABLE IF EXISTS ${t}`); };
   const say = (sql, a, b) => { if (opt.at) opt.log(`${sql};${a ? `\n  -- nadb:  ${text(a)}\n  -- mysql: ${text(b)}` : ''}`); };
   try {
-    if (part.run) await part.run({ tally, opt, random, open: async (at) => new Server(at, opt[at], opt.db).open() });
+    if (part.run) await part.run({ tally, opt, named, random, open: async (at) => new Server(at, opt[at], opt.db).open() });
     else if (part.file) {
       const list = fixed(part.file);
       for (let i = 0; i < list.length && (!opt.at || i <= opt.at[1]); i++) {
-        const [sql, params] = list[i].replace(/\{db\}/g, opt.db).split(' -- with ');
+        const [sql, params] = named(list[i]).split(' -- with ');
         const [a, b] = await both(sql, params && JSON.parse(params));
         say(list[i], a, b);
         await tally.judge(list[i], a, b, `0.${i}`, random(opt.seed, part.name, i, 'plant'), plans(mysql, sql, params && JSON.parse(params)));
       }
     } else await rounds();
     await drop();
-    if (part.second) for (const at of [opt.nadb, opt.mysql]) await dropDatabase(at, `${opt.db}_two`);
+    if (part.second) {
+      for (const c of [nadb, mysql]) {
+        const { rows } = await c.ask(`SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '${two}'`);
+        if (Number(rows?.[0]?.[0]) !== 1) throw new Error(`${two} went away while ${part.name} ran (another compare.js with the same --db?): its answers are worth nothing`);
+      }
+      for (const at of [opt.nadb, opt.mysql]) await dropDatabase(at, two);
+    }
   } finally { nadb.close(); mysql.close(); }
   tally.ms = Date.now() - t0;
   return tally;
