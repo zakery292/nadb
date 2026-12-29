@@ -28,6 +28,10 @@ fn erased_stores_cannot_keep_confirmations_alive_in_the_checker() {
     let r = run_seed(cfg);
     assert_eq!((r.stats.acks_default, r.stats.acks_instant), (87, 29));
     assert_eq!(r.stats.gone_default, 87);
+    assert_eq!(r.stats.default_losses.total(), 87);
+    assert_eq!(r.stats.instant_losses.total(), 29);
+    assert_eq!(r.stats.default_losses.one_copy, 54);
+    assert_eq!(r.stats.instant_losses.one_copy, 25);
     assert_eq!(r.violations.iter().filter(|v| v.contains("LOST Instant WRITE")).count(), 29);
 }
 
@@ -64,6 +68,42 @@ fn a_wait_for_a_person_cannot_skip_the_loss_check() {
     cfg.wipes = true;
     let r = run_seed(cfg);
     assert_eq!(r.stats.waits, 1);
-    assert!(r.stats.lost_fast > 0);
-    assert!(r.stats.instant_losses.wiped >= 2);
+    assert_eq!(r.stats.lost_fast, 7);
+    assert_eq!(r.stats.instant_losses.wiped, 2);
+    assert_eq!(r.stats.default_losses.one_copy, 3);
+    assert_eq!(r.stats.instant_losses.one_copy, 2);
+}
+
+#[test]
+fn erasure_of_the_only_copy_is_visible_even_when_waiting_is_correct() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nadb-sim"))
+        .args(["--wipes", "--start", "24", "--seeds", "1", "--threads", "1"])
+        .output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let reason = "confirmed on ONE data copy (the other data node was away), that disk erased";
+    for expected in [
+        format!("{reason} 3 (21.429 per 1000)"),
+        format!("{reason} 2 (40.000 per 1000)"),
+        "fast lost 7 of 62 (112.903 per 1000)".to_owned(),
+    ] {
+        assert!(text.contains(&expected), "{text}");
+    }
+}
+
+#[test]
+fn a_lost_instant_write_without_an_erased_disk_is_a_fault() {
+    let three = parse_topology("3d").unwrap();
+    for seed in 1..=40 {
+        let mut cfg = SimConfig::new(seed, Mode::Chaos, three.clone());
+        cfg.plant_no_flush = true;
+        let r = run_seed(cfg);
+        let lost = &r.stats.instant_losses;
+        if lost.total() > 0 {
+            assert_eq!(lost.unexplained, lost.total());
+            assert!(!r.ok());
+            return;
+        }
+    }
+    panic!("the planted flush failure caused no loss");
 }

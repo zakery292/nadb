@@ -1825,20 +1825,28 @@ impl Sim {
             let msg = format!("PILE-UP: {n} messages still on the link {link:?} with nothing to send");
             self.checker.fail(self.now, msg);
         }
-        self.check_progress();
-        // Even an intentional wait can leave no copy of an acknowledged
-        // write. A witness remembers the position but cannot return its data.
+        if self.nobody_has_it() {
+            self.checker.stats.waits += 1;
+        } else {
+            self.check_progress();
+        }
+        // Even an intentional wait must pass the consistency and loss checks.
+        // Every data node's engine must agree on the common prefix.
         let data = self.data_nodes();
+        for w in data.windows(2) {
+            let (a, b) = (&self.nodes[w[0] as usize].applied, &self.nodes[w[1] as usize].applied);
+            let common = a.len().min(b.len());
+            if let Some(i) = (0..common).find(|&i| a[i] != b[i]) {
+                self.checker.violations.push(format!(
+                    "DIVERGENCE: nodes {} and {} applied different entries at index {}", w[0], w[1], i + 1));
+            }
+        }
         let longest = data.iter().map(|d| &self.nodes[*d as usize].applied).max_by_key(|a| a.len()).cloned().unwrap_or_default();
         self.count_losses(&longest);
     }
 
     fn check_progress(&mut self) {
         let now = self.now;
-        if self.nobody_has_it() {
-            self.checker.stats.waits += 1;
-            return;
-        }
         self.checker.stats.stalls += self.could_go_on() as u64;
         // Liveness: once healed, the group must confirm writes again within 3 s
         // (or 60% of a shorter heal phase).
@@ -1863,16 +1871,6 @@ impl Sim {
             if self.alive(d) && have < top {
                 self.checker.violations.push(format!(
                     "CONVERGENCE: data node {} applied {} of {} after the quiet end of the run and {} s more", d, have, top, DRAIN / 1_000_000));
-            }
-        }
-        // Every data node's engine must agree on the common prefix.
-        let data = self.data_nodes();
-        for w in data.windows(2) {
-            let (a, b) = (&self.nodes[w[0] as usize].applied, &self.nodes[w[1] as usize].applied);
-            let common = a.len().min(b.len());
-            if let Some(i) = (0..common).find(|&i| a[i] != b[i]) {
-                self.checker.violations.push(format!(
-                    "DIVERGENCE: nodes {} and {} applied different entries at index {}", w[0], w[1], i + 1));
             }
         }
     }
@@ -1918,9 +1916,13 @@ impl Sim {
             let erased = self.erased.get(&(d.index, d.checksum));
             // Require evidence of this very entry on a wiped data disk,
             // and of erasure of every known holder at confirmation.
-            let wiped = erased.is_some_and(|disks| d.had.iter().all(|id| disks.get(id).is_some_and(|t| *t >= d.at)));
+            let wiped = erased.is_some_and(|disks| {
+                d.had.iter().all(|id| disks.get(id).is_some_and(|t| *t >= d.at))
+            });
+            let one_copy = wiped && d.had.len() == 1;
             if d.level == Durability::Instant {
                 if wiped {
+                    counts.one_copy += one_copy as u64;
                     counts.wiped += 1;
                     told.push(format!("{}; flushed copies wiped", line("LOST")));
                 } else {
@@ -1929,12 +1931,13 @@ impl Sim {
                 }
                 continue;
             }
-            // Keep the old chaos counter and failure policy. An overlap
+            // Keep the historical counter for comparisons. An overlap
             // can precede the reply and later also be followed by a crash.
             let excess = !strict && self.many_down >= d.at;
             if excess { stats.gone_default += 1; }
-            if stats.waits != 0 && wiped && !d.down_at_confirmation {
+            if !d.down_at_confirmation && wiped && (one_copy || stats.waits != 0) {
                 counts.wiped += 1;
+                counts.one_copy += one_copy as u64;
                 told.push(line("LOST, COPIES WIPED:"));
                 continue;
             }

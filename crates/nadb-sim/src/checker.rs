@@ -29,6 +29,8 @@ pub struct Acked {
 pub struct Losses {
     pub overlap: u64,
     pub wiped: u64,
+    /// Subset of wiped. One data copy at confirmation for this level.
+    pub one_copy: u64,
     pub excess: u64,
     pub unexplained: u64,
     pub kept: u64,
@@ -42,6 +44,7 @@ impl Losses {
     pub fn add(&mut self, other: &Self) {
         self.overlap += other.overlap;
         self.wiped += other.wiped;
+        self.one_copy += other.one_copy;
         self.excess += other.excess;
         self.unexplained += other.unexplained;
         self.kept += other.kept;
@@ -69,8 +72,8 @@ pub struct Stats {
     pub snapshots: u64,
     /// Nodes that came back without files and got new ones.
     pub rebuilds: u64,
-    /// `default` writes that are gone because more nodes failed than that
-    /// level survives (counted: Mode::Chaos).
+    /// Historical chaos counter. A crash left a majority impaired at or
+    /// after confirmation. This overlaps the causes in default_losses.
     pub gone_default: u64,
     /// Votes given by a data node while it recovered.
     pub votes_again: u64,
