@@ -10,6 +10,8 @@
 //!     copy are cut off, and the next start finishes them or drops the copy
 //!   --late: again and again, the Peacekeeper stands still and is back while
 //!     votes asked for in its absence are on their way over slow links
+//!   --doubles: messages are doubled on a full link too, as until 29 December
+//!     2026 (a storm of the simulator's own making in some seeds)
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 //!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
 //!   --mixed-timeouts (each node its own election timeout),
@@ -48,6 +50,7 @@ fn main() {
     let spent = flag("--spent");
     let copies = flag("--copies");
     let late = flag("--late");
+    let doubles = flag("--doubles");
     let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
@@ -65,6 +68,7 @@ fn main() {
         c.spent = spent;
         c.copies = copies;
         c.late = late;
+        c.doubles = doubles;
         c.cut = cut;
         c
     };

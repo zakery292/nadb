@@ -62,6 +62,8 @@ pub struct SimConfig {
     pub copies: bool,
     /// Play the scenario `late_begin` again and again.
     pub late: bool,
+    /// Double messages on a full link too (see `DOUBLED`): can be a storm.
+    pub doubles: bool,
     /// Some take-overs of a copy are cut off between the emptied log and the
     /// new base. True: the next start drops the copy, as it did until 29
     /// December 2026; false: it finishes the take-over.
@@ -89,6 +91,7 @@ impl SimConfig {
             spent: false,
             copies: false,
             late: false,
+            doubles: false,
             cut: None,
         }
     }
@@ -288,6 +291,13 @@ const TICK: Micros = 1_000;
 const DRAIN: Micros = 30_000_000;
 /// A healthy run uses well under 1M events; far more means a message storm.
 const MAX_EVENTS: u64 = 3_000_000;
+/// A link with this many messages on their way doubles none. (Doubling 30 % of
+/// the Appends and of their answers makes each round of them 1.7 times as
+/// many, whatever the nodes do. Past this, only they can make more.)
+const DOUBLED: usize = 64;
+/// The most on one link when all is written and sent (measured, both ways of
+/// a link together: 29 in 180 runs).
+const AT_REST: usize = 50;
 /// Caps memory: a storm fills the queue long before it burns the event budget.
 const MAX_QUEUE: usize = 100_000;
 const CLIENT_TIMEOUT: Micros = 500_000;
@@ -322,6 +332,8 @@ pub struct Sim {
     fig8: Option<Fig8>,
     spent: Option<Spent>,
     copy: Option<Copy>,
+    /// How many messages are on their way, by link.
+    flying: BTreeMap<(NodeId, NodeId), usize>,
     /// Links that are slow now, and by how much.
     late: BTreeMap<(NodeId, NodeId), Micros>,
     /// The Peacekeeper that stands still meanwhile, and until when at most.
@@ -418,6 +430,7 @@ impl Sim {
             fig8: None,
             spent: None,
             copy: None,
+            flying: BTreeMap::new(),
             late: BTreeMap::new(),
             still: None,
             last_snap: Vec::new(),
@@ -605,6 +618,7 @@ impl Sim {
                 }
             }
             Event::Deliver { from, to, msg } => {
+                *self.flying.get_mut(&(from, to)).expect("it was sent") -= 1;
                 if self.alive(to) && !self.blocked.contains(&(from, to)) {
                     self.step(to, Input::Receive { from, msg });
                 }
@@ -849,7 +863,9 @@ impl Sim {
             self.trace_msg(from, to, &msg, None);
             return;
         }
-        let copies = if self.rng.chance(self.dup_ppm) { 2 } else { 1 };
+        let flying = self.flying.entry((from, to)).or_insert(0);
+        let copies = if self.rng.chance(self.dup_ppm) && (*flying < DOUBLED || self.cfg.doubles) { 2 } else { 1 };
+        *flying += copies;
         for _ in 0..copies {
             let lat = if self.rng.chance(20_000) {
                 self.rng.between(5_000, 50_000) // occasional slow packet: reordering
@@ -1586,6 +1602,12 @@ impl Sim {
     }
 
     fn final_checks(&mut self) {
+        // Nobody writes any more: an Append that brings about an answer that
+        // brings about an Append for nothing would still go round.
+        if let Some((link, n)) = self.flying.iter().max_by_key(|(_, n)| **n).filter(|(_, n)| **n > AT_REST) {
+            let msg = format!("PILE-UP: {n} messages still on the link {link:?} with nothing to send");
+            self.checker.fail(self.now, msg);
+        }
         let now = self.now;
         if self.nobody_has_it() {
             self.checker.stats.waits += 1;
