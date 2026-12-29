@@ -54,6 +54,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
   or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
   without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
+- **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
+  one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
+  waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
+  but nothing is answered either. Seen in the simulator (2 of 100 runs with crashes, power cuts and wiped disks together).
 - **Versions before 0.1.0 can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
   missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
   confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
