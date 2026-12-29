@@ -1958,8 +1958,8 @@ pub(super) fn rows_spread(sources: &Sources, filter: &[Expr], stable: bool, top:
         if let Some((by, w)) = top.filter(|(_, w)| list.len() > *w) {
             // (Stable, and a thread's rows come by place.)
             list.sort_by(|a, b| by(&a.1, &b.1).then(a.0.cmp(&b.0)));
-            charge.sub(list.drain(w..).map(|(_, o)| size(&o)).sum());
-        }
+            list.drain(w..).map(|(_, o)| size(&o)).sum()
+        } else { 0 }
     };
     let again = || {
         parts.lock().unwrap().clear();
@@ -1978,14 +1978,14 @@ pub(super) fn rows_spread(sources: &Sources, filter: &[Expr], stable: bool, top:
                 return Err("too many rows".into());
             }
             if top.is_some_and(|(_, w)| room.is_err() || fresh > 4 << 20 || list.len() > w.saturating_mul(2).saturating_add(100)) {
-                cut(&mut list);
+                let dropped = cut(&mut list);
                 fresh = 0;
-                return charge.add(0);
+                return charge.after_cut(if room.is_err() { n } else { 0 }, dropped);
             }
             room
         });
         if ok {
-            cut(&mut list);
+            charge.sub(cut(&mut list));
             parts.lock().unwrap().push(list);
         }
     });
