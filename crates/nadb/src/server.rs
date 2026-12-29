@@ -3247,6 +3247,7 @@ impl Asker {
                             *(match w { "user" => &mut who.user, "host" => &mut who.host, _ => &mut who.from }) = String::from_utf8_lossy(&b).into_owned();
                         }
                         _ if t == "ro" => who.read_only = true,
+                        _ if t == "nodb" => who.no_database = true,
                         _ if t == "safe" => who.safe_updates = true,
                         _ if t == "lax" => who.lax = true,
                         _ => who.manual_commit |= t == "manual",

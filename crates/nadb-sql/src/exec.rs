@@ -159,6 +159,8 @@ pub struct Outcome {
 pub struct Session {
     /// Database that unqualified table names belong to.
     pub database: String,
+    /// The client chose none (`database` is one of the server's then).
+    pub no_database: bool,
     /// LAST_INSERT_ID() of this connection.
     pub last_insert_id: u64,
     /// ROW_COUNT() and FOUND_ROWS() of this connection's last statement.

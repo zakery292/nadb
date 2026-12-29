@@ -676,11 +676,18 @@ it is the default: nadb would forget it.
   themselves, are written with backslashes, `quote` in `mysql.rs`.)
   A prepared statement keeps of its prepare, as in MySQL: how sql_mode reads it, the
   database (`DATABASE()` too) and the collation of its texts and parameters; it takes
-  the rest, as the time zone and the strict modes, from the session it runs in. MySQL
-  refuses a prepare that names no table or column of the database, and the program
-  prepares again; nadb finds out at the execute, so the next one after such an error
-  reads the statement again in the session as it is. (`@@collation_connection` in a
-  prepared statement says that of the prepare, in MySQL the current one.)
+  the rest, as the time zone and the strict modes, from the session it runs in. This is
+  set once, at the prepare (`kept.rs`), and nothing changes it later: neither an error
+  nor a table that was dropped and made again. That no database was chosen is kept
+  too: such a statement never takes a later one. What a prepared `SET` or `USE` changes
+  in the session stays changed.
+- **Refused at the prepare**, as in MySQL: a statement that cannot be read (1064), one
+  that needs a database when none is chosen (1046), and one that reads or writes a table
+  that is not there (1146). If this node does not have the table, the Peacekeeper is
+  asked first. An account without a right to the table hears of that at the execute,
+  whether it is there or not. An unknown column (1054) and a wrong value in a `SET` are
+  still found at the execute only. (Without a prepare, a name without a database is
+  one of the database `main` when none is chosen; MySQL says 1046.)
 - **time_zone**: an offset from -13:59 to +14:00, `SYSTEM` or `UTC` (nadb's own
   time is UTC), or the name of a loaded zone (see "Named time zones"); another
   is 1298, as in a MySQL without zone tables. `NOW()`
@@ -745,10 +752,12 @@ was renamed into its place, on the table itself and through views. Prepare the
 statement again after such a change and it finds only '007'. Three things
 move the type on, there and here: a number given beside a VARCHAR
 counts from the next change of the table on; a NULL in the first execution
-after a change gives the parameter the type the column has by then; and a statement
-that was refused at its first executions (no such table) is prepared anew. The
+after a change gives the parameter the type the column has by then; and an
+execution that was refused (no such table or column) lets go of it. Only the types
+move: the statement means the same database as at its prepare. The
 part `kept` of `compat/compare.js` compares kept statements over random
-changes; receipts: `compat/receipts/kept-statement-*.md`.
+changes, the part `presets` what a prepared statement keeps of the session and
+what it leaves there; receipts: `compat/receipts/kept-*.md`.
 
 The types are worked out at the prepare, on the node that the client is
 connected to, from its own copy of the tables. That copy can be a moment
@@ -1177,7 +1186,7 @@ Other than MySQL:
 `PREPARE name FROM 'text' | @v`, `EXECUTE name [USING @a, ...]` and
 `DEALLOCATE | DROP PREPARE name` are kept per connection (`named_stmt` in
 `mysql.rs`) and count towards the same limits as a driver's prepared
-statements. The text is read at PREPARE (1064 there, as MySQL) and runs as
+statements. The text is read at PREPARE (`Conn::prepare`, the same for a driver's) and runs as
 if it had been sent, with every check. PREPARE inside PREPARE: 1295.
 
 `SET @v = (SELECT ...)` reads its tables as any SELECT, with the account's

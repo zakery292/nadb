@@ -97,6 +97,10 @@ impl Own {
         self.tables.is_empty()
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        self.tables.contains_key(name)
+    }
+
     pub fn clear(&mut self) {
         self.tables.clear();
         self.changes += 1;
@@ -176,12 +180,6 @@ impl Typed {
         let (held, again) = std::mem::take(&mut self.before);
         self.held = held;
         self.redo |= again || unknown;
-    }
-
-    /// Were its types known at the prepare? (Then a table that is gone at the
-    /// first execution is no reason to prepare it anew.)
-    pub fn known(&self) -> bool {
-        self.held.is_some()
     }
 
     /// Types by this node's catalog, if it is another one than the last time:

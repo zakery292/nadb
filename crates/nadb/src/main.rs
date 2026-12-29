@@ -73,6 +73,7 @@ mod install;
 mod room;
 mod rowsec;
 mod tokens;
+mod kept;
 mod auth;
 mod snapshot;
 mod sysinfo;
