@@ -15,7 +15,14 @@
 //!   --mixed-timeouts (each node its own election timeout),
 //!   --lose-promise (some restarts find no promise file), and to see what
 //!   breaks: --lease-percent 75, --plant-promise-now (without the file,
-//!   only the election timeout of now is waited)
+//!   only the election timeout of now is waited), --plant-no-flush (the disk
+//!   says that it has flushed, and has not)
+//!
+//! A confirmed write that no store has at the end is LOST; KEPT BUT NOT
+//! READABLE, if it is on a disk and no node leads who could go on without it;
+//! and a `default` one is LOST, MORE FAILURES THAN PROMISED, if every node that
+//! had it crashed since, and a majority was impaired at one time. A seed with
+//! an `instant` write of any of these words is bad.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +55,7 @@ fn main() {
     let spent = flag("--spent");
     let copies = flag("--copies");
     let late = flag("--late");
+    let plant_no_flush = flag("--plant-no-flush");
     let cut = get("--cut").map(|c| c == "drop");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
@@ -66,6 +74,7 @@ fn main() {
         c.copies = copies;
         c.late = late;
         c.cut = cut;
+        c.plant_no_flush = plant_no_flush;
         c
     };
 
@@ -117,6 +126,7 @@ fn main() {
                 t.rollbacks += r.stats.rollbacks;
                 t.overwritten_default += r.stats.overwritten_default;
                 t.overwritten_fast += r.stats.overwritten_fast;
+                t.gone_default += r.stats.gone_default;
                 t.events += r.stats.events;
                 t.compactions += r.stats.compactions;
                 t.snapshots += r.stats.snapshots;
@@ -141,9 +151,9 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, default gone by more failures than promised {}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.gone_default, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
     );
     for (s, v) in f.iter().take(10) {
         println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());

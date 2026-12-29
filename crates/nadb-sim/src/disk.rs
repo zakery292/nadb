@@ -92,6 +92,14 @@ impl SimDisk {
         self.epoch += 1;
     }
 
+    /// Is this entry there for good, whatever happens but the loss of the disk?
+    pub fn keeps(&self, index: Index, checksum: u64) -> bool {
+        if index <= self.base.0 {
+            return self.state.get(index as usize - 1).is_some_and(|s| s.1 == checksum);
+        }
+        replay(self.base.0, &self.ops[..self.durable]).get((index - self.base.0) as usize - 1).is_some_and(|e| e.checksum == checksum)
+    }
+
     /// The last entry of the log as written.
     pub fn last(&self) -> Index {
         match self.ops.last() {

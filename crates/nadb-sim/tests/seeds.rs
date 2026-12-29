@@ -113,6 +113,27 @@ fn a_spent_vote_with_five_members() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
+/// The words for a write that no store has. 78: node 1 has the `instant` ones
+/// on its disk and waits, the other two lost their disks. With a disk that only
+/// says that it has flushed they are LOST, and nothing else is said of them.
+#[test]
+fn lost_or_only_not_readable() {
+    let words = |cfg| {
+        let v = run_seed(cfg).violations;
+        let n = |start: &str| v.iter().filter(|v| v.starts_with(start)).count();
+        (n("LOST Instant"), n("KEPT BUT NOT READABLE Instant"), n("LOST, MORE FAILURES THAN PROMISED: Default"), n("LOST Default"))
+    };
+    let three = |s| SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap());
+    assert_eq!(words(SimConfig { copies: true, late: true, wipes: true, ..three(78) }), (0, 18, 3, 0));
+    let (mut lost, mut kept) = (0, 0);
+    for s in 1..41 {
+        let w = words(SimConfig { plant_no_flush: true, ..three(s) });
+        lost += (w.0 > 0) as u32;
+        kept += w.1;
+    }
+    assert!(lost > 5 && kept == 0, "{lost} seeds with a loss, {kept} writes said to be kept");
+}
+
 /// The same seed must give the same run, event for event, or seeds are useless.
 #[test]
 fn deterministic() {

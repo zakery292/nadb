@@ -66,6 +66,8 @@ pub struct SimConfig {
     /// new base. True: the next start drops the copy, as it did until 29
     /// December 2026; false: it finishes the take-over.
     pub cut: Option<bool>,
+    /// A planted fault: the disk says that it has flushed, and has not.
+    pub plant_no_flush: bool,
 }
 
 impl SimConfig {
@@ -90,6 +92,7 @@ impl SimConfig {
             copies: false,
             late: false,
             cut: None,
+            plant_no_flush: false,
         }
     }
 }
@@ -277,6 +280,14 @@ struct Fig8 {
     stage: u8,
 }
 
+/// A confirmed `default` write: when, and the data nodes that had it then.
+struct Default {
+    at: Micros,
+    index: Index,
+    checksum: u64,
+    had: Vec<NodeId>,
+}
+
 struct Client {
     busy: Option<(u64, Vec<u8>)>,
     guess: Option<NodeId>,
@@ -297,6 +308,12 @@ pub struct Sim {
     /// Peacekeeper committed, by the term of the one that said so (to find
     /// a stale read).
     acked_by_term: BTreeMap<Term, Index>,
+    /// Every `default` write that was confirmed, by its request.
+    defaults: BTreeMap<u64, Default>,
+    /// When each node last crashed or lost its files (not: was stopped).
+    crashed: Vec<Micros>,
+    /// When a crash last left a majority impaired at the same time.
+    many_down: Micros,
     restart_rng: SmallRng,
     cfg: SimConfig,
     core_cfg: Config,
@@ -422,8 +439,12 @@ impl Sim {
             still: None,
             last_snap: Vec::new(),
             acked_by_term: BTreeMap::new(),
+            defaults: BTreeMap::new(),
+            crashed: Vec::new(),
+            many_down: 0,
             restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
         };
+        sim.crashed = vec![0; sim.nodes.len()];
         if sim.cfg.trace {
             sim.timeline = Some(RefCell::new(Vec::new()));
             sim.last_snap = vec![String::new(); sim.nodes.len()];
@@ -612,7 +633,9 @@ impl Sim {
             Event::FlushDone { node, inc, seq, mark } => {
                 let n = &mut self.nodes[node as usize];
                 if n.node.is_some() && n.inc == inc {
-                    n.disk.complete_flush(mark);
+                    if !self.cfg.plant_no_flush {
+                        n.disk.complete_flush(mark);
+                    }
                     self.step(node, Input::FlushDone { seq });
                 }
             }
@@ -949,6 +972,12 @@ impl Sim {
         let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
         self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
         self.checker.on_ack(self.now, req, index, level, degraded, &payload, entry.as_ref());
+        if let (Durability::Default, Some(e)) = (level, &entry) {
+            // (An entry at or below the base of a log is settled there.)
+            let has = |n: &Node| index <= n.snapshot_index() || n.entry(index).is_some_and(|x| x.checksum == e.checksum);
+            let had = self.data_nodes().into_iter().filter(|d| self.nodes[*d as usize].node.as_ref().is_some_and(has)).collect();
+            self.defaults.insert(req, Default { at: self.now, index, checksum: e.checksum, had });
+        }
         if self.checker.strict(level) {
             if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
                 let e = self.acked_by_term.entry(t).or_default();
@@ -1016,6 +1045,12 @@ impl Sim {
         self.checker.stats.crashes += 1;
         self.checker.stats.lost_unflushed_ops += lost as u64;
         self.log(|| format!("{} node {} (lost {} unflushed log ops)", if clean { "STOP" } else { "CRASH" }, id, lost));
+        if !clean || self.nodes[id as usize].wiped.is_some() {
+            self.crashed[id as usize] = self.now;
+            if self.impaired_count() > (self.nodes.len() - 1) / 2 {
+                self.many_down = self.now;
+            }
+        }
         self.snapshot(id);
         let back = self.now + self.rng.between(20_000, 800_000);
         self.schedule(back, Event::Restart { node: id });
@@ -1643,8 +1678,53 @@ impl Sim {
             match longest.get(i as usize - 1) {
                 Some(&(_, c)) if c == a.checksum => {}
                 Some(_) => self.checker.violations.push(format!("LOST {:?} WRITE req {} at index {}: replaced", a.level, a.req, i)),
-                None => self.checker.violations.push(format!("LOST {:?} WRITE req {} at index {}: missing (longest applied {})", a.level, a.req, i, longest.len())),
+                None => {
+                    let what = self.missing(i, a.checksum);
+                    self.checker.violations.push(format!("{} {:?} WRITE req {} at index {}: missing (longest applied {}){}", what.0, a.level, a.req, i, longest.len(), what.1));
+                }
             }
+        }
+        if self.cfg.mode == Mode::Chaos {
+            self.gone_defaults(&longest);
+        }
+    }
+
+    /// The word for a confirmed write that no store has. It is on a disk, and
+    /// nobody leads who could go on without it: kept. Else it is lost.
+    fn missing(&self, index: Index, checksum: u64) -> (&'static str, String) {
+        let on: Vec<NodeId> = self.data_nodes().into_iter().filter(|d| self.nodes[*d as usize].disk.keeps(index, checksum)).collect();
+        if on.is_empty() || self.current_leader().is_some() {
+            return ("LOST", String::new());
+        }
+        ("KEPT BUT NOT READABLE", format!(", on the disk of {on:?}"))
+    }
+
+    /// `default` writes that no store has, with any number of crashes at once.
+    /// The run is bad if no majority was impaired at one time since: the level
+    /// survives that. Else the loss is allowed, as ever; it is told in a run
+    /// that is bad anyway.
+    fn gone_defaults(&mut self, longest: &[(Term, u64)]) {
+        let (mut bad, mut told) = (Vec::new(), Vec::new());
+        for (req, d) in &self.defaults {
+            if longest.get(d.index as usize - 1).is_some_and(|x| x.1 == d.checksum) {
+                continue;
+            }
+            let (word, on) = self.missing(d.index, d.checksum);
+            let too_many = self.many_down >= d.at;
+            let all = d.had.iter().all(|n| self.crashed[*n as usize] >= d.at);
+            let line = |w: &str| format!("{w} Default WRITE req {req} at index {}{on}; had by {:?} when confirmed", d.index, d.had);
+            match (word, too_many) {
+                ("LOST", false) => bad.push(line("LOST")),
+                ("LOST", true) => {
+                    self.checker.stats.gone_default += 1;
+                    told.push(line(if all { "LOST, MORE FAILURES THAN PROMISED:" } else { "LOST" }));
+                }
+                (w, _) => told.push(line(w)),
+            }
+        }
+        self.checker.violations.append(&mut bad);
+        if !self.checker.violations.is_empty() {
+            self.checker.violations.append(&mut told);
         }
     }
 }
