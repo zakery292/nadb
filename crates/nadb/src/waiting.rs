@@ -3,12 +3,22 @@
 //! what was on its disks after a majority had crashed.
 
 use nadb_core::{NodeId, NodeKind};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use nadb_store::disk::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static WHY: Mutex<String> = Mutex::new(String::new());
-static WENT_ON: AtomicU64 = AtomicU64::new(0);
+/// When this node went on after a majority had crashed (Unix seconds), until a
+/// person says that it was seen. Kept in the file too: people restart nodes
+/// just then.
+static WENT_ON: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Held while that file is written or removed.
+static SAVING: Mutex<()> = Mutex::new(());
+pub const FILE: &str = "went-on";
+/// The node's directory.
+pub static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// What this node knows of the others.
 pub struct Seen<'a> {
@@ -22,7 +32,9 @@ pub struct Seen<'a> {
 
 fn nodes(v: &[NodeId]) -> String {
     let l: Vec<String> = v.iter().map(|i| i.to_string()).collect();
-    format!("node{} {}", if v.len() == 1 { "" } else { "s" }, l.join(" and "))
+    let (last, first) = l.split_last().map_or((String::new(), &[][..]), |(a, b)| (a.clone(), b));
+    let first = if first.is_empty() { String::new() } else { format!("{} and ", first.join(", ")) };
+    format!("node{} {first}{last}", if v.len() == 1 { "" } else { "s" })
 }
 
 /// (An error of MySQL's has room for 511 bytes.)
@@ -69,16 +81,86 @@ pub fn now() -> String {
 
 pub const LOST: &str = "a majority of the nodes had crashed, and the cluster went on with what was on their disks: writes confirmed at `default` or `fast` in the last moment before may be missing, those at `instant` are not";
 
-pub fn went_on() {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs());
-    WENT_ON.store(t, Ordering::Relaxed);
-    eprintln!("nadb: {LOST}");
+fn times() -> MutexGuard<'static, Vec<u64>> {
+    WENT_ON.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// For STATUS: the reason ("": none), and when it went on (0: it did not,
-/// since this start).
+/// At the start: what was not seen yet.
+pub fn load(dir: &Path) {
+    let _ = DIR.set(dir.to_path_buf());
+    match std::fs::read_to_string(dir.join(FILE)) {
+        Ok(t) => *times() = t.lines().filter_map(|l| l.split(' ').next()?.parse().ok()).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => eprintln!("nadb: {}: {e}", dir.join(FILE).display()),
+    }
+    if let Some(at) = times().last() {
+        eprintln!("nadb: not seen by anybody yet (nadb status --seen): at {} UTC {LOST}", when(*at));
+    }
+}
+
+/// The file says what `WENT_ON` does.
+fn save(dir: &Path) -> io::Result<()> {
+    let _one = SAVING.lock().unwrap_or_else(|p| p.into_inner());
+    let (at, text) = (dir.join(FILE), times().iter().map(|t| format!("{t} {} UTC: {LOST}\n", when(*t))).collect::<String>());
+    if text.is_empty() {
+        match disk::remove_file(&at) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        }
+    } else {
+        let tmp = dir.join("went-on.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        disk::rename(&tmp, &at)?;
+    }
+    disk::sync_dir(dir)
+}
+
+/// Said by the loop, which does not wait for the disk.
+pub fn went_on(dir: &Path) {
+    times().push(SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs()));
+    eprintln!("nadb: {LOST}");
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        if let Err(e) = save(&dir) {
+            eprintln!("nadb: {}: {e}. After the next start this node does not know of it", dir.join(FILE).display());
+        }
+    });
+}
+
+/// `nadb status --seen`, for one node.
+pub fn seen(dir: &Path) -> io::Result<()> {
+    let had = std::mem::take(&mut *times());
+    save(dir).inspect_err(|_| {
+        // (One that came meanwhile stays behind it.)
+        let mut t = times();
+        let new = std::mem::replace(&mut *t, had);
+        t.extend(new);
+    })
+}
+
+fn when(secs: u64) -> String {
+    nadb_sql::eval::format_utc(secs * 1_000_000)[..19].to_string()
+}
+
+/// For STATUS: the reason ("": none); when it last went on (0: never, or it
+/// was seen) and how often.
 pub fn json() -> String {
-    format!("\"waits\":\"{}\",\"went_on\":{}", crate::server::esc(&now()), WENT_ON.load(Ordering::Relaxed))
+    let t = times();
+    format!("\"waits\":\"{}\",\"went_on\":{},\"went_on_times\":{}", crate::server::esc(&now()), t.last().unwrap_or(&0), t.len())
+}
+
+/// One sentence for all nodes that say so: (node, last time, how often).
+pub fn told_by(nodes_: &[(NodeId, u64, u64)]) -> Option<String> {
+    let last = nodes_.iter().map(|n| n.1).max()?;
+    let often = match nodes_.iter().map(|n| n.2).max() {
+        Some(n) if n > 1 => format!(", {n} times"),
+        _ => String::new(),
+    };
+    let ids: Vec<NodeId> = nodes_.iter().map(|n| n.0).collect();
+    let (who, last) = (nodes(&ids), when(last));
+    Some(format!("{}{} say{}{often}, last at {last} UTC: {LOST}. This stays until somebody has seen it: nadb status --seen", who[..1].to_uppercase(), &who[1..], if ids.len() == 1 { "s" } else { "" }))
 }
 
 #[cfg(test)]
@@ -97,6 +179,25 @@ mod tests {
         assert!(say(0, &[], &[]).contains("nodes 1 and 2 do not answer it; try another node"));
         assert!(say(0, &[1, 2], &[]).ends_with("try another node"));
         let five: Vec<_> = (0..5).map(|i| (100 + i, d)).collect();
+        assert_eq!(nodes(&[0, 1, 2]), "nodes 0, 1 and 2");
         assert!(why(&Seen { me: 100, members: &five, heard: vec![101, 102], crashed: vec![100, 101, 102] }).len() < 500);
+    }
+
+    #[test]
+    fn it_stays_until_it_was_seen() {
+        let d = std::env::temp_dir().join(format!("nadb-went-on-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        *times() = vec![1_766_995_200, 1_766_998_800];
+        save(&d).unwrap();
+        times().clear();
+        load(&d); // the next start
+        assert!(json().ends_with("\"went_on\":1766998800,\"went_on_times\":2"), "{}", json());
+        let said = told_by(&[(0, 1_766_998_800, 2), (2, 1_766_998_799, 1)]).unwrap();
+        assert!(said.starts_with("Nodes 0 and 2 say, 2 times, last at 2025-12-29 09:00:00 UTC: a majority"), "{said}");
+        seen(&d).unwrap();
+        assert!(!d.join(FILE).exists());
+        load(&d);
+        assert!(json().ends_with("\"went_on\":0,\"went_on_times\":0") && told_by(&[]).is_none());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

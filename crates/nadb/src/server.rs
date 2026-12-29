@@ -237,6 +237,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
     let last = log.last().map_or(base, |e| (e.index, e.term));
     let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
+    crate::waiting::load(&opts.dir);
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
@@ -2255,7 +2256,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             }
             if !went_on && node.went_on() {
                 went_on = true;
-                crate::waiting::went_on();
+                crate::waiting::went_on(&opts.dir);
             }
             crate::accounts::set_in_step(node.kind() == NodeKind::Data && led && (node.is_leader() || apply_q.is_empty()));
         }
@@ -3478,6 +3479,16 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
             if words.next().is_some_and(|w| w.eq_ignore_ascii_case("REBUILD")) && from.is_some_and(|f| words.next() != Some(f.to_string().as_str())) {
                 let _ = w.write_all(b"{\"ok\":false,\"error\":\"REBUILD is for the node itself\"}\n").and_then(|_| w.flush());
                 return;
+            }
+            if l == "SEEN" && writer.is_none() {
+                let said = match crate::waiting::seen(&crate::waiting::DIR.get().cloned().unwrap_or_default()) {
+                    Ok(()) => "{\"ok\":true}\n".to_string(),
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}\n", esc(&e.to_string())),
+                };
+                if w.write_all(said.as_bytes()).and_then(|_| w.flush()).is_err() {
+                    return;
+                }
+                continue;
             }
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
