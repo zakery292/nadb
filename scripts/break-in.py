@@ -154,7 +154,8 @@ def other_address():
     return os.environ.get("DRILL_OTHER") or (a[0][1] if a else None)
 OTHER = other_address()
 def refused(what, words, *a, e=env):
-    r = subprocess.run([BIN, "serve", "--id", "0", "--dir", f"{DIR}/none", *a], env=e, capture_output=True, text=True, timeout=10)
+    # (A new cluster, or an empty directory would be the reason, not `what`.)
+    r = subprocess.run([BIN, "serve", "--new-cluster", "--id", "0", "--dir", f"{DIR}/none", *a], env=e, capture_output=True, text=True, timeout=10)
     ok(what, r.returncode == 1 and words in r.stderr, r.stderr.strip()[-110:])
 refused("a node on the network does not start", "--insecure-lan", e=env | {"NADB_CLUSTER": f"0=D@192.0.2.1:{P}:{P + 100}"})
 refused("nor a console or a MySQL port there", "takes a cluster key", "--http", f"0.0.0.0:{HTTP[0]}")
@@ -331,7 +332,7 @@ for c in (["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
     subprocess.run(["openssl", *c], cwd=DIR, check=True, capture_output=True)
 kill(1); start(1, [A], ["--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key"]); up(A)
 ok("a certificate from an authority", sql("SELECT 1", password="root-pw", node=1, tls=strict(f"{DIR}/ca.pem"))[0])
-refused("one with another's key", "", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key")
+refused("one with another's key", "KeyMismatch", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/ca.key")
 os.chmod(f"{DIR}/own.key", 0o644); refused("a key others can read", "chmod 600", "--key-file", A, "--tls-cert", f"{DIR}/own.pem", "--tls-key", f"{DIR}/own.key")
 kill(1); TLS = "on"; start(1, [A]); up(A)
 
