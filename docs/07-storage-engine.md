@@ -171,6 +171,10 @@ Installing then pauses the core briefly and does, in order:
 3. swap the store directories and reopen; only then the marker and the store
    before (`store.old`) go.
 
+A copy is not taken over when the log has reached its index meanwhile (the
+Peacekeeper changed and the new one still had the entries): what the log has
+past it was confirmed, and must not go with it.
+
 What a start does after a crash is decided in `start.rs`, before anything is
 changed: a marked copy that is whole is installed if its index is the log base
 or past the end of the log (step 2 empties the log before it writes the base,

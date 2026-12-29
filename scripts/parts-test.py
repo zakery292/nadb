@@ -237,7 +237,7 @@ def harm(store, how):
         put(store + "/MANIFEST", open(NEW_MANIFEST, "rb").read())
 
 
-STEPS = ["copied", "marked", "base", "aside", "swapped", "settled", "removing"]
+STEPS = ["copied", "marked", "emptied", "base", "aside", "swapped", "settled", "removing"]
 HARMS = ["whole", "gone", "no-table", "no-MANIFEST", "old-MANIFEST", "bad-block", "bad-mark"]
 
 
@@ -254,23 +254,31 @@ def took_over(d, step, how):
     put(f"{d}/0/hardstate", slot(1000).ljust(512, b"\0") + slot(1001).ljust(512, b"\0"))
     if at >= 1:
         put(copy + "/SNAPSHOT", summed(index, term))
-    if at >= 2:
+    if at == 2:
+        # (The log goes first, then comes the new base.)
+        base, bterm = log_says(f"{d}/0")[:2]
+        cuts = struct.unpack_from("<Q", open(f"{d}/0/flushed", "rb").read(), 16)[0]
+        put(f"{d}/0/flushed", summed(base, bterm, cuts + 1).ljust(512, b"\0"))
+        shutil.rmtree(f"{d}/0/wal")
+        os.mkdir(f"{d}/0/wal")
+        put(f"{d}/0/wal/seg-{base + 1:020}", b"")
+    if at >= 3:
         put(f"{d}/0/logbase", summed(1000, index, term).ljust(512, b"\0") + summed(1001, index, term).ljust(512, b"\0"))
         cuts = struct.unpack_from("<Q", open(f"{d}/0/flushed", "rb").read(), 16)[0]
         put(f"{d}/0/flushed", summed(index, term, cuts + 1).ljust(512, b"\0"))
         shutil.rmtree(f"{d}/0/wal")
         os.mkdir(f"{d}/0/wal")
         put(f"{d}/0/wal/seg-{index + 1:020}", b"")
-    if at >= 3:
-        os.rename(live, old)
     if at >= 4:
-        os.rename(copy, live)
+        os.rename(live, old)
     if at >= 5:
-        os.remove(live + "/SNAPSHOT")
+        os.rename(copy, live)
     if at >= 6:
+        os.remove(live + "/SNAPSHOT")
+    if at >= 7:
         os.remove(old + "/MANIFEST")
-    harm(live if at >= 4 else copy, how)
-    if at < 2 or how == "whole" or how == "bad-mark" and at >= 4:
+    harm(live if at >= 5 else copy, how)
+    if at < 3 or how == "whole" or how == "bad-mark" and at >= 5:
         return "runs"
     return "stops"
 
@@ -391,6 +399,7 @@ for s in [], ["hardstate"], ["wal"], ["segment"], ["store"], ["MANIFEST"], ["tab
 
 cases += [("takeover", {0: ("takeover", step, how)}) for step in STEPS for how in HARMS if not (how == "bad-mark" and step in ("copied", "settled", "removing") or how == "bad-block" and step in ("settled", "removing"))]
 # (With node 1 down nobody else has the rows.)
+cases += [("takeover", {0: ("takeover", step, "whole"), 1: "down"}) for step in STEPS[1:]]
 for other in {}, {1: "down"}:
     cases += [("big", {0: ("back", how)} | other) for how in HARMS[1:]] + [("small", {0: ("back", how)} | other) for how in ("gone", "no-MANIFEST", "bad-mark")]
     cases += [("big", {0: ("harm", how)} | other) for how in ("no-table", "no-MANIFEST", "old-MANIFEST")]

@@ -4,7 +4,7 @@
 # usage: power-mutants.sh [part of a name]
 cd "$(dirname "$0")/.."; source ~/.cargo/env 2>/dev/null || true
 only=${1:-}; out=$(mktemp); keep=$(mktemp -d); missed=0
-W=crates/nadb/src/wal.rs; S=crates/nadb/src/snapshot.rs; L=crates/nadb-store/src/lib.rs; B=crates/nadb-store/src/table.rs; T=crates/nadb/src/power_tests.rs
+W=crates/nadb/src/wal.rs; S=crates/nadb/src/snapshot.rs; L=crates/nadb-store/src/lib.rs; B=crates/nadb-store/src/table.rs; T=crates/nadb/src/power_tests.rs; N=crates/nadb-core/src/node.rs
 try() { # name, package, test, file, old, new
   [[ "$1" == *"$only"* ]] || return 0
   cp "$4" "$keep/f"
@@ -105,6 +105,7 @@ try "store: an error of a table's sync is ignored" nadb-store disk_errors_store 
 try "snapshot: the copy's name is not synced" nadb power_cut_install $L "        disk::sync_parent(dir)?;
 " ""
 try "snapshot: a dropped copy keeps its marker" nadb power_cut_install $S "    if marker_path(dir).exists() {" "    if false {"
+try "core: a copy removes what was confirmed past it" nadb-core what_was $N "|| index <= have || self.term_at(index) == Some(term) {" "|| index <= have {"
 Z=crates/nadb/src/start.rs
 try "snapshot: a swap is not synced" nadb power_cut_install $S "    disk::rename(&copy, &live)?;
     disk::sync_dir(dir)" "    disk::rename(&copy, &live)"

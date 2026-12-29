@@ -894,7 +894,8 @@ impl Sim {
             self.step(node, Input::SnapshotFailed { index });
             return;
         }
-        if self.nodes[node as usize].applied.len() as Index >= index {
+        let own = &self.nodes[node as usize];
+        if own.applied.len() as Index >= index || own.node.as_ref().is_some_and(|n| n.term_of(index) == Some(term)) {
             // The engine got there through the log while the fetch ran: keep it.
             self.step(node, Input::SnapshotFailed { index });
             return;

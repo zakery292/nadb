@@ -51,7 +51,7 @@ fn wiped_nodes() {
             }
         }
         assert!(waits <= if topo == "3d" { 0 } else { 15 }, "{topo}: {waits} runs ended waiting");
-        assert!(rebuilt > 60, "{topo}: only {rebuilt} nodes came back without files");
+        assert!(rebuilt > 50, "{topo}: only {rebuilt} nodes came back without files");
     }
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }

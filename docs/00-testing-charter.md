@@ -87,7 +87,9 @@ something; `scripts/power.sh FROM TO` runs more. `scripts/power-mutants.sh`
 plants bugs (a sync left out, a checksum not tested, two steps swapped, an
 error ignored) and expects each to be caught.
 
-Not covered: a disk that says "synced" and lies, a sector torn inside its 512
+Not covered: a whole directory put back from a copy, an older vote file that
+lacks only votes from the last 100 ms before a power cut (docs/02, part 5),
+a disk that says "synced" and lies, a sector torn inside its 512
 bytes (or a 4 KiB drive that loses both slots of the hard state in one
 write), and a start after a failed sync without a restart of the machine:
 the kernel then shows data that is not on the disk, and no program can tell.

@@ -603,7 +603,8 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             Some(Ev::SnapFetched { index, result }) => match result {
-                Ok((at, term)) if at > store.applied() && at > node.snapshot_index() => {
+                // (Not when the log goes past it by now: what was confirmed there would go.)
+                Ok((at, term)) if at > store.applied() && at > node.snapshot_index() && node.term_of(at) != Some(term) => {
                     install = Some(Install::Draining { index: at, term });
                 }
                 Ok((at, _)) => {

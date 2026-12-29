@@ -28,6 +28,11 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A new cluster has to be called new.** A node that starts with an empty directory cannot know
   whether it lost its data. It waits for a copy from the others and does not vote before. Every node
   of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
+- **Do not put a node's directory back from a copy.** Not from a backup of the files and not by
+  returning a virtual machine to a snapshot: the node has then forgotten what it confirmed, and nothing
+  in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
+  empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
+  `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. Confirmed writes are not lost by it. Seen on 28 December 2026: one read in 366 in a

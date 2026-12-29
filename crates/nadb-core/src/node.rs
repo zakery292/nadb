@@ -1107,8 +1107,9 @@ impl Node {
         }
         self.leader_seen = Some(self.now);
         let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
-        if index <= have {
-            // We already hold it: say how far our log matches.
+        if index <= have || self.term_at(index) == Some(last_term) {
+            // We already hold it (it may not be applied yet): say how far our
+            // log matches.
             let received = if self.verified.0 == term { self.verified.1.max(index) } else { index }.min(self.last_index());
             let flushed = self.flushed.min(received);
             self.send(from, Message::AppendResp { term, success: true, received, flushed, rejected: 0 });
@@ -1127,12 +1128,13 @@ impl Node {
     /// driver, or a witness moving its base): make it our log base.
     fn install_snapshot(&mut self, index: Index, term: Term) {
         let have = if self.kind == NodeKind::Data { self.applied } else { self.commit };
-        if index <= self.snap_index || index <= have {
+        if index <= self.snap_index || index <= have || self.term_at(index) == Some(term) {
+            // (The log got there while the copy was made. What it has past
+            // `index` was confirmed to a Peacekeeper: it must not go.)
             return;
         }
-        // Drop the whole tail, even a matching one: the driver has already
-        // replaced its log by the snapshot, and refetching a few entries is
-        // cheaper than keeping two copies of that decision in step.
+        // What is left ends before `index`, or is of a Peacekeeper that did
+        // not have the entry there: such a tail can never be committed.
         if self.last_index() > self.snap_index {
             self.out.push(Output::TruncateLog { from: self.snap_index + 1 });
         }
