@@ -750,7 +750,11 @@ MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'
 and '007', and an UPDATE or DELETE writes both, after `ALTER TABLE ... MODIFY v
 VARCHAR(16)`, and also when the table was dropped and made again or another
 was renamed into its place, on the table itself and through views. Prepare the
-statement again after such a change and it finds only '007'. Four things
+statement again after such a change and it finds only '007'. The same for a DATE,
+DATETIME or TIME column that is made a VARCHAR or a number: `d <> ?` given '2024-5-6' still
+means that day (a TIME becomes the text '01:02:03.000000', as in MySQL). The other way round
+it is not the same: prepared beside a VARCHAR that is a DATETIME or a TIME now, MySQL does not find
+the row for 20240506 or '9:05:00', nadb does. Four things
 move the type on, there and here: a number given beside a VARCHAR
 counts from the next change of the table on; a NULL in the first execution
 after a change gives the parameter the type the column has by then; a value that cannot be

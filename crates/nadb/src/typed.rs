@@ -4,7 +4,7 @@
 //! writes its values as literals of their types.
 
 use nadb_sql::parser::Titles;
-use nadb_sql::query::params::{infer, stands_on, write, MARK, Param, Sent, Temps, Ty};
+use nadb_sql::query::params::{infer, stands_on, write, At, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
 use std::collections::BTreeMap;
@@ -226,7 +226,7 @@ impl Typed {
                 let before = marks.partition_point(|m| *m < end);
                 (at[before - 1] + 1 + (end - marks[before - 1] - written[before - 1]), t)
             }).collect();
-            let types = match parsed.as_slice() {
+            let mut types = match parsed.as_slice() {
                 [one] => infer(&one.stmt, at.len(), &cat, &s, &own.tables),
                 _ => None,
             };
@@ -236,7 +236,11 @@ impl Typed {
             let was = std::mem::replace(&mut self.on, on);
             if let Some((_, _, _, Some(p))) = self.of.as_ref().filter(|_| was != on) {
                 again = true;
-                self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
+                let held = self.held.get_or_insert_with(|| p.iter().map(|p| p.ty).collect());
+                let moment = |t: Ty| matches!(t, Ty::Date | Ty::DateTime | Ty::Time);
+                for ((new, old), held) in types.iter_mut().flatten().zip(p).zip(held) {
+                    new.dated = old.dated.or(Some(old.ty)).filter(|t| moment(*t) && moment(*held) && !moment(new.ty) && new.at == At::Compare);
+                }
             }
             self.of = Some((number, own.changes, db.to_string(), types));
         }
