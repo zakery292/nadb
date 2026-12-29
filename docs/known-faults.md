@@ -226,12 +226,73 @@ Of the 16,391 DELETE differences, 3,929 removed a row MySQL kept,
 refused it. Test the condition on a disposable copy before using it on data
 you need. The counts describe this selection of conditions only.
 
+### Why the earlier comparison missed a write
+
+A development build changed row 3 of the [mixed fixture](../compat/fixed/mixed.sql)
+under `utf8mb4_0900_ai_ci`. The predicate was
+`GREATEST(d,j) BETWEEN COALESCE(n,t,t) AND e`, with a DATE, a JSON array,
+a DECIMAL, a nullable string and an ENUM. MySQL kept the row. The driver
+used `utf8mb4_general_ci`, where both engines kept it. Under that setting
+nadb added collation markers and widened the decimal to text. Without the
+markers it compared the lower bound numerically and the upper bound as
+text. The test compared both the affected count and the following read.
+It exercised only the connection setting that hid the fault.
+
+With a plain numeric lower bound the same build changed the row under
+both settings. The range now uses the date digits for both comparisons
+when a number calls for them. The fixture checks both collations and
+executes a prepared write on each side of an ALTER.
+
+The original random generator could draw this pair, but it sampled
+many other contexts and favoured text neighbours. It guaranteed no
+particular function, type pair or position. The 26,214 conditions in
+the table above omitted this combination. The separate `ONEOF=nested`
+[comparison](../compat/README.md#comparejs) enumerates the pairs and
+positions, then checks 144 literal ranges. Its results include any
+change to the surviving keys and the updated column.
+
+### When both versions already give a wrong answer
+
+Counting just the queries that first became wrong missed changes to
+individual rows. For instance, the YEAR range below changed three rows
+in 0.1.0. An earlier repair changed none. MySQL changed just row 2.
+Check the keys and values after each write, even if both affected counts
+already differ from MySQL.
+
+These are the original `ONEOF=all` rounds by seed. The stable comparisons
+are in [mixed.sql](../compat/fixed/mixed.sql). The four exceptions below
+are covered by `unstable_bit_date_case_cannot_choose_rows`.
+
+| Seed and rounds | How the comparison chooses its result |
+|---|---|
+| 1234 / 4054 | YEAR between a JSON number and a TIME uses the clock's digits. For example, 10:11:12 contributes 101112. |
+| 1234 / 6307, 11228, 13217, 20035 and 1235 / 7998, 8110, 8279, 9143, 14814, 15255 | In a correlated comparison the selected temporal branch can supply its digits. Retain the outer column type, including a NULL, and widen a clock in a DATETIME COALESCE before taking its number. |
+| 1234 / 12874 and 1236 / 4174, 6946, 10487 | A numeric and a text branch give IF a text value. A failed conversion to a day can compare as zero. A strict write can instead fail with 1292. |
+| 1234 / 16029 and 1236 / 10277, 15478 | GREATEST needs the outer JSON or ENUM type to choose the later date before comparison with a date column. |
+| 1235 / 3163, 12320 | A numeric range on GREATEST needs the date digits and numeric text bounds. An unknown lower test and a false upper test give false for BETWEEN. |
+| 1235 / 3862, 20149 | NULLIF on a clock column supplies text in a date list or range. Midnight compares as zero. A nonzero clock can give a partial day. |
+| 1235 / 5824 and 1236 / 7730 | NULLIF on a temporal constant against a TIME column compares clocks. MySQL returns the packed clock of the constant on a mismatch, zero at midnight. |
+| 1236 / 4392, 6155 | A text column after a COALESCE parameter affects its type. Sorting must keep an empty string or `'x'` as text. |
+
+**A CASE mixing BIT columns with temporal constants can depend on scan
+order.** In round 1235 / 16369 the predicate
+`CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN b ELSE b END <= '7.0'`
+matched 1 and 2 in ascending order on MySQL 8.0.45, and 5 and 2 in
+descending order. An UPDATE cannot safely choose rows that way. The
+repair returns 1235 before changing any rows. The following read therefore
+shows unchanged values, which differ from MySQL's completed write.
+Ordering and ranking such expressions can also distinguish identical
+displayed values (1234 / 18430, 20093 and 1235 / 17064). These sorts
+return 1235 too. Convert the branches explicitly to a common type.
+
+### Repairs affecting the release
+
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
 
 - **A numeric column compared with an ENUM in a mixed list could delete extra rows.**
   In `DELETE FROM r WHERE u IN (IFNULL(i,t), e)`, the label `'0'` of
   `e` could match a numeric zero even though its ENUM index is positive.
-  The repair uses the index for this comparison. The last transaction in
+  The repair uses the index for this comparison. A transaction in
   [mixed comparisons](../compat/fixed/mixed.sql) checks the surviving keys.
 - **The type of another result or bound could change a comparison.**
   For example, a range on `IFNULL(y,e)` with a YEAR and an ENUM could
