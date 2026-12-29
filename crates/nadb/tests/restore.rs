@@ -36,12 +36,11 @@ END ;;
 DELIMITER ;
 ";
 
-/// The body of the procedure was run: row 99 was there and counted as equal,
-/// and the table `keep` was gone. So was that of a trigger, which mysqldump
-/// writes without being told to, from the end of a comment in it.
-#[test]
-fn a_dump_with_a_routine_a_trigger_and_partitions() {
-    let dir = std::env::temp_dir().join(format!("nadb-restore-test-{}", std::process::id()));
+type Run<'a> = &'a dyn Fn(&[&str]) -> (bool, String);
+
+/// A node of its own; database `a` of it has the table `keep`.
+fn with_node(name: &str, test: impl Fn(Run, &std::path::Path)) {
+    let dir = std::env::temp_dir().join(format!("nadb-restore-{}-{}", name, std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = common::ports(2);
     let nadb = |args: &[&str]| {
@@ -56,10 +55,24 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let until = Instant::now() + Duration::from_secs(30);
-        while !run(&["sql", "CREATE TABLE IF NOT EXISTS keep (a INT PRIMARY KEY)", "--db", "a"]).1.contains("\"ok\":true") {
+        while !run(&["sql", "CREATE TABLE IF NOT EXISTS keep (a INT PRIMARY KEY, b INT)", "--db", "a"]).1.contains("\"ok\":true") {
             assert!(Instant::now() < until, "no Peacekeeper");
             std::thread::sleep(Duration::from_millis(200));
         }
+        test(&run, &dir);
+    }));
+    let _ = node.kill();
+    let _ = node.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
+}
+
+/// The body of the procedure was run: row 99 was there and counted as equal,
+/// and the table `keep` was gone. So was that of a trigger, which mysqldump
+/// writes without being told to, from the end of a comment in it.
+#[test]
+fn a_dump_with_a_routine_a_trigger_and_partitions() {
+    with_node("routine", |run, dir| {
         // (A byte of latin1 as mysqldump writes it: \u{1} above.)
         let bytes: Vec<u8> = DUMP.bytes().map(|b| if b == 1 { 0xE9 } else { b }).collect();
         let file = dir.join("dump.sql");
@@ -80,9 +93,69 @@ fn a_dump_with_a_routine_a_trigger_and_partitions() {
         std::fs::write(&file, b"/*!50503 SET NAMES latin1 */;\nCREATE TABLE l (a INT PRIMARY KEY, s TEXT);\nINSERT INTO l VALUES (1,'\xe9');\n").unwrap();
         let (ok, said) = run(&["restore", file.to_str().unwrap(), "--db", "b"]);
         assert!(!ok && said.contains("--default-character-set=utf8mb4"), "{}", said);
-    }));
-    let _ = node.kill();
-    let _ = node.wait();
-    let _ = std::fs::remove_dir_all(&dir);
-    result.unwrap();
+    });
+}
+
+/// Whatever a file holds: no piece of a routine is run, nothing is dropped
+/// or filled that the file does not make, and what was not read is told.
+#[test]
+fn a_file_is_run_only_as_far_as_it_is_understood() {
+    let body = "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  INSERT INTO m VALUES (9,90);\n  DROP TABLE keep;\nEND";
+    let made = "CREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\nINSERT INTO m VALUES (1,'x');\n";
+    // (The file, does it end well, what is said, the rows of m.)
+    let cases: &[(&str, String, bool, &[&str], &str)] = &[
+        ("mark", format!("\u{feff}DELIMITER $$\n{}$$\nDELIMITER ;\n{}", body, made), false, &["1 procedure of the dump not loaded, nadb has none: p", "1 of 1 tables"], "1:x"),
+        ("comment", format!("DELIMITER $$ -- comment\n{}$$\nDELIMITER ;\n{}", body, made), false, &["nadb has none: p", "1 of 1 tables"], "1:x"),
+        ("label", format!("DELIMITER $$\nCREATE PROCEDURE lab() BEGIN l: LOOP LEAVE l; END LOOP l; END$$\nDELIMITER ;\n{}", made), false, &["nadb has none: lab", "1 of 1 tables"], "1:x"),
+        ("semicolon", format!("{}{};\n\n", made, body), false, &["STOPPED at line 3", "Lines 3 to 9 of the file were not read", "NOT at parity (lines 3 to 9 not read"], "1:x"),
+        ("late mark", format!("{}\u{feff}DELIMITER $$\n{}$$\n", made, body), false, &["STOPPED at line 3"], "1:x"),
+        ("never ends", format!("{}DELIMITER $$\n{}\nDELIMITER ;\n", made, body), false, &["STOPPED at line 4", "not read"], "1:x"),
+        ("piece", format!("{}END;\nINSERT INTO m VALUES (2,'y');\n", made), false, &["STOPPED at line 3"], "1:x"),
+        ("others", format!("DROP TABLE IF EXISTS keep;\n{}INSERT INTO keep VALUES (1,1);\nUPDATE m SET v='z';\nCREATE TABLE n AS SELECT 1;\n", made), false, &["DROP TABLE keep not run", "--into-existing", "UPDATE m SET", "CREATE TABLE n AS"], "1:x"),
+        ("plain", format!("DROP TABLE IF EXISTS m;\n{}", made), true, &["1 of 1 tables", "was not asked"], "1:x"),
+        ("backslash", "CREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\nSET @o=@@sql_mode, sql_mode='NO_BACKSLASH_ESCAPES';\nINSERT INTO m VALUES (1,'a\\b'),(2,'\\');\nSET sql_mode=@o;\nINSERT INTO m VALUES (3,'\\\\');\n".into(), true, &["1 of 1 tables"], "1:a\\b,2:\\,3:\\"),
+        ("ansi", "SET sql_mode='ANSI_QUOTES';\nCREATE TABLE \"m\" (\"a\" INT PRIMARY KEY, v VARCHAR(9));\nINSERT INTO \"m\" VALUES (1,'\"');\n".into(), true, &["1 of 1 tables"], "1:\""),
+        ("mode", "SET sql_mode='HIGH_NOT_PRECEDENCE';\nCREATE TABLE m (a INT PRIMARY KEY, v VARCHAR(9));\n".into(), false, &["STOPPED at line 2", "HIGH_NOT_PRECEDENCE"], ""),
+        ("zone", format!("SET time_zone='+02:00';\n{}", made), false, &["time_zone +02:00"], ""),
+        ("setting", format!("{}SET insert_id=5;\nINSERT INTO m VALUES (2,'y');\n", made), false, &["STOPPED at line 3", "SET insert_id"], "1:x"),
+    ];
+    let keys = "CREATE TABLE pa (a INT PRIMARY KEY);\nCREATE TABLE m (a INT PRIMARY KEY, v INT, KEY k (v), CONSTRAINT f FOREIGN KEY (v) REFERENCES pa (a), CHECK (a < 5) NOT ENFORCED);\n";
+    with_node("cases", |run, dir| {
+        let file = dir.join("dump.sql");
+        let restore = |sql: &[u8], more: &[&str]| {
+            std::fs::write(&file, sql).unwrap();
+            run(&[&["restore", file.to_str().unwrap(), "--db", "a"], more].concat())
+        };
+        let rows = || run(&["sql", "SELECT GROUP_CONCAT(CONCAT(a,':',v) ORDER BY a) FROM m", "--db", "a"]).1;
+        let is = |want: &str| if want.is_empty() { !rows().contains("\"ok\":true") } else { rows().contains(&format!("[[\"{}\"]]", want.replace('\\', "\\\\").replace('"', "\\\""))) };
+        for (name, sql, good, said, want) in cases {
+            run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
+            let (ok, out) = restore(sql.as_bytes(), &[]);
+            assert!(ok == *good && said.iter().all(|s| out.contains(s)), "{}: {}", name, out);
+            assert!(is(want), "{}: {}", name, rows());
+            let kept = run(&["sql", "SELECT COUNT(*) FROM keep", "--db", "a"]).1;
+            assert!(kept.contains("[[0]]") || kept.contains("[[\"0\"]]"), "{}: {}", name, kept);
+        }
+        // UTF-16, by its name.
+        let wide: Vec<u8> = [0xff, 0xfe].into_iter().chain("SELECT 1;".bytes().flat_map(|b| [b, 0])).collect();
+        let (ok, out) = restore(&wide, &[]);
+        assert!(!ok && out.contains("UTF-16"), "{}", out);
+        // A child without its parent: refused with the checks on; loaded with
+        // them off as MySQL does, and told.
+        run(&["sql", "DROP TABLE IF EXISTS m", "--db", "a"]);
+        let (ok, out) = restore(format!("{}SET FOREIGN_KEY_CHECKS=1;\nINSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
+        assert!(!ok && out.contains("foreign key") && !is("9:999"), "{}", out);
+        let (ok, out) = restore(format!("SET FOREIGN_KEY_CHECKS=0;\nDROP TABLE m, pa;\n{}INSERT INTO m VALUES (9,999);\n", keys).as_bytes(), &[]);
+        assert!(ok && out.contains("remark: 1 of its rows in m (foreign key f (v): no such row in pa)") && out.contains("remark: 1 of its rows in m (CHECK") && is("9:999"), "{}", out);
+        // A UNIQUE key is checked whatever the file says, as in MySQL.
+        let (ok, out) = restore(b"DROP TABLE IF EXISTS u;\nCREATE TABLE u (a INT PRIMARY KEY, b INT, UNIQUE (b));\nSET UNIQUE_CHECKS=0;\nINSERT INTO u VALUES (1,1);\nINSERT INTO u VALUES (2,1);\n", &[]);
+        assert!(!ok && out.contains("Duplicate entry"), "{}", out);
+        // Into tables of others only when told to.
+        let more = b"INSERT INTO keep VALUES (1,1);\n";
+        assert!(restore(more, &[]).1.contains("--into-existing"));
+        restore(more, &["--into-existing"]);
+        assert!(run(&["sql", "SELECT b FROM keep WHERE a = 1", "--db", "a"]).1.contains("\"ok\":true"));
+        let n = run(&["sql", "SELECT COUNT(*) FROM keep", "--db", "a"]).1;
+        assert!(n.contains("[[1]]") || n.contains("[[\"1\"]]"), "{}", n);
+    });
 }

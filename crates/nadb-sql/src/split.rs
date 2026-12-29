@@ -1,8 +1,11 @@
 //! Streams a SQL script (e.g. a multi-GB mysqldump) one statement at a time,
 //! without holding the file in memory. Semicolons inside quotes and comments
 //! do not end a statement. Comments are kept (the parser skips them, and
-//! `/*!40101 ... */` is SQL). DELIMITER is followed, as the mysql client does:
-//! the body of a stored routine is one statement, and nothing in it is run.
+//! `/*!40101 ... */` is SQL). It reads as the mysql client does (each case
+//! asked of the client 8.0.46): DELIMITER at the start of a line, `\\d`,
+//! `\\g`, a mark of UTF-8 in front of the file. Where the client would not
+//! take a DELIMITER, or it cannot be told what was meant, a piece says `stop`:
+//! what follows could be the inside of a stored routine.
 
 use std::io::{self, BufRead};
 
@@ -10,14 +13,78 @@ pub struct Statements<R> {
     r: R,
     line: Vec<u8>,
     pos: usize,
+    /// Of `line`, from 1.
+    no: u64,
     delimiter: Vec<u8>,
+    /// NO_BACKSLASH_ESCAPES, ANSI_QUOTES.
+    quotes: (bool, bool),
+    /// A piece said `stop`: there is no other.
+    stopped: bool,
     pub bytes_read: u64,
+}
+
+/// A statement of the file.
+#[derive(Debug, Default)]
+pub struct Piece {
+    /// (Bytes: a dump writes some values in another character set.)
+    pub text: Vec<u8>,
+    /// Where it begins (comments before it aside).
+    pub line: u64,
+    /// The file ended before its delimiter came, inside a text or a comment,
+    /// or while another delimiter than `;` was in force.
+    pub open: bool,
+    /// It was the last, without its `;`.
+    pub last: bool,
+    /// Why the rest of the file must not be read as statements.
+    pub stop: Option<String>,
 }
 
 impl<R: BufRead> Statements<R> {
     pub fn new(r: R) -> Self {
-        Statements { r, line: Vec::new(), pos: 0, delimiter: b";".to_vec(), bytes_read: 0 }
+        Statements { r, line: Vec::new(), pos: 0, no: 0, delimiter: b";".to_vec(), quotes: (false, false), stopped: false, bytes_read: 0 }
     }
+
+    /// The file is read on with this sql_mode: a backslash is itself, "a" is
+    /// a name.
+    pub fn read_as(&mut self, no_backslash_escapes: bool, ansi_quotes: bool) {
+        self.quotes = (no_backslash_escapes, ansi_quotes);
+    }
+
+    /// Passes over the rest of the file: its last line.
+    pub fn to_the_end(&mut self) -> io::Result<u64> {
+        loop {
+            self.line.clear();
+            self.pos = 0;
+            if self.r.read_until(b'\n', &mut self.line)? == 0 {
+                return Ok(self.no);
+            }
+            self.no += 1;
+        }
+    }
+}
+
+/// What DELIMITER is followed by: a word, or a text in quotes; the client
+/// passes over what stands behind it, and takes 15 bytes at most.
+fn delimiter(rest: &[u8]) -> Result<Vec<u8>, String> {
+    let rest = rest.trim_ascii();
+    let mut d = match rest.first() {
+        Some(q @ (b'\'' | b'"' | b'`')) => rest[1..].split(|c| c == q).next(),
+        _ => rest.split(|c| c.is_ascii_whitespace()).next(),
+    }
+    .unwrap_or_default()
+    .to_vec();
+    if d.is_empty() || d.contains(&b'\\') {
+        return Err("DELIMITER is followed by none that the mysql client takes".into());
+    }
+    d.truncate(15);
+    Ok(d)
+}
+
+/// The rest of a line that begins with this word, if it does.
+fn after<'a>(line: &'a [u8], word: &str) -> Option<&'a [u8]> {
+    let l = line.trim_ascii_start();
+    let (w, rest) = l.split_at_checked(word.len())?;
+    (w.eq_ignore_ascii_case(word.as_bytes()) && rest.first().is_none_or(|c| c.is_ascii_whitespace())).then_some(rest)
 }
 
 /// The statements of one text already in memory, as slices of it (the
@@ -102,7 +169,7 @@ mod split_str_tests {
             "   ;  ",
         ];
         for c in cases {
-            let streamed: Vec<String> = super::Statements::new(std::io::Cursor::new(c.as_bytes())).map(|s| String::from_utf8(s.unwrap()).unwrap()).collect();
+            let streamed: Vec<String> = super::tests::texts(c.as_bytes());
             let sliced: Vec<&str> = super::split_str(c);
             assert_eq!(sliced, streamed, "{:?}", c);
         }
@@ -118,16 +185,27 @@ enum St {
 }
 
 impl<R: BufRead> Iterator for Statements<R> {
-    /// (Bytes: a dump writes some values in another character set.)
-    type Item = io::Result<Vec<u8>>;
+    type Item = io::Result<Piece>;
 
-    fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+    fn next(&mut self) -> Option<io::Result<Piece>> {
+        let p = if self.stopped { None } else { self.piece() };
+        self.stopped = matches!(&p, Some(Ok(p)) if p.stop.is_some()) || p.is_none();
+        p
+    }
+}
+
+impl<R: BufRead> Statements<R> {
+    fn piece(&mut self) -> Option<io::Result<Piece>> {
         let mut st = St::Code;
         let mut esc = false;
         let mut prev = 0u8;
-        let mut stmt: Vec<u8> = Vec::new();
-        // More than comments so far.
-        let mut code = false;
+        let mut out = Piece::default();
+        // (out.line: 0 as long as there are only comments.)
+        let stop = |mut out: Piece, no: u64, why: String| {
+            out.line = if out.line == 0 { no } else { out.line };
+            out.stop = Some(why);
+            Some(Ok(out))
+        };
         loop {
             if self.pos >= self.line.len() {
                 self.line.clear();
@@ -135,19 +213,46 @@ impl<R: BufRead> Iterator for Statements<R> {
                 match self.r.read_until(b'\n', &mut self.line) {
                     Err(e) => return Some(Err(e)),
                     Ok(0) => {
-                        let s = stmt.trim_ascii().to_vec();
-                        return if s.is_empty() { None } else { Some(Ok(s)) };
+                        if out.line == 0 && st != St::Block {
+                            return None;
+                        }
+                        out.line = out.line.max(1);
+                        out.last = true;
+                        out.open = !matches!(st, St::Code | St::Line) || self.delimiter != b";";
+                        return Some(Ok(out));
                     }
                     Ok(n) => self.bytes_read += n as u64,
                 }
-                if st == St::Code && !code {
-                    let l = self.line.trim_ascii();
-                    if l.len() > 10 && l[..9].eq_ignore_ascii_case(b"DELIMITER") && l[9].is_ascii_whitespace() {
-                        self.delimiter = l[9..].trim_ascii().to_vec();
+                self.no += 1;
+                if self.no == 1 {
+                    if self.line.starts_with(b"\xff\xfe") || self.line.starts_with(b"\xfe\xff") || self.line.iter().take(8).any(|c| *c == 0) {
+                        return stop(out, 1, "the file is written in UTF-16 (the > of PowerShell does that): write it again with mysqldump --result-file=FILE".into());
+                    }
+                    if self.line.starts_with(b"\xef\xbb\xbf") {
+                        self.pos = 3; // (a mark of UTF-8)
+                    }
+                }
+                if st == St::Code {
+                    let l = &self.line[self.pos..];
+                    if let Some(rest) = after(l, "DELIMITER") {
+                        if out.line > 0 {
+                            return stop(out, self.no, format!("DELIMITER stands within a statement (line {})", self.no));
+                        }
+                        match delimiter(rest) {
+                            Ok(d) => self.delimiter = d,
+                            Err(why) => return stop(out, self.no, why),
+                        }
                         self.pos = self.line.len();
-                        stmt.clear();
+                        out.text.clear();
                         prev = 0;
                         continue;
+                    }
+                    // (The client's own USE needs no delimiter.)
+                    if out.line == 0 && after(l, "USE").is_some() && !l.windows(self.delimiter.len()).any(|w| w == self.delimiter) {
+                        out.text = l.trim_ascii().to_vec();
+                        out.line = self.no;
+                        self.pos = self.line.len();
+                        return Some(Ok(out));
                     }
                 }
             }
@@ -158,32 +263,59 @@ impl<R: BufRead> Iterator for Statements<R> {
                 match st {
                     St::Code if c == self.delimiter[0] && self.line[self.pos - 1..].starts_with(&self.delimiter) => {
                         self.pos += self.delimiter.len() - 1;
-                        let s = stmt.trim_ascii().to_vec();
-                        if !s.is_empty() {
-                            return Some(Ok(s));
+                        if out.line > 0 {
+                            return Some(Ok(out));
                         }
-                        stmt.clear();
+                        out.text.clear();
+                        prev = 0;
+                        continue;
+                    }
+                    St::Code if c == b'\\' && next != Some(b'N') => {
+                        match next {
+                            Some(b'g' | b'G') => {
+                                self.pos += 1;
+                                if out.line > 0 {
+                                    return Some(Ok(out));
+                                }
+                            }
+                            Some(b'd') if out.line == 0 => {
+                                match delimiter(&self.line[self.pos + 1..]) {
+                                    Ok(d) => self.delimiter = d,
+                                    Err(why) => return stop(out, self.no, why),
+                                }
+                                self.pos = self.line.len();
+                            }
+                            _ => return stop(out, self.no, format!("a command of the mysql client stands in line {}: \\{}", self.no, next.map_or(' ', char::from))),
+                        }
+                        out.text.clear();
                         prev = 0;
                         continue;
                     }
                     St::Code => match c {
-                        b'\'' | b'"' | b'`' => {
-                            st = St::Quote(c);
-                            code = true;
-                        }
                         b'#' => st = St::Line,
                         b'-' if next == Some(b'-') && self.line.get(self.pos + 1).is_none_or(|x| x.is_ascii_whitespace()) => st = St::Line,
-                        b'*' if prev == b'/' => {
+                        // (/*! and /*+: what is in them is read as the rest.)
+                        b'/' if next == Some(b'*') && !matches!(self.line.get(self.pos + 1), Some(b'!' | b'+')) => {
                             st = St::Block;
-                            code |= next == Some(b'!');
+                            out.text.extend_from_slice(b"/*");
+                            self.pos += 1;
+                            prev = 0;
+                            continue;
                         }
-                        b'/' if next == Some(b'*') => {}
-                        c => code |= !c.is_ascii_whitespace(),
+                        c if c.is_ascii_whitespace() => {}
+                        c => {
+                            if out.line == 0 {
+                                out.line = self.no;
+                            }
+                            if matches!(c, b'\'' | b'"' | b'`') {
+                                st = St::Quote(c);
+                            }
+                        }
                     },
                     St::Quote(q) => {
                         if esc {
                             esc = false;
-                        } else if c == b'\\' && q != b'`' {
+                        } else if c == b'\\' && q != b'`' && !self.quotes.0 && !(q == b'"' && self.quotes.1) {
                             esc = true;
                         } else if c == q {
                             st = St::Code;
@@ -197,13 +329,13 @@ impl<R: BufRead> Iterator for Statements<R> {
                     St::Block => {
                         if c == b'/' && prev == b'*' {
                             st = St::Code;
-                            stmt.push(c);
+                            out.text.push(c);
                             prev = 0;
                             continue;
                         }
                     }
                 }
-                stmt.push(c);
+                out.text.push(c);
                 prev = c;
             }
         }
@@ -214,10 +346,48 @@ impl<R: BufRead> Iterator for Statements<R> {
 mod tests {
     use super::*;
 
+    /// (A piece that stops: "stop at LINE".)
+    pub(super) fn texts(src: &[u8]) -> Vec<String> {
+        Statements::new(src)
+            .map(|p| p.unwrap())
+            .map(|p| if p.stop.is_some() { format!("stop at {}", p.line) } else { String::from_utf8(p.text.trim_ascii().to_vec()).unwrap() })
+            .collect()
+    }
+
+    /// Each as the mysql client 8.0.46 reads it, or a stop.
+    #[test]
+    fn delimiters_as_the_client_reads_them() {
+        for first in ["DELIMITER $$", "delimiter $$", "  DeLiMiTeR   $$  ", "\tDELIMITER\t$$", "DELIMITER $$\r", "DELIMITER \"$$\"", "DELIMITER '$$' x", "DELIMITER $$ -- comment", "DELIMITER $$ ;", "\\d $$", "\\d$$", "\u{feff}DELIMITER $$", "-- x\nDELIMITER $$", "# x\n/* y\nz */\nDELIMITER $$", "/*;*/;;\nDELIMITER $$"] {
+            assert_eq!(texts(format!("{}\nCREATE PROCEDURE p() BEGIN a; b; END$$\nDELIMITER ;\nSELECT 1;SELECT 2", first).as_bytes()), ["CREATE PROCEDURE p() BEGIN a; b; END", "SELECT 1", "SELECT 2"], "{:?}", first);
+        }
+        // Where the client takes none, or refuses it.
+        for (src, line) in [("SELECT 0\nDELIMITER $$\nx;", 1), ("\n\nDELIMITER\nx;", 3), ("DELIMITER \\\\\nx;", 1), ("DELIMITER '\nx;", 1), ("SELECT 1;\n\\! ls\n;", 2), ("SELECT 1;\n\\. other.sql\n", 2), ("D\0E\0L\0", 1)] {
+            assert_eq!(texts(src.as_bytes()).last().unwrap(), &format!("stop at {}", line), "{:?}", src);
+        }
+        assert_eq!(texts(b"SELECT 1;\n\xef\xbb\xbfDELIMITER $$\nx; y$$")[1], "\u{feff}DELIMITER $$\nx");
+        assert_eq!(texts(b"SELECT 0; DELIMITER $$\nx; y$$")[1], "DELIMITER $$\nx");
+        assert_eq!(texts(b"\xff\xfeD\0"), ["stop at 1"]);
+        assert_eq!(texts(b"SELECT 1\\g SELECT '\\g', \\N\\G SELECT 3"), ["SELECT 1", "SELECT '\\g', \\N", "SELECT 3"]);
+        assert_eq!(texts(b"use a\nSELECT 1;use b; SELECT '\nDELIMITER $$\n;'; /* \nDELIMITER $$\n*/ x;"), ["use a", "SELECT 1", "use b", "SELECT '\nDELIMITER $$\n;'", "/* \nDELIMITER $$\n*/ x"]);
+        assert_eq!(texts(b"/*!50003 SELECT '*/;' /* ; */ */; /*/;*/ y;"), ["/*!50003 SELECT '*/;' /* ; */ */", "/*/;*/ y"]);
+        let mut s = Statements::new(&b"SELECT 'a\\'; SELECT \"b\\\"; x"[..]);
+        s.read_as(true, false);
+        assert_eq!(s.map(|p| String::from_utf8(p.unwrap().text.trim_ascii().to_vec()).unwrap()).collect::<Vec<_>>(), ["SELECT 'a\\'", "SELECT \"b\\\"", "x"]);
+        // The end of the file within one, and the lines.
+        let mut s = Statements::new(&b"SELECT 1;\nDELIMITER $$\n-- c\nCREATE x;\nSELECT 2;\nDELIMITER ;\n\n"[..]);
+        assert!(!s.next().unwrap().unwrap().open);
+        let p = s.next().unwrap().unwrap();
+        assert!(p.stop.is_some() && p.line == 4 && s.to_the_end().unwrap() == 7);
+        let p = Statements::new(&b"SELECT 'a\nb"[..]).next().unwrap().unwrap();
+        assert!(p.open && p.last && p.line == 1);
+        let p = Statements::new(&b"SELECT 1 -- x"[..]).next().unwrap().unwrap();
+        assert!(!p.open && p.last);
+    }
+
     #[test]
     fn splits_dump_text() {
         let src = "-- a comment; with semicolon\n/*!40101 SET NAMES utf8mb4 */;\nINSERT INTO t VALUES (1,'a;b'),(2,'it\\'s;'); INSERT INTO t VALUES (3,\"x\");\n/* multi\nline; */ CREATE TABLE `x;y` (a int);\n";
-        let got: Vec<String> = Statements::new(src.as_bytes()).map(|s| String::from_utf8(s.unwrap()).unwrap()).collect();
+        let got = texts(src.as_bytes());
         assert_eq!(got.len(), 4, "{:#?}", got);
         assert!(got[0].ends_with("SET NAMES utf8mb4 */"));
         assert_eq!(got[1], "INSERT INTO t VALUES (1,'a;b'),(2,'it\\'s;')");
@@ -231,7 +401,7 @@ mod tests {
     fn a_routine_is_one_statement() {
         let src = "SET a=1 ;\n-- of routines\nDELIMITER ;;\nCREATE PROCEDURE p()\nBEGIN\n  INSERT INTO t VALUES (9); DROP TABLE k;\n  SELECT ';;';\nEND ;;\ndelimiter ;\n\
                    INSERT INTO t VALUES ('\nDELIMITER x\n');\nDELIMITER $$\n/*!50003 CREATE*/ /*!50003 TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a=1; END */$$\nDELIMITER ;\nSELECT 1";
-        let got: Vec<String> = Statements::new(src.as_bytes()).map(|s| String::from_utf8(s.unwrap()).unwrap()).collect();
+        let got = texts(src.as_bytes());
         assert_eq!(got.len(), 5, "{:#?}", got);
         assert!(got[1].starts_with("CREATE PROCEDURE p()") && got[1].ends_with("SELECT ';;';\nEND"));
         assert_eq!(got[2], "INSERT INTO t VALUES ('\nDELIMITER x\n')");

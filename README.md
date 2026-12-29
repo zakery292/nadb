@@ -46,7 +46,8 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **Versions older than this one ran pieces of stored procedures, functions, events and some triggers when `nadb restore`
   loaded a dump:** an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain `mysqldump` was enough if a
   trigger had a `/* comment */` in its body. They also left out tables with a text in a `CHECK`, a generated column or an
-  expression default (NOT CREATED in the report). If you loaded such a dump, load it again into an empty cluster.
+  expression default (NOT CREATED in the report), and did not follow the file's own `SET`s: with `sql_mode` `NO_BACKSLASH_ESCAPES`
+  a `\` in a text was stored as something else, and the report called it identical. If you loaded such a dump, load it again into an empty cluster.
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
@@ -66,6 +67,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
+- **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
+  not asked. Compare some rows of your own before you rely on it.
 - **31 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,

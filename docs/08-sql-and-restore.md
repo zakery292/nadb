@@ -293,9 +293,43 @@ followed, nothing inside them is run), tables with partitions, spatial types or
 full-text keys. A table's `TABLESPACE` is left out without a word: it says only
 where MySQL keeps its file. The dump must be in UTF-8, as mysqldump 8 writes it;
 one with `SET NAMES latin1` stops at the first character that is not ASCII.
+A file in UTF-16 (`>` in PowerShell writes that) is refused by its name.
+
+**What is run** is a short list: `CREATE TABLE`, `INSERT` of values, `CREATE VIEW`,
+and the `DROP` of a table or view that the same file makes again. Rows go only
+into tables that the file makes; `--into-existing` lets them into others too, for
+a dump taken with `--no-create-info`. Everything else is named and not run.
+
+**Where the file is not understood the restore stops**, with exit code 1 and the
+lines it did not read. It reads the file as the `mysql` client does (`DELIMITER`,
+`\d`, `\g`, a mark of UTF-8 in front), and apart from that it looks at each
+statement: one that can only be a piece of a routine (`END`, `DECLARE`, a
+`BEGIN` without its `END`), two statements in one, or an end of the file within
+a statement mean that something was cut, and what follows may be a routine's
+inside. What was loaded before it stays.
+
+**A `SET` is followed or refused** (`crates/nadb/src/dumpset.rs`), beginning with what a
+connection to MySQL 8 has by default: `sql_mode` in all its forms, with
+`NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` also for where a text ends;
+`foreign_key_checks`; the character sets; the values kept in `@OLD_...`. A mode
+nadb is not able to be in, and a `time_zone` other than UTC, stop the restore at
+the next statement that would be run (mysqldump writes `+00:00`; without any,
+nadb takes the times of `TIMESTAMP` columns as UTC, whatever the zone of the
+server was). A few settings that change neither how a file is read nor what is stored
+are passed over, each with its reason in the code; `unique_checks` is one: a duplicate is
+refused in any case, by MySQL 8 too. Any other `SET` stops the restore by its name.
+
+**Rows without their parent**: mysqldump switches the foreign key checks off, and
+MySQL then loads such rows without a word. So does nadb, but it counts them at
+the end, for each key, and the rows that break a `CHECK ... NOT ENFORCED`: a
+remark in the report, no failure. (An enforced `CHECK` refuses its row.)
 A dump of several databases goes into the one of `--db`, and that is told too.
 
 ## 8a. Content checksum (restore verification)
+
+"Identical" in the report means that nadb holds the rows of the file as nadb read
+it. The MySQL server the file came from is not asked: a text that nadb read
+otherwise than MySQL would not show here.
 
 Equal row counts do not show the data is right. `nadb restore` therefore
 also checksums every table's content on both sides:
