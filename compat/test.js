@@ -280,3 +280,53 @@ test('DELETE differences are classified by the rows lost and by refusals', () =>
   }
   assert.match(describe(report), /NEW differs from MySQL: 4 of 5 cases .*too many 1, too few 1, refuses 1, runs where refused 1/);
 });
+
+// A reply saying one row changed is compatible with changing the wrong row.
+// Drive the real runner, including the path where the first replies differ.
+test('generated writes compare every table even after a different reply', async () => {
+  const { Server } = require('./lib/server');
+  const { runPart } = require('./lib/run');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  try {
+    Server.prototype.open = async function () { return this; };
+    for (const verb of ['INSERT INTO', 'UPDATE', 'DELETE FROM', 'REPLACE INTO']) for (const error of [false, true]) {
+      Server.prototype.ask = async function (sql) {
+        if (/^SELECT \* FROM t\b/.test(sql)) return rows(this.name === 'nadb' ? [[1, 0], [2, 1]] : [[1, 1], [2, 0]]);
+        if (sql.startsWith(verb) && error && this.name === 'nadb') return { error: 1292, message: 'test' };
+        return { done: 'ok 1 changed 1 id 0' };
+      };
+      const part = { name: 'planted', tables: ['t'], setup: () => [], perRound: 1, next: () => verb + ' t' };
+      const got = await runPart(part, { at: [0, 0], seed: '1', log() {} });
+      assert.ok(got.fresh.some(x => /SELECT \* FROM t/.test(x.sql)), verb + ' ' + error);
+    }
+  } finally { Object.assign(Server.prototype, save); }
+});
+
+test('oneof checks unprojected columns after a write and before rollback', async () => {
+  const part = require('./parts/oneof');
+  const at = [0, 0];
+  while (!part.next(random('1234', 'oneof', at[0])).write) at[0]++;
+  for (const error of [false, true]) {
+    const tally = new Tally(part, {});
+    const open = async (name) => ({
+      ask: async q => {
+        if (/^SELECT \* FROM oo/.test(q)) return rows([[1, 0, name === 'mysql' ? 1 : 2]]);
+        if (/^(DELETE|UPDATE)/.test(q) && error && name === 'nadb') return { error: 1292 };
+        return { done: 'ok 1 changed 1 id 0' };
+      }, close() {},
+    });
+    await part.run({ tally, opt: { seed: '1234', at, log() {} }, random, open });
+    assert.ok(tally.fresh.some(x => /SELECT \* FROM oo/.test(x.sql)));
+  }
+});
+
+test('gate inserts and deletes reveal an unexpected id, changed value or partial write', () => {
+  const { inserted, deleted } = require('./lib/after');
+  const base = [[1, 'a'], [2, 'b']];
+  assert.equal(inserted(base, [[1, 'a']], false), 'ok');
+  assert.notEqual(inserted(base, [[2, 'b']], false), 'ok');
+  assert.notEqual(inserted(base, [[1, 'b']], false), 'ok');
+  assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[2, 'b']]));
+  assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[1, 'c']]));
+  assert.notEqual(deleted(base, [[1, 'a']], 'E1292'), deleted(base, base, 'E1292'));
+});
