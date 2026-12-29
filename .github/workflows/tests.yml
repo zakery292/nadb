@@ -69,7 +69,7 @@ jobs:
           sudo systemctl start mysql && mysql -h127.0.0.1 -uroot -e 'SELECT VERSION()'
           for i in 0 1 2; do
             [ $i = 2 ] || port="--mysql 127.0.0.1:2102$i"
-            nohup target/release/nadb serve --id $i --dir data/$i $port > node$i.log 2>&1 &
+            nohup target/release/nadb serve --new-cluster --id $i --dir data/$i $port > node$i.log 2>&1 &
             port=
           done
           for t in $(seq 60); do MYSQL_PWD= mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
