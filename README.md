@@ -106,7 +106,8 @@ reads everything, passwords for the console included (docs/06, part 6).
   database and not in the one it was prepared in. And one prepared through a view, whose column was then made a
   `VARCHAR`, gone for a moment and back, could compare texts and not numbers on a node that follows: `v <> ?` with `'007'`
   also deleted the row with `7`. And one prepared beside a `DATE`, `DATETIME` or `TIME` column that was then made a `VARCHAR`
-  compared texts: `DELETE ... WHERE d <> ?` given `2024-5-6` also deleted the rows of that day. What was written so stays: look at such rows if tables changed while programs ran.
+  compared texts: `DELETE ... WHERE d <> ?` given `2024-5-6` also deleted the rows of that day. What was written so
+  stays: look at such rows if tables changed while programs ran.
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
@@ -144,7 +145,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
-- **36 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **39 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
