@@ -730,7 +730,7 @@ pub fn restore(members: &[Member], path: &str) {
         if e.contains("no restore of backup") {
             die("another run of this same restore has finished it meanwhile: the cluster answers again, and this run has stopped");
         }
-        die(&format!("the restore is NOT finished: {}\n  Until it is, the cluster answers no statement. Run the same command again, or start with empty data directories.", e))
+        die(&format!("the restore is NOT finished: {}\n  Until it is, the cluster answers no statement. Run the same command again. The database holds only what has been restored so far. To start over, copy the old directories first if they contain anything else. Then start with empty data directories.", e))
     };
     let mut said = Instant::now();
     let mut done = 0u64;

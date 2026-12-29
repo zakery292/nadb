@@ -7,6 +7,8 @@
 //!   nadb uninstall [--data] [--dry-run]      the service away again; with --data its data too
 //!   nadb serve  --id N --dir PATH --cluster SPEC
 //!   nadb status [--cluster SPEC]
+//!   nadb go-on                               nobody leads, and a node will not come back with its files: what is lost
+//!                                            without it, and how to go on (--give-up-node N --code CODE)
 //!   nadb status --seen                       somebody has seen that the cluster went on after a majority had crashed: say it no more
 //!   nadb top [--once] [--cluster SPEC]      live dashboard (q quits)
 //!   nadb put KEY VALUE [--fast | --instant] [--cluster SPEC]
@@ -109,6 +111,7 @@ mod check_beside;
 mod check_page;
 mod uservars;
 mod waiting;
+mod goon;
 mod rebuild;
 mod refusal;
 mod zones;
@@ -158,7 +161,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster", "--into-existing", "--seen"];
-    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--code", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--give-up-node", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -173,6 +176,7 @@ fn real_main() {
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
             Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
+            Some("go-on") => &["--config", "--cluster", "--key-file", "--tls", "--give-up-node", "--code"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
@@ -356,6 +360,7 @@ fn real_main() {
             };
             println!("{}", said.unwrap_or_else(|e| die(&e)));
         }
+        Some("go-on") => println!("{}", goon::run(&cluster(), get("--give-up-node"), get("--code")).unwrap_or_else(|e| die(&e))),
         Some("top") => top::run(cluster(), flag("--once")),
         Some("put") => {
             let (k, v) = match positional.as_slice() {
@@ -682,6 +687,9 @@ fn status(c: &[Member]) {
                 notes.push(w.to_string());
             }
             let n = |k| field(r, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(error) = field(r, "went_on_error").filter(|e| !e.is_empty()) {
+                notes.push(format!("node {}: {error}", m.id));
+            }
             if n("went_on") > 0 {
                 went_on.push((m.id, n("went_on"), n("went_on_times").max(1)));
             }

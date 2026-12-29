@@ -343,8 +343,8 @@ impl Node {
     pub fn led(&self) -> Term {
         self.led
     }
-    /// It crashed with a majority of the group, and goes on with the logs on
-    /// the disks: what was confirmed from memory only may be gone.
+    /// It crashed with a majority of the group, or a person gave the silent
+    /// ones up (`Input::GoOn`), and it goes on with the logs on the disks: what was confirmed from memory only may be gone.
     pub fn went_on(&self) -> bool {
         self.went_on
     }
@@ -438,6 +438,14 @@ impl Node {
                 self.fetching = None;
             }
             Input::Rebuild { node, start } => self.on_rebuild(node, start),
+            Input::GoOn { best } => {
+                if let Some(rec) = self.recovery.as_mut().filter(|_| self.kind == NodeKind::Data) {
+                    rec.known.insert(self.id, best);
+                    self.went_on = true;
+                    self.recovered();
+                    self.together.clear();
+                }
+            }
         }
         self.check_invariants();
         std::mem::take(&mut self.out)
