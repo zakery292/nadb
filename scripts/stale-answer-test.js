@@ -9,6 +9,7 @@
 // answer must not be the one its old rows give (an error is fine: it
 // cannot know). Needs compat/node_modules (mysql2).
 const { spawn, execFile } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '22900', ...only] = process.argv.slice(2);
@@ -82,7 +83,7 @@ async function run([name, onNew, first, onOld, old]) {
   const cut = (a, b) => { for (const [f, t] of [[a, b], [b, a]]) { blocked[f][t] = true; for (const [c, u] of open[f][t]) { c.destroy(); u.destroy(); } } };
   const nodes = [];
   const start = (i) => {
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });

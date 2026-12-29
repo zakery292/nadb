@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtOrd};
 use std::sync::Arc;
 
 use crate::disk;
+use crate::still::Still;
 
 pub type Version = u64;
 
@@ -114,8 +115,12 @@ impl Drop for Table {
     }
 }
 
+pub fn table_name(id: u64) -> String {
+    format!("{:06}.sst", id)
+}
+
 pub fn table_path(dir: &Path, id: u64) -> PathBuf {
-    dir.join(format!("{:06}.sst", id))
+    dir.join(table_name(id))
 }
 
 fn bloom_bits(h: u64, i: u64, nbits: u64) -> u64 {
@@ -280,7 +285,7 @@ impl TableWriter {
         drop(self.w);
         disk::rename(&self.tmp, &table_path(&self.dir, self.id))?;
         disk::sync_dir(&self.dir)?;
-        open_table(&self.dir, self.id).map(Some)
+        open_table(&Still::from(&self.dir), self.id).map(Some)
     }
 }
 
@@ -321,8 +326,8 @@ pub fn write_tables(dir: &Path, ids: &AtomicU64, recs: impl Iterator<Item = Rec>
     Ok(out)
 }
 
-pub fn open_table(dir: &Path, id: u64) -> io::Result<Table> {
-    let file = File::open(table_path(dir, id))?;
+pub fn open_table(dir: &Still, id: u64) -> io::Result<Table> {
+    let file = dir.open(&table_name(id))?;
     let size = file.metadata()?.len();
     if size >= 8 {
         let mut m = [0u8; 8];
@@ -649,6 +654,18 @@ impl Table {
     /// Key ranges of the two tables share at least one key.
     pub fn overlaps(&self, lo: &[u8], hi: &[u8]) -> bool {
         self.first_key.as_slice() <= hi && self.last_key.as_slice() >= lo
+    }
+
+    /// Read all of it: is every block as it was written, and every record there?
+    pub(super) fn check(&self) -> io::Result<()> {
+        let mut n = 0;
+        for i in 0..self.index.len() {
+            n += Page::new(self.block_data(i)?)?.len() as u64;
+        }
+        if n != self.count {
+            return Err(corrupt("table has another number of records than its footer says"));
+        }
+        Ok(())
     }
 
     /// Read up to `want` blocks from block `i` on, as they are on disk, in

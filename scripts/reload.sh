@@ -4,7 +4,7 @@
 #   scripts/reload.sh --wipe DUMP_DIR db1 db2 ...    loads DUMP_DIR/<db>.sql as database <db>
 # --wipe is required: this DELETES every node's data first. Test clusters only;
 # never point it at a cluster holding data you cannot load again.
-# Runs scripts/hosts-cluster.sh wipe + deploy + start (NADB_CLUSTER, NADB_BIN,
+# Runs scripts/hosts-cluster.sh wipe + deploy + start-new (NADB_CLUSTER, NADB_BIN,
 # NADB_SERVE_ARGS as there), waits for a Peacekeeper, then `nadb restore` for
 # each dump. Reports go to DUMP_DIR/restore-<db>.txt.
 # NADB_LOAD_HOST=user@host: the dumps are on that machine (DUMP_DIR is a path
@@ -29,7 +29,7 @@ done
 RBIN=$BIN; [ -n "$LOAD" ] && RBIN='~/nadb-run/nadb'
 KEY=${NADB_KEY_FILE:-}; [ -n "$LOAD" ] && [ -n "$KEY" ] && KEY='$HOME/nadb-run/cluster.key'
 
-"$here/hosts-cluster.sh" wipe && "$here/hosts-cluster.sh" deploy && "$here/hosts-cluster.sh" start || exit 1
+"$here/hosts-cluster.sh" wipe && "$here/hosts-cluster.sh" deploy && "$here/hosts-cluster.sh" start-new || exit 1
 # Wait for a Peacekeeper with every node up (status prints a table; DOWN marks
 # a node that does not answer).
 up=""

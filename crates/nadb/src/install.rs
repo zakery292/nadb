@@ -164,10 +164,10 @@ impl Machine {
     }
 
     /// Is there something in this folder? (What mkfs leaves does not count,
-    /// nor the mark of a run.)
+    /// nor the mark of a run or of a new cluster.)
     fn used(&self, dir: &str) -> Result<bool, String> {
         match std::fs::read_dir(self.at(dir)) {
-            Ok(l) => Ok(l.flatten().any(|f| f.file_name() != "lost+found" && f.file_name() != MARK)),
+            Ok(l) => Ok(l.flatten().any(|f| !["lost+found", MARK, crate::rebuild::FOUND].iter().any(|n| f.file_name() == *n))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(format!("{}: {}", dir, e)),
         }
@@ -455,6 +455,18 @@ struct Plan {
 }
 
 impl Plan {
+    /// A new cluster: the node is told so by a file that its first start deletes.
+    fn found(&mut self, m: &Machine, dir: &str) {
+        let at = format!("{}/{}", dir, crate::rebuild::FOUND);
+        let there = m.at(&at).exists();
+        let i = self.steps.iter().position(|s| matches!(s, Step::Folder { at, .. } if at == dir)).expect("a folder for the data");
+        self.steps.insert(i + 1, Step::File { at, mode: 0o600, owner: Owner::Nadb, what: What::Text(String::new()), there });
+        // (It may run already, and wait for a copy.)
+        if let Some(s) = self.steps.last_mut() {
+            *s = run_step("systemctl restart nadb");
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&str> {
         self.settings.iter().find(|s| s.0 == name).map(|s| s.1.as_str())
     }
@@ -617,6 +629,8 @@ pub struct Ask {
     pub run: Option<String>,
     /// The run is over: its cluster is in use.
     pub finish: bool,
+    /// This node is one of a new cluster (rebuild.rs). A run always makes one.
+    pub new_cluster: bool,
 }
 
 /// What to say, and the same for a program.
@@ -632,7 +646,7 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         finish(&m, LOCK, WAIT)?;
         return Ok((String::new(), obj([("ok", true.into())])));
     }
-    let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
+    let file = ask.file.as_deref().ok_or("usage: nadb install --id N --config FILE [--new-cluster] [--key-file FILE] [--dry-run | --check] (the file: docs/13-setup.md)")?;
     if ask.check {
         return Ok(look(&m, ask, file));
     }
@@ -645,7 +659,12 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
         (true, false) => KeyFrom::Given(crate::link::key_from(std::io::stdin().lock()).map_err(|e| format!("--key-stdin: {}", e))?),
     };
     let one = if ask.dry { None } else { Some(alone(LOCK, WAIT)?) };
-    let p = plan(&m, ask.id.as_deref(), file, key, &program()?)?;
+    let mut p = plan(&m, ask.id.as_deref(), file, key, &program()?)?;
+    let dir = p.get("dir").unwrap_or(DATA).to_string();
+    let empty = !m.used(&dir)?;
+    if empty && (ask.new_cluster || ask.run.is_some()) {
+        p.found(&m, &dir);
+    }
     if let Some(at) = busy(&p).filter(|_| !p.again) {
         return Err(format!("{} is in use on this machine: choose another for {} in {}, or stop what uses it. Nothing was changed", at.1, at.0, file));
     }
@@ -669,6 +688,10 @@ pub fn install(ask: &Ask) -> Result<Said, String> {
     }
     m.carry_out(&p.steps)?;
     drop(one);
+    if empty && !ask.new_cluster && ask.run.is_none() {
+        let _ = writeln!(out, "Node {} ({}) runs as the service nadb. It has no data yet and gets a copy from the other nodes; until then it does not vote and does not answer (journalctl -u nadb).\nIs this a NEW cluster? Then run this again on every machine with --new-cluster.", p.me.id, kind(&p.me));
+        return Ok((out, node(vec![("role".into(), "incomplete".into())])));
+    }
     let role = answers(&p)?;
     let _ = writeln!(out, "Node {} ({}) runs as the service nadb and starts with the machine. It is: {}.", p.me.id, kind(&p.me), role);
     if ask.run.is_none() {
@@ -1212,6 +1235,23 @@ mod tests {
         // From a package: the program stays where it is.
         let p = plan(&b.m, Some("1"), &b.p("shared.conf"), KeyFrom::File(Some(&b.p("k"))), Path::new(PACKAGED)).unwrap();
         assert!(told(&p.steps).contains("ExecStart=/usr/bin/nadb") && !told(&p.steps).contains("a copy of"));
+    }
+
+    #[test]
+    fn a_new_cluster_is_said_by_a_file() {
+        let b = Box_::new("found");
+        let mut p = b.plan("1", "k").unwrap();
+        p.found(&b.m, DATA);
+        b.m.carry_out(&p.steps).unwrap();
+        let at = b.m.at(DATA).join(crate::rebuild::FOUND);
+        assert!(at.exists());
+        // Until the first start the folder counts as empty.
+        assert!(!b.m.used(DATA).unwrap());
+        let mut p = b.plan("1", "k").unwrap();
+        p.found(&b.m, DATA);
+        assert!(p.steps.iter().all(|s| !matches!(s, Step::File { there: false, .. })), "{}", told(&p.steps));
+        std::fs::write(b.m.at(DATA).join("hardstate"), "x").unwrap();
+        assert!(b.m.used(DATA).unwrap());
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //           4 s: its exact counts (1205 and 1213 kept nothing).
 // Needs compat/node_modules (mysql2) and mysqldump/mysql for "long".
 const { spawn, execFileSync, spawnSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), path = require('path'), os = require('os');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '26200', ...only] = process.argv.slice(2);
@@ -39,7 +40,7 @@ async function cluster(name, extra = [], extraEnv = {}) {
   const dir = fs.mkdtempSync(path.join(fs.mkdirSync(base, { recursive: true }) || base, `${name}-`));
   const nodes = [];
   const start = (i) => {
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...extra, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...extra, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
       { env: { ...env, ...extraEnv }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   for (const i of [0, 1, 2]) start(i);

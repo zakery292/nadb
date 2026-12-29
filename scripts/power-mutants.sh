@@ -4,7 +4,7 @@
 # usage: power-mutants.sh [part of a name]
 cd "$(dirname "$0")/.."; source ~/.cargo/env 2>/dev/null || true
 only=${1:-}; out=$(mktemp); keep=$(mktemp -d); missed=0
-W=crates/nadb/src/wal.rs; S=crates/nadb/src/snapshot.rs; L=crates/nadb-store/src/lib.rs; B=crates/nadb-store/src/table.rs; T=crates/nadb/src/power_tests.rs
+W=crates/nadb/src/wal.rs; S=crates/nadb/src/snapshot.rs; L=crates/nadb-store/src/lib.rs; B=crates/nadb-store/src/table.rs; T=crates/nadb/src/power_tests.rs; N=crates/nadb-core/src/node.rs
 try() { # name, package, test, file, old, new
   [[ "$1" == *"$only"* ]] || return 0
   cp "$4" "$keep/f"
@@ -15,11 +15,23 @@ PY
   NADB_POWER_SEEDS=${SEEDS:-300} timeout 900 cargo test --release -q -j "${JOBS:-2}" -p "$2" "$3" -- --nocapture >"$out" 2>&1
   local n; n=$(grep -c ': seed [0-9]*: ' "$out")
   if [ "$n" -gt 0 ]; then echo "caught: $1 ($3, $n seeds, first$(grep -m1 -o ' seed [0-9]*: .*' "$out" | cut -c1-150))"
+  elif grep -q "^test result: FAILED" "$out"; then echo "caught: $1 ($3: $(grep -m1 -A1 "panicked at" "$out" | tail -1 | cut -c1-150))"
   elif grep -q "^error" "$out" && ! grep -q "test result" "$out"; then echo "DOES NOT BUILD: $1"; grep -m1 -A6 "^error" "$out"; missed=$((missed+1))
   else echo "MISSED: $1"; missed=$((missed+1)); fi
   cp "$keep/f" "$4"
 }
 # The log, the hard state and the log base.
+try "mark: the mark is raised before the log is synced" nadb power_cut_log $W "        self.file.flush()?;
+        self.make_room();" "        self.file.flush()?;
+        self.flushed = self.last_index();
+        self.write_mark()?;
+        self.make_room();"
+try "mark: a cut does not lower the mark" nadb power_cut_log $W "        if self.flushed >= from {" "        if false {"
+try "mark: a lowered mark is not synced" nadb power_cut_log $W "            self.write_mark()?;
+            self.sync_mark()?;" "            self.write_mark()?;"
+try "mark: records from before a cut count" nadb power_cut_log $W "if c < cuts { 0 } else { i }" "{ let _ = c; i }"
+try "mark: the base's name is not synced at a start" nadb power_cut_log $W "        // middle of its first save and then a power cut there was neither.)
+        disk::sync_dir(dir)?;" ""
 try "log: a sync does not sync the segment" nadb power_cut_log $W "        self.file.get_ref().sync_data()?;
 " ""
 try "log: a sync forgets the segments before" nadb power_cut_log $W "        for f in self.unsynced.drain(..) {
@@ -40,40 +52,23 @@ try "log: a start does not sync its directory" nadb power_cut_log $W "        di
         let active"
 try "log: a new log's directory is not synced" nadb power_cut_log $W "        disk::sync_dir(dir)?;
         let active" "        let active"
-try "log: segments go before the base is written" nadb power_cut_log $W "        save_base(&self.dir, base)?;
-        self.base = base;" "        for s in self.segs.iter().filter(|s| s.last() <= base.0) {
+try "log: segments go before the base is written" nadb power_cut_log $W "        save_base_and(&self.dir, base, number)?;
+        self.number = number;" "        for s in self.segs.iter().filter(|s| s.last() <= base.0) {
             let _ = disk::remove_file(&s.path);
         }
         disk::sync_dir(&self.wdir())?;
-        save_base(&self.dir, base)?;
-        self.base = base;"
+        save_base_and(&self.dir, base, number)?;
+        self.number = number;"
 try "log: an install writes the base before it empties the log" nadb power_cut_log $W "        self.truncate(self.base.0 + 1)?;
-        self.set_base(base)" "        self.set_base(base)?;
+        self.set_base(base, 0)" "        self.set_base(base, 0)?;
         self.truncate(self.base.0 + 1)"
-try "log: the base is not synced" nadb power_cut_log $W "    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
-}
-
-/// A killed" "    f.write_all_at(&b, (counter % 2) * SLOT)
-}
-
-/// A killed"
-try "vote: not synced" nadb power_cut_log $W "    f.write_all_at(&b, (counter % 2) * SLOT)?;
-    f.sync_data()
-}
-
-#[cfg(test)]" "    f.write_all_at(&b, (counter % 2) * SLOT)
-}
-
-#[cfg(test)]"
-try "vote: the first file is renamed before its sync" nadb power_cut_log $W "let tmp = dir.join(\"hardstate.tmp\");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;
-            f.sync_all()?;" "let tmp = dir.join(\"hardstate.tmp\");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&whole)?;"
+try "two slots: a save is not synced" nadb power_cut_log $W "* SLOT)?;
+        return f.sync_data();" "* SLOT)?;
+        return Ok(());"
+try "two slots: the first file is renamed before its sync" nadb power_cut_log $W "    f.write_all(&whole)?;
+    f.sync_all()?;
+    disk::rename(&tmp, path)?;" "    f.write_all(&whole)?;
+    disk::rename(&tmp, path)?;"
 try "vote: a start does not sync what it read" nadb power_cut_log $W "        sync_if_there(&hard_state_path(dir))?;
 " ""
 try "log: an error of a sync is ignored" nadb disk_errors_log $W "        self.file.get_ref().sync_data()?;
@@ -102,9 +97,7 @@ try "store: its directory's name is not synced" nadb-store power_cut_store $L " 
 try "store: a start does not sync the names it read" nadb-store power_cut_store $L "        disk::sync_dir(dir)?;
         let mut s = Store {" "        let mut s = Store {"
 try "store: a rollback forgets a MANIFEST job" nadb-store power_cut_store $L "        self.pending.retain(|j| matches!(j, Job::Manifest { .. }));" "        self.pending.clear();"
-try "store: the horizon passes the checkpoint" nadb-store power_cut_store $L ".min(self.checkpoint);
-            if let" ";
-            if let"
+try "store: the horizon passes the checkpoint" nadb-store power_cut_store $L "saturating_sub(self.opts.history).min(self.checkpoint);" "saturating_sub(self.opts.history);"
 try "store: an error of a table's sync is ignored" nadb-store disk_errors_store $B "        self.w.get_ref().sync_all()?;
 " "        let _ = self.w.get_ref().sync_all();
 "
@@ -112,12 +105,37 @@ try "store: an error of a table's sync is ignored" nadb-store disk_errors_store 
 try "snapshot: the copy's name is not synced" nadb power_cut_install $L "        disk::sync_parent(dir)?;
 " ""
 try "snapshot: a dropped copy keeps its marker" nadb power_cut_install $S "    if marker_path(dir).exists() {" "    if false {"
-try "snapshot: the marker goes before the swap is synced" nadb power_cut_install $S "    disk::sync_dir(dir)?;
-    // (Not before: without it the copy would be thrown away on a start.)
-    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));" "    let _ = disk::remove_file(&live.join(\"SNAPSHOT\"));
-    disk::sync_dir(dir)?;"
-try "snapshot: any marked copy is taken" nadb power_cut_install $S "Some((at, _)) if at == base.0 => {" "Some((at, _)) if at > 0 => {"
+try "core: a copy removes what was confirmed past it" nadb-core what_was $N "|| index <= have || self.term_at(index) == Some(term) {" "|| index <= have {"
+try "core: a new Peacekeeper forgets what is durable" nadb-core a_new_peacekeeper $N "self.instant_commit.max(self.durable_known).min(self.commit)" "self.instant_commit.min(self.commit)"
+try "core: a copy is wanted that the log has passed" nadb-sim a_copy_while $N "at > self.snap_index && self.term_at(at) != Some(term)" "at > self.snap_index && term > 0"
+Z=crates/nadb/src/start.rs
+try "snapshot: a swap is not synced" nadb power_cut_install $S "    disk::rename(&copy, &live)?;
+    disk::sync_dir(dir)" "    disk::rename(&copy, &live)"
+try "snapshot: a swap does not look at the copy" nadb start::tests::swap $S "    if has != marked {" "    if false {"
+try "start: any marked copy is taken" nadb power_cut_install $Z "Plan::Install(at, t) } else" "Plan::Finish } else"
+try "start: a copy that is ahead is dropped" nadb power_cut_install $Z "let ahead = at > base.0" "let ahead = false && at > base.0"
+try "start: a copy is not read in full" nadb start::tests::every $Z 'read("store.incoming", true)' 'read("store.incoming", false)'
+try "start: the store before is not read in full" nadb start::tests::every $Z 'read("store.old", true)' 'read("store.old", false)'
+try "start: one goes without a look at the other" nadb start::tests::every $Z 'match read("store", useful ||' 'match read("store", false && useful ||'
+try "older: the MANIFEST" nadb start::tests::one $Z "is.number < log.number()" "false"
+try "older: the vote file" nadb start::tests::one $W "        if now < seen {" "        if false {"
+try "older: a segment" nadb start::tests::one $W "after.zip(g.term).is_some_and(|(a, t)| a != t)" "after.is_some_and(|_| false)"
+try "store: tables without a name are removed" nadb-store unnamed $L "                disk::rename(&dir.join(name), &to)?;" "                let _ = &to; disk::remove_file(&dir.join(name))?;"
+# An empty directory.
+B2=crates/nadb/src/rebuild.rs
+try "rebuild: it is called whole before its files are there" nadb power_cut_rebuild $B2 "    wal::save_base(dir, base)?;
+" "    drop_file(dir, NOTE)?;
+    wal::save_base(dir, base)?;
+"
+try "rebuild: the vote is free in the term it was told of" nadb power_cut_rebuild $B2 "voted_for: Some(me) }" "voted_for: None }"
 # Whole nodes.
+P=crates/nadb/src/parts.rs
+try "parts: the old log goes before the new one is there" nadb power_cut_install $W "            let f = File::create(&path)?;
+            disk::sync_dir(&self.wdir())?;" "            let f = File::create(&path)?;"
+# (Equivalent: "the vote file says it before the name of node is synced": reading the vote file, just before, syncs the directory too.)
+try "parts: a new directory counts before it is whole" nadb power_cut_first_start $B2 "    begin(dir)?;
+    crate::order::claim(dir).map_err(io::Error::other)?;" "    clear(dir)?;
+    crate::order::claim(dir).map_err(io::Error::other)?;"
 try "nodes: the store runs ahead of what a majority has" nadb power_cut_all_nodes $L "if *applied > durable)" "if *applied == 0 && durable == 0)"
 try "nodes: jobs go on while the store is swapped" nadb power_cut_all_nodes $T "matches!(up.install, Some(Install::Committing))" "false"
 try "nodes: the log is cut at a checkpoint not yet on the disk" nadb power_cut_one_node $L "    pub fn durable_checkpoint(&self) -> Version {

@@ -192,6 +192,9 @@ pub enum Input {
     SnapshotInstalled { index: Index, term: Term },
     /// The fetch requested by `Output::FetchSnapshot` failed; nothing changed.
     SnapshotFailed { index: Index },
+    /// `node` has lost its files and forgotten what it confirmed; it asks for
+    /// our state (docs/02 §5). `start` names this start of it.
+    Rebuild { node: NodeId, start: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -14,6 +14,7 @@
 // must not answer as if current (only with local=1, and then says so).
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '18700', modeArg = 'freeze,cut,in,out', roundsArg = '3'] = process.argv.slice(2);
@@ -49,7 +50,7 @@ const block = (from, to, yes) => {
 };
 const heal = () => { for (const f of [0, 1, 2]) for (const t of [0, 1, 2]) blocked[f][t] = false; };
 
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${mysqlPort(i)}`, ...(i < 2 ? ['--http', `127.0.0.1:${httpPort(i)}`] : [])].map(String),
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${mysqlPort(i)}`, ...(i < 2 ? ['--http', `127.0.0.1:${httpPort(i)}`] : [])].map(String),
   { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 const statusEnv = { ...process.env, NADB_CLUSTER: clusterOf(-1) };
 // The Peacekeeper as node `n` (or any) says, null if none.

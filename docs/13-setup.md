@@ -139,9 +139,12 @@ this one.
 
 **Each machine** gets the program and both files (over `scp`, not by mail), and:
 
-    sudo ./nadb install --id 0 --config nadb.conf --key-file cluster.key
+    sudo ./nadb install --new-cluster --id 0 --config nadb.conf --key-file cluster.key
 
-with `--id 1` and `--id 2` on the others. `--dry-run` shows every file, user and
+with `--id 1` and `--id 2` on the others. `--new-cluster` says that there is no data
+yet, anywhere. Without it a node with an empty folder waits for a copy from the
+others: that is right for a machine or disk that was replaced, and only then
+(doc 02 §5). `--dry-run` shows every file, user and
 command and changes nothing; it needs no root. Delete the copies of the
 key that you no longer need.
 
@@ -231,6 +234,15 @@ a value may stand in `"..."`. The names are those of the options of `nadb serve`
 | `insecure-lan` | `true` or `false`, doc 06 §6.2 |
 
 `ssh.N` lines are for `nadb setup`; a node ignores them.
+
+`--new-cluster` is for the command line only, for the first start of each node of a
+new cluster. It changes nothing once a node has data. For a service that `nadb
+install` did not make, an empty file `new-cluster` in the data folder does the
+same, once: the first start deletes it. Do neither for a node that has lost its
+data.
+`nadb setup` and `nadb try` give it by themselves. An upgrade needs it on no
+node: one that has its data is not new, and its first start adds the files that
+the older version did not have.
 
 A name that it does not know is an error that says the line. The command line
 wins over the file, and the file over `$NADB_CLUSTER`, `$NADB_KEY_FILE` and

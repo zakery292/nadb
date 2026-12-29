@@ -74,7 +74,7 @@ impl Cluster {
         let spec = format!("0=D@127.0.0.1:{}:{},1=D@127.0.0.1:{}:{},2=W@127.0.0.1:{}:{}", p, p + 100, p + 1, p + 101, p + 2, p + 102);
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(format!("{i}.log"))).unwrap();
         let mut c = Command::new(&self.nadb);
-        c.args(["serve", "--id", &i.to_string(), "--cluster", &spec, "--dir"]).arg(self.data(i));
+        c.args(["serve", "--new-cluster", "--id", &i.to_string(), "--cluster", &spec, "--dir"]).arg(self.data(i));
         c.env("NADB_POWER_TRACE", self.trace(i)).env_remove("NADB_POWER_FAULT").stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
         c.env("NADB_POWER_SYNC_MS", self.sync_ms.to_string());
         if let Some(f) = fault {
@@ -101,6 +101,10 @@ impl Cluster {
             let image = disk.cut(rng);
             *disk = Disk::new(&image);
             write_image(&dir, &image);
+        } else {
+            // (The kill may have come between a change and its line in the
+            // trace: then it has not been made. Nobody was told of it yet.)
+            write_image(&dir, &disk.now());
         }
         std::fs::remove_file(&trace).map_err(|e| e.to_string())
     }

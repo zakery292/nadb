@@ -251,7 +251,7 @@ fn reach<'a>(w: &'a Wanted, n: &'a Node, programs: &dyn Fn(&str) -> Result<(Vec<
         return Err(red("system", format!("{}: nodes run on Linux", p.system), String::new()));
     }
     if !p.root {
-        return Err(red("sudo", "sudo asks for a password there, and nadb takes none".into(), format!("log in as root, or as somebody whose sudo asks for none; or do it by hand, on each machine with the same two files:\n                      nadb key new cluster.key        (once)\n                      sudo ./nadb install --id {} --config PLAN --key-file cluster.key        (PLAN: your {})", n.m.id, SAVED)));
+        return Err(red("sudo", "sudo asks for a password there, and nadb takes none".into(), format!("log in as root, or as somebody whose sudo asks for none; or do it by hand, on each machine with the same two files:\n                      nadb key new cluster.key        (once)\n                      sudo ./nadb install --new-cluster --id {} --config PLAN --key-file cluster.key        (PLAN: your {})", n.m.id, SAVED)));
     }
     let (bytes, sum) = programs(&p.arch).map_err(|e| red("program", e, String::new()))?;
     let go = |script: &str, input: Vec<u8>| n.host.run(script, input, Duration::from_secs(900));

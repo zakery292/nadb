@@ -3,13 +3,14 @@
 //   node scripts/election-time.js BINARY [PORT] [ROUNDS]
 // Its own three nodes (two data, one witness) on this machine.
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const [bin, p0 = '18760', roundsArg = '8'] = process.argv.slice(2), P = +p0, ROUNDS = +roundsArg;
 const cluster = `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}`;
 const env = { ...process.env, NADB_CLUSTER: cluster }, wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-elect-'));
 const nodes = [];
-const start = (i) => { nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }); };
+const start = (i) => { nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }); };
 const exited = (i) => new Promise((r) => (nodes[i].exitCode != null || nodes[i].signalCode != null ? r() : nodes[i].once('exit', r)));
 const leader = (not) => {
   try {

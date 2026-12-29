@@ -22,6 +22,7 @@ pub mod cpu;
 pub mod disk;
 mod gaps;
 mod mem;
+pub mod still;
 mod table;
 pub mod threads;
 
@@ -35,7 +36,8 @@ use std::sync::{Arc, Mutex};
 
 pub use mem::Mem;
 pub use table::{order, stop_with, Rec, Table, Version, BLOCKS_READ, BLOCK_BYTES_READ};
-use table::{fnv64, open_table, table_path, write_table, write_tables, LevelIter};
+use still::Still;
+use table::{fnv64, open_table, table_name, table_path, write_table, write_tables, LevelIter};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -73,12 +75,8 @@ pub(crate) fn unknown_format(what: &str, got: Option<u64>, ours: u64) -> io::Err
 
 /// The order of the keys in the store at `dir`; None without a MANIFEST.
 /// Reads only.
-pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
-    let b = match fs::read(dir.join("MANIFEST")) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+pub fn order_of(dir: impl Into<Still>) -> io::Result<Option<u32>> {
+    let Some(b) = dir.into().read("MANIFEST")? else { return Ok(None) };
     let word = |i: usize| b.get(8 * i..8 * i + 8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
     match word(0) {
         Some(OLD_MANIFEST_MAGIC | UNNUMBERED_MANIFEST_MAGIC) => Ok(Some(NO_ORDER)),
@@ -86,6 +84,124 @@ pub fn order_of(dir: &Path) -> io::Result<Option<u32>> {
         got => Err(unknown_format("MANIFEST", got, MANIFEST_MAGIC)),
     }
 }
+
+/// Up to where the store at `dir` holds every write on its own; None
+/// without a MANIFEST of this format. Reads only.
+pub fn checkpoint_of(dir: impl Into<Still>) -> io::Result<Option<Version>> {
+    let dir = dir.into();
+    if !matches!(order_of(dir.clone())?, Some(o) if o != NO_ORDER) {
+        return Ok(None);
+    }
+    let b = dir.read("MANIFEST")?.unwrap_or_default();
+    Ok(b.get(16..24).map(|c| u64::from_le_bytes(c.try_into().unwrap())))
+}
+
+/// The table files that the MANIFEST at `dir` names and that are not there.
+/// Reads only; a MANIFEST that cannot be read names none (`Store::open` says so).
+pub fn missing_tables(dir: &Still) -> io::Result<Vec<String>> {
+    let w: Vec<u64> = dir.read("MANIFEST")?.unwrap_or_default().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut gone = Vec::new();
+    if w.first() != Some(&MANIFEST_MAGIC) || order_of(dir.clone())?.is_none() {
+        return Ok(gone);
+    }
+    let mut p = 6;
+    for _ in 0..w.get(5).map_or(0, |n| *n.min(&(MAX_LEVELS as u64))) {
+        let n = w.get(p).map_or(0, |n| *n as usize);
+        for id in w.iter().skip(p + 1).take(n) {
+            if !dir.has(&table_name(*id))? {
+                gone.push(table_name(*id));
+            }
+        }
+        p = p.saturating_add(1).saturating_add(n);
+    }
+    Ok(gone)
+}
+
+/// What a MANIFEST says, its tables open.
+struct Manifest {
+    checkpoint: Version,
+    horizon: Version,
+    next_file: u64,
+    l0: Vec<Arc<Table>>,
+    levels: Vec<Vec<Arc<Table>>>,
+}
+
+/// None: there is no MANIFEST. Reads only.
+fn read_manifest(dir: &Still, order: u32) -> io::Result<Option<Manifest>> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
+    let Some(b) = dir.read("MANIFEST")? else { return Ok(None) };
+    let w: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
+    if w.first() == Some(&OLD_MANIFEST_MAGIC) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
+    }
+    if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(order)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", order)));
+    }
+    if w.first() != Some(&MANIFEST_MAGIC) {
+        return Err(unknown_format("MANIFEST", w.first().copied(), MANIFEST_MAGIC));
+    }
+    // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
+    if b.len() % 8 != 0 || w.len() < 7 || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
+        return Err(bad());
+    }
+    let nlevels = w[5] as usize;
+    if nlevels == 0 || nlevels > MAX_LEVELS {
+        return Err(bad());
+    }
+    let mut m = Manifest { checkpoint: w[2], horizon: w[3], next_file: w[4], l0: Vec::new(), levels: Vec::new() };
+    let mut p = 6;
+    for lv in 0..nlevels {
+        let n = *w.get(p).ok_or_else(bad)? as usize;
+        let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
+        p += 1 + n;
+        let mut tables = Vec::with_capacity(n);
+        for &id in ids {
+            tables.push(Arc::new(open_table(dir, id)?));
+        }
+        if lv == 0 {
+            m.l0 = tables;
+        } else {
+            if tables.windows(2).any(|t| t[0].last_key >= t[1].first_key) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("MANIFEST: level {} tables overlap", lv)));
+            }
+            m.levels.push(tables);
+        }
+    }
+    if p != w.len() - 1 {
+        return Err(bad());
+    }
+    Ok(Some(m))
+}
+
+/// A store that can be opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Whole {
+    /// It holds every write up to here.
+    pub checkpoint: Version,
+    /// The number its next file gets. It only grows, also when writes are
+    /// taken back: a store with a lower one than was seen here is an old one.
+    pub number: u64,
+}
+
+/// Can the store at `dir` be opened? Changes nothing. `full`: every block is
+/// read as well.
+pub fn check(dir: &Still, order: u32, full: bool) -> io::Result<Whole> {
+    let no = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let gone = missing_tables(dir)?;
+    if !gone.is_empty() {
+        return Err(no(format!("{} missing", gone.join(", "))));
+    }
+    let m = read_manifest(dir, order)?.ok_or_else(|| no("MANIFEST missing".into()))?;
+    if full {
+        for t in m.l0.iter().chain(m.levels.iter().flatten()) {
+            t.check().map_err(|e| no(format!("{}: {e}", table_name(t.id))))?;
+        }
+    }
+    Ok(Whole { checkpoint: m.checkpoint, number: m.next_file })
+}
+
+/// In a store's directory: tables its MANIFEST did not name at the last start.
+pub const ASIDE: &str = "unnamed";
 
 impl Default for Options {
     fn default() -> Self {
@@ -109,7 +225,8 @@ pub enum Job {
     Compact { gen: u64, inputs: Vec<Arc<Table>>, target: usize, horizon: Version, bottom: bool, ids: Arc<AtomicU64>, table_size: u64 },
     /// Make a new MANIFEST durable, then delete the table files it no longer
     /// lists. Off the caller's thread: two fsyncs can take seconds on a busy disk.
-    Manifest { seq: u64, bytes: Vec<u8>, delete: Vec<u64>, written: Arc<Mutex<u64>> },
+    /// `aside`: it has a later checkpoint, and what was put aside goes too.
+    Manifest { seq: u64, bytes: Vec<u8>, delete: Vec<u64>, aside: bool, written: Arc<Mutex<u64>> },
 }
 
 pub enum Done {
@@ -132,7 +249,13 @@ impl Job {
                 let tables = write_tables(dir, &ids, Gc::new(Merge::new(srcs), horizon, bottom), table_size);
                 Done::Compacted { gen, input_ids, target, horizon, tables }
             }
-            Job::Manifest { seq, bytes, delete, written } => Done::Manifest { result: install_manifest(dir, seq, &bytes, &delete, &written) },
+            Job::Manifest { seq, bytes, delete, aside, written } => {
+                let result = install_manifest(dir, seq, &bytes, &delete, &written);
+                if aside && result.is_ok() {
+                    let _ = disk::remove_dir_all(&dir.join(ASIDE));
+                }
+                Done::Manifest { result }
+            }
         }
     }
 }
@@ -1175,7 +1298,7 @@ pub struct Store {
     manifest_seq: u64,
     manifest_written: Arc<Mutex<u64>>,
     /// (MANIFEST seq, checkpoint it records), for versions not known durable yet.
-    manifest_ckpts: Vec<(u64, Version)>,
+    manifest_ckpts: Vec<(u64, Version, u64)>,
     /// Manifest jobs handed out and not yet finished. A job whose manifest
     /// a newer one already made durable still deletes its replaced tables
     /// afterwards, so the store is busy until every job is back (review of
@@ -1190,6 +1313,10 @@ pub struct Store {
     deferred_deletes: Vec<u64>,
     /// Checkpoint of the newest MANIFEST known to be durable.
     durable_ckpt: Version,
+    /// `next_file` in the newest MANIFEST that is on the disk.
+    durable_number: u64,
+    /// There are tables aside (`ASIDE`).
+    aside: bool,
     /// Versions a reader needs kept (a snapshot being sent): the GC horizon
     /// does not pass the lowest. Count per version.
     pins: BTreeMap<Version, usize>,
@@ -1251,75 +1378,49 @@ impl Store {
             manifest_dirty: false,
             deferred_deletes: Vec::new(),
             durable_ckpt: 0,
+            durable_number: 0,
+            aside: false,
             pins: BTreeMap::new(),
             force_flush: false,
             gets: AtomicU64::new(0),
             written: 0,
             gaps: Default::default(),
         };
-        let mut named = Vec::new();
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "MANIFEST is corrupt");
-        match fs::read(dir.join("MANIFEST")) {
-            Ok(b) => {
-                let w: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
-                if w.first() == Some(&OLD_MANIFEST_MAGIC) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "store is in format 1 (before leveled compaction): wipe this node's data and restore or catch up again"));
-                }
-                if w.first() == Some(&UNNUMBERED_MANIFEST_MAGIC) || w.first() == Some(&MANIFEST_MAGIC) && w.get(1).is_some_and(|o| *o != u64::from(s.opts.order)) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its keys are in another order (not number {})", s.opts.order)));
-                }
-                if w.first() != Some(&MANIFEST_MAGIC) {
-                    return Err(unknown_format("MANIFEST", w.first().copied(), MANIFEST_MAGIC));
-                }
-                // magic, order, checkpoint, horizon, next_file, nlevels, then per level: n, ids; then the checksum.
-                if b.len() % 8 != 0 || w.len() < 7 || w[0] != MANIFEST_MAGIC || fnv64(&b[..b.len() - 8]) != *w.last().unwrap() {
-                    return Err(bad());
-                }
-                s.checkpoint = w[2];
-                s.horizon = w[3];
-                s.next_file.store(w[4], AtOrd::SeqCst);
-                let nlevels = w[5] as usize;
-                if nlevels == 0 || nlevels > MAX_LEVELS {
-                    return Err(bad());
-                }
-                let mut p = 6;
-                for lv in 0..nlevels {
-                    let n = *w.get(p).ok_or_else(bad)? as usize;
-                    let ids = w.get(p + 1..p + 1 + n).ok_or_else(bad)?;
-                    p += 1 + n;
-                    let mut tables = Vec::with_capacity(n);
-                    for &id in ids {
-                        named.push(id);
-                        tables.push(Arc::new(open_table(dir, id)?));
-                    }
-                    if lv == 0 {
-                        s.l0 = tables;
-                    } else {
-                        if tables.windows(2).any(|t| t[0].last_key >= t[1].first_key) {
-                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("MANIFEST: level {} tables overlap", lv)));
-                        }
-                        s.levels.push(tables);
-                    }
-                }
-                if p != w.len() - 1 {
-                    return Err(bad());
-                }
+        match read_manifest(&dir.into(), s.opts.order)? {
+            Some(m) => {
+                (s.checkpoint, s.horizon, s.l0) = (m.checkpoint, m.horizon, m.l0);
+                s.next_file.store(m.next_file, AtOrd::SeqCst);
+                s.levels = m.levels;
             }
             // (New: it says at once what order its keys are in.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => s.write_manifest()?,
-            Err(e) => return Err(e),
+            None => s.write_manifest()?,
         }
-        // Anything not named by the manifest is a leftover from a crash.
+        let named: Vec<u64> = s.l0.iter().chain(s.levels.iter().flatten()).map(|t| t.id).collect();
+        // A table the manifest does not name is a leftover of a crash (it was
+        // written, and the manifest was not yet; the log has its rows). But
+        // if it is the manifest that is wrong, it may be all there is: it
+        // goes aside, until a later checkpoint is on the disk.
+        let mut aside = Vec::new();
         for ent in fs::read_dir(dir)? {
             let name = ent?.file_name().to_string_lossy().into_owned();
-            let stray = name.ends_with(".tmp")
-                || name.strip_suffix(".sst").and_then(|n| n.parse::<u64>().ok()).is_some_and(|id| !named.contains(&id));
-            if stray {
-                disk::remove_file(&dir.join(&name))?;
+            if name.ends_with(".tmp") {
+                disk::remove_file(&dir.join(&name))?; // (never finished)
+            } else if name.strip_suffix(".sst").and_then(|n| n.parse::<u64>().ok()).is_some_and(|id| !named.contains(&id)) {
+                aside.push(name);
             }
         }
+        s.aside = dir.join(ASIDE).exists() || !aside.is_empty();
+        if !aside.is_empty() {
+            disk::create_dir_all(&dir.join(ASIDE))?;
+            disk::sync_dir(dir)?;
+            for name in &aside {
+                let to = (1..).map(|n| dir.join(ASIDE).join(if n == 1 { name.clone() } else { format!("{name}.{n}") })).find(|p| !p.exists()).unwrap();
+                disk::rename(&dir.join(name), &to)?;
+            }
+            eprintln!("nadb: tables that the MANIFEST does not name (left by a crash), put in {} until the next checkpoint: {}", dir.join(ASIDE).display(), aside.join(", "));
+        }
         s.applied = s.checkpoint;
-        s.durable_ckpt = s.checkpoint;
+        (s.durable_ckpt, s.durable_number) = (s.checkpoint, s.next_file.load(AtOrd::SeqCst));
         Ok(s)
     }
 
@@ -1345,7 +1446,7 @@ impl Store {
         self.manifest_seq += 1;
         install_manifest(&self.dir, self.manifest_seq, &self.manifest_bytes(), &[], &self.manifest_written)?;
         self.manifest_ckpts.clear();
-        self.durable_ckpt = self.checkpoint;
+        (self.durable_ckpt, self.durable_number) = (self.checkpoint, self.next_file.load(AtOrd::SeqCst));
         Ok(())
     }
 
@@ -1358,9 +1459,13 @@ impl Store {
             return;
         }
         self.manifest_seq += 1;
-        self.manifest_ckpts.push((self.manifest_seq, self.checkpoint));
+        // (No other thread takes numbers between the two but for tables that
+        // this MANIFEST does not name: then the lower one is the right one.)
+        self.manifest_ckpts.push((self.manifest_seq, self.checkpoint, self.next_file.load(AtOrd::SeqCst)));
         self.manifest_jobs += 1;
-        self.pending.push(Job::Manifest { seq: self.manifest_seq, bytes: self.manifest_bytes(), delete, written: self.manifest_written.clone() });
+        let aside = self.aside && self.checkpoint > self.durable_ckpt;
+        self.aside &= !aside;
+        self.pending.push(Job::Manifest { seq: self.manifest_seq, bytes: self.manifest_bytes(), delete, aside, written: self.manifest_written.clone() });
     }
 
     pub fn dir(&self) -> &Path {
@@ -1379,6 +1484,10 @@ impl Store {
     /// a durable MANIFEST: the log up to here may be dropped.
     pub fn durable_checkpoint(&self) -> Version {
         self.durable_ckpt
+    }
+    /// The number (`Whole`) of what is on the disk by now.
+    pub fn durable_number(&self) -> u64 {
+        self.durable_number
     }
     /// Keep every version at or above `at` readable until `unpin`.
     pub fn pin(&mut self, at: Version) -> Result<(), TooOld> {
@@ -1683,12 +1792,13 @@ impl Store {
                     self.queue_manifest(delete);
                 }
                 let w = *self.manifest_written.lock().unwrap_or_else(|p| p.into_inner());
-                for (seq, ck) in &self.manifest_ckpts {
+                for (seq, ck, number) in &self.manifest_ckpts {
                     if *seq <= w {
                         self.durable_ckpt = self.durable_ckpt.max(*ck);
+                        self.durable_number = self.durable_number.max(*number);
                     }
                 }
-                self.manifest_ckpts.retain(|(seq, _)| *seq > w);
+                self.manifest_ckpts.retain(|(seq, ..)| *seq > w);
             }
         }
         self.schedule();
@@ -1828,6 +1938,8 @@ impl Store {
         }
         self.checkpoint = self.checkpoint.min(to);
         self.applied = to;
+        // (Even if no table changed: the MANIFEST from before is an old one.)
+        self.next_file.fetch_add(1, AtOrd::SeqCst);
         self.write_manifest()?;
         for id in removed {
             let _ = disk::remove_file(&table_path(&self.dir, id));
@@ -1866,6 +1978,39 @@ mod gap_tests {
 
     /// A key written many times, in tables: a read of now or of long ago
     /// gives its one row, and does not go through them all.
+    /// An older MANIFEST in the place of the last: the tables it does not name
+    /// may be all there is. They stay until there is a later checkpoint.
+    #[test]
+    fn unnamed_tables_are_put_aside() {
+        let dir = std::env::temp_dir().join(format!("nadb-store-unnamed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let opts = Options { mem_limit: 1, ..Options::default() };
+        let mut s = Store::open(&dir, opts.clone()).unwrap();
+        let old = fs::read(dir.join("MANIFEST")).unwrap();
+        let write = |s: &mut Store, v| {
+            s.write(b"k".to_vec(), v, Some(vec![v as u8]));
+            s.set_applied(v);
+            s.run_jobs_now().unwrap();
+        };
+        write(&mut s, 1);
+        let number = check(&Still::from(&dir), 1, true).unwrap().number;
+        assert_eq!(s.durable_number(), number);
+        drop(s);
+        let table = fs::read(dir.join("000001.sst")).unwrap();
+        fs::write(dir.join("MANIFEST"), old).unwrap();
+        assert!(check(&Still::from(&dir), 1, true).unwrap().number < number);
+        // (Twice: neither the first nor the second one goes.)
+        drop(Store::open(&dir, opts.clone()).unwrap());
+        fs::write(dir.join("000001.sst"), &table).unwrap();
+        let mut s = Store::open(&dir, opts).unwrap();
+        let aside = || Still::from(dir.join(ASIDE)).names().unwrap().map(|mut n| { n.sort(); n });
+        assert_eq!(aside().unwrap(), ["000001.sst", "000001.sst.2"]);
+        assert_eq!(fs::read(dir.join(ASIDE).join("000001.sst")).unwrap(), table);
+        write(&mut s, 1);
+        assert_eq!(aside(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_hot_key_in_tables_costs_little() {
         let dir = std::env::temp_dir().join(format!("nadb-hot-{}", std::process::id()));

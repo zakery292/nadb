@@ -6,6 +6,7 @@
 // witness, and BINARY the other node, whose answers count then.
 // Needs compat/node_modules (mysql2). Its own three nodes, with a cluster key.
 const { spawn, spawnSync, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '18690', rounds = '40'] = process.argv.slice(2), P = +p0, N = +rounds;
@@ -15,7 +16,7 @@ const env = { ...process.env, NADB_KEY_FILE: `${dir}/key`, NADB_CLUSTER: `0=D@12
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const old = process.env.OLD;
 const nodes = [];
-const start = (i) => (nodes[i] = spawn(old && i !== 1 ? old : bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
+const start = (i) => (nodes[i] = spawn(old && i !== 1 ? old : bin, ['serve', ...fresh(old && i !== 1 ? old : bin), '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString().split('\n').find((x) => x.includes('peacekeeper')); return l ? +l.trim().split(/\s+/)[0] : null; };
 (async () => {
   let bad = 0, lead = null;

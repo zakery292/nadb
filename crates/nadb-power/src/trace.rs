@@ -48,7 +48,9 @@ impl Watch for Tracer {
         }
         let mut to = self.to.lock().unwrap_or_else(|p| p.into_inner());
         let (file, fault) = &mut *to;
-        if let Some(f) = fault.as_mut().filter(|f| (f.on)(&op)) {
+        // (Zeros ahead of the log are only for speed: it goes on without.)
+        let zeros = matches!(&op, Op::Write { data, .. } if data.iter().all(|b| *b == 0));
+        if let Some(f) = fault.as_mut().filter(|f| (f.on)(&op) && !zeros) {
             if f.nth == 0 {
                 let e = io::Error::from_raw_os_error(f.errno);
                 eprintln!("nadb-power: {what:.60?} fails: {e}");
