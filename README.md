@@ -74,6 +74,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
+- **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
+  `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
+  rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
+  MySQL finds the row. Found 29 December 2026, being fixed.
 - **`ALTER VIEW` can let people read what they have no right to.** It forgets `SQL SECURITY INVOKER` and the
   `DEFINER` of the view: from then on everyone who may read the view reads with the rights of whoever altered it.
   Shown: a user without a right to a table read its rows after an administrator's `ALTER VIEW`. MySQL keeps both.
