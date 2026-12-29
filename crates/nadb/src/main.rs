@@ -22,6 +22,9 @@
 //!   nadb check FILE.sql|FOLDER... [--queries LOG] [--beside mysql://USER@HOST:PORT]   can a MySQL database move? (runs it on a nadb of its own)
 //!   nadb zones [--from DIR]                  named time zones: this machine's /usr/share/zoneinfo into the cluster
 //!   nadb check --page [PORT]                 the same on a page in your browser
+//!   nadb log --dir DIR                       what is in a stopped node's log, and is it whole
+//!   nadb log compare                         how far every node's log goes, and who has the rows
+//!   nadb log cut --dir DIR --drop FROM..TO   a stopped node gives up entries that nobody has any more (docs/02-write-path.md, 5)
 //!   nadb wait   --config FILE [--secs N] [--write]   until all nodes answer and one leads
 //!   nadb account new --user NAME --password-stdin --config FILE   the first account, on a node's own machine
 //!   nadb key new FILE                        a new cluster key
@@ -52,6 +55,7 @@ mod link;
 mod links;
 mod tls;
 mod login;
+mod logtool;
 mod server;
 mod direct;
 mod ansi;
@@ -145,7 +149,7 @@ fn real_main() {
     // Every option is known: an unknown or misspelt one (--verify-only=true)
     // must stop the command, never be ignored (a "verify" that restores).
     const FLAGS: &[&str] = &["--fast", "--instant", "--default", "--json", "--once", "--verify", "--verify-only", "--insecure-lan", "--progress", "--stop", "--data", "--dry-run", "--check", "--key-stdin", "--finish", "--yes", "--listen", "--password-stdin", "--write", "--new-cluster"];
-    const VALUED: &[&str] = &["--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
+    const VALUED: &[&str] = &["--drop", "--at", "--beside", "--cache-mb", "--cluster", "--conc", "--config", "--db", "--dir", "--durability", "--election-ms", "--from", "--html", "--http", "--http-origin", "--id", "--key-file", "--level", "--limit", "--min-free-mb", "--mysql", "--n", "--node", "--page", "--password-file", "--plan", "--port", "--queries", "--report", "--run", "--secs", "--size", "--source", "--tls", "--tls-cert", "--tls-key", "--to", "--ui", "--user", "--web"];
     {
         // Options each command takes (anything else is refused: `restore
         // --verify` must not run a restore because bench knows --verify).
@@ -159,6 +163,7 @@ fn real_main() {
             Some("install") => &["--new-cluster", "--id", "--config", "--key-file", "--key-stdin", "--dry-run", "--check", "--json", "--run", "--finish"],
             Some("setup") => &["--plan", "--yes", "--check", "--undo", "--user", "--password-file", "--json", "--web"],
             Some("reach") => &["--config", "--cluster", "--key-file", "--tls", "--id", "--run", "--listen", "--json"],
+            Some("log") => &["--config", "--cluster", "--key-file", "--tls", "--dir", "--drop"],
             Some("wait") => &["--config", "--cluster", "--key-file", "--tls", "--secs", "--write", "--json"],
             Some("account") => &["--config", "--user", "--password-stdin", "--json"],
             Some("uninstall") => &["--data", "--undo", "--yes", "--dry-run", "--json"],
@@ -315,6 +320,16 @@ fn real_main() {
             _ => die("usage: nadb key new FILE"),
         },
         Some("status") => status(&cluster()),
+        Some("log") => {
+            let dir = || std::path::PathBuf::from(get("--dir").unwrap_or_else(|| die("--dir DIR: the data folder of a stopped node")));
+            let said = match (positional.iter().map(|p| p.as_str()).collect::<Vec<_>>()[..].first(), get("--drop")) {
+                (None, None) => logtool::show(&dir()),
+                (Some(&"cut"), Some(range)) => logtool::cut(&dir(), &range),
+                (Some(&"compare"), None) => Ok(logtool::compare(&cluster())),
+                _ => Err("usage: nadb log --dir DIR | nadb log compare | nadb log cut --dir DIR --drop FROM..TO".into()),
+            };
+            println!("{}", said.unwrap_or_else(|e| die(&e)));
+        }
         Some("top") => top::run(cluster(), flag("--once")),
         Some("put") => {
             let (k, v) = match positional.as_slice() {

@@ -293,6 +293,45 @@ impl Found {
     }
 }
 
+/// What a stopped node's log holds, for `nadb log`. Changes nothing.
+pub struct Look {
+    pub base: (Index, Term),
+    /// The last entry that can be read.
+    pub last: (Index, Term),
+    /// The highest entry that was synced, as far as the files say.
+    pub synced: Index,
+    /// Why a node does not start with it.
+    pub damage: Option<String>,
+}
+
+pub fn look(dir: &Path) -> io::Result<Look> {
+    let base = load_base(dir)?.unwrap_or((0, 0));
+    let found = Found::read(dir, base)?;
+    let last = found.entries.last().map_or(base, |e| (e.index, e.term));
+    Ok(Look { base, last, synced: found.synced, damage: found.whole(dir).err().map(|e| e.to_string()) })
+}
+
+/// Give up every entry after `keep`, for good, as a person decided. What was
+/// synced is said to end there first: from then on the rest is a torn end.
+pub fn give_up_after(dir: &Path, keep: Index) -> io::Result<()> {
+    let base = load_base(dir)?.unwrap_or((0, 0));
+    let found = Found::read(dir, base)?;
+    let term = if keep == base.0 { Some(base.1) } else { found.entries.iter().find(|e| e.index == keep).map(|e| e.term) };
+    let Some(term) = term else {
+        return Err(io::Error::other(format!("entry {keep} cannot be read in this log")));
+    };
+    if clean_path(dir).exists() {
+        disk::remove_file(&clean_path(dir))?;
+    }
+    save_mark(dir, &Mark { index: keep, term, cuts: found.cuts + 1 })?;
+    let (mut w, _, _) = Wal::open(dir)?;
+    if w.last_index() > keep {
+        w.truncate(keep + 1)?;
+    }
+    w.sync()?;
+    w.sync_mark()
+}
+
 /// A new mark file in place of the old one.
 fn save_mark(dir: &Path, m: &Mark) -> io::Result<()> {
     let mut whole = m.bytes();
