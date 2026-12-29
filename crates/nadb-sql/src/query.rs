@@ -10814,6 +10814,18 @@ mod tests {
     }
 
     #[test]
+    fn a_definer_said_as_current_user_with_brackets() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+        for sql in ["CREATE DEFINER=CURRENT_USER() VIEW v AS SELECT x FROM r", "CREATE OR REPLACE DEFINER = CURRENT_USER ( ) SQL SECURITY INVOKER VIEW v AS SELECT x FROM r", "ALTER DEFINER=CURRENT_USER() VIEW v AS SELECT id FROM r"] {
+            run(&mut db, sql).unwrap();
+            assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
+        }
+        // (No view: a routine whose text has the word.)
+        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
+    }
+
+    #[test]
     fn a_column_in_a_view_stays_the_one_of_its_table() {
         let mut db = Mem::default();
         for sql in ["CREATE TABLE p (id INT PRIMARY KEY, v INT)", "CREATE TABLE r (id INT PRIMARY KEY, v INT, x INT)", "INSERT INTO p VALUES (1, 1), (2, 0)", "INSERT INTO r VALUES (1, 0, 1), (2, 1, 0)",

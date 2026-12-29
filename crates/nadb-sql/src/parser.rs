@@ -1677,7 +1677,8 @@ impl<'a> Parser<'a> {
 
     /// CREATE or ALTER, and VIEW after what may stand before it?
     fn view_next(&self) -> bool {
-        (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "("))).any(|i| self.is_kw_at(i, "VIEW"))
+        // (A bracket ends the search, but for the one of CURRENT_USER().)
+        (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "(")) || self.is_kw_at(*i - 1, "CURRENT_USER")).any(|i| self.is_kw_at(i, "VIEW"))
             && ["OR", "ALGORITHM", "DEFINER", "SQL", "VIEW"].iter().any(|k| self.is_kw_at(1, k))
     }
 
