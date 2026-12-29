@@ -132,6 +132,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
+- **A date or time used as a number can be read as its first digits only.** `NOT tm`, `IF(tm, ...)` and `WHERE tm`, with
+  `tm` a `TIME`, take `00:05:00` for 0: `DELETE FROM t WHERE NOT tm` also deleted that row, MySQL only those with `00:00:00`.
+  `d & 255`, `SIN(d)`, `STDDEV(d)`, `SUM(tm) OVER ()` and `(SELECT MAX(tm) ...) + 0` count with 2024 for `2024-01-31` or 10 for
+  `10:00:00`. `d + 0`, `SUM(d)` and comparisons are right. And `SUM(DISTINCT s)` of texts counts `'2'` and `'2.0'` both. Found 29
+  December 2026; the fix is written and being tested.
 - **`nadb restore` takes the row security off a table that it makes again.** The file drops the table, and its policies go
   with it: the new one is open to everyone who has a grant on it, and the report does not say so. Set the policies again
   before you let accounts in. Found 29 December 2026; it is going to refuse such a table.
