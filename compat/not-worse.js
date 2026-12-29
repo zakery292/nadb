@@ -55,7 +55,10 @@ function parameters(e) {
   const sql = e.replace(/\b(?:TIME|DATE|TIMESTAMP) '[^']*'|'(?:[^']|'')*'|\b0x[0-9a-fA-F]+\b|(?<![\w'.])\d+(?:\.\d+)?(?:e\d+)?(?![\w'.])/g, (x, at) => {
     if (/^[A-Z0]./.test(x) && !/^0?\.?\d*$/.test(x) || /\$/.test(x)) return x;           // DATE '..', 0x05, a JSON path
     if (/INTERVAL $|\((?:[^()']*, )$/.test(e.slice(0, at)) && /ROUND|FORMAT|JSON/.test(e)) return x;
-    args.push(x[0] === "'" ? x.slice(1, -1).replace(/''/g, "'") : Number(x));
+    // mysql2 binds a JS number as DOUBLE. Bind an integer outside
+    // its exact range as decimal text so neighbouring inputs stay distinct.
+    const integerText = /^\d+$/.test(x) && !Number.isSafeInteger(Number(x));
+    args.push(x[0] === "'" ? x.slice(1, -1).replace(/''/g, "'") : integerText ? x : Number(x));
     return '?';
   });
   return args.length ? [sql, args] : null;

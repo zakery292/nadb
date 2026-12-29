@@ -42,9 +42,9 @@ alone does not fail a run. The bits describe the returned values at the
 reported precision. The text protocol may already have rounded a value.
 
 `not-worse.js` compares the returned strings and bytes, including BIGINT
-and DECIMAL digits. Its parameter generator sends numeric literals as
-JavaScript numbers, so use text or a literal SQL expression for input
-outside the exact integer range. `value-order.js` reads DECIMAL with its
+and DECIMAL digits. Its parameter generator binds plain integers outside
+the safe JavaScript range as decimal text. Other numeric parameters travel
+as DOUBLE. `value-order.js` reads DECIMAL with its
 scale and checks full surviving rows. `absolute.js` uses exact equality
 for answers and groups server refusals even if the error codes differ.
 
