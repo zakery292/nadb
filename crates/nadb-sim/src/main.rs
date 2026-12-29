@@ -151,15 +151,27 @@ fn main() {
         seeds, start, start + seeds - 1, mode, topo_s, t0.elapsed().as_secs_f64(), f.len()
     );
     println!(
-        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, default gone by more failures than promised {}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
+        "  acks fast/default/instant {}/{}/{} (degraded {}), crashes {}, unflushed ops lost {}, rollbacks {}, overwritten default/fast {}/{}, compactions {}, snapshots {}, rebuilt {}, waiting for a person {}, events {}",
         t.acks_fast, t.acks_default, t.acks_instant, t.acks_degraded, t.crashes, t.lost_unflushed_ops,
-        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.gone_default, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
+        t.rollbacks, t.overwritten_default, t.overwritten_fast, t.compactions, t.snapshots, t.rebuilds, t.waits, t.events
     );
-    for (s, v) in f.iter().take(10) {
-        println!("  seed {}: {}", s, v.first().cloned().unwrap_or_default());
-    }
+    // (First the runs with something wrong or lost: one that only stands still
+    // may have to.)
+    let only_stands = |v: &String| v.contains("LIVENESS") || v.starts_with("node ") || v.starts_with("CONVERGENCE") || v.starts_with("KEPT") || v.contains(" Default WRITE");
+    let wrong = |v: &Vec<String>| v.iter().find(|v| !only_stands(v)).cloned();
+    let mut worst: Vec<(u64, String)> = f.iter().filter_map(|(s, v)| Some((*s, wrong(v)?))).collect();
     if !f.is_empty() {
-        println!("replay: nadb-sim --seed {} --verbose --mode {}", f[0].0, if mode == Mode::Chaos { "chaos" } else { "single" });
+        println!("  {} of them wrong or lost something, the others only stand still", worst.len());
+        worst.extend(f.iter().filter(|(_, v)| wrong(v).is_none()).map(|(s, v)| (*s, v.first().cloned().unwrap_or_default())));
+    }
+    for (s, v) in worst.iter().take(10) {
+        println!("  seed {s}: {v}");
+    }
+    if let Some((s, _)) = worst.first() {
+        println!("replay: nadb-sim --seed {} --verbose --mode {}", s, if mode == Mode::Chaos { "chaos" } else { "single" });
+    }
+    println!("default writes gone by more failures than promised: {}", t.gone_default);
+    if !f.is_empty() {
         std::process::exit(1);
     }
 }
