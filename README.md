@@ -22,12 +22,14 @@ could answer with old data; prepared statements could write other rows after a t
 **Still open, the ones to know before you try it:**
 
 - A `DELETE` or `UPDATE` that compares a date or a number with a text that is neither can take **more rows than in MySQL**.
+- `BETWEEN` and `IN` of a date with a time of day, a number or `NULL` often answer differently, also with valid values: about 3 in 10 of
+  the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
 - `IFNULL`, `COALESCE`, `IF`, `CASE` and `NULLIF` of values of different kinds can take the wrong rows, in a `DELETE` too.
 - At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.
 - After several failures at once the cluster can stand still although nothing is lost.
 - If `nadb restore` ends early, the old table can be gone. Restore into an empty database.
 
-**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (24 open entries, one of them
+**The whole list, with examples and ways round: [`docs/known-faults.md`](docs/known-faults.md)** (25 open entries, one of them
 standing for 40 differences from MySQL, each with its proof). Read it before you rely on anything here. In every setup, keep backups.
 
 ## Trying to break it

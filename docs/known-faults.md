@@ -80,9 +80,20 @@ attached to each release.
   `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
   row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each
   of these (1292) and deletes nothing. The same with `UPDATE`, and on a `TIME` with `BETWEEN` and an empty text. On a
-  `DECIMAL`, `v <> ''` deletes all rows but those with 0, MySQL refuses it. Real dates, times and numbers are compared
-  rightly. Without strict mode `d <= -1` also deletes the rows with `0000-00-00`, MySQL none. Found 29 December 2026.
+  `DECIMAL`, `v <> ''` deletes all rows but those with 0, MySQL refuses it. It is not only odd values, see the
+  next entry. Without strict mode `d <= -1` also deletes the rows with `0000-00-00`, MySQL none. Found 29 December 2026.
   A repair was made and taken out again: it was wrong in other comparisons. It comes back when it is wrong in none that was right.
+- **Comparisons of dates and times differ from MySQL far more often than the entries here let you think.** Measured on 0.1.0 on
+  29 December 2026 against MySQL 8.0.45, without any change of a table: 26,214 conditions, chosen to be difficult (mostly
+  `BETWEEN`, `IN` and `NULLIF` with a `DATE`, `DATETIME`, `TIMESTAMP` or `TIME` column and values that are none), each in strict mode
+  and without. Of 52,428 `SELECT`s 15,226 gave another answer, of 46,416 prepared ones 17,042. Of 52,428 `DELETE`s 4,056 took rows
+  that MySQL keeps, and 8,196 ran where MySQL refuses. The version before gives nearly the same answers. This says how these
+  difficult conditions do, not how many queries of a program are wrong. But valid values are hit too: of 2,206 `SELECT`s with only
+  dates that exist 276 differ, and 18 such `DELETE`s took too many rows; with a date beside a time of day 740 of 1,564 and 316.
+  Examples: `x NOT BETWEEN day AND NULL` is NULL here, MySQL knows some rows; `day IN (other_day, 20240101000000)`;
+  `day BETWEEN '2024-01-01' AND time_column`. Until it is repaired compare a date only with dates of its own kind, written as
+  `'2024-01-31'` or `'2024-01-31 10:00:00'`, not with numbers, times of day or NULL, and run a `SELECT` before a `DELETE` with such
+  a condition. We knew single cases; the number was not known, because our check compared the new version with the old one.
 - **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
   `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
   rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
