@@ -239,3 +239,10 @@ SELECT id FROM mix_a WHERE IFNULL(i, f) NOT IN (t, e) ORDER BY id;
 -- A marker can take its type from another WHEN.
 SELECT id, CASE IF(g = 1, 7.00, e) WHEN 5e-1 THEN 1 WHEN ? THEN 2 ELSE 3 END k FROM mix_a ORDER BY id -- with ["7.0"];
 SELECT id, CASE IF(g = 1, 7.00, e) WHEN 5e-1 THEN 1 WHEN '7.0' THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+
+-- Compare a numeric column to the index of an ENUM in a mixed list.
+SELECT id, u IN (IFNULL(i,t), e) AS listed, u = e AS same FROM mix_a ORDER BY id;
+BEGIN;
+DELETE FROM mix_a WHERE u IN (IFNULL(i,t), e);
+SELECT id FROM mix_a ORDER BY id;
+ROLLBACK;
