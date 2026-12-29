@@ -1122,6 +1122,19 @@ mod tests {
             assert_eq!((o.affected, o.last_insert_id, o.insert_id), want, "{}", rows);
         }
         assert!(d.err("INSERT INTO n (k, v) VALUES (1, 1), (9, 1) ON DUPLICATE KEY UPDATE id = 10").contains("conflicts with internally generated"));
+        // (P510: an id made for a row that is left out is told to nobody.)
+        d.ok("CREATE TABLE i (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE)");
+        for (sql, want) in [
+            ("INSERT INTO i (k) VALUES (1)", (1, 1, 1)),
+            ("INSERT IGNORE INTO i (k) VALUES (1)", (0, 0, 0)),
+            ("INSERT IGNORE INTO i (k) SELECT k FROM i", (0, 0, 0)),
+            ("INSERT IGNORE INTO i (id, k) VALUES (9, 1)", (0, 0, 0)),
+            ("INSERT IGNORE INTO i (k) VALUES (1), (2), (3), (1)", (2, 4, 4)),
+            ("REPLACE INTO i (k) VALUES (1)", (2, 8, 8)),
+        ] {
+            let o = d.ok(sql);
+            assert_eq!((o.affected, o.last_insert_id, o.insert_id), want, "{}", sql);
+        }
         d.ok("CREATE TABLE e (id INT PRIMARY KEY, dt DATETIME)");
         d.ok("INSERT INTO e VALUES (1, '2026-01-01')");
         for w in ["dt BETWEEN '1' AND '1'", "dt = '1'", "dt IN ('1')", "dt > '0000-00-00'"] {
