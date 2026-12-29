@@ -2607,7 +2607,13 @@ fn dates_in(e: &Expr, sources: &Sources, generated: bool) -> Result<Expr, String
                 let numeric = |x: &Expr| date_kind(x, sources).is_none() && num_kind(x, sources).is_some();
                 let branch = |x: &Expr, other: &Expr| match x {
                     Expr::Case { .. } => !matches!(num_kind(other, sources), Some(Kind::Dec { .. })),
-                    Expr::Func(n, _) => n == "if" || n == "coalesce",
+                    // A clock promoted to today's DATETIME needs its
+                    // full number. Other COALESCE values keep the digits
+                    // of the chosen branch (eight for a DATE).
+                    Expr::Func(n, a) if n == "coalesce" => a.iter().any(|v| {
+                        matches!(v, Expr::Cast { e, .. } if matches!(&**e, Expr::Func(f, _) if f == crate::dates::TIME_TODAY))
+                    }),
+                    Expr::Func(n, _) => n == "if",
                     _ => false,
                 };
                 if numeric(&a) && branch(&b, &a) { b = number(b); }
