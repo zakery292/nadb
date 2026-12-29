@@ -28,6 +28,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
   one disk is then lost or damaged, the write cannot be brought back. Three data nodes reduce
   this. In every setup, keep backups.
+- **A confirmed write can be lost when the leading node changes while another node copies the whole state,** and the
+  new leading node then fails as well, before it has sent its last writes again. Three things must meet: a node that was
+  away long enough to need a full copy, a change of the leading node during it, and a second failure right after.
+  Found 29 December 2026 in a test of the protocol, not seen on a running cluster. The fix is written and being tested.
 - **A read can be out of date for a moment.** When the leading node (the Peacekeeper) was frozen
   or cut off and wakes up after another node has taken over, it may still answer a read from its
   old state. That includes `SELECT ... FOR UPDATE`,
