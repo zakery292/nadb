@@ -847,3 +847,50 @@ test('compact answers retain refusal severity, row keys and damaged cells', () =
   assert.ok(!check('E1292', '1.00', '1.0', 's'));
   assert.ok(!check('23', '123', '123', 'd'));
 });
+
+test('a SELECT cannot trade a correct ID, a join pair or a cell for a repair', async () => {
+  const table = (r,names) => ({ ...rows(r), names });
+  const run = async (a,b,m,names = ['id','v']) => {
+    const [r] = await ranked(table(a,names), table(b,names), table(m,names), 'SELECT id,v FROM t ORDER BY id');
+    assert.ok(r);
+  };
+  const m = [[1,0],[2,0]];
+  await run([[1,1],[2,0]], [[1,0],[2,1]], m);
+  await run([[1,0]], [[2,0]], m);
+  await run([...m,[3,0]], [...m,[4,0]], m);
+  await run([[1,1]], [[1,2]], [[1,1],[1,2]], ['id','id']);
+  await run([[1,1,0]], [[1,0,1]], [[1,0,0]], ['id','v','v']);
+});
+
+test('an anonymous SELECT protects individual rows and duplicate multiplicity', async () => {
+  const m = rows([[1],[1],[2]]);
+  assert.equal((await ranked(rows([[1],[2]]), rows([[1],[1]]), m)).length,1);
+  assert.equal((await ranked(rows([[1],[1],[2],[1]]), rows([[1],[1],[2],[2]]), m)).length,1);
+  assert.deepEqual(await ranked(m, rows([[2],[1],[1]]), m), []);
+  assert.deepEqual(await ranked(rows([[1],[2]]), rows([[2],[1],[1]]), m), []);
+  assert.equal((await ranked(rows([[1,2]]), rows([[0,3]]), rows([[0,2]]))).length,1);
+});
+
+test('ordered SELECT keeps each correct position as well as each correct value', async () => {
+  for (const keyed of [false,true]) {
+    const data = a => ({ ...rows(a.map(x => [x])), names: [keyed ? 'id' : 'v'] });
+    const m = data([1,2,3,4]);
+    const q = 'SELECT v FROM t ORDER BY v';
+    assert.equal((await ranked(data([2,1,3,4]), data([1,2,4,3]), m, q)).length,1);
+    assert.equal((await ranked(data([2,1,3,4]), data([1,2,3,4]), m, q)).length,0);
+  }
+});
+
+test('a lower overall severity cannot conceal newly wrong digits or column types', async () => {
+  const data = (a,types) => ({ ...rows([a], types), names:['id','a','b'] });
+  const m = data([1,'1.00','2.00']);
+  assert.equal((await ranked(data([1,'3.00','2.00']), data([1,'1.00','2.0']), m)).length,1);
+  assert.equal((await ranked(data([1,'1.00','2.00'], ['int','text','int']),
+    data([1,'1.00','2.00'], ['int','int','text']), m)).length,1);
+  assert.deepEqual(await ranked(data([1,'3.00','2.00']), data([1,'1.0','2.00']), m), []);
+});
+
+test('indexed expression reads protect IDs even when counts stay the same', () => {
+  const { compact } = require('./lib/severity');
+  assert.equal(compact('rows 1','rows 2','rows 1,2','k',[]).worse,true);
+});
