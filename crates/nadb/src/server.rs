@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nadb_core::{Config, Durability, Entry, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
+use nadb_core::{Config, Durability, Entry, HardState, Index, Input, Message, Node, NodeId, NodeKind, Output, RejectReason, Role, Term};
 
 use crate::tls::Stream;
 use crate::cluster::Member;
@@ -85,7 +85,11 @@ enum DiskOp {
     Truncate(Index),
     Flush(u64),
     /// Log compaction: entries up to here are in the engine's durable state.
-    Base(Index, Term),
+    Base(Index, Term, u64),
+    /// The vote file was saved for the so-manieth time.
+    Voted(u64),
+    /// Rows were taken back: the number (`Whole`) the store has now.
+    StoreIs(u64),
     /// A snapshot replaces the log: empty it and record the base (commit point).
     Install(Index, Term),
     /// The node stops: make all of it durable and say so.
@@ -132,6 +136,8 @@ pub struct ServeOpts {
     pub http_origin: Vec<String>,
     /// Bytes of the disk that stay free (`--min-free-mb`, room.rs).
     pub min_free: Option<u64>,
+    /// `--new-cluster`: an empty directory is a new node's (rebuild.rs).
+    pub new_cluster: bool,
     /// Milliseconds without a Peacekeeper before the others elect a new one.
     pub election_ms: u64,
     /// When an SQL write is confirmed.
@@ -175,9 +181,39 @@ pub fn serve(opts: ServeOpts) -> ! {
     let members: Vec<(NodeId, NodeKind)> = opts.cluster.iter().map(|m| (m.id, m.kind)).collect();
     let client_addr: BTreeMap<NodeId, String> = opts.cluster.iter().map(|m| (m.id, m.client_addr())).collect();
 
+    // Whatever can keep this node from starting is looked at before anything
+    // is written there. (The directory itself and the file that says that a
+    // node runs are made first, and go again.)
+    let lock = opts.dir.join(crate::logtool::RUNNING);
+    let (had_dir, had_lock) = (opts.dir.exists(), lock.exists());
+    let refuse = |why: &str| -> ! {
+        if !had_lock {
+            let _ = disk::remove_file(&lock);
+        }
+        if !had_dir {
+            let _ = std::fs::remove_dir(&opts.dir);
+        }
+        die(why)
+    };
+    let look = || {
+        let seen = crate::start::look(&(&opts.dir).into(), me.id, me.kind).unwrap_or_else(|e| refuse(&e.to_string()));
+        if seen.is_none() {
+            crate::start::may_be_empty(&(&opts.dir).into(), opts.cluster.len() - 1, opts.new_cluster).unwrap_or_else(|e| refuse(&e));
+        }
+        seen
+    };
+    if !had_lock {
+        look();
+    }
     disk::create_dir_all(&opts.dir).and_then(|_| disk::sync_parent(&opts.dir)).unwrap_or_else(|e| die(&format!("cannot create {}: {}", opts.dir.display(), e)));
-    // Before anything else is read or written there.
-    crate::order::claim(&opts.dir).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
+    // (Another one that runs here keeps its file.)
+    let _one = crate::logtool::alone(&opts.dir).unwrap_or_else(|e| die(&e));
+    let seen = look();
+    for (what, addr) in [("peer port", Some(format!("{ip}:{}", me.peer_port))), ("client port", Some(format!("{ip}:{}", me.client_port))), ("http", opts.http.clone()), ("the MySQL port", opts.mysql.clone())] {
+        if let Some(Err(e)) = addr.as_deref().map(TcpListener::bind) {
+            refuse(&format!("bind {what} {}: {e}", addr.unwrap_or_default()));
+        }
+    }
     if crate::tls::mode() == crate::tls::Mode::Off {
         eprintln!("nadb: --tls off: everything is sent in the clear");
     } else {
@@ -185,13 +221,13 @@ pub fn serve(opts: ServeOpts) -> ! {
         let mut names = vec![me.host.clone()];
         names.extend([named(&opts.http), named(&opts.mysql)].into_iter().flatten());
         names.extend(opts.http_origin.iter().filter_map(|o| Some(o.split_once("://")?.1.split(':').next()?.to_string())));
-        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| die(&e));
+        let what = crate::tls::serve(&opts.dir, opts.id, names, opts.tls_files.clone()).unwrap_or_else(|e| refuse(&e));
         eprintln!("nadb: TLS{}: {}", if crate::tls::mode() == crate::tls::Mode::Require { " (required of MySQL clients and browsers)" } else { "" }, what);
     }
+    crate::rebuild::prepare(&opts.dir, &me, &opts.cluster, opts.new_cluster).unwrap_or_else(|e| die(&e));
     crate::room::watch(me.id, &opts.dir, opts.min_free, opts.cluster.iter().filter(|m| m.id != me.id).map(|m| (m.id, m.client_addr())).collect());
-    let hard = wal::load_hard_state(&opts.dir).unwrap_or_else(|e| die(&format!("hard state: {}", e)));
-    let (wal, base, log) = Wal::open(&opts.dir).unwrap_or_else(|e| die(&format!("log: {}", e)));
-    crate::snapshot::settle(&opts.dir, base).unwrap_or_else(|e| die(&format!("snapshot: {}", e)));
+    let seen = seen.or_else(look).unwrap_or_else(|| die(&format!("{} was filled and is empty", opts.dir.display())));
+    let (hard, wal, base, log) = crate::start::open(&opts.dir, me.id, me.kind, wal::SEGMENT_BYTES, seen).unwrap_or_else(|e| die(&format!("{}: {}", opts.dir.display(), e)));
     // The core's clock goes on while the machine is suspended (BOOTTIME):
     // a lease must be over when it wakes (docs/16-read-lease.md, e).
     let start = boot_us();
@@ -199,15 +235,15 @@ pub fn serve(opts: ServeOpts) -> ! {
     let seed = random_seed();
     crate::STATEMENT_LIMIT_MS.store(read_round_limit(opts.election_ms) / 1000, Ordering::Relaxed);
     let config = Config { election_timeout: opts.election_ms * 1000, heartbeat: (opts.election_ms * 1000 / 5).min(100_000), ..Config::default() };
-    let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
     let last = log.last().map_or(base, |e| (e.index, e.term));
+    let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
     let clean = wal::take_clean(&opts.dir, last).unwrap_or_else(|e| die(&format!("the mark of the last stop: {}", e))) && !fresh;
     let mut node = if fresh {
         Node::new(opts.id, members.clone(), config, now(), seed)
     } else if clean {
-        Node::restore_clean(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
+        Node::restore_clean(opts.id, members.clone(), config, now(), seed, hard, base, log)
     } else {
-        Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
+        Node::restore(opts.id, members.clone(), config, now(), seed, hard, base, log)
     };
     let (before, on_disk) = wal::promise_at_start(&opts.dir, fresh);
     node.promised_before(before, on_disk);
@@ -285,7 +321,7 @@ pub fn serve(opts: ServeOpts) -> ! {
     // Storage engine, with one background thread for its flushes and compactions.
     let mut store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store: {}", e)));
     if me.kind == NodeKind::Data && store.checkpoint() < base.0 {
-        die(&format!("the store's checkpoint {} is behind the log base {}: entries in between are gone; this node needs a rebuild", store.checkpoint(), base.0));
+        die(&format!("the store has the rows up to {} only, and the log starts after index {}: what is between is gone. Nothing was changed, and this node does not start: keep its directory as it is (docs/02-write-path.md, 5)", store.checkpoint(), base.0));
     }
     if store.checkpoint() > 0 {
         eprintln!("nadb: store checkpoint at index {} ({} tables); replaying the log above it", store.checkpoint(), store.stats().tables);
@@ -664,7 +700,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 }
             }
             Some(Ev::SnapFetched { index, result }) => match result {
-                Ok((at, term)) if at > store.applied() && at > node.snapshot_index() => {
+                Ok((at, term)) if node.wants_copy(at, term, store.applied()) => {
                     install = Some(Install::Draining { index: at, term });
                 }
                 Ok((at, _)) => {
@@ -685,6 +721,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
                 tables_at = index;
+                crate::snapshot::settled(&opts.dir, false).unwrap_or_else(|e| die(&format!("after a snapshot: {}", e)));
                 catalog = None;
                 forget_catalog(&shared_catalog);
                 APPLIED.store(index, Ordering::Release);
@@ -994,6 +1031,19 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
                         let s = status_json(&node, &store, &client_addr, opts.http.as_deref(), &spent, &opts.dir);
                         let _ = reply.send(s.replacen("{\"ok\":true,", &format!("{{\"ok\":true,\"proven\":{},", proven), 1));
+                    }
+                    Cmd::Rebuild { id, start } => {
+                        if node.is_leader() && node.rebuild_ready(id, start).is_none() {
+                            eprintln!("nadb: node {id} has no data and asks for a copy; nothing it confirmed before counts any more");
+                        }
+                        outs = node.step(now(), Input::Rebuild { node: id, start });
+                        let at = node.durable_index();
+                        let (ready, barrier) = node.rebuild_ready(id, start).unwrap_or((false, 0));
+                        let _ = reply.send(format!(
+                            "{{\"ok\":true,\"start\":{start},\"term\":{},\"ready\":{ready},\"barrier\":{barrier},\"durable\":{at},\"durable_term\":{}}}",
+                            node.term(),
+                            node.term_of(at).unwrap_or(0)
+                        ));
                     }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
@@ -2203,9 +2253,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                     }
                 }
                 Output::SaveHardState(h) => {
-                    wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)))
+                    let n = wal::save_hard_state(&opts.dir, &h).unwrap_or_else(|e| die(&format!("saving hard state: {}", e)));
+                    send_disk(&disk_tx, DiskOp::Voted(n));
                 }
-                Output::SavePromise(us) => wal::save_promise(&opts.dir, us).unwrap_or_else(|e| die(&format!("saving the promise: {}", e))),
+                Output::SavePromise(us) => {
+                    if let Some(n) = wal::save_promise(&opts.dir, us).unwrap_or_else(|e| die(&format!("saving the promise: {}", e))) {
+                        send_disk(&disk_tx, DiskOp::Voted(n));
+                    }
+                }
                 Output::AppendLog { entries } => send_disk(&disk_tx, DiskOp::Append(entries)),
                 Output::TruncateLog { from } => send_disk(&disk_tx, DiskOp::Truncate(from)),
                 Output::Flush { seq } => send_disk(&disk_tx, DiskOp::Flush(seq)),
@@ -2278,6 +2333,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
                     tables_at = to;
+                    send_disk(&disk_tx, DiskOp::StoreIs(store.durable_number()));
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
@@ -2286,7 +2342,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     crate::accounts::changed();
                     APPLIED.store(to, Ordering::Release);
                 }
-                Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
+                Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term, store.durable_number())),
                 Output::FetchSnapshot { from, index, .. } => {
                     if install.is_none() {
                         if let Some(addr) = client_addr.get(&from).cloned() {
@@ -2465,18 +2521,32 @@ fn send_disk(tx: &SyncSender<DiskOp>, op: DiskOp) {
 }
 
 fn disk_loop(mut wal: Wal, rx: Receiver<DiskOp>, ev: SyncSender<Ev>) {
-    while let Ok(op) = rx.recv() {
+    // The mark of how far the log is synced is itself synced only once
+    // nothing comes for a while. (Else the next records carry it.)
+    let quiet = Duration::from_millis(100);
+    loop {
+        let next = if wal.mark_waits() { rx.recv_timeout(quiet) } else { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) };
+        let op = match next {
+            Ok(op) => op,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                wal.sync_mark().unwrap_or_else(|e| die(&format!("disk error: {}", e)));
+                continue;
+            }
+            Err(_) => return,
+        };
         let r = match op {
             DiskOp::Append(es) => wal.append(&es),
             DiskOp::Truncate(from) => wal.truncate(from),
-            DiskOp::Base(index, term) => wal.set_base((index, term)),
+            DiskOp::Base(index, term, number) => wal.set_base((index, term), number),
+            DiskOp::Voted(counter) => wal.voted(counter),
+            DiskOp::StoreIs(number) => wal.store_is(number),
             DiskOp::Install(index, term) => wal.install_base((index, term)).map(|_| {
                 let _ = ev.send(Ev::BaseInstalled { index, term });
             }),
             DiskOp::Flush(seq) => wal.sync().map(|_| {
                 let _ = ev.send(Ev::Flushed { seq });
             }),
-            DiskOp::Stop(done) => wal.sync().map(|_| {
+            DiskOp::Stop(done) => wal.sync().and_then(|_| wal.sync_mark()).map(|_| {
                 let _ = done.send(());
             }),
         };
@@ -3319,13 +3389,13 @@ fn client_listener(l: TcpListener, home: Home) {
             if let Some(from) = from {
                 crate::links::came_from(from, stream.tcp());
             }
-            client(stream, home)
+            client(stream, from, home)
         });
     }
 }
 
 /// One connection to the client port, on a thread of its own.
-fn client(mut stream: Stream, home: Home) {
+fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
     if CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
         CLIENTS.fetch_sub(1, Ordering::AcqRel);
         let _ = stream.write_all(b"{\"ok\":false,\"error\":\"busy\",\"detail\":\"too many connections\"}\n");
@@ -3366,6 +3436,12 @@ fn client(mut stream: Stream, home: Home) {
             let l = line.trim_end().to_string();
             if l.trim().is_empty() {
                 continue;
+            }
+            // Only the node itself says that it has lost its files.
+            let mut words = l.split_whitespace();
+            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("REBUILD")) && from.is_some_and(|f| words.next() != Some(f.to_string().as_str())) {
+                let _ = w.write_all(b"{\"ok\":false,\"error\":\"REBUILD is for the node itself\"}\n").and_then(|_| w.flush());
+                return;
             }
             if l == "SNAPSHOT" && writer.is_none() {
                 // Stream our state as frames until the loop closes the channel.
@@ -3535,6 +3611,8 @@ enum Cmd {
     Get { key: String, at: Option<u64> },
     Scan { prefix: String, limit: usize, at: Option<u64> },
     Status,
+    /// From a node without files (rebuild.rs).
+    Rebuild { id: NodeId, start: u64 },
     Tables,
     Count(String),
     Checksum { table: String, cols: Vec<String> },
@@ -3593,6 +3671,13 @@ fn parse_command(line: &str) -> Cmd {
             }
         }
         "STATUS" => Cmd::Status,
+        "REBUILD" => {
+            let mut w = line.split_whitespace().skip(1).map(|w| w.parse::<u64>().ok());
+            match (w.next().flatten().and_then(|i| NodeId::try_from(i).ok()), w.next().flatten()) {
+                (Some(id), Some(start)) => Cmd::Rebuild { id, start },
+                _ => Cmd::Bad("usage: REBUILD <node> <start>".into()),
+            }
+        }
         "TABLES" => Cmd::Tables,
         // ROWS <database.table> <limit> <after-key hex or ->: one page of rows in key order.
         "ROWS" => {
@@ -3652,7 +3737,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
@@ -3664,6 +3749,7 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),
         n.leader_hint().and_then(|l| client_addr.get(&l)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into()),
         n.last_index(),
+        n.last_term(),
         n.flushed_index(),
         n.commit_index(),
         // What the store holds and reads see, not what the core has handed

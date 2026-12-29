@@ -13,6 +13,7 @@
 //   node scripts/no-majority-test.js BINARY [PORT=25400]
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '25400'] = process.argv.slice(2);
@@ -25,7 +26,7 @@ const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', 
 
 async function run(account) {
   const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-nomaj-'));
-  const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
+  const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${P + 6 + i}`] : [])].map(String),
     { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
   const login = account ? { user: 'root', password: 'pw-for-this-test' } : { user: 'root' };
   const conn = (i, who = login) => mysql.createConnection({ host: '127.0.0.1', port: P + 6 + i, ...who, connectTimeout: 60000 });

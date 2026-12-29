@@ -15,6 +15,7 @@
 // the writes and reads that run all the time are all answered.
 // Needs compat/node_modules (mysql2).
 const { spawn, execFileSync } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [NEW, OLD, p0 = '18800'] = process.argv.slice(2);
@@ -38,7 +39,7 @@ async function run(name, bins, body) {
   let unpromised = -Infinity;
   const start = (i, bin) => {
     if (fs.existsSync(`${dir}/${i}`) && !fs.existsSync(`${dir}/${i}/promise`)) unpromised = Date.now();
-    nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(bin, ['serve', ...fresh(bin), '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env, stdio: ['ignore', 'ignore', fs.openSync(log(i), 'a')] });
     nodes[i].bin = bin;
   };

@@ -429,7 +429,7 @@ impl Scratch {
         let child = std::env::current_exe()
             .and_then(|exe| {
                 std::process::Command::new(exe)
-                    .args(["serve", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", peer, client), "--mysql", &format!("127.0.0.1:{}", port), "--dir"])
+                    .args(["serve", "--new-cluster", "--id", "0", "--cluster", &format!("0=D@127.0.0.1:{}:{}", peer, client), "--mysql", &format!("127.0.0.1:{}", port), "--dir"])
                     .arg(dir.join("data"))
                     .arg("--key-file")
                     .arg(&key)

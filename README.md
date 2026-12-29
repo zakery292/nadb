@@ -16,22 +16,30 @@ reads everything, passwords for the console included (docs/06, part 6).
 
 ## Known faults
 
-- **Damaged or emptied files on a node can lose confirmed writes, without an error.** A node whose log
-  was damaged in the middle cuts it there and goes on as if it had never had the rest; one whose
-  directory was emptied starts as a new node. If the other data node is healthy and up to date, it
-  brings them back. If the other data node was behind and both start together, the shortened data was
-  served as if it were everything: seen in our tests with three data nodes **and with two and a
-  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Never
-  empty a node's directory while another node is down. Being fixed: such a node must refuse (R10).
-- **With two data nodes and a witness, a confirmed write can be on one data disk only.** The witness
-  keeps no rows, only that a write happened. If the other data node is down or behind, the
-  Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
-  one disk is then lost or damaged, the write cannot be brought back. Three data nodes reduce
-  this. In every setup, keep backups.
-- **A confirmed write can be lost when the leading node changes while another node copies the whole state,** and the
-  new leading node then fails as well, before it has sent its last writes again. Three things must meet: a node that was
-  away long enough to need a full copy, a change of the leading node during it, and a second failure right after.
-  Found 29 December 2026 in a test of the protocol, not seen on a running cluster. The fix is written and being tested.
+- **Damage to the last write, together with a power cut, is not seen.** A node that finds its log
+  damaged (a flipped bit, a piece missing or in the wrong place) refuses to start, so that it cannot
+  help to go on without confirmed writes. One case looks like a write that was simply cut short: the
+  power goes, and the disk has lost or damaged something from the last moment before, although it
+  had said that it was safe. If other nodes are down or damaged as well then, confirmed writes can
+  be lost (docs/02, part 5).
+- **Two data nodes and a witness can lose confirmed writes to one broken disk.** The witness keeps
+  no rows. While one data node is down or behind, new writes are on the other one only. If that disk
+  breaks then, nobody has them, and the cluster stops. Three data nodes do not have this gap.
+  In every setup, keep backups.
+- **A new cluster has to be called new.** A node that starts with an empty directory cannot know
+  whether it lost its data. It waits for a copy from the others and does not vote before. Every node
+  of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
+- **Do not put a node's directory back from a copy.** Not from a backup of the files and not by
+  returning a virtual machine to a snapshot: the node has then forgotten what it confirmed, and nothing
+  in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
+  empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
+  `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
+- **Versions before this one can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
+  missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
+  confirmed writes were gone without an error. It refuses now. (2) When the leading node changed while another node
+  copied the whole state, and the new leading node then failed as well, a confirmed write could be lost. (3) With three
+  data nodes, one of them down and one in need of a whole copy, a new leading node could refuse to send it, and nothing
+  was confirmed until the third came back. Found in our tests, not reported from a running cluster.
 - **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
   (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
   its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
@@ -131,6 +139,8 @@ undo it, and the same by hand with `nadb install`:
 | `ui`, `compat` | The web console; the MySQL driver checks. |
 | `scripts/seeds.sh` | Run seeds one at a time with a wall-clock cap. |
 | `scripts/power.sh`, `scripts/power-mutants.sh` | Power cuts and disk errors on the real files, and the planted bugs they must catch. |
+| `scripts/parts-test.py` | Takes parts of the directories away, from one node, two or all: a node starts with all of them, waits for a copy with none, and refuses anything between. |
+| `scripts/damage-test.py` | Damages, empties or wipes the files of one node while another one is down or behind: no confirmed write may be missing without a word. |
 | `scripts/break-in.py` | Tries to get into a cluster without its key or a login. |
 | `scripts/console-test.js` | Tries to get at the console's login with a crafted link, in a real browser. |
 | `scripts/mutants.sh` | Mutation check: plants known protocol bugs and confirms the simulator catches each one. |

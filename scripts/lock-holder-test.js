@@ -11,6 +11,7 @@
 // GET_LOCK must then be refused, saying why (docs/10, docs/13).
 // Needs compat/node_modules (mysql2).
 const { spawn } = require('child_process');
+const fresh = require('./new-cluster');
 const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const mysql = require('../compat/node_modules/mysql2/promise');
 const [bin, p0 = '23100', old] = process.argv.slice(2);
@@ -44,7 +45,7 @@ async function run(name, port, tx, idle) {
   const start = (i) => {
     // (Mixed: node 0, the new one, must win the first election.)
     const fast = old && i === 0 ? ['--election-ms', '300'] : [];
-    nodes[i] = spawn(i > 0 && old ? old : bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...fast, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
+    nodes[i] = spawn(i > 0 && old ? old : bin, ['serve', ...fresh(i > 0 && old ? old : bin), '--id', i, '--dir', `${dir}/${i}`, ...fast, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env: { ...process.env, NADB_CLUSTER: clusterOf(i) }, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] });
   };
   const connect = (n) => mysql.createConnection({ host: '127.0.0.1', port: mysqlPort(n), user: 'root', connectTimeout: 9000 });

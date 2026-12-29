@@ -43,7 +43,7 @@ def key_file(name):
 
 TLS = "off"  # until the step that turns it on
 def start(i, keys, more=[], at="127.0.0.1"):
-    a = [BIN, "serve", "--id", str(i), "--dir", f"{DIR}/{i}"]
+    a = [BIN, "serve", "--new-cluster", "--id", str(i), "--dir", f"{DIR}/{i}"]
     for k in keys: a += ["--key-file", k]
     a += [*more, "--tls", TLS] if TLS != "on" else more
     if i < 2: a += ["--mysql", f"{at}:{MYSQL[i]}", "--http", f"{at}:{HTTP[i]}", "--ui", HERE + "/../ui"]
@@ -215,6 +215,14 @@ for name, port in (("client", CLIENT[lead]), ("peer", PEER[lead])):
     ok(f"{name} port, 8 MiB before proving anything", r == b"")
 code, out = tool("status"); ok("the command line without the key says why", "--key-file" in out, out.splitlines()[1][-120:])
 code, out = tool("sql", "SELECT 1", key=B); ok("and with a wrong one", code == 1 and "does not accept this cluster key" in out, out.strip())
+
+step("a node that says that another one has lost its files")
+for line in ("REBUILD 2 5", "rebuild  2 5"):
+    s, _ = shake(CLIENT[lead], "client", A, 1 - lead); s.sendall(line.encode() + b"\n"); r = take(s, 500)
+    ok(f"{line!r} from node {1 - lead}", b"for the node itself" in r, r[:80].decode(errors="replace"))
+kill(1 - lead); shutil.rmtree(f"{DIR}/{1 - lead}"); start(1 - lead, [A]); up(A)
+said = open(f"{DIR}/{1 - lead}.log").read()
+ok("one that has lost its own gets a copy, also if told that the cluster is new", "getting a copy from the others" in said and "has all data up to entry" in said, said.splitlines()[-1][-120:])
 
 step("reflection: in the place of a dead node, use its callers' proofs against them")
 dead = 1 - lead; kill(dead)

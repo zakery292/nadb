@@ -35,7 +35,7 @@ impl Cluster {
         }
         for i in 0..3 {
             let log = std::fs::File::create(c.dir.join(format!("{}.log", i))).unwrap();
-            let node = c.nadb(&["serve", "--id", &i.to_string(), "--dir"]).arg(c.dir.join(i.to_string())).stdout(Stdio::null()).stderr(log).spawn().unwrap();
+            let node = c.nadb(&["serve", "--new-cluster", "--id", &i.to_string(), "--dir"]).arg(c.dir.join(i.to_string())).stdout(Stdio::null()).stderr(log).spawn().unwrap();
             c.nodes.push(node);
         }
         let until = Instant::now() + Duration::from_secs(30);

@@ -212,7 +212,7 @@ fn start(dir: &Path, id: u16, base: u16) -> Result<Child, String> {
     let go = || {
         let out = std::fs::OpenOptions::new().append(true).open(&log)?;
         let mut c = Command::new(std::env::current_exe()?);
-        c.args(["serve", "--id", &id.to_string(), "--http", &format!("127.0.0.1:{}", base + id), "--mysql", &format!("127.0.0.1:{}", base + 3 + id), "--config"]).arg(dir.join(CONF)).arg("--dir").arg(dir.join(id.to_string()));
+        c.args(["serve", "--new-cluster", "--id", &id.to_string(), "--http", &format!("127.0.0.1:{}", base + id), "--mysql", &format!("127.0.0.1:{}", base + 3 + id), "--config"]).arg(dir.join(CONF)).arg("--dir").arg(dir.join(id.to_string()));
         // (Of the person's own cluster.)
         c.env_remove("NADB_TLS").stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
         // Should this process be killed, they end too.

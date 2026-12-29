@@ -14,7 +14,8 @@ use nadb_power::{any_fault, read_image, seeds, test_dir, write_image, Disk, Imag
 
 use nadb_store::{Done, Job, Options, Store};
 
-use crate::snapshot;
+use crate::parts::{self, Dir};
+use crate::{snapshot, start};
 use crate::wal::{self, Wal};
 
 // ---------------------------------------------------------------- the log
@@ -161,7 +162,7 @@ fn log_seed(seed: u64, dir: &Path, errors: bool) -> Result<(), String> {
                     let to = flushed - rng.below(flushed - l.base.0);
                     l.base = (to, l.entries[to as usize - 1].as_ref().unwrap().term);
                     all.steps.push((at, l.clone()));
-                    must!(w.set_base(l.base));
+                    must!(w.set_base(l.base, rng.next_u64() >> 40));
                     all.base_synced.push((r.count(), all.steps.len() - 1));
                 }
                 92..94 => {
@@ -284,7 +285,9 @@ enum DiskOp {
     Append(Vec<Entry>),
     Truncate(Index),
     Flush(u64),
-    Base(Index, Term),
+    Base(Index, Term, u64),
+    Voted(u64),
+    StoreIs(u64),
     Install(Index, Term),
 }
 
@@ -322,6 +325,8 @@ struct Machine {
     disk: Disk,
     back_at: Micros,
     life: u64,
+    /// It has run: from now on its directory must be whole.
+    founded: bool,
 }
 
 struct Group {
@@ -374,7 +379,7 @@ impl Group {
             let d = dir.join(i.to_string());
             fs::create_dir(&d).unwrap();
             let rec = Recorder::start(&d);
-            Machine { dir: d, kind: *kind, up: None, rec, disk: Disk::new(&Image::new()), back_at: 0, life: 0 }
+            Machine { dir: d, kind: *kind, up: None, rec, disk: Disk::new(&Image::new()), back_at: 0, life: 0, founded: false }
         });
         let machines = machines.collect();
         let mut speed = [0; 5];
@@ -399,14 +404,16 @@ impl Group {
         let (cfg, opts, seg, now) = (self.cfg.clone(), self.opts.clone(), self.seg, self.now);
         let m = &mut self.machines[i];
         let r = (|| -> std::io::Result<Up> {
-            let hard = wal::load_hard_state(&m.dir)?;
-            let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
-            snapshot::settle(&m.dir, base)?;
-            let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
+            if !m.founded {
+                // (Cut off in this before it said a word: once more.)
+                crate::rebuild::found(&m.dir, i as NodeId, m.kind)?;
+            }
+            let (hard, wal, base, log) = open(&m.dir, i as NodeId, m.kind, seg)?;
+            let fresh = hard == HardState::default() && log.is_empty() && base.0 == 0;
             let mut node = if fresh {
                 Node::new(i as NodeId, members, cfg, now, seed)
             } else {
-                Node::restore(i as NodeId, members, cfg, now, seed, hard.unwrap_or_default(), base, log)
+                Node::restore(i as NodeId, members, cfg, now, seed, hard, base, log)
             };
             let (before, on_disk) = wal::promise_at_start(&m.dir, fresh);
             node.promised_before(before, on_disk);
@@ -471,6 +478,7 @@ impl Group {
 
     fn step(&mut self, i: usize, input: Input) -> Res {
         let now = self.now;
+        self.machines[i].founded = true;
         let outs = self.up(i).node.step(now, input);
         for out in outs {
             let dir = self.machines[i].dir.clone();
@@ -486,12 +494,22 @@ impl Group {
                         self.net.push((at, i as NodeId, to, life, msg));
                     }
                 }
-                Output::SaveHardState(h) => wal::save_hard_state(&dir, &h).map_err(|e| e.to_string())?,
-                Output::SavePromise(us) => wal::save_promise(&dir, us).map_err(|e| e.to_string())?,
+                Output::SaveHardState(h) => {
+                    let n = wal::save_hard_state(&dir, &h).map_err(|e| e.to_string())?;
+                    self.up(i).disk.push_back(DiskOp::Voted(n));
+                }
+                Output::SavePromise(us) => {
+                    if let Some(n) = wal::save_promise(&dir, us).map_err(|e| e.to_string())? {
+                        self.up(i).disk.push_back(DiskOp::Voted(n));
+                    }
+                }
                 Output::AppendLog { entries } => self.up(i).disk.push_back(DiskOp::Append(entries)),
                 Output::TruncateLog { from } => self.up(i).disk.push_back(DiskOp::Truncate(from)),
                 Output::Flush { seq } => self.up(i).disk.push_back(DiskOp::Flush(seq)),
-                Output::LogBase { index, term } => self.up(i).disk.push_back(DiskOp::Base(index, term)),
+                Output::LogBase { index, term } => {
+                    let up = self.up(i);
+                    up.disk.push_back(DiskOp::Base(index, term, up.store.durable_number()));
+                }
                 Output::Ack { req, index, level, .. } => {
                     if self.asked.remove(&req).is_some() {
                         self.acked[(level == Durability::Instant) as usize] += 1;
@@ -523,6 +541,7 @@ impl Group {
                     }
                     up.apply.clear();
                     up.store.rollback(to).map_err(|e| format!("node {i}: rollback to {to}: {e}"))?;
+                    up.disk.push_back(DiskOp::StoreIs(up.store.durable_number()));
                 }
                 Output::FetchSnapshot { from, index, .. } => {
                     if self.up(i).install.is_none() {
@@ -594,7 +613,9 @@ impl Group {
                 match op {
                     DiskOp::Append(es) => up.wal.append(&es).map_err(io)?,
                     DiskOp::Truncate(from) => up.wal.truncate(from).map_err(io)?,
-                    DiskOp::Base(index, term) => up.wal.set_base((index, term)).map_err(io)?,
+                    DiskOp::Base(index, term, number) => up.wal.set_base((index, term), number).map_err(io)?,
+                    DiskOp::Voted(n) => up.wal.voted(n).map_err(io)?,
+                    DiskOp::StoreIs(n) => up.wal.store_is(n).map_err(io)?,
                     DiskOp::Flush(seq) => {
                         up.wal.sync().map_err(io)?;
                         then = Some(Input::FlushDone { seq });
@@ -605,12 +626,12 @@ impl Group {
                             return Ok(());
                         }
                         snapshot::swap(&dir).map_err(io)?;
-                        swapped(&dir);
                         let opts = self.opts.clone();
                         self.installs += 1;
                         let up = self.up(i);
                         up.store = Store::open(&dir.join("store"), opts).map_err(io)?;
                         assert_eq!(up.store.checkpoint(), index, "installed store is not at the snapshot");
+                        snapshot::settled(&dir, true).map_err(io)?;
                         up.install = None;
                         then = Some(Input::SnapshotInstalled { index, term });
                     }
@@ -892,6 +913,12 @@ fn swapped(dir: &Path) {
     }
 }
 
+/// As `serve` opens a directory that is not empty.
+fn open(dir: &Path, id: NodeId, kind: NodeKind, seg: u64) -> std::io::Result<(HardState, Wal, (Index, Term), Vec<Entry>)> {
+    let seen = start::look(&dir.into(), id, kind)?.ok_or_else(|| std::io::Error::other("its directory is taken for an empty one"))?;
+    start::open(dir, id, kind, seg, seen)
+}
+
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 fn rows(s: &Store) -> Rows {
@@ -916,6 +943,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     let (mine, at) = (40 + seed % 7, 60 + seed % 40);
     fill(&mut other, 1..at + 1);
     let r = Recorder::start(dir);
+    crate::rebuild::found(dir, 0, NodeKind::Data).unwrap();
     wal::save_hard_state(dir, &HardState { term: 2, voted_for: None }).unwrap();
     let (mut w, _, _) = Wal::open_with(dir, 1000).unwrap();
     w.append(&(1..=mine).map(|i| Entry::new(1, i, vec![1; 50])).collect::<Vec<_>>()).unwrap();
@@ -923,7 +951,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     let mut store = Store::open(&dir.join("store"), opts.clone()).unwrap();
     fill(&mut store, 1..mine + 1);
     let base = store.durable_checkpoint().min(20);
-    w.set_base((base, 1)).unwrap();
+    w.set_base((base, 1), store.durable_number()).unwrap();
     let start = r.count();
     let (old, new) = (store.checkpoint(), rows(&other));
     let olds: Vec<Rows> = vec![store.view(old).unwrap().rows().collect()];
@@ -932,7 +960,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     if seed % 3 > 0 {
         w.install_base((at, 2)).unwrap();
         snapshot::swap(dir).unwrap();
-        swapped(dir);
+        snapshot::settled(dir, true).unwrap();
     } else {
         // Not needed any more: the log had it all, up to the same entry.
         snapshot::drop_copy(dir).unwrap();
@@ -941,7 +969,7 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
         fill(&mut store, mine + 1..at + 6);
         news.push((store.checkpoint(), store.view(store.checkpoint()).unwrap().rows().collect()));
         if store.durable_checkpoint() >= at {
-            w.set_base((at, 1)).unwrap();
+            w.set_base((at, 1), store.durable_number()).unwrap();
         }
     }
     let done = r.count();
@@ -951,9 +979,19 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
     for n in start..=done {
         for _ in 0..4 {
             write_image(dir, &disk.cut(&mut rng));
-            let (_, base, es) = Wal::open_with(dir, 1000).map_err(|e| format!("cut at {n} of {done}: log: {e}"))?;
-            snapshot::settle(dir, base).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
-            swapped(dir);
+            // (Now and then this start is cut off as well.)
+            if rng.below(3) == 0 {
+                let mut then = Disk::new(&read_image(dir));
+                let r = Recorder::start(dir);
+                open(dir, 0, NodeKind::Data, 1000).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
+                let ops = r.stop();
+                ops[..rng.below(ops.len() as u64 + 1) as usize].iter().for_each(|op| then.apply(op));
+                write_image(dir, &then.cut(&mut rng));
+            }
+            let (_, _, base, es) = open(dir, 0, NodeKind::Data, 1000).map_err(|e| format!("cut at {n} of {done}: {e}"))?;
+            if parts::look(&dir.into(), 0, NodeKind::Data).ok() != Some(Dir::Whole) {
+                return Err(format!("cut at {n} of {done}: its files are not whole"));
+            }
             let s = Store::open(&dir.join("store"), opts.clone()).map_err(|e| format!("cut at {n} of {done}: store: {e}"))?;
             if nadb_store::order_of(&dir.join("store")).ok().flatten() != Some(opts.order) {
                 return Err(format!("cut at {n} of {done}: the store lost the number of its order"));
@@ -963,6 +1001,9 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
                 return Err(format!("cut at {n} of {done}: the store's checkpoint {c} is behind the log base {}", base.0));
             }
             let last = base.0 + es.len() as Index;
+            if last < mine {
+                return Err(format!("cut at {n} of {done}: the log ends at {last}, and it had confirmed up to {mine}"));
+            }
             let whole = (c == old && base.0 < at && olds.contains(&rows(&s))) || news.iter().any(|(i, x)| *i == c && *x == rows(&s));
             if seed % 3 > 0 && c == at && base.0 < at {
                 return Err(format!("cut at {n} of {done}: the copy at {at} is in place, but the log base is {}", base.0));
@@ -983,6 +1024,133 @@ fn install_seed(seed: u64, dir: &Path) -> Res {
 #[test]
 fn power_cut_install() {
     run("install", &[1, 0, 25], 30, install_seed);
+}
+
+/// An empty node takes another's state (rebuild.rs), cut at every change: a
+/// start finds all of it, or knows that it has to begin again.
+fn rebuild_seed(seed: u64, dir: &Path) -> Res {
+    use crate::rebuild;
+    let mut rng = SmallRng::new(seed);
+    write_image(dir, &Image::new());
+    let from = test_dir("rebuild-from");
+    let mut other = Store::open(&from.join("store"), crate::order::options()).unwrap();
+    let at = 5 + seed % 40;
+    for v in 1..=at {
+        other.write(format!("k{:03}", rng.below(20)).into_bytes(), v, Some(format!("{v}").repeat(9).into_bytes()));
+        other.set_applied(v);
+        other.run_jobs_now().unwrap();
+    }
+    let whole = rows(&other);
+    let kind = if seed % 4 == 0 { NodeKind::Witness } else { NodeKind::Data };
+    let r = Recorder::start(dir);
+    // (The second time over what the first one left.)
+    for round in 0..1 + seed % 2 {
+        rebuild::begin(dir).unwrap();
+        crate::order::claim(dir).unwrap();
+        if kind == NodeKind::Data {
+            copy(other.view(at).unwrap(), 2, dir).map_err(|e| e.to_string())?;
+        }
+        if round == seed % 2 {
+            rebuild::complete(dir, 1, kind, (at, 2), 7).unwrap();
+            swapped(dir);
+        }
+    }
+    let done = r.count();
+    let ops = r.stop();
+    let mut disk = Disk::new(&Image::new());
+    let mut filled = 0;
+    for n in 0..=done {
+        for _ in 0..4 {
+            write_image(dir, &disk.cut(&mut rng));
+            let bad = |e: String| format!("cut at {n} of {done}: {e}");
+            if rebuild::needs_copy(&dir.into(), 1, kind).map_err(|e| bad(e.to_string()))? {
+                if n == done {
+                    return Err(bad("it is not done at the end".into()));
+                }
+                continue;
+            }
+            filled += 1;
+            if !matches!(parts::look(&dir.into(), 1, kind), Ok(Dir::Whole)) {
+                return Err(bad("its files are not whole".into()));
+            }
+            let (hard, _, base, es) = open(dir, 1, kind, 1000).map_err(|e| bad(e.to_string()))?;
+            if hard != (HardState { term: 7, voted_for: Some(1) }) {
+                return Err(bad(format!("its vote is {hard:?}")));
+            }
+            let s = Store::open(&dir.join("store"), crate::order::options()).map_err(|e| bad(e.to_string()))?;
+            if base != (at, 2) || !es.is_empty() || kind == NodeKind::Data && (s.checkpoint() != at || rows(&s) != whole) {
+                return Err(bad(format!("base {base:?}, {} entries, store at {}", es.len(), s.checkpoint())));
+            }
+        }
+        if n < done {
+            disk.apply(&ops[n]);
+        }
+    }
+    assert!(filled > 0);
+    let _ = fs::remove_dir_all(&from);
+    Ok(())
+}
+
+/// The first start of this version on an older one's directory, or the first
+/// of a new cluster, cut at every change: the next start is never refused, and
+/// an older node is never taken for an empty one.
+fn seal_seed(seed: u64, dir: &Path) -> Res {
+    use crate::rebuild;
+    let mut rng = SmallRng::new(seed);
+    write_image(dir, &Image::new());
+    let kind = if seed % 4 < 2 { NodeKind::Witness } else { NodeKind::Data };
+    let older = seed % 2 == 0;
+    let log: Vec<Entry> = (1..=30).map(|i| Entry::new(1, i, vec![1; 50])).collect();
+    if older {
+        rebuild::found(dir, 1, kind).unwrap();
+        parts::as_older(dir, &HardState { term: 2, voted_for: Some(0) }, &log);
+    }
+    let first = read_image(dir);
+    let r = Recorder::start(dir);
+    if older {
+        assert_eq!(parts::look(&dir.into(), 1, kind).unwrap(), Dir::Older);
+        drop(Wal::open_with(dir, 1000).unwrap());
+        parts::seal(dir, 1, kind).unwrap();
+    } else {
+        rebuild::found(dir, 1, kind).unwrap();
+    }
+    let done = r.count();
+    let ops = r.stop();
+    let mut disk = Disk::new(&first);
+    for n in 0..=done {
+        for _ in 0..4 {
+            write_image(dir, &disk.cut(&mut rng));
+            let bad = |e: String| format!("cut at {n} of {done}: {e}");
+            let copy = rebuild::needs_copy(&dir.into(), 1, kind).map_err(|e| bad(e.to_string()))?;
+            if copy && (older || n == done) {
+                return Err(bad("taken for an empty one".into()));
+            }
+            if copy {
+                continue;
+            }
+            if n == done && parts::look(&dir.into(), 1, kind).unwrap() != Dir::Whole {
+                return Err(bad("not whole at the end".into()));
+            }
+            let (_, _, es) = Wal::open_with(dir, 1000).map_err(|e| bad(e.to_string()))?;
+            if older && (es != log || wal::load_hard_state(dir).unwrap() != Some(HardState { term: 2, voted_for: Some(0) })) {
+                return Err(bad(format!("{} entries", es.len())));
+            }
+        }
+        if n < done {
+            disk.apply(&ops[n]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn power_cut_first_start() {
+    run("seal", &[0, 0, 3], 24, seal_seed);
+}
+
+#[test]
+fn power_cut_rebuild() {
+    run("rebuild", &[1, 0, 25], 30, rebuild_seed);
 }
 
 fn group_seed(seed: u64, dir: &Path, all_at_once: bool) -> Res {
