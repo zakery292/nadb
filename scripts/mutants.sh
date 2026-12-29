@@ -64,6 +64,7 @@ SAYS="VOTE OF A" try "it led, kept over a crash" "            led: 0,
 SAYS="VOTE OF A" try "it led, in whatever term" "led != 0 && led + 1 == term)" "led != 0)" --again --mode chaos --topology 3d
 # (Given though its own vote file says no: pinned by crates/nadb-core/tests/vote_again.rs. Here the candidate has heard of the later term by the
 # probe that told it to ask.)
+# (What a majority that crashed asks of a third node that is up is pinned by crates/nadb-core/tests/silent.rs: 1 of 2000 seeds here.)
 # Equivalent (0 expected): rebuild_hears asking for one member only, also with --spent --wipes. A majority without the node confirms the entry
 # logged for it; whoever got its forgotten vote in a later term needs one of those too, who would have to go back a term.
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)

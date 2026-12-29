@@ -73,6 +73,10 @@ struct Recovery {
     probe_due: Micros,
     /// Probe replies for the current nonce: node -> (recovering, last_term, last_index).
     replies: BTreeMap<NodeId, (bool, Term, Index)>,
+    /// What the healthy ones said since our start, also in earlier rounds.
+    known: BTreeMap<NodeId, (Term, Index)>,
+    /// How long a majority that crashed has heard each other, and not all others.
+    asked: Micros,
     /// Catch-up target learnt from the Peacekeeper (term, leader_last).
     target: Option<(Term, Index)>,
 }
@@ -280,6 +284,8 @@ impl Node {
                 nonce: 0,
                 probe_due: now,
                 replies: BTreeMap::new(),
+                known: BTreeMap::new(),
+                asked: 0,
                 target: None,
             }),
             together: BTreeMap::new(),
@@ -637,16 +643,22 @@ impl Node {
             self.reset_election_timer();
             return;
         }
-        // A majority restarted (cold start after a site-wide outage): nobody
-        // can know more than the logs on disk, so carry on from those. (Only
-        // now that all had time to answer: one that is up knows more.)
-        let too = |r: &Recovery| r.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
-        if self.recovery.as_ref().is_some_and(|r| 1 + too(r) >= self.majority()) {
-            self.went_on = true;
-            self.recovered();
-            return;
-        }
+        // A majority restarted (cold start after a site-wide outage), so we
+        // carry on from the logs on disk. But another one that is up may know
+        // more: it is asked for a while, and what it said is the bar for our
+        // votes. (Counted in rounds in which the majority did hear each other:
+        // while the network is down, no time passes.)
+        let (maj, others, et) = (self.majority(), self.others(), self.cfg.election_timeout);
         let rec = self.recovery.as_mut().expect("recovering");
+        let too = rec.replies.iter().filter(|(p, (r, _, _))| *r && self.together.contains_key(p)).count();
+        if 1 + too >= maj {
+            if rec.asked >= self.cfg.ask_silent || others.iter().all(|p| rec.replies.contains_key(p) || rec.known.contains_key(p)) {
+                self.went_on = true;
+                self.recovered();
+                return;
+            }
+            rec.asked += et;
+        }
         rec.nonce += 1;
         rec.replies.clear();
         rec.probe_due = self.now + self.cfg.election_timeout;
@@ -1555,6 +1567,15 @@ impl Node {
     fn on_recovery_resp(&mut self, from: NodeId, nonce: u64, recovering: bool, lt: Term, li: Index) {
         let f = (self.members.len() - 1) / 2;
         let Some(rec) = self.recovery.as_mut() else { return };
+        if nonce >> NONCE_BITS != rec.nonce >> NONCE_BITS {
+            return;
+        }
+        // (It has crashed since: what it had in memory then may be nowhere.)
+        if recovering {
+            rec.known.remove(&from);
+        } else {
+            rec.known.insert(from, (lt, li));
+        }
         if nonce != rec.nonce {
             return;
         }
@@ -1571,7 +1592,7 @@ impl Node {
     /// Votes again, for no log older than the best one it was told of.
     fn recovered(&mut self) {
         let Some(rec) = self.recovery.take() else { return };
-        let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).max().unwrap_or((0, 0));
+        let bar = rec.replies.values().map(|(_, t, i)| (*t, *i)).chain(rec.known.values().copied()).max().unwrap_or((0, 0));
         self.vote_bar = self.vote_bar.max(bar);
         self.reset_election_timer();
     }

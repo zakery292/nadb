@@ -115,15 +115,13 @@ fn a_spent_vote_with_five_members() {
 
 /// One node is back from a crash, another one without its files, the
 /// Peacekeeper of before was up all the time: it gets the vote of the first
-/// (until 29 December 2026 the group stood still: seeds 33 and 97, and 21 of
-/// 500 of this scenario). Not if somebody led after it, and never does it lack
+/// (until 29 December 2026 the group stood still: seed 33, and 15 of 500 of
+/// this scenario). Not if somebody led after it, and never does it lack
 /// what was confirmed. Mixed with the version before: as before.
 #[test]
 fn the_vote_of_a_node_that_recovers() {
-    for s in [33, 97] {
-        let r = run_seed(SimConfig { copies: true, late: true, wipes: true, ..SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap()) });
-        assert!(r.ok(), "seed {s}: {:?}", r.violations);
-    }
+    let r = run_seed(SimConfig { copies: true, late: true, wipes: true, ..SimConfig::new(33, Mode::Chaos, parse_topology("3d").unwrap()) });
+    assert!(r.ok(), "{:?}", r.violations);
     let mut failed = Vec::new();
     for (topo, mixed_versions) in [("3d", false), ("2d1w", false), ("3d", true), ("5d", false)] {
         let mut votes = 0;
@@ -140,8 +138,17 @@ fn the_vote_of_a_node_that_recovers() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
-/// The words for a write that no store has. 78: node 1 has the `instant` ones
-/// on its disk and waits, the other two lost their disks. With a disk that only
+/// Two of three crashed and heard each other, the third one was up, had more,
+/// and had answered only in rounds that were over: they went on without it, and
+/// a confirmed write was gone (until 29 December 2026).
+#[test]
+fn a_third_node_that_answered_once() {
+    let r = run_seed(SimConfig { copies: true, cut: Some(false), ..SimConfig::new(1220, Mode::SingleFault, parse_topology("3d").unwrap()) });
+    assert!(r.ok(), "{:?}", r.violations);
+}
+
+/// The words for a write that no store has. 199: the `instant` ones are on the
+/// disk of a node that waits. With a disk that only
 /// says that it has flushed they are LOST, and nothing else is said of them.
 #[test]
 fn lost_or_only_not_readable() {
@@ -151,7 +158,16 @@ fn lost_or_only_not_readable() {
         (n("LOST Instant"), n("KEPT BUT NOT READABLE Instant"), n("LOST, MORE FAILURES THAN PROMISED: Default"), n("LOST Default"))
     };
     let three = |s| SimConfig::new(s, Mode::Chaos, parse_topology("3d").unwrap());
-    assert_eq!(words(SimConfig { copies: true, late: true, wipes: true, ..three(78) }), (0, 18, 3, 0));
+    // 78 and 97: at the end all three have lost their files, so it is right
+    // that nobody goes on. (In versions before, one node still had some.)
+    for (seed, said, down) in [(199, (0, 40, 0, 0), None), (78, (18, 0, 51, 0), Some(3)), (97, (0, 0, 0, 0), Some(3))] {
+        let cfg = || SimConfig { copies: true, late: true, wipes: true, ..three(seed) };
+        assert_eq!(words(cfg()), said, "seed {seed}");
+        let v = run_seed(cfg()).violations;
+        if let Some(n) = down {
+            assert_eq!(v.iter().filter(|v| v.ends_with("still down at the end")).count(), n, "seed {seed}: {v:?}");
+        }
+    }
     let (mut lost, mut kept) = (0, 0);
     for s in 1..41 {
         let w = words(SimConfig { plant_no_flush: true, ..three(s) });

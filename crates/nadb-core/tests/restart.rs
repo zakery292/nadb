@@ -113,7 +113,10 @@ fn both_crash_and_start_one_after_the_other() {
             net.start(first, false);
             net.run(apart);
             net.start(3 - first, false);
+            // (Node 0 may be up and only not heard: they ask it for 10 s.)
             net.run(4_000);
+            assert_eq!(net.leader(), None, "{first} first, {apart} ms apart");
+            net.run(10_000);
             assert_eq!(net.leader(), Some(1), "{first} first, {apart} ms apart");
         }
     }

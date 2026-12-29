@@ -398,7 +398,9 @@ impl Sim {
             max_batch_bytes: [16, 64, 4 << 20][rng.below(3) as usize],
             max_inflight_bytes: [8, 128, 16 << 20][rng.below(3) as usize],
             lease_percent: cfg.lease_percent,
+            ask_silent: 0, // (below)
         };
+        let core_cfg = Config { ask_silent: 10 * core_cfg.election_timeout, ..core_cfg };
         // Log compaction: off on some seeds, rare or frequent on others.
         let compact_ppm = [0, 2_000, 30_000][rng.below(3) as usize];
         // Each node its own election timeout (--election-ms may differ),

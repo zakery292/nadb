@@ -45,7 +45,7 @@ Rules:
 - A cut of the log is synced before anything is written in its place. Sectors reach the disk in any order, and an old entry behind a new one of the same length would read as part of the log.
 - A node that restarts replays its flushed log, then asks the Peacekeeper for everything after its last flushed position.
 - If the Peacekeeper has compacted that part of the log, it sends a snapshot. Snapshots are made of immutable segment files, so only the segments the node lacks are sent (L5: no full copy).
-- A data node that crashed may have confirmed writes it held only in memory. It does not vote until it has caught up with a Peacekeeper, or f+1 healthy nodes have told it how far they are, or a majority restarted at the same time (then the logs on disk are all there is). With one data node gone for good, a crash of the other one therefore waits for the first: only that one may know the last writes. When a majority had crashed, the nodes that go on so say it in the log and in `nadb status`, with the time: writes confirmed at `default` or `fast` in the last moment before may be missing. Every node keeps it in the file `went-on` in its directory, over restarts too, also one that came later and has it from the others, until somebody says that it was seen: `nadb status --seen`. A node that is down then hears of that when it is back.
+- A data node that crashed may have confirmed writes it held only in memory. It does not vote until it has caught up with a Peacekeeper, or f+1 healthy nodes have told it how far they are, or a majority crashed at the same time (then those go on with the logs on their disks; see "When a majority has crashed" below). With one data node gone for good, a crash of the other one therefore waits for the first: only that one may know the last writes. When a majority had crashed, the nodes that go on so say it in the log and in `nadb status`, with the time: writes confirmed at `default` or `fast` in the last moment before may be missing. Every node keeps it in the file `went-on` in its directory, over restarts too, also one that came later and has it from the others, until somebody says that it was seen: `nadb status --seen`. A node that is down then hears of that when it is back.
 - One vote it gives earlier: to the node that led the term just before and has run since. See "The vote of a node that recovers" below.
 - A witness votes at once. It counts for a write only when the write is on its disk, so a restart takes nothing back.
 - A node that is stopped (SIGTERM, Ctrl-C) makes its log durable, leaves a mark and, at its next start, votes at once. The mark counts once, for exactly that log. Never put an older copy of a data directory back in the place of a running node's: it would vote without knowing what it had confirmed since. Start it empty, or restore a backup.
@@ -92,6 +92,21 @@ What could go wrong, one by one:
 Not covered, on purpose: C crashed too, or was stopped; C only followed in T; C's one try in T+1 ended with a later term somewhere. There a person decides.
 
 An older version refuses a request with a field it does not know. So the field is sent only to a node that said in its probe that it reads it, and only while that link lasts. With an older node on either side all is as before.
+
+### When a majority has crashed
+
+After a power cut nobody is up who knows more than the disks, so the nodes that are back go on with those once they are a majority and have heard from each other that they all crashed. What was confirmed at `default` from memory alone may be missing then.
+
+But a third node may be up, have such a write, and only not be heard: its answers got lost, or its link is down. So the nodes that crashed do two things before they go on (until 29 December 2026 they did neither, and the simulator's seed 1220 with `--copies --cut finish` lost a confirmed write by it):
+
+- **What a node that did not crash said is kept**, not only for the round of questions it answered. It is the bar for their votes: a node whose log ends before it does not stand, and votes for no log shorter than it. If that node crashes later and says so, the bar goes.
+- **A node that has said nothing yet is asked for 10 s** (`ask_silent`), once every election timeout. Only rounds count in which the majority heard each other, so a network that is down for all does not use the time up. If all have answered, nobody waits.
+
+Why 10 s: a node that is up answers at the first question, and its link is made again within a second of the network's return, so this covers lost messages, a frozen process and a short cut. It does not cover a longer one: then the two go on without what only the third one has. No bound can cover that, and without one a site with one broken node would not come back from a power cut before a person says so.
+
+What it costs: after a power cut with one node gone for good (or a crash of both others while it is down) the first write comes 10 s later than before. If all nodes come back, nothing. And if a healthy node with a longer log answered and was lost for good after that, the others wait for a person; before, they went on without its last writes.
+
+Together with the vote above: that one adds no new way to lose a write, since its Peacekeeper has all that was confirmed up to its own election and after it. Going on after the 10 s can lose `default` writes that were on the silent node, or in the memory of those that crashed; `instant` ones not, as long as at most f disks are lost (one of three): one of the majority has it on disk, and the longest log leads.
 
 ## 6. Still to design
 

@@ -257,6 +257,10 @@ pub struct Config {
     /// 50 is safe while no clock runs twice as fast as another's; it is a
     /// knob only so that the simulator can show what a larger one breaks.
     pub lease_percent: u64,
+    /// How long nodes that crashed together ask one that is silent, before
+    /// they go on with what is on their disks (docs/02 §5). `Micros::MAX`:
+    /// never without it.
+    pub ask_silent: Micros,
 }
 
 impl Default for Config {
@@ -264,6 +268,6 @@ impl Default for Config {
         // 300 ms: with 150 a cluster whose CPU quota ran out (all of it
         // stood still for up to 0.3 s) changed leader five times in 20 s,
         // with 300 never; a real failover takes 1 s instead of 0.6.
-        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50 }
+        Config { election_timeout: 300_000, heartbeat: 60_000, max_batch: 64, max_batch_bytes: 4 << 20, max_inflight_bytes: 16 << 20, lease_percent: 50, ask_silent: 10_000_000 }
     }
 }
