@@ -1,0 +1,102 @@
+{
+ "claim": "same",
+ "nadb_built_from": "0e941af with ALTER VIEW repaired",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T06:06Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, x INT)"
+  ],
+  [
+   "A",
+   "CREATE ALGORITHM = TEMPTABLE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT id FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "ALTER VIEW v AS SELECT x FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "ALTER SQL SECURITY DEFINER VIEW v AS SELECT x FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "ALTER ALGORITHM = MERGE DEFINER = 'another'@'%' VIEW v AS SELECT id FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "ALTER DEFINER = CURRENT_USER VIEW v AS SELECT x FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "CREATE OR REPLACE DEFINER = 'someone'@'%' SQL SECURITY INVOKER VIEW v AS SELECT x FROM t WITH CASCADED CHECK OPTION"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ],
+  [
+   "A",
+   "CREATE OR REPLACE VIEW v AS SELECT x FROM t"
+  ],
+  [
+   "A",
+   "SELECT DEFINER, SECURITY_TYPE, CHECK_OPTION, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = '{db}'"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "someone@%, INVOKER, NONE, NO",
+  "ok",
+  "someone@%, INVOKER, NONE, NO",
+  "ok",
+  "someone@%, DEFINER, NONE, NO",
+  "ok",
+  "another@%, DEFINER, NONE, YES",
+  "ok",
+  "root@%, DEFINER, NONE, YES",
+  "ok",
+  "someone@%, INVOKER, CASCADED, YES",
+  "ok",
+  "root@%, DEFINER, NONE, YES"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "someone@%, INVOKER, NONE, NO",
+  "ok",
+  "someone@%, INVOKER, NONE, NO",
+  "ok",
+  "someone@%, DEFINER, NONE, NO",
+  "ok",
+  "another@%, DEFINER, NONE, YES",
+  "ok",
+  "root@%, DEFINER, NONE, YES",
+  "ok",
+  "someone@%, INVOKER, CASCADED, YES",
+  "ok",
+  "root@%, DEFINER, NONE, YES"
+ ]
+}

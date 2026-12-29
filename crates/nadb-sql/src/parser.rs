@@ -1677,7 +1677,8 @@ impl<'a> Parser<'a> {
 
     /// CREATE or ALTER, and VIEW after what may stand before it?
     fn view_next(&self) -> bool {
-        (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "("))).any(|i| self.is_kw_at(i, "VIEW"))
+        // (A bracket ends the search, but for the one of CURRENT_USER().)
+        (1..16).take_while(|i| !matches!(self.peek_at(*i), Tok::End | Tok::Sym(";" | "(")) || self.is_kw_at(*i - 1, "CURRENT_USER")).any(|i| self.is_kw_at(i, "VIEW"))
             && ["OR", "ALGORITHM", "DEFINER", "SQL", "VIEW"].iter().any(|k| self.is_kw_at(1, k))
     }
 
@@ -1705,13 +1706,13 @@ impl<'a> Parser<'a> {
         let mut definer = None;
         if self.eat_kw("DEFINER") {
             self.expect_sym("=")?;
-            definer = self.definer()?;
+            definer = Some(self.definer()?);
         }
-        let mut invoker = false;
+        let mut invoker = None;
         if self.eat_kw("SQL") {
             self.expect_kw("SECURITY")?;
-            invoker = self.eat_kw("INVOKER");
-            if !invoker {
+            invoker = Some(self.eat_kw("INVOKER"));
+            if invoker == Some(false) {
                 self.expect_kw("DEFINER")?;
             }
         }
@@ -3751,7 +3752,7 @@ fn full_window(spec: &Expr, named: &[(String, Expr)], depth: usize) -> Result<Ex
 /// Words that end a select item or table name: never taken as a bare alias.
 fn is_clause_word(w: &str) -> bool {
     const W: &[&str] = &[
-        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW", "USE", "FORCE", "IGNORE", "LATERAL",
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW", "USE", "FORCE", "IGNORE", "LATERAL", "WITH",
     ];
     W.iter().any(|k| k.eq_ignore_ascii_case(w))
 }

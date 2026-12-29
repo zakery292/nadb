@@ -10796,6 +10796,65 @@ mod tests {
         }
     }
 
+    /// WITH after a table's name is no alias: WITH ... CHECK OPTION.
+    #[test]
+    fn a_check_option_right_after_a_table() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+        for (check, shown) in [("WITH CHECK OPTION", "CASCADED"), ("WITH CASCADED CHECK OPTION", "CASCADED"), ("WITH LOCAL CHECK OPTION", "LOCAL"), ("", "NONE")] {
+            for from in ["r", "r a", "r AS a"] {
+                run(&mut db, &format!("CREATE OR REPLACE VIEW v AS SELECT x FROM {} {}", from, check)).unwrap();
+                assert_eq!(q(&db, "SELECT CHECK_OPTION FROM information_schema.VIEWS")[0][0], shown, "{} {}", from, check);
+            }
+            // (And ALTER VIEW does not keep it.)
+            run(&mut db, "ALTER VIEW v AS SELECT x FROM r").unwrap();
+            assert_eq!(q(&db, "SELECT CHECK_OPTION FROM information_schema.VIEWS")[0][0], "NONE");
+        }
+        assert!(crate::parse_script("SELECT x FROM r WITH").is_err());
+    }
+
+    #[test]
+    fn a_definer_said_as_current_user_with_brackets() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+        for sql in ["CREATE DEFINER=CURRENT_USER() VIEW v AS SELECT x FROM r", "CREATE OR REPLACE DEFINER = CURRENT_USER ( ) SQL SECURITY INVOKER VIEW v AS SELECT x FROM r", "ALTER DEFINER=CURRENT_USER() VIEW v AS SELECT id FROM r"] {
+            run(&mut db, sql).unwrap();
+            assert!(q(&db, "SHOW CREATE VIEW v")[0][1].contains("DEFINER=`root`@`%`"), "{}", sql);
+        }
+        // (No view: a routine whose text has the word.)
+        assert!(run(&mut db, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() SELECT 1 AS view").is_err());
+    }
+
+    /// ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it
+    /// does not name; CREATE OR REPLACE VIEW starts anew (all as MySQL 8.0).
+    #[test]
+    fn alter_view_keeps_what_it_does_not_name() {
+        for (made, was) in [("ALGORITHM=TEMPTABLE DEFINER='own'@'%' SQL SECURITY INVOKER", ["TEMPTABLE", "`own`@`%`", "INVOKER"]), ("ALGORITHM=MERGE DEFINER='own'@'10.%'", ["MERGE", "`own`@`10.%`", "DEFINER"]), ("", ["UNDEFINED", "`root`@`%`", "DEFINER"])] {
+            for (verb, said, now) in [
+                ("ALTER", "", [None, None, None]),
+                ("ALTER", "DEFINER='x'@'%'", [None, Some("`x`@`%`"), None]),
+                ("ALTER", "DEFINER=CURRENT_USER", [None, Some("`root`@`%`"), None]),
+                ("ALTER", "DEFINER=CURRENT_USER() SQL SECURITY INVOKER", [None, Some("`root`@`%`"), Some("INVOKER")]),
+                ("ALTER", "SQL SECURITY DEFINER", [None, None, Some("DEFINER")]),
+                ("ALTER", "SQL SECURITY INVOKER", [None, None, Some("INVOKER")]),
+                ("ALTER", "ALGORITHM=MERGE", [Some("MERGE"), None, None]),
+                ("ALTER", "ALGORITHM=TEMPTABLE", [Some("TEMPTABLE"), None, None]),
+                // (UNDEFINED is what it says when nothing is said.)
+                ("ALTER", "ALGORITHM=UNDEFINED", [None, None, None]),
+                ("CREATE OR REPLACE", "", [Some("UNDEFINED"), Some("`root`@`%`"), Some("DEFINER")]),
+                ("CREATE OR REPLACE", "SQL SECURITY INVOKER", [Some("UNDEFINED"), Some("`root`@`%`"), Some("INVOKER")]),
+            ] {
+                let mut db = Mem::default();
+                run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+                run(&mut db, &format!("CREATE {} VIEW v (n) AS SELECT id FROM r", made)).unwrap();
+                run(&mut db, &format!("{} {} VIEW v AS SELECT x FROM r", verb, said)).unwrap();
+                let [a, d, s] = [0, 1, 2].map(|i| now[i].unwrap_or(was[i]));
+                let shown = q(&db, "SHOW CREATE VIEW v")[0][1].clone();
+                assert!(shown.starts_with(&format!("CREATE ALGORITHM={} DEFINER={} SQL SECURITY {} VIEW `v` AS SELECT x FROM r", a, d, s)), "{} {} of {}: {}", verb, said, made, shown);
+            }
+        }
+    }
+
     #[test]
     fn a_column_in_a_view_stays_the_one_of_its_table() {
         let mut db = Mem::default();

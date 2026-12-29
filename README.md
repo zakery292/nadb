@@ -81,10 +81,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
   rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
   MySQL finds the row. Found 29 December 2026, being fixed.
-- **`ALTER VIEW` can let people read what they have no right to.** It forgets `SQL SECURITY INVOKER` and the
-  `DEFINER` of the view: from then on everyone who may read the view reads with the rights of whoever altered it.
-  Shown: a user without a right to a table read its rows after an administrator's `ALTER VIEW`. MySQL keeps both.
-  Look at every view that was altered with `SHOW CREATE VIEW`. Found 29 December 2026, being fixed.
+- **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
+  `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
+  rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
+  before, for nadb no longer knows what it said. Look at every such view with `SHOW CREATE VIEW`, and say it anew where
+  it is wrong: `ALTER DEFINER = ... SQL SECURITY INVOKER VIEW v AS SELECT ...`.
 - **Make your views again after an upgrade from a version older than this one** (29 December 2026, 02:50 UTC), at least those with a
   subquery of their own, and those whose `GROUP BY`, `ORDER BY` or `HAVING` names something that is a column and a
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere

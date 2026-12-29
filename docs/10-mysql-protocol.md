@@ -278,7 +278,15 @@ DROP / ALTER / INDEX for DDL; CREATE USER for account statements other than
 changing your own password; GRANT OPTION and the privileges themselves to
 grant or revoke them. A view needs SELECT on itself, and its definer (or, with
 `SQL SECURITY INVOKER`, the asker) all that it reads, also when a statement
-uses only some of its columns (MySQL asks for those only): else 1356. A write
+uses only some of its columns (MySQL asks for those only): else 1356. `ALTER
+VIEW` keeps the definer, the `SQL SECURITY` and the `ALGORITHM` it does not
+name; `CREATE OR REPLACE VIEW` starts anew, with who asks. To name another
+account as the definer, or to alter another's view and leave him its definer,
+takes CREATE USER (1227; MySQL: SUPER or SET_USER_ID). Until 29 December 2026
+`ALTER VIEW` made whoever altered it the definer, with `SQL SECURITY DEFINER`:
+an upgrade does not put that back. Look with `SELECT TABLE_SCHEMA, TABLE_NAME,
+DEFINER, SECURITY_TYPE FROM information_schema.VIEWS`, and say it anew: `ALTER
+DEFINER = ... SQL SECURITY INVOKER VIEW v AS SELECT ...`. A write
 through a view takes the asker's right on the view, or on the columns of it that
 are written, and the same right of that other account on the table's columns
 under them (DELETE: on the table), through each view in between. Refusals are
