@@ -659,6 +659,15 @@ impl Node {
         self.advance_commit();
     }
 
+    /// How many of the other members a node without files must have heard
+    /// since it started, before it takes a state and votes again. With three,
+    /// the Peacekeeper's word is enough: the third member confirmed the entry
+    /// logged for the node, so it was in no later term. With more, one that
+    /// did not may have the node's forgotten vote in a later term.
+    pub fn rebuild_hears(members: usize) -> usize {
+        if members <= 3 { 1 } else { members - 1 }
+    }
+
     /// For a node that asked with `Input::Rebuild`: is the entry logged then
     /// durable, and which is it? A state from there on will do then. None:
     /// this node is no Peacekeeper, or was not asked yet.

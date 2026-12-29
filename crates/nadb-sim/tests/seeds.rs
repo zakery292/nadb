@@ -56,6 +56,25 @@ fn wiped_nodes() {
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
 
+/// A node without files that had voted in a term nobody on its side knows of:
+/// two leaders in one term, if it got a state and its vote back there.
+#[test]
+fn a_spent_vote_with_five_members() {
+    let mut failed = Vec::new();
+    for topo in ["5d", "4d1w", "3d2w"] {
+        let mut rebuilt = 0;
+        for s in 1..31 {
+            let r = run_seed(SimConfig { spent: true, ..SimConfig::new(s, Mode::SingleFault, parse_topology(topo).unwrap()) });
+            rebuilt += r.stats.rebuilds;
+            if !r.ok() {
+                failed.push((topo, s, r.violations[0].clone()));
+            }
+        }
+        assert!(rebuilt >= 15, "{topo}: the scenario came to its end only {rebuilt} times");
+    }
+    assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
+}
+
 /// The same seed must give the same run, event for event, or seeds are useless.
 #[test]
 fn deterministic() {

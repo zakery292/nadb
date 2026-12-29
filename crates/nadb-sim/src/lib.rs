@@ -33,6 +33,8 @@ pub struct SimConfig {
     pub trace: bool,
     /// Some crashed nodes come back with an empty disk.
     pub wipes: bool,
+    /// Play the scenario `Spent` again and again (five members or more).
+    pub spent: bool,
 }
 
 impl SimConfig {
@@ -47,6 +49,7 @@ impl SimConfig {
             verbose: false,
             trace: false,
             wipes: false,
+            spent: false,
         }
     }
 }
@@ -109,6 +112,8 @@ enum Event {
     Fig8Heal,
     Fig8Cut,
     Fig8End,
+    /// The next step of `Spent`.
+    Spent,
     Heal,
 }
 
@@ -128,6 +133,7 @@ impl Event {
             Event::Fig8Heal => 11,
             Event::Fig8Cut => 12,
             Event::Fig8End => 13,
+            Event::Spent => 14,
             Event::Heal => 8,
             Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
         }
@@ -156,6 +162,24 @@ struct SimNode {
     /// It lost its files and has no new ones yet: this start of it, and the
     /// terms it was told since.
     wiped: Option<(u64, BTreeMap<NodeId, Term>)>,
+}
+
+/// A forgotten vote in a later term than the Peacekeeper knows of
+/// (docs/02 §5, "with more than three"): the group is cut in two, the side
+/// without the Peacekeeper elects another one, a member that voted for it
+/// loses its files and starts on the Peacekeeper's side. If it got a state and
+/// its vote there, that side could elect a second leader in the later term.
+/// (What stops it is the entry a majority without it has to confirm: some of
+/// those who voted in the later term would have to be among them.)
+#[derive(Clone)]
+struct Spent {
+    /// The first leader; MAX: it was stopped by now.
+    l: NodeId,
+    term: Term,
+    other: Vec<NodeId>,
+    x: Option<NodeId>,
+    /// When the next step is.
+    due: Micros,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -210,6 +234,7 @@ pub struct Sim {
     trace: u64,
     timeline: Option<RefCell<Vec<String>>>,
     fig8: Option<Fig8>,
+    spent: Option<Spent>,
     /// Last node state written to the timeline, to record changes only.
     last_snap: Vec<String>,
     /// Per tick, the chance (ppm) a node is asked to compact its log.
@@ -274,6 +299,7 @@ impl Sim {
             trace: 0xcbf2_9ce4_8422_2325,
             timeline: None,
             fig8: None,
+            spent: None,
             last_snap: Vec::new(),
         };
         if sim.cfg.trace {
@@ -541,6 +567,7 @@ impl Sim {
                     None => {}
                 }
             }
+            Event::Spent => self.spent_step(),
             Event::Heal => self.heal(),
         }
     }
@@ -558,6 +585,7 @@ impl Sim {
                 let t = n.term();
                 self.checker.on_leader(now, id, t);
                 self.fig8_on_leader(id, t);
+                self.spent_on_leader(id, t);
             }
         }
     }
@@ -757,6 +785,10 @@ impl Sim {
 
     fn crash(&mut self, id: NodeId) {
         let clean = self.rng.chance(200_000);
+        self.crash_with(id, clean, false);
+    }
+
+    fn crash_with(&mut self, id: NodeId, clean: bool, wipe: bool) {
         let n = &mut self.nodes[id as usize];
         let Some(node) = n.node.take() else { return };
         n.clean = clean && node.may_stop_clean();
@@ -769,7 +801,7 @@ impl Sim {
         n.stalled_until = 0;
         n.fetching = false;
         let lost = n.disk.crash(&mut self.rng).lost;
-        if self.cfg.wipes && !clean && self.rng.chance(400_000) {
+        if wipe || self.cfg.wipes && !clean && self.rng.chance(400_000) {
             n.disk = SimDisk::default();
             n.wiped = Some((0, BTreeMap::new()));
             self.log(|| format!("WIPE node {}", id));
@@ -827,9 +859,9 @@ impl Sim {
                 state = Some((o, at, n.term_of(at).expect("the durable end is in the log"), n.term()));
             }
         }
-        let all = terms.len() == self.nodes.len() - 1;
+        let enough = terms.len() >= Node::rebuild_hears(self.nodes.len());
         let spent = terms.values().copied().max().unwrap_or(0);
-        let Some((from, index, term, leads)) = state.filter(|_| self.nodes.len() <= 3 || all) else {
+        let Some((from, index, term, leads)) = state.filter(|_| enough) else {
             self.nodes[id as usize].wiped = Some((start, terms));
             let next = self.now + self.rng.between(5_000, 50_000);
             self.schedule(next, Event::Rebuild { node: id });
@@ -893,6 +925,77 @@ impl Sim {
         }
     }
 
+    /// Everybody can talk to everybody, and has for a while: cut the group in
+    /// two, the Peacekeeper with two others on one side.
+    fn spent_begin(&mut self) -> bool {
+        let data = |i: NodeId| self.members[i as usize].1 == NodeKind::Data;
+        let n = self.nodes.len() as NodeId;
+        let Some(l) = self.current_leader().filter(|_| n >= 5 && self.blocked.is_empty() && (0..n).all(|i| self.alive(i))) else { return false };
+        let rest: Vec<NodeId> = (0..n).filter(|i| *i != l).collect();
+        let from = self.rng.below(rest.len() as u64) as usize;
+        let mut other: Vec<NodeId> = (0..rest.len()).map(|k| rest[(from + k) % rest.len()]).collect();
+        let stays = other.split_off(n as usize / 2 + 1);
+        // (Somebody on each side has to be able to lead.)
+        if !other.iter().any(|i| data(*i)) || !stays.iter().any(|i| data(*i)) {
+            return false;
+        }
+        self.log(|| format!("SCENARIO spent vote: leader {l} with {stays:?}, cut off: {other:?}"));
+        for a in &other {
+            for b in stays.iter().chain([&l]) {
+                self.blocked.insert((*a, *b));
+                self.blocked.insert((*b, *a));
+            }
+        }
+        let term = self.nodes[l as usize].node.as_ref().map_or(0, |n| n.term());
+        self.spent_next(Spent { l, term, other, x: None, due: self.now + 2_000_000 });
+        true
+    }
+
+    /// The other side has a leader in a later term: one that voted for it
+    /// loses its files and wakes up on the first side.
+    fn spent_on_leader(&mut self, id: NodeId, term: Term) {
+        let Some(s) = self.spent.clone().filter(|s| s.x.is_none() && s.other.contains(&id) && term > s.term) else { return };
+        let voters: Vec<NodeId> = s.other.iter().copied().filter(|i| *i != id && self.alive(*i)).collect();
+        if voters.is_empty() {
+            return;
+        }
+        let x = voters[self.rng.below(voters.len() as u64) as usize];
+        self.blocked.retain(|(a, b)| *a != x && *b != x);
+        for o in s.other.iter().filter(|o| **o != x) {
+            self.blocked.insert((x, *o));
+            self.blocked.insert((*o, x));
+        }
+        self.crash_with(x, false, true);
+        self.log(|| format!("SPENT node {x} voted for {id} in term {term}, is empty now and hears the other side"));
+        // It has some time to get a state; then the first leader is stopped
+        // cleanly, and votes again as soon as it is back: with the empty node
+        // that side is a majority now, still in the first term.
+        let due = self.now + self.rng.between(900_000, 1_500_000);
+        self.spent_next(Spent { x: Some(x), due, ..s });
+    }
+
+    fn spent_next(&mut self, s: Spent) {
+        self.schedule(s.due, Event::Spent);
+        self.spent = Some(s);
+    }
+
+    fn spent_step(&mut self) {
+        if self.spent.as_ref().is_some_and(|s| self.now < s.due) {
+            return; // (a step that came before took its place)
+        }
+        match self.spent.take() {
+            Some(s) if s.x.is_some() && s.l != NodeId::MAX => {
+                self.crash_with(s.l, true, false);
+                self.spent_next(Spent { l: NodeId::MAX, due: self.now + 1_500_000, ..s });
+            }
+            Some(_) => {
+                self.log(|| "SPENT end: HEAL network".to_string());
+                self.blocked.clear();
+            }
+            None => {}
+        }
+    }
+
     fn current_leader(&self) -> Option<NodeId> {
         let mut best: Option<(Term, NodeId)> = None;
         for (i, n) in self.nodes.iter().enumerate() {
@@ -916,8 +1019,11 @@ impl Sim {
     }
 
     fn inject_fault(&mut self) {
-        if self.fig8.is_some() {
+        if self.fig8.is_some() || self.spent.is_some() {
             return; // let the scenario play out undisturbed
+        }
+        if self.cfg.spent && self.spent_begin() {
+            return;
         }
         if self.rng.chance(100_000) {
             if let Some(a) = self.current_leader() {
@@ -1041,6 +1147,7 @@ impl Sim {
         self.log(|| "=== HEAL: faults off, network healed, every node restarting".to_string());
         self.faults_on = false;
         self.fig8 = None;
+        self.spent = None;
         self.blocked.clear();
         self.drop_ppm = 0;
         self.dup_ppm = 0;

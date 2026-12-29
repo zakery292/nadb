@@ -29,7 +29,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nadb_core::{HardState, Index, NodeId, NodeKind, Term};
+use nadb_core::{HardState, Index, Node, NodeId, NodeKind, Term};
 use nadb_store::disk::{self, File};
 
 use crate::cluster::Member;
@@ -180,7 +180,7 @@ pub fn prepare(dir: &Path, me: &Member, cluster: &[Member], new_cluster: bool) -
         let missing: Vec<String> = others.iter().filter(|m| !terms.contains_key(&m.id)).map(|m| m.id.to_string()).collect();
         if from.is_none() {
             why.push("no Peacekeeper that a majority without this node follows (nadb log compare shows how far each one is)".into());
-        } else if cluster.len() > 3 && !missing.is_empty() {
+        } else if terms.len() < Node::rebuild_hears(cluster.len()) {
             // One that is down may have had our vote in a later term.
             why.push(format!("with more than three nodes every one has to be heard first; missing: {}", missing.join(", ")));
             from = None;

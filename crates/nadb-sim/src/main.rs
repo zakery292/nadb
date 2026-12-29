@@ -3,6 +3,8 @@
 //!   nadb-sim --seeds 10000 [--start 1] [--mode single|chaos] [--topology 2d1w] [--threads 12]
 //!   nadb-sim --seed 42 --verbose [--mode chaos]
 //!   --wipes: some crashed nodes come back with an empty disk
+//!   --spent: again and again, a node loses its files that has voted in a term
+//!     nobody on its side knows of (five members or more)
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +31,7 @@ fn main() {
 
     // Some crashed nodes come back with an empty disk.
     let wipes = flag("--wipes");
+    let spent = flag("--spent");
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
@@ -36,6 +39,7 @@ fn main() {
         c.clients = clients;
         c.verbose = verbose;
         c.wipes = wipes;
+        c.spent = spent;
         c
     };
 

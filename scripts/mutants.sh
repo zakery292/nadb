@@ -22,7 +22,8 @@ try "vote ignores log freshness" "
             && self.up_to_date(last_term, last_index)" ""
 try "recovering node may vote (3d)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 3d
-try "recovering node may vote (4d1w)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
+# (Rare: 1 of 1000 seeds, the 137th.)
+N=$((N > 140 ? N : 140)) try "recovering node may vote (4d1w)" "(self.recovery.is_none() || self.kind == NodeKind::Witness)
             && self.up_to_date" "self.up_to_date" --topology 4d1w
 try "recovering node may stand for election" "                } else if self.kind == NodeKind::Data && self.now >= self.election_due {" "                }
                 if self.kind == NodeKind::Data && self.now >= self.election_due {"
@@ -46,5 +47,8 @@ try "leader durable = commit (not instant)" "            self.instant_commit
             self.durable_known" --mode chaos
 # Nodes that come back without files (docs/02 5). "Old acks count" and a kept vote need late messages: crates/nadb-core/tests/restart.rs.
 try "a node without files gets a state too early" "(self.instant_commit >= r.1, r.1)" "(true, r.1)" --wipes
+try "a node without files gets a state too early (five members)" "(self.instant_commit >= r.1, r.1)" "(true, r.1)" --spent --topology 5d
+# Equivalent (0 expected): rebuild_hears asking for one member only, also with --spent --wipes. A majority without the node confirms the entry
+# logged for it; whoever got its forgotten vote in a later term needs one of those too, who would have to go back a term.
 # (A failed fetch keeping a newer offer pending is pinned by crates/nadb-core/tests/snapshot_retry.rs: the simulator rarely reaches it.)
 cargo build --release -q; diff -q crates/nadb-core/src/node.rs $GOOD && echo restored
