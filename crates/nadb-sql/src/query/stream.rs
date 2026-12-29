@@ -4,6 +4,8 @@
 use super::*;
 
 pub trait Sink {
+    /// An overlay can add entries that break a secondary key's row order.
+    fn orders(&self, _table: u32, _index: u16) -> bool { true }
     fn fields(&mut self, result: &ResultSet) -> Result<(), String>;
     fn row(&mut self, cells: Vec<Value>) -> Result<(), String>;
 }

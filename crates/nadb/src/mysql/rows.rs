@@ -5,7 +5,7 @@ use crate::stream::{Frame, Input, Progress, DISK, POLL};
 use crate::answer::Reservation;
 use std::sync::mpsc::RecvTimeoutError;
 
-const BAD: &str = "Incomplete SELECT response";
+use crate::stream::wire::BROKEN as BAD;
 const STALL: &str = "The client stopped reading the result";
 
 struct Delivery {
@@ -83,7 +83,6 @@ impl Delivery {
                 }
                 c.hear_json(&j);
                 if let Some(n) = j.get("said_id") { c.last_insert_id = n.u64(); }
-                (c.row_count, c.rows_found) = (-1, self.rows);
                 c.eof(self.more);
                 return Ok(Some(true));
             }
@@ -99,15 +98,28 @@ impl Delivery {
         Ok(None)
     }
 
-    fn send(&mut self, c: &mut Conn, input: &Input) -> Result<(), &'static str> {
+    fn send(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<(), &'static str> {
         let mut sent = 0;
         let ready = crate::server::boot_us();
         self.progress.pending(self.start.elapsed());
         let result = (|| {
             while sent < c.io.out.len() {
                 if !self.progress.allowed(self.start.elapsed(), true) { return Err(STALL); }
-                input.control.release(ready)?;
-                match c.io.w.write(&c.io.out[sent..]) {
+                if let Some(input) = input {
+                    input.control.release(ready)?;
+                } else if c.sql.moved() {
+                    return Err(crate::stream::LOST);
+                }
+                let write = c.io.w.write_checked(&c.io.out[sent..], || {
+                    if !self.progress.allowed(self.start.elapsed(), true) { return Err(std::io::Error::other(STALL)); }
+                    if let Some(input) = input {
+                        input.control.release(ready).map_err(std::io::Error::other)?;
+                    } else if c.sql.moved() {
+                        return Err(std::io::Error::other(crate::stream::LOST));
+                    }
+                    Ok(())
+                });
+                match write {
                     Ok(0) => return Err(STALL),
                     Ok(n) => {
                         sent += n;
@@ -125,15 +137,21 @@ impl Delivery {
         result
     }
 
-    fn run(&mut self, c: &mut Conn, input: &Input) -> Result<bool, &'static str> {
+    fn run(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<bool, &'static str> {
         loop {
-            input.control.check()?;
             if !self.progress.allowed(self.start.elapsed(), false) { return Err(STALL); }
-            let f = match input.rx.recv_timeout(POLL) {
-                Ok(f) => f,
-                Err(RecvTimeoutError::Timeout) if !c.io.w.gone() => continue,
-                Err(RecvTimeoutError::Timeout) => return Err(STALL),
-                Err(_) => return Err(input.control.check().err().unwrap_or(BAD)),
+            let f = if let Some(input) = input {
+                input.control.check()?;
+                match input.rx.recv_timeout(POLL) {
+                    Ok(f) => f,
+                    Err(RecvTimeoutError::Timeout) if !c.io.w.gone() => continue,
+                    Err(RecvTimeoutError::Timeout) => return Err(STALL),
+                    Err(_) => return Err(input.control.check().err().unwrap_or(BAD)),
+                }
+            } else {
+                c.sql.receive_frame(|| {
+                    if self.progress.allowed(self.start.elapsed(), false) { Ok(()) } else { Err(STALL) }
+                })?
             };
             // Payload, packet, temporary converted value, and the socket
             // buffer can overlap. Release the scratch after each flush.
@@ -144,7 +162,10 @@ impl Delivery {
             c.io.out = Vec::new();
             match answer {
                 Err(e) => { c.io.seq = seq; return Err(e); }
-                Ok(Some(ok)) => return Ok(ok),
+                Ok(Some(ok)) => {
+                    if ok { (c.row_count, c.rows_found) = (-1, self.rows); }
+                    return Ok(ok);
+                }
                 Ok(None) => {}
             }
         }
@@ -152,10 +173,20 @@ impl Delivery {
 }
 
 impl Conn {
-    pub(super) fn deliver(&mut self, input: Input, binary: bool, more: bool) -> bool {
+    pub(super) fn deliver(&mut self, input: Option<Input>, binary: bool, more: bool) -> bool {
         let mut d = Delivery::new(binary, more);
         let _ = self.io.w.sock().set_write_timeout(Some(POLL));
-        let result = d.run(self, &input);
+        let result = d.run(self, input.as_ref());
+        if result.is_ok() {
+            self.sql.spoilt = false;
+        } else if input.is_none() {
+            // Never pool, retry, or send a new command down an undrained link.
+            if let Some((s, _)) = &self.sql.conn { let _ = s.sock().shutdown(std::net::Shutdown::Both); }
+            self.sql.reset();
+        }
+        if result.is_err() {
+            if let Some(i) = &input { i.interrupted(); }
+        }
         drop(input);
         let _ = self.io.w.sock().set_write_timeout(Some(WRITE_TIMEOUT));
         match result {

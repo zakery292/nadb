@@ -32,6 +32,7 @@ fn pressure(free: u64, reserve: u64) -> bool {
 }
 #[cfg(test)]
 mod tests;
+pub mod wire;
 
 #[derive(Default)]
 pub struct Gate {
@@ -170,13 +171,26 @@ pub struct Input {
     pub control: Arc<Control>,
 }
 
+impl Input {
+    /// On interruption a transaction can issue COMMIT immediately on the
+    /// very same link. Wait for the worker to report the reads it made
+    /// before that is possible. Never wait from Drop or the node loop.
+    pub fn interrupted(&self) {
+        if self.control.tx.is_some() {
+            self.control.stop.store(true, Ordering::Release);
+            while self.rx.recv().is_ok() {}
+        }
+    }
+}
+
 impl Drop for Input {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
     }
 }
 
-pub struct Output {
+pub struct Output<'a> {
+    loose: &'a std::collections::HashSet<(u32, u16)>,
     reply: Reply,
     control: Arc<Control>,
     send: Option<SyncSender<Frame>>,
@@ -186,9 +200,9 @@ pub struct Output {
     at: u64,
 }
 
-impl Output {
-    pub fn new(reply: Reply, control: Arc<Control>, at: u64) -> Self {
-        Self { reply, control, at, pending: None, send: None, kinds: Vec::new(), count: 0 }
+impl<'a> Output<'a> {
+    pub fn new(reply: Reply, control: Arc<Control>, at: u64, loose: &'a std::collections::HashSet<(u32, u16)>) -> Self {
+        Self { reply, control, at, loose, pending: None, send: None, kinds: Vec::new(), count: 0 }
     }
 
     fn put(&self, mut f: Frame) -> Result<(), String> {
@@ -235,7 +249,14 @@ impl Output {
     }
 }
 
-impl Sink for Output {
+impl Sink for Output<'_> {
+    fn orders(&self, table: u32, index: u16) -> bool {
+        // A value visible twice in a transaction has one bare entry and
+        // another with the older primary key appended. This index still
+        // exists for hints and lookups, but cannot prove primary-key order.
+        !self.loose.contains(&(table, index))
+    }
+
     fn fields(&mut self, rs: &ResultSet) -> Result<(), String> {
         self.control.check()?;
         // Reserve space for the field descriptors and escaped metadata

@@ -3,7 +3,7 @@
 Pass the server binary, loopback address, and first of three unused ports.
 The optional --narrow adds 5,000,001 small rows.
 """
-import hashlib, ipaddress, os, pathlib, subprocess, sys, tempfile, time
+import hashlib, ipaddress, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time
 
 binary, host, port = sys.argv[1:4]
 assert ipaddress.ip_address(host).is_loopback
@@ -22,7 +22,11 @@ def digest(table):
             rows += 1
         assert client.wait() == 0
     return rows, h.hexdigest()
-def run(d):
+def status():
+    with socket.create_connection((host,p+1), timeout=3) as link:
+        link.sendall(b"STATUS\n")
+        return json.loads(link.makefile().readline())
+def run(d, server):
     for _ in range(90):
         try:
             sql("CREATE DATABASE test; CREATE DATABASE restored")
@@ -38,13 +42,23 @@ def run(d):
         h.update(f"{i}\t".encode()+c.encode()*width+b"\n")
     dump = ["mysqldump", *login, "--quick", "--single-transaction", "--no-tablespaces", "--set-gtid-purged=OFF", "--column-statistics=0", "--skip-extended-insert", "test", "big"]
     with tempfile.TemporaryFile(dir=d) as saved:
-        with subprocess.Popen(dump, env=env, stdout=saved) as child:
-            # Insert only after real row data has reached the client.
-            while os.fstat(saved.fileno()).st_size < width and child.poll() is None:
-                time.sleep(.01)
-            assert child.poll() is None, "dump ended without delivering an early row"
+        with subprocess.Popen(dump, env=env, stdout=subprocess.PIPE) as child:
+            # Hold the pipe after real row data arrives. Keep writing until
+            # a compaction unlinks at least one file used by the snapshot.
+            early = child.stdout.read(width)
+            assert len(early) == width, "dump ended without delivering an early row"
+            saved.write(early)
             sql("INSERT INTO test.big VALUES (900,'after the snapshot')")
+            for i in range(96):
+                sql(f"UPDATE test.big SET v=REPEAT('z',{width}) WHERE id={i}")
+                held = status()
+                if held["retained_files"] > 0:
+                    break
+            print("retained during dump",held["retained_files"],held["retained_bytes"],flush=True)
+            assert held["retained_bytes"] > 0
+            shutil.copyfileobj(child.stdout,saved)
             assert child.wait(timeout=180)==0
+        assert status()["retained_bytes"]==0
         print("dump bytes",saved.tell(),flush=True)
         saved.seek(0)
         subprocess.run([*cmd, "restored"], stdin=saved, env=env, timeout=240, check=True)
@@ -65,11 +79,19 @@ def run(d):
             ref.update(f"{i}\n".encode())
         assert got==(n,ref.hexdigest())
 
+    # A closed result without EOF must also fail in a real dump client.
+    with subprocess.Popen(dump, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        assert len(child.stdout.read(width)) == width
+        server.terminate()
+        _, err = child.communicate(timeout=30)
+        print("interrupted dump",child.returncode,err[:180],flush=True)
+        assert child.returncode != 0
+
 with tempfile.TemporaryDirectory(prefix="nadb-dump-") as d:
     with open(pathlib.Path(d)/"log","w") as log:
         child=subprocess.Popen([binary,"serve","--id","0","--dir",d+"/data","--new-cluster","--mysql",f"{host}:{p+2}"],env=env,stdout=log,stderr=log)
         try:
-            run(d)
+            run(d,child)
         finally:
             child.terminate()
             child.wait(timeout=30)

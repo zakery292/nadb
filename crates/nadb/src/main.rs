@@ -1054,8 +1054,8 @@ impl SqlConn {
             _ => "r",
         };
         let mut head = format!("SQL {}{} {}{}", kind, text.len(), wire_name(db), tx);
+        if self.stream { head.push_str(" stream:1"); }
         if let Some(d) = &mut self.here {
-            if self.stream { head.push_str(" stream:1"); }
             return d.ask(&head, text, self.given.take(), self.client.as_ref());
         }
         head.push('\n');
@@ -1085,7 +1085,13 @@ impl SqlConn {
         let (_, r) = self.conn.as_mut().ok_or_else(|| std::io::Error::other("not connected"))?;
         let (mut line, mut had, mut looks) = (Vec::new(), 0, 0);
         loop {
-            match r.read_until(b'\n', &mut line) {
+            let read = r.read_until(b'\n', &mut line);
+            // Even an incomplete stream tag means it has started. Spaces
+            // alone are keepalives while the statement waits to run.
+            if self.stream && line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'N') {
+                self.again = false;
+            }
+            match read {
                 Ok(0) if line.is_empty() => return Err(std::io::Error::other("connection closed")),
                 Ok(_) => return Ok(String::from_utf8(line).map_err(std::io::Error::other)?.trim().to_string()),
                 // (What was read so far is in `line`.)
@@ -1286,7 +1292,7 @@ impl SqlConn {
             let was = std::mem::replace(&mut self.spoilt, true);
             let answer = send(self);
             if let Ok(r) = &answer {
-                self.spoilt = was || field(r, "error") == Some("timeout");
+                self.spoilt = was || field(r, "error") == Some("timeout") || r == stream::TAG;
             }
             let lost = answer.as_ref().map_or(true, |r| field(r, "error") == Some("not_leader"));
             if self.pinned && lost {

@@ -1503,7 +1503,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         let cat = moved.catalog(cat);
                         let then = TxReader { base: &vr, batch: &moved.entries, reserved: &none, log: None };
                         let rd = TxReader { base: if moved.entries.is_empty() { &vr } else { &then }, batch: &tb, reserved: &none, log: (logged && !matches!(stmt, Stmt::Show(_))).then_some(&log) };
-                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at));
+                        let mut out = stream.map(|c| crate::stream::Output::new(reply.clone(), c, at, &moved.loose));
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &stmt {
                             Stmt::Select(sel) if out.is_some() => nadb_sql::query::stream::select_to(sel, &cat, &rd, &mut ctx, &session, out.as_mut().unwrap()),
                             Stmt::Select(sel) => nadb_sql::query::select_limited(sel, &cat, &rd, &mut ctx, &session),
@@ -2249,11 +2249,7 @@ pub fn serve(opts: ServeOpts) -> ! {
             last_tx_sweep = Instant::now();
             // A transaction idle for 10 minutes is rolled back (its client is gone).
             if let Some((free, least, _)) = crate::room::here() {
-                if let Some(id) = crate::stream::relieve(free, least) {
-                    if txs.remove(&id).is_some() {
-                        tx_dropped.insert(id, format!(r#"{{"ok":false,"error":"transaction_lost","detail":"{} and the transaction was rolled back"}}"#, crate::stream::DISK));
-                    }
-                }
+                relieve_streams(free, least, &mut txs, &mut tx_dropped);
             }
             txs.retain(|id, t| t.used.elapsed() < Duration::from_secs(600) || crate::stream::active(*id));
             relook = true;
@@ -3646,7 +3642,7 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                     for (rx, wait, stop) in wrx {
                         let _settle = Owed(&owed);
                         let until = Instant::now() + wait;
-                        let resp = loop {
+                        let mut resp = loop {
                             match rx.recv_timeout(SIGN.min(until.saturating_duration_since(Instant::now()))) {
                                 Ok(a) => break a,
                                 // (A MySQL port hangs up on a node that says
@@ -3665,7 +3661,9 @@ fn client(mut stream: Stream, from: Option<NodeId>, home: Home) {
                         };
                         // A client that stopped reading (write timeout) or went
                         // away: close the connection, which also ends the reader.
-                        if writeln!(w, "{}", resp).is_err() || w.flush().is_err() {
+                        if writeln!(w, "{}", resp).is_err() || w.flush().is_err()
+                            || resp.stream.take().is_some_and(|input| crate::stream::wire::forward(w.get_mut(), input).is_err())
+                        {
                             let _ = w.get_ref().0.sock().shutdown(std::net::Shutdown::Both);
                             return;
                         }
@@ -5940,4 +5938,67 @@ mod count_tests {
         assert_eq!(o.waits_from(false), o.waits_since.unwrap());
         assert!(o.waits_from(true).1 && o.waits_from(true).0.elapsed() < Duration::from_secs(2));
     }
+}
+
+
+fn relieve_streams(free: u64, least: u64, txs: &mut HashMap<u64, Tx>, tx_dropped: &mut HashMap<u64, String>) {
+    if let Some(id) = crate::stream::relieve(free, least) {
+        // A READ COMMITTED read has a view of its own. Cancelling it
+        // releases its files without undoing unrelated earlier writes.
+        if txs.get(&id).and_then(|t| t.snap.as_ref()).is_some_and(|(v, _)| v.pins().retains()) {
+            txs.remove(&id);
+            if tx_dropped.len() > 10_000 { tx_dropped.clear(); }
+            tx_dropped.insert(id, format!(r#"{{"ok":false,"error":"transaction_lost","detail":"{} and the transaction was rolled back"}}"#, crate::stream::DISK));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn disk_relief_stops_only_affected_streams_in_order() {
+    use nadb_store::{Options, Store};
+    let dir = std::env::temp_dir().join(format!("nadb-pressure-{}-{}", std::process::id(), boot_us()));
+    let mut st = Store::open(&dir, Options { mem_limit: 1, history: 0, ..Default::default() }).unwrap();
+    let write = |st: &mut Store, v| {
+        st.write(b"k".to_vec(), v, Some(vec![v as u8; 512]));
+        st.set_applied(v);
+        st.run_jobs_now().unwrap();
+    };
+    write(&mut st, 1);
+    let view = st.view(1).unwrap();
+    let admit = |id, v: &nadb_store::View| crate::stream::Control::admit(Default::default(),
+        1, 10, Some(id), None, v.pins(), Default::default(), 8).unwrap();
+    let mut txs = HashMap::new();
+    let mut dropped = HashMap::new();
+    for id in 1..=3 {
+        let mut t = Tx::new(0, None, id, Isolation::RepeatableRead);
+        if id != 2 { t.snap = Some((view.clone(), Default::default())); }
+        txs.insert(id, t);
+    }
+    let a = admit(1, &view);
+    let b = admit(2, &view);
+    let c = admit(3, &view);
+    for v in 2..=18 { write(&mut st, v); }
+    drop(view);
+    assert!(st.retained().0 > 0);
+    relieve_streams(111, 100, &mut txs, &mut dropped);
+    assert!(a.check().is_ok());
+    relieve_streams(110, 100, &mut txs, &mut dropped);
+    assert_eq!(a.check(), Err(crate::stream::DISK));
+    assert!(b.check().is_ok() && c.check().is_ok());
+    assert!(!txs.contains_key(&1));
+    assert!(tx_lost(&mut dropped, 1).contains("rolled back"));
+    relieve_streams(109, 100, &mut txs, &mut dropped);
+    assert_eq!(b.check(), Err(crate::stream::DISK));
+    assert!(txs.contains_key(&2), "no transaction snapshot to roll back");
+    relieve_streams(108, 100, &mut txs, &mut dropped);
+    assert_eq!(c.check(), Err(crate::stream::DISK));
+    assert!(tx_lost(&mut dropped, 3).contains("rolled back"));
+    for _ in 0..100 {
+        if st.retained() == (0, 0) { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(st.retained(), (0, 0));
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
 }

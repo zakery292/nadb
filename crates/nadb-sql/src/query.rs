@@ -6622,10 +6622,15 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             .collect();
         if let Some(order) = order {
             let by_col = conditions(0, &filter, &sources, &vec![None], ctx);
-            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), plan_from(&src.def, &by_col).as_ref(), rd)
-                // A wider primary scan can stream even if a narrower plan
-                // plus a sort was cheaper. Keep every order check.
-                .or_else(|| sink.as_ref().and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
+            let usual = plan_from(&src.def, &by_col);
+            // A wider primary scan can replace a sort only if the plans
+            // differ in cost alone. A truncated text key can select a
+            // different set of matches under the column collation.
+            let prefix = usual.as_ref().and_then(|p| p.index)
+                .is_some_and(|i| src.def.indexes[i].parts.iter().any(|p| p.prefix.is_some()));
+            ordered = ordered_plan(&src.def, &by_col, &order, !filter.is_empty(), usual.as_ref(), rd)
+                .filter(|(p, _)| p.index.is_none_or(|i| sink.as_ref().is_none_or(|s| s.orders(src.def.id, src.def.indexes[i].id))))
+                .or_else(|| sink.as_ref().filter(|_| !prefix).and_then(|_| ordered_plan(&src.def, &by_col, &order, true, None, rd)))
                 .map(|(p, back)| (p, back, w));
         }
     }

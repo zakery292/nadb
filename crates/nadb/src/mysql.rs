@@ -3351,6 +3351,7 @@ impl Conn {
     }
 
     fn one_told(&mut self, sql: &str, binary: bool, more: bool) -> bool {
+        let began = Instant::now();
         let acct = crate::auth::parse(sql).or_else(|| crate::auth::parse_grant(sql));
         // Logged in while no account existed: always a fresh look before account and grant statements, and what
         // names the system database: a stale session could DELETE the first
@@ -3790,6 +3791,11 @@ impl Conn {
         // (Not one whose named locks were taken: it would take them again.)
         self.sql.typed_at = self.typed_at.take().filter(|_| !contains_ci(sql, "_LOCK"));
         self.sql.stream = self.assigns.is_none() && self.into.is_none() && matches!(&given, Some(Stmt::Select(_)));
+        if self.sql.stream {
+            if let Some(ms) = self.sql.due {
+                self.sql.due = Some(ms.saturating_sub(began.elapsed().as_millis() as u64));
+            }
+        }
         let ans = self.run_checked(&db, sql, given);
         self.sql.stream = false;
         self.sql.typed_at = None;
@@ -3817,9 +3823,11 @@ impl Conn {
         }
         // (The whole transaction may be gone, as after a MySQL deadlock.)
         self.lost_tx(&ans);
-        let done = match self.sql.here.as_mut().and_then(|d| d.stream.take()) {
-            Some(input) => self.deliver(input, binary, more),
-            None => self.answer(&ans, binary, more, delete),
+        let done = if ans == crate::stream::TAG {
+            let input = self.sql.here.as_mut().and_then(|d| d.stream.take());
+            self.deliver(input, binary, more)
+        } else {
+            self.answer(&ans, binary, more, delete)
         };
         if done && self.sql.tx.is_none() {
             (self.set.next, self.set.next_isolation) = (None, None); // it was a transaction of its own
