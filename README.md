@@ -21,8 +21,11 @@ reads everything, passwords for the console included (docs/06, part 6).
   directory was emptied starts as a new node. If the other data node is healthy and up to date, it
   brings them back. If the other data node was behind and both start together, the shortened data was
   served as if it were everything: seen in our tests with three data nodes **and with two and a
-  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Never
-  empty a node's directory while another node is down. Being fixed: such a node must refuse (R10).
+  witness**. If the files of all nodes are gone, they start an empty cluster and say nothing. Played with
+  three data nodes: one was stopped, 20 rows were confirmed by the other two, both were killed and one of them emptied;
+  all three started again answered "0 rows" in 3 of 3 runs, without an error, and the rows were cut from the last disk
+  that held them. **Never start a node with an emptied directory while another node is down, behind or just starting.**
+  With the fix the cluster waits instead, and the rows stay. Being fixed: such a node must refuse (R10).
 - **With two data nodes and a witness, a confirmed write can be on one data disk only.** The witness
   keeps no rows, only that a write happened. If the other data node is down or behind, the
   Peacekeeper's disk and the witness are enough to confirm, at `default` and at `instant`. If that
