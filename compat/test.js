@@ -308,6 +308,7 @@ function gate(t, fault, list = ['d + 1']) {
     "      if (fault === 'g') row.push('value'); table.push(row);",
     "    }",
     "    if (sql.startsWith('DELETE')) left = base.filter(([id]) => id !== (port === 24001 ? 1 : 2));",
+    "    if (sql.startsWith('DELETE') && fault === 'growingDelete') left = base.slice(port === 24002 ? 1 : port === 24000 ? 2 : 3);",
     "    if (sql === 'ROLLBACK') left = null;",
     "    return [sql.startsWith('SELECT * FROM t') ? table : left || base];",
     "  };",
@@ -323,7 +324,7 @@ function gate(t, fault, list = ['d + 1']) {
     "    return [[args]];",
     "  } };",
     "};",
-    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, ['g','k','c','d'].includes(fault) ? fault : 'p');",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, fault === 'growingDelete' ? 'd' : ['g','k','c','d'].includes(fault) ? fault : 'p');",
     "require('module').runMain();",
   ].join('\n');
   return require('child_process').spawnSync(process.execPath, ['-e', driver], {
@@ -437,6 +438,44 @@ test('generated writes compare every table even after a different reply', async 
       assert.ok(got.fresh.some(x => /SELECT \* FROM t/.test(x.sql)), verb + ' ' + error);
     }
   } finally { Object.assign(Server.prototype, save); }
+});
+
+test('the release check replays the changed statement and its table separately', async () => {
+  const { sample, regressions } = require('./oneof-check');
+  const part = {
+    async run({ tally, open }) {
+      const c = await open('nadb');
+      await tally.judge('DELETE', c.packet, { done: 'ok 1' }, '0.0');
+      await tally.judge('DELETE; SELECT *', c.answer, rows([[1]]), '0.1');
+      await tally.judge('SELECT 2', rows([[3]]), rows([[2]]), '1.0');
+    },
+  };
+  const run = (packet, answer) => sample(part, '1234', async () => ({ packet, answer, close() {} }));
+  const a = await run({ done: 'ok 1' }, rows([[1]]));
+  const b = await run({ done: 'ok 2' }, rows([[2]]));
+  const calls = [];
+  const wrong = await regressions(a, b, 2, async id => { calls.push(id); return a.get(id); });
+  assert.deepStrictEqual(calls, ['0.0', '0.1']);
+  assert.deepStrictEqual(wrong.map(x => x.where), calls);
+  assert.deepStrictEqual(await regressions(a, a, 2, () => assert.fail()), []);
+  await assert.rejects(regressions(a, b, 2, async () => undefined), /confirm/);
+  await assert.rejects(regressions(a, b, 2, async id => b.get(id)), /confirm/);
+  await assert.rejects(regressions(a, b, 2, async id => ({ ...a.get(id), mysql: { done: 'ok 3' } })), /confirm/);
+  await assert.rejects(regressions(a, b, 3), /missing round/);
+  await assert.rejects(run({ error: 'no answer' }, rows([[1]])), /interrupted/);
+  await assert.rejects(run({ error: 1205 }, rows([[1]])), /interrupted/);
+  await assert.rejects(run({ error: 1105, message: 'server busy' }, rows([[1]])), /interrupted/);
+  b.delete('0.1');
+  await assert.rejects(regressions(a, b, 2), /different numbers/);
+});
+
+test('the release check rejects duplicate IDs and statement drift', async () => {
+  const { sample, regressions } = require('./oneof-check');
+  const part = { async run({ tally }) {
+    for (let n = 0; n < 2; n++) await tally.judge('SELECT 1', rows([[1]]), rows([[1]]), '0.0');
+  } };
+  await assert.rejects(sample(part, '1234'), /duplicate/);
+  await assert.rejects(regressions(new Map([['0.0', { sql: 'a' }]]), new Map([['0.0', { sql: 'b' }]]), 1), /different statements/);
 });
 
 test('oneof checks unprojected columns after a write and before rollback', async () => {
@@ -648,4 +687,312 @@ test('the schema-wide check runs alone while other parts can overlap', async () 
   });
   assert.deepEqual(seen.sort(), names.sort());
   assert.equal(peak, 2);
+});
+
+test('release parameters preserve unsafe DECIMAL digits, including a trailing zero', () => {
+  const { parameters } = require('./not-worse');
+  const [sql, args] = parameters('i IN (9007199254740993.0, -9007199254740992.5, 1.0000000000000001, 9.50)');
+  assert.equal(sql, 'i IN (?, -?, ?, ?)');
+  assert.deepStrictEqual(args, ['9007199254740993.0', '9007199254740992.5', '1.0000000000000001', 9.5]);
+});
+
+test('matching prepared statement exhaustion is no answer', async () => {
+  const t = new Tally({ name: 'oneof' }, {});
+  const exhausted = { error: 1461 };
+  await assert.rejects(t.judge('SELECT ?', exhausted, exhausted, '1.0'), /1461/);
+  assert.equal(t.refusedByBoth, 0);
+  assert.throws(() => require('./absolute').same('E1461', 'E1461'), /1461/);
+});
+
+test('kept parameter batches keep equal SQL together below the server limit', () => {
+  const { groups, parameters } = require('./not-worse');
+  const a = Array.from({ length: 1701 }, (_, i) => 'x' + i + ' = 1');
+  const b = groups([...a, 'x0 = 2', 'x800 = 3']);
+  assert.deepStrictEqual(b.map(g => new Set(g.map(e => parameters(e)[0])).size), [800, 800, 101]);
+  assert.equal(b[0].at(-1), 'x0 = 2');
+  assert.equal(b[1].at(-1), 'x800 = 3');
+});
+
+test('a predicate pattern cannot excuse oneof row loss or a wrong DELETE count', async ctx => {
+  // Exercise the older conditional-expression rules even on a branch without them.
+  const original = known.length;
+  known.push({ id: 'oneof-date-list', part: 'oneof', open: true, kind: 'wrong', sql: / IN \(/ },
+    { id: 'oneof-date-comparison', part: 'oneof', open: true, kind: 'wrong', sql: / > / });
+  ctx.after(() => known.splice(original));
+  const t = new Tally({ name: 'oneof' }, { plant: true });
+  const r = { chance: () => true, one: f => f() };
+  const read = 'lax: SELECT id FROM oo WHERE IFNULL(oo.m, oo.n) > oo.t ORDER BY id';
+  const del = "lax: DELETE FROM oo WHERE COALESCE(oo.m, TIMESTAMP'2024-05-06 00:00:00', oo.m) NOT IN (oo.t, oo.t)";
+  const a = rows([[1], [2]]), b = { done: 'ok 1 changed 0 id 0' };
+  await t.judge(read, a, a, '0.0', r);
+  await t.judge(del, b, b, '1.0', r);
+  await t.judge(read, rows([[1]]), a, '0.0', r);
+  await t.judge(del, { done: 'ok 2 changed 0 id 0' }, b, '1.0', r);
+  assert.equal(t.planted, 2);
+  assert.deepStrictEqual(t.excused, []);
+  assert.equal(t.fresh.length, 2);
+  t.fresh.length = 0;
+  t.excused.push({ id: 'oneof-date-list', fault: true });
+  assert.equal(require('./compare').exitCode([t], true), 1);
+});
+
+test('only abandoned release schemas for this prefix may be dropped', async () => {
+  const { clean, schema } = require('./lib/gate-db');
+  const tag = 'test_', suffix = '_0011223344556677';
+  assert.match(schema('gate', tag), /^test_gate_\d+_[a-f0-9]{16}$/);
+  assert.throws(() => schema('gate', 'bad-name'));
+  const stale = 'test_gate_987654321' + suffix;
+  const names = [stale, 'other_gate_987654321' + suffix, 'test_ord_987654321_0' + suffix,
+    'test_gate_' + process.pid + suffix, 'test_oneof_987654321' + suffix,
+    stale + 'x', 'test_gate_0' + suffix, 'test_gate_999', stale + '\n', 'test_anything'];
+  const dropped = [];
+  await clean({ query: async (sql, args) => {
+    if (sql === 'SHOW DATABASES') return [names.map(x => [x])];
+    if (sql.includes('PROCESSLIST')) return [args[0].includes('oneof') ? [[1]] : []];
+    if (sql.startsWith('DROP DATABASE ')) dropped.push(sql);
+    else assert.fail(sql);
+  } }, tag);
+  assert.deepStrictEqual(dropped, ['DROP DATABASE ' + stale, 'DROP DATABASE ' + names[2]]);
+});
+
+test('a different changed count needs the two measured MySQL join orders', async () => {
+  const { joinOrders } = require('./parts/joinwrites');
+  const sql = 'UPDATE wa JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1';
+  const packet = n => ({ done: 'ok 16 changed ' + n + ' id 0' });
+  const queries = [];
+  const mysql = { ask: async q => {
+    queries.push(q);
+    return q.includes('STRAIGHT_JOIN') ? packet(q.startsWith('UPDATE wa') ? 15 : 14) : { done: 'ok' };
+  } };
+  const measured = await joinOrders(mysql, sql);
+  assert.deepStrictEqual(queries, ['BEGIN', sql.replace(' JOIN ', ' STRAIGHT_JOIN '), 'ROLLBACK',
+    'BEGIN', sql.replace('wa JOIN wb', 'wb STRAIGHT_JOIN wa'), 'ROLLBACK']);
+  for (const [n, m, answers, pass] of [
+    [15, 14, measured, true], [14, 15, measured, true], [13, 14, measured, false],
+    [15, 14, [], false], [15, 14, [packet(15)], false], [15, 14, [packet(15), packet(15)], false],
+    [15, 14, [packet(15), { error: 1105 }], false],
+  ]) {
+    const t = new Tally({ name: 'joinwrites' }, {});
+    await t.judge(sql, packet(n), packet(m), '204.1', null, undefined, undefined, answers);
+    assert.equal(t.known['joined-update-count']?.count || 0, +pass);
+    assert.equal(t.fresh.length, pass ? 0 : 1);
+  }
+  assert.deepEqual(await joinOrders(mysql, sql + ' WHERE wa.id=2'), []);
+  await assert.rejects(joinOrders({ ask: async q => q === 'ROLLBACK' ? { error: 1 } : packet(15) }, sql), /ROLLBACK/);
+});
+
+test('release comparison includes the mixed DATE and JSON writes around ALTER', async () => {
+  const { sample, fixed } = require('./oneof-check');
+  const sql = [];
+  const answers = await sample(fixed, 'mixed', async name => ({
+    ask: async (q, p) => {
+      if (name === 'mysql') sql.push([q, p]);
+      return q.startsWith('SELECT') ? rows([[3]]) : { done: 'ok 0 changed 0 id 0' };
+    },
+    close() {},
+  }));
+  assert.ok(answers.get('0.0').sql.includes('GREATEST(d,j) BETWEEN n AND e'));
+  for (const n of [1, 2, 3, 4]) assert.match(answers.get(n + '.1').sql, /SELECT \* FROM/);
+  const kept = sql.filter(([q]) => q.includes('BETWEEN ? AND ?'));
+  assert.deepStrictEqual(kept.map(x => x[1]), [[9.5, 'abc'], [9.5, 'abc']]);
+  const alter = sql.findIndex(([q]) => q.startsWith('ALTER'));
+  assert.ok(sql.indexOf(kept[0]) < alter && alter < sql.indexOf(kept[1]));
+});
+
+test('a release replay cannot pass a missing table read or a changing reference', async () => {
+  const { regressions } = require('./oneof-check');
+  const change = { sql: 'lax: DELETE FROM t WHERE x', mysql: { done: 'ok 1' } };
+  const a = new Map([['0.0', change]]);
+  await assert.rejects(regressions(a, a, 1), /missing read/);
+  a.set('0.1', { sql: change.sql + '; SELECT * FROM t', mysql: rows([[1]]) });
+  const b = new Map(a);
+  b.set('0.0', { ...change, mysql: { done: 'ok 2' } });
+  await assert.rejects(regressions(a, b, 1), /different MySQL answers/);
+});
+
+test('all three release stages reject statement exhaustion', async () => {
+  const { sample } = require('./oneof-check');
+  const error = { error: 1461 };
+  const part = { run: async ({ tally }) => tally.judge('SELECT ?', error, error, '0.0') };
+  await assert.rejects(sample(part, '1234'), /1461/);
+  const { verdict } = require('./value-order');
+  assert.throws(() => verdict([{ q: 'E1461' }, { q: 'E1461' }, { q: 'E1461' }], null, () => {}), /1461/);
+});
+
+async function ranked(old, candidate, mysql, sql = 'SELECT v FROM t', repeat = old) {
+  const { regressions } = require('./oneof-check');
+  const item = answer => ({ sql, answer, mysql, difference: compare(answer, mysql) });
+  const map = answer => {
+    if (!sql.includes('; SELECT *')) return new Map([['0.0', item(answer)]]);
+    const packet = { done: 'ok 1 changed 1 id 0' };
+    return new Map([['0.0', { sql: sql.split(';')[0], answer: packet, mysql: packet }],
+      ['0.1', item(answer)]]);
+  };
+  return regressions(map(old), map(candidate), 1, async () => item(repeat));
+}
+
+test('a type mismatch on OLD must not hide a wrong value on NEW', async () => {
+  const [failure] = await ranked(rows([[1]], ['text']), rows([[2]]), rows([[1]]));
+  assert.ok(failure);
+  assert.equal(failure.before.level, 1);
+  assert.equal(failure.after.wrong, 1);
+});
+
+test('missing two of two rows is worse than missing one', async () => {
+  const [failure] = await ranked(rows([[2]]), rows([]), rows([[1], [2]]));
+  assert.ok(failure);
+  assert.equal(failure.before.missing, 1);
+  assert.equal(failure.before.wrong, 0);
+  assert.equal(failure.after.missing, 2);
+  assert.deepEqual(await ranked(rows([]), rows([[2]]), rows([[1], [2]])), []);
+});
+
+test('writes cannot trade damage to one row or column for another', async () => {
+  const sql = 'lax: UPDATE oo SET o=o+1; SELECT * FROM oo ORDER BY id';
+  const table = a => ({ ...rows(a), names: ['id', 'o', 'v'], types: ['int', 'int', 'int'] });
+  const wanted = table([[1,1,0],[2,1,0]]), old = table([[1,0,0],[2,1,0]]);
+  for (const next of [[[1,1,0],[2,0,0]], [[1,1,1],[2,1,0]], [[1,1,0]], [[1,0,0],[2,1,0],[3,0,0]]]) {
+    assert.equal((await ranked(old, table(next), wanted, sql)).length, 1);
+  }
+  assert.deepEqual(await ranked(old, old, wanted, sql), []);
+  const removed = table([[2,1,0]]);
+  assert.equal((await ranked(removed, table([[1,1,0]]), wanted, sql)).length, 1);
+});
+
+test('a regression requires the same old answer on replay, including a previously wrong answer', async () => {
+  await assert.rejects(ranked(rows([[1]]), rows([]), rows([[1],[2]]), 'SELECT v FROM t', rows([[2]])), /confirm/);
+});
+
+test('a refusal ranks above only digits and below a wrong result', async () => {
+  const decimal = v => rows([[v]], ['decimal(2)']);
+  const refusal = { error: 1292 }, mysql = decimal('1.00');
+  assert.equal((await ranked(decimal('1.0'), refusal, mysql)).length, 1);
+  assert.equal((await ranked(refusal, decimal('2.00'), mysql)).length, 1);
+  assert.deepEqual(await ranked(decimal('2.00'), refusal, mysql), []);
+  assert.deepEqual(await ranked(refusal, decimal('1.0'), mysql), []);
+});
+
+test('a growing write count error and a growing extra row count are worse', async () => {
+  const packet = n => ({ done: 'ok ' + n + ' changed 0 id 0' });
+  assert.equal((await ranked(packet(2), packet(3), packet(1), 'DELETE FROM t')).length, 1);
+  assert.equal((await ranked(rows([[1],[1]]), rows([[1],[1],[1]]), rows([[1]]))).length, 1);
+});
+
+test('keyed comparisons count order separately from missing IDs', async () => {
+  const ids = list => ({ ...rows(list.map(x => [x])), names: ['id'] });
+  const mysql = ids([1,2,3,4]);
+  const [r] = await ranked(ids([2,3,4]), ids([3,2,4]), mysql);
+  assert.equal(r.before.missing, 1);
+  assert.equal(r.before.outOfOrder, 0);
+  assert.equal(r.after.missing, 1);
+  assert.equal(r.after.outOfOrder, 2);
+  const pair = list => ({ ...rows(list), names: ['id', 'id'] });
+  const joined = pair([[1,1],[1,2],[2,1]]);
+  const [j] = await ranked(pair([[1,1],[2,1]]), pair([[1,1]]), joined);
+  assert.equal(j.before.missing, 1);
+  assert.equal(j.after.missing, 2);
+});
+
+test('a write count cannot hide a growing error in the other count', async () => {
+  const packet = (n, k) => ({ done: 'ok ' + n + ' changed ' + k + ' id 0' });
+  assert.equal((await ranked(packet(5, 2), packet(5, 3), packet(3, 2), 'UPDATE t SET o=1')).length, 1);
+  assert.deepEqual(await ranked(packet(5, 3), packet(5, 2), packet(3, 2), 'UPDATE t SET o=1'), []);
+});
+
+test('the four-part DELETE gate fails a second lost row when both programs are wrong', t => {
+  const r = gate(t, 'growingDelete');
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout, /2 both wrong, but worse/);
+});
+
+test('a second missed deletion is worse and swapping missed IDs is also worse', () => {
+  const { verdict } = require('./value-order');
+  for (const newer of ['123', '13']) {
+    const log = [];
+    assert.equal(verdict([{q:'23'}, {q:newer}, {q:'3'}], null, x => log.push(x)), 1);
+    assert.equal(JSON.parse(log[0]).bothWrongWorse, 1);
+  }
+  assert.equal(verdict([{q:'123'}, {q:'23'}, {q:'3'}], null, () => {}), 0);
+});
+
+test('compact answers retain refusal severity, row keys and damaged cells', () => {
+  const { compact } = require('./lib/severity');
+  const base = [[1, 0], [2, 0], [3, 0]];
+  const check = (a,b,m,kind) => compact(a,b,m,kind,base).worse;
+  assert.ok(check('E1292', '0', '1', 's'));
+  assert.ok(check('1.0', '2.0', '1.00', 'g'));
+  assert.ok(check('left 2,3', 'left 3', 'left 1,2,3', 'd'));
+  assert.ok(check('left 2,3', 'left 1,3', 'left 1,2,3', 'd'));
+  assert.ok(check('23', '13', '3', 'd'));
+  assert.ok(check('23|[null,[[2,8],[3,0]]]', '23|[null,[[2,0],[3,9]]]', '23', 'd'));
+  assert.ok(check('rows 2,3', 'rows 3', 'rows 1,2,3', 'k'));
+  assert.ok(check('rows [[1,0],[2,1],[3,0]]', 'rows [[1,0],[2,0],[3,1]]', 'ok', 'c'));
+  assert.ok(!check('E1292', '1.00', '1.0', 's'));
+  assert.ok(!check('23', '123', '123', 'd'));
+});
+
+test('a SELECT cannot trade a correct ID, a join pair or a cell for a repair', async () => {
+  const table = (r,names) => ({ ...rows(r), names });
+  const run = async (a,b,m,names = ['id','v']) => {
+    const [r] = await ranked(table(a,names), table(b,names), table(m,names), 'SELECT id,v FROM t ORDER BY id');
+    assert.ok(r);
+  };
+  const m = [[1,0],[2,0]];
+  await run([[1,1],[2,0]], [[1,0],[2,1]], m);
+  await run([[1,0]], [[2,0]], m);
+  await run([...m,[3,0]], [...m,[4,0]], m);
+  await run([[1,1]], [[1,2]], [[1,1],[1,2]], ['id','id']);
+  await run([[1,1,0]], [[1,0,1]], [[1,0,0]], ['id','v','v']);
+});
+
+test('an anonymous SELECT protects individual rows and duplicate multiplicity', async () => {
+  const m = rows([[1],[1],[2]]);
+  assert.equal((await ranked(rows([[1],[2]]), rows([[1],[1]]), m)).length,1);
+  assert.equal((await ranked(rows([[1],[1],[2],[1]]), rows([[1],[1],[2],[2]]), m)).length,1);
+  assert.deepEqual(await ranked(m, rows([[2],[1],[1]]), m), []);
+  assert.deepEqual(await ranked(rows([[1],[2]]), rows([[2],[1],[1]]), m), []);
+  assert.equal((await ranked(rows([[1,2]]), rows([[0,3]]), rows([[0,2]]))).length,1);
+});
+
+test('ordered SELECT keeps each correct position as well as each correct value', async () => {
+  for (const keyed of [false,true]) {
+    const data = a => ({ ...rows(a.map(x => [x])), names: [keyed ? 'id' : 'v'] });
+    const m = data([1,2,3,4]);
+    const q = 'SELECT v FROM t ORDER BY v';
+    assert.equal((await ranked(data([2,1,3,4]), data([1,2,4,3]), m, q)).length,1);
+    assert.equal((await ranked(data([2,1,3,4]), data([1,2,3,4]), m, q)).length,0);
+  }
+});
+
+test('a lower overall severity cannot conceal newly wrong digits or column types', async () => {
+  const data = (a,types) => ({ ...rows([a], types), names:['id','a','b'] });
+  const m = data([1,'1.00','2.00']);
+  assert.equal((await ranked(data([1,'3.00','2.00']), data([1,'1.00','2.0']), m)).length,1);
+  assert.equal((await ranked(data([1,'1.00','2.00'], ['int','text','int']),
+    data([1,'1.00','2.00'], ['int','int','text']), m)).length,1);
+  assert.deepEqual(await ranked(data([1,'3.00','2.00']), data([1,'1.0','2.00']), m), []);
+});
+
+test('indexed expression reads protect IDs even when counts stay the same', () => {
+  const { compact } = require('./lib/severity');
+  assert.equal(compact('rows 1','rows 2','rows 1,2','k',[]).worse,true);
+});
+
+test('all ordered subsets preserve every recovered row without charging a missing position twice', () => {
+  for (const name of ['id','v']) {
+    const answer = mask => ({ ...rows([1,2,3,4].filter(v => mask & (1 << (v-1))).map(v => [v])), names:[name] });
+    for (let a = 0; a < 16; a++) for (let b = 0; b < 16; b++) {
+      const r = require('./lib/severity').assess(answer(a), answer(b), answer(15), 'SELECT v FROM t ORDER BY v');
+      assert.equal(r.worse, (a & b) !== a, name + ' ' + a + ' -> ' + b);
+    }
+  }
+});
+
+test('a second newly wrong cell in the same SELECT row fails replay', async () => {
+  const packet = values => ({ ...rows([values]), names: ['id','v','w'] });
+  const old = packet([1,1,0]), next = packet([1,1,1]), mysql = packet([1,0,0]);
+  const sql = 'SELECT id,v,w FROM t ORDER BY id';
+  assert.equal(require('./lib/severity').assess(old, next, mysql, sql).worse, true);
+  assert.equal((await ranked(old, next, mysql, sql)).length, 1);
+  assert.deepStrictEqual(await ranked(next, old, mysql, sql), []);
 });

@@ -1,7 +1,7 @@
 // node scripts/stream-test.js SERVER LOOPBACK FIRST_PORT [SECOND_SERVER [--mixed]]
 // --tls exercises timed writes to encrypted client links. --timers runs
-// the 60- and 120-second wall clock tests. --mixed expects a buffered
-// answer when only one server supports streams.
+// stalled clients and long computations. See long-read-test.py for slow delivery.
+// --mixed expects a buffered answer when only one server supports streams.
 // Requires the same mysql2 installation as who-served-test.js. Starts
 // disposable data nodes and a witness if SECOND_SERVER is supplied.
 const assert = require('node:assert/strict');
@@ -138,8 +138,7 @@ async function timers(via) {
   const elapsed=()=>Math.round((Date.now()-start)/1000);
   const active=async()=> (await status(via)).answer_bytes;
   await until(async()=>await active()>0);
-  // A small result well below the sustained rate, with work left at
-  // 120 seconds. The second sends a megabyte every four seconds.
+  // Both compute for four seconds per row. Neither client is slow.
   async function pace(large) {
     const c=await open(via);
     const q=c.connection.query('SELECT id'+(large?',pad':'')+' FROM s.t WHERE id=1 OR SLEEP(4)=0 ORDER BY id');
@@ -152,13 +151,8 @@ async function timers(via) {
     });
     console.log('paced',large,count,end,elapsed());
     assert(elapsed()>=119 && elapsed()<150);
-    if(large) {
-      assert.equal(end,'EOF');
-      assert.equal(count,32);
-    } else {
-      assert.notEqual(end,'EOF');
-      assert(count>0 && count<32);
-    }
+    assert.equal(end,'EOF');
+    assert.equal(count,32);
   }
   const stalled=async()=>{
     await wait(55000);

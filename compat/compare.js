@@ -28,9 +28,10 @@ MYSQL_USER, MYSQL_PWD (user root without them). Passwords only that way.
                   print everything as SQL (a difference prints this line)
   --other H:P     another node of the same nadb: the part kept changes its
                   tables through that one
-  --plant         spoil about every tenth right answer of nadb and see that
+  --plant         spoil about every tenth right answer of nadb and see
                   whether the comparison notices. An excused change to a
-                  table read after a write also fails, even with --allow-open
+                  table read after a write or any oneof answer also fails,
+                  even with --allow-open
   --allow-open    end with 0 when nothing but known faults is left: a gate for
                   what is new
   --json FILE     write what was found
@@ -120,7 +121,7 @@ async function main() {
 }
 
 function exitCode(tallies, allowOpen) {
-  if (tallies.some(t => t.fresh.length || t.missed.length || t.excused.some(x => x.read))) return 1;
+  if (tallies.some(t => t.fresh.length || t.missed.length || t.excused.some(x => x.read || t.part.name === 'oneof'))) return 1;
   return !allowOpen && tallies.some(t => Object.keys(t.open).length) ? 3 : 0;
 }
 

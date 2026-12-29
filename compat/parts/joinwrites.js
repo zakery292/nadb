@@ -1,6 +1,26 @@
 // UPDATE and DELETE over joins; the tables are read back after each.
 const look = ['SELECT * FROM wa ORDER BY id', 'SELECT * FROM wb ORDER BY id', 'SELECT * FROM wc ORDER BY k1, k2'];
+// Each order runs on the unmodified rows. Neither may leak into the
+// actual comparison or the next generated statement.
+const counted = 'UPDATE wa JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1';
+async function joinOrders(mysql, sql) {
+  if (sql !== counted) return [];
+  const answers = [];
+  for (const order of ['wa STRAIGHT_JOIN wb', 'wb STRAIGHT_JOIN wa']) {
+    if (!(await mysql.ask('BEGIN')).done) throw Error('cannot BEGIN joined update probe');
+    try {
+      const answer = await mysql.ask(sql.replace('wa JOIN wb', order));
+      if (!answer.done) throw Error('cannot measure ' + order + ': ' + answer.error);
+      answers.push(answer);
+    } finally {
+      if (!(await mysql.ask('ROLLBACK')).done) throw Error('cannot ROLLBACK joined update probe');
+    }
+  }
+  return answers;
+}
+
 module.exports = {
+  counted, joinOrders,
   name: 'joinwrites', about: 'UPDATE and DELETE of joined tables, and the tables after it', perRound: 6,
   tables: ['wa', 'wb', 'wc'],
   setup(r) {

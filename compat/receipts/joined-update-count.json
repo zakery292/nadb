@@ -2,7 +2,7 @@
  "claim": "same",
  "nadb_built_from": "commit 5c17d61",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T23:07Z",
+ "made": "2026-12-29T23:29Z",
  "steps": [
   [
    "A",
@@ -69,12 +69,12 @@
   "ok, 3 row(s)",
   "ok, 1 row(s)",
   "ok",
-  "4 matched, 4 changed",
+  "matched 4, changed 4",
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "1, 13",
   "ok",
   "ok",
-  "4 matched, 3 changed",
+  "matched 4, changed 3",
   "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
   "1, 13",
   "ok"
@@ -85,12 +85,12 @@
   "ok, 3 row(s)",
   "ok, 1 row(s)",
   "ok",
-  "4 matched, 4 changed",
+  "matched 4, changed 4",
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "1, 13",
   "ok",
   "ok",
-  "4 matched, 3 changed",
+  "matched 4, changed 3",
   "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
   "1, 13",
   "ok"

@@ -51,14 +51,14 @@ fn pump(w: &mut crate::sysinfo::Routed<crate::tls::Stream>, input: &Input) -> io
     loop {
         let f = match input.rx.recv_timeout(POLL) {
             Ok(f) => f,
-            Err(RecvTimeoutError::Timeout) if input.control.check().is_ok() => {
+            Err(RecvTimeoutError::Timeout) if input.control.waiting().is_ok() => {
                 if beat.elapsed() >= Duration::from_secs(1) {
                     w.write_all(&header(b'H', 0))?;
                     beat = Instant::now();
                 }
                 continue;
             }
-            Err(_) if input.control.check().is_err() => Frame::text(b'X', failure(&input.control)).map_err(io::Error::other)?,
+            Err(_) if input.control.waiting().is_err() => Frame::text(b'X', failure(&input.control)).map_err(io::Error::other)?,
             Err(_) => return Err(io::Error::other(BROKEN)),
         };
         let ready = boot_us();
@@ -117,11 +117,10 @@ fn failure(control: &Control) -> String {
 }
 
 impl crate::SqlConn {
-    pub fn receive_frame(&mut self, mut check: impl FnMut() -> Result<(), &'static str>) -> Result<Frame, &'static str> {
+    pub fn receive_frame(&mut self) -> Result<Frame, &'static str> {
         loop {
             let f = decode(|mut dest| {
                 while !dest.is_empty() {
-                    check()?;
                     if self.moved() || crate::mysql::LED.quiet() >= self.quiet_limit { return Err(LOST); }
                     let (_, r) = self.conn.as_mut().ok_or(BROKEN)?;
                     match r.read(dest) {

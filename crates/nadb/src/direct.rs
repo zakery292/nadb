@@ -5,10 +5,8 @@
 
 use crate::server::{Asked, Asker, Home, NOT_LEADER};
 use crate::tls::Stream;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// This node: its client address, as the others know it.
 pub static HOME: OnceLock<(String, Home)> = OnceLock::new();
@@ -55,25 +53,14 @@ impl Direct {
         if ev.is_some_and(|ev| !self.asker.give(ev)) {
             return Err(std::io::Error::other("the node is closing"));
         }
-        let until = Instant::now() + wait;
-        loop {
-            match answer.recv_timeout(LOOK.min(until.saturating_duration_since(Instant::now()))) {
-                Ok(mut a) => {
-                    self.stream = a.stream.take();
-                    return Ok(a.into_string());
-                }
-                Err(RecvTimeoutError::Timeout) if Instant::now() < until => {
-                    if client.is_some_and(|c| c.gone()) {
-                        self.left = true;
-                        return Err(std::io::Error::other("the client is gone"));
-                    }
-                }
-                Err(_) => {
-                    stop.store(true, Ordering::Relaxed);
-                    return Ok(crate::server::NO_ANSWER.into());
-                }
-            }
-        }
+        let Some(mut a) = wait.receive(&answer, &stop, LOOK, || {
+            (!client.is_some_and(|c| c.gone())).then(|| self.asker.term())
+        }) else {
+            self.left = true;
+            return Err(std::io::Error::other("the client is gone"));
+        };
+        self.stream = a.stream.take();
+        Ok(a.into_string())
     }
 }
 

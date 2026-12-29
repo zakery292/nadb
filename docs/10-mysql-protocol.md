@@ -257,7 +257,7 @@ a login is for, and when a connection ends with it: docs/06, 2.1.
 | Prepared statement text per connection | 64 MiB | 1153 |
 | Long data per connection | 64 MiB (max_allowed_packet) | 1153 at the next execute |
 | Writing an answer to a client | 60 s per write (net_write_timeout); a partial write restarts it | connection closed |
-| Rows of SELECT results being built or held, all queries together | the same budget as large answers | 1105 "the result is too large for this node's memory" |
+| Buffered SELECT results being built or held, all queries together | Same size as the large-answer budget. Within it, 1/32 (up to 4 MiB) is reserved for allocations that total at most 16 KiB per result charge | 1105 before any buffered row, with the wait in milliseconds (currently zero) |
 | Large answers (64 KB or more), from built until written to the client | 256 MiB per node, or one eighth of the memory limit (cgroup or physical) if less; one answer at a time always passes | `busy` (retryable) |
 
 ## Grants

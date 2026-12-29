@@ -93,6 +93,7 @@ mod warnings;
 #[cfg(test)]
 mod power_tests;
 mod limits;
+mod memory;
 mod locks;
 mod order;
 mod parts;
@@ -482,8 +483,8 @@ fn min_free(given: Option<String>) -> Result<Option<u64>, String> {
 }
 
 /// The size of the block cache (`--cache-mb`), in bytes: at most three
-/// quarters of what this process may use, as the rest of the node needs
-/// memory too.
+/// quarters of what this process may use. The server lowers that further
+/// when needed to leave room for its other allocations (memory.rs).
 fn cache_bytes(given: &str, memory: Option<usize>) -> Result<u64, String> {
     let most = memory.map_or(1 << 24, |m| (m as u64 >> 20) / 4 * 3);
     match given.parse::<u64>() {

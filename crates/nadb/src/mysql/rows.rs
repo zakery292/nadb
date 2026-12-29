@@ -9,7 +9,8 @@ use crate::stream::wire::BROKEN as BAD;
 const STALL: &str = "The client stopped reading the result";
 
 struct Delivery {
-    start: Instant,
+    /// Time spent delivering packets, excluding waits for the next row.
+    delivery: Duration,
     progress: Progress,
     rows: u64,
     types: Vec<ColType>,
@@ -19,7 +20,7 @@ struct Delivery {
 
 impl Delivery {
     fn new(binary: bool, more: bool) -> Self {
-        Self { start: Instant::now(), progress: Progress::default(), rows: 0, types: Vec::new(), binary, more }
+        Self { delivery: Duration::ZERO, progress: Progress::default(), rows: 0, types: Vec::new(), binary, more }
     }
 
     fn fields(&mut self, c: &mut Conn, bytes: &[u8]) -> Result<(), &'static str> {
@@ -101,17 +102,18 @@ impl Delivery {
     fn send(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<(), &'static str> {
         let mut sent = 0;
         let ready = crate::server::boot_us();
-        self.progress.pending(self.start.elapsed());
+        let start = Instant::now();
+        self.progress.pending(self.delivery);
         let result = (|| {
             while sent < c.io.out.len() {
-                if !self.progress.allowed(self.start.elapsed(), true) { return Err(STALL); }
+                if !self.progress.allowed(self.delivery + start.elapsed(), true) { return Err(STALL); }
                 if let Some(input) = input {
                     input.control.release(ready)?;
                 } else if c.sql.moved() {
                     return Err(crate::stream::LOST);
                 }
                 let write = c.io.w.write_checked(&c.io.out[sent..], || {
-                    if !self.progress.allowed(self.start.elapsed(), true) { return Err(std::io::Error::other(STALL)); }
+                    if !self.progress.allowed(self.delivery + start.elapsed(), true) { return Err(std::io::Error::other(STALL)); }
                     if let Some(input) = input {
                         input.control.release(ready).map_err(std::io::Error::other)?;
                     } else if c.sql.moved() {
@@ -123,7 +125,7 @@ impl Delivery {
                     Ok(0) => return Err(STALL),
                     Ok(n) => {
                         sent += n;
-                        self.progress.wrote(self.start.elapsed(), n);
+                        self.progress.wrote(self.delivery + start.elapsed(), n);
                         crate::sysinfo::SENT_CLIENTS.fetch_add(n as u64, Ordering::Relaxed);
                     }
                     Err(e) if matches!(c.io.w, Stream::Plain(_)) && matches!(e.kind(),
@@ -133,30 +135,31 @@ impl Delivery {
             }
             c.io.w.flush().map_err(|_| STALL)
         })();
+        self.delivery += start.elapsed();
         if sent > 0 && result.is_err() { c.closing = true; }
         result
     }
 
     fn run(&mut self, c: &mut Conn, input: Option<&Input>) -> Result<bool, &'static str> {
         loop {
-            if !self.progress.allowed(self.start.elapsed(), false) { return Err(STALL); }
+            if !self.progress.allowed(self.delivery, false) { return Err(STALL); }
             let f = if let Some(input) = input {
                 input.control.check()?;
                 match input.rx.recv_timeout(POLL) {
                     Ok(f) => f,
-                    Err(RecvTimeoutError::Timeout) if !c.io.w.gone() => continue,
+                    Err(RecvTimeoutError::Timeout) if !c.io.w.gone() => {
+                        input.control.waiting()?;
+                        continue;
+                    }
                     Err(RecvTimeoutError::Timeout) => return Err(STALL),
                     Err(_) => return Err(input.control.check().err().unwrap_or(BAD)),
                 }
             } else {
-                c.sql.receive_frame(|| {
-                    if self.progress.allowed(self.start.elapsed(), false) { Ok(()) } else { Err(STALL) }
-                })?
+                c.sql.receive_frame()?
             };
             // Payload, packet, temporary converted value, and the socket
             // buffer can overlap. Release the scratch after each flush.
             let _memory = Reservation::take(f.bytes.len().saturating_mul(5) + (64 << 10)).map_err(|_| crate::stream::LARGE)?;
-            if f.kind == b'F' { self.start = Instant::now(); }
             let seq = c.io.seq;
             let answer = self.packet(c, &f).and_then(|end| self.send(c, input).map(|_| end));
             c.io.out = Vec::new();

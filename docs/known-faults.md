@@ -12,14 +12,20 @@ Each repair has a test. The differences from MySQL with their proof are in [`rec
 
 ## Open: the cluster
 
-- **A data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is full and
-  old blocks make way for new ones, nadb takes about 1.6 times what it counts for the cache. Seen in 0.1.0 in a test with a real application:
-  4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed three times in
-  25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an error; every row
-  we could check that had been confirmed was still there. **Until it is repaired leave `--cache-mb` at its default (a quarter of the
-  memory)**: with 1024 of 4096 the same kind of load made with our own rows stayed at 1.98 GB. `nadb_resident_bytes` in `/metrics` shows it.
-- **A long question ends with error 1053, "no answer in time (no majority reachable?)", after about 100 seconds**, although every node
-  is well. MySQL goes on until it has the answer. Ask in smaller parts, along the primary key.
+- **In 0.1.0 a data node needs much more memory than its cache, and the system can kill it at its limit.** Once the block cache is
+  full and old blocks make way for new ones, 0.1.0 takes about 1.6 times what it counts for the cache. Seen in a test with a real
+  application: 4 GB of memory, `--cache-mb 2048` (nadb allows up to three quarters without a word), and the leading node was killed
+  three times in 25 minutes; MySQL did the same work in 2.3 GB. The other node took over each time, statements on their way got an
+  error; every row we could check that had been confirmed was still there. **With 0.1.0 leave `--cache-mb` at its default (a quarter
+  of the memory).** In development the buffers are used again and the cache shrinks before the limit: with 768 MiB, where 0.1.0
+  was killed, it ran 15 minutes and 11 million replaced blocks. After such a moment the cache stays small until the restart. A jump
+  in memory faster than the check (four times a second) can still reach the limit. `nadb_resident_bytes` in `/metrics` shows the use.
+  Reproduce on a disposable node with `scripts/cache-memory-test.js`.
+- **In 0.1.0 a long SELECT can end with error 1053 after 120 seconds** even with every node healthy. The server stops
+  waiting for the first answer on either data node's port. Its message about a possible lack of a majority is misleading.
+  Ask in smaller parts along the primary key. In development the wait no longer limits a read. Time spent computing
+  rows also does not count against a client's delivery rate. KILL, `max_execution_time` and loss of leadership still
+  interrupt reads. The regression test is [long-read-test.py](../scripts/long-read-test.py).
 - **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
   than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
   wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
@@ -319,9 +325,13 @@ What the tools compared before adding whole-table reads
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **A `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the memory limit
-  if that is less). It counts for all running queries together: nadb builds an answer before it sends it, MySQL sends it row by row.
-  **So `mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has no such limit.
+- **In 0.1.0 a `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the
+  memory limit if that is less). It counts for all running queries together, so small queries can be refused beside large ones.
+  **`mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has
+  no such limit. In development a plain read of one table is sent row by row and has no such limit, `mysqldump --quick` included.
+  Answers that must be built first (sorting without an index, `GROUP BY`, `DISTINCT`, aggregates, window functions) still have it.
+  A part of the memory, 1/32 and at most 4 MiB, is then kept for answers up to 16 KiB, so short queries go on beside large ones; the
+  large ones are refused a little earlier for it, before their first row and without waiting for room.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 

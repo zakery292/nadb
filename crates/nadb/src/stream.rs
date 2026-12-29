@@ -117,6 +117,15 @@ impl Control {
         Ok(())
     }
 
+    /// A long gap between rows must still notice a change of leadership.
+    /// Lease renewal and majority rounds are checked at release as usual.
+    pub fn waiting(&self) -> Result<(), &'static str> {
+        self.check()?;
+        if self.gate.proof.lock().unwrap().term != self.term || self.gate.heard.load(Ordering::Acquire) > self.term {
+            return Err(LOST);
+        }
+        Ok(())
+    }
     /// Called by the consumer after it dequeues a batch. An expired lease
     /// never authorises an old batch merely because it was once queued.
     pub fn release(&self, ready: u64) -> Result<(), &'static str> {

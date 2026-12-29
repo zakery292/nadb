@@ -103,8 +103,22 @@ healthy `prefer`/`normal` node exists; it is never a reason to be unavailable.
   once a tenth more, at most 128 MiB, is free. The error and the console name the node. To
   go on without it, stop that node: what is down does not count (after 10 s).
 - `--cache-mb` sets how much memory a data node keeps table blocks in
-  (InnoDB's buffer pool). Without it: a quarter of the machine's or the
-  container's memory, at most 4096. It is no limit for the whole process.
+  (InnoDB's buffer pool). Without it the node asks for a quarter of the
+  machine's or container's memory, at most 4096 MiB. The node can lower
+  either setting at startup. It leaves 256 MiB for other work, room for
+  both results under construction and replies awaiting clients (each an
+  eighth of memory, at least 16 and at most 256 MiB), and an extra eighth
+  of the cache for overhead. With no room left, the cache is off.
+  On Linux, when resident memory exceeds seven eighths of the limit, the
+  node reduces the cache again to aim for three quarters. Reductions last
+  until restart. The check runs every quarter second. A burst between
+  checks or a workload larger than the limit with the cache off can still
+  exhaust memory.
+  See `nadb_cache_capacity_bytes` for the current limit and `nadb_cache_bytes`
+  for space charged. The gauges for statements, answers, transactions and
+  pending log payloads describe parts of the process. Do not add them to
+  the allocator totals. On systems with mallinfo2, `nadb_allocator_free_bytes`
+  includes free space in arenas even if some pages are no longer resident.
 - The others elect a new Peacekeeper after hearing nothing for
   `--election-ms` (default 300; the real wait is between one and two times
   that). Give every node the same value. Measured on one machine, killing the

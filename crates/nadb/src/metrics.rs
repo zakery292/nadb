@@ -86,6 +86,12 @@ pub fn page(status: &J, (open, busy): (usize, usize)) -> String {
         ("tables", "nadb_tables", "gauge", "Tables."),
         ("table_bytes", "nadb_table_bytes", "gauge", "Bytes of table files."),
         ("mem_bytes", "nadb_memtable_bytes", "gauge", "Bytes of rows not yet in a table file."),
+        ("memory.allocator_used", "nadb_allocator_used_bytes", "gauge", "Live allocations including mapped blocks, across all arenas."),
+        ("memory.allocator_free", "nadb_allocator_free_bytes", "gauge", "Free bytes held in allocator arenas, including any pages returned to the kernel."),
+        ("memory.statements", "nadb_statement_bytes", "gauge", "Bytes charged for results of open statements."),
+        ("memory.answers", "nadb_answer_bytes", "gauge", "Large replies and in-flight stream buffers held for clients."),
+        ("memory.transactions", "nadb_transaction_bytes", "gauge", "Bytes charged to open transactions."),
+        ("memory.log", "nadb_log_pending_bytes", "gauge", "Log payload bytes beyond the durable table checkpoint."),
         ("reads.gets", "nadb_store_gets_total", "counter", "Rows looked up by key."),
         ("reads.blocks_read", "nadb_store_blocks_read_total", "counter", "Blocks read from files."),
         ("reads.block_bytes_read", "nadb_store_block_bytes_read_total", "counter", "Bytes of blocks read from files."),
@@ -157,6 +163,16 @@ mod tests {
     fn kinds_by_the_first_word() {
         for (sql, k) in [("select 1", 0), (" /* a */ (SELECT 1)", 0), ("WITH q AS (SELECT 1) SELECT 1", 0), ("REPLACE INTO t VALUES (1)", 1), ("update t set a=1", 2), ("DELETE FROM t", 3), ("COMMIT", 4), ("", 4), ("/* never ends", 4), ("é", 4)] {
             assert_eq!(kind(sql), k, "{sql}");
+        }
+    }
+
+    #[test]
+    fn each_part_of_memory_has_its_own_gauge() {
+        let j = crate::mysql::parse_json(r#"{"memory":{"allocator_used":11,"allocator_free":12,"statements":13,"answers":14,"transactions":15,"log":16}}"#).unwrap();
+        let text = page(&j, (0, 0));
+        for (i, name) in ["allocator_used", "allocator_free", "statement", "answer", "transaction", "log_pending"].iter().enumerate() {
+            let line = format!("nadb_{name}_bytes {}", 11 + i);
+            assert!(text.lines().any(|l| l == line), "{line}");
         }
     }
 

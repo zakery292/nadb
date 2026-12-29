@@ -196,6 +196,12 @@ module.exports = [
     reason: "MIN, MAX of 'a' and 'a ', equal in a collation with PAD SPACE: either; MySQL gives one or the other by the key it reads" },
   { id: 'mysql-by-clock-or-by-key', receipt: 'by-clock-or-by-key', part: ['moments', 'zones'], kind: ['wrong', 'accepted'], confirm: moments,
     reason: 'the hour that is there twice, or the one that is missing: MySQL finds other rows by a key than without one, nadb the same by both (docs/10)' },
+  { id: 'joined-update-count', receipt: 'joined-update-reads-own-write', part: 'joinwrites', kind: 'wrong',
+    when: (d, sql) => sql === require('./parts/joinwrites').counted && d.orders?.length === 2 &&
+      /^ok (\d+) changed \d+ id 0$/.test(d.nadb) && /^ok (\d+) changed \d+ id 0$/.test(d.mysql) &&
+      d.nadb.split(' ')[1] === d.mysql.split(' ')[1] && d.nadb !== d.mysql &&
+      d.orders.includes(d.nadb) && d.orders.includes(d.mysql),
+    reason: 'MySQL changed different numbers of rows on the same input in the two forced join orders, matching both replies' },
   { id: 'joined-update-reads-own-write', receipt: 'joined-update-reads-own-write', part: 'joinwrites', kind: 'wrong',
     sql: /^UPDATE (\w+) (INNER )?JOIN (\w+) ON [^;]* SET (?=[^;]*\b(\1\.\w+=[^;,]*\b\3\.(\w+)\b[^;]*(?<![\w.])(?:\3\.)?\5=|\3\.\w+=[^;,]*\b\1\.(\w+)\b[^;]*(?<![\w.])(?:\1\.)?\6=))/,
     // (Only the values of the column set from the other table, the rows as
