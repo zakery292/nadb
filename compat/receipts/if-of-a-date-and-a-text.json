@@ -1,0 +1,30 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, d DATE, s VARCHAR(30), i INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '2024-01-02', 'nope', 0)"
+  ],
+  [
+   "A",
+   "SELECT UNIX_TIMESTAMP(IF(i > 0, d, s)) FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "0"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "null"
+ ]
+}

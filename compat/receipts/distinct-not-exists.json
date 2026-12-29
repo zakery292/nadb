@@ -1,0 +1,60 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, KEY (y, x))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, NULL, 3), (2, NULL, 3), (3, NULL, 3)"
+  ],
+  [
+   "A",
+   "CREATE TABLE u (id INT PRIMARY KEY)"
+  ],
+  [
+   "A",
+   "INSERT INTO u VALUES (1), (2), (3)"
+  ],
+  [
+   "A",
+   "ANALYZE TABLE t, u"
+  ],
+  [
+   "A",
+   "SELECT DISTINCT q.y, q.x FROM t q WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.id > q.id)"
+  ],
+  [
+   "A",
+   "SELECT DISTINCT q.y, q.x FROM t q IGNORE INDEX (y) WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.id > q.id)"
+  ],
+  [
+   "A",
+   "SELECT q.y, q.x FROM t q WHERE NOT EXISTS (SELECT 1 FROM u r WHERE r.id > q.id)"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "ok",
+  "ok, 3 row(s)",
+  "nadb_receipt.t, analyze, status, OK / nadb_receipt.u, analyze, status, OK",
+  "3, null",
+  "3, null",
+  "3, null"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "ok",
+  "ok, 3 row(s)",
+  "nadb_receipt.t, analyze, status, OK / nadb_receipt.u, analyze, status, OK",
+  "(no rows)",
+  "3, null",
+  "3, null"
+ ]
+}

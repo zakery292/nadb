@@ -1,0 +1,42 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, b VARCHAR(9), KEY k (b(2)))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 'ab'), (2, CONVERT(x'61E2808D62' USING utf8mb4)), (3, 'x'), (4, 'y'), (5, 'z')"
+  ],
+  [
+   "A",
+   "SELECT id, CONCAT(b) = 'ab' FROM t WHERE id < 3 ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id FROM t FORCE INDEX (k) WHERE b = 'ab' ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT id FROM t IGNORE INDEX (k) WHERE b = 'ab' ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 5 row(s)",
+  "1, 1 / 2, 1",
+  "1",
+  "1"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 5 row(s)",
+  "1, 1 / 2, 1",
+  "1",
+  "1 / 2"
+ ]
+}

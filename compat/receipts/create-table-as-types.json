@@ -1,0 +1,90 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, i INT, u INT UNSIGNED, m DECIMAL(9,2), s VARCHAR(9), tm TIME, t3 TIME(3), d DATE)"
+  ],
+  [
+   "A",
+   "CREATE TABLE a AS SELECT i + 1 plus, COUNT(*) n, m * 2 twice, CONCAT(s, 1) joined, NULL nothing FROM t GROUP BY id"
+  ],
+  [
+   "A",
+   "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'a' ORDER BY ORDINAL_POSITION"
+  ],
+  [
+   "A",
+   "INSERT INTO a (plus) VALUES (9), (10)"
+  ],
+  [
+   "A",
+   "SELECT plus FROM a ORDER BY plus"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 1, 1, 1.5, 'x', '10:00:00', '10:00:00.5', '2024-01-01')"
+  ],
+  [
+   "A",
+   "CREATE TABLE b AS SELECT u + 1 plus, COALESCE(u, 1) either, SUM(i) total, AVG(i) mean, CONCAT(s, 1) joined, LENGTH(s) len, i = 1 same, COALESCE(tm, '1:0') tm_or, COALESCE(d, 20240915) d_or FROM t GROUP BY id"
+  ],
+  [
+   "A",
+   "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'b' ORDER BY ORDINAL_POSITION"
+  ],
+  [
+   "A",
+   "CREATE TABLE c AS SELECT tm FROM t UNION SELECT t3 FROM t"
+  ],
+  [
+   "A",
+   "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'c'"
+  ],
+  [
+   "A",
+   "SET @n = 1.5"
+  ],
+  [
+   "A",
+   "CREATE TABLE d AS SELECT @n v, @n + 1 w"
+  ],
+  [
+   "A",
+   "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'd' ORDER BY ORDINAL_POSITION"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "plus, text / n, text / twice, decimal(65,2) / joined, text / nothing, text",
+  "ok, 2 row(s)",
+  "10 / 9",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "plus, bigint / either, bigint / total, decimal(65,0) / mean, decimal(65,4) / joined, text / len, bigint / same, bigint / tm_or, text / d_or, text",
+  "ok, 2 row(s)",
+  "tm, text",
+  "ok",
+  "ok, 1 row(s)",
+  "v, decimal(65,1) / w, decimal(65,1)"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "plus, bigint / n, bigint / twice, decimal(10,2) / joined, varchar(11) / nothing, binary(0)",
+  "ok, 2 row(s)",
+  "9 / 10",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "plus, int unsigned / either, int / total, decimal(32,0) / mean, decimal(14,4) / joined, varchar(11) / len, int / same, int / tm_or, varchar(10) / d_or, varchar(10)",
+  "ok, 2 row(s)",
+  "tm, time(3)",
+  "ok",
+  "ok, 1 row(s)",
+  "v, decimal(65,30) / w, decimal(65,30)"
+ ]
+}

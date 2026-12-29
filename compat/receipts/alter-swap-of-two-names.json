@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(9))"
+  ],
+  [
+   "A",
+   "ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN b TO a"
+  ],
+  [
+   "A",
+   "ALTER TABLE t ADD COLUMN c INT, RENAME COLUMN c TO d"
+  ],
+  [
+   "A",
+   "SELECT GROUP_CONCAT(COLUMN_NAME, DATA_TYPE ORDER BY ORDINAL_POSITION) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ERROR 1060: Duplicate column name 'b'",
+  "ok",
+  "idint,aint,bvarchar,dint"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ERROR 1054: Unknown column 'c' in 't'",
+  "idint,bint,avarchar"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, tm TIME, d DATE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, '10:00:00', '2024-01-01'), (2, '10:00:01', '2024-01-02'), (3, '11:00:01', '2024-01-04')"
+  ],
+  [
+   "A",
+   "SELECT SUM(tm), SUM(d) FROM t"
+  ],
+  [
+   "A",
+   "SELECT ROUND(STDDEV(tm), 3), ROUND(STDDEV(d), 3) FROM t"
+  ],
+  [
+   "A",
+   "SELECT ROUND(VAR_SAMP(d), 3) FROM t"
+  ],
+  [
+   "A",
+   "SELECT BIT_AND(tm), BIT_OR(d) FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 3 row(s)",
+  "310002, 60720307",
+  "0.471, 0",
+  "0",
+  "10, 2024"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 3 row(s)",
+  "310002, 60720307",
+  "4714.281, 1.247",
+  "2.333",
+  "99488, 20240111"
+ ]
+}

@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const { Server, makeDatabase, dropDatabase } = require('./server');
 const { random } = require('./random');
-const { compare, reason, text } = require('./compare');
+const { compare, reasons, text } = require('./compare');
 
 const SHOWN = 6; // new differences printed in full for each part
 
@@ -46,7 +46,7 @@ class Tally {
     if (this.opt.plant && !d && r.chance(0.1)) await this.plant(sql, a, b, how, where, r);
     if (!d) { if (a.error) this.refusedByBoth++; return true; }
     if (d.kind === 'wrong' && again) d.otherPlan = (await again()).some((x) => !compare(a, x, how));
-    const k = await this.confirmed(reason(this.part.name, sql, d), sql, a, how);
+    const k = await this.confirmed(reasons(this.part.name, sql, d), sql, a, how);
     const { cells, lengths, ...found } = { part: this.part.name, where, sql, ...d };
     if (!k) this.fresh.push(found);
     else {
@@ -56,17 +56,22 @@ class Tally {
     return false;
   }
 
-  /** The entry, if it holds: one with `confirm` holds only when MySQL,
+  /** The first entry that holds: one with `confirm` holds only when MySQL,
    *  asked the statement `confirm` makes of it (written around the MySQL
    *  behaviour the entry names), gives nadb's answer. */
-  async confirmed(k, sql, a, how) {
-    if (!k || !k.confirm) return k;
+  async confirmed(list, sql, a, how) {
+    for (const k of list) if (await this.holds(k, sql, a, how)) return k;
+    return undefined;
+  }
+
+  async holds(k, sql, a, how) {
+    if (!k.confirm) return true;
     // Never a statement that writes: MySQL's tables would then have the
     // change twice, and all that is read after it would differ.
-    if (!/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE)\b/i.test(sql)) return undefined;
+    if (!/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE)\b/i.test(sql)) return false;
     const other = k.confirm(sql);
-    if (!other || other === sql || !this.mysql) return undefined;
-    return compare(a, await this.mysql.ask(other), how) ? undefined : k;
+    if (!other || other === sql || !this.mysql) return false;
+    return !compare(a, await this.mysql.ask(other), how);
   }
 
   /** --plant: spoil nadb's answer and see that it is noticed, and not
@@ -75,9 +80,9 @@ class Tally {
     const [what, spoiled] = spoil(a, r);
     this.planted++;
     const d = compare(spoiled, b, how);
-    const k = d && await this.confirmed(reason(this.part.name, sql, d), sql, spoiled, how);
+    const k = d && await this.confirmed(reasons(this.part.name, sql, d), sql, spoiled, how);
     if (!d) this.missed.push({ what, where, sql, why: 'was not noticed' });
-    else if (k && !k.open) this.excused.push({ what, where, sql, why: `would pass as known, "${k.id}"` });
+    else if (k) this.excused.push({ what, where, sql, fault: !!k.open, why: `would pass as ${k.open ? 'the known fault' : 'allowed'}, "${k.id}"` });
   }
 }
 

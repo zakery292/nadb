@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, f DOUBLE, v VARCHAR(40))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, -0.0e0, NULL), (2, 9, NULL)"
+  ],
+  [
+   "A",
+   "SELECT CONCAT(f) FROM t WHERE id = 1"
+  ],
+  [
+   "A",
+   "UPDATE t SET v = f"
+  ],
+  [
+   "A",
+   "SELECT v FROM t ORDER BY id"
+  ],
+  [
+   "A",
+   "SELECT CONCAT(1e0 / 22500), CONCAT(1e0 / 3)"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "0",
+  "ok, 2 row(s)",
+  "0 / 9",
+  "0.000044444444444444447, 0.3333333333333333"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "-0",
+  "ok, 2 row(s)",
+  "-0 / 9",
+  "4.4444444444444447e-5, 0.3333333333333333"
+ ]
+}

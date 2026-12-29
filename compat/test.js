@@ -5,6 +5,9 @@ const { compare, reason } = require('./lib/compare');
 const { random } = require('./lib/random');
 const { Tally } = require('./lib/run');
 const known = require('./known');
+const fs = require('fs'), path = require('path');
+const cases = require('./receipts/cases');
+const { faults } = require('./receipts');
 
 const rows = (r, types = r[0] ? r[0].map(() => 'int') : ['int']) => ({ rows: r, types, names: types.map((_, i) => 'c' + i) });
 const kind = (a, b, how) => (compare(a, b, how) || {}).kind;
@@ -60,7 +63,7 @@ test('a new, an open and a known difference are counted apart', async () => {
   await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { done: 'ok 2 changed 2' }, '0.0');
   await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { error: 1093, message: '' }, '0.1');
   await t.judge('SELECT 1 x FROM wa WHERE 0', rows([], ['text']), rows([], ['bigint']), '0.2');
-  assert.deepEqual([t.fresh.length, Object.keys(t.known), Object.keys(t.open)], [1, ['write-reads-its-own-table'], ['type-without-values']]);
+  assert.deepEqual([t.fresh.length, Object.keys(t.known), Object.keys(t.open)], [1, [], ['write-reads-its-own-table', 'type-without-values']]);
   assert.equal(t.fresh[0].where, '0.0');
 });
 
@@ -70,4 +73,33 @@ test('a seed makes the same statements again', () => {
     assert.deepEqual(make(1), make(1));
     assert.notDeepEqual(make(1), make(2));
   }
+});
+
+test('what is excused has a receipt that says so', () => {
+  const file = (n, e) => path.join(__dirname, 'receipts', n + e);
+  for (const k of known) {
+    const one = cases[k.receipt];
+    if (k.receipt) assert.ok(one && fs.existsSync(file(k.receipt, '.json')) && fs.existsSync(file(k.receipt, '.md')), `${k.id}: no receipt ${k.receipt}`);
+    if (k.open) assert.ok(!one || (one.claim === 'differs' && !one.wrong), `${k.id} is a fault, its receipt says otherwise`);
+    else assert.ok(one && one.claim === 'differs' && one.wrong && one.itself.length, `${k.id} is excused without a receipt where MySQL itself gives nadb's answer`);
+  }
+  const onFile = fs.readdirSync(path.join(__dirname, 'receipts')).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5));
+  assert.deepEqual(onFile.sort(), Object.keys(cases).sort());
+  for (const n of onFile) { const was = JSON.parse(fs.readFileSync(file(n, '.json'))); assert.deepEqual(faults(cases[n], was).out, [], n); assert.deepEqual(was.steps, cases[n].steps, n); }
+});
+
+test('a claim that the answers do not bear out is noticed', () => {
+  const says = (one, nadb, mysql) => faults(one, { nadb, mysql }).out.length > 0;
+  assert.equal(says({ claim: 'same' }, ['1', '2'], ['1', '2']), false);
+  assert.equal(says({ claim: 'same' }, ['1', '2'], ['1', '3']), true);
+  assert.equal(says({ claim: 'differs' }, ['1'], ['1']), true);
+  assert.equal(says({ claim: 'differs' }, ['ERROR 1264: a'], ['ERROR 1265: a']), false);
+  const theirs = (itself, nadb, mysql, wrong = 'mysql') => says({ claim: 'differs', wrong, itself }, nadb, mysql);
+  assert.equal(theirs([[1, 2]], ['a', 'a'], ['b', 'a']), false);
+  assert.equal(theirs([[1, 2]], ['a', 'a'], ['b', 'a'], 'neither'), false);
+  assert.equal(theirs([[1, 2]], ['a', 'c'], ['b', 'c']), true); // MySQL never says a
+  assert.equal(theirs([], ['a', 'a'], ['b', 'a']), true); // no step named
+  assert.equal(theirs([[1, 2]], ['a', 'a', 'x'], ['b', 'a', 'y']), true); // step 3 is not explained
+  assert.equal(theirs([[1, 1]], ['a'], ['b']), true);
+  assert.equal(theirs([[1, 2]], ['a', 'a'], ['b', 'a'], 'us'), true);
 });

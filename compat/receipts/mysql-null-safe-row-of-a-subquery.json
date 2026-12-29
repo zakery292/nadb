@@ -1,0 +1,42 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (x INT, z INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (NULL, 2)"
+  ],
+  [
+   "A",
+   "SELECT (NULL, 2) <=> (SELECT x, z FROM t)"
+  ],
+  [
+   "A",
+   "SELECT NULL <=> (SELECT x FROM t) AND 2 <=> (SELECT z FROM t)"
+  ],
+  [
+   "A",
+   "SELECT (NULL, 2) <=> (x, z) FROM t"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s)",
+  "1",
+  "1",
+  "1"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s)",
+  "0",
+  "1",
+  "1"
+ ]
+}

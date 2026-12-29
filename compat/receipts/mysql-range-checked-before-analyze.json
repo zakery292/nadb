@@ -1,0 +1,54 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, x INT, y INT, KEY (y, x)) STATS_AUTO_RECALC=0"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 0, 2), (2, NULL, 2), (3, NULL, 0), (4, 3, 3), (5, 1, 2), (6, 4, 2), (7, 3, 0), (8, 4, 3), (9, 1, 1), (10, 1, 2)"
+  ],
+  [
+   "A",
+   "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
+  ],
+  [
+   "A",
+   "SELECT o.id, (SELECT SUM(t.y) FROM t IGNORE INDEX (y) WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY 1"
+  ],
+  [
+   "A",
+   "SELECT o.id, (SELECT SUM(t.y) FROM t WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY o.y, o.x"
+  ],
+  [
+   "A",
+   "SELECT o.id, (SELECT SUM(t.y) FROM t IGNORE INDEX (y) WHERE t.x IS NOT NULL AND t.y >= o.x) v FROM t o ORDER BY o.y, o.x"
+  ],
+  [
+   "A",
+   "SELECT SUM(y) FROM t WHERE x IS NOT NULL AND y >= 3"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 10 row(s)",
+  "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
+  "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
+  "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
+  "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
+  "6"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 10 row(s)",
+  "1, 15 / 2, null / 3, null / 4, null / 5, null / 6, null / 7, null / 8, null / 9, null / 10, null",
+  "1, 15 / 2, null / 3, null / 4, 6 / 5, 15 / 6, null / 7, 6 / 8, null / 9, 15 / 10, 15",
+  "3, null / 7, null / 9, null / 2, null / 1, null / 5, null / 10, null / 6, null / 4, null / 8, null",
+  "3, null / 7, 6 / 9, 15 / 2, null / 1, 15 / 5, 15 / 10, 15 / 6, null / 4, 6 / 8, null",
+  "6"
+ ]
+}

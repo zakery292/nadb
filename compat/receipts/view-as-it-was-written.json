@@ -1,0 +1,36 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, a INT)"
+  ],
+  [
+   "A",
+   "CREATE VIEW v AS SELECT id, COUNT(*) c FROM t GROUP BY id"
+  ],
+  [
+   "A",
+   "SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()"
+  ],
+  [
+   "A",
+   "SHOW COLUMNS FROM v"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "SELECT id, COUNT(*) c FROM t GROUP BY id",
+  "id, int, NO, , null,  / c, bigint, NO, , null, "
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "select `nadb_receipt`.`t`.`id` AS `id`,count(0) AS `c` from `nadb_receipt`.`t` group by `nadb_receipt`.`t`.`id`",
+  "id, int, NO, , null,  / c, bigint, NO, , 0, "
+ ]
+}

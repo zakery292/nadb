@@ -61,10 +61,12 @@ function text(a, row = 0) {
   return `${a.rows.length} rows${row ? `, from row ${row + 1}` : ''}: ${from}`.slice(0, 400);
 }
 
-/** The entry of known.js this difference belongs to, or undefined. */
-function reason(part, sql, d) {
-  return known.find((k) => (!k.part || [].concat(k.part).includes(part)) && [].concat(k.kind).includes(d.kind)
+/** The entries of known.js this difference may belong to, the first one first. */
+function reasons(part, sql, d) {
+  return known.filter((k) => (!k.part || [].concat(k.part).includes(part)) && [].concat(k.kind).includes(d.kind)
     && (!k.sql || k.sql.test(sql)) && (!k.nadb || k.nadb.test(d.nadb)) && (!k.mysql || k.mysql.test(d.mysql)) && (!k.when || k.when(d, sql)));
 }
 
-module.exports = { compare, reason, text };
+const reason = (part, sql, d) => reasons(part, sql, d)[0];
+
+module.exports = { compare, reason, reasons, text };

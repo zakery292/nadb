@@ -31,14 +31,26 @@ differences; `--help` shows the options.
   numbers/7/3.41`, which makes the tables again and asks that one thing. In
   one round a seed always gives the same statements; how many rounds fit in
   the time depends on the machine.
-- `known.js` names differences by reason. **Accepted** ones are documented, or
-  MySQL's own answer is the odd one. **Open** ones are defects with a name:
-  counted in one line each, and the run still ends with 1. `--allow-open` ends
-  with 0 when nothing but open ones is left, to catch only what is new.
-  Take an entry out when its defect is fixed; do not widen one to get a
-  quiet run.
+- `known.js` names differences by reason. An entry is one of two:
+  - a **fault of nadb** (`open: true`), also a small one, also one that is
+    documented. Take the entry out when it is fixed; do not widen one to get a
+    quiet run.
+  - **allowed**: the entry names a receipt (below) in which MySQL itself gives
+    nadb's answer to the same question, or in which either answer is right.
+    `npm test` refuses an entry with neither.
+- The last lines and the exit code keep the three apart:
+
+  | Ends with | |
+  |---|---|
+  | 0 | no difference, or allowed ones only |
+  | 1 | something **new**, that is in no list (or `--plant` was not noticed) |
+  | 3 | nothing new, but known **faults** are left. Until 2026-12-29 this was 1 too |
+  | 2 | it could not run |
+
+  `--allow-open` turns 3 into 0: a gate against new differences. It still
+  prints each fault with its count; "0 new" does not mean "the same as MySQL".
 - `--plant` spoils about every tenth right answer (a value, a row, an error)
-  and counts what was not noticed, or would pass as known.
+  and counts what was not noticed, or would pass as allowed or as a known fault.
 
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
@@ -86,3 +98,17 @@ so it needs an administrator on both: `NADB_USER`, `NADB_PWD`, `MYSQL_USER`,
 counts as a fault of nadb. Add the case to `receipts/cases.js`, run `node receipts.js NADB MYSQL --write "what nadb was built from"`,
 and add the two files it makes. They hold what was sent, what each server answered, and MySQL's version; nobody types them. GitHub runs all
 of them again every night, on its own MySQL, and fails if either server answers otherwise.
+
+A case claims one of four things, and the run has to bear it out:
+
+| `claim`, `wrong` | |
+|---|---|
+| `same` | every step has the same answer |
+| `differs` | a fault of nadb |
+| `differs`, `mysql` | MySQL is wrong: `itself: [[i, j]]` says that MySQL gives in step j what nadb gave in step i, where they differ. Every step that differs needs one |
+| `differs`, `neither` | either answer is allowed; `itself` as above |
+
+`--plant` makes each claim and each answer untrue in turn and counts what was not noticed. What the tool cannot see is whether step j
+asks the same thing as step i in other words, and whether `why` is a good reason. Read those.
+
+Some of MySQL's faults hang on its plan. A receipt that forces the plan with statistics or a small table may read otherwise on another 8.0.

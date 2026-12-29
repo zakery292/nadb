@@ -1,0 +1,90 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE a (id INT PRIMARY KEY, x INT)"
+  ],
+  [
+   "A",
+   "CREATE TABLE b (id INT PRIMARY KEY, aid INT, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO a VALUES (1, 12)"
+  ],
+  [
+   "A",
+   "INSERT INTO b VALUES (1, 1, 0), (2, 1, 0), (3, 1, 0)"
+  ],
+  [
+   "A",
+   "UPDATE a SET x = 12"
+  ],
+  [
+   "A",
+   "UPDATE b JOIN a ON b.aid = a.id SET b.v = a.x, a.x = a.x + 1"
+  ],
+  [
+   "A",
+   "SELECT * FROM b ORDER BY id"
+  ],
+  [
+   "A",
+   "UPDATE a SET x = 12"
+  ],
+  [
+   "A",
+   "UPDATE b STRAIGHT_JOIN a ON b.aid = a.id SET b.v = a.x, a.x = a.x + 1"
+  ],
+  [
+   "A",
+   "SELECT * FROM b ORDER BY id"
+  ],
+  [
+   "A",
+   "UPDATE a SET x = 12"
+  ],
+  [
+   "A",
+   "UPDATE a STRAIGHT_JOIN b ON b.aid = a.id SET b.v = a.x, a.x = a.x + 1"
+  ],
+  [
+   "A",
+   "SELECT * FROM b ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 3 row(s)",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 3 row(s)",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 13 / 3, 1, 13",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
+  "ok, 1 row(s)",
+  "ok, 4 row(s)",
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+ ]
+}

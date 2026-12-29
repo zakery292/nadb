@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE p (id INT PRIMARY KEY)"
+  ],
+  [
+   "A",
+   "CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))"
+  ],
+  [
+   "A",
+   "INSERT INTO p VALUES (1), (2)"
+  ],
+  [
+   "A",
+   "INSERT INTO c VALUES (1, 1), (2, 2)"
+  ],
+  [
+   "A",
+   "DELETE p, c FROM c STRAIGHT_JOIN p ON c.pid = p.id WHERE p.id = 2"
+  ],
+  [
+   "A",
+   "DELETE p, c FROM p JOIN c ON c.pid = p.id WHERE p.id = 1"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ok, 2 row(s)",
+  "ERROR 1451: Cannot delete or update a parent row: a foreign key constraint fails (`nadb_receipt`.`c`, CONSTRAINT `c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))"
+ ]
+}

@@ -1,0 +1,66 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE p (id INT PRIMARY KEY, g VARCHAR(9) COLLATE utf8mb4_unicode_ci)"
+  ],
+  [
+   "A",
+   "CREATE TABLE q LIKE p"
+  ],
+  [
+   "A",
+   "CREATE TABLE r (id INT PRIMARY KEY, j JSON)"
+  ],
+  [
+   "A",
+   "INSERT INTO p VALUES (1, 'a')"
+  ],
+  [
+   "A",
+   "INSERT INTO q VALUES (1, 'A ')"
+  ],
+  [
+   "A",
+   "INSERT INTO r VALUES (1, '\"a\"')"
+  ],
+  [
+   "A",
+   "SELECT p.id, q.id, r.id FROM p JOIN q ON p.g = q.g JOIN r ON r.j = q.g"
+  ],
+  [
+   "A",
+   "SELECT p.id, q.id, r.id FROM p JOIN q ON CONCAT(p.g) = CONCAT(q.g) JOIN r ON r.j = q.g"
+  ],
+  [
+   "A",
+   "SELECT r.j = q.g FROM q, r"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "(no rows)",
+  "(no rows)",
+  "0"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "ok, 1 row(s)",
+  "1, 1, 1",
+  "(no rows)",
+  "0"
+ ]
+}

@@ -1,0 +1,48 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+  ],
+  [
+   "A",
+   "PREPARE p FROM \"SELECT 'a' = 'A', ? = 'A', COLLATION('a')\""
+  ],
+  [
+   "A",
+   "SET @a = 'a'"
+  ],
+  [
+   "A",
+   "EXECUTE p USING @a"
+  ],
+  [
+   "A",
+   "SET NAMES utf8mb4 COLLATE utf8mb4_bin"
+  ],
+  [
+   "A",
+   "EXECUTE p USING @a"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok",
+  "1, 1, utf8mb4_0900_ai_ci",
+  "ok",
+  "0, 0, utf8mb4_bin"
+ ],
+ "mysql": [
+  "ok",
+  "ok",
+  "ok",
+  "1, 1, utf8mb4_0900_ai_ci",
+  "ok",
+  "1, 1, utf8mb4_0900_ai_ci"
+ ]
+}

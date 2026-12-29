@@ -79,6 +79,11 @@ jobs:
           for t in $(seq 60); do MYSQL_PWD= mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
           MYSQL_PWD= mysql --ssl-mode=DISABLED -h127.0.0.1 -P21020 -uroot -e 'SELECT VERSION()' || { tail -n 20 node*.log; exit 1; }
 
+      - name: Time zones by name, on both (a receipt needs them)
+        run: |
+          mysql_tzinfo_to_sql /usr/share/zoneinfo 2> /dev/null | mysql -h127.0.0.1 -uroot mysql
+          target/release/nadb zones
+
       - name: Receipts, each "MySQL does that too" once more
         run: node compat/receipts.js 127.0.0.1:21020 127.0.0.1:3306
 

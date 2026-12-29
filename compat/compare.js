@@ -7,7 +7,7 @@ const path = require('path');
 const { parse, address } = require('./lib/args');
 const { makeDatabase } = require('./lib/server');
 const { runPart, SHOWN } = require('./lib/run');
-const known = require('./known');
+const known = require('./known'), cases = require('./receipts/cases');
 
 const parts = fs.readdirSync(path.join(__dirname, 'parts')).filter((f) => f.endsWith('.js')).sort()
   .flatMap((f) => require('./parts/' + f));
@@ -28,13 +28,17 @@ MYSQL_USER, MYSQL_PWD (user root without them). Passwords only that way.
                   print everything as SQL (a difference prints this line)
   --plant         spoil about every tenth right answer of nadb and see that
                   the comparison notices: a test of this tool, not of nadb
-  --allow-open    end with 0 when only open differences are left
+  --allow-open    end with 0 when nothing but known faults is left: a gate for
+                  what is new
   --json FILE     write what was found
   --list          the parts and the known differences
 
-Every difference is counted as known (accepted, documented), open (a named
-defect, not fixed yet) or new. Ends with 0 when all are known, 1 when one is
-open (see --allow-open) or new, 2 when it could not run.
+Every difference is one of three. NEW: nobody has looked at it. FAULT: a fault
+of nadb that has a name in known.js and is not fixed. Allowed: MySQL itself
+gives nadb's answer too, or either will do; each has its proof in receipts/.
+Ends with 0: no difference, or allowed ones only; 1: something NEW (or, with
+--plant, something not noticed); 3: nothing new, but known FAULTS (0 with
+--allow-open); 2: it could not run.
 
 Parts: ${parts.map((p) => p.name).join(', ')}`;
 
@@ -42,11 +46,13 @@ const { words, opt, number, stop } = parse(process.argv.slice(2), {
   values: ['seconds', 'jobs', 'seed', 'only', 'db', 'repeat', 'json'], flags: ['plant', 'list', 'allow-open'], usage,
 });
 
+const whose = (k) => (k.open ? 'FAULT ' : cases[k.receipt].wrong === 'neither' ? 'either' : 'mysql ');
+
 async function main() {
   if (opt.list) {
     for (const p of parts) console.log(`${p.name.padEnd(12)} ${p.about}`);
     console.log('\nKnown differences:');
-    for (const k of known) console.log(`  ${k.open ? 'OPEN ' : 'known'} ${k.id}: ${k.reason}`);
+    for (const k of known) console.log(`  ${whose(k)} ${k.id}: ${k.reason}${k.receipt ? ` [receipts/${k.receipt}.md]` : ''}`);
     return 0;
   }
   const nadb = words[0] || process.env.NADB, mysql = words[1] || process.env.MYSQL;
@@ -87,22 +93,23 @@ async function main() {
   const count = (list) => Object.values(list).reduce((n, k) => n + k.count, 0);
   const seen = total('known'), open = total('open'), fresh = tallies.flatMap((t) => t.fresh), missed = sum((t) => t.missed.length);
   console.log('');
-  for (const k of known) if (seen[k.id]) console.log(`known  ${String(seen[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`);
-  for (const k of known) if (open[k.id]) { console.log(`OPEN   ${String(open[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`); show(open[k.id].example, again, run); }
-  console.log(`${sum((t) => t.statements)} statements in ${((Date.now() - t0) / 1000).toFixed(0)} s, ${sum((t) => t.refusedByBoth)} of them refused by both: ${fresh.length} new differences, ${count(open)} open (${Object.keys(open).length} causes), ${count(seen)} known`);
-  if (run.plant) console.log(`${sum((t) => t.planted)} answers spoiled on purpose, ${missed} of them not noticed, ${sum((t) => t.excused.length)} would pass as known (an entry of known.js may be too wide)`);
+  for (const k of known) if (seen[k.id]) console.log(`${whose(k)} ${String(seen[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`);
+  for (const k of known) if (open[k.id]) { console.log(`FAULT  ${String(open[k.id].count).padStart(5)}  ${k.id}: ${k.reason}`); show(open[k.id].example, again, run); }
+  console.log(`${sum((t) => t.statements)} statements in ${((Date.now() - t0) / 1000).toFixed(0)} s, ${sum((t) => t.refusedByBoth)} of them refused by both: ${fresh.length} new differences, ${count(open)} by known faults of nadb (${Object.keys(open).length} causes), ${count(seen)} allowed (${Object.keys(seen).length} causes)`);
+  console.log(fresh.length ? 'NEW differences: look at them first' : count(open) ? 'Nothing new. Known faults of nadb are left: this is not "the same as MySQL"' : 'Nothing but what is allowed');
+  if (run.plant) console.log(`${sum((t) => t.planted)} answers spoiled on purpose, ${missed} of them not noticed, ${sum((t) => t.excused.filter((x) => !x.fault).length)} would pass as allowed and ${sum((t) => t.excused.filter((x) => x.fault).length)} as a known fault (an entry of known.js may be too wide)`);
   if (opt.json) {
     fs.writeFileSync(opt.json, JSON.stringify({
       at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, known: seen, open, new: fresh,
       parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),
     }, null, 2));
   }
-  return fresh.length || (count(open) && !opt['allow-open']) || missed ? 1 : 0;
+  return fresh.length || missed ? 1 : count(open) && !opt['allow-open'] ? 3 : 0;
 }
 
 function report(t, again, run) {
   const count = (list) => Object.values(list).reduce((n, x) => n + x.count, 0), k = count(t.known), o = count(t.open);
-  console.log(`${t.fresh.length || o || t.missed.length ? 'DIFFERS' : 'same   '} ${t.part.name.padEnd(12)} ${String(t.statements).padStart(6)} statements, ${t.fresh.length} new, ${o} open, ${k} known (${(t.ms / 1000).toFixed(0)} s)`);
+  console.log(`${t.fresh.length || o || t.missed.length ? 'DIFFERS' : 'same   '} ${t.part.name.padEnd(12)} ${String(t.statements).padStart(6)} statements, ${t.fresh.length} new, ${o} by known faults, ${k} allowed (${(t.ms / 1000).toFixed(0)} s)`);
   // One example of each shape first: one cause can give hundreds.
   const shapes = new Map();
   for (const d of t.fresh) { const s = d.kind + d.sql.replace(/'[^']*'|\d+/g, '#').slice(0, 40); if (!shapes.has(s)) shapes.set(s, d); }

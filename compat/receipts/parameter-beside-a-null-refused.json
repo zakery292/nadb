@@ -1,0 +1,46 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 8947f3b",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T00:41Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT PRIMARY KEY, i INT, v VARCHAR(9))"
+  ],
+  [
+   "A",
+   "INSERT INTO t VALUES (1, 5, 'q'), (2, NULL, 'q')"
+  ],
+  [
+   "A",
+   "prepare p",
+   "UPDATE t SET v = IFNULL(i, ?)"
+  ],
+  [
+   "A",
+   "execute p",
+   [
+    "7.9"
+   ]
+  ],
+  [
+   "A",
+   "SELECT v FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ERROR 1406: Data too long for column 'v' at row 1",
+  "q / q"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok, 2 row(s)",
+  "5 / 7.9"
+ ]
+}
