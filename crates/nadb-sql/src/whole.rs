@@ -46,6 +46,21 @@ pub(super) fn unstable_case(e: &Expr, sources: &Sources) -> bool {
     bits && moment
 }
 
+/// Under the default collation MySQL 8.0 can put equal TIME
+/// constants on opposite sides of a decimal after the first match.
+pub(super) fn unstable_clock_order(e: &Expr, sources: &Sources) -> bool {
+    let Expr::Case { operand: Some(_), arms, otherwise } = about::column(e) else { return false };
+    let (mut clock, mut decimal) = (false, false);
+    for v in arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()) {
+        match v {
+            Expr::Lit(Lit::Num(n)) if n.contains('.') && !n.contains(['e', 'E']) => decimal = true,
+            Expr::Cast { e, .. } if matches!(**e, Expr::Lit(_)) && matches!(of(v, sources), Of::Time(_)) => clock = true,
+            _ => return false,
+        }
+    }
+    clock && decimal
+}
+
 pub(crate) fn is_year(e: &Expr, sources: &Sources) -> bool {
     of(e, sources) == Of::Year
 }

@@ -1159,6 +1159,11 @@ fn outer_aggs(sel: &Select, ours: &Sources, cat: &Catalog, s: &Session) -> Optio
 /// What a sort compares for `x`: times as times, not as their texts, and
 /// ENUM and SET by number.
 fn sort_form(x: &Expr, sources: &Sources) -> Expr {
+    // MySQL sorts the string returned by NULLIF of a TIME column
+    // under latin1_swedish_ci, including the colon in a long clock.
+    if matches!(x, Expr::Func(n, a) if n == "nullif" && matches!(a.first(), Some(h @ Expr::Col(..)) if matches!(date_kind(h, sources), Some(Kind::Time { .. })))) {
+        return Expr::Func(crate::eval::OF_COLLATION.into(), vec![x.clone(), Expr::Lit(Lit::Str("latin1_swedish_ci".into()))]);
+    }
     match date_kind(x, sources) {
         Some(Kind::Time { .. }) => time_us(x.clone()),
         _ if members_of(x, sources).is_some() => by_number(x, sources),
@@ -6981,6 +6986,7 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
     }
     let dated = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, false);
     let test = |e: &Expr| typed(&moments::value(e, &sources, cat, s), &sources, true);
+    let original = (&exprs, &sel.order_by);
     let exprs: Vec<Expr> = exprs.iter().map(dated).collect::<Result<_, _>>()?;
     let sel = &Select {
         filter: sel.filter.as_ref().map(|e| typed(&moments::condition(e, &sources, cat, s), &sources, true)).transpose()?,
@@ -7058,6 +7064,13 @@ fn select_from_to(sel: &Select, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s
             _ => None,
         }
     };
+    // Resolve aliases and positions, but check the original arms
+    // before a decimal has been cast to the common text type.
+    if crate::rare::names() == "utf8mb4_0900_ai_ci" && original.1.iter().any(|(e, _)| {
+        whole::unstable_clock_order(alias_of(e).map_or(e, |i| &original.0[i]), &sources)
+    }) {
+        return Err("ordering CASE mixing TIME and decimal constants is not supported yet under utf8mb4_0900_ai_ci".into());
+    }
     // Times are ordered as times, not as their texts.
     let timed: Vec<(Expr, bool)> = sel
         .order_by

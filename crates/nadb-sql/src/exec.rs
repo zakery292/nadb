@@ -3487,12 +3487,36 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     }
 
     #[test]
-    fn unstable_bit_date_case_cannot_choose_rows() {
+    fn mixed_text_range_can_exclude_a_row_with_a_null_endpoint() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, j JSON, y YEAR, e ENUM('0','abc'), hi VARCHAR(10))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'0',2024,'0','x'),(2,'7',2020,'0','0'),(3,'[1]',NULL,'abc',NULL),(4,'0',NULL,'0',NULL)").unwrap();
+        let test = "IFNULL(7.00,j) NOT BETWEEN COALESCE(y,e,e) AND hi";
+        assert_eq!(rows(&db, &format!("SELECT {test} FROM t ORDER BY id")), [["0"], ["1"], ["1"], ["NULL"]]);
+        run(&db, &format!("DELETE FROM t WHERE {test}")).unwrap();
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), [["1"], ["4"]]);
+    }
+
+    #[test]
+    fn nullif_time_column_sorts_as_latin1_text() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, h TIME, j JSON)").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,'10:11:12','0'),(2,'100:00:00',NULL),(3,'-01:00:00','[1]'),(4,NULL,'7')").unwrap();
+        for key in ["NULLIF(h,j)", "v", "2"] {
+            let got = rows(&db, &format!("SELECT id, NULLIF(h,j) v FROM t ORDER BY {key}, id"));
+            assert_eq!(got.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["4", "3", "2", "1"], "{key}");
+        }
+    }
+
+    #[test]
+    fn unstable_temporal_case_cannot_choose_rows() {
         let db = Mem::default();
         run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
         run(&db, "INSERT INTO t VALUES (1,1,0),(2,2,55),(3,1,7)").unwrap();
         for sql in [
             "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN DATE'2024-05-06' ELSE b END <= '7.0'",
+            "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN 7.00 END, id",
+            "SELECT id, CASE g WHEN 1 THEN TIME'10:11:12' ELSE 7.00 END AS v FROM t ORDER BY v, id",
             "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN b WHEN 2 THEN TIME'10:11:12' END DESC, id",
             "SELECT id, DENSE_RANK() OVER (ORDER BY CASE WHEN g=1 THEN TIMESTAMP'2024-05-06 00:00:00' ELSE b END) FROM t",
         ] {

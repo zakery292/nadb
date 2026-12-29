@@ -1139,14 +1139,19 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
             // A CASE explicitly widened to text can still return NULL.
             // A bound on the other side can then exclude a text value.
             let branch_text = |x: &Expr| matches!(x, Expr::Case { arms, .. } if arms.iter().any(|(_, v)| matches!(v, Expr::Cast { ty, .. } if ty == "char")));
+            // A JSON branch widened to text can already have the
+            // winning collation. In that case no OF_COLLATION wrapper
+            // is needed, but the two text bounds still form one range.
+            let json_range = || matches!(v, Value::Text(_)) && json_text(e)
+                && [lo, hi].iter().all(|x| expr_mode(x, ctx).is_some());
             let collated = matches!(v, Value::Text(_)) && (branch_text(lo) && matches!(h, Value::Text(_)) || branch_text(hi) && matches!(l, Value::Text(_)))
                 || [e.as_ref(), lo.as_ref(), hi.as_ref()].iter().all(|x| matches!(x, Expr::Func(n, _) if n == OF_COLLATION));
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),
                 (None, Some(Ordering::Greater)) if branch(lo, hi) => Some(false),
-                (Some(Ordering::Less), None) if text_range(hi) || collated => Some(false),
-                (None, Some(Ordering::Greater)) if text_range(lo) || collated => Some(false),
+                (Some(Ordering::Less), None) if text_range(hi) || collated || json_range() => Some(false),
+                (None, Some(Ordering::Greater)) if text_range(lo) || collated || json_range() => Some(false),
                 _ => None,
             };
             boolv(r.map(|r| r != *not))

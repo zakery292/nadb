@@ -433,6 +433,15 @@ Ordering and ranking such expressions can also distinguish identical
 displayed values (1234 / 18430, 20093 and 1235 / 17064). These sorts
 return 1235 too. Convert the branches explicitly to a common type.
 
+**Sorting a simple CASE mixing TIME and decimal literals under
+utf8mb4_0900_ai_ci can depend on scan order too.** In 1235 / 19480,
+`ORDER BY CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN 7.00 END, id`
+puts the first clock before all the decimals and the remaining identical
+clocks after them on MySQL 8.0.45. Skipping the first row changes which
+clock comes first. The repair refuses that sort with 1235. Convert both
+arms explicitly to text for a text sort. The same query with
+utf8mb4_general_ci sorts all three clocks together.
+
 ### Repairs affecting the release
 
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
