@@ -3563,11 +3563,13 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"votes_in_ms\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
         n.term(),
+        // (After a start: no vote until the promise from before it has run.)
+        n.start_wait_left() / 1000,
         n.leader_hint().map(|l| l.to_string()).unwrap_or("null".into()),
         n.leader_hint().and_then(|l| client_addr.get(&l)).map(|a| format!("\"{}\"", a)).unwrap_or("null".into()),
         n.last_index(),

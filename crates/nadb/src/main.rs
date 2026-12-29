@@ -604,6 +604,11 @@ fn status(c: &[Member]) {
                     (Some(l), Some(a)) if l > a && field(&r, "kind") == Some("data") => format!("  (behind by {})", l - a),
                     _ => String::new(),
                 };
+                // (An upgrade restarts the next node only once this is gone.)
+                let lag = match field(&r, "votes_in_ms").and_then(|v| v.parse::<u64>().ok()) {
+                    Some(ms) if ms > 0 => format!("{}  (votes in {:.1} s)", lag, ms as f64 / 1000.0),
+                    _ => lag,
+                };
                 println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);
             }
             Err(e) => println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}  ({})", m.id, if m.kind == nadb_core::NodeKind::Data { "data" } else { "witness" }, "DOWN", "-", "-", "-", "-", "-", "-", m.client_addr(), e),

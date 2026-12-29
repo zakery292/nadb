@@ -105,6 +105,7 @@ const swap = async (t, i, bin) => { await t.stop(i); t.start(i, bin); await t.wa
   await run('up', [NEW, OLD, OLD], async (t) => {
     say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'up: the new Peacekeeper with old voters says its reads have no proof');
     await swap(t, 1, NEW); await swap(t, 2, NEW);
+    const upgraded = Date.now();
     say(await t.lead() === 0, 'up: both voters new, no election (node 0 still leads)');
     // (P473: an upgraded voter writes its promise before its first echo.
     // The Peacekeeper promises nothing: it takes no Append.)
@@ -127,6 +128,12 @@ const swap = async (t, i, bin) => { await t.stop(i); t.start(i, bin); await t.wa
     const got = await late;
     say(wrote && got !== before, `up: after freeze, election and a write of ${before + 1}, the thawed Peacekeeper answered ${got}${wrote ? '' : ' (no write: node 1 did not take over)'}`);
     k.end().catch(() => {});
+    // Once the longest promise (30 s) from the upgrade has run out, every
+    // node keeps its own on disk, the Peacekeeper too: a later start of any
+    // of them waits its own election timeout, not 30 s.
+    await t.wait(Math.max(0, upgraded + 35000 - Date.now()));
+    const all = [0, 1, 2].map((i) => fs.existsSync(`${t.dir}/${i}/promise`));
+    say(all.every(Boolean), `up: 35 s after the upgrade all three have their promise on disk: ${all.join(', ')}`);
   });
   await run('down', [NEW, NEW, NEW], async (t) => {
     say(unproven(fs.readFileSync(t.log(0), 'utf8')) === 0, 'down: all new: no read without proof');

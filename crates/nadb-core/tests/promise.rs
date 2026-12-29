@@ -115,3 +115,25 @@ fn without_a_promise_on_disk_the_longest_is_waited_out_and_written_before_the_fi
     u.promised_before(most, 0);
     assert_eq!(saved(&heartbeat(&mut u, 1_000, 1)), Some(most), "the file is there before the first echo");
 }
+
+#[test]
+fn every_node_writes_its_present_promise_once_the_one_from_before_has_run_out() {
+    // (A Peacekeeper takes no Append and promised nothing: without this its
+    // file stayed missing and each of its starts waited the longest.)
+    let most = nadb_core::MAX_ELECTION_TIMEOUT;
+    let tick = |n: &mut Node, now| saved(&n.step(now, Input::Tick));
+    let mut n = Node::restore(0, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    n.promised_before(most, 0);
+    assert_eq!(tick(&mut n, 1_000), None, "nothing written while the longest may run");
+    assert_eq!(tick(&mut n, most - 1), None);
+    assert_eq!(tick(&mut n, most), Some(ET), "its own once that has run out");
+    assert_eq!(tick(&mut n, most + ET), None, "written once");
+    // A fresh node: at its first tick.
+    let mut f = Node::new(1, members(), cfg(ET), 0, 7);
+    f.promised_before(0, 0);
+    assert_eq!(tick(&mut f, 1_000), Some(ET));
+    // A file that holds ours already: nothing.
+    let mut k = Node::restore(2, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    k.promised_before(ET, ET);
+    assert_eq!(tick(&mut k, ET), None);
+}

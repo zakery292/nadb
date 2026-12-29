@@ -176,8 +176,13 @@ folder and nowhere else, and gets at most 80% of the machine's memory
 
 - It can be repeated: with new settings, or with a new program to upgrade. It
   restarts the node only if something changed. **One machine at a time**, the next
-  once `nadb status` shows this one as up. What to look at after an upgrade:
-  doc 10, "ALTER TABLE", "Coming from a version before".
+  once `nadb status` shows this one as up and without `(votes in ... s)`: a node
+  that starts gives no vote until every promise it may have given before has run
+  out (its election timeout; 30 s, the longest allowed, when it finds no promise
+  on disk, as on the first start after an upgrade from a version without one).
+  Restarted sooner, two nodes that do not vote yet can leave no majority.
+  What to look at after an upgrade: doc 10, "ALTER TABLE", "Coming from a
+  version before".
 - It refuses, and changes nothing, if the data folder holds something that is
   not this node's, if this machine is another node or has another key, or if a
   port is in use.

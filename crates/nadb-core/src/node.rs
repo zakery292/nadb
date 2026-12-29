@@ -537,6 +537,13 @@ impl Node {
         let stalled = self.last_tick > 0 && self.now > self.last_tick + self.cfg.election_timeout / 2 && !self.quorum_skipped;
         self.quorum_skipped = stalled;
         self.last_tick = self.now;
+        // Once the promise from before the start has run out, every node
+        // keeps its own present one on disk, also one that takes no Append
+        // (a Peacekeeper, a node not yet heard from): its next start then
+        // waits that, not the longest of all (the leader's note on P473).
+        if self.now >= self.started + self.promise_before {
+            self.keep_promise();
+        }
         match self.role {
             Role::Leader => {
                 if self.now >= self.heartbeat_due {
@@ -630,6 +637,13 @@ impl Node {
     /// Would we vote for this candidate if it started an election now?
     fn pre_vote_ok(&self, term: Term, last_index: Index, last_term: Term) -> bool {
         term > self.term && !self.promised() && self.vote_rules_ok(last_term, last_index)
+    }
+
+    /// How long after a start this node still gives no vote: the promise
+    /// from before it, or its own election timeout, runs (0: it votes).
+    /// What an upgrade waits for before it restarts the next node.
+    pub fn start_wait_left(&self) -> Micros {
+        (self.started + self.cfg.election_timeout.max(self.promise_before)).saturating_sub(self.now)
     }
 
     /// Bound by a promise to a Peacekeeper (doc nadb/read-lease): we lead,
