@@ -1,8 +1,8 @@
 {
- "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
- "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "claim": "same",
+ "nadb_built_from": "commit 6a7f79c",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T01:47Z",
  "steps": [
   [
    "A",
@@ -33,9 +33,9 @@
   "ok",
   "ok, 2 row(s)",
   "ok",
-  "kab, 1, b / PRIMARY, 1, id",
-  "ok, 2 row(s)",
-  "1, null / 2, null / 3, 7 / 4, 7"
+  "kab, 1, b / kab, 2, a / PRIMARY, 1, id / ua, 1, a",
+  "ERROR 1062: Duplicate entry '7' for key 't.ua'",
+  "1, null / 2, null"
  ],
  "mysql": [
   "ok",

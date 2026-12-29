@@ -1,8 +1,8 @@
 {
- "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
- "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "claim": "same",
+ "nadb_built_from": "commit 6a7f79c",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T01:47Z",
  "steps": [
   [
    "A",
@@ -23,9 +23,9 @@
  ],
  "nadb": [
   "ok",
-  "ERROR 1060: Duplicate column name 'b'",
   "ok",
-  "idint,aint,bvarchar,dint"
+  "ERROR 1054: Unknown column 'c' in 't'",
+  "idint,bint,avarchar"
  ],
  "mysql": [
   "ok",
