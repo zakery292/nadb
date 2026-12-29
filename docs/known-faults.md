@@ -153,6 +153,9 @@ attached to each release.
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
+- **A `SELECT` of more than 256 MiB is refused** (1105, "the result is too large for this node's memory"; one eighth of the memory limit
+  if that is less). It counts for all running queries together: nadb builds an answer before it sends it, MySQL sends it row by row.
+  **So `mysqldump` of a table larger than that fails;** take `nadb backup`, or read in pieces (`WHERE id > ... LIMIT ...`). Loading has no such limit.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
 
