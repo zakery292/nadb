@@ -1198,6 +1198,18 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
         let float = (sent == Sent::Double).then(|| v.parse().ok().and_then(|f| Value::Float(f).to_text())).flatten();
         return format!("'{}'", float.unwrap_or(v.into()));
     }
+    // Repreparing NULLIF(time_column, ?) with a value outside TIME
+    // leaves a number or a text. Preserve that type when writing the
+    // argument back into SQL. A bare constant would instead be checked
+    // against the column as a TIME and could stop a strict DELETE.
+    if p.at == At::NullIfMoment && p.ty == Ty::Time {
+        if text && matches!(ty, Ty::Text | Ty::Bytes) && crate::dates::store_time(&Value::Text(v.into()), 6).is_err() {
+            return format!("CAST({} AS CHAR)", as_text(lit));
+        }
+        if matches!(sent, Sent::Double | Sent::Dec | Sent::Int) && no_moment(Ty::Time, sent, v) {
+            return format!("CAST({} AS DOUBLE)", lit);
+        }
+    }
     // (Compared as it is, so that an index is found.)
     if at == At::Compare && sent == Sent::Double {
         // A sent number is already typed. A date column can convert a
@@ -1470,6 +1482,24 @@ mod tests {
             };
             assert_eq!(ask(again, Sent::Double, "8400000"), "3");
             assert_eq!(ask(false, Sent::Text, "'2024-01-01 10:00:00'"), if again { "3" } else { "2, 3" });
+        }
+    }
+
+    #[test]
+    fn nullif_keeps_a_reprepared_nonclock_parameter_distinct_from_a_literal() {
+        let db = db();
+        db.ok("INSERT INTO pt (id, tm) VALUES (1, '10:00:00'), (2, '00:00:00'), (3, NULL)");
+        let sql = "DELETE FROM pt WHERE NULLIF(tm, ?) IS NULL";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        for (sent, lit) in [(Sent::Double, "8400000"), (Sent::Text, "'x'"), (Sent::Text, "'2024-01-01'")] {
+            let mut held = None;
+            for again in [true, false] {
+                let arg = write(&params, &mut held, &[sent], &[lit.into()], again).remove(0);
+                assert_eq!(db.ok(&sql.replace('?', &arg)).affected, 1, "{arg}");
+                assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "1, 2");
+                db.ok("INSERT INTO pt (id, tm) VALUES (3, NULL)");
+            }
+            assert!(db.err(&sql.replace('?', lit)).contains("time value"));
         }
     }
 
