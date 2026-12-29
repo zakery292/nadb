@@ -96,13 +96,12 @@ reads everything, passwords for the console included (docs/06, part 6).
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
 - **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
-- **`DELETE FROM t WHERE d > 20240231`, with `d` a `DATE`, deletes every row,** also with MySQL's default settings: a number
-  that is no date of the calendar is taken as no lower end at all, `>=` and `99999999` too. MySQL deletes the later rows
-  only, or refuses (1292). Compare with real dates. Found 29 December 2026; the fix is written and being tested.
-- **A `BETWEEN` with a date that has a zero as its month or day takes too many rows, in a `DELETE` too.** With
-  `sql_mode` without `NO_ZERO_IN_DATE`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'` deleted all of five
-  rows, MySQL three: nadb reads such a bound as `0000-00-00`. `v = '2024-00-31'` is refused with 1525, also where
-  MySQL finds the row. Found 29 December 2026, being fixed.
+- **Versions older than this one take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
+  `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
+  deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
+  in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
+  `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
+  `v = '2024-00-31'` was refused with 1525 there and finds the row now.
 - **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered

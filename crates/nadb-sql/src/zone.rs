@@ -51,15 +51,15 @@ impl Drop for Zone {
 
 /// The time of a statement, for its other threads.
 #[derive(Clone)]
-pub(crate) struct Here(i32, bool, tz::Known, u8, u16);
+pub(crate) struct Here(i32, bool, tz::Known, u8, u16, u8);
 pub(crate) fn here() -> Here {
-    Here(offset(), SECOND.get(), tz::known(), crate::rare::div(), crate::rare::number())
+    Here(offset(), SECOND.get(), tz::known(), crate::rare::div(), crate::rare::number(), crate::rare::zeros())
 }
 /// This thread runs a part of that statement until it is dropped.
 pub(crate) struct There(Here, #[allow(dead_code)] crate::rare::Digits);
 impl Here {
     pub(crate) fn enter(&self) -> There {
-        There(Here(EAST.replace(self.0), SECOND.replace(self.1), tz::know(self.2.clone()), 0, self.4), crate::rare::Digits::new(self.3, self.4))
+        There(Here(EAST.replace(self.0), SECOND.replace(self.1), tz::know(self.2.clone()), 0, self.4, self.5), crate::rare::Digits::there(self.3, self.4, self.5))
     }
 }
 impl Drop for There {
@@ -727,7 +727,7 @@ pub(crate) fn read<T>(cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session
 pub(crate) fn enter(s: &Session, now: &str) -> Result<There, String> {
     let east = tz::of(s)?;
     let later = tz::is_named(east) && seconds(now.as_bytes()).is_some_and(|n| tz::local(n, east).1);
-    Ok(Here(east, later, tz::known(), crate::rare::div(), crate::rare::number()).enter())
+    Ok(Here(east, later, tz::known(), crate::rare::div(), crate::rare::number(), crate::rare::zeros()).enter())
 }
 
 /// Run a write in the session's time; its batch is in UTC.

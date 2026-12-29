@@ -343,7 +343,7 @@ pub(crate) fn as_united(v: &mut Value, k: &Kind) {
         }
         Kind::Dec { .. } => crate::query::fit_scale(v, k, &Expr::Star),
         Kind::DateTime { fsp } => {
-            if let Some(t) = crate::dates::fit(v, Some(*fsp)) {
+            if let Some(t) = crate::dates::fit_stored(v, Some(*fsp)) {
                 *v = Value::Text(t);
             }
         }
