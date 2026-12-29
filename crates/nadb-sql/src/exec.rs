@@ -511,17 +511,7 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
             let id = rd.get(&catalog_next_id_key()).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())).unwrap_or(1);
             names_once(ct)?;
             crate::catalog::check_column_exprs(ct)?;
-            let mut def = TableDef::new(ct, id, &name)?; // validate before writing
-            // The index MySQL adds for a foreign key none serves: written
-            // into the stored statement, so it is made with the table and
-            // never at a later load (M3.7).
-            let fk_sql = crate::alter::with_fk_indexes(ct, &def)?;
-            if let Some(t) = &fk_sql {
-                let Some(Stmt::CreateTable(ct2)) = crate::parse_script(t).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
-                    return Err("CREATE TABLE with its foreign-key indexes did not read back".into());
-                };
-                def = TableDef::new(&ct2, id, &name)?;
-            }
+            let (def, fk_sql) = as_made(ct, id, &name)?; // validate before writing
             if ct.temporary { crate::checks::validate(&def, &Catalog::default())? } else { crate::checks::validate(&def, cat)? }
             if s.offset != 0 {
                 crate::zone::refuse_default(&def, None)?;
@@ -584,6 +574,19 @@ fn execute_inner(stmt: &Stmt, sql: &str, cat: &Catalog, rd: &dyn Reader, ctx: &m
         Stmt::Other(w) => return Err(format!("{} is not a write statement nadb executes", w)),
     };
     Ok((batch, out))
+}
+
+/// The table a CREATE TABLE makes. With it, if it has a foreign key that no
+/// index of its own serves, the statement with the one MySQL adds: that is
+/// what is stored, so it is made with the table and never at a later load
+/// (M3.7).
+pub fn as_made(ct: &ast::CreateTable, id: u32, name: &str) -> Result<(TableDef, Option<String>), String> {
+    let def = TableDef::new(ct, id, name)?;
+    let Some(sql) = crate::alter::with_fk_indexes(ct, &def)? else { return Ok((def, None)) };
+    let Some(Stmt::CreateTable(ct)) = crate::parse_script(&sql).map_err(|e| e.to_string())?.into_iter().next().map(|p| p.stmt) else {
+        return Err("CREATE TABLE with its foreign-key indexes did not read back".into());
+    };
+    Ok((TableDef::new(&ct, id, name)?, Some(sql)))
 }
 
 /// No column and no key has the name of another. (Asked of a statement, not

@@ -267,6 +267,24 @@ fn keys_are_checked_as_the_file_says_and_looked_at_in_the_end() {
     });
 }
 
+/// A foreign key without a KEY of its own, as people write it: nadb adds the
+/// index, as MySQL does, and that is no difference. Any other is.
+#[test]
+fn an_index_added_for_a_foreign_key_is_no_difference() {
+    with_node("added", |run, dir| {
+        let dump = "CREATE TABLE pa (a INT PRIMARY KEY);\nCREATE TABLE m (a INT PRIMARY KEY, v INT, w INT, CONSTRAINT f FOREIGN KEY (v) REFERENCES pa (a), FOREIGN KEY (w) REFERENCES pa (a));\nINSERT INTO m VALUES (1, NULL, NULL);\n";
+        let (ok, out) = restore(run, dir, dump.as_bytes(), &[]);
+        assert!(ok && out.contains("2 of 2 tables"), "{}", out);
+        assert!(run(&["sql", "SHOW CREATE TABLE m", "--db", "a"]).1.contains("KEY `f` (`v`)"), "the index is there");
+        // The file does not name the index: with it, it is the same table.
+        for (change, same) in [("", true), ("ALTER TABLE m ADD KEY more (a, w)", false), ("ALTER TABLE m DROP KEY more", true), ("ALTER TABLE m RENAME INDEX f TO g", false)] {
+            assert!(change.is_empty() || run(&["sql", change, "--db", "a"]).1.contains("\"ok\":true"), "{}", change);
+            let (ok, out) = restore(run, dir, dump.as_bytes(), &["--verify-only"]);
+            assert!(ok == same && out.contains("table definition differs") != same, "{}: {}", change, out);
+        }
+    });
+}
+
 /// TIMESTAMP and DATETIME, and rows for a table of somebody else.
 #[test]
 fn times_and_tables_of_others() {

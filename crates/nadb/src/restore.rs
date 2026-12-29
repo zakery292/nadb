@@ -64,8 +64,9 @@ struct Content {
 
 impl Content {
     fn create(&mut self, ct: &nadb_sql::ast::CreateTable, name: &str) {
-        match nadb_sql::catalog::TableDef::new(ct, 0, name) {
-            Ok(t) => {
+        // (With the index that is added for a foreign key without one.)
+        match nadb_sql::exec::as_made(ct, 0, name) {
+            Ok((t, _)) => {
                 self.shape = Some(t.shape());
                 self.stamps = t.columns.iter().any(|c| c.stamp);
                 // (The columns a dump has: no hidden row id or key column.)
