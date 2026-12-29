@@ -331,3 +331,26 @@ BEGIN;
 DELETE FROM mix_a WHERE 0e0 IN (IF(g = 1, n, ?), i) -- with ["\u00a0"];
 SELECT id FROM mix_a ORDER BY id;
 ROLLBACK;
+
+-- A wrong answer can still lose another previously correct row.
+-- 1234/4054.0
+SET sql_mode='STRICT_TRANS_TABLES';
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE mix_a.y BETWEEN CAST('7' AS JSON) AND mix_a.h;
+SELECT id,o FROM mix_a ORDER BY id;
+ROLLBACK;
+-- 1234/12874.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IF(g = 1, mix_a.i, mix_a.t) IN ('', DATE'2024-05-06') ORDER BY id;
+-- 1235/3163.0
+SET sql_mode='';
+SELECT id FROM mix_a WHERE GREATEST(mix_a.d, mix_a.j) NOT BETWEEN mix_a.y AND 'x' ORDER BY id;
+-- 1236/4174.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IF(g = 1, 18446744073709551615, mix_a.t) <> DATE'2024-05-06' ORDER BY id;
+-- 1236/6946.0
+SET sql_mode='';
+SELECT id FROM mix_a WHERE IF(g = 1, mix_a.n, mix_a.e) IN ('', DATE'2024-05-06') ORDER BY id;
+-- 1236/10487.0
+SET sql_mode='';
+SELECT id FROM mix_a WHERE IF(g = 1, mix_a.t, mix_a.f) IN (DATE'2024-05-06', mix_a.e) ORDER BY id;
