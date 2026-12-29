@@ -354,3 +354,86 @@ SELECT id FROM mix_a WHERE IF(g = 1, mix_a.n, mix_a.e) IN ('', DATE'2024-05-06')
 -- 1236/10487.0
 SET sql_mode='';
 SELECT id FROM mix_a WHERE IF(g = 1, mix_a.t, mix_a.f) IN (DATE'2024-05-06', mix_a.e) ORDER BY id;
+
+-- A wrong answer can still lose another previously correct row.
+-- 1234/6307.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE WHEN g = 1 THEN mix_a.d WHEN id > 4 THEN mix_a.d ELSE mix_a.n END) k FROM mix_a ORDER BY id;
+-- 1234/11228.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.n = IF(g = 1, mix_a.u, TIME'10:11:12')) k FROM mix_a ORDER BY id;
+-- 1234/13217.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = COALESCE(mix_a.h, mix_a.m, TIMESTAMP'2024-05-06 00:00:00')) k FROM mix_a ORDER BY id;
+-- 1234/16029.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.d = GREATEST(DATE'2024-05-06', mix_a.j)) k FROM mix_a ORDER BY id;
+-- 1234/20035.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE WHEN g = 1 THEN TIMESTAMP'2024-05-06 00:00:00' WHEN id > 4 THEN mix_a.i ELSE mix_a.i END) k FROM mix_a ORDER BY id;
+-- 1235/3862.0
+SET sql_mode='';
+SELECT id FROM mix_a WHERE NULLIF(mix_a.h, mix_a.i) IN (GREATEST(mix_a.t, mix_a.t), mix_a.m) ORDER BY id;
+-- 1235/5824.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.d = NULLIF(DATE'2024-05-06', mix_a.h)) k FROM mix_a ORDER BY id;
+-- 1235/7998.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE g WHEN 1 THEN mix_a.t WHEN 2 THEN mix_a.d END) k FROM mix_a ORDER BY id;
+-- 1235/8110.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.b = CASE g WHEN 1 THEN TIME'10:11:12' WHEN 2 THEN mix_a.e END) k FROM mix_a ORDER BY id;
+-- 1235/8279.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE g WHEN 1 THEN mix_a.u WHEN 2 THEN mix_a.m END) k FROM mix_a ORDER BY id;
+-- 1235/9143.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE WHEN g = 1 THEN mix_a.d WHEN id > 4 THEN mix_a.e ELSE mix_a.e END) k FROM mix_a ORDER BY id;
+-- 1235/12320.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE GREATEST(mix_a.j, DATE'2024-05-06') BETWEEN mix_a.f AND b'110111' ORDER BY id;
+-- 1235/14814.0
+SET sql_mode='';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.n = IF(g = 1, mix_a.t, TIME'10:11:12')) k FROM mix_a ORDER BY id;
+-- 1235/15255.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.y = CASE WHEN g = 1 THEN mix_a.d WHEN id > 4 THEN mix_a.e ELSE mix_a.e END) k FROM mix_a ORDER BY id;
+-- 1235/20149.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE NULLIF(mix_a.h, mix_a.b) NOT BETWEEN mix_a.t AND TIMESTAMP'2024-05-06 00:00:00' ORDER BY id;
+-- 1236/4392.0
+SET sql_mode='';
+SELECT id FROM mix_a ORDER BY COALESCE(mix_a.b, ?, mix_a.t), id -- with [""];
+-- 1236/6155.0
+SET sql_mode='';
+SELECT id FROM mix_a ORDER BY COALESCE(mix_a.n, ?, mix_a.t) DESC, id -- with ["x"];
+-- 1236/7730.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.t = NULLIF(TIMESTAMP'2024-05-06 00:00:00', mix_a.h)) k FROM mix_a ORDER BY id;
+-- 1236/10277.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.m = GREATEST(mix_a.d, mix_a.e)) k FROM mix_a ORDER BY id;
+-- 1236/15478.0
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, (SELECT COUNT(*) FROM mix_b WHERE mix_b.m = GREATEST(TIMESTAMP'2024-05-06 00:00:00', mix_a.e)) k FROM mix_a ORDER BY id;
+
+-- Nested comparisons with SET and TIMESTAMP. Check every row after
+-- each write, including a strict write which must fail atomically.
+CREATE TABLE mix_nested (id INT PRIMARY KEY, g INT, i INT, o INT, n DECIMAL(8,2), f DOUBLE, z TIMESTAMP NULL, j JSON, e ENUM('x','0','abc'), s SET('x','0','abc'), d DATE, y YEAR, h TIME);
+INSERT INTO mix_nested SELECT id,g,i,o,n,f,m,j,e,CASE id WHEN 1 THEN '0' WHEN 2 THEN 'x' WHEN 3 THEN 'abc' WHEN 5 THEN 'x,abc' WHEN 6 THEN '' END,d,y,h FROM mix_a;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_nested WHERE s IN (d, IF(g=1,y,h)) ORDER BY id;
+SELECT id FROM mix_a WHERE m NOT BETWEEN j AND GREATEST(m,j) ORDER BY id;
+BEGIN;
+DELETE FROM mix_nested WHERE i NOT IN (CASE g WHEN 1 THEN j WHEN 2 THEN z END, e);
+SELECT id,o FROM mix_nested ORDER BY id;
+ROLLBACK;
+BEGIN;
+DELETE FROM mix_nested WHERE n NOT BETWEEN IF(g=1,s,j) AND z;
+SELECT id,o FROM mix_nested ORDER BY id;
+ROLLBACK;
+SET sql_mode='';
+BEGIN;
+UPDATE mix_nested SET o=o+1 WHERE GREATEST(j,z) NOT IN (f,z);
+SELECT id,o FROM mix_nested ORDER BY id;
+ROLLBACK;

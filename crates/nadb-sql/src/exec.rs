@@ -3472,6 +3472,25 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
         assert_eq!(flags("SELECT id FROM t UNION SELECT 1"), [1]);
     }
 
+    #[test]
+    fn unstable_bit_date_case_cannot_choose_rows() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, g INT, b BIT(8))").unwrap();
+        run(&db, "INSERT INTO t VALUES (1,1,0),(2,2,55),(3,1,7)").unwrap();
+        for sql in [
+            "DELETE FROM t WHERE id > 0 AND CASE WHEN g=1 THEN DATE'2024-05-06' ELSE b END <= '7.0'",
+            "SELECT id FROM t ORDER BY CASE g WHEN 1 THEN b WHEN 2 THEN TIME'10:11:12' END DESC, id",
+            "SELECT id, DENSE_RANK() OVER (ORDER BY CASE WHEN g=1 THEN TIMESTAMP'2024-05-06 00:00:00' ELSE b END) FROM t",
+        ] {
+            let error = match crate::parse_script(sql).unwrap().remove(0).stmt {
+                Stmt::Select(sel) => crate::query::select(&sel, &Catalog::load(&db).unwrap(), &db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).err().unwrap(),
+                _ => run(&db, sql).unwrap_err(),
+            };
+            assert!(error.contains("not supported yet"), "{sql}: {error}");
+        }
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id").into_iter().flatten().collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
     /// A scalar subquery as a column is of its column's type, as MySQL
     /// (it was a text or a BIGINT); and a COALESCE that is added or
     /// multiplied is the value it takes, all its digits.
