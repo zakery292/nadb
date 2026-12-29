@@ -14,6 +14,7 @@ static WHY: Mutex<String> = Mutex::new(String::new());
 /// in the file too, until a person says that it was seen: people restart nodes
 /// just then. Those that had not crashed, or came later, have it from the
 /// others (`heard`), and so that it was seen.
+#[derive(Clone)]
 struct WentOn {
     /// Unix seconds, all after `seen`.
     times: Vec<u64>,
@@ -111,14 +112,20 @@ pub fn load(dir: &Path) {
     }
 }
 
-/// The file says what `WENT_ON` does.
-fn save(dir: &Path) -> io::Result<()> {
+/// Serialize writers. STATUS can still read the last durable state during I/O.
+fn update(dir: &Path, change: impl FnOnce(&mut WentOn) -> bool) -> io::Result<()> {
     let _one = SAVING.lock().unwrap_or_else(|p| p.into_inner());
-    let text = {
-        let k = kept();
-        let seen = if k.seen > 0 { format!("seen {} {} UTC\n", k.seen, when(k.seen)) } else { String::new() };
-        k.times.iter().fold(seen, |s, t| s + &format!("{t} {} UTC: {LOST}\n", when(*t)))
-    };
+    let mut next = kept().clone();
+    if change(&mut next) {
+        save(dir, &next)?;
+        *kept() = next;
+    }
+    Ok(())
+}
+
+fn save(dir: &Path, k: &WentOn) -> io::Result<()> {
+    let seen = if k.seen > 0 { format!("seen {} {} UTC\n", k.seen, when(k.seen)) } else { String::new() };
+    let text = k.times.iter().fold(seen, |s, t| s + &format!("{t} {} UTC: {LOST}\n", when(*t)));
     let tmp = dir.join("went-on.tmp");
     let mut f = File::create(&tmp)?;
     f.write_all(text.as_bytes())?;
@@ -127,36 +134,27 @@ fn save(dir: &Path) -> io::Result<()> {
     disk::sync_dir(dir)
 }
 
-fn save_or_say(dir: &Path) {
-    if let Err(e) = save(dir) {
-        eprintln!("nadb: {}: {e}. After the next start this node may not know of it", dir.join(FILE).display());
-    }
-}
-
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_secs())
 }
 
-/// Said by the loop, which does not wait for the disk.
+/// The loop must record the warning before going on with the recovered log.
 pub fn went_on(dir: &Path) {
-    {
-        let mut k = kept();
+    update(dir, |k| {
         // (Whatever the clock says, it is after what was seen.)
         let at = unix_now().max(k.seen + 1);
         k.times.push(at);
-    }
+        true
+    }).unwrap_or_else(|e| crate::die(&format!("cannot record recovery in {}: {e}", dir.join(FILE).display())));
     eprintln!("nadb: {LOST}");
-    let dir = dir.to_path_buf();
-    std::thread::spawn(move || save_or_say(&dir));
 }
 
 /// What another node's STATUS says of it (room.rs asks every two seconds).
 pub fn heard(status: &str) {
+    let Some(dir) = DIR.get() else { return };
     let n = |k| crate::field(status, k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    if take_over(&mut kept(), n("went_on"), n("went_on_seen")) {
-        if let Some(dir) = DIR.get() {
-            save_or_say(dir);
-        }
+    if let Err(e) = update(dir, |k| take_over(k, n("went_on"), n("went_on_seen"))) {
+        eprintln!("nadb: {}: {e}. Will try again on the next status", dir.join(FILE).display());
     }
 }
 
@@ -177,12 +175,10 @@ fn take_over(k: &mut WentOn, last: u64, seen: u64) -> bool {
 
 /// `nadb status --seen`: all up to now. The others hear of it.
 pub fn seen(dir: &Path) -> io::Result<()> {
-    {
-        let mut k = kept();
+    update(dir, |k| {
         let to = unix_now().max(k.times.last().copied().unwrap_or(0));
-        take_over(&mut k, 0, to);
-    }
-    save(dir)
+        take_over(k, 0, to)
+    })
 }
 
 fn when(secs: u64) -> String {
@@ -234,17 +230,82 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let at = 1_766_998_800;
         *kept() = WentOn { times: vec![at - 3_600, at], seen: 5 };
-        save(&d).unwrap();
+        save(&d, &kept()).unwrap();
         *kept() = WentOn { times: vec![], seen: 0 };
         load(&d); // the next start
         assert!(json().ends_with("\"went_on\":1766998800,\"went_on_times\":2,\"went_on_seen\":5"), "{}", json());
         let said = told_by(&[(0, at, 2), (2, at - 1, 1)]).unwrap();
         assert!(said.starts_with("Nodes 0 and 2 say, 2 times, last at 2025-12-29 09:00:00 UTC: a majority"), "{said}");
+        // A failed acknowledgement must not hide the warning in STATUS.
+        assert!(seen(&d.join("missing")).is_err());
+        assert_eq!(kept().times, [at - 3_600, at]);
         seen(&d).unwrap();
         *kept() = WentOn { times: vec![], seen: 0 };
         load(&d);
         assert!(kept().seen > at && kept().times.is_empty() && told_by(&[]).is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Stop a separate process at the file sync and just after the recovery
+    /// callback returns. It must never return with a warning still waiting for disk.
+    #[test]
+    fn a_second_crash_cannot_erase_a_reported_recovery() {
+        use std::{env, fs, process::Command, sync::Arc, thread};
+
+        const CHILD: &str = "NADB_TEST_RECOVERY_CHILD";
+        struct Gate(PathBuf);
+        impl disk::Watch for Gate {
+            fn takes(&self, n: usize) -> usize { n }
+            fn change(&self, change: disk::Change<'_>, act: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+                if matches!(change, disk::Change::Sync { .. }) {
+                    fs::write(self.0.join("syncing"), "")?;
+                    while !self.0.join("allow").exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                act()?;
+                if matches!(change, disk::Change::SyncDir { .. }) {
+                    fs::write(self.0.join("synced"), "")?;
+                }
+                Ok(())
+            }
+        }
+
+        if let Some(dir) = env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            disk::watch(&dir, Some(Arc::new(Gate(dir.clone()))));
+            went_on(&dir);
+            fs::write(dir.join("returned"), json()).unwrap();
+            loop { thread::park(); }
+        }
+
+        for allow in [false, true] {
+            let dir = env::temp_dir().join(format!("nadb-recovery-{}-{allow}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            if allow {
+                fs::write(dir.join("allow"), "").unwrap();
+            }
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "waiting::tests::a_second_crash_cannot_erase_a_reported_recovery"])
+                .env(CHILD, &dir).spawn().unwrap();
+            let at = Instant::now();
+            while at.elapsed() < Duration::from_secs(10) && !dir.join("returned").exists() {
+                if !allow && dir.join("syncing").exists() {
+                    thread::sleep(Duration::from_millis(100));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let returned = dir.join("returned").exists();
+            let syncing = dir.join("syncing").exists();
+            let synced = dir.join("synced").exists();
+            let saved = fs::read_to_string(dir.join(FILE)).is_ok_and(|s| s.contains(LOST));
+            fs::remove_dir_all(dir).unwrap();
+            assert!(!returned || (synced && saved), "recovery was reported before the warning was durable");
+            assert!(syncing && returned == allow && saved == allow);
+        }
     }
 
     #[test]
