@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn insert_ids_dates_and_intervals_as_mysql() {
-        let mut d = Db::new();
+        let d = Db::new();
         d.ok("CREATE TABLE n (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, v INT)");
         d.ok("INSERT INTO n VALUES (1, 1, 1), (2, 2, 1)");
         // (Rows, LAST_INSERT_ID() if one was made, the last row's id.)
