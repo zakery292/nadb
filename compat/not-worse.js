@@ -19,12 +19,8 @@
 // (each with a GATE_PORT of its own, 10 apart).
 // GATE_KEEP=FILE: every answer of the three goes there.
 //
-// Form p keeps one statement for each text (COALESCE(y, ?) is given '9.5',
-// then 'x', and tables change in between), so what came before counts. All
-// three must have the same history: MySQL is asked every case then, not only
-// those that differ. (Asked only those, a run called 38 answers worse that
-// were not.) GATE_FRESH=1: a new statement each time; then, and without p,
-// MySQL is asked what differs and shared refusals. GATE_WHOLE=1 asks every case.
+// Form p keeps one statement for each SQL text through both modes.
+// GATE_FRESH=1 prepares afresh. MySQL always receives the entire list.
 //
 // A database gate_<port>_<pid> on all three, dropped at the end.
 // Exit code: 0 none, 1 some, 2 it could not be measured.
@@ -175,9 +171,7 @@ async function withNode(what, say) {
 /// Does this program ask for --new-cluster?
 const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
-const WHOLE = process.env.GATE_WHOLE === '1' || FORMS.includes('p') && !process.env.GATE_FRESH;
-const refusal = x => /^(?:CREATE )?E\d+$/.test(x);
-const same = (x, y) => x === y || refusal(x) && refusal(y);
+const { same, record, publish } = require('./absolute');
 let EX, mysql, total = 0;
 (async () => {
   mysql = require('mysql2/promise');
@@ -196,19 +190,22 @@ let EX, mysql, total = 0;
   for (const k of expected) if (!a[k]?.length || !b[k]?.length) throw new Error('missing answer ' + k);
   const differ = new Set([...expected].filter(k => a[k].length !== b[k].length || a[k].some((x, i) => !same(x, b[k][i]))));
   const number = Object.keys(a).filter(k => !differ.has(k) && a[k].some((x, i) => x !== b[k][i])).length;
-  const ask = new Set([...expected].filter(k => WHOLE || differ.has(k) || a[k].some(refusal) || b[k].some(refusal)));
-  const m = ask.size ? await measure(MY, k => ask.has(k), 'MySQL') : {};
+  const m = await measure(MY, () => true, 'MySQL');
+  const report = {};
   if (process.env.GATE_KEEP) fs.writeFileSync(process.env.GATE_KEEP, JSON.stringify([a, b, m]));
   let worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
-  for (const k of ask) {
+  for (const k of expected) {
     if (!m[k]?.length) throw new Error('missing MySQL answer ' + k);
-    if (m[k][0].startsWith('CREATE')) { none++; continue; }
+    const [mode, form] = k.split('\t');
+    record(report, mode + ' ' + form, 'OLD', a[k], m[k], form === 'd');
+    record(report, mode + ' ' + form, 'NEW', b[k], m[k], form === 'd');
+    if (m[k][0].startsWith('CREATE ')) { none++; continue; }
     const n = Math.max(a[k].length, b[k].length, m[k].length), at = (l, i) => l.length === 1 && n > 1 ? l[0].replace('CREATE ', '') : l[i];
     let bad = false, good = false, both = false;
     for (let i = 0; i < n; i++) {
       const [x, y, z] = [at(a[k], i), at(b[k], i), at(m[k], i)];
       if (same(x, y)) {
-        if (refusal(x) && !refusal(z)) both = true;
+        if (!same(x, z)) both = true;
         continue;
       }
       if (same(y, z)) { good = true; continue; }
@@ -221,6 +218,7 @@ let EX, mysql, total = 0;
   }
   console.log(`${EX.length} expressions, ${Object.keys(a).length} cases, ${differ.size} differ: ${worse} worse (${exprs.size} expressions; answers by form ${JSON.stringify(forms)}), ${better} only better, ${neither} both wrong, ${none} that MySQL does not take as a table, ${number} differ only in the number of the error`);
   console.log('Measured ' + total + ' of ' + total + ' cases, including ' + none + ' MySQL table refusals');
+  publish(report);
   process.exitCode = worse ? 1 : 0;
 })().catch(e => {
   console.error('NOT MEASURED:', e.message || e);

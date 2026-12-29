@@ -72,14 +72,14 @@ start() { # NAME PORT
   tail -5 "./$1.log" >&2; no "$1 did not start"
 }
 start old $port; start new $((port + 10))
-node "$root/compat/value-order.js" $port $((port + 10)) "$my" > "./value-order.txt" 2> "./value-order.err" & pids+=($!); wait $!; r=$?; unset 'pids[-1]'
+GATE_REPORT=./totals.value node "$root/compat/value-order.js" $port $((port + 10)) "$my" > "./value-order.txt" 2> "./value-order.err" & pids+=($!); wait $!; r=$?; unset 'pids[-1]'
 cat "./value-order.txt"; [ $r -gt 1 ] && tail -5 "./value-order.err"
 said value-order $r
 kill "${pids[@]}" 2>/dev/null; wait; pids=()
 
 run=()
 for ((k = 0; k < parts; k++)); do
-  GATE_PORT=$((port + 10 * k)) GATE_PART=$k/$parts GATE_KEEP="./answers.$k" node "$root/compat/not-worse.js" "./old" "./new" "$my" ${LIST:+"$LIST"} > "./part.$k" 2> "./err.$k" &
+  GATE_REPORT="./totals.$k" GATE_PORT=$((port + 10 * k)) GATE_PART=$k/$parts GATE_KEEP="./answers.$k" node "$root/compat/not-worse.js" "./old" "./new" "$my" ${LIST:+"$LIST"} > "./part.$k" 2> "./err.$k" &
   run+=($!); pids+=($!)
 done
 for ((k = 0; k < parts; k++)); do
@@ -89,4 +89,7 @@ for ((k = 0; k < parts; k++)); do
 done
 echo "all answers: $out"
 case $worst in 0) echo "NOT WORSE" ;; 1) echo "WORSE" ;; *) echo "NOT MEASURED: no pass" ;; esac
+if [ "$worst" -lt 2 ]; then
+  node "$root/compat/absolute.js" ./totals.* || exit 2
+fi
 exit "$worst"

@@ -23,7 +23,7 @@ for (const c of ['a', 'm']) E.push(`${c} = ?`, `${c} < ?`, `NOT (${c} >= ?)`);
 const T = { overflow: 8400000, stamp: '2024-01-01 10:00:00', clock: '10:00:00', zero: 0, nil: null, bad: 'x', day: '2024-01-01' };
 const time = ['NULLIF(m, ?) IS NULL', 'IF(NULLIF(m, ?) IS NULL,1,0)=1', 'CASE WHEN NULLIF(m, ?) IS NULL THEN 1 ELSE 0 END=1',
   "COALESCE(NULLIF(m, ?),'00:00:00')='00:00:00'", 'IFNULL(NULLIF(m, ?),0)=0'];
-const only = [...E, ...time].filter(e => !process.env.EXPR || e === process.env.EXPR);
+const only = [...new Set([...E, ...time])].filter(e => !process.env.EXPR || e === process.env.EXPR);
 function histories(e) {
   if (!time.includes(e)) return Object.keys(V).map(a => [[a], Object.keys(V), V]);
   return Object.keys(T).flatMap(a => Object.keys(T).map(b => [[a, b], [a, b], T]));
@@ -49,10 +49,14 @@ async function one([n, port], part, of) {
 function verdict([p, n, m], allow, log = console.log) {
   const gone = r => r.startsWith('E') ? [] : [...'1234567'].filter(i => !r.includes(i));
   const c = { cases: 0, same: 0, bothWrong: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, newBetter: 0, allowed: 0 };
-  const worse = [], by = {};
+  const worse = [], by = {}, report = {};
+  const { record, publish } = require('./absolute');
   for (const k of Object.keys(m)) {
     c.cases++;
+    const group = k.split(' | ')[0] + ' kept DELETE';
     if (!(k in p) || !(k in n)) throw new Error('missing answer ' + k);
+    record(report, group, 'OLD', [p[k]], [m[k]], true);
+    record(report, group, 'NEW', [n[k]], [m[k]], true);
     if (p[k] === n[k] && p[k] !== m[k]) c.bothWrong++;
     else if (p[k] === n[k]) c.same++;
     const expected = gone(m[k]), extra = r => gone(r).filter(i => !expected.includes(i));
@@ -81,6 +85,7 @@ function verdict([p, n, m], allow, log = console.log) {
   for (const line of worse) log(line);
   for (const [k, v] of Object.entries(by)) log(`${v.length} x ${k} | ${v.slice(0, 3).join(' ; ')}`);
   log('Measured ' + c.cases + ' of ' + c.cases + ' cases');
+  publish(report, log);
   return c.newTooMany || c.newWorse > c.allowed ? 1 : 0;
 }
 

@@ -156,7 +156,7 @@ test('a kept DELETE fails for fewer rows, and allows only a named refusal with b
   assert.throws(() => verdict([{}, {}, {}]), /nothing was measured/);
 });
 
-test('value-order exits 1 when only the new program refuses', () => {
+test('value-order counts a repeated expression once and fails when only the new program refuses', () => {
   // Run the CLI with a stand-in driver. No socket or database is needed.
   const result = require('child_process').spawnSync(process.execPath, ['-e', `
     require('mysql2/promise').createConnection = async ({ port }) => ({
@@ -169,7 +169,7 @@ test('value-order exits 1 when only the new program refuses', () => {
     });
     process.argv.splice(1, 0, require.resolve('./value-order'), '24000', '24001', '24002');
     require('module').runMain();
-  `], { cwd: __dirname, env: { ...process.env, EXPR: 'y = ?', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
+  `], { cwd: __dirname, env: { ...process.env, EXPR: 'NOT (? BETWEEN d AND 5)', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
   assert.equal(result.status, 1, result.stderr);
   const counts = JSON.parse(result.stdout.split('\n')[0]);
   assert.equal(counts.newTooMany, 0);
@@ -202,6 +202,7 @@ function gate(t, fault, list = ['d + 1']) {
     "    if (fault === 'disconnect') throw Error('lost connection');",
     "    if (fault === 'busy') throw { errno: 1105, message: 'server busy' };",
     "    if (fault === 'refusal' && port !== 24002) throw { errno: 1292 };",
+    "    if (fault === 'sameWrong') return [[[port === 24002 ? 1 : 0]]];",
     "    return [[args]];",
     "  } };",
     "};",
@@ -257,4 +258,25 @@ test('the same refusal from both versions still counts when MySQL accepts', t =>
   require('./value-order').verdict([{q: 'E1292'}, {q: 'E1292'}, {q: '123'}], null, x => lines.push(x));
   assert.equal(JSON.parse(lines[0]).bothWrong, 1);
   assert.equal(JSON.parse(lines[0]).same, 0);
+});
+
+test('two equal wrong values count against MySQL on the final line', t => {
+  const r = gate(t, 'sameWrong');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /2 both wrong/);
+  const last = r.stdout.trim().split('\n').at(-1);
+  for (const mode of ['strict', 'loose']) {
+    const part = last.split(' | ').find(p => p.startsWith(mode + ' p '));
+    assert.match(part, /OLD differs from MySQL: 1 of 1 cases/);
+    assert.match(part, /NEW differs from MySQL: 1 of 1 cases/);
+  }
+});
+
+test('DELETE differences are classified by the rows lost and by refusals', () => {
+  const { record, describe } = require('./absolute'), report = {};
+  for (const side of ['OLD', 'NEW']) {
+    for (const [got, expected] of [['left 2,3','left 1,3'], ['left 1,2','left 2'], ['E1292','left 1'], ['left 1','E1292'], ['left 1','left 1']])
+      record(report, 'strict d', side, [got], [expected], true);
+  }
+  assert.match(describe(report), /NEW differs from MySQL: 4 of 5 cases .*too many 1, too few 1, refuses 1, runs where refused 1/);
 });

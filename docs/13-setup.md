@@ -259,9 +259,10 @@ Each run keeps its log and both programs there. Without `OUT` it makes a tempora
 A missing or empty list supplied with `LIST`, a broken connection, a busy server or a prepared
 statement limit makes the check exit 2. A supplied list must have at least one expression in
 each partition. Use `PARTS=1` for a single expression. Each partition reports the number of cases
-measured. A MySQL refusal to create the table counts as a table refusal. The checker compares
-the errors shared by both programs with MySQL and counts shared refusals where MySQL succeeds
-as both wrong. Each prepared SQL text keeps its connection through both modes.
+measured. A MySQL refusal to create the table counts as a table refusal. MySQL receives every case. The final line shows how often each version differs from
+MySQL per mode and form, even when both versions give the same wrong value. DELETE counts
+distinguish extra deletions, missed deletions, refusals, and execution where MySQL refuses.
+A different set of remaining rows counts as extra deletions if any expected row is missing. Each prepared SQL text keeps its connection through both modes.
 
 For `NULLIF` of a TIME the check repeats pairs of values across the table change, including
 an out-of-range number followed by a timestamp. A kept DELETE fails the check for any newly deleted row that the old version and MySQL keep. It also fails
