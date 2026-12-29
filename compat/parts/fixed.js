@@ -2,6 +2,7 @@
 // of the columns are compared too.
 const list = (name, about, tables) => ({ name: 'fixed-' + name, about: 'fixed list: ' + about, file: name, tables, names: true });
 module.exports = [
+  list('mixed', 'mixed types in BETWEEN, CASE, aggregates, unions and ordering', ['mix_a', 'mix_b']),
   list('views', 'views, what they may and may not do, and what lists them', []),
   list('temporary', 'temporary tables of one connection', []),
   list('unions', 'UNION: types, order, members', ['un1', 'un2']),

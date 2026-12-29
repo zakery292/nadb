@@ -1,0 +1,97 @@
+-- Distinct numeric and text branches, empty dates and binary values.
+CREATE TABLE mix_a (id INT PRIMARY KEY, g INT, o INT, t VARCHAR(20), i INT, u BIGINT UNSIGNED, n DECIMAL(8,2), f DOUBLE, d DATE, m DATETIME, h TIME, j JSON, b BIT(8), e ENUM('x','0','abc'), y YEAR);
+INSERT INTO mix_a VALUES
+(1,1,0,'x',7,0,0,0,'2024-05-06','2024-05-06','00:00:00','0',0,'0',2024),
+(2,2,0,'0',0,18446744073709551615,7,7,NULL,'2024-05-06 10:11:12','10:11:12','"x"',55,'x',2020),
+(3,1,0,NULL,10,7,9.50,0.5,'2020-01-01',NULL,'-01:00:00','[1]',7,'abc',NULL),
+(4,2,0,'7',NULL,10,NULL,1e20,'2024-05-06','2020-01-01',NULL,'7',120,NULL,1999),
+(5,1,0,'abc',-3,NULL,-3.25,NULL,'1999-12-31','1999-12-31 23:59:59','100:00:00',NULL,10,'0',0),
+(6,2,0,'10',0,9,10,-3.25,'2024-05-07','2024-05-07 01:02:03','00:00:07','"7"',NULL,'x',2007);
+CREATE TABLE mix_b LIKE mix_a;
+INSERT INTO mix_b SELECT * FROM mix_a;
+
+-- Writes and the rows left behind.
+SET sql_mode='';
+BEGIN;
+DELETE FROM mix_a WHERE IFNULL(y, e) NOT BETWEEN t AND 0;
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+BEGIN;
+UPDATE mix_a SET o = o + 1 WHERE GREATEST(d, j) BETWEEN COALESCE(n, t, t) AND e;
+SELECT id, o FROM mix_a ORDER BY id;
+ROLLBACK;
+
+-- Types of all three operands of a range.
+SELECT id FROM mix_a WHERE CASE WHEN g = 1 THEN d WHEN id > 4 THEN d ELSE u END NOT BETWEEN m AND 18446744073709551615 ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IF(g = 1, t, f) NOT BETWEEN 7.00 AND '7.0' ORDER BY id;
+SET sql_mode='';
+SELECT id FROM mix_a WHERE CASE WHEN g = 1 THEN i WHEN id > 4 THEN m ELSE m END BETWEEN d AND t ORDER BY id;
+SELECT id FROM mix_a WHERE CASE WHEN g = 1 THEN y WHEN id > 4 THEN y ELSE TIMESTAMP'2024-05-06 00:00:00' END NOT BETWEEN t AND 7.00 ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IFNULL(i, e) NOT BETWEEN u AND m ORDER BY id;
+SELECT id FROM mix_a WHERE IF(g = 1, t, f) BETWEEN 5e-1 AND t ORDER BY id;
+SELECT id FROM mix_a WHERE CASE g WHEN 1 THEN d WHEN 2 THEN i END NOT BETWEEN 'x' AND 0.50 ORDER BY id;
+SELECT id FROM mix_a WHERE CASE g WHEN 1 THEN u WHEN 2 THEN TIME'10:11:12' END BETWEEN 'x' AND 0.50 ORDER BY id;
+SET sql_mode='';
+SELECT id FROM mix_a WHERE IF(g = 1, u, e) BETWEEN n AND j ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IF(g = 1, y, h) BETWEEN y AND '0' ORDER BY id;
+
+-- Comparison in simple CASE.
+SELECT id, CASE CASE WHEN g = 1 THEN i WHEN id > 4 THEN h ELSE TIME'10:11:12' END WHEN '0' THEN 1 WHEN CAST('7' AS JSON) THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+SET sql_mode='';
+SELECT id, CASE IF(g = 1, 7, e) WHEN 'x' THEN 1 WHEN CAST('7' AS JSON) THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+
+-- YEAR as a number and as text.
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT mix_a.id, mix_b.id FROM mix_a JOIN mix_b ON NULLIF(mix_a.y, mix_a.e) = mix_b.j ORDER BY 1, 2;
+SET sql_mode='';
+SELECT id FROM mix_a WHERE NULLIF(y, TIMESTAMP'2024-05-06 00:00:00') ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a ORDER BY NULLIF(y, TIMESTAMP'2024-05-06 00:00:00'), id;
+SELECT COUNT(*) FROM (SELECT NULLIF(y, TIMESTAMP'2024-05-06 00:00:00') v FROM mix_a UNION SELECT m FROM mix_a) z;
+
+-- Binary digits and grouping.
+SELECT COUNT(DISTINCT IF(g = 1, b, t)) FROM mix_a;
+SELECT COUNT(*) FROM (SELECT IFNULL(b, e) v FROM mix_a UNION SELECT y FROM mix_a) z;
+SELECT COUNT(*), MIN(id) FROM mix_a GROUP BY COALESCE(b, t, t) ORDER BY 2;
+SET sql_mode='';
+SELECT COUNT(DISTINCT IF(g = 1, b, e)) FROM mix_a;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT COUNT(DISTINCT CASE WHEN g = 1 THEN b WHEN id > 4 THEN b ELSE t END) FROM mix_a;
+SELECT COUNT(*), MIN(id) FROM mix_a GROUP BY CASE WHEN g = 1 THEN b WHEN id > 4 THEN b ELSE e END ORDER BY 2;
+SELECT COUNT(*), MIN(id) FROM mix_a GROUP BY CASE WHEN g = 1 THEN b WHEN id > 4 THEN t ELSE t END ORDER BY 2;
+SET sql_mode='';
+SELECT COUNT(*), MIN(id) FROM mix_a GROUP BY IF(g = 1, b, e) ORDER BY 2;
+SELECT COUNT(DISTINCT COALESCE(b, t, '0')) FROM mix_a;
+
+-- JSON mixed with text.
+SELECT id FROM mix_a ORDER BY CASE WHEN g = 1 THEN j WHEN id > 4 THEN e ELSE e END DESC, id;
+SELECT id FROM mix_a ORDER BY IF(g = 1, j, e) DESC, id;
+SELECT MIN(CASE WHEN g = 1 THEN j WHEN id > 4 THEN j ELSE t END), MAX(CASE WHEN g = 1 THEN j WHEN id > 4 THEN j ELSE t END) FROM mix_a;
+SELECT MIN(IFNULL(j, e)), MAX(IFNULL(j, e)) FROM mix_a;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT MIN(COALESCE(t, j, t)), MAX(COALESCE(t, j, t)) FROM mix_a;
+SET sql_mode='';
+SELECT COUNT(*) FROM (SELECT CASE g WHEN 1 THEN y WHEN 2 THEN CAST('7' AS JSON) END v FROM mix_a UNION SELECT y FROM mix_a) z;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT MIN(COALESCE(t, j, ?)), MAX(COALESCE(t, j, ?)) FROM mix_a -- with ["",""];
+SET sql_mode='';
+SELECT id FROM mix_a ORDER BY IFNULL(j, e), id;
+SELECT MIN(CASE WHEN g = 1 THEN j WHEN id > 4 THEN e ELSE e END), MAX(CASE WHEN g = 1 THEN j WHEN id > 4 THEN e ELSE e END) FROM mix_a;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a ORDER BY IF(g = 1, j, t) DESC, id;
+SELECT id FROM mix_a ORDER BY COALESCE(j, t, CAST('7' AS JSON)) DESC, id;
+SELECT id FROM mix_a ORDER BY CASE WHEN g = 1 THEN j WHEN id > 4 THEN t ELSE t END, id;
+SELECT id FROM mix_a ORDER BY IFNULL(j, e) DESC, id;
+SET sql_mode='';
+SELECT id FROM mix_a ORDER BY IFNULL(t, j) DESC, id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a ORDER BY CASE g WHEN 1 THEN j WHEN 2 THEN e END, id;
+
+-- Union of temporal values.
+SET sql_mode='';
+SELECT COUNT(*) FROM (SELECT COALESCE(DATE'2024-05-06', h, DATE'2024-05-06') v FROM mix_a UNION SELECT d FROM mix_a) z;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT COUNT(*) FROM (SELECT CASE g WHEN 1 THEN h WHEN 2 THEN m END v FROM mix_a UNION SELECT h FROM mix_a) z;
