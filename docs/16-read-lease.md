@@ -34,13 +34,16 @@ the port then asks the new Peacekeeper.
   timeout. Its clock is CLOCK_BOOTTIME.
 - (a) While the promise runs, a RequestVote is answered "no" in the voter's
   current term, and its term is not taken. Otherwise a pre-vote at t, an echo,
-  then the real vote would break the lease.
+  then the real vote would break the lease. The same for a request of just the
+  term the voter is in: it may have heard of that term since the promise.
+- Its own vote is a vote too: a promised voter does not stand for election,
+  whatever answers to an earlier pre-vote come in (`may_stand`, asked where
+  the vote is given). Until 29 December 2026 it did.
 - (b) After any start (clean or not), the witness included, a voter grants no
   vote or pre-vote, and takes no term from a RequestVote, until every promise
   it may have given before has run out. So a voter that promised 1000 ms and
-  restarts with `--election-ms 100` still waits 1000 ms. Its own vote is one
-  too: it does not stand for election before (until 29 December 2026 it did,
-  one election timeout of now after its start). `nadb status` shows
+  restarts with `--election-ms 100` still waits 1000 ms, before it stands for
+  election itself as well. `nadb status` shows
   such a node with `(votes in N s)`.
 - On disk: the file `promise` in the data folder holds the longest promise
   that may still run (8 bytes and a checksum, replaced whole: written to a new
