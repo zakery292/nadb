@@ -4,7 +4,7 @@ InnoDB does not take its counter back when a statement is undone. In nadb the co
 
 **Claim: they differ: a fault of nadb, open.** Steps that differ: 4, 5.
 
-MySQL 8.0.46, nadb built from commit b3c10b4, 2026-12-29T00:16Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T01:59Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

@@ -1,0 +1,90 @@
+{
+ "claim": "same",
+ "nadb_built_from": "commit f2c3a63",
+ "mysql_version": "8.0.46",
+ "made": "2026-12-29T01:59Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE)"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (1)"
+  ],
+  [
+   "A",
+   "INSERT IGNORE INTO t (k) VALUES (1)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "INSERT IGNORE INTO t (k) VALUES (1), (2), (3), (1)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "START TRANSACTION"
+  ],
+  [
+   "A",
+   "INSERT INTO t (k) VALUES (4)"
+  ],
+  [
+   "A",
+   "ROLLBACK"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "INSERT IGNORE INTO t (k) VALUES (1)"
+  ],
+  [
+   "A",
+   "SELECT LAST_INSERT_ID()"
+  ],
+  [
+   "A",
+   "SELECT * FROM t ORDER BY id"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok, 1 row(s), insert id 1",
+  "ok",
+  "1",
+  "ok, 2 row(s), insert id 3",
+  "3",
+  "ok",
+  "ok, 1 row(s), insert id 7",
+  "ok",
+  "7",
+  "ok",
+  "7",
+  "1, 1 / 3, 2 / 4, 3"
+ ],
+ "mysql": [
+  "ok",
+  "ok, 1 row(s), insert id 1",
+  "ok",
+  "1",
+  "ok, 2 row(s), insert id 3",
+  "3",
+  "ok",
+  "ok, 1 row(s), insert id 7",
+  "ok",
+  "7",
+  "ok",
+  "7",
+  "1, 1 / 3, 2 / 4, 3"
+ ]
+}

@@ -4,7 +4,7 @@ A row that updates another one was given an id, and gives it back. LAST_INSERT_I
 
 **Claim: the same on both.** Steps that differ: none.
 
-MySQL 8.0.46, nadb built from commit b3c10b4, 2026-12-29T00:17Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.46, nadb built from commit f2c3a63, 2026-12-29T01:59Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|

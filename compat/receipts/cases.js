@@ -228,7 +228,8 @@ module.exports = {
   'rows-in-list-no-date': { claim: 'differs', title: 'A text that is no date in a list of rows: MySQL passes over it, nadb refuses it',
     why: 'nadb reads (d, id) IN ((..), (..)) as d = .. AND id = .. OR ..., and = refuses the text. No wrong rows, but an error where MySQL has none. A difference of nadb, open.',
     steps: [['A', 'CREATE TABLE t (id INT PRIMARY KEY, d DATE)'], ['A', "INSERT INTO t VALUES (1, '2026-01-01')"], ['A', "SELECT id FROM t WHERE (d, id) IN (('1', 1), ('2026-01-01', 1))"]] },
-  'generation-expression-letters': { claim: 'differs', wrong: 'mysql', title: 'GENERATION_EXPRESSION: MySQL shows letters beyond ASCII wrongly',
-    why: 'MySQL reads the bytes of the text as another character set and shows two letters for one. nadb shows the letter.',
-    steps: [['A', "CREATE TABLE t (s VARCHAR(9), g INT AS (s IN ('ü', 'a')))"], ['A', "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'nadb_receipt' AND COLUMN_NAME = 'g'"]] },
+  'generation-expression-letters': { claim: 'differs', wrong: 'mysql', itself: [[2, 3]], title: 'GENERATION_EXPRESSION: MySQL shows letters beyond ASCII wrongly',
+    why: 'MySQL reads the bytes of the text as another character set and shows two letters for one, Ã¼ for ü. nadb shows the letter. Step 3 puts the letter back for the two (the bytes of ü read as latin1): then MySQL gives the text nadb gives.',
+    steps: [['A', "CREATE TABLE t (s VARCHAR(9), g INT AS (s IN ('ü', 'a')))"], ['A', "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"],
+      ['A', "SELECT REPLACE(GENERATION_EXPRESSION, CONVERT(CAST('ü' AS BINARY) USING latin1), 'ü') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"]] },
 };

@@ -1,8 +1,8 @@
 {
  "claim": "differs",
- "nadb_built_from": "commit b3c10b4",
+ "nadb_built_from": "commit f2c3a63",
  "mysql_version": "8.0.46",
- "made": "2026-12-29T00:16Z",
+ "made": "2026-12-29T02:00Z",
  "steps": [
   [
    "A",
@@ -10,15 +10,21 @@
   ],
   [
    "A",
-   "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'nadb_receipt' AND COLUMN_NAME = 'g'"
+   "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"
+  ],
+  [
+   "A",
+   "SELECT REPLACE(GENERATION_EXPRESSION, CONVERT(CAST('ü' AS BINARY) USING latin1), 'ü') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"
   ]
  ],
  "nadb": [
   "ok",
+  "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))",
   "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))"
  ],
  "mysql": [
   "ok",
-  "(`s` in (_utf8mb4\\'Ã¼\\',_utf8mb4\\'a\\'))"
+  "(`s` in (_utf8mb4\\'Ã¼\\',_utf8mb4\\'a\\'))",
+  "(`s` in (_utf8mb4\\'ü\\',_utf8mb4\\'a\\'))"
  ]
 }
