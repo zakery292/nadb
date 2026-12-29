@@ -1,22 +1,7 @@
 {
  "claim": "same",
  "nadb_built_from": "commit dfed6df (same program code as b39b0e7)",
- "mysql": [
-  "ok",
-  "ok, 2 row(s)",
-  "ok",
-  "ok",
-  "1",
-  "ok, 1 row(s)",
-  "ok, 2 row(s)",
-  "ok",
-  "ok",
-  "ok, 2 row(s)",
-  "1 / 2",
-  "2",
-  "ok, 2 row(s)",
-  "1, 7, 1 / 2, 007, 1"
- ],
+ "mysql_version": "8.0.45",
  "made": "2026-12-29T00:06Z",
  "steps": [
   [
@@ -91,6 +76,22 @@
   ]
  ],
  "nadb": [
+  "ok",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "1",
+  "ok, 1 row(s)",
+  "ok, 2 row(s)",
+  "ok",
+  "ok",
+  "ok, 2 row(s)",
+  "1 / 2",
+  "2",
+  "ok, 2 row(s)",
+  "1, 7, 1 / 2, 007, 1"
+ ],
+ "mysql": [
   "ok",
   "ok, 2 row(s)",
   "ok",
