@@ -248,6 +248,8 @@ module.exports = [
   { id: 'set-read-when-it-runs', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SET (nope|NAMES (nope|latin1|\?)|autocommit = \?|sql_select_limit = \?|last_insert_id) ?/,
     reason: 'a wrong name or value in a SET is found when it runs, not at the prepare; a parameter is taken as its value, also where MySQL takes none; SET last_insert_id is refused' },
   { id: 'column-read-when-it-runs', open: true, receipt: 'prepare-looks-up-no-names', part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /; prepare SELECT nope;/, reason: 'an unknown column is found when it runs, not at the prepare' },
+  // (MySQL refuses the prepare under ANSI_QUOTES, so the driver prepares again without it.)
+  { id: 'quoted-name-read-when-it-runs', open: true, receipt: 'prepare-looks-up-no-names', part: 'modes', kind: 'refused', sql: /^SET sql_mode = 'ANSI(_QUOTES)?'; .* after the prepare.*; SELECT CONCAT\(\?, "dq"\)$/, nadb: /^ERR 1054 Unknown column 'dq'/, reason: 'an unknown column is found when it runs, not at the prepare' },
   { id: 'prepared-use-and-begin', open: true, part: 'presets', kind: ['wrong', 'code', 'accepted', 'refused', 'type', 'digits'], sql: /^binary: .*; prepare (USE|START) /, mysql: /^ERR 1295 /, reason: 'USE and START TRANSACTION can be prepared by a driver' },
   { id: 'settings-not-kept', open: true, part: 'presets', kind: 'wrong', sql: /; prepare SET (@a = LAST_INSERT_ID\(9\)|unique_checks = 0);/, when: (d) => every(d, (c) => /^(last|last_insert_id|unique_checks)$/.test(c.column)),
     reason: 'SET @a = LAST_INSERT_ID(9) does not set it for later statements, and @@unique_checks always says 1 (not only prepared)' },

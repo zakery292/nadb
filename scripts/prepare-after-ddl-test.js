@@ -41,6 +41,8 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
     ['DELETE', prepared, (t) => `DELETE FROM ${t} WHERE v = ?`, '0 rows'], ['PREPARE and EXECUTE', text, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids []'],
     ['UPDATE in a transaction', inside, (t) => `UPDATE ${t} SET hit = hit + 1 WHERE v = ?`, '0 rows'],
     ['SELECT prepared before the change', null, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids [1]'],
+    // (Between two executions its view is without the column: the parameter stays a number.)
+    ['DELETE through a view, its column gone and back', 'back', (t) => `DELETE FROM ${t}w WHERE v <> ?`, '1 rows'],
   ];
   let k = 0;
   for (const on of old ? [1] : [1 - lead, lead]) {
@@ -53,7 +55,13 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
         await ddl.query(`INSERT INTO ${t} (id, v) VALUES (1, 7), (2, 8)`);
         let a;
         try {
-          if (how) { await change(); a = await how(x)(q(t)); }
+          if (how === 'back') {
+            await ddl.query(`CREATE VIEW ${t}w AS SELECT id, v FROM ${t}`);
+            const s = await x.prepare(q(t)); await change(); await ddl.query(`ALTER TABLE ${t} RENAME COLUMN v TO w`);
+            const none = await s.execute(['007']).then(() => 'accepted', (e) => e.errno);
+            await ddl.query(`ALTER TABLE ${t} RENAME COLUMN w TO v`);
+            a = none === 1356 ? ids((await s.execute(['007']))[0]) : `${none} without the column`; await s.close();
+          } else if (how) { await change(); a = await how(x)(q(t)); }
           else { const s = await x.prepare(q(t)); await change(); a = ids((await s.execute(['007']))[0]); await s.close(); }
         } catch (e) { a = `error ${e.errno}: ${e.message}`; }
         got[a] = (got[a] || 0) + 1;
