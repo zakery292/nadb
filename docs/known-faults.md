@@ -456,6 +456,32 @@ clock comes first. The repair refuses that sort with 1235. Convert both
 arms explicitly to text for a text sort. The same query with
 utf8mb4_general_ci sorts all three clocks together.
 
+**An explicit tie-breaker cannot make every mixed temporal sort
+repeatable.** On the six rows of the
+[conditional expression test](../compat/parts/oneof.js), change the
+input from `SELECT * FROM oo ORDER BY id LIMIT 100` to the same six
+rows in descending ID order. Sort that derived table on the key below,
+then by ID. The two columns show the resulting ID sequences on MySQL
+8.0.45 under utf8mb4_0900_ai_ci. Each key also changed order under
+utf8mb4_general_ci.
+
+| Rounds | Key | Ascending input | Descending input |
+|---|---|---|---|
+| 1234 / 18087 | `CASE WHEN g=1 THEN DATE'2024-05-06' WHEN id>4 THEN d ELSE b END` | 162345 | 562143 |
+| 1234 / 20291 and 1236 / 1651 | `IF(g=1,b,TIMESTAMP'2024-05-06 00:00:00')` | 134562 | 132546 |
+| 1235 / 14247 | `CASE g WHEN 1 THEN i WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END` | 563421 | 543261 |
+| 1235 / 19580 | `CASE g WHEN 1 THEN y WHEN 2 THEN TIMESTAMP'2024-05-06 00:00:00' END DESC` | 241653 | 612453 |
+| 1236 / 2523 | `IF(g=1,DATE'2024-05-06',b)` | 612345 | 652143 |
+
+The second example also changes the DENSE_RANK values in ID order
+from 152345 to 132545. The repair returns 1235 for these order keys
+and window sorts. This covers IF between a date or timestamp literal
+and BIT, a searched CASE starting with such a literal with date or
+datetime results and a BIT fallback, and a two-arm simple CASE without
+ELSE that returns an integer column of up to 32 bits or YEAR followed
+by a timestamp literal. Projection alone remains available. Cast the
+arms explicitly to the desired common type before sorting.
+
 ### Repairs affecting the release
 
 These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
