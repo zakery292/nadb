@@ -141,6 +141,9 @@ impl Extra {
         let mut k = self.kept();
         (k.truncated, k.said_ahead) = (truncated, said);
     }
+    pub(crate) fn has_truncated(&self) -> bool {
+        self.kept().truncated.is_some()
+    }
     /// The first 1292 said since the last time this was asked.
     pub(crate) fn take_truncated(&self) -> Option<String> {
         self.kept().truncated.take()

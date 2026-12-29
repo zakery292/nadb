@@ -486,7 +486,7 @@ impl Drop for StrictWrite {
 }
 
 /// d = 'x' is another error in a write (1292) than in a query (1525).
-fn compared_in_write(e: String) -> String {
+pub(crate) fn compared_in_write(e: String) -> String {
     let now = [("Incorrect DATE value: '", "date"), ("Incorrect DATETIME value: '", "datetime")];
     let column = crate::query::COMPARED.with(|c| c.borrow_mut().take()).map_or(String::new(), |c| format!(" for column '{}'", c));
     match now.iter().find_map(|(was, is)| e.strip_prefix(was).map(|t| format!("Incorrect {} value: '{}{} at row 1", is, t, column))) {
@@ -3484,6 +3484,25 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
             ["NULL", "0"],
             ["699207266361", "0"],
         ]);
+    }
+
+    #[test]
+    fn table_date_errors_keep_their_write_context() {
+        let db = Mem::default();
+        for lax in [false, true] {
+            let session = Session { database: "app".into(), lax, ..Default::default() };
+            let error = run_as(&db, "CREATE TABLE bad(id INT PRIMARY KEY, d DATE, CHECK (d < 'x'))", &session).unwrap_err();
+            assert!(error.starts_with("Incorrect date value: 'x'"), "{error}");
+        }
+        run(&db, "CREATE TABLE t(id INT PRIMARY KEY, d DATE, g VARCHAR(60) AS (d BETWEEN CAST('x' AS DATE) AND '2024-05-00') STORED)").unwrap();
+        let error = run(&db, "INSERT INTO t(id,d) VALUES (1,'2024-01-01')").unwrap_err();
+        assert!(error.contains("at row 1"), "{error}");
+        run(&db, "CREATE TABLE c(id INT PRIMARY KEY, d DATE, s VARCHAR(20), CHECK (d BETWEEN s AND 20240101))").unwrap();
+        let error = run(&db, "INSERT INTO c VALUES (1,'2024-01-02','2024-01-02')").unwrap_err();
+        assert!(crate::checks::is_violation(&error), "{error}");
+        let error = run(&db, "INSERT INTO c VALUES (2,'2024-05-00','2024-01-02')").unwrap_err();
+        assert!(!crate::checks::is_violation(&error), "{error}");
+        assert!(rows(&db, "SELECT id FROM c").is_empty());
     }
 
     #[test]

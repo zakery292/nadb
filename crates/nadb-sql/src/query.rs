@@ -2225,7 +2225,14 @@ pub(crate) fn generate(e: &Expr, c: &crate::catalog::ColDef, t: &TableDef, vals:
     walk(e, &mut |x| texts |= matches!(x, Expr::Binary(..) | Expr::In { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::Case { .. } | Expr::Func(..)));
     let before = texts.then(|| std::mem::replace(&mut ctx.modes, modes_for(&one_source(&Arc::new(t.clone())))));
     let look = |_: Option<&str>, n: &str| t.column(n).map(|i| vals[i].clone());
-    let v = generated_value(e, t).and_then(|e| eval(&e, &look, ctx)).map_err(|e| crate::value::generated_error(&c.name, e));
+    let v = generated_value(e, t).and_then(|e| eval(&e, &look, ctx)).map_err(|e| {
+        // A delayed invalid date bound is encountered when the row
+        // is written, even though the expression belongs to the table.
+        let e = if STRICT_WRITE.get() && (e.starts_with("Incorrect DATE value:") || e.starts_with("Incorrect DATETIME value:")) {
+            format!("{} at row {}", e, row)
+        } else { e };
+        crate::value::generated_error(&c.name, e)
+    });
     if let Some(m) = before {
         ctx.modes = m;
     }

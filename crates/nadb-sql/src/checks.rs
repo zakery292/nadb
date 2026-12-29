@@ -88,7 +88,7 @@ pub(crate) fn validate(t: &TableDef, cat: &Catalog) -> Result<(), String> {
             return dup(&c.name);
         }
         if let Err(e) = &c.ready {
-            return Err(e.clone());
+            return Err(crate::exec::compared_in_write(e.clone()));
         }
     }
     if t.checks.is_empty() {
@@ -168,9 +168,12 @@ pub(crate) fn check_some(t: &TableDef, checks: &[&CheckDef], vals: &[Value], ctx
     for c in checks {
         let Ok((e, modes)) = &c.ready else { continue };
         let before = std::mem::replace(&mut ctx.modes, modes.clone());
+        // A conversion that fails inside a strict CHECK is a
+        // constraint violation. Keep any earlier column error intact.
+        let watch = crate::query::STRICT_WRITE.get() && !ctx.more.has_truncated();
         let v = crate::eval::eval(e, &look, ctx);
         ctx.modes = before;
-        if v.as_ref().is_err_and(|e| e.starts_with("Incorrect DATETIME value")) || crate::eval::truth(&v?) == Some(false) {
+        if watch && ctx.more.has_truncated() || v.as_ref().is_err_and(|e| e.starts_with("Incorrect DATETIME value")) || crate::eval::truth(&v?) == Some(false) {
             return Err(violated(&c.name));
         }
     }
