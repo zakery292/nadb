@@ -1,8 +1,8 @@
 {
  "claim": "same",
- "nadb_built_from": "commit d6f5bca",
+ "nadb_built_from": "commit 767574b",
  "mysql_version": "8.0.46",
- "made": "2026-12-29T03:47Z",
+ "made": "2026-12-29T03:57Z",
  "steps": [
   [
    "A",
