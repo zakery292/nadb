@@ -232,4 +232,12 @@ module.exports = {
     why: 'MySQL reads the bytes of the text as another character set and shows two letters for one, Ã¼ for ü. nadb shows the letter. Step 3 puts the letter back for the two (the bytes of ü read as latin1): then MySQL gives the text nadb gives.',
     steps: [['A', "CREATE TABLE t (s VARCHAR(9), g INT AS (s IN ('ü', 'a')))"], ['A', "SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"],
       ['A', "SELECT REPLACE(GENERATION_EXPRESSION, CONVERT(CAST('ü' AS BINARY) USING latin1), 'ü') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'g'"]] },
+  'name-of-a-column-and-of-an-item': { claim: 'same', title: 'A view with GROUP BY x where x is a column and also what another one is called: refused once the column is gone',
+    why: 'MySQL settles at CREATE VIEW which of the two a name is: in GROUP BY the column, in ORDER BY the item if the name stands alone. nadb looked again at each use, went over to the other one when the column was gone, and answered 10, 2 (step 6). And the order of a view was not kept: LIMIT 2 gave other rows (step 10).',
+    steps: all("SET sql_mode = ''", 'CREATE TABLE g (id INT PRIMARY KEY, a INT, x INT)', 'INSERT INTO g VALUES (1, 10, 1), (2, 10, 2)', 'CREATE VIEW v AS SELECT a AS x, COUNT(*) n FROM g GROUP BY x', 'ALTER TABLE g DROP COLUMN x', 'SELECT * FROM v',
+      'CREATE TABLE t (id INT PRIMARY KEY, a INT)', 'INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)', 'CREATE VIEW o AS SELECT id AS a, a AS b FROM t ORDER BY b', 'SELECT * FROM o LIMIT 2') },
+  'with-query-of-the-row-before': { claim: 'differs', wrong: 'mysql', itself: [[3, 4]], title: 'WITH in a subquery, read one subquery further in: MySQL gives the second row what it worked out for the first',
+    why: 'c depends on o.y, so it is another one for each row of o: up to 2 for the first row, up to 3 for the second. MySQL makes it once and says 2 for both; asked for the second row alone (step 4), or without the inner subquery (step 5), it says 3. nadb says 3 always.',
+    steps: all('CREATE TABLE o (id INT PRIMARY KEY, y INT)', 'INSERT INTO o VALUES (1, 1), (2, 2)',
+      'SELECT MAX(m) FROM (SELECT id, (WITH c AS (SELECT y + 1 n) SELECT (SELECT MAX(n) FROM c)) m FROM o) q', 'SELECT MAX(m) FROM (SELECT id, (WITH c AS (SELECT y + 1 n) SELECT (SELECT MAX(n) FROM c)) m FROM o WHERE id = 2) q', 'SELECT id, (WITH c AS (SELECT y + 1 n) SELECT MAX(n) FROM c) m FROM o') },
 };

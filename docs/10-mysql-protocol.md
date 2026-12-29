@@ -955,10 +955,13 @@ Other than MySQL:
   has 1054 where the column stands in the view's own ON.) A view made by a version before
   this does not know its columns' tables: a name in a subquery in it is still looked up at
   each use, so after a column is added, renamed or dropped make such a view again.
-- A `WITH` before a statement does not see that statement's tables. Still wrong: a `WITH`
-  inside a subquery, read in a subquery of that one, sees the tables between the two
-  (`... IN (WITH c AS (SELECT id FROM r WHERE z = 1) SELECT id FROM p WHERE id IN (SELECT
-  id FROM c))` takes `p.z`; MySQL: 1054).
+  A name that is a column and also what an item is called is settled then too, as in
+  MySQL: in `GROUP BY` it is the column; in `ORDER BY` the item if the name stands alone,
+  else the column; in `HAVING` the item, but inside an aggregate the column.
+- The `ORDER BY` of a view is that of the answer when the statement reads this view alone
+  and has no `ORDER BY`, `GROUP BY`, `HAVING`, `DISTINCT` or aggregate of its own.
+- A `WITH` before a statement does not see that statement's tables; one in a subquery sees
+  the rows around that subquery, wherever in it its name is read.
 - A view's own constants take the collation of the connection that reads it
   (MySQL: of the one that made it).
 - What a column of a derived table, or a function nadb does not know the collation

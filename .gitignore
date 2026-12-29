@@ -1,4 +1,4 @@
 target/
 CLAUDE.local.md
-compat/node_modules/
+compat/node_modules
 ui/compat.json

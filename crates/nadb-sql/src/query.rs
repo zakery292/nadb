@@ -4394,6 +4394,41 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
         } else {
             (sel, false)
         };
+        // What the subqueries in `q` name of the rows outside it.
+        let passed_to = |q: &Select| -> HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)> {
+            let mut deeper: Vec<(Option<String>, String)> = Vec::new();
+            nested_cols(q, &mut deeper);
+            if crate::zone::named() {
+                // (And which of two equal hours a TIMESTAMP is of.)
+                deeper.extend(deeper.clone().into_iter().map(|(q, n)| (q, crate::zone::second_of(&n))));
+            }
+            deeper
+                .into_iter()
+                .filter_map(|(q, n)| {
+                    let v = outer(q.as_deref(), &n)?;
+                    let (m, k) = mode_of(q.as_deref(), &n);
+                    Some(((q.as_ref().map(|q| q.to_ascii_lowercase()), n.to_ascii_lowercase()), (v, m, k)))
+                })
+                .collect()
+        };
+        let deeper;
+        let (sel, derived_outer) = if crate::parser::ANY_DEEPER.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut b = sel.clone();
+            let c = bind_deeper(&mut b, 0, &mut row_ctes, &mut |t, ids| bind_derived(&Select { from: Some(t.clone()), ..Select::nothing() }, cat, rd, s, outer, &outer_modes, ids), &|q| {
+                let mut names = Vec::new();
+                nested_cols(q, &mut names);
+                if !names.iter().any(|(q, n)| outer(q.as_deref(), n).is_some()) || !crate::views::looks_out(q, recursive_self(q).is_some(), cat, s) {
+                    return None;
+                }
+                let mut rows = OUTER_ROWS.with(|o| o.borrow().clone());
+                rows.push(passed_to(q));
+                Some(rows)
+            })?;
+            deeper = b;
+            (&deeper, derived_outer || c)
+        } else {
+            (sel, derived_outer)
+        };
         struct Forget(Vec<u64>);
         impl Drop for Forget {
             fn drop(&mut self) {
@@ -4402,10 +4437,30 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
                     for id in &self.0 {
                         c.1.remove(id);
                     }
-                })
+                });
+                AROUND.with(|a| a.borrow_mut().retain(|id, _| !self.0.contains(id)))
             }
         }
         let _forget = Forget(row_ctes.into_values().collect());
+        // Held for them while it runs, for those in its derived tables too.
+        struct Passed(bool);
+        impl Passed {
+            fn new(rows: HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)>) -> Passed {
+                let any = !rows.is_empty();
+                if any {
+                    OUTER_ROWS.with(|o| o.borrow_mut().push(rows));
+                }
+                Passed(any)
+            }
+        }
+        impl Drop for Passed {
+            fn drop(&mut self) {
+                if self.0 {
+                    OUTER_ROWS.with(|o| o.borrow_mut().pop());
+                }
+            }
+        }
+        let _passed_first = Passed::new(if derived_outer { passed_to(sel) } else { HashMap::new() });
         // Derived tables first, so binding sees their columns.
         let held;
         let (sel, cat, rd): (&Select, &Catalog, &dyn Reader) = if has_derived(sel) {
@@ -4427,35 +4482,9 @@ fn subquery_runner_with<'a>(cat: &'a Catalog, rd: &'a dyn Reader, s: &'a Session
             (cat, rd)
         };
         let (mut bound, correlated) = bind_outer(sel, cat, s, outer, &outer_modes)?;
-        // What its own subqueries name of the rows outside it, held for
-        // them while it runs.
-        let mut deeper: Vec<(Option<String>, String)> = Vec::new();
-        nested_cols(&bound, &mut deeper);
-        if crate::zone::named() {
-            // (And which of two equal hours a TIMESTAMP is of.)
-            deeper.extend(deeper.clone().into_iter().map(|(q, n)| (q, crate::zone::second_of(&n))));
-        }
-        let passed: HashMap<(Option<String>, String), (Value, Option<TextMode>, Option<Kind>)> = deeper
-            .into_iter()
-            .filter_map(|(q, n)| {
-                let v = outer(q.as_deref(), &n)?;
-                let (m, k) = mode_of(q.as_deref(), &n);
-                Some(((q.as_ref().map(|q| q.to_ascii_lowercase()), n.to_ascii_lowercase()), (v, m, k)))
-            })
-            .collect();
+        let passed = passed_to(&bound);
         let correlated = correlated || derived_outer || !passed.is_empty();
-        struct Passed(bool);
-        impl Drop for Passed {
-            fn drop(&mut self) {
-                if self.0 {
-                    OUTER_ROWS.with(|o| o.borrow_mut().pop());
-                }
-            }
-        }
-        let _passed = Passed(!passed.is_empty());
-        if !passed.is_empty() {
-            OUTER_ROWS.with(|o| o.borrow_mut().push(passed));
-        }
+        let _passed = Passed::new(passed);
         explain::subquery(correlated, block);
         if exists && bound.limit.is_none() && bound.order_by.is_empty() && bound.union.is_empty() {
             bound.limit = Some(1);
@@ -4538,12 +4567,19 @@ pub(crate) fn select_exprs(sel: &Select) -> Vec<&Expr> {
     v
 }
 
+thread_local! {
+    /// The rows around WITH queries that are read further in (bind_deeper).
+    static AROUND: std::cell::RefCell<HashMap<u64, OuterRows>> = std::cell::RefCell::new(HashMap::new());
+}
+
 /// While it lives no row is around what is read (`parser::CTE_CLOSED`).
 struct Alone(OuterRows);
 
 impl Alone {
-    fn new() -> Alone {
-        Alone(OUTER_ROWS.with(|o| o.take()))
+    /// But those that are kept for the WITH query `id`.
+    fn new(id: u64) -> Alone {
+        let kept = AROUND.with(|a| a.borrow().get(&crate::parser::cte_id(id)).cloned()).unwrap_or_default();
+        Alone(OUTER_ROWS.with(|o| o.replace(kept)))
     }
 }
 
@@ -4579,12 +4615,14 @@ fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer
             q = q2;
             c |= c2;
         }
-        if c {
+        // (What a subquery in it names of the outer row is found when that
+        // runs, but it is this row's all the same.)
+        if c || !closed && crate::views::looks_out(&q, recursive_self(&q).is_some(), cat, s) {
             **sub = q;
             // This row's own result: shared by the places that name it in
             // this row (review of 2be1523: UUID() differed), made anew
             // for the next row.
-            t.shared = t.shared.map(|id| *ids.entry(id).or_insert_with(crate::parser::next_cte_id));
+            t.shared = t.shared.map(|id| *ids.entry(crate::parser::cte_id(id)).or_insert_with(crate::parser::next_cte_id) | id & !crate::parser::cte_id(id));
             any = true;
         }
     }
@@ -4598,6 +4636,84 @@ fn bind_derived(sel: &Select, cat: &Catalog, rd: &dyn Reader, s: &Session, outer
         }
     }
     Ok((b, any))
+}
+
+/// The WITH queries of `sel` that its subqueries read, bound (by `bind`) to
+/// the row around `sel`, whose rows alone they may name: not those of `sel` or
+/// of a query between. (`by`: how far in `sel` is from the one that is run.)
+/// `named`: the rows around it, if a subquery in it may name them. True if any
+/// named that row.
+fn bind_deeper(sel: &mut Select, by: usize, ids: &mut HashMap<u64, u64>, bind: &mut dyn FnMut(&TableRef, &mut HashMap<u64, u64>) -> Result<(Select, bool), String>, named: &dyn Fn(&Select) -> Option<OuterRows>) -> Result<bool, String> {
+    let (mut any, mut bad) = (false, None);
+    let mut inside = |e: &mut Expr| {
+        let mut asks = false;
+        walk(e, &mut |x| asks |= matches!(x, Expr::Subquery(_) | Expr::Exists(_)));
+        if !asks {
+            return;
+        }
+        *e = window::replace(e, &mut |x| {
+            let mut sub = |q: &Select| {
+                let mut q = q.clone();
+                match bind_deeper(&mut q, by + 1, ids, bind, named) {
+                    Ok(c) => any |= c,
+                    Err(e) => bad = Some(e),
+                }
+                Box::new(q)
+            };
+            match x {
+                Expr::Subquery(q) => Some(Expr::Subquery(sub(q))),
+                Expr::Exists(q) => Some(Expr::Exists(sub(q))),
+                _ => None,
+            }
+        });
+    };
+    for i in sel.items.iter_mut() {
+        if let SelItem::Expr(e, _) = i {
+            inside(e);
+        }
+    }
+    for e in sel.joins.iter_mut().flat_map(|j| j.ons_mut()).chain(sel.filter.iter_mut()).chain(sel.group_by.iter_mut()).chain(sel.having.iter_mut()).chain(sel.order_by.iter_mut().map(|o| &mut o.0)) {
+        inside(e);
+    }
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    for t in sel.from.iter_mut().chain(sel.joins.iter_mut().map(|j| &mut j.table)) {
+        let depth = match t.shared {
+            Some(id) if id & crate::parser::CTE_CLOSED != 0 => continue,
+            Some(id) => crate::parser::cte_depth(id),
+            None => 0,
+        };
+        let own = depth == by && by > 0 && t.shared.is_some();
+        if own {
+            let (mut one, c) = bind(t, ids)?;
+            if let Some(bound) = one.from.take() {
+                *t = bound;
+            }
+            any |= c;
+        }
+        let Some(sub) = t.sub.as_mut() else { continue };
+        let Some(by) = (by + usize::from(t.lateral)).checked_sub(depth) else { continue };
+        let c = bind_deeper(sub, by, ids, bind, named)?;
+        any |= c;
+        if c && !own {
+            // (It reads what is this row's, so it is so as well.)
+            t.shared = t.shared.map(|id| *ids.entry(crate::parser::cte_id(id)).or_insert_with(crate::parser::next_cte_id) | id & !crate::parser::cte_id(id));
+        }
+        if own {
+            // (What a subquery in it names of the rows around it is found
+            // there: kept for when it is run, among the rows between.)
+            let rows = named(sub);
+            t.shared = t.shared.map(|id| crate::parser::cte_id(id) | crate::parser::CTE_CLOSED);
+            if let (Some(rows), Some(id)) = (rows, t.shared) {
+                AROUND.with(|a| a.borrow_mut().insert(crate::parser::cte_id(id), rows));
+            }
+        }
+    }
+    for (_, m) in sel.union.iter_mut() {
+        any |= bind_deeper(m, by, ids, bind, named)?;
+    }
+    Ok(any)
 }
 
 /// A recursive WITH query bound to the outer row: its first members as any
@@ -5588,7 +5704,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         }
         let t = if at == 0 { out.from.as_mut().expect("counted") } else { &mut out.joins[at - 1].table };
         let Some(sub) = t.sub.take() else { continue };
-        if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&id).cloned())) {
+        if let Some(held) = t.shared.and_then(|id| CTES.with(|c| c.borrow().1.get(&crate::parser::cte_id(id)).cloned())) {
             let block = explain::derived(t);
             t.cols = None;
             ov.hold(&t.name, held.0.clone(), held.1.iter());
@@ -5601,7 +5717,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
         let block = explain::derived(t);
         let names = t.cols.take();
         let (keys, on) = runs.as_mut().map(|r| (std::mem::take(&mut r.keys), r.on.clone())).unzip();
-        let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(|_| Alone::new());
+        let alone = t.shared.filter(|id| id & crate::parser::CTE_CLOSED != 0).map(Alone::new);
         let rs = match (runs, recursive_self(&sub)) {
             (Some(r), _) => Ok(r.rs),
             (_, Some(own)) => recursive(&sub, &own, names.as_deref(), cat, rd, ctx, s),
@@ -5641,7 +5757,7 @@ fn derive<'a>(sel: &Select, cat: &Catalog, rd: &'a dyn Reader, ctx: &mut Ctx, s:
             if let Some(c) = &rs.charge {
                 c.add(rs.rows.iter().map(|r| row_bytes(r)).sum())?;
             }
-            CTES.with(|c| c.borrow_mut().1.insert(id, Rc::new((columns.clone(), rs.rows.clone(), rs.charge.clone()))));
+            CTES.with(|c| c.borrow_mut().1.insert(crate::parser::cte_id(id), Rc::new((columns.clone(), rs.rows.clone(), rs.charge.clone()))));
         }
         // (Each row is let go as it is held: never both in full.)
         ov._charges.extend(rs.charge);
@@ -10557,6 +10673,43 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_an_item_of_a_view_has_too() {
+        // As MySQL: what each reads, and whether it stands on g's x.
+        for (sql, want, on_x) in [("SELECT a AS x, COUNT(*) n FROM g GROUP BY x", "10,1 10,2 1,1", true), ("SELECT a AS y, COUNT(*) n FROM g GROUP BY y", "10,2 5,1 1,1", false),
+            ("SELECT a AS x FROM g ORDER BY x DESC, id", "10 10 5 1", false), ("SELECT a AS x FROM g ORDER BY x + 0 DESC, id", "1 10 5 10", true), ("SELECT a AS y FROM g ORDER BY y + 0, id", "1 5 10 10", false), ("SELECT a AS x FROM g ORDER BY -1 * (SELECT MAX(k.x) FROM g k WHERE k.x = g.x), id LIMIT 3", "1 10 5", true),
+            ("SELECT a AS x FROM g HAVING x > 1", "10 10 5", false), ("SELECT a AS x, COUNT(*) m FROM g GROUP BY a HAVING MAX(x) > 1", "10,2 5,1 1,1", true), ("SELECT a AS y, COUNT(*) m FROM g GROUP BY a HAVING MAX(y) > 1", "10,2 5,1", false),
+            ("SELECT a AS x, COUNT(*) OVER (PARTITION BY x) r FROM g", "10,1 10,2 5,2 1,1", true), ("SELECT a AS x FROM g UNION SELECT 9 ORDER BY x", "1 5 9 10", false)] {
+            let mut db = Mem::default();
+            for sql in ["CREATE TABLE g (id INT PRIMARY KEY, a INT, x INT)", "INSERT INTO g VALUES (1, 10, 1), (2, 10, 2), (3, 5, 2), (4, 1, 7)", &format!("CREATE VIEW v AS {}", sql)] {
+                run(&mut db, sql).unwrap();
+            }
+            if sql.contains(" ORDER BY x DESC") {
+                assert_eq!(q(&db, "SELECT x FROM v LIMIT 2"), [["10"], ["10"]]);
+                assert_eq!(q(&db, "SELECT x FROM v ORDER BY x LIMIT 1"), [["1"]]);
+            }
+            let sorted = |rows: Vec<Vec<String>>| {
+                let mut r: Vec<String> = rows.into_iter().map(|r| r.join(",")).collect();
+                if !sql.contains("ORDER BY") {
+                    r.sort();
+                }
+                r
+            };
+            let want = sorted(want.split(' ').map(|r| vec![r.to_string()]).collect());
+            assert_eq!(sorted(q(&db, "SELECT * FROM v")), want, "{}", sql);
+            run(&mut db, "ALTER TABLE g DROP COLUMN x").unwrap();
+            match on_x {
+                true => assert!(q_err(&db, "SELECT * FROM v").contains("references invalid table"), "{}", sql),
+                false => assert_eq!(sorted(q(&db, "SELECT * FROM v")), want, "{}", sql),
+            }
+            if !on_x && !sql.contains("GROUP BY y") {
+                // (An item's name stays the item, but in GROUP BY.)
+                run(&mut db, "ALTER TABLE g ADD COLUMN y INT, ADD COLUMN x INT").unwrap();
+                assert_eq!(sorted(q(&db, "SELECT * FROM v")), want, "{}", sql);
+            }
+        }
+    }
+
+    #[test]
     fn a_with_query_does_not_see_the_statement_after_it() {
         let mut db = Mem::default();
         for sql in ["CREATE TABLE p (id INT PRIMARY KEY, z INT)", "CREATE TABLE r (id INT PRIMARY KEY, v INT)", "INSERT INTO p VALUES (1, 1), (2, 2)", "INSERT INTO r VALUES (1, 1), (2, 1), (3, 2)"] {
@@ -10570,7 +10723,21 @@ mod tests {
                 assert!(e.contains("nknown column"), "{} {}: {}", with, then, e);
             }
         }
-        // One in the subquery sees the row around that.
+        // One in the subquery sees the row around that, but not of the query
+        // between, also when it is read further in.
+        run(&mut db, "CREATE TABLE o (id INT PRIMARY KEY, y INT)").unwrap();
+        run(&mut db, "INSERT INTO o VALUES (1, 1), (2, 2)").unwrap();
+        for (body, want) in [("SELECT id FROM r WHERE z = 1", None), ("SELECT id FROM r WHERE p.z = 1", None), ("SELECT id FROM r WHERE y = 1", Some("1")), ("SELECT id FROM r WHERE EXISTS (SELECT 1 FROM r x WHERE x.id = r.id AND x.v = y)", Some("1")),
+            ("SELECT id FROM r WHERE EXISTS (SELECT 1 FROM r x WHERE x.v = z)", None), ("SELECT id FROM r WHERE EXISTS (SELECT 1 FROM r x WHERE x.v = z AND x.v = y)", None), ("SELECT MAX(id) id FROM r WHERE v = y", Some("2"))] {
+            for then in ["SELECT p.id FROM p WHERE p.id IN (SELECT id FROM c)", "SELECT p.id FROM p WHERE EXISTS (SELECT 1 FROM p k WHERE k.id = p.id AND k.id IN (SELECT id FROM c))", "SELECT p.id FROM p WHERE p.id IN (WITH e AS (SELECT id FROM c) SELECT id FROM e)", "SELECT p.id FROM p, LATERAL (SELECT id FROM c WHERE c.id = p.id) l"] {
+                let sql = format!("SELECT id FROM o WHERE id IN (WITH c AS ({}) {})", body, then);
+                match want {
+                    None => assert!(q_err(&db, &sql).contains("nknown column"), "{}", sql),
+                    Some("1") => assert_eq!(q(&db, &sql), [["1"]], "{}", sql),
+                    Some(_) => assert_eq!(q(&db, &sql), Vec::<Vec<String>>::new(), "{}", sql),
+                }
+            }
+        }
         assert_eq!(q(&db, "SELECT id FROM p WHERE id IN (WITH c AS (SELECT id FROM r WHERE z = 1) SELECT id FROM c)"), [["1"]]);
         assert_eq!(q(&db, "SELECT p.id, l.m FROM p, LATERAL (WITH c AS (SELECT MAX(id) m FROM r WHERE r.v = p.z) SELECT m FROM c) l ORDER BY 1"), [["1", "2"], ["2", "3"]]);
         assert_eq!(q(&db, "SELECT id FROM p WHERE EXISTS (WITH c AS (SELECT id FROM r WHERE r.id = p.id) SELECT * FROM c) ORDER BY id"), [["1"], ["2"]]);

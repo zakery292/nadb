@@ -195,7 +195,7 @@ impl View {
                 return Err(self.broken());
             }
         }
-        if lost(&self.select, &mut Vec::new(), cat, s) {
+        if lost(&self.select, &mut Vec::new(), true, cat, s) {
             return Err(self.broken());
         }
         if cat.temporary.is_empty() {
@@ -232,14 +232,15 @@ fn is(n: &str, all: &[String]) -> bool {
 /// Does a view's SELECT name a column that is gone? (Looked for where the
 /// view stands, it was found in the query around it: DELETE ... WHERE id IN
 /// (SELECT id FROM v) deleted by a column of the wrong table.) `scopes`: what
-/// each query around `q` reads.
-fn lost(q: &Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) -> bool {
+/// each query around `q` reads. `unknown`: does a table whose columns are not
+/// known here have any name?
+fn lost(q: &Select, scopes: &mut Vec<Scope>, unknown: bool, cat: &Catalog, s: &Session) -> bool {
     let mut mine = Scope::new();
     for t in q.from.iter().chain(q.joins.iter().map(|j| &j.table)) {
         if let Some(sub) = &t.sub {
             let around = scopes.len();
             scopes.extend(t.lateral.then(|| mine.clone()));
-            let bad = lost(sub, scopes, cat, s);
+            let bad = lost(sub, scopes, unknown, cat, s);
             scopes.truncate(around);
             if bad {
                 return true;
@@ -264,11 +265,16 @@ fn lost(q: &Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) -> bool
             // (What USING compares stands for one of several tables.)
             let of = t.as_ref().filter(|t| !t.starts_with(crate::parser::USING_LEFT));
             !(named && t.is_none() && is(n, &titles))
-                && !scopes.iter().flatten().any(|(b, all)| of.is_none_or(|t| crate::fullname::called(b, t)) && all.as_ref().is_none_or(|all| is(n, all)))
-        }) || subs.iter().any(|q| lost(q, scopes, cat, s))
+                && !scopes.iter().flatten().any(|(b, all)| of.is_none_or(|t| crate::fullname::called(b, t)) && all.as_ref().map_or(unknown, |all| is(n, all)))
+        }) || subs.iter().any(|q| lost(q, scopes, unknown, cat, s))
     });
     scopes.pop();
-    bad || q.union.iter().any(|(_, m)| lost(m, scopes, cat, s))
+    bad || q.union.iter().any(|(_, m)| lost(m, scopes, unknown, cat, s))
+}
+
+/// May `q` name something of a row around it? `unknown` as in `lost`.
+pub fn looks_out(q: &Select, unknown: bool, cat: &Catalog, s: &Session) -> bool {
+    lost(q, &mut Vec::new(), unknown, cat, s)
 }
 
 /// Writes at each column of a view's SELECT the table that has it now, as
@@ -288,6 +294,7 @@ fn bind(q: &mut Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) {
         mine.push((binding(t), columns));
     }
     scopes.push(mine);
+    let around: Vec<Option<Vec<String>>> = scopes.iter().flatten().map(|x| x.1.clone()).collect();
     let titles: Vec<String> = q.items.iter().map(title).collect();
     let mut one = |e: &mut Expr, named: bool| {
         let was = e.clone();
@@ -326,7 +333,27 @@ fn bind(q: &mut Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) {
     for e in q.joins.iter_mut().flat_map(|j| j.ons_mut()).chain(q.filter.iter_mut()) {
         one(e, false);
     }
-    for e in q.group_by.iter_mut().chain(q.having.iter_mut()).chain(q.order_by.iter_mut().map(|o| &mut o.0)) {
+    // A name that an item has as well (each run on MySQL): in GROUP BY it is
+    // the column; in ORDER BY the item if it stands alone, else the column;
+    // in HAVING the item, but in an aggregate the column.
+    for e in q.group_by.iter_mut() {
+        one(e, false);
+    }
+    let items = |e: &Expr| map_cols(e, &mut |t, n| (t.is_none() && is(n, &titles) && !around.iter().any(|all| all.as_ref().is_none_or(|all| is(n, all)))).then(|| Expr::Col(Some(ITEM.into()), n.into())));
+    for (e, _) in q.order_by.iter_mut() {
+        if !matches!(e, Expr::Col(None, n) if is(n, &titles)) {
+            one(e, false);
+            *e = items(e);
+        }
+    }
+    for e in q.having.iter_mut() {
+        *e = window::replace(e, &mut |x| {
+            crate::query::is_agg(x).then(|| {
+                let mut x = x.clone();
+                one(&mut x, false);
+                items(&x)
+            })
+        });
         one(e, true);
     }
     scopes.pop();
@@ -335,28 +362,35 @@ fn bind(q: &mut Select, scopes: &mut Vec<Scope>, cat: &Catalog, s: &Session) {
     }
 }
 
-/// `sel` with each column in it changed by `f`, in one order always.
+/// The "table" of a name that is an item of the same SELECT, where MySQL puts
+/// the item in its place: a column of that name that comes later is not it.
+const ITEM: &str = "\u{1}item";
+
+/// `sel` with each column in it given the table `f` says, in one order always.
 fn each_column(sel: &Select, f: &mut dyn FnMut(Option<&str>, &str) -> Option<String>) -> Result<Select, String> {
     each_select(sel, &mut |q| {
         let titles: Vec<String> = q.items.iter().map(title).collect();
-        let mut one = |e: &mut Expr| {
+        let mut one = |e: &mut Expr, items: &[SelItem]| {
             let mut any = false;
             *e = map_cols(e, &mut |t, n| {
                 let b = f(t, n)?;
                 any = true;
+                if b == ITEM {
+                    return items.iter().zip(&titles).find_map(|(i, t)| if let SelItem::Expr(e, _) = i { t.eq_ignore_ascii_case(n).then(|| e.clone()) } else { None });
+                }
                 Some(Expr::Col(Some(b), n.into()))
             });
             any
         };
         for (i, it) in q.items.iter_mut().enumerate() {
             if let SelItem::Expr(e, name) = it {
-                if one(e) && name.is_none() && !matches!(e, Expr::Col(..)) {
+                if one(e, &[]) && name.is_none() && !matches!(e, Expr::Col(..)) {
                     *name = Some(titles[i].clone());
                 }
             }
         }
         for e in q.joins.iter_mut().flat_map(|j| j.ons_mut()).chain(q.filter.iter_mut()).chain(q.group_by.iter_mut()).chain(q.having.iter_mut()).chain(q.order_by.iter_mut().map(|o| &mut o.0)) {
-            one(e);
+            one(e, &q.items);
         }
         Ok(())
     })
@@ -577,6 +611,25 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
         parts.push(e);
     }
     let mine = sel.items.iter().filter_map(|i| if let SelItem::Expr(e, _) = i { Some(e) } else { None });
+    // Its order is that of the answer, if the statement says none and makes no
+    // others of its rows (so SELECT ... FROM v LIMIT 2 gives its first two).
+    let mut order_by = Vec::new();
+    if sel.order_by.is_empty() && sel.group_by.is_empty() && !sel.distinct && sel.having.is_none() && !sel.items.iter().any(|i| matches!(i, SelItem::Expr(e, _) if has_agg(e))) {
+        let titles: Vec<String> = q.items.iter().map(title).collect();
+        for (e, down) in &q.order_by {
+            let item = match e {
+                Expr::Col(None, n) => titles.iter().position(|t| t.eq_ignore_ascii_case(n)).map(|i| parts[i]),
+                Expr::Lit(Lit::Num(n)) => Some(*n.parse::<usize>().ok().and_then(|n| parts.get(n.checked_sub(1)?))?),
+                _ => None,
+            };
+            let mut named = false;
+            walk(e, &mut |x| named |= matches!(x, Expr::Col(None, n) if is(n, &titles)));
+            if item.is_none() && (named || special(e) || asks(e)) {
+                return None;
+            }
+            order_by.push((item.unwrap_or(e).clone(), *down));
+        }
+    }
     if parts.iter().any(|e| special(e)) || mine.chain(&sel.filter).chain(&sel.having).chain(&sel.group_by).chain(sel.order_by.iter().map(|o| &o.0)).any(asks) {
         return None;
     }
@@ -626,7 +679,7 @@ fn merged(sel: &Select, v: &View) -> Option<Select> {
         },
         group_by: sel.group_by.iter().map(|e| if matches!(e, Expr::Lit(Lit::Num(_))) { e.clone() } else { put(e, &aliased) }).collect(),
         having: sel.having.as_ref().map(|e| put(e, &selected)),
-        order_by: sel.order_by.iter().map(|(e, d)| (put(e, &selected), *d)).collect(),
+        order_by: order_by.into_iter().chain(sel.order_by.iter().map(|(e, d)| (put(e, &selected), *d))).collect(),
         limit: sel.limit,
         offset: sel.offset,
         union: Vec::new(), lock: None, calc: false,

@@ -103,6 +103,8 @@ struct Cte {
     cols: Option<Vec<String>>,
     body: Option<Select>,
     used: bool,
+    /// `Parser::asked` where it stands.
+    asked: usize,
 }
 
 /// A number for a WITH query's result, unique in the process.
@@ -114,6 +116,29 @@ pub(crate) fn next_cte_id() -> u64 {
 /// In its number: the WITH stands before the whole statement, not in a
 /// subquery or after LATERAL. No row is around its query, wherever its name is read.
 pub(crate) const CTE_CLOSED: u64 = 1 << 63;
+/// Also in it, else: how many queries further in than the WITH its name is
+/// read. The rows of those are not around its query either (query.rs
+/// bind_deeper).
+const DEEPER: u32 = 56;
+/// Some statement had one of those (so that no other is looked through).
+pub(crate) static ANY_DEEPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn deeper_by(id: u64, by: usize) -> u64 {
+    if by == 0 || id & CTE_CLOSED != 0 {
+        return id;
+    }
+    ANY_DEEPER.store(true, std::sync::atomic::Ordering::Relaxed);
+    id | (by.min(127) as u64) << DEEPER
+}
+
+pub(crate) fn cte_depth(id: u64) -> usize {
+    (id >> DEEPER) as usize & 127
+}
+
+/// The number alone, the same wherever the name is read.
+pub(crate) fn cte_id(id: u64) -> u64 {
+    id & !(CTE_CLOSED | 127 << DEEPER)
+}
 
 /// What a recursive WITH query names itself as, inside: a held table.
 pub const CTE_SELF: &str = "\u{1}cte:";
@@ -591,7 +616,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError { pos: NOWHERE, msg: format!("Key '{}' doesn't exist in table '{}'", h, alias) });
                 }
                 return Ok(match &c.body {
-                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(c.id), lateral: false, hints: Vec::new() },
+                    Some(b) => TableRef { db: None, name: alias.clone(), alias: Some(alias), sub: Some(Box::new(b.clone())), cols: c.cols.clone(), shared: Some(deeper_by(c.id, self.asked.saturating_sub(c.asked))), lateral: false, hints: Vec::new() },
                     None => {
                         c.used = true;
                         TableRef { db: Some(crate::query::DERIVED_DB.into()), name: format!("{}{}", CTE_SELF, c.name), alias: Some(alias), sub: None, cols: None, shared: None, lateral: false, hints: Vec::new() }
@@ -646,7 +671,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("AS")?;
                 self.expect_sym("(")?;
                 if recursive {
-                    self.ctes.push(Cte { id: 0, name: name.clone(), cols: cols.clone(), body: None, used: false });
+                    self.ctes.push(Cte { id: 0, name: name.clone(), cols: cols.clone(), body: None, used: false, asked: self.asked });
                 }
                 let body = self.select();
                 let used = recursive && self.ctes.pop().is_some_and(|c| c.used);
@@ -656,7 +681,7 @@ impl<'a> Parser<'a> {
                     return self.err(format!("Recursive Common Table Expression '{}' should contain a UNION", name));
                 }
                 let id = next_cte_id() | if self.asked == 0 { CTE_CLOSED } else { 0 };
-                self.ctes.push(Cte { id, name, cols, body: Some(body), used });
+                self.ctes.push(Cte { id, name, cols, body: Some(body), used, asked: self.asked });
                 if !self.eat_sym(",") {
                     break;
                 }

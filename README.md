@@ -55,8 +55,6 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **Make your views again after an upgrade from a version before 29 December 2026.** A view with a subquery of its own
   can take a name from the wrong table once the right column was renamed or dropped, and a `DELETE` through it can
   delete other rows. Views made since keep the table they were made with.
-- **A `WITH` inside a subquery, read in a subquery of that one, can find wrong rows:** it sees the tables between the
-  two, where MySQL refuses with 1054.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
   type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
   9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
