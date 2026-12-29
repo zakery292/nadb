@@ -373,6 +373,44 @@ test('generated writes compare every table even after a different reply', async 
   } finally { Object.assign(Server.prototype, save); }
 });
 
+test('the release check replays the changed statement and its table separately', async () => {
+  const { sample, regressions } = require('./oneof-check');
+  const part = {
+    async run({ tally, open }) {
+      const c = await open('nadb');
+      await tally.judge('DELETE', c.packet, { done: 'ok 1' }, '0.0');
+      await tally.judge('DELETE; SELECT *', c.answer, rows([[1]]), '0.1');
+      await tally.judge('SELECT 2', rows([[3]]), rows([[2]]), '1.0');
+    },
+  };
+  const run = (packet, answer) => sample(part, '1234', async () => ({ packet, answer, close() {} }));
+  const a = await run({ done: 'ok 1' }, rows([[1]]));
+  const b = await run({ done: 'ok 2' }, rows([[2]]));
+  const calls = [];
+  const wrong = await regressions(a, b, 2, async id => { calls.push(id); return a.get(id); });
+  assert.deepStrictEqual(calls, ['0.0', '0.1']);
+  assert.deepStrictEqual(wrong.map(x => x.where), calls);
+  assert.deepStrictEqual(await regressions(a, a, 2, () => assert.fail()), []);
+  await assert.rejects(regressions(a, b, 2, async () => undefined), /confirm/);
+  await assert.rejects(regressions(a, b, 2, async id => b.get(id)), /confirm/);
+  await assert.rejects(regressions(a, b, 2, async id => ({ ...a.get(id), mysql: { done: 'ok 3' } })), /confirm/);
+  await assert.rejects(regressions(a, b, 3), /missing round/);
+  await assert.rejects(run({ error: 'no answer' }, rows([[1]])), /interrupted/);
+  await assert.rejects(run({ error: 1205 }, rows([[1]])), /interrupted/);
+  await assert.rejects(run({ error: 1105, message: 'server busy' }, rows([[1]])), /interrupted/);
+  b.delete('0.1');
+  await assert.rejects(regressions(a, b, 2), /different numbers/);
+});
+
+test('the release check rejects duplicate IDs and statement drift', async () => {
+  const { sample, regressions } = require('./oneof-check');
+  const part = { async run({ tally }) {
+    for (let n = 0; n < 2; n++) await tally.judge('SELECT 1', rows([[1]]), rows([[1]]), '0.0');
+  } };
+  await assert.rejects(sample(part, '1234'), /duplicate/);
+  await assert.rejects(regressions(new Map([['0.0', { sql: 'a' }]]), new Map([['0.0', { sql: 'b' }]]), 1), /different statements/);
+});
+
 test('oneof checks unprojected columns after a write and before rollback', async () => {
   const part = require('./parts/oneof');
   const at = [0, 0];
@@ -565,4 +603,96 @@ test('a SELECT after SET is an ordinary query, even when the label joins their t
   await t.judge(q, rows([[0]]), rows([[1]]), '0.0');
   assert.equal(t.fresh.length, 1);
   assert.ok(!t.fresh[0].read);
+});
+
+test('release parameters preserve unsafe DECIMAL digits, including a trailing zero', () => {
+  const { parameters } = require('./not-worse');
+  const [sql, args] = parameters('i IN (9007199254740993.0, -9007199254740992.5, 1.0000000000000001, 9.50)');
+  assert.equal(sql, 'i IN (?, -?, ?, ?)');
+  assert.deepStrictEqual(args, ['9007199254740993.0', '9007199254740992.5', '1.0000000000000001', 9.5]);
+});
+
+test('matching prepared statement exhaustion is no answer', async () => {
+  const t = new Tally({ name: 'oneof' }, {});
+  const exhausted = { error: 1461 };
+  await assert.rejects(t.judge('SELECT ?', exhausted, exhausted, '1.0'), /1461/);
+  assert.equal(t.refusedByBoth, 0);
+  assert.throws(() => require('./absolute').same('E1461', 'E1461'), /1461/);
+});
+
+test('kept parameter batches keep equal SQL together below the server limit', () => {
+  const { groups, parameters } = require('./not-worse');
+  const a = Array.from({ length: 1701 }, (_, i) => 'x' + i + ' = 1');
+  const b = groups([...a, 'x0 = 2', 'x800 = 3']);
+  assert.deepStrictEqual(b.map(g => new Set(g.map(e => parameters(e)[0])).size), [800, 800, 101]);
+  assert.equal(b[0].at(-1), 'x0 = 2');
+  assert.equal(b[1].at(-1), 'x800 = 3');
+});
+
+test('a predicate pattern cannot excuse oneof row loss or a wrong DELETE count', async ctx => {
+  // Exercise the older conditional-expression rules even on a branch without them.
+  const original = known.length;
+  known.push({ id: 'oneof-date-list', part: 'oneof', open: true, kind: 'wrong', sql: / IN \(/ },
+    { id: 'oneof-date-comparison', part: 'oneof', open: true, kind: 'wrong', sql: / > / });
+  ctx.after(() => known.splice(original));
+  const t = new Tally({ name: 'oneof' }, { plant: true });
+  const r = { chance: () => true, one: f => f() };
+  const read = 'lax: SELECT id FROM oo WHERE IFNULL(oo.m, oo.n) > oo.t ORDER BY id';
+  const del = "lax: DELETE FROM oo WHERE COALESCE(oo.m, TIMESTAMP'2024-05-06 00:00:00', oo.m) NOT IN (oo.t, oo.t)";
+  const a = rows([[1], [2]]), b = { done: 'ok 1 changed 0 id 0' };
+  await t.judge(read, a, a, '0.0', r);
+  await t.judge(del, b, b, '1.0', r);
+  await t.judge(read, rows([[1]]), a, '0.0', r);
+  await t.judge(del, { done: 'ok 2 changed 0 id 0' }, b, '1.0', r);
+  assert.equal(t.planted, 2);
+  assert.deepStrictEqual(t.excused, []);
+  assert.equal(t.fresh.length, 2);
+  t.fresh.length = 0;
+  t.excused.push({ id: 'oneof-date-list', fault: true });
+  assert.equal(require('./compare').exitCode([t], true), 1);
+});
+
+test('only abandoned release schemas for this prefix may be dropped', async () => {
+  const { clean, schema } = require('./lib/gate-db');
+  const tag = 'test_', suffix = '_0011223344556677';
+  assert.match(schema('gate', tag), /^test_gate_\d+_[a-f0-9]{16}$/);
+  assert.throws(() => schema('gate', 'bad-name'));
+  const stale = 'test_gate_987654321' + suffix;
+  const names = [stale, 'other_gate_987654321' + suffix, 'test_ord_987654321_0' + suffix,
+    'test_gate_' + process.pid + suffix, 'test_oneof_987654321' + suffix,
+    stale + 'x', 'test_gate_0' + suffix, 'test_gate_999', stale + '\n', 'test_anything'];
+  const dropped = [];
+  await clean({ query: async (sql, args) => {
+    if (sql === 'SHOW DATABASES') return [names.map(x => [x])];
+    if (sql.includes('PROCESSLIST')) return [args[0].includes('oneof') ? [[1]] : []];
+    if (sql.startsWith('DROP DATABASE ')) dropped.push(sql);
+    else assert.fail(sql);
+  } }, tag);
+  assert.deepStrictEqual(dropped, ['DROP DATABASE ' + stale, 'DROP DATABASE ' + names[2]]);
+});
+
+test('a different changed count needs the two measured MySQL join orders', async () => {
+  const { joinOrders } = require('./parts/joinwrites');
+  const sql = 'UPDATE wa JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1';
+  const packet = n => ({ done: 'ok 16 changed ' + n + ' id 0' });
+  const queries = [];
+  const mysql = { ask: async q => {
+    queries.push(q);
+    return q.includes('STRAIGHT_JOIN') ? packet(q.startsWith('UPDATE wa') ? 15 : 14) : { done: 'ok' };
+  } };
+  const measured = await joinOrders(mysql, sql);
+  assert.deepStrictEqual(queries, ['BEGIN', sql.replace(' JOIN ', ' STRAIGHT_JOIN '), 'ROLLBACK',
+    'BEGIN', sql.replace('wa JOIN wb', 'wb STRAIGHT_JOIN wa'), 'ROLLBACK']);
+  for (const [n, m, answers, pass] of [
+    [15, 14, measured, true], [14, 15, measured, true], [13, 14, measured, false],
+    [15, 14, [], false], [15, 14, [packet(15)], false], [15, 14, [packet(15), packet(15)], false],
+    [15, 14, [packet(15), { error: 1105 }], false],
+  ]) {
+    const t = new Tally({ name: 'joinwrites' }, {});
+    await t.judge(sql, packet(n), packet(m), '204.1', null, undefined, undefined, answers);
+    assert.equal(t.known['joined-update-count']?.count || 0, +pass);
+    assert.equal(t.fresh.length, pass ? 0 : 1);
+  }
+  assert.deepEqual(await joinOrders(mysql, sql + ' WHERE wa.id=2'), []);
+  await assert.rejects(joinOrders({ ask: async q => q === 'ROLLBACK' ? { error: 1 } : packet(15) }, sql), /ROLLBACK/);
 });
