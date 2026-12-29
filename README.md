@@ -43,7 +43,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   in the directory shows it. Two leaders in one term or lost writes can follow. Start the node with an
   empty directory instead; it gets a copy from the others. One file put back is noticed, except an older
   `hardstate` that lacks only votes from the last 100 ms before a power cut (docs/02, part 5).
-- **Versions before this one can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
+- **Versions before 0.1.0 can lose confirmed writes: please upgrade,** in the order below. (1) With damaged or
   missing files a node started all the same, as if it had never had what was in them; with another node down or behind,
   confirmed writes were gone without an error (played with real servers: 20 confirmed rows, 3 of 3 runs). It refuses now. (2) When the leading node changed while another node
   copied the whole state, and the new leading node then failed as well, a confirmed write could be lost (3 of 3 clusters whose copy was slowed down on purpose). (3) With three
@@ -62,7 +62,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   and never while a node is down. Otherwise nothing can be read until the others are upgraded. On its first start with
   this version a node does not vote for 30 s; go on when `nadb status` shows that it votes. `nadb install` refuses
   another order. While versions are mixed, change no tables and rely on no `GET_LOCK` ([docs/13](docs/13-setup.md)).
-- **The read lease of the versions before this one had a gap: in a rare moment an old answer was still possible.** A node
+- **The read lease of the versions before 0.1.0 had a gap: in a rare moment an old answer was still possible.** A node
   that had just asked whether it may stand for election could hear the old Peacekeeper again, promise it not to elect
   another, and go on with the election all the same when the answer came. The old one, cut off again in that moment, could
   answer from its old state for half an election timeout at most. Found on 29 December 2026 by reading the code and then
@@ -77,7 +77,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   connection is not stopped by that, as with MySQL.
 - **The console's table view shows the node it is open on.** On a node that follows it can be a
   moment behind, without any fault. Queries through MySQL are not affected. Part of R9.
-- **Versions before this one can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
+- **Versions before 0.1.0 can have run pieces of a dump that `nadb restore` loaded.** Of stored procedures, functions, events
   and some triggers, pieces of the body ran as statements: an `INSERT` put its row in, a `DROP TABLE` took a table away. A plain
   `mysqldump` was enough if a trigger had a `/* comment */` in its body. Whole tables with a text in a `CHECK`, a generated
   column or an expression default were left out (NOT CREATED in the report). `SET sql_mode` in a file was passed over: with
@@ -89,13 +89,15 @@ reads everything, passwords for the console included (docs/06, part 6).
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
+- **A negative number beside a `DATE` or `DATETIME` is taken for `0000-00-00`.** Without strict mode
+  `DELETE FROM t WHERE d <= -1` deletes the rows with that date, MySQL none. In strict mode it is refused, as in MySQL.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
   `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
   right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
   `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. Found 29 December 2026, next to be fixed.
-- **Versions older than this one can write other rows with a prepared statement.** Three ways, all fixed. If any table
+- **Versions before 0.1.0 can write other rows with a prepared statement.** Three ways, all fixed. If any table
   was made, altered or dropped between its prepare and its run, a parameter inside `COALESCE`, `IF` or `LEAST` was taken
   as it was sent: `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given `2024-5-6` deleted nothing, MySQL 4 rows, and
   `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL refuses it. After `USE` it ran in the new
@@ -105,15 +107,15 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **Versions before 29 December 2026 lost the keys on `a` in `ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...`,** a
   `UNIQUE` one too, and duplicates were stored from then on. Fixed, but a lost key does not come back by itself:
   how to look for it and put it back is in [doc 10](docs/10-mysql-protocol.md), "ALTER TABLE".
-- **Versions older than this one can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
+- **Versions before 0.1.0 can delete too much with `TIME IN (SELECT text ...)`:** they compare as times, MySQL
   as texts, and so find rows that are not equal. Fixed.
-- **Versions older than this one take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
+- **Versions before 0.1.0 take too many rows with a `BETWEEN` whose lower bound is no date of the calendar, in a
   `DELETE` too.** Without `NO_ZERO_IN_DATE` in the `sql_mode`, `DELETE ... WHERE v BETWEEN '2024-00-31' AND '2024-05-13'`
   deleted all of five rows, MySQL three: nadb read such a bound as `0000-00-00`. A `SELECT` did so with `'2024-02-31'`
   in every mode. The same with a number that is no date, in every mode: `DELETE ... WHERE v > 20240231` or
   `v > 99999999` on a `DATE` emptied the table. And `TIME BETWEEN '-01:00:00' AND 'x'`, compared as texts. Fixed.
   `v = '2024-00-31'` was refused with 1525 there and finds the row now.
-- **`ALTER VIEW` in versions older than this one can let people read what they have no right to.** It forgot
+- **`ALTER VIEW` in versions before 0.1.0 can let people read what they have no right to.** It forgot
   `SQL SECURITY INVOKER` and the `DEFINER` of the view: from then on everyone who may read the view read with the
   rights of whoever altered it. Fixed: it keeps both, as in MySQL. The upgrade does not repair a view that was altered
   before, for nadb no longer knows what it said. Look at every such view with `SHOW CREATE VIEW`, and say it anew where
@@ -123,7 +125,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
-- **Versions older than this one took a table with the same name twice,** `CREATE TABLE t (a INT, a INT)`, and lost
+- **Versions before 0.1.0 took a table with the same name twice,** `CREATE TABLE t (a INT, a INT)`, and lost
   the value of the second column: `1, 2` was stored as `1, 1`. Now refused with 1060, as in MySQL. A table made that way
   still opens; make it again.
 - **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
@@ -138,7 +140,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   error and names the table (NOT CREATED). MySQL's client does the same. Load into an empty database, or keep a backup.
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
-- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **36 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
