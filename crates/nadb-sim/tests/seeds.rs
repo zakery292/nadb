@@ -125,7 +125,10 @@ fn the_vote_of_a_node_that_recovers() {
     let mut failed = Vec::new();
     for (topo, mixed_versions) in [("3d", false), ("2d1w", false), ("3d", true), ("5d", false)] {
         let mut votes = 0;
-        for s in 1..61 {
+        // A mixed group exercises the exception only when both peers speak
+        // the new protocol. Seeds 1–60 give just three such votes.
+        let seeds = if mixed_versions { 120 } else { 60 };
+        for s in 1..=seeds {
             let r = run_seed(SimConfig { again: true, mixed_versions, ..SimConfig::new(s, Mode::Chaos, parse_topology(topo).unwrap()) });
             votes += r.stats.votes_again;
             let wrong = r.violations.iter().find(|v| ["VOTE OF", "LOST Instant", "ELECTION", "STALE", "PANIC", "the version before"].iter().any(|w| v.contains(w)));
@@ -133,7 +136,7 @@ fn the_vote_of_a_node_that_recovers() {
                 failed.push((topo, mixed_versions, s, v));
             }
         }
-        assert!(votes >= if mixed_versions { 4 } else { 20 }, "{topo}: only {votes} such votes");
+        assert!(votes >= if mixed_versions { 4 } else { 20 }, "{topo} mixed_versions={mixed_versions}: only {votes} such votes");
     }
     assert!(failed.is_empty(), "{} failing seeds: {:#?}", failed.len(), &failed[..failed.len().min(8)]);
 }
