@@ -47,7 +47,11 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **`ALTER TABLE t DROP COLUMN a, ADD COLUMN a ...` in one statement loses the keys on `a`,** a `UNIQUE`
   one too, and duplicates are stored from then on. MySQL keeps them. Look with `SHOW KEYS` after such a change.
 - **`TIME IN (SELECT text ...)` can find, and delete, rows that are not equal.** It compares as times, MySQL as texts.
-- **30 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **Turning one type into another can store a wrong value.** Of 45,570 such writes and `ALTER`s in strict mode, every
+  type into every type, 719 stored something else than MySQL, and 3,671 were refused. Without strict mode: 2,130 and
+  9,765. For example the bytes `'12'` copied from a `VARBINARY` into an `INT` become 12594. Values written straight
+  into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
+- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored
