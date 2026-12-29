@@ -36,10 +36,11 @@ differences; `--help` shows the options.
   rounds put every ordered pair of 17 column types through six functions
   in every position of IN and BETWEEN, with and without NOT. The next
   144 check literal ranges. The last 48 revisit the first pairs with
-  new neighbours. Each write is read back even after an error. For
-  `--repeat` keep `ONEOF=nested`. This sweep uses utf8mb4_0900_ai_ci.
-  The driver normally selects utf8mb4_general_ci and the fixed mixed
-  cases exercise both. `ONEOF=all` keeps its original round numbers.
+  new neighbours. Read every column back after a write, even on error.
+  This sweep defaults to `utf8mb4_0900_ai_ci`. Repeat with
+  `ONEOF_COLLATION=utf8mb4_general_ci` for the driver setting. Keep
+  both environment settings when using `--repeat`. The fixed mixed
+  cases exercise both collations. `ONEOF=all` keeps its round numbers.
 - A difference prints its statement and a line such as `--repeat
   numbers/7/3.41`, which makes the tables again and asks that one thing. In
   one round a seed always gives the same statements; how many rounds fit in

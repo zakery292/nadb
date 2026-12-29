@@ -116,7 +116,13 @@ module.exports = {
     const need = async sql => {
       for (const r of await both(sql)) if (r.error) throw new Error(sql + ': ' + r.error);
     };
-    if (NESTED) await need('SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci');
+    // A connection's collation can decide which branch is converted.
+    // Keep the default run reproducible and support an explicit replay.
+    const collation = process.env.ONEOF_COLLATION ?? (NESTED ? 'utf8mb4_0900_ai_ci' : null);
+    if (collation !== null) {
+      if (!['utf8mb4_general_ci', 'utf8mb4_0900_ai_ci'].includes(collation)) throw new Error('bad ONEOF_COLLATION');
+      await need('SET NAMES utf8mb4 COLLATE ' + collation);
+    }
     for (const q of ['DROP TABLE IF EXISTS oo, op', make('oo'), make('op')]) await need(q);
     for (const t of ['oo', 'op']) await need(`INSERT INTO ${t} VALUES ${[0, 1, 2, 3, 4, 5].map(row).join(', ')}`);
     // A release comparison must run the same rounds at either speed.
@@ -128,7 +134,7 @@ module.exports = {
       const r = random(opt.seed, 'oneof', n), q = NESTED ? nested(r, n) : next(r), p = !q.literal && r.chance(0.3) && marked(q.sql), mode = q.literal ? '' : r.pick(['STRICT_TRANS_TABLES', '']);
       if (mode !== was) await need(`SET sql_mode = '${was = mode}'`);
       if (q.write) await need('BEGIN');
-      const asked = p || q, look = q.write ? [NESTED ? 'SELECT id, o FROM oo ORDER BY id' : 'SELECT * FROM oo ORDER BY id'] : [];
+      const asked = p || q, look = q.write ? ['SELECT * FROM oo ORDER BY id'] : [];
       let earlier = false;
       for (const [i, one] of [asked, ...look.map((sql) => ({ sql }))].entries()) {
         const [a, b] = await both(one.sql, one.params), about = `${mode ? 'strict' : 'lax'}: ${asked.sql}${p ? `   -- with ${JSON.stringify(p.params)}` : ''}${i ? `; ${one.sql}` : ''}`;
