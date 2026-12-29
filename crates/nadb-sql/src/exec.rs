@@ -655,6 +655,7 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
     // (Of the whole statement, of which these rows may be a part.)
     let known = if ins.select.is_some() { 0 } else { ins.rows.len() as u64 };
     let mut out = Outcome::default();
+    let referred = ins.replace && !crate::fk::referrers(cat, &t).is_empty();
     let in_place = ins.replace && replaces_in_place(cat, &t);
     // (Of the row given, and of the one it meets by a key.)
     let gate = Gate::new(&t, Use::Inserted, cat, s)?;
@@ -878,6 +879,23 @@ fn insert_rows_inner(ins: &ast::Insert, rows: &[Vec<Expr>], side: &mut Side, cat
             {
                 let l = Layered { base: rd, batch };
                 gone.extend(entries.iter().filter(|e| e.2).filter_map(|e| l.get(&e.0)).map(|other| row_key(&t, &other)));
+            }
+            // (MySQL deletes for one key after the other and tries the row
+            // again each time, which uses up one of the ids set aside; for
+            // the last unique key it writes over the row, unless a foreign
+            // key points here.)
+            if ai_col.is_some() {
+                let l = Layered { base: rd, batch };
+                let keys: Vec<&(Vec<u8>, Vec<u8>, bool, &IdxDef)> = entries.iter().filter(|e| e.3.unique).collect();
+                let last = if referred { usize::MAX } else { keys.len() };
+                let met = std::iter::once(l.get(&rk).map(|_| rk.clone())).chain(keys.iter().map(|e| l.get(&e.0).filter(|_| e.2).map(|pk| row_key(&t, &pk))));
+                let mut deleted: Vec<Vec<u8>> = Vec::new();
+                for (n, row) in met.enumerate() {
+                    if let Some(row) = row.filter(|r| n != last && !deleted.contains(r)) {
+                        deleted.push(row);
+                        ids.tried();
+                    }
+                }
             }
             let same = in_place && (Layered { base: rd, batch }).get(&rk).is_some_and(|b| b == row_encode(&vals));
             for g in gone {

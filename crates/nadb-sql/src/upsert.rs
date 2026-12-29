@@ -513,4 +513,24 @@ mod tests {
         assert_eq!(d.q("SELECT * FROM g"), "1|ab|1-ab|abz");
         assert!(d.err("CREATE TABLE h (a INT, b INT AS (introduced(a, a)))").contains("FUNCTION introduced does not exist"));
     }
+
+    /// A row that MySQL tries again uses up another of the ids set aside:
+    /// the ids after such a REPLACE (each as MySQL 8.0.46 gives it).
+    #[test]
+    fn ids_after_a_replace_that_brings_some() {
+        let next = |table: &str, had: &str, rows: &str, insert: &str| {
+            let d = Db::new();
+            d.ok(&format!("CREATE TABLE t ({})", table));
+            d.ok(&format!("INSERT INTO t VALUES {}", had));
+            d.ok(&format!("REPLACE INTO t VALUES {}", rows));
+            d.ok(insert);
+            d.q("SELECT MAX(id) FROM t")
+        };
+        let by_k = "k INT PRIMARY KEY, id INT AUTO_INCREMENT UNIQUE";
+        assert_eq!(next(by_k, "(1, 1), (2, 2)", "(6, NULL), (6, 12), (2, NULL)", "INSERT INTO t (k) VALUES (50)"), "15");
+        assert_eq!(next(by_k, "(1, 1), (2, 2)", "(5, NULL), (2, 11), (8, 0), (9, 8)", "INSERT INTO t (k) VALUES (50)"), "13");
+        // (ua is the last key: a row met by it is written over.)
+        let two = "id INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, UNIQUE KEY ub (b), UNIQUE KEY ua (a)";
+        assert_eq!(next(two, "(1, 1, 1), (2, 2, 2), (3, 3, 3)", "(NULL, 1, 2), (20, 3, 9), (NULL, 8, 8), (NULL, 9, 3), (NULL, 11, 11), (NULL, 12, 12)", "INSERT INTO t (a) VALUES (60)"), "28");
+    }
 }
