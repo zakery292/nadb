@@ -436,7 +436,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
-                        if b.moves_tables() {
+                        let moved = b.moved_tables();
+                        if !moved.is_empty() {
+                            crate::mysql::typed::moved(moved, entry.index);
                             tables_at = entry.index;
                         }
                         if b.touches_catalog() {

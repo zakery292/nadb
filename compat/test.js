@@ -85,7 +85,7 @@ test('what is excused has a receipt that says so', () => {
   }
   const onFile = fs.readdirSync(path.join(__dirname, 'receipts')).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5));
   assert.deepEqual(onFile.sort(), Object.keys(cases).sort());
-  for (const n of onFile) { const was = JSON.parse(fs.readFileSync(file(n, '.json'))); assert.deepEqual(faults(cases[n], was).out, [], n); assert.deepEqual(was.steps, cases[n].steps, n); }
+  for (const n of onFile) { const was = JSON.parse(fs.readFileSync(file(n, '.json'))); assert.deepEqual(faults(cases[n], was).out, [], n); assert.deepEqual(was.steps, JSON.parse(JSON.stringify(cases[n].steps)), n); }
 });
 
 test('a claim that the answers do not bear out is noticed', () => {

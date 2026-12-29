@@ -7,7 +7,8 @@ use nadb_sql::parser::Titles;
 use nadb_sql::query::params::{infer, stands_on, write, MARK, Param, Sent, Temps, Ty};
 use nadb_sql::ast::{AlterAction, AlterTable, CreateTable};
 use nadb_sql::catalog::TableDef;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// Of one prepared statement.
 #[derive(Default)]
@@ -21,12 +22,35 @@ pub struct Typed {
     /// Their types since a value was of another kind, or a table changed
     /// (MySQL prepares again).
     held: Option<Vec<Ty>>,
+    /// ... before the values of now, and whether a table had changed then.
+    before: (Option<Vec<Ty>>, bool),
+    /// The next execution is the first after a change, whatever `on` says.
+    redo: bool,
     /// The log index at which those types were still right (None: none is
     /// typed). The Peacekeeper looks whether a table changed after it.
     pub at: Option<u64>,
     /// What the select items with a parameter are called, by where they end
     /// in the statement.
     pub titles: Titles,
+}
+
+/// The log entry that last changed each table and view, since this node
+/// started. (Two changes that end where they began are changes too: MySQL
+/// prepares again.) And one that counts for all others.
+static LAST: Mutex<(u64, BTreeMap<String, u64>)> = Mutex::new((0, BTreeMap::new()));
+
+/// `names` were changed by the log entry `index`.
+pub fn moved(names: Vec<String>, index: u64) {
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.1.len() > 100_000 {
+        *last = (index, BTreeMap::new());
+    }
+    last.1.extend(names.into_iter().map(|n| (n, index)));
+}
+
+fn changed_at(name: &str) -> u64 {
+    let last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    last.1.get(name).copied().unwrap_or(last.0)
 }
 
 /// What a parameter of the protocol's type `t` was sent as, by its literal.
@@ -128,6 +152,10 @@ impl Typed {
     pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>) -> Result<Vec<String>, &'static str> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(lits) };
         let (now, again) = self.look(home, sql, at, places, db, own)?;
+        // (Taken in either case: left, it made the execution after this one the
+        // first after a change as well.)
+        let again = std::mem::take(&mut self.redo) || again;
+        self.before = (self.held.clone(), again);
         Ok(match &self.of {
             Some((_, _, _, Some(p))) if p.len() == lits.len() => {
                 self.at = Some(now);
@@ -138,6 +166,22 @@ impl Typed {
                 lits
             }
         })
+    }
+
+    /// The statement did not run with the last values: its table is gone or has
+    /// no such column (`unknown`), or changed on the way, or a date was compared
+    /// with a text that is none. As in MySQL they
+    /// leave nothing behind.
+    pub fn undo(&mut self, unknown: bool) {
+        let (held, again) = std::mem::take(&mut self.before);
+        self.held = held;
+        self.redo |= again || unknown;
+    }
+
+    /// Were its types known at the prepare? (Then a table that is gone at the
+    /// first execution is no reason to prepare it anew.)
+    pub fn known(&self) -> bool {
+        self.held.is_some()
     }
 
     /// Types by this node's catalog, if it is another one than the last time:
@@ -180,7 +224,7 @@ impl Typed {
             };
             // (Its tables changed since: the parameters keep the types they
             // have, as in MySQL.)
-            let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables));
+            let on = parsed.first().map_or(0, |p| stands_on(&p.stmt, &cat, &s, &own.tables, changed_at));
             let was = std::mem::replace(&mut self.on, on);
             if let Some((_, _, _, Some(p))) = self.of.as_ref().filter(|_| was != on) {
                 again = true;

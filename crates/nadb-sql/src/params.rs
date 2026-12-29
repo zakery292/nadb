@@ -119,8 +119,9 @@ fn names_of(st: &Stmt, db: &str) -> Vec<String> {
 
 /// A number for the tables that `st` uses, as they are now: another once one
 /// of them is altered or made again, or one below a view. (Only then MySQL
-/// prepares a statement again, not for a change of any other table.)
-pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps) -> u64 {
+/// prepares a statement again, not for a change of any other table.) `last`:
+/// what changed each last.
+pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps, last: impl Fn(&str) -> u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let (mut left, mut seen) = (names_of(st, &s.database), std::collections::HashSet::new());
@@ -128,7 +129,7 @@ pub fn stands_on(st: &Stmt, cat: &Catalog, s: &Session, temps: &Temps) -> u64 {
         if !seen.insert(name.clone()) {
             continue;
         }
-        name.hash(&mut h);
+        (&name, last(&name)).hash(&mut h);
         if let Some(t) = temps.get(&name) {
             format!("{:?}", t).hash(&mut h);
         } else if let Some(t) = cat.tables.get(&name) {
@@ -815,7 +816,8 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
     if !kept {
         // (Prepared again, a text is what it looks like: a number, a date, or a text.)
         for (i, ty) in now.iter_mut().enumerate() {
-            if sent[i] == Sent::Null && matches!(params[i].at, At::Among | At::Branch) {
+            // (After a change of its table a NULL lets go of the type it had.)
+            if sent[i] == Sent::Null && (again || matches!(params[i].at, At::Among | At::Branch)) {
                 *ty = params[i].ty;
             }
             if sent[i] != Sent::Text {
@@ -828,6 +830,9 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             let v = &*vals[i];
             let day = v.len() >= 10 && v.as_bytes()[4] == b'-';
             match (params[i].at, params[i].ty) {
+                // (Then a text that is no number is one from there on, also
+                // where the column was a number before.)
+                (At::Compare, _) if again && matches!(*ty, Ty::Int | Ty::Dec | Ty::Double) && !matches!(leading_number(v), (Some(_), false)) => *ty = Ty::Text,
                 (At::Start | At::Apart, Ty::Time) => {
                     let time = !day && crate::dates::cast_time(&Value::Text(v.into()), 6) != Value::Null;
                     *ty = if day && v.len() > 10 { Ty::DateTime } else if time { Ty::Time } else { Ty::Text };
@@ -1197,7 +1202,7 @@ mod tests {
         }
         let on = || ["SELECT 1 FROM pt WHERE d = 1", "SELECT 1 FROM vv", "INSERT INTO pt (id) VALUES (1)", "SELECT (SELECT MAX(id) FROM pt)", "UPDATE pt SET d = 1", "SELECT 1 FROM other"].map(|sql| {
             let st = crate::parse_script(sql).unwrap().pop().unwrap().stmt;
-            stands_on(&st, &Catalog::load(&db).unwrap(), &db.s, &Temps::new())
+            stands_on(&st, &Catalog::load(&db).unwrap(), &db.s, &Temps::new(), |_| 0)
         });
         let was = on();
         assert_eq!(on(), was);
@@ -1342,6 +1347,24 @@ mod tests {
         // What cannot be told is not guessed.
         db.ok("DROP TABLE nb");
         assert_eq!(ty("SELECT 1 FROM n2 WHERE v = ?"), None);
+    }
+
+    #[test]
+    fn what_a_kept_type_becomes_when_its_table_changed() {
+        let p = |ty| Param { ty, at: At::Compare, unsigned: false, beside: false };
+        // (Prepared beside an INT; the column is a VARCHAR now.)
+        let after = |vals: &[(Sent, &str)]| {
+            let mut held = Some(vec![Ty::Int]);
+            vals.iter().enumerate().map(|(i, (sent, lit))| write(&[p(Ty::Text)], &mut held, &[*sent], &[lit.to_string()], i == 0).remove(0)).collect::<Vec<_>>()
+        };
+        let (seven, a) = ((Sent::Text, "'007'"), (Sent::Text, "'a'"));
+        assert_eq!(after(&[seven, seven]), ["007", "007"]);
+        // A text that is no number, or a NULL, right after the change: a text again.
+        assert_eq!(after(&[a, seven]), ["'a'", "'007'"]);
+        assert_eq!(after(&[(Sent::Null, "NULL"), seven]), ["NULL", "'007'"]);
+        // ... but not later.
+        assert_eq!(after(&[seven, a, seven])[2], after(&[seven])[0]);
+        assert_ne!(after(&[seven])[0], "'007'");
     }
 
     #[test]

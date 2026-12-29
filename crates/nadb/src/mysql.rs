@@ -28,7 +28,7 @@ use crate::tokens::Token;
 use crate::link::{Gate, Pass, Timed};
 use crate::tls::{self, Stream};
 #[path = "typed.rs"]
-mod typed;
+pub(crate) mod typed;
 use crate::SqlConn;
 
 // ---------- a small JSON reader (answers come from our own server) ----------
@@ -2871,6 +2871,7 @@ impl Conn {
                         self.err(1210, "HY000", "malformed COM_STMT_EXECUTE");
                     } else {
                         let id = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                        let mut told = false;
                         let now = self.stmts.get(&id).is_some_and(|st| st.anew).then(|| self.keeps());
                         if let (Some(now), Some(st)) = (now, self.stmts.get_mut(&id)) {
                             let read = crate::ansi::read(st.raw.as_ref().unwrap_or(&st.sql), self.set.sql_mode.as_deref()).map(|s| s.into_owned());
@@ -2878,9 +2879,20 @@ impl Conn {
                                 let raw = st.raw.take().unwrap_or_else(|| st.sql.clone());
                                 (st.raw, st.places, st.at, st.sql) = ((raw != sql).then_some(raw), places(&sql, &at), at, sql);
                             }
-                            (st.typed, st.of, st.anew) = (Default::default(), now, false);
+                            (st.of, st.anew) = (now, false);
+                            let (sql, at) = (st.sql.clone(), st.at.clone());
+                            match self.typed_now(&sql, &at, &places(&sql, &at)) {
+                                Ok(typed) => self.stmts.entry(id).and_modify(|st| st.typed = typed),
+                                Err((code, state, msg)) => {
+                                    self.stmts.entry(id).and_modify(|st| st.anew = true);
+                                    self.err(code, state, &msg);
+                                    told = true;
+                                    self.stmts.entry(id)
+                                }
+                            };
                         }
                         match self.stmts.get_mut(&id) {
+                            _ if told => {}
                             None => self.err(1243, "HY000", "unknown prepared statement"),
                             Some(st) if st.long_lost => {
                                 st.long_lost = false;
@@ -2919,14 +2931,18 @@ impl Conn {
                                             } else {
                                                 self.as_prepared(of, |c| c.query(&sql, Some(())));
                                             }
-                                            if !self.typed_again() {
+                                            let (again, unknown) = (self.typed_again(), matches!(self.refused, 1054 | 1146 | 1222 | 1271 | 1356));
+                                            if n > 0 && (again || unknown || self.refused == 1525) {
+                                                self.stmts.entry(id).and_modify(|st| st.typed.undo(unknown));
+                                            }
+                                            if !again {
                                                 break;
                                             }
                                         }
                                         let refused = self.refused;
                                         if let Some(st) = self.stmts.get_mut(&id) {
                                             st.ran |= refused == 0;
-                                            st.anew = !st.ran && matches!(refused, 1046 | 1049 | 1054 | 1064 | 1146);
+                                            st.anew = !st.ran && !st.typed.known() && matches!(refused, 1046 | 1049 | 1054 | 1064 | 1146);
                                         }
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),

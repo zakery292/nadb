@@ -1,10 +1,10 @@
-# A prepared statement after USE writes into the table of the other database
+# A prepared statement after USE stays in the database it was prepared in; but CREATE DATABASE reports no row in nadb
 
-In MySQL a prepared statement belongs to the database it was prepared in. nadb looks its tables up in the present one: the UPDATE changes the row of a table it was not made for. (Step 3 differs by the way: CREATE DATABASE reports no row.)
+Until 29 December 2026 nadb looked its tables up in the present database, and the UPDATE changed the row of a table it was not made for (steps 9 to 11). That is the same now; what differs is only the number of rows that step 3 reports.
 
-**Claim: they differ: a fault of nadb, open.** Steps that differ: 3, 10, 11.
+**Claim: they differ: a fault of nadb, open.** Steps that differ: 3.
 
-MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat/receipts.js`, not by hand.
+MySQL 8.0.45, nadb built from the commit that adds this receipt, 2026-12-29T02:58Z. Made by `compat/receipts.js`, not by hand.
 
 | | Session | Sent | nadb | MySQL |
 |---|---|---|---|---|
@@ -17,7 +17,7 @@ MySQL 8.0.45, nadb built from commit 8947f3b, 2026-12-29T01:04Z. Made by `compat
 | 7 | A | `PREPARE look FROM 'SELECT n FROM t'` | ok | ok |
 | 8 | A | `USE {db}_two` | ok | ok |
 | 9 | A | `execute add [1]` | ok, 1 row(s) | ok, 1 row(s) |
-| 10 | A | `EXECUTE look` | 101 | 2 |
-| 11 | A | `SELECT 'first', n FROM {db}.t UNION ALL SELECT 'two', n FROM {db}_two.t` | first, 1 / two, 101 | first, 2 / two, 100 |
+| 10 | A | `EXECUTE look` | 2 | 2 |
+| 11 | A | `SELECT 'first', n FROM {db}.t UNION ALL SELECT 'two', n FROM {db}_two.t` | first, 2 / two, 100 | first, 2 / two, 100 |
 
 MySQL's manual: https://dev.mysql.com/doc/refman/8.0/en/prepare.html

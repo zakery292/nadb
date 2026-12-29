@@ -737,6 +737,19 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
 
+**A kept statement keeps the types of its prepare when the table changes**, as in
+MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'
+and '007', and an UPDATE or DELETE writes both, after `ALTER TABLE ... MODIFY v
+VARCHAR(16)`, and also when the table was dropped and made again or another
+was renamed into its place, on the table itself and through views. Prepare the
+statement again after such a change and it finds only '007'. Three things
+move the type on, there and here: a number given beside a VARCHAR
+counts from the next change of the table on; a NULL in the first execution
+after a change gives the parameter the type the column has by then; and a statement
+that was refused at its first executions (no such table) is prepared anew. The
+part `kept` of `compat/compare.js` compares kept statements over random
+changes; receipts: `compat/receipts/kept-statement-*.md`.
+
 The types are worked out at the prepare, on the node that the client is
 connected to, from its own copy of the tables. That copy can be a moment
 behind a change made through another node, so a prepare with parameters first

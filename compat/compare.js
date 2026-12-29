@@ -26,6 +26,8 @@ MYSQL_USER, MYSQL_PWD (user root without them). Passwords only that way.
                   the parts are dropped there; two runs at once need two names
   --repeat P/S/R.N  run that one statement again, with the tables it needs, and
                   print everything as SQL (a difference prints this line)
+  --other H:P     another node of the same nadb: the part kept changes its
+                  tables through that one
   --plant         spoil about every tenth right answer of nadb and see that
                   the comparison notices: a test of this tool, not of nadb
   --allow-open    end with 0 when nothing but known faults is left: a gate for
@@ -43,7 +45,7 @@ Ends with 0: no difference, or allowed ones only; 1: something NEW (or, with
 Parts: ${parts.map((p) => p.name).join(', ')}`;
 
 const { words, opt, number, stop } = parse(process.argv.slice(2), {
-  values: ['seconds', 'jobs', 'seed', 'only', 'db', 'repeat', 'json'], flags: ['plant', 'list', 'allow-open'], usage,
+  values: ['seconds', 'jobs', 'seed', 'only', 'db', 'repeat', 'json', 'other'], flags: ['plant', 'list', 'allow-open'], usage,
 });
 
 const whose = (k) => (k.open ? 'FAULT ' : cases[k.receipt].wrong === 'neither' ? 'either' : 'mysql ');
@@ -60,7 +62,8 @@ async function main() {
   const run = {
     nadb: address(nadb, process.env.NADB_USER, process.env.NADB_PWD),
     mysql: address(mysql, process.env.MYSQL_USER, process.env.MYSQL_PWD),
-    db: opt.db || 'compat', seconds: number('seconds', 20), plant: !!opt.plant, log: console.log, at: null,
+    other: opt.other && address(opt.other, process.env.NADB_USER, process.env.NADB_PWD),
+    db: opt.db || 'compat', seconds: number('seconds', 20), plant: !!opt.plant, json: !!opt.json, log: console.log, at: null,
     seed: opt.seed === 'random' ? String(Date.now() % 1e6) : opt.seed || '1',
   };
   if (!/^\w+$/.test(run.db)) stop('--db is a plain name: letters, digits, _');

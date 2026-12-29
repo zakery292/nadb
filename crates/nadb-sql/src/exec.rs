@@ -41,10 +41,11 @@ impl Batch {
         self.changes.range(cat.clone()..prefix_end(&cat)).any(|(k, _)| !matches!(k.get(cat.len()), Some(b'A' | b'G' | b'L')))
     }
 
-    /// Does it make, change or drop a table or a view (not one connection's
-    /// temporary ones)?
-    pub fn moves_tables(&self) -> bool {
-        [catalog_table_key(""), crate::views::view_key("")].iter().any(|k| self.changes.range(k.clone()..prefix_end(k)).next().is_some())
+    /// The tables and views that it makes, changes or drops (not one
+    /// connection's temporary ones).
+    pub fn moved_tables(&self) -> Vec<String> {
+        let of = |k: Vec<u8>| self.changes.range(k.clone()..prefix_end(&k)).map(|(x, _)| String::from_utf8_lossy(&x[k.len()..]).into_owned()).collect::<Vec<_>>();
+        [of(catalog_table_key("")), of(crate::views::view_key(""))].concat()
     }
 
     /// Of the catalog, does it change accounts and grants only?
