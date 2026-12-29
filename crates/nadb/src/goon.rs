@@ -163,29 +163,36 @@ fn told(c: &[Member], members: &[(NodeId, NodeKind)], lines: &[Line], silent: &[
     let (gone, crashed) = (given_up(members, lines), ids(&|l| l.crashed));
     let from = ids(&|l| l.last == best && members.contains(&(l.id, NodeKind::Data)));
     let (away, one) = (names(&gone), gone.len() == 1);
-    let (has, its, it, comes) = if one { ("has", "its", "it", "comes") } else { ("have", "their", "them", "come") };
-    let (which, back) = (names(&crashed), if crashed.len() == 1 { "it" } else { "they" });
+    let (has, its, it, files, is) = if one { ("has", "its", "it", "them", "is") } else { ("have", "their", "them", "those files", "are") };
+    let which = capital(&names(&crashed));
     let list = gone.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     Ok(format!(
         "{out}
-Nobody leads. {} crashed, and may have forgotten writes that {back} had confirmed from memory. Only {away} can know of them.
+Nobody leads. {which} crashed and may have forgotten writes confirmed from memory.
 
-If {away} still {has} {its} files, start {it} with them. Nothing is lost then, and you do not need this command.
+If {away} still {has} {its} files, start {it} with {files}. That loses the least, and you do not need this command. With the files intact, writes confirmed at `instant` are safe. Recent `default` writes can be missing if {away} also crashed before saving them. Recent `fast` writes can be missing even if only the Peacekeeper crashed.
 
-If those files are gone for good, the others can go on with the entries up to {}, which {} {}. What you lose:
-  - Writes confirmed at `default` or `fast` shortly before {which} crashed can be missing, if only {away} had them too. Nobody can say how many, or whether there are any.
-  - If {away} still {} and is only slow or cut off from the others, writes that only {it} {has} are lost as well. Make sure that {away} {} stopped.
+If those files are gone for good, the others can go on through entry {}, which {} {}.
+  - Make sure that {away} {is} stopped. A slow or disconnected node may still have the only copy of a write.
+  - You give up any `default` or `fast` writes missing from all the nodes that answer. Nobody can say how many, or whether there are any.
   - Writes confirmed at `instant` are all there.
-  - If {away} {comes} back later with {its} files, what the others do not have is removed there. Copy the directory first if you want to look for it.
+  - Copy any old directories before restarting a node. When it rejoins, entries that the others lack can be removed.
 
 To go on without {away}:
 
   nadb go-on --give-up-node {list} --code {}
 
 The code is for exactly this state. After a restart of a node, or when another one answers, it is worth nothing, and you look again.",
-        capital(&which), best.1, names(&from), if from.len() == 1 { "has" } else { "have" },
-        if one { "runs" } else { "run" }, if one { "is" } else { "are" }, code(members, lines)
+        best.1, names(&from), if from.len() == 1 { "has" } else { "have" }, code(members, lines)
     ))
+}
+
+fn rejoin(gone: &[NodeId]) -> String {
+    if let [id] = gone {
+        format!("If node {id} is already getting a copy, let it finish. Otherwise, make sure it is stopped. Copy the old directory of node {id} first if it still exists. Then start node {id} with an empty directory.")
+    } else {
+        "Copy each old directory first if it still exists. With two or more empty directories, each node waits for the others and none can rebuild.".into()
+    }
 }
 
 fn capital(s: &str) -> String {
@@ -244,7 +251,7 @@ pub fn run(c: &[Member], give_up: Option<String>, typed: Option<String>) -> Resu
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(30) {
         if let Some(l) = crate::find_leader(c) {
-            return Ok(format!("The cluster goes on without {}: node {} is the Peacekeeper. nadb status says so until somebody has seen it (nadb status --seen).\nGive {} an empty directory and start it: it gets a copy.", names(&gone), l.id, names(&gone)));
+            return Ok(format!("The cluster goes on without {}: node {} is the Peacekeeper. nadb status says so until somebody has seen it (nadb status --seen).\n{}", names(&gone), l.id, rejoin(&gone)));
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -260,6 +267,37 @@ mod tests {
 
     fn line(id: NodeId, crashed: bool, last: Index) -> Line {
         Line { id, crashed, start: 70 + id as u32, term: 2, last: (1, last) }
+    }
+
+    fn preview(n: NodeId, lines: &[Line]) -> Result<String, String> {
+        let members: Vec<_> = (0..n).map(|id| (id, D)).collect();
+        let cluster: Vec<_> = members.iter().map(|&(id, kind)| Member { id, kind, host: String::new(), peer_port: 0, client_port: 0 }).collect();
+        let silent: Vec<_> = given_up(&members, lines).into_iter().map(|id| (id, "timeout".into())).collect();
+        told(&cluster, &members, lines, &silent)
+    }
+
+    #[test]
+    fn node_two_does_not_answer() {
+        let said = preview(3, &[line(0, true, 5), line(1, false, 9)]).unwrap();
+        assert_eq!(said.split("\n\n").nth(2).unwrap(), "If node 2 still has its files, start it with them. That loses the least, and you do not need this command. With the files intact, writes confirmed at `instant` are safe. Recent `default` writes can be missing if node 2 also crashed before saving them. Recent `fast` writes can be missing even if only the Peacekeeper crashed.");
+        assert!(said.contains("Make sure that node 2 is stopped."));
+        assert!(said.contains("nadb go-on --give-up-node 2 --code "));
+    }
+
+    #[test]
+    fn node_two_answers_but_is_behind() {
+        let said = preview(3, &[line(0, true, 5), line(1, false, 9), line(2, false, 4)]).unwrap_err();
+        let (table, advice) = said.split_once("\n\n").unwrap();
+        assert_eq!(table.lines().last().unwrap().split_whitespace().collect::<Vec<_>>(), ["2", "data", "4", "1", "has", "not", "crashed"]);
+        assert_eq!(advice, "Every node answers, so none has to be given up. If nobody leads for more than half a minute, see their logs.");
+    }
+
+    #[test]
+    fn two_of_five_do_not_answer() {
+        let said = preview(5, &[line(0, true, 5), line(1, false, 9), line(2, false, 7)]).unwrap();
+        assert_eq!(said.split("\n\n").nth(2).unwrap(), "If nodes 3 and 4 still have their files, start them with those files. That loses the least, and you do not need this command. With the files intact, writes confirmed at `instant` are safe. Recent `default` writes can be missing if nodes 3 and 4 also crashed before saving them. Recent `fast` writes can be missing even if only the Peacekeeper crashed.");
+        assert!(said.contains("Make sure that nodes 3 and 4 are stopped."));
+        assert!(said.contains("nadb go-on --give-up-node 3,4 --code "));
     }
 
     #[test]

@@ -14,7 +14,7 @@ back, does the cluster go on, with every confirmed write?
 
 NADB_BIN, PORT (the first of 15, default 19000), NODES (a letter for each, D or
 W, default DDD; with four the healthy ones are enough, so no WAYOUT), LEVEL (default, instant), WHO (led, followed: was the healthy
-node the Peacekeeper? only for three nodes). Needs the mysql client.
+node the Peacekeeper? three nodes, or five with GOON). Needs the mysql client.
 
 Not counted as bad: with five nodes the two that lost their files wait for each
 other, for each wants to hear all others first (crates/nadb/src/rebuild.rs).
@@ -133,22 +133,28 @@ def with_a_person():
     code, said = go_on("--give-up-node", give, "--code", key)
     print(said, flush=True)
     check("with the right code", code == 0)
+    if len(lost) == 1:
+        check("copy the old directory before starting empty",
+              f"Copy the old directory of node {lost[0]} first if it still exists. Then start node {lost[0]} with an empty directory." in said)
+    else:
+        check("no promise to rebuild two empty nodes",
+              "Copy each old directory first if it still exists. With two or more empty directories, each node waits for the others and none can rebuild." in said)
     t = until(writes, 30)
-    check("every node says so in its status", until(lambda: "somebody gave a node up" in status(), 10) is not None)
+    check("the decision appears in status", until(lambda: "somebody gave a node up" in status(), 10) is not None)
     return t
 
 
-def check_notice():
-    """All three report the decision across a restart, until it is acknowledged."""
+def check_notice(nodes):
+    """All three answering nodes report the decision until it is acknowledged."""
     def notice():
         return next((line for line in status().splitlines() if "somebody gave a node up" in line), "")
 
     def all_say():
-        return notice().startswith("Nodes 0, 1 and 2 say")
+        return notice().startswith(f"Nodes {nodes[0]}, {nodes[1]} and {nodes[2]} say")
 
     def restart():
-        end(signal.SIGTERM, *ALL)
-        start(*ALL)
+        end(signal.SIGTERM, *nodes)
+        start(*nodes)
         check("writes resume after a clean restart", until(writes, 30) is not None)
 
     check("all three report the decision", until(all_say, 15) is not None)
@@ -156,9 +162,9 @@ def check_notice():
     restart()
     check("the decision is still in status", until(all_say, 15) is not None)
     seen = subprocess.run([BIN, "status", "--seen"], env=ENV, capture_output=True, text=True)
-    check("a person clears it on every node", seen.returncode == 0 and all(f"node {i}: seen" in seen.stdout for i in ALL) and not notice())
+    check("a person clears it on every answering node", seen.returncode == 0 and all(f"node {i}: seen" in seen.stdout for i in nodes) and not notice())
     restart()
-    check("it stays cleared on every node", until(lambda: all(sql(i, "SELECT 1") for i in DATA), 30) is not None and not notice())
+    check("it stays cleared on every answering node", until(lambda: all(sql(i, "SELECT 1") for i in nodes), 30) is not None and not notice())
 
 
 def after(what, t, most):
@@ -175,7 +181,9 @@ try:
     crashed = next(i for i in others if i in DATA)
     lost = [i for i in reversed(others) if i != crashed][: (N - 1) // 2]
     if WHO == "followed":
-        lost = led[:]
+        # With five nodes a second one must lose its files to leave just
+        # two healthy followers and the node that crashed.
+        lost = led + lost[:1] if GOON and N == 5 else led[:]
     healthy = [i for i in ALL if i != crashed and i not in lost]
     print(f"{NODES} at {LEVEL}: node {led[0]} leads, {crashed} crashes, {lost} lose their files, {healthy} stay up", flush=True)
     w = threading.Thread(target=writer, args=(led[0],))
@@ -213,8 +221,8 @@ try:
         here = DATA if len(lost) == 1 else [i for i in DATA if i not in lost]
         everybody = lambda: all(sql(i, "SELECT 1") for i in here)
         check(f"nodes {here} answer", until(everybody, 60) is not None)
-        if GOON and NODES == "DDD" and not bad:
-            check_notice()
+        if GOON and NODES in ("DDD", "DDDDD") and not bad:
+            check_notice(here)
         if bad:
             print(status(), end="")
         time.sleep(3)
