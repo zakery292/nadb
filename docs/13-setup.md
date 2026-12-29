@@ -256,7 +256,15 @@ no release on anything but exit code 0, or with what it names written into `docs
 With `OUT` set, give a directory that does not exist yet under an existing parent, without symbolic links.
 Each run keeps its log and both programs there. Without `OUT` it makes a temporary directory and prints its name.
 
-A kept DELETE fails the check for any newly deleted row that the old version and MySQL keep. It also fails
+A missing or empty list supplied with `LIST`, a broken connection, a busy server or a prepared
+statement limit makes the check exit 2. A supplied list must have at least one expression in
+each partition. Use `PARTS=1` for a single expression. Each partition reports the number of cases
+measured. A MySQL refusal to create the table counts as a table refusal. The checker compares
+the errors shared by both programs with MySQL and counts shared refusals where MySQL succeeds
+as both wrong. Each prepared SQL text keeps its connection through both modes.
+
+For `NULLIF` of a TIME the check repeats pairs of values across the table change, including
+an out-of-range number followed by a timestamp. A kept DELETE fails the check for any newly deleted row that the old version and MySQL keep. It also fails
 when the old version matches MySQL and the new one differs, including a refusal or too few deletions.
 To apply the 0.1.0 exceptions after review, set `VALUE_ORDER_ALLOW=0.1.0` explicitly.
 Only the 19 strict-mode refusals in [the list](../compat/value-order-0.1.0.json) qualify. Each needs the

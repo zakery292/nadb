@@ -175,3 +175,86 @@ test('value-order exits 1 when only the new program refuses', () => {
   assert.equal(counts.newTooMany, 0);
   assert.equal(counts.newWorse, 1176);
 });
+
+test('TIME comparisons repeat both values across the change', () => {
+  const { histories } = require('./value-order');
+  const [before, after, values] = histories('NULLIF(m, ?) IS NULL').find(([a]) => a.join() === 'overflow,stamp');
+  assert.deepEqual(before, after);
+  assert.deepEqual(before.map(k => values[k]), [8400000, '2024-01-01 10:00:00']);
+});
+
+// Exercise the CLI with a stand-in connection. It refuses the 1024th
+// statement and checks that repeated executions keep their connection.
+function gate(t, fault, list = ['d + 1']) {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'comparisons-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'list');
+  if (list) fs.writeFileSync(file, list.join('\n'));
+  const driver = [
+    "const owner = new Map(), fault = process.env.FAULT;",
+    "require('mysql2/promise').createConnection = async ({port}) => {",
+    "  const seen = new Set();",
+    "  return { query: async () => [[]], end: async () => {}, execute: async ({sql}, args) => {",
+    "    const key = port + sql;",
+    "    if (owner.has(key) && owner.get(key) !== seen) throw Error('lost statement');",
+    "    owner.set(key, seen); seen.add(sql);",
+    "    if (seen.size >= 1024 || fault === 'limit') throw { errno: 1461 };",
+    "    if (fault === 'disconnect') throw Error('lost connection');",
+    "    if (fault === 'busy') throw { errno: 1105, message: 'server busy' };",
+    "    if (fault === 'refusal' && port !== 24002) throw { errno: 1292 };",
+    "    return [[args]];",
+    "  } };",
+    "};",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, 'p');",
+    "require('module').runMain();",
+  ].join('\n');
+  return require('child_process').spawnSync(process.execPath, ['-e', driver], {
+    cwd: __dirname, encoding: 'utf8', env: { ...process.env, FAULT: fault, FILE: file, GATE_FRESH: '', GATE_PART: '0/1', GATE_KEEP: '' },
+  });
+}
+
+test('the release script rejects an explicit missing or empty list before starting servers', t => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'comparison-list-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'empty');
+  fs.writeFileSync(file, '  \n');
+  for (const LIST of ['', file, path.join(dir, 'missing')]) {
+    const r = require('child_process').spawnSync('bash',
+      [path.join(__dirname, '../scripts/not-worse.sh'), process.execPath, process.execPath, '24099'],
+      { env: { ...process.env, LIST }, encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /LIST must/);
+  }
+});
+
+test('an absent or empty list cannot pass', t => {
+  for (const list of [null, [], [' ', '  ']]) {
+    const r = gate(t, '', list);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /NOT MEASURED/);
+  }
+});
+test('kept statement groups preserve histories on both sides of a table change', t => {
+  const list = Array.from({length: 1601}, (_, i) => 'col' + i + ' + 1');
+  list.push('col0 + 2');
+  const r = gate(t, '', list);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Measured 3204 of 3204 cases/);
+});
+test('a lost connection, busy server or statement limit is no measurement', t => {
+  for (const fault of ['disconnect', 'busy', 'limit']) {
+    const r = gate(t, fault);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /NOT MEASURED/);
+    assert.match(r.stderr, /Measured 0 of 2/);
+  }
+});
+test('the same refusal from both versions still counts when MySQL accepts', t => {
+  const r = gate(t, 'refusal');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /2 both wrong/);
+  const lines = [];
+  require('./value-order').verdict([{q: 'E1292'}, {q: 'E1292'}, {q: '123'}], null, x => lines.push(x));
+  assert.equal(JSON.parse(lines[0]).bothWrong, 1);
+  assert.equal(JSON.parse(lines[0]).same, 0);
+});

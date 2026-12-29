@@ -23,7 +23,10 @@ no() { echo "not-worse: $*" >&2; exit 2; }
 # Keep the working directory on the new directory, even if a parent moves.
 absolute() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$root" "$1" ;; esac; }
 old=$(absolute "$1"); new=$(absolute "$2")
-if [ -n "${LIST:-}" ]; then LIST=$(absolute "$LIST"); fi
+if [[ -v LIST ]]; then
+  LIST=$(absolute "$LIST")
+  [ -f "$LIST" ] && grep -q '[^[:space:]]' "$LIST" || no "LIST must name a nonempty expression file"
+fi
 if [ -n "${OUT+x}" ]; then
   [ -n "$OUT" ] || no "OUT cannot be empty"
   out=$(realpath -ms -- "$OUT") || no "invalid OUT"

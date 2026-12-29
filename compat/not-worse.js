@@ -24,7 +24,7 @@
 // three must have the same history: MySQL is asked every case then, not only
 // those that differ. (Asked only those, a run called 38 answers worse that
 // were not.) GATE_FRESH=1: a new statement each time; then, and without p,
-// MySQL is asked only what differs. GATE_WHOLE=1: every case, always.
+// MySQL is asked what differs and shared refusals. GATE_WHOLE=1 asks every case.
 //
 // A database gate_<port>_<pid> on all three, dropped at the end.
 // Exit code: 0 none, 1 some, 2 it could not be measured.
@@ -33,11 +33,11 @@
 // as another (how many differ in the number alone is told). An error of a
 // server in trouble (a lock timeout, a full disk) is no answer: exit code 2.
 // Where MySQL refuses the table itself there is nothing to compare.
-const mysql = require('mysql2/promise'), fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
+const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
 const [OLD, NEW, MY, LIST, FORMS = 'gckspd', MODES = 'strict,loose'] = process.argv.slice(2);
 if (!MY) { console.error('not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODES]'); process.exit(2); }
 /// (Lock timeout, deadlock, shutdown, no connection or memory left, disk full, read only, killed, too slow.)
-const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1792, 1836, 3024, 3572]);
+const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
 /// (Of its own for each run: several may ask one MySQL.)
 const DB = 'gate_' + (process.env.GATE_PORT || 17710) + '_' + process.pid;
 const COLS = 'id INT PRIMARY KEY, ts TIMESTAMP NULL, d DATE, d3 DATETIME(3), tm TIME, s VARCHAR(20), m DECIMAL(9,2), i INT, y YEAR, e VARCHAR(9), f DOUBLE, big DOUBLE, j JSON';
@@ -67,12 +67,33 @@ function parameters(e) {
 
 async function fresh1(c, s, a) { const st = await c.prepare(s); try { const [r] = await st.execute(a); return [r]; } finally { await st.close(); } }
 /// All answers of one server: mode + form + expression -> a list.
+// Each group gets its own connection. Executions of a statement stay
+// together in input order across both table definitions.
+function groups(expressions) {
+  if (!FORMS.includes('p') || process.env.GATE_FRESH) return [expressions];
+  const owner = new Map(), parts = [[]];
+  for (const e of expressions) {
+    const a = parameters(e);
+    let part = 0;
+    if (a) {
+      if (!owner.has(a[0])) owner.set(a[0], Math.floor(owner.size / 800));
+      part = owner.get(a[0]);
+    }
+    (parts[part] ??= []).push(e);
+  }
+  return parts;
+}
 async function measure(port, wanted, say) {
+  const out = {};
+  for (const expressions of groups(EX)) Object.assign(out, await batch(port, wanted, say, expressions));
+  return out;
+}
+async function batch(port, wanted, say, expressions) {
   const c = await mysql.createConnection({ host: '127.0.0.1', port: +port, user: 'root', rowsAsArray: true, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false });
   const out = {};
   const q = async (s, a) => {
     try { const [r] = await (a ? (process.env.GATE_FRESH ? fresh1(c, s, a) : c.execute({ sql: s, rowsAsArray: true }, a)) : c.query({ sql: s, rowsAsArray: true })); return r; }
-    catch (e) { if (!e.errno || e.errno < 0 || e.fatal || TROUBLE.has(e.errno)) throw e; return 'E' + e.errno; }
+    catch (e) { if (!e.errno || e.errno < 0 || e.fatal || TROUBLE.has(e.errno) || /\bbusy\b/i.test(e.message)) throw e; return 'E' + e.errno; }
   };
   const need = async s => { const r = await q(s); if (typeof r === 'string') throw new Error(r + ' ' + s); return r; };
   await need('DROP DATABASE IF EXISTS ' + DB); await need('CREATE DATABASE ' + DB); await need('USE ' + DB);
@@ -95,7 +116,7 @@ async function measure(port, wanted, say) {
     let e;
     const ids = r => typeof r === 'string' ? r : 'rows ' + r.map(x => x[0]).join(',');
     const last = async key => !key.startsWith(mode + '\tk') ? [] : [ids(await q(`SELECT id FROM t WHERE CAST((${e}) AS SIGNED) = 1 ORDER BY id`)), ids(await q(`SELECT id FROM t WHERE CAST((${e}) AS SIGNED) = 0 ORDER BY id`))];
-    for (e of EX) {
+    for (e of expressions) {
       const key = f => `${mode}\t${f}\t${e}`;
       if (FORMS.includes('g')) await one(key('g'), `CREATE TABLE t (${COLS}, g VARCHAR(60) AS (${e}) STORED)`, async i => text((await need('SELECT g FROM t WHERE id = ' + i))[0][0]));
       if (FORMS.includes('c')) await one(key('c'), `CREATE TABLE t (${COLS}, CHECK (${e}))`);
@@ -110,10 +131,10 @@ async function measure(port, wanted, say) {
         out[key('d')] = [typeof r === 'string' ? r : 'left ' + (await need('SELECT id FROM p ORDER BY id')).map(x => x[0]).join(',')];
         await need('ROLLBACK');
       }
-      if (++n % 2000 === 0) console.error(`${say}: ${n} of ${EX.length * MODES.split(',').length}`);
+      if (++n % 2000 === 0) console.error(`${say}: ${n} of ${expressions.length * MODES.split(',').length}`);
     }
   }
-  await q('DROP DATABASE ' + DB);
+  await need('DROP DATABASE ' + DB);
   await c.end();
   return out;
 }
@@ -121,10 +142,14 @@ async function measure(port, wanted, say) {
 /// A node of its own, for a program; a port as it is.
 async function withNode(what, say) {
   if (/^\d+$/.test(what)) return measure(what, () => true, say);
+  const newCluster = fresh(what);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')), P = +(process.env.GATE_PORT || 17710);
   const log = fs.openSync(path.join(dir, 'log'), 'w');
-  const node = spawn(what, ['serve', '--id', '0', '--dir', path.join(dir, 'data'), '--mysql', `127.0.0.1:${P}`, ...(fresh(what) ? ['--new-cluster'] : [])], { env: { ...process.env, NADB_CLUSTER: `0=D@127.0.0.1:${P + 8}:${P + 9}` }, stdio: ['ignore', log, log] });
-  let ended = false; node.on('exit', () => { ended = true; });
+  const node = spawn(what, ['serve', '--id', '0', '--dir', path.join(dir, 'data'), '--mysql', `127.0.0.1:${P}`, ...(newCluster ? ['--new-cluster'] : [])], { env: { ...process.env, NADB_CLUSTER: `0=D@127.0.0.1:${P + 8}:${P + 9}` }, stdio: ['ignore', log, log] });
+  fs.closeSync(log);
+  let ended = false;
+  node.once('error', () => { ended = true; });
+  node.on('exit', () => { ended = true; });
   // (Stopped itself, it leaves no node behind.)
   const stop = () => { node.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); process.exit(2); };
   process.on('SIGTERM', stop); process.on('SIGINT', stop);
@@ -150,33 +175,55 @@ async function withNode(what, say) {
 /// Does this program ask for --new-cluster?
 const fresh = what => fs.readFileSync(what).includes('--new-cluster');
 
-const [PART, PARTS] = (process.env.GATE_PART || '0/1').split('/').map(Number);
-const EX = fs.readFileSync(LIST || path.join(__dirname, 'not-worse.txt'), 'utf8').split('\n').filter(Boolean).filter((_, i) => i % PARTS === PART);
 const WHOLE = process.env.GATE_WHOLE === '1' || FORMS.includes('p') && !process.env.GATE_FRESH;
-const same = (x, y) => x === y || /^E/.test(x || '') && /^E/.test(y || '');
+const refusal = x => /^(?:CREATE )?E\d+$/.test(x);
+const same = (x, y) => x === y || refusal(x) && refusal(y);
+let EX, mysql, total = 0;
 (async () => {
+  mysql = require('mysql2/promise');
+  const part = process.env.GATE_PART || '0/1';
+  const [index, count] = part.split('/').map(Number);
+  if (!/^\d+\/\d+$/.test(part) || index >= count || !/^[gckspd]+$/.test(FORMS) || !/^(strict|loose)(,(strict|loose))?$/.test(MODES))
+    throw new Error('invalid partition, forms or modes');
+  const file = LIST === undefined ? path.join(__dirname, 'not-worse.txt') : LIST;
+  EX = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(e => e.trim()).filter((_, i) => i % count === index);
+  const expected = new Set();
+  for (const e of EX) for (const mode of MODES.split(',')) for (const form of FORMS)
+    if (form !== 'p' || parameters(e)) expected.add([mode,form,e].join('\t'));
+  total = expected.size;
+  if (!total) throw new Error('nothing was measured');
   const [a, b] = [await withNode(OLD, 'old'), await withNode(NEW, 'new')];
-  const differ = new Set(Object.keys(a).filter(k => a[k].length !== b[k].length || a[k].some((x, i) => !same(x, b[k][i]))));
-  if (!Object.keys(a).length) throw new Error('nothing was measured');
+  for (const k of expected) if (!a[k]?.length || !b[k]?.length) throw new Error('missing answer ' + k);
+  const differ = new Set([...expected].filter(k => a[k].length !== b[k].length || a[k].some((x, i) => !same(x, b[k][i]))));
   const number = Object.keys(a).filter(k => !differ.has(k) && a[k].some((x, i) => x !== b[k][i])).length;
-  const m = differ.size ? await measure(MY, k => WHOLE || differ.has(k), 'MySQL') : {};
+  const ask = new Set([...expected].filter(k => WHOLE || differ.has(k) || a[k].some(refusal) || b[k].some(refusal)));
+  const m = ask.size ? await measure(MY, k => ask.has(k), 'MySQL') : {};
   if (process.env.GATE_KEEP) fs.writeFileSync(process.env.GATE_KEEP, JSON.stringify([a, b, m]));
   let worse = 0, better = 0, neither = 0, none = 0; const exprs = new Set(), forms = {};
-  for (const k of differ) {
+  for (const k of ask) {
+    if (!m[k]?.length) throw new Error('missing MySQL answer ' + k);
     if (m[k][0].startsWith('CREATE')) { none++; continue; }
     const n = Math.max(a[k].length, b[k].length, m[k].length), at = (l, i) => l.length === 1 && n > 1 ? l[0].replace('CREATE ', '') : l[i];
-    let bad = false, good = false;
+    let bad = false, good = false, both = false;
     for (let i = 0; i < n; i++) {
       const [x, y, z] = [at(a[k], i), at(b[k], i), at(m[k], i)];
-      if (same(x, y)) continue;
+      if (same(x, y)) {
+        if (refusal(x) && !refusal(z)) both = true;
+        continue;
+      }
       if (same(y, z)) { good = true; continue; }
       if (!same(x, z)) continue;
       const [mode, f, e] = k.split('\t');
       console.log([mode, f, e, i + 1, 'old ' + x, 'NEW ' + y, 'MySQL ' + z].join(' | '));
       bad = true; exprs.add(e); forms[f] = (forms[f] || 0) + 1;
     }
-    if (bad) worse++; else if (good) better++; else neither++;
+    if (bad) worse++; else if (both) neither++; else if (good) better++; else if (differ.has(k)) neither++;
   }
   console.log(`${EX.length} expressions, ${Object.keys(a).length} cases, ${differ.size} differ: ${worse} worse (${exprs.size} expressions; answers by form ${JSON.stringify(forms)}), ${better} only better, ${neither} both wrong, ${none} that MySQL does not take as a table, ${number} differ only in the number of the error`);
-  process.exit(worse ? 1 : 0);
-})().catch(e => { console.error(e); process.exit(2); });
+  console.log('Measured ' + total + ' of ' + total + ' cases, including ' + none + ' MySQL table refusals');
+  process.exitCode = worse ? 1 : 0;
+})().catch(e => {
+  console.error('NOT MEASURED:', e.message || e);
+  console.error('Measured 0 of ' + total + ' cases to completion');
+  process.exit(2);
+});
