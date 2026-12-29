@@ -31,7 +31,9 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A confirmed write can be lost when the leading node changes while another node copies the whole state,** and the
   new leading node then fails as well, before it has sent its last writes again. Three things must meet: a node that was
   away long enough to need a full copy, a change of the leading node during it, and a second failure right after.
-  Found 29 December 2026 in a test of the protocol, not seen on a running cluster. The fix is written and being tested.
+  Found 29 December 2026 in a test of the protocol, then shown with real servers whose copy was slowed down on purpose:
+  in 3 of 3 clusters confirmed writes were left on the lost node's disk only, and the other two stopped answering. With
+  the fix 3 of 3 kept every write. It comes with the next versions.
 - **Versions without the read lease (before 29 December 2026, 05:45 UTC) can answer with old data: please upgrade, in the order below.** When the leading node
   (the Peacekeeper) was frozen or cut off and woke up after another node had taken over, it could still answer from
   its old state, `SELECT ... FOR UPDATE`, "0 rows changed" and "duplicate entry" included. Confirmed writes were not
