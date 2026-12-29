@@ -1150,9 +1150,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                     if p.confirmed.is_some_and(|term| Some(term) != leading) {
                         p.confirmed = None;
                     }
-                    if leading.is_none() {
+                    if leading != Some(p.term) {
                         let _ = p.reply.send(not_leader_json(&node, &client_addr));
-                    } else if lease || p.confirmed.is_some() {
+                    } else if lease || p.confirmed == Some(p.term) {
                         let _ = p.reply.send(std::mem::take(&mut p.text));
                     } else if t.saturating_sub(p.came) > limit {
                         READS_ROUND_FAILED.fetch_add(1, Ordering::Relaxed);
@@ -1915,12 +1915,13 @@ pub fn serve(opts: ServeOpts) -> ! {
                 // it leaves with proof of leadership after the statement ran,
                 // as a read (P477, P482; the table in nadb/read-lease).
                 let proven = node.role() == Role::Leader && !matches!(node.read_proof(now()), nadb_core::ReadProof::Round);
+                let worked_in = node.term();
                 let answer = |reply: &crate::answer::Reply, text: String, deferred: &mut std::collections::VecDeque<(u64, crate::answer::Reply, String)>, proving: &mut Vec<Proving>| match depends_on {
                     Some(req) => deferred.push_back((req, reply.clone(), text)),
                     None if proven => {
                         let _ = reply.send(text);
                     }
-                    None => proving.push(Proving { reply: reply.clone(), text, came: now(), confirmed: None }),
+                    None => proving.push(Proving { reply: reply.clone(), text, came: now(), term: worked_in, confirmed: None }),
                 };
                 // Rows it wants that another transaction holds: it waits for
                 // that one to end, and is then run from the start.
@@ -2193,7 +2194,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                         if proven {
                             let _ = reply.send(text);
                         } else {
-                            proving.push(Proving { reply, text, came: now(), confirmed: None });
+                            proving.push(Proving { reply, text, came: now(), term: node.term(), confirmed: None });
                         }
                     }
                 }
@@ -3425,6 +3426,9 @@ struct Proving {
     reply: crate::answer::Reply,
     text: String,
     came: u64,
+    /// The term it was worked out in: only that term's proof counts (a node
+    /// that lost and won again between holds other rows' answer).
+    term: u64,
     confirmed: Option<u64>,
 }
 
