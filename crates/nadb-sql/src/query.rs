@@ -1415,6 +1415,7 @@ pub(crate) fn date_kind(e: &Expr, sources: &Sources) -> Option<Kind> {
         Expr::Func(n, a) => match (n.as_str(), a.as_slice()) {
             (crate::zone::MOMENT, [x]) => of(x),
             ("date" | "last_day" | "from_days" | "makedate" | "curdate" | "current_date" | "utc_date", _) => Some(Kind::Date),
+            (crate::dates::MIDNIGHT, [_, d]) => Some(Kind::DateTime { fsp: digits(Some(d)) }),
             (crate::dates::TIME_BACK, [_, d]) => Some(Kind::Time { fsp: digits(Some(d)) }),
             ("curtime" | "current_time" | "utc_time", a) => Some(Kind::Time { fsp: digits(a.first()) }),
             ("timediff", [x, y, ..]) => Some(Kind::Time { fsp: part(x).max(part(y)) }),
@@ -1935,8 +1936,16 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         Expr::Case { .. } => by_number(&on(x), sources),
         x => on(x),
     };
+    // Bit operations need a whole second. Leave the temporal NULLIF
+    // visible to moment_number so rounding can carry into the next day.
+    let integer = |x: &Expr| match x {
+        Expr::Func(n, a) if n == whole::BOTH && matches!(&a[0], Expr::Func(f, _) if f == "nullif") => on(&a[0]),
+        x => num(x),
+    };
     let is_num = |x: &Expr| members_of(x, sources).is_none() && num_kind(x, sources).is_some();
     match e {
+        Expr::Binary(o, a, b) if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") => Expr::Binary(o.clone(), Box::new(integer(a)), Box::new(integer(b))),
+        Expr::Unary("~", a) => Expr::Unary("~", Box::new(integer(a))),
         Expr::Binary(o, a, b) => {
             let wanted = match o.as_str() {
                 "=" | "<=>" | "<>" | "!=" | "<" | "<=" | ">" | ">=" => is_num(a) || is_num(b),

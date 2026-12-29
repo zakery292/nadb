@@ -109,7 +109,7 @@ fn made(x: Expr, is: Of, to: Of) -> Expr {
         (_, Of::Text) => cast(x, "char".into()),
         // (Of today, as MySQL.)
         (Of::Time(_), Of::DateTime(n)) => cast(Expr::Func(crate::dates::TIME_TODAY.into(), vec![x]), format!("datetime({})", n)),
-        (Of::Date, Of::DateTime(n)) => cast(x, format!("datetime({})", n)),
+        (Of::Date, Of::DateTime(n)) => Expr::Func(crate::dates::MIDNIGHT.into(), vec![x, num(n.into())]),
         _ => x,
     }
 }
@@ -184,8 +184,16 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     let Some(all) = values(e) else { return children(e, &on) };
     let to = whole(&all, sources);
     let asks = !matches!(e, Expr::Func(n, _) if n != "if");
+    let has_time = all.iter().any(|x| matches!(of(x, sources), Of::Time(_)));
     let one = |x: &Expr| {
         let (x, is) = (on(x), if nullif_of_year(x, sources) { Of::Year } else { of(x, sources) });
+        // Dates already read as text. Keep the date visible to the
+        // function asking for it (HOUR, BIT_OR, CHAR, ...). dates_in
+        // widens a DATE beside a DATETIME after choosing how to read it.
+        if asks && matches!(is, Of::Date | Of::DateTime(_) | Of::Time(_))
+            && (to == Of::Text || !has_time && matches!(to, Of::DateTime(_))) {
+            return x;
+        }
         let all = made(x.clone(), is, to);
         if asks && is != Of::Number && all != x { Expr::Func(BOTH.into(), vec![all, x]) } else { all }
     };

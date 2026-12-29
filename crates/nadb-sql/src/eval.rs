@@ -1091,8 +1091,24 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 crate::binfn::as_number(hi, &mut h);
             }
             let m = mode_all(&[e.as_ref(), lo.as_ref(), hi.as_ref()], "BETWEEN", ctx)?;
+            // IF or CASE can supply a NULL even though both bounds
+            // have type TIME. In that case the other bound can still
+            // rule out a row. A literal coerced to a time (including
+            // a bare NULL or bytes) does not have this behaviour.
+            fn typed_time(x: &Expr) -> Option<&Expr> {
+                match x {
+                    Expr::Func(n, a) if n == crate::dates::TIME_US => a.first().filter(|v| !matches!(v, Expr::Lit(_))),
+                    _ => None,
+                }
+            }
+            let branch = |bound: &Expr, other: &Expr| {
+                let Some(x) = typed_time(bound) else { return false };
+                typed_time(other).is_some() && (matches!(x, Expr::Case { .. }) || matches!(x, Expr::Func(n, _) if n == "if"))
+            };
             let r = match (compare_in(&v, &l, m), compare_in(&v, &h, m)) {
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
+                (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),
+                (None, Some(Ordering::Greater)) if branch(lo, hi) => Some(false),
                 _ => None,
             };
             boolv(r.map(|r| r != *not))

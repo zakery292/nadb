@@ -777,6 +777,11 @@ pub(crate) fn nearest_time(v: &Value, fsp: u8) -> (String, Option<Lost>) {
     (text(0), Some(if a_time { Lost::Range } else { Lost::Text }))
 }
 
+/// Does the entire parameter give both a date and a time?
+pub(crate) fn has_clock(s: &str) -> bool {
+    Dt::parse_all(s).is_some_and(|(d, all)| all && d.timed)
+}
+
 /// CAST(v AS DATE / DATETIME(n) / TIME(n)): as stored, but what is no date
 /// answers NULL and text after it is dropped.
 pub fn cast_date(v: &Value, fsp: Option<u8>) -> Value {
@@ -798,6 +803,9 @@ pub const TIME_NUM: &str = "time number";
 /// The same where only an integer will do: rounded to a second first, as a
 /// time is (10:11:59.6 is 101200, not 101160).
 pub const TIME_WHOLE: &str = "time whole";
+/// A DATE selected where the result also has a clock. No rounding
+/// through a calendar day, as a stored date may have a zero part.
+pub const MIDNIGHT: &str = "date at midnight";
 pub const TIME_TODAY: &str = "time today";
 
 /// The integer a date or time is: yyyymmdd, yyyymmddhhmmss or hhmmss. None:
@@ -940,6 +948,10 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
             return Some(Ok(txt(t)));
         }
         TIME_WHOLE => return Some(Ok(int(text(0).and_then(|t| whole(&t))))),
+        MIDNIGHT => {
+            let fsp = arg(1).as_i128().unwrap_or(0).clamp(0, 6) as usize;
+            return Some(Ok(txt(Dt::parse(arg(0)).map(|d| Dt { timed: true, fsp, t: 0, ..d }.text()))));
+        }
         TIME_TODAY => {
             let day = Dt::parse(&Value::Text(now.to_string())).and_then(|d| d.days());
             return Some(Ok(txt(time_of(arg(0)).and_then(|(t, fsp)| Dt::at(day? * DAY + t, true, fsp)).map(|d| d.text()))));
