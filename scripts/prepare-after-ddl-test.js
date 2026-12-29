@@ -2,6 +2,8 @@
 // parameter is prepared on the other one right after: it must be typed by the
 // new column. One that was prepared before keeps its type, as in MySQL.
 //   node scripts/prepare-after-ddl-test.js BINARY [PORT [ROUNDS]]
+// With OLD=<binary of an older version> that one is the Peacekeeper and the
+// witness, and BINARY the other node, whose answers count then.
 // Needs compat/node_modules (mysql2). Its own three nodes, with a cluster key.
 const { spawn, spawnSync, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
@@ -11,14 +13,20 @@ const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os
 fs.writeFileSync(`${dir}/key`, require('crypto').randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
 const env = { ...process.env, NADB_KEY_FILE: `${dir}/key`, NADB_CLUSTER: `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}` };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
+const old = process.env.OLD;
+const nodes = [];
+const start = (i) => (nodes[i] = spawn(old && i !== 1 ? old : bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
 const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString().split('\n').find((x) => x.includes('peacekeeper')); return l ? +l.trim().split(/\s+/)[0] : null; };
 (async () => {
   let bad = 0, lead = null;
   const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };
-  for (const i of [0, 1, 2]) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) throw new Error('not started');
-  for (let i = 0; i < 50 && lead == null; i++) { await wait(200); lead = leader(); }
-  if (lead == null) throw new Error('no Peacekeeper');
+  // (The old ones first: one of them leads then.)
+  for (const some of old ? [[0, 2], [1]] : [[0, 1, 2]]) {
+    some.forEach(start);
+    for (const i of some) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) throw new Error('not started');
+    for (let i = 0; i < 50 && lead == null; i++) { await wait(200); lead = leader(); }
+    if (lead == null) throw new Error('no Peacekeeper');
+  }
   const open = (n) => mysql.createConnection({ host: '127.0.0.1', port: P + 6 + n, user: 'root', connectTimeout: 9000 });
   const c = [await open(0), await open(1)];
   await c[lead].query('CREATE DATABASE f');
@@ -33,7 +41,7 @@ const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString
     ['SELECT prepared before the change', null, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids [1]'],
   ];
   let k = 0;
-  for (const on of [1 - lead, lead]) {
+  for (const on of old ? [1] : [1 - lead, lead]) {
     const role = on === lead ? 'the Peacekeeper' : 'the other node', x = c[on], ddl = c[1 - on];
     for (const [name, how, q, right] of kinds) {
       const got = {};

@@ -673,9 +673,15 @@ types of the prepare, as in MySQL. A statement whose types cannot be told is ref
 with 1205, never typed by an older copy: when there is no Peacekeeper, or when
 this node is more than 10 s behind. Two gaps: a former Peacekeeper that
 was cut off and does not know it yet answers with its own last entry, until it
-must prove for each read that it still leads; and a Peacekeeper of an older
-version cannot answer, so during an upgrade the types come from this node's copy
-as before. Test: `node scripts/prepare-after-ddl-test.js BINARY`.
+must prove for each read that it still leads; and nodes of an older version.
+Test: `node scripts/prepare-after-ddl-test.js BINARY`.
+
+**No ALTER, CREATE, DROP or RENAME while the nodes have different versions**, from a
+version without this to one with it. A statement prepared through a node that is not
+upgraded yet is still typed by that node's own copy: right after such a change
+`v = ?` can find, change or delete other rows. An upgraded node is not affected: an
+older Peacekeeper cannot say which entry changed a table last, so it waits for all
+that this Peacekeeper has confirmed.
 
 The node of the connection works the types out, once for a statement and again when
 tables change (`params.rs`, `typed.rs`); the Peacekeeper runs plain SQL. A

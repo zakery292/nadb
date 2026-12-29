@@ -113,12 +113,12 @@ pub const BEHIND: &str = "this node does not have the last change to a table yet
 impl Typed {
     /// Its parameters get the types that their columns have now, as at a
     /// prepare in MySQL. `index`: the log entry that last changed a table, by
-    /// the Peacekeeper (None: one of an older version, which cannot say). A
-    /// change that was confirmed through another node is waited for: typed by
-    /// the columns before it, `v = ?` found and changed other rows.
-    pub fn first(&mut self, index: Option<u64>, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own) -> Result<(), &'static str> {
+    /// the Peacekeeper. A change that was confirmed through another node is
+    /// waited for: typed by the columns before it, `v = ?` found and changed
+    /// other rows.
+    pub fn first(&mut self, index: u64, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own) -> Result<(), &'static str> {
         let Some((_, home)) = crate::direct::HOME.get() else { return Ok(()) };
-        crate::server::DEFINED.fetch_max(index.unwrap_or(0), std::sync::atomic::Ordering::AcqRel);
+        crate::server::DEFINED.fetch_max(index, std::sync::atomic::Ordering::AcqRel);
         self.look(home, sql, at, places, db, own).map(|_| ())
     }
 

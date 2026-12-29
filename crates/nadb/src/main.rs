@@ -1031,15 +1031,20 @@ impl SqlConn {
     }
 
     /// The log entry that last changed a table or view, by the Peacekeeper,
-    /// which has applied it. None: one of an older version, which cannot say.
-    /// Err: its answer, when there is none that could.
-    pub fn tables_at(&mut self) -> Result<Option<u64>, String> {
+    /// which has applied it. One of an older version cannot say: then the last
+    /// entry of all that it has confirmed (more to wait for, never too
+    /// little). Err: its answer, when there is none that could.
+    pub fn tables_at(&mut self) -> Result<u64, String> {
         // (Not of the open transaction, which may not have begun there yet.)
         let (tx, due) = (self.tx.take(), self.due.take());
         (self.asks, self.again) = (true, true);
         let ans = self.ask(|c| c.once("main", "SELECT NULL"));
         (self.asks, self.again, self.tx, self.due) = (false, false, tx, due);
-        if field(&ans, "ok") == Some("true") { Ok(field(&ans, "tables_at").and_then(|n| n.parse().ok())) } else { Err(ans) }
+        if field(&ans, "ok") != Some("true") {
+            return Err(ans);
+        }
+        let number = |of: &str, name: &str| field(of, name).and_then(|n| n.parse().ok());
+        number(&ans, "tables_at").or_else(|| number(&request_wait(&self.at, "STATUS", Duration::from_secs(2)).ok()?, "commit")).ok_or_else(String::new)
     }
 
     /// The same for a statement that only reads. It may go over a link that
