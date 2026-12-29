@@ -2841,6 +2841,12 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     // cap), and at most 256 MiB of answers waiting for it; past that a
     // large read is refused as busy (retryable) rather than held in memory.
     let max_waiting = crate::answer::budget();
+    // Retrying can free a worker or a pending answer, never make this
+    // GET value or these SCAN keys and values fit by themselves.
+    if bytes > max_waiting {
+        let _ = reply.send(format!(r#"{{"ok":false,"error":"too_large","detail":"GET or SCAN needs {bytes} bytes, the limit is {max_waiting} bytes"}}"#));
+        return;
+    }
     if bytes < 64 * 1024 {
         let _ = reply.send(make());
         return;
@@ -2855,6 +2861,34 @@ fn off_loop(bytes: usize, reply: crate::answer::Reply, make: impl FnOnce() -> St
     if let Err(mpsc::SendError((n, reply, _))) = answer_pool().lock().unwrap_or_else(|p| p.into_inner()).send((bytes, reply, Box::new(make))) {
         ANSWERS_WAITING.fetch_sub(n, Ordering::AcqRel);
         let _ = reply.send("{\"ok\":false,\"error\":\"busy\",\"detail\":\"no thread for the answer; try again\"}".into());
+    }
+}
+
+/// Both GET and SCAN pass the input size to the same formatter. Hold the
+/// worker at the exact limit to distinguish contention from an impossible fit.
+#[test]
+fn text_answer_budget_boundary() {
+    let budget = crate::answer::budget();
+    let (release, wait) = mpsc::channel();
+    let (tx, rx) = crate::answer::channel();
+    off_loop(budget, tx, move || {
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        "at the limit".into()
+    });
+    let refused = |bytes| {
+        let (tx, rx) = crate::answer::channel();
+        off_loop(bytes, tx, || panic!("a refused answer must not be formatted"));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().into_string()
+    };
+    let busy = refused(crate::answer::LARGE);
+    let over = refused(budget + 1);
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().as_str(), "at the limit");
+    assert_eq!(ANSWERS_WAITING.load(Ordering::Acquire), 0);
+    assert_eq!(crate::field(&busy, "error"), Some("busy"));
+    for message in [over, refused(budget + 1)] {
+        assert_eq!(crate::field(&message, "error"), Some("too_large"), "{message}");
+        assert!(!message.contains("try again"));
     }
 }
 
