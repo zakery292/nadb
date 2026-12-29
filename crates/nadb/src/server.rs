@@ -3118,7 +3118,8 @@ impl Home {
         // Peacekeeper: a cut-off one waited 10 s here.)
         // Tried once at least, then the clock: the look may have run out
         // before (a long statement parsed on a loaded machine).
-        let until = crate::look::until().map_or(Instant::now() + CATALOG_WAIT, |u| u.min(Instant::now() + CATALOG_WAIT));
+        let full = Instant::now() + CATALOG_WAIT;
+        let until = crate::look::until().map_or(full, |u| u.min(full));
         loop {
             if self.catalog_number().is_some() {
                 let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -3133,8 +3134,12 @@ impl Home {
             nadb_store::cpu::blocking(|| std::thread::sleep(Duration::from_millis(2)));
         }
         // (Not waited for at every statement: the Peacekeeper looks at the
-        // index of each, `SqlOpts::at`.)
-        DEFINED.store(0, Ordering::Release);
+        // index of each, `SqlOpts::at`.) Only once the whole wait has passed:
+        // a statement whose own look ran out says so and leaves the others'
+        // changes waited for.
+        if Instant::now() >= full {
+            DEFINED.store(0, Ordering::Release);
+        }
         None
     }
 
