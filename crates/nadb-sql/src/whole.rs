@@ -69,6 +69,18 @@ fn values(e: &Expr) -> Option<Vec<&Expr>> {
     }
 }
 
+/// A simple CASE can ask these values for their native representation
+/// (including a TIME's digits) instead of their displayed text.
+fn native_when(e: &Expr, sources: &Sources) -> bool {
+    values(e).is_some_and(|xs| xs.iter().any(|v| matches!(of(v, sources), Of::Year | Of::Json | Of::Time(_) | Of::Bits(_))))
+}
+
+/// A mixed result whose numeric branches were widened to text.
+pub(crate) fn number_as_text(e: &Expr, sources: &Sources) -> bool {
+    values(e).is_some_and(|xs| whole(&xs, sources) == Of::Text && xs.iter().any(|x| of(x, sources) == Of::Number))
+        && !native_when(e, sources)
+}
+
 pub(super) fn nullif_of_year(e: &Expr, sources: &Sources) -> bool {
     matches!(e, Expr::Func(n, a) if n == "nullif" && a.first().is_some_and(|x| is_year(x, sources)))
 }
@@ -219,7 +231,11 @@ fn rewrite(e: &Expr, sources: &Sources) -> Expr {
     // A simple CASE with a JSON comparison needs the selected value in
     // its native type for conversion to JSON (7 differs from "7").
     if let Expr::Case { operand: Some(x), arms, otherwise } = e {
-        if values(x).is_some() && arms.iter().any(|(w, _)| matches!(of(w, sources), Of::Number | Of::Year | Of::Json | Of::Time(_))) {
+        let by_kind = |k| matches!(k, Of::Year | Of::Json | Of::Time(_) | Of::Bits(_));
+        if values(x).is_some() && arms.iter().any(|(w, _)| {
+            let k = of(w, sources);
+            by_kind(k) || k == Of::Number && native_when(x, sources)
+        }) {
             return Expr::Case {
                 operand: Some(Box::new(children(x, &on))),
                 arms: arms.iter().map(|(w, v)| (on(w), on(v))).collect(),

@@ -1967,8 +1967,8 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         }
         // Each of a list is compared by itself.
         Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num)
-            && !(temporal_nullif(x) && list.iter().any(|v| whole::is_year(v, sources)))
-            || is_num(x) && list.iter().any(|v| is_member(v, sources) && members_of(v, sources).is_none()) => {
+            && !(temporal_nullif(x) && list.iter().any(|v| whole::is_year(v, sources)) && !list.iter().any(|v| is_num(v) && !whole::is_year(v, sources)))
+            || is_num(x) && list.iter().any(|v| is_member(v, sources) && (whole::any(x) || members_of(v, sources).is_none())) => {
             let mut parts = list.iter().map(|v| on(&Expr::Binary("=".into(), x.clone(), Box::new(v.clone()))));
             let first = parts.next().unwrap();
             let any = parts.fold(first, |a, b| Expr::Binary("or".into(), Box::new(a), Box::new(b)));

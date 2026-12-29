@@ -725,6 +725,16 @@ impl Infer<'_> {
                     Some(o) => self.together(&std::iter::once(&**o).chain(arms.iter().map(|x| &x.0)).collect::<Vec<_>>(), Ty::Text, At::Compare, of),
                     None => arms.iter().map(|x| self.settle(&x.0, Some(Ty::Text), At::Value, of)).collect(),
                 };
+                // In a simple CASE a marker in WHEN follows a typed
+                // numeric WHEN. A literal text WHEN keeps its own type.
+                if operand.as_deref().is_some_and(|x| crate::query::whole::number_as_text(x, of))
+                    && arms.iter().any(|(x, _)| !Self::open(x) && matches!(self.ty(x, of), Ty::Int | Ty::Dec | Ty::Double)) {
+                    for (w, _) in arms {
+                        if let Some(p) = marked(w).and_then(|i| self.out.get_mut(i)) {
+                            if p.ty == Ty::Text { p.ty = Ty::Double; }
+                        }
+                    }
+                }
                 self.asked = asked;
                 let mut vals = self.together(&arms.iter().map(|x| &x.1).chain(otherwise.as_deref()).collect::<Vec<_>>(), want.unwrap_or(Ty::Text), At::Branch, of);
                 let last = otherwise.as_ref().and_then(|_| vals.pop());
