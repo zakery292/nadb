@@ -251,6 +251,10 @@ they need of it: the nodes, the key and `tls`.
 
 ## 6. Making a release
 
+First `scripts/not-worse.sh OLD NEW MYSQL_PORT`, with the program of the newest release and the one to be released:
+no release on anything but exit code 0, or with what it names written into `docs/known-faults.md` and accepted.
+(The numbers of a run belong to the program it names by its SHA-256, not to a later build.)
+
 Set `version` in `Cargo.toml`, commit, tag that commit `v` and the version, and push the
 tag. `.github/workflows/release.yml` tests and builds on GitHub's own machines, x86_64
 and aarch64 each on its own kind, on Ubuntu 22.04 for its older glibc. It puts the

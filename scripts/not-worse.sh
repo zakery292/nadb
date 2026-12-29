@@ -1,0 +1,63 @@
+#!/bin/bash
+# Before a release: is the new version worse than the public one anywhere, by
+# MySQL's measure?
+#   scripts/not-worse.sh OLD NEW MYSQL_PORT
+# OLD, NEW: nadb programs. MYSQL_PORT: a MySQL 8.0 on 127.0.0.1, root without a
+# password (a throwaway one). Both of these are run, whatever the first says:
+#   compat/value-order.js  a kept DELETE with values of 14 kinds in every order,
+#                          around a change of its table and of another
+#   compat/not-worse.js    26,214 expressions in six forms, two sql_modes
+# Exit code: 0 not worse, 1 worse, 2 not (wholly) measured: that is no pass.
+# About a quarter of an hour on four cores. PORT=17710: it uses PORT to PORT+39.
+# PARTS=4: how many run side by side. OUT=DIR: where the answers go. LIST=FILE:
+# other expressions (a short run is no proof for a release).
+set -u
+[ $# = 3 ] || { sed -n '2,14p' "$0" | cut -c3-; exit 2; }
+cd "$(dirname "$0")/.." || exit 2
+port=${PORT:-17710} parts=${PARTS:-4} my=$3 out=${OUT:-$(mktemp -d)} pids=()
+no() { echo "not-worse: $*" >&2; exit 2; }
+[ "$parts" -ge 1 ] && [ "$parts" -le 4 ] || no "PARTS is 1 to 4"
+[ -d compat/node_modules ] || no "run npm install in compat first"
+mkdir -p "$out" || exit 2
+# Copies: a build beside it must not change what is measured.
+cp "$1" "$out/old" && cp "$2" "$out/new" || exit 2
+cmp -s "$out/old" "$out/new" && no "OLD and NEW are the same program"
+sha256sum "$out/old" "$out/new"
+for ((p = port; p < port + 40; p++)); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && no "port $p is in use (PORT=...)"; done
+(exec 3<>"/dev/tcp/127.0.0.1/$my") 2>/dev/null || no "no MySQL on port $my"
+trap 'kill "${pids[@]}" 2>/dev/null; wait; rm -rf "$out"/data-*' EXIT
+trap 'exit 2' INT TERM
+worst=0
+said() { echo "$1: exit code $2"; [ "$2" -gt 2 ] && set -- "$1" 2; [ "$2" -gt "$worst" ] && worst=$2; }
+
+start() { # NAME PORT
+  local new=; grep -q -e --new-cluster "$out/$1" && new=--new-cluster
+  rm -rf "$out/data-$1"
+  NADB_CLUSTER="0=D@127.0.0.1:$(($2 + 8)):$(($2 + 9))" "$out/$1" serve --id 0 --dir "$out/data-$1" --mysql "127.0.0.1:$2" $new > "$out/$1.log" 2>&1 &
+  pids+=($!)
+  for ((i = 0; i < 150; i++)); do
+    # (It says itself that it has the port: another server there is not what is to be measured.)
+    grep -q "MySQL protocol on 127.0.0.1:$2" "$out/$1.log" && kill -0 "${pids[-1]}" 2>/dev/null && return
+    sleep 0.2
+  done
+  tail -5 "$out/$1.log" >&2; no "$1 did not start"
+}
+start old $port; start new $((port + 10))
+node compat/value-order.js $port $((port + 10)) "$my" > "$out/value-order.txt" 2> "$out/value-order.err" & pids+=($!); wait $!; r=$?
+cat "$out/value-order.txt"; [ $r -gt 1 ] && tail -5 "$out/value-order.err"
+said value-order $r
+kill "${pids[@]}" 2>/dev/null; wait; pids=()
+
+run=()
+for ((k = 0; k < parts; k++)); do
+  GATE_PORT=$((port + 10 * k)) GATE_PART=$k/$parts GATE_KEEP="$out/answers.$k" node compat/not-worse.js "$out/old" "$out/new" "$my" ${LIST:+"$LIST"} > "$out/part.$k" 2> "$out/err.$k" &
+  run+=($!); pids+=($!)
+done
+for ((k = 0; k < parts; k++)); do
+  wait "${run[k]}"; r=$?
+  cat "$out/part.$k"; [ $r -gt 1 ] && tail -5 "$out/err.$k"
+  said "not-worse, part $((k + 1)) of $parts" $r
+done
+echo "all answers: $out"
+case $worst in 0) echo "NOT WORSE" ;; 1) echo "WORSE" ;; *) echo "NOT MEASURED: no pass" ;; esac
+exit "$worst"

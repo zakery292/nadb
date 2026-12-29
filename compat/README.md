@@ -11,6 +11,9 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node receipts.js NADB MYSQL` | The proof of every "MySQL does that too": one table in [receipts](receipts/README.md) |
 | `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
+| `scripts/not-worse.sh OLD NEW MYSQL_PORT` | Before every release, from the top folder: is the new program worse anywhere than the public one, by MySQL's measure? Runs the two below and gives one exit code: 0 no, 1 yes, 2 not measured, which is no pass. It starts the nodes itself |
+| `node not-worse.js OLD NEW MYSQL_PORT` | 26,214 made-up expressions (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Told are the answers where the old one agrees with MySQL and the new one does not. Two versions that are wrong in the same way are not told |
+| `node value-order.js OLD_PORT NEW_PORT MYSQL_PORT` | One kept `DELETE` given values of 14 kinds in every order, around a change of its table and of another: rows that the new version deletes, and the old one and MySQL keep |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
 | `npm test` | Tests of the tools themselves; needs no server |

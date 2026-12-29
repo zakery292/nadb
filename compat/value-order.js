@@ -4,18 +4,21 @@
 //   node compat/value-order.js OLD_PORT NEW_PORT MYSQL_PORT
 // (127.0.0.1, root without a password: throwaway servers only.) newTooMany has
 // to be 0: rows that the new version deletes, and the old one and MySQL keep.
+// Exit code: 0 none, 1 some, 2 it could not be measured.
 // EXPR='y = ?' runs one condition, WORSE=1 lists every answer that got worse.
 const mysql = require('mysql2/promise');
 const V = { x: 'x', one: '1', neg: '-1.5', empty: '', day: '2024-01-01', bx: Buffer.from('x'), b1: Buffer.from('1'), b15: Buffer.from('1.5'), bday: Buffer.from('2024-01-01'), i1: 1, d15: 1.5, date: new Date(Date.UTC(2024, 0, 1)), nul: null, big: 9007199254740993n };
 const COLS = { y: 'INT', n: 'DECIMAL(8,2)', f: 'DOUBLE', d: 'VARCHAR(20)', a: 'DATE', m: 'TIME' };
 const ROWS = [[1, 0, 0, 0, '0', '2024-01-01', '00:00:01'], [2, -1, -1.5, -1.5, '1', '2024-05-01', '10:00:00'], [3, 1, 1.5, 1.5, '2', null, null], [4, 10, 10, 1e3, '20', '2023-01-01', '-01:00:00'], [5, null, null, null, 'x', '2024-01-02', '00:00:00'], [6, 5, 5, 5, null, '1999-12-31', '23:59:59'], [7, 2024, 2024, 20240101, '2024-01-01', '2024-01-01', '20:24:00']];
+// An error of a server in trouble (a lock timeout, a full disk) is no answer.
+const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1792, 1836, 3024, 3572]);
 const E = [];
 for (const c of ['y', 'n', 'f', 'd']) E.push(`${c} = ?`, `${c} < ?`, `${c} <=> ?`, `${c} IN (?, 5)`, `NOT (? BETWEEN ${c} AND 5)`);
 for (const [p, q] of [['y', 'd'], ['n', 'd'], ['f', 'd'], ['y', 'n'], ['d', 'y'], ['y', 'a'], ['a', 'd'], ['d', 'n'], ['d', 'f'], ['d', 'd'], ['d', '5'], ['5', 'd'], ["'a'", 'y'], ['d', 'a']]) E.push(`? BETWEEN ${p} AND ${q}`, `NOT (? BETWEEN ${p} AND ${q})`, `${p} BETWEEN ? AND ${q}`, `NOT (${p} BETWEEN ? AND ${q})`, `${p} BETWEEN ${q} AND ?`, `NOT (${p} BETWEEN ${q} AND ?)`);
 for (const c of ['a', 'm']) E.push(`${c} = ?`, `${c} < ?`, `NOT (${c} >= ?)`);
 const only = process.env.EXPR ? E.filter((e) => e === process.env.EXPR) : E;
 async function one([n, port], part, of) {
-  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z' }), q = async (s) => (await c.query(s))[0], db = 'ord' + part, out = {};
+  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z' }), q = async (s) => (await c.query(s))[0], db = `ord_${process.pid}_${part}`, out = {};
   await q(`DROP DATABASE IF EXISTS ${db}`); await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
   for (const mode of ['STRICT_TRANS_TABLES', '']) for (const [ei, e] of only.entries()) for (const [ai, a] of Object.keys(V).entries()) {
     if ((ei + ai) % of !== part) continue;
@@ -24,7 +27,7 @@ async function one([n, port], part, of) {
     await q('CREATE TABLE t (id INT PRIMARY KEY, ' + Object.entries(COLS).map((x) => x.join(' ')).join(', ') + ')');
     await q('INSERT INTO t VALUES ' + ROWS.map((r) => '(' + r.map((v) => (v === null ? 'NULL' : typeof v === 'string' ? `'${v}'` : v)).join(',') + ')').join(','));
     const st = await c.prepare(`DELETE FROM t WHERE ${e}`);
-    const run = async (v) => { await q('BEGIN'); let r; try { await st.execute([v]); r = (await q('SELECT id FROM t ORDER BY id')).map((o) => o.id).join(''); } catch (x) { r = 'E' + (x.errno || x.code); } await q('ROLLBACK'); return r; };
+    const run = async (v) => { await q('BEGIN'); let r; try { await st.execute([v]); r = (await q('SELECT id FROM t ORDER BY id')).map((o) => o.id).join(''); } catch (x) { if (!(x.errno > 0) || x.fatal || TROUBLE.has(x.errno)) throw x; r = 'E' + x.errno; } await q('ROLLBACK'); return r; };
     await run(V[a]);
     if (ch === 'own') await q('ALTER TABLE t ADD COLUMN zz INT'); if (ch === 'other') await q('CREATE TABLE o (i INT)');
     for (const b of Object.keys(V)) out[[mode ? 'strict' : 'loose', e, a, ch, b].join(' | ')] = await run(V[b]);
@@ -39,5 +42,6 @@ async function one([n, port], part, of) {
     if (en.length && ep.length) c.bothTooMany++; if (en.some((i) => !ep.includes(i))) { c.newTooMany++; const g = k.split(' | '); (by[g[1] + ' | ' + g[3]] ??= []).push(`${g[0]} ${g[2]}>${g[4]} public ${p[k]} new ${n[k]} mysql ${m[k]}`); } if (ep.some((i) => !en.includes(i))) c.publicTooMany++;
     if (p[k] === m[k] && n[k] !== m[k]) { c.newWorse++; worse.push(`${k}: public and mysql ${m[k]}, new ${n[k]}`); } if (p[k] !== m[k] && n[k] === m[k]) c.newBetter++; }
   console.log(JSON.stringify(c)); if (process.env.WORSE) worse.forEach((w) => console.log(w)); for (const [k, v] of Object.entries(by)) console.log(`${v.length} x ${k} | ${v.slice(0, 3).join(' ; ')}`);
+  if (!c.cases) throw new Error('nothing was measured');
   process.exit(c.newTooMany ? 1 : 0);
-})();
+})().catch((e) => { console.error(e); process.exit(2); });
