@@ -913,3 +913,34 @@ test('a second newly wrong cell in the same SELECT row fails replay', async () =
   assert.equal((await ranked(old, next, mysql, sql)).length, 1);
   assert.deepStrictEqual(await ranked(next, old, mysql, sql), []);
 });
+
+test('restoring deleted rows may shift intact neighbours but cannot hide a lost ID or inversion', async () => {
+  const data = ids => ({ ...rows(ids.map(id => [id, 1 + (id - 1) % 2, 0])), names:['id','g','o'] });
+  const sql = 'lax: DELETE FROM oo WHERE g=1; SELECT * FROM oo ORDER BY id';
+  const m = data([1,2,3,4,5,6]);
+  const worse = async (a,b) => (await ranked(data(a), data(b), m, sql)).length;
+  assert.equal(await worse([3,4], [2,3,4,6]), 0);
+  assert.equal(await worse([1,2,3], [2,1,3]), 1);
+  assert.equal(await worse([4], [1,3,5]), 1);
+  assert.equal(await worse([1,4,5], [1,2,4,5]), 0);
+  assert.equal(await worse([1,3], [2,1,3]), 0);
+});
+
+test('a newly reversed common pair fails even when every position was wrong', async () => {
+  const data = ids => ({ ...rows(ids.map(id => [id])), names:['id'] });
+  const m = data([1,2,3,4]);
+  const run = async (a,b) => (await ranked(data(a),data(b),m,'SELECT id FROM t ORDER BY id')).length;
+  assert.equal(await run([4,3,2,1],[3,4,1,2]),0);
+  assert.equal(await run([3,4,1,2],[4,3,2,1]),1);
+});
+
+test('order without keys protects shared subsequences until both multisets are complete', async () => {
+  const data = ids => rows(ids.map(id => [id, id%2]));
+  const run = async (a,b,m) => (await ranked(data(a),data(b),data(m),'SELECT x,g FROM t ORDER BY x')).length;
+  assert.equal(await run([3,4],[2,3,4,6],[1,2,3,4,5,6]),0);
+  assert.equal(await run([2,3],[1,3,2],[1,2,3,4]),1);
+  assert.equal(await run([2,1,3],[1,3,2],[1,2,3,4]),0);
+  assert.equal(await run([1,2,1],[1,1,2],[1,2,1,3]),1);
+  assert.equal(await run([1,2],[2,1,2],[1,2,2,3]),0);
+  assert.equal(await run([2,1,3,4],[1,2,4,3],[1,2,3,4]),1);
+});
