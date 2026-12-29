@@ -831,6 +831,10 @@ pub struct SqlConn {
     pub begun: bool,
     /// SET FOREIGN_KEY_CHECKS = 0 (`nofk` on each frame).
     pub nofk: bool,
+    /// The next statement's parameters were typed at this log index (`at:`).
+    pub typed_at: Option<u64>,
+    /// This one asks which log entry last changed a table (`tables_at`).
+    asks: bool,
     /// Other settings of the connection, on each frame (`settings.rs`).
     pub opts: String,
     /// A SELECT of the client's: the milliseconds it may run.
@@ -887,7 +891,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS }
     }
 
     /// For the clients of node `me`.
@@ -922,6 +926,11 @@ impl SqlConn {
         let temp = self.temp.map(|t| format!(" temp:{}", t)).unwrap_or_default();
         let due = self.due.map(|ms| format!(" due:{}", ms)).unwrap_or_default();
         let tx = format!("{}{}{}{}{}{}{}{}", temp, via, self.tx.map(|t| format!(" tx:{}{}", t, self.begin.map(|l| format!(" begin:{}", l)).unwrap_or_default())).unwrap_or_default(), if self.nofk { " nofk" } else { "" }, self.opts, due, self.who, self.access);
+        let tx = match self.typed_at {
+            Some(n) => format!("{} at:{}", tx, n),
+            None if self.asks => format!("{} last", tx),
+            None => tx,
+        };
         // (`r` before the length: with an account's rights. A Peacekeeper of
         // an older version cannot read that and hangs up, rather than run
         // the statement without asking for them. `p`: and row policies count,
@@ -1014,11 +1023,23 @@ impl SqlConn {
         (self.given, self.again) = (None, false);
         if self.tx.is_some() && self.begin.is_some() {
             self.begun = true;
-            if !matches!(field(&ans, "error"), Some("statement" | "syntax")) {
+            if !matches!(field(&ans, "error"), Some("statement" | "syntax" | server::MOVED)) {
                 self.begin = None;
             }
         }
         ans
+    }
+
+    /// The log entry that last changed a table or view, by the Peacekeeper,
+    /// which has applied it. None: one of an older version, which cannot say.
+    /// Err: its answer, when there is none that could.
+    pub fn tables_at(&mut self) -> Result<Option<u64>, String> {
+        // (Not of the open transaction, which may not have begun there yet.)
+        let (tx, due) = (self.tx.take(), self.due.take());
+        (self.asks, self.again) = (true, true);
+        let ans = self.ask(|c| c.once("main", "SELECT NULL"));
+        (self.asks, self.again, self.tx, self.due) = (false, false, tx, due);
+        if field(&ans, "ok") == Some("true") { Ok(field(&ans, "tables_at").and_then(|n| n.parse().ok())) } else { Err(ans) }
     }
 
     /// The same for a statement that only reads. It may go over a link that

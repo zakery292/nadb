@@ -1457,6 +1457,11 @@ struct Conn {
     next_stmt: u32,
     /// PREPARE name FROM '...', by lower-case name.
     named: HashMap<String, (String, typed::Typed)>,
+    /// Where the parameters of the next statement were typed, and what the
+    /// Peacekeeper said when a table has changed since (`typed_again`).
+    typed_at: Option<u64>,
+    moved: Option<u64>,
+    moves: u8,
     process: crate::processes::Entry,
     /// Tokens (tokens.rs): of the statement that runs, of the open
     /// transaction (its id with it: it never outlives that), of the session.
@@ -1701,6 +1706,9 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     stmts: HashMap::new(),
                     next_stmt: 1,
                     named: HashMap::new(),
+                    typed_at: None,
+                    moved: None,
+                    moves: 0,
                     process,
                     token_here: None,
                     token_tx: None,
@@ -1954,7 +1962,8 @@ impl Conn {
                 if self.stmts.len() + self.named.len() >= MAX_STMTS || self.prepared_bytes().0 + text.len() > MAX_STMT_TEXT {
                     return Err((1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {})", MAX_STMTS)));
                 }
-                self.named.insert(key, (text, Default::default()));
+                let typed = self.typed_now(&text, &at, &places(&text, &at))?;
+                self.named.insert(key, (text, typed));
                 Ok(Some(None))
             }
             "EXECUTE" => {
@@ -1980,7 +1989,8 @@ impl Conn {
                 if !at.is_empty() {
                     let sent: Vec<_> = vals.iter().map(|v| typed::sent_variable(v)).collect();
                     let lits = vals.iter().map(|v| as_sent(v)).collect();
-                    vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits));
+                    vals = kept(&places, &sent, typed.literals(text, &at, &places, &self.db, &self.temps, &sent, lits).map_err(|e| (1205, "HY000", e.to_string()))?);
+                    self.typed_at = typed.at;
                 }
                 Ok(Some(Some(bind(text, &at, &places, &vals, &typed.titles))))
             }
@@ -2762,10 +2772,14 @@ impl Conn {
                     let sql = crate::ansi::read(&sql, self.set.sql_mode.as_deref()).unwrap_or_default().into_owned();
                     let at = placeholders(&sql);
                     self.warned = said_by_words(&sql);
+                    let n = at.len();
+                    let places = places(&sql, &at);
+                    match self.typed_now(&sql, &at, &places) {
+                    Err((code, state, msg)) => self.err(code, state, &msg),
+                    Ok(typed) => {
                     let id = self.next_stmt;
                     self.next_stmt += 1;
-                    let n = at.len();
-                    self.stmts.insert(id, Prepared { typed: Default::default(), places: places(&sql, &at), sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
+                    self.stmts.insert(id, Prepared { typed, places, sql, at, types: Vec::new(), long: HashMap::new(), too_long: false, long_lost: false });
                     let mut r = vec![0u8];
                     r.extend_from_slice(&id.to_le_bytes());
                     r.extend_from_slice(&0u16.to_le_bytes()); // columns: sent with each execute
@@ -2781,6 +2795,8 @@ impl Conn {
                             self.io.put(&d);
                         }
                         self.eof(false);
+                    }
+                    }
                     }
                     }
                 }
@@ -2808,9 +2824,23 @@ impl Conn {
                                 match lits {
                                     Ok(l) => {
                                         let sent: Vec<_> = st.types.iter().zip(&l).map(|(t, l)| typed::sent(t.0, l)).collect();
-                                        let l = if n == 0 { l } else { kept(&st.places, &sent, st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l)) };
-                                        let sql = bind(&st.sql, &st.at, &st.places, &l, &st.typed.titles);
-                                        self.query(&sql, Some(()));
+                                        while let Some(st) = self.stmts.get_mut(&id) {
+                                            let l = if n == 0 { Vec::new() } else {
+                                                match st.typed.literals(&st.sql, &st.at, &st.places, &self.db, &self.temps, &sent, l.clone()) {
+                                                    Ok(l) => kept(&st.places, &sent, l),
+                                                    Err(e) => {
+                                                        self.err(1205, "HY000", e);
+                                                        break;
+                                                    }
+                                                }
+                                            };
+                                            self.typed_at = st.typed.at;
+                                            let sql = bind(&st.sql, &st.at, &st.places, &l, &st.typed.titles);
+                                            self.query(&sql, Some(()));
+                                            if !self.typed_again() {
+                                                break;
+                                            }
+                                        }
                                     }
                                     Err(e) => self.err(1210, "HY000", &e),
                                 }
@@ -3031,6 +3061,40 @@ impl Conn {
     }
 
     /// A statement that another one became: what was said so far stays.
+    /// The parameters of a statement that is prepared now, typed.
+    fn typed_now(&mut self, sql: &str, at: &[usize], places: &[Place]) -> Result<typed::Typed, (u16, &'static str, String)> {
+        let mut typed = typed::Typed::default();
+        if !at.is_empty() {
+            let index = self.sql.tables_at().map_err(|ans| {
+                let detail = crate::field(&ans, "detail").unwrap_or("the Peacekeeper did not answer");
+                // (Nothing was to run: another try does no harm.)
+                (1205, "HY000", detail.to_string())
+            })?;
+            typed.first(index, sql, at, places, &self.db, &self.temps).map_err(|e| (1205, "HY000", e.to_string()))?;
+        }
+        Ok(typed)
+    }
+
+    /// Was its statement sent back because a table changed since its
+    /// parameters were typed? (It was prepared before the change, so they
+    /// keep the types they have, as in MySQL.) Then this node waits for that
+    /// change at the next look (`Home::catalog`), and it is sent again.
+    fn typed_again(&mut self) -> bool {
+        self.typed_at = None;
+        let Some(index) = self.moved.take() else {
+            self.moves = 0;
+            return false;
+        };
+        self.moves += 1;
+        if self.moves > 20 {
+            self.moves = 0;
+            self.err(1205, "HY000", typed::BEHIND);
+            return false;
+        }
+        crate::server::DEFINED.fetch_max(index, Ordering::AcqRel);
+        true
+    }
+
     fn one_inner(&mut self, sql: &str, binary: bool, more: bool) -> bool {
         self.with_token(sql, binary, more, true)
     }
@@ -3118,7 +3182,10 @@ impl Conn {
                     self.ok(0, 0, more, "");
                     return true;
                 }
-                Ok(Some(Some(text))) => return self.one_inner(&text, binary, more),
+                Ok(Some(Some(text))) => {
+                    let ok = self.one_inner(&text, binary, more);
+                    return if self.typed_again() { self.one_inner(sql, binary, more) } else { ok };
+                }
                 Err((code, state, msg)) => {
                     self.err(code, state, &msg);
                     return false;
@@ -3513,8 +3580,16 @@ impl Conn {
         // as another text than was parsed.)
         let same = std::ptr::eq(sql, parsed_text);
         let given = if same && matches!(parsed, Ok(Some(Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Select(_)))) { std::mem::replace(&mut parsed, Ok(None)).ok().flatten() } else { None };
+        // (Not one whose named locks were taken: it would take them again.)
+        self.sql.typed_at = self.typed_at.take().filter(|_| !contains_ci(sql, "_LOCK"));
         let ans = self.run_checked(&db, sql, given);
+        self.sql.typed_at = None;
         self.sql.who.clear();
+        if ans.starts_with("{\"ok\":false") && crate::field(&ans, "error") == Some(crate::server::MOVED) {
+            // (Nothing ran, nothing is answered yet: `typed_again`.)
+            self.moved = crate::field(&ans, "index").and_then(|i| i.parse().ok());
+            return false;
+        }
         let ok = || ans.contains("\"ok\":true");
         if ddl {
             let at = ans.split_once("\"index\":").and_then(|(_, r)| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());

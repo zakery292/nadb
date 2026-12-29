@@ -1,0 +1,66 @@
+// A column changes its type through one node, and a statement with a
+// parameter is prepared on the other one right after: it must be typed by the
+// new column. One that was prepared before keeps its type, as in MySQL.
+//   node scripts/prepare-after-ddl-test.js BINARY [PORT [ROUNDS]]
+// Needs compat/node_modules (mysql2). Its own three nodes, with a cluster key.
+const { spawn, spawnSync, execFileSync } = require('child_process');
+const fs = require('fs'), os = require('os'), path = require('path');
+const mysql = require('../compat/node_modules/mysql2/promise');
+const [bin, p0 = '18690', rounds = '40'] = process.argv.slice(2), P = +p0, N = +rounds;
+const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), 'nadb-typed-'));
+fs.writeFileSync(`${dir}/key`, require('crypto').randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+const env = { ...process.env, NADB_KEY_FILE: `${dir}/key`, NADB_CLUSTER: `0=D@127.0.0.1:${P}:${P + 3},1=D@127.0.0.1:${P + 1}:${P + 4},2=W@127.0.0.1:${P + 2}:${P + 5}` };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const nodes = [0, 1, 2].map((i) => spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, '--mysql', `127.0.0.1:${P + 6 + i}`].map(String), { env, stdio: ['ignore', 'ignore', fs.openSync(`${dir}/${i}.log`, 'a')] }));
+const leader = () => { const l = execFileSync(bin, ['status'], { env }).toString().split('\n').find((x) => x.includes('peacekeeper')); return l ? +l.trim().split(/\s+/)[0] : null; };
+(async () => {
+  let bad = 0, lead = null;
+  const say = (ok, what) => { if (!ok) bad++; console.log(ok ? 'ok   ' : 'BAD  ', what); };
+  for (const i of [0, 1, 2]) if (spawnSync(path.join(__dirname, 'running.sh'), [i, nodes[i].pid, `${dir}/${i}.log`, P + i, P + 3 + i, P + 6 + i].map(String), { stdio: 'inherit' }).status) throw new Error('not started');
+  for (let i = 0; i < 50 && lead == null; i++) { await wait(200); lead = leader(); }
+  if (lead == null) throw new Error('no Peacekeeper');
+  const open = (n) => mysql.createConnection({ host: '127.0.0.1', port: P + 6 + n, user: 'root', connectTimeout: 9000 });
+  const c = [await open(0), await open(1)];
+  await c[lead].query('CREATE DATABASE f');
+  const ids = (r) => (Array.isArray(r) ? `ids [${r.map((x) => x.id)}]` : `${r.affectedRows} rows`);
+  const prepared = (x) => async (q) => { const s = await x.prepare(q), r = (await s.execute(['007']))[0]; await s.close(); return ids(r); };
+  const text = (x) => async (q) => { await x.query("SET @p = '007'"); await x.query(`PREPARE p FROM '${q}'`); return ids((await x.query('EXECUTE p USING @p'))[0]); };
+  const inside = (x) => async (q) => { await x.beginTransaction(); try { return await prepared(x)(q); } finally { await x.commit(); } };
+  const kinds = [
+    ['SELECT', prepared, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids []'], ['UPDATE', prepared, (t) => `UPDATE ${t} SET hit = hit + 1 WHERE v = ?`, '0 rows'],
+    ['DELETE', prepared, (t) => `DELETE FROM ${t} WHERE v = ?`, '0 rows'], ['PREPARE and EXECUTE', text, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids []'],
+    ['UPDATE in a transaction', inside, (t) => `UPDATE ${t} SET hit = hit + 1 WHERE v = ?`, '0 rows'],
+    ['SELECT prepared before the change', null, (t) => `SELECT id FROM ${t} WHERE v = ?`, 'ids [1]'],
+  ];
+  let k = 0;
+  for (const on of [1 - lead, lead]) {
+    const role = on === lead ? 'the Peacekeeper' : 'the other node', x = c[on], ddl = c[1 - on];
+    for (const [name, how, q, right] of kinds) {
+      const got = {};
+      for (let i = 0; i < N; i++) {
+        const t = `f.t${k++}`, change = () => ddl.query(`ALTER TABLE ${t} MODIFY v VARCHAR(16)`);
+        await ddl.query(`CREATE TABLE ${t} (id INT PRIMARY KEY, v INT, hit INT DEFAULT 0)`);
+        await ddl.query(`INSERT INTO ${t} (id, v) VALUES (1, 7), (2, 8)`);
+        let a;
+        try {
+          if (how) { await change(); a = await how(x)(q(t)); }
+          else { const s = await x.prepare(q(t)); await change(); a = ids((await s.execute(['007']))[0]); await s.close(); }
+        } catch (e) { a = `error ${e.errno}: ${e.message}`; }
+        got[a] = (got[a] || 0) + 1;
+      }
+      say(got[right] === N, `${name} on node ${on}, ${role}: ${got[right] || 0} of ${N} right${got[right] === N ? '' : ' ' + JSON.stringify(got)}`);
+    }
+  }
+  say(leader() === lead, 'the Peacekeeper stayed the same');
+  // Without a Peacekeeper it fails, and is not typed by guess.
+  const x = c[1 - lead], t0 = Date.now();
+  nodes[lead].kill('SIGKILL'); nodes[2].kill('SIGKILL');
+  const e = await x.prepare('SELECT id FROM f.t0 WHERE v = ?').then(() => null, (e) => e);
+  say(e && e.errno === 1205, `a prepare without a Peacekeeper: ${e ? `error ${e.errno} (${e.message})` : 'accepted'} after ${Date.now() - t0} ms`);
+  console.log(bad ? `BAD: ${bad}` : 'all right');
+  return bad ? 1 : 0;
+})().catch((e) => { console.error(e); return 2; }).then((code) => {
+  for (const n of nodes) n.kill('SIGKILL');
+  fs.rmSync(dir, { recursive: true, force: true });
+  process.exit(code);
+});

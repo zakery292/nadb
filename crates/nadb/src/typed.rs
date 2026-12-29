@@ -19,6 +19,9 @@ pub struct Typed {
     /// Their types since a value was of another kind, or a table changed
     /// (MySQL prepares again).
     held: Option<Vec<Ty>>,
+    /// The log index at which those types were still right (None: none is
+    /// typed). The Peacekeeper looks whether a table changed after it.
+    pub at: Option<u64>,
     /// What the select items with a parameter are called, by where they end
     /// in the statement.
     pub titles: Titles,
@@ -104,13 +107,48 @@ impl Own {
     }
 }
 
+/// What a statement is told whose parameters cannot be typed: never by guess.
+pub const BEHIND: &str = "this node does not have the last change to a table yet; nothing was done, try again";
+
 impl Typed {
+    /// Its parameters get the types that their columns have now, as at a
+    /// prepare in MySQL. `index`: the log entry that last changed a table, by
+    /// the Peacekeeper (None: one of an older version, which cannot say). A
+    /// change that was confirmed through another node is waited for: typed by
+    /// the columns before it, `v = ?` found and changed other rows.
+    pub fn first(&mut self, index: Option<u64>, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own) -> Result<(), &'static str> {
+        let Some((_, home)) = crate::direct::HOME.get() else { return Ok(()) };
+        crate::server::DEFINED.fetch_max(index.unwrap_or(0), std::sync::atomic::Ordering::AcqRel);
+        self.look(home, sql, at, places, db, own).map(|_| ())
+    }
+
     /// `lits` as they are written for `sql`, whose parameters stand at `at`.
-    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>) -> Vec<String> {
-        let Some((_, home)) = crate::direct::HOME.get() else { return lits };
+    pub fn literals(&mut self, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own, sent: &[Sent], lits: Vec<String>) -> Result<Vec<String>, &'static str> {
+        let Some((_, home)) = crate::direct::HOME.get() else { return Ok(lits) };
+        let (now, again) = self.look(home, sql, at, places, db, own)?;
+        Ok(match &self.of {
+            Some((_, _, _, Some(p))) if p.len() == lits.len() => {
+                self.at = Some(now);
+                write(p, &mut self.held, sent, &lits, again)
+            }
+            _ => {
+                self.at = None;
+                lits
+            }
+        })
+    }
+
+    /// Types by this node's catalog, if it is another one than the last time:
+    /// the log index up to which that is right, and whether one changed.
+    fn look(&mut self, home: &crate::server::Home, sql: &str, at: &[usize], places: &[super::Place], db: &str, own: &Own) -> Result<(u64, bool), &'static str> {
         let mut again = false;
+        let mut now = home.applied();
         if self.of.as_ref().is_none_or(|(n, t, d, _)| Some(*n) != home.catalog_number() || *t != own.changes || d != db) {
-            let Some((number, cat)) = home.catalog() else { return lits };
+            let Some((number, cat)) = home.catalog() else { return Err(BEHIND) };
+            let later = home.applied();
+            if home.catalog_number() == Some(number) {
+                now = later;
+            }
             // (Known by where it stands: never by its text, which can also be
             // the user's, P443.)
             let (mut text, mut marks, mut last) = (String::with_capacity(sql.len() + 2 * at.len()), Vec::with_capacity(at.len()), 0);
@@ -146,9 +184,6 @@ impl Typed {
             }
             self.of = Some((number, own.changes, db.to_string(), types));
         }
-        match &self.of {
-            Some((_, _, _, Some(p))) if p.len() == lits.len() => write(p, &mut self.held, sent, &lits, again),
-            _ => lits,
-        }
+        Ok((now, again))
     }
 }

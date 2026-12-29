@@ -660,6 +660,23 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
 
+The types are worked out at the prepare, on the node that the client is
+connected to, from its own copy of the tables. That copy can be a moment
+behind a change made through another node, so a prepare with parameters first
+asks the Peacekeeper which log entry last changed a table or view, and
+waits until this node has it (`SqlConn::tables_at`, `Typed::first`): one
+question over the network for each prepare on a node that does not lead. Each
+execution then carries the log index that its types were worked out at. If a table
+changed after it, the Peacekeeper runs nothing and says so, and the node takes in
+that change and sends the statement again (`tables_moved`); its parameters keep the
+types of the prepare, as in MySQL. A statement whose types cannot be told is refused
+with 1205, never typed by an older copy: when there is no Peacekeeper, or when
+this node is more than 10 s behind. Two gaps: a former Peacekeeper that
+was cut off and does not know it yet answers with its own last entry, until it
+must prove for each read that it still leads; and a Peacekeeper of an older
+version cannot answer, so during an upgrade the types come from this node's copy
+as before. Test: `node scripts/prepare-after-ddl-test.js BINARY`.
+
 The node of the connection works the types out, once for a statement and again when
 tables change (`params.rs`, `typed.rs`); the Peacekeeper runs plain SQL. A
 statement without parameters does none of it. A change of a table made through

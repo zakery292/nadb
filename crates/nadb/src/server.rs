@@ -395,6 +395,10 @@ pub fn serve(opts: ServeOpts) -> ! {
     // checkpoint, and after a snapshot install up to the snapshot).
     // The accounts of `catalog` are to be read again.
     let mut accounts_changed = false;
+    // The last entry that changed a table or view. (After a start: one that
+    // is not before it.)
+    let mut tables_at = store.applied();
+    APPLIED.store(tables_at, Ordering::Release);
     macro_rules! apply_one {
         ($entry:expr) => {{
             let entry: Entry = $entry;
@@ -408,6 +412,9 @@ pub fn serve(opts: ServeOpts) -> ! {
                             None => Batch::decode(p).unwrap_or_else(|e| die(&format!("log entry {}: {}", entry.index, e))),
                         };
                         let accounts = b.touches_accounts();
+                        if b.moves_tables() {
+                            tables_at = entry.index;
+                        }
                         if b.touches_catalog() {
                             if b.only_accounts() {
                                 accounts_changed = true;
@@ -603,8 +610,10 @@ pub fn serve(opts: ServeOpts) -> ! {
                 crate::snapshot::swap(&opts.dir).unwrap_or_else(|e| die(&format!("snapshot swap: {}", e)));
                 store = Store::open(&opts.dir.join("store"), crate::order::options()).unwrap_or_else(|e| die(&format!("store after snapshot: {}", e)));
                 assert_eq!(store.checkpoint(), index, "installed store is not at the snapshot");
+                tables_at = index;
                 catalog = None;
                 forget_catalog(&shared_catalog);
+                APPLIED.store(index, Ordering::Release);
                 crate::accounts::changed();
                 install = None;
                 eprintln!("nadb: installed a snapshot at index {} (term {})", index, term);
@@ -1035,6 +1044,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                 });
                 let Some(i) = next else { break };
                 let (db, _text, stmt, _prep, reply, mut opts) = sql_queue.remove(i).unwrap();
+                if opts.last {
+                    let _ = reply.send(format!("{{\"ok\":true,\"tables_at\":{}}}", tables_at));
+                    continue;
+                }
+                if let Some(moved) = opts.moved(tables_at) {
+                    let _ = reply.send(moved);
+                    continue;
+                }
                 begin_with(&mut txs, &opts, &shared_catalog);
                 let tx = opts.tx;
                 // In a transaction a read sees the transaction's own writes.
@@ -1291,7 +1308,7 @@ pub fn serve(opts: ServeOpts) -> ! {
                     let cat = mine.as_deref().or(catalog.as_ref());
                     if let Some(cat) = cat {
                         let gen = shared_catalog.lock().unwrap_or_else(|p| p.into_inner()).0;
-                        let no = refused(&stmt, cat).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)))
+                        let no = refused(&stmt, cat).or_else(|| opts.moved(tables_at)).or_else(|| opts.check(&stmt, cat, &cat.acl, Some(gen), &db).err().map(|d| denied(&d)))
                             .or_else(|| crate::room::refuses(&stmt).map(|text| denied(&Denied { code: 1021, text })));
                         if let Some(no) = no {
                             let _ = reply.send(no);
@@ -1988,12 +2005,14 @@ pub fn serve(opts: ServeOpts) -> ! {
                     apply_q.clear();
                     eprintln!("nadb: rolling the state back to index {} (failures beyond the durability guarantee)", to);
                     store.rollback(to).unwrap_or_else(|e| die(&format!("store rollback: {}", e)));
+                    tables_at = to;
                     overlay.clear();
                     DEFINED.store(0, Ordering::Release);
                     fail_deferred(&mut deferred);
                     catalog = None;
                     forget_catalog(&shared_catalog);
                     crate::accounts::changed();
+                    APPLIED.store(to, Ordering::Release);
                 }
                 Output::LogBase { index, term } => send_disk(&disk_tx, DiskOp::Base(index, term)),
                 Output::FetchSnapshot { from, index, .. } => {
@@ -2649,6 +2668,12 @@ impl Drop for Known {
     }
 }
 
+/// How long a statement waits for this node to have the last change to a
+/// table, before it is refused.
+const CATALOG_WAIT: Duration = Duration::from_secs(10);
+
+pub const MOVED: &str = "tables_moved";
+
 fn stopped_json() -> String {
     format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED)
 }
@@ -2678,9 +2703,16 @@ impl Home {
         (!crate::overlay::CATALOG_AHEAD.load(Ordering::Acquire) && APPLIED.load(Ordering::Acquire) >= DEFINED.load(Ordering::Acquire)).then_some(n)
     }
 
+    /// The log entry up to which this node has everything. Read before
+    /// `catalog_number`: that catalog is not older.
+    pub(crate) fn applied(&self) -> u64 {
+        APPLIED.load(Ordering::Acquire)
+    }
+
     /// ... and the catalog. None: it cannot be read now.
     pub(crate) fn catalog(&self) -> Option<(u64, Arc<Catalog>)> {
-        for _ in 0..100 {
+        let until = Instant::now() + CATALOG_WAIT;
+        while Instant::now() < until {
             if self.catalog_number().is_some() {
                 let g = self.shared.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(c) = &g.1 {
@@ -2690,7 +2722,8 @@ impl Home {
             self.ev.try_send(Ev::Catalog).ok();
             nadb_store::cpu::blocking(|| std::thread::sleep(Duration::from_millis(2)));
         }
-        // (Not waited for at every statement.)
+        // (Not waited for at every statement: the Peacekeeper looks at the
+        // index of each, `SqlOpts::at`.)
         DEFINED.store(0, Ordering::Release);
         None
     }
@@ -2820,6 +2853,10 @@ impl Asker {
                     tx.old_port = true;
                 } else if let Some(l) = t.strip_prefix("begin:") {
                     tx.begin = Isolation::read(l);
+                } else if t == "last" {
+                    tx.last = true;
+                } else if let Some(n) = t.strip_prefix("at:") {
+                    tx.at = n.parse().ok();
                 } else if t == "nofk" {
                     tx.nofk = true;
                 } else if t == "open" {
@@ -3730,6 +3767,15 @@ pub(crate) struct SqlOpts {
     /// Sent by the MySQL port of an older version, for an account with
     /// limits. It checked them itself, but for what views read.
     old_port: bool,
+    /// Its parameters were typed by the tables as they were at this log
+    /// index, on the node that it came from (typed.rs).
+    at: Option<u64>,
+    /// Asks only which entry last changed a table: a node types the
+    /// parameters of a statement when it is prepared, by columns that are not
+    /// older. (GAP, until the Peacekeeper proves for each read that it still
+    /// is one: a former one that was cut off and does not know it yet
+    /// answers with its own last entry, as it answers any SELECT.)
+    last: bool,
     /// The token that came with it (tokens.rs).
     token: Option<crate::tokens::Token>,
     /// Whether that may run it, by the catalog of this generation.
@@ -3882,6 +3928,13 @@ impl SqlOpts {
     /// Was that last asked of another catalog?
     fn unchecked(&self, gen: u64) -> bool {
         (self.acts.is_some() || self.open) && self.checked.as_ref().is_none_or(|c| c.0 != gen)
+    }
+
+    /// The answer when a table changed since its parameters were typed: not
+    /// run, typed again first. (By another node's DDL, which this one's
+    /// client may have the answer of before the other node holds it.)
+    fn moved(&self, tables_at: u64) -> Option<String> {
+        self.at.filter(|at| *at < tables_at).map(|_| format!("{{\"ok\":false,\"error\":\"{}\",\"index\":{}}}", MOVED, tables_at))
     }
 
     fn session(&self, db: &str) -> Session {

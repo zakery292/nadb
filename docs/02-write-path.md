@@ -35,6 +35,7 @@ Rules:
 
 - A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
 - A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
+- A node that executes statements itself must have applied every CREATE, ALTER, DROP and RENAME that was confirmed anywhere, not only those made through its own port. (Statements run on the Peacekeeper today; where a node uses its own copy of the tables, to type the parameters of a prepared statement, it asks for the index first: `10-mysql-protocol.md`, "Parameters".)
 - Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
 
 ## 5. Recovery
