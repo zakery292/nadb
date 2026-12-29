@@ -22,6 +22,7 @@ const servers = { nadb: at(args[0], process.env.NADB_USER, process.env.NADB_PWD)
 if (require.main === module && (!servers.nadb.port || !servers.mysql.port)) { console.error('receipts.js NADB_HOST:PORT MYSQL_HOST:PORT [--only NAME[,NAME]] [--write BUILD] [--plant] [--db NAME]'); process.exit(2); }
 
 // A step is [session, sql] or [session, 'prepare NAME', sql] or [session, 'execute NAME', values] or
+// [session, 'counts', sql] for the matched and changed rows of an UPDATE, or
 // [session, 'titles', sql]: what the columns of the answer are called. {db} in any sql is the database, {db}_two one beside it.
 const value = (v) => (Buffer.isBuffer(v) ? '0x' + v.toString('hex') : String(v));
 async function run(server, one) {
@@ -46,6 +47,10 @@ async function run(server, one) {
       try {
         let r;
         if (what === 'titles') text = (await c.query({ sql: more, rowsAsArray: true }))[1].map((f) => f.name).join(' | ');
+        else if (what === 'counts') {
+          const [result] = await c.query(more);
+          text = `${result.affectedRows} matched, ${result.changedRows} changed`;
+        }
         else if (what.startsWith('prepare ')) { kept[what.slice(8)] = await c.prepare(more); text = 'ok'; }
         else {
           [r] = what.startsWith('execute ') ? await kept[what.slice(8)].execute(more) : await c.query({ sql: what, rowsAsArray: true });

@@ -195,6 +195,13 @@ module.exports = {
     docs: 'https://dev.mysql.com/doc/refman/8.0/en/delete.html',
     steps: all('CREATE TABLE p (id INT PRIMARY KEY)', 'CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))', 'INSERT INTO p VALUES (1), (2)', 'INSERT INTO c VALUES (1, 1), (2, 2)', 'DELETE p, c FROM c STRAIGHT_JOIN p ON c.pid = p.id WHERE p.id = 2',
       'DELETE p, c FROM p JOIN c ON c.pid = p.id WHERE p.id = 1') },
+  'joined-update-count': { claim: 'same', show: 6, title: 'A joined UPDATE matches four rows in either order and changes four or three',
+    why: 'Two assignments use the same column. Reading wa first copies 12 into all three rows. Reading wb first can copy 13 into a row that already contains 13. Roll back between orders so each starts from the same rows. An unforced join can therefore differ in the changed count too.',
+    steps: all('CREATE TABLE wa (id INT PRIMARY KEY, x INT, y INT, KEY (x))', 'CREATE TABLE wb (id INT PRIMARY KEY, v INT)',
+      'INSERT INTO wa VALUES (1, 1, 0), (2, 1, 0), (3, 1, 13)', 'INSERT INTO wb VALUES (1, 12)',
+      ...['wa STRAIGHT_JOIN wb', 'wb STRAIGHT_JOIN wa'].flatMap((join) => [
+        'START TRANSACTION', ['A', 'counts', `UPDATE ${join} ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1`],
+        'SELECT * FROM wa ORDER BY id', 'SELECT * FROM wb ORDER BY id', 'ROLLBACK'])) },
   'joined-update-reads-own-write': { claim: 'differs', wrong: 'neither', itself: [[7, 10], [7, 17]], title: 'UPDATE of two tables where one SET reads what the other writes: 12, 12, 12 or 12, 13, 13 or 13, 13, 13',
     why: 'The manual: "For multiple-table updates, there is no guarantee that assignments are carried out in any particular order." MySQL gives three answers to one statement, by the order it takes the tables in (steps 7, 10 and 13), and its optimizer chooses that: with 600 other rows in a, which no row of b belongs to, the same statement gives the answer of step 10 without a hint (step 17). The order of the SETs, or a key on b.aid, changed nothing when we tried. nadb gives the first or the last, by the order the tables are written in. An application that needs one of them must not write it this way on either.',
     docs: 'https://dev.mysql.com/doc/refman/8.0/en/update.html',
