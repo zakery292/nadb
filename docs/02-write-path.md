@@ -35,6 +35,7 @@ Rules:
 
 - A read on the Peacekeeper sees everything confirmed: the engine plus any confirmed buffer entries not yet applied.
 - A read on another node can ask for **fresh** (forwarded to the Peacekeeper, or a read-index check), **at-least-position** (wait until this node has applied the position the session last wrote; read-your-writes), or **bounded-stale** (local, at most N ms behind).
+- **What was read can be taken back as little, or as much, as what was written.** At `default` a read sees what a majority has in memory. If the power of all nodes goes at once, the last of it can be gone, and it may have been read, confirmed or not. At `instant` that must not happen, but today a plain `SELECT` can see a row a moment before a majority has it on disk, and before its writer is told; writes and `SELECT ... FOR UPDATE` wait. (MySQL does the same without its binary log.) `docs/ROADMAP.md`, R10.
 - Each commit returns its position to the session, so read-your-writes works across nodes with no extra setup.
 
 ## 5. Recovery
