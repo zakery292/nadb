@@ -1,8 +1,8 @@
 {
  "claim": "differs",
- "nadb_built_from": "commit 8947f3b",
+ "nadb_built_from": "commit e9e6f71",
  "mysql_version": "8.0.45",
- "made": "2026-12-29T01:04Z",
+ "made": "2026-12-29T20:10Z",
  "steps": [
   [
    "A",
@@ -55,6 +55,48 @@
   [
    "A",
    "SELECT * FROM b ORDER BY id"
+  ],
+  [
+   "A",
+   "CREATE TABLE wa (id INT PRIMARY KEY, x INT, y INT, KEY (x))"
+  ],
+  [
+   "A",
+   "CREATE TABLE wb (id INT PRIMARY KEY, v INT)"
+  ],
+  [
+   "A",
+   "INSERT INTO wa VALUES (1,1,2),(2,1,2),(3,1,2)"
+  ],
+  [
+   "A",
+   "INSERT INTO wb VALUES (1,1),(2,2),(3,3)"
+  ],
+  [
+   "A",
+   "BEGIN"
+  ],
+  [
+   "A",
+   "counts",
+   "UPDATE wa STRAIGHT_JOIN wb ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1"
+  ],
+  [
+   "A",
+   "ROLLBACK"
+  ],
+  [
+   "A",
+   "BEGIN"
+  ],
+  [
+   "A",
+   "counts",
+   "UPDATE wb STRAIGHT_JOIN wa ON wb.id=wa.x SET wa.y=COALESCE(wb.v,-1), wb.v=wb.v+1"
+  ],
+  [
+   "A",
+   "ROLLBACK"
   ]
  ],
  "nadb": [
@@ -70,7 +112,17 @@
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "ok, 1 row(s)",
   "ok, 4 row(s)",
-  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
+  "ok",
+  "ok",
+  "ok, 3 row(s)",
+  "ok, 3 row(s)",
+  "ok",
+  "matched 4, changed 4",
+  "ok",
+  "ok",
+  "matched 4, changed 1",
+  "ok"
  ],
  "mysql": [
   "ok",
@@ -85,6 +137,16 @@
   "1, 1, 12 / 2, 1, 12 / 3, 1, 12",
   "ok, 1 row(s)",
   "ok, 4 row(s)",
-  "1, 1, 13 / 2, 1, 13 / 3, 1, 13"
+  "1, 1, 13 / 2, 1, 13 / 3, 1, 13",
+  "ok",
+  "ok",
+  "ok, 3 row(s)",
+  "ok, 3 row(s)",
+  "ok",
+  "matched 4, changed 4",
+  "ok",
+  "ok",
+  "matched 4, changed 1",
+  "ok"
  ]
 }

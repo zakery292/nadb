@@ -2,7 +2,10 @@
 // across servers. A row that one server refuses still counts as an answer.
 const fs = require('fs');
 const refusal = x => /^(?:CREATE )?E\d+$/.test(x);
-const same = (x, y) => x === y || refusal(x) && refusal(y);
+function same(x, y) {
+  if ([x, y].some(v => /^(?:CREATE )?E1461$/.test(v))) throw Error('prepared statement limit (1461)');
+  return x === y || refusal(x) && refusal(y);
+}
 function record(report, group, side, result, mysql, deletion = false) {
   const counts = (report[group] ??= {})[side] ??= {
     cases: 0, differ: 0, answers: 0, unequal: 0, tooMany: 0, tooFew: 0, refuses: 0, runs: 0,

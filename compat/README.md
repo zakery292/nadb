@@ -11,9 +11,10 @@ Each of these takes a nadb and a MySQL (8.0) and measures; none guesses.
 | `node receipts.js NADB MYSQL` | The proof of every "MySQL does that too": one table in [receipts](receipts/README.md) |
 | `node matrix.js NADB MYSQL` | Every column type with every operation, and assigned to every other type: how many answers are not equal, how many values are stored wrong. The table: [matrix](receipts/matrix.md). Seven to eight minutes on a busy machine |
 | `node particledb.js NADB MYSQL` | The single-client faults Jepsen found in another new database (ParticleDB 1.1.4), asked here |
-| `scripts/not-worse.sh OLD NEW MYSQL_PORT` | Before every release, from the top folder: is the new program worse anywhere than the public one, by MySQL's measure? Runs the two below and gives one exit code: 0 no, 1 yes, 2 not measured, which is no pass. It starts the nodes itself. Set `OUT` to a new directory in an existing parent without symbolic links, or omit it for a temporary directory |
-| `node not-worse.js OLD NEW MYSQL_PORT` | 26,214 made-up expressions (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Told are the answers where the old one agrees with MySQL and the new one does not. MySQL receives every case. The final line compares both programs with MySQL for each form in each mode, including shared mistakes. Kept statements run in groups of at most 800 SQL texts, each text on one connection across both modes |
-| `node value-order.js OLD_PORT NEW_PORT MYSQL_PORT` | Kept `DELETE` statements given values of 14 kinds around changes of the same table and another table, plus pairs of values replayed across a change for five expressions involving `NULLIF` of a TIME. The check fails on extra deletions and on every new difference where the old program and MySQL agree, including refusals and too few deletions. See [release checks](../docs/13-setup.md#6-making-a-release) for named exceptions |
+| `scripts/not-worse.sh OLD NEW MYSQL_PORT` | Before every release, from the top folder: is the new program worse anywhere than the public one, by MySQL's measure? Runs the three below and gives one exit code: 0 no, 1 yes, 2 not measured, which is no pass. It starts the nodes itself. Set `OUT` to a new directory in an existing parent without symbolic links, or omit it for a temporary directory |
+| `node not-worse.js OLD NEW MYSQL_PORT` | 26,214 made-up expressions (`not-worse.txt`) as a generated column, `CHECK`, key, `SELECT`, `DELETE` and prepared. Checks each answer for a regression, even when both versions differ from MySQL. MySQL receives every case. The final line compares both programs with MySQL for each form in each mode, including shared mistakes. Kept statements run in groups of at most 800 SQL texts, each text on one connection across both modes |
+| `node value-order.js OLD_PORT NEW_PORT MYSQL_PORT` | Kept `DELETE` statements given values of 14 kinds around changes of the same table and another table, plus pairs of values replayed across a change for five expressions involving `NULLIF` of a TIME. The check fails on extra deletions and on increased severity, including new refusals and newly missed deletions. See [release checks](../docs/13-setup.md#6-making-a-release) for named exceptions |
+| `node oneof-check.js OLD_PORT NEW_PORT MYSQL_PORT` | Runs all ONEOF types for seeds 1234, 1235 and 1236. Checks 21,000 rounds per seed, including the rows after each write. Replays each regression on OLD, including answers where OLD already differed. |
 | `node access.js NADB MYSQL` | Accounts, roles and grants: who may do and see what. About ten seconds |
 | `node rows.js NADB` | Row policies and signed tokens: each way a token comes, attacks on it, pools, and every form of a query, rights that change under an open transaction, and a large table against one with only the allowed rows. `--http HOST:PORT[,HOST:PORT]`: the HTTP API of these nodes too. About a minute |
 | `npm test` | Tests of the tools themselves; needs no server |
@@ -22,6 +23,50 @@ Addresses are `HOST:PORT`. Passwords are taken from the environment only:
 `NADB_USER`, `NADB_PWD`, `MYSQL_PWD`, and for `compare.js` `NADB`, `MYSQL`,
 `MYSQL_USER` too. Both tools work in the database `compat` (`--db NAME`) and
 **drop their tables there**. Give two runs at once two names.
+
+The release script runs the ONEOF check even with a shorter expression
+list. The result includes a separate line per regression in `oneof.txt`.
+A fixed DATE and JSON case checks GREATEST inside BETWEEN in a SELECT,
+an UPDATE, a DELETE and a prepared UPDATE before and after ALTER.
+A statement and its read after a write have separate IDs. The checker
+replays each regression on OLD and requires the same old answer again.
+A failed replay, a missing round or a lost connection means the check is incomplete
+(exit 2). Use `SELF_CHECK=1` to test the release script with two
+copies of the same executable.
+
+All three checks rank each answer independently against MySQL, in increasing
+order of severity. Agreement is level 0. Differences in type, title or
+displayed digits alone are level 1. A refusal or a different refusal
+code is level 2. Wrong results and executing what MySQL refuses are
+level 3. A higher level fails the check. At level 3, an increase in
+any count of wrong, missing, extra or misplaced rows also fails it.
+The checker measures errors in affected and changed counts separately.
+For a SELECT or a read after a write, a newly missing key, extra
+key or wrong cell fails the check even when another row was repaired.
+The checker matches on the ID, or both IDs for a join, and tracks
+cells by column number. Without a unique key it matches occurrences
+of complete rows and of values in each column as multisets. An
+ORDER BY also protects each correct position. A missing position
+already lacks every cell, so returning a previously missing row
+does not by itself introduce a positional error. The report includes
+both ranks and the locations of the differences.
+This test does not distinguish two wrong values of the same cell at
+the same severity. Each check counts the regressions where both
+versions differ from MySQL. For expressions this counts cases (mode,
+form and expression), for kept deletions individual executions and
+for ONEOF individual answers. CREATE is compared even when MySQL
+refuses a table. Error numbers matter to this ranking. The separate
+absolute totals below still group refusals.
+
+Use a local disposable MySQL with a distinct `GATE_PREFIX` for each
+machine or PID namespace. The default is `w_`. The prefix starts with a
+lowercase letter, ends in an underscore and can include lowercase letters,
+digits and underscores up to 24 characters in total. Each stage creates
+a schema named with that prefix, its stage, process ID and 16 random hex
+digits. Before a run the script removes interrupted schemas on MySQL
+only when the complete name matches, the local PID no longer exists
+and no MySQL session has that schema selected. It also recognizes the
+old `ord` names with a partition number. Unprefixed names are left alone.
 
 ## compare.js
 
@@ -43,7 +88,8 @@ reported precision. The text protocol may already have rounded a value.
 
 `not-worse.js` compares the returned strings and bytes, including BIGINT
 and DECIMAL digits. Its parameter generator binds plain integers outside
-the safe JavaScript range as decimal text. Other numeric parameters travel
+the safe JavaScript range as decimal text. It does the same for plain decimals outside that range or
+whose digits would change on conversion to a JavaScript number. Other numeric parameters travel
 as DOUBLE. `value-order.js` reads DECIMAL with its
 scale and checks full surviving rows. `absolute.js` uses exact equality
 for answers and groups server refusals even if the error codes differ.
@@ -74,14 +120,27 @@ for answers and groups server refusals even if the error codes differ.
   prints each fault with its count; "0 new" does not mean "the same as MySQL".
 - `--plant` spoils about every tenth right answer (a value, a row, an error)
   and prints the number excused by each matching rule. A missed spoil
-  or an excused spoil of a table read after a write exits with 1, even
-  with `--allow-open`. Other excused spoils are reported for review.
+  or an excused spoil of a table read after a write or any `oneof` answer
+  exits with 1, even with `--allow-open`.
+  Other excused spoils are reported for review.
 - A read of the table after a write has its own verdict. The SQL label
   includes the write for replay. No rule in `known.js` proves the exact
   rows and values of that read. Every difference therefore appears in
   `new` with the read in `read`. When the old combined label would have
   hidden it, `--json` also gives the old rule in `formerly`. The
   `excused` counts in a planted run refer only to deliberately spoiled answers.
+
+In `oneof`, predicate patterns cannot establish an exact set of IDs or a
+write count. A different value, row, write reply or one-sided refusal
+therefore counts as new even if a known predicate matches. A prepared
+statement limit (1461) aborts the comparison even if both sides hit it.
+
+For `joinwrites/502/204.1`, MySQL can match 16 rows and change either
+14 or 15. Before this specific UPDATE, the checker runs each forced
+join order on MySQL and rolls it back. A changed count is allowed only
+if the two complete replies match those two measurements and the numbers
+of matched rows agree. The subsequent table reads still stand on their
+own. See the [receipt](receipts/joined-update-reads-own-write.md).
 
 What it cannot see: a statement both refuse, a mistake both make, and whatever
 no part asks about.
