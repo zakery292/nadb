@@ -52,6 +52,10 @@ reads everything, passwords for the console included (docs/06, part 6).
   is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
   or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
   without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
+- **At `default`, two crashes shortly after each other can cost the last confirmed writes, even if the third node has them on
+  its disk.** A `default` write is confirmed when two nodes hold it, and promises to survive one failure. If two of three crash
+  within moments, come back, and hear each other but not the third (a bad network just then), they go on without it, and it drops
+  what only it still had. Seen once in 2,000 runs of one set-up of the simulator. `instant` writes were all kept.
 - **Several failures at once can leave the database standing still, although one node has all the data.** With three data nodes:
   one has lost its files, one has crashed and is back, one is healthy. The healthy one needs the vote of the second, the second
   waits for two healthy nodes, and the first waits for a Peacekeeper to copy from. Nothing is lost and no wrong answer is given,
