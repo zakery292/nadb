@@ -237,7 +237,7 @@ fn load_mark(dir: &Still) -> io::Result<Option<Mark>> {
 
 /// Before anything was changed or said.
 pub(crate) fn damaged(what: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{what}. Nothing was changed, and this node does not start: others may rely on what it no longer has. The way out: when all other nodes run, move this directory away and start with an empty one, and it gets a copy. Not while another node is down: what only this one has would be gone. What is left here: nadb log --dir DIR (docs/02-write-path.md, 5)"))
+    io::Error::new(io::ErrorKind::InvalidData, format!("{what}. Nothing was changed, and this node does not start: others may rely on what it no longer has. When all other nodes run, copy the old directory first. Then move it aside and start with an empty one to get a copy. Not while another node is down: what only this one has would be gone. What is left here: nadb log --dir DIR (docs/02-write-path.md, 5)"))
 }
 
 /// What is in a log's files. Reading them changes nothing.

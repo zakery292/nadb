@@ -197,6 +197,10 @@ pub enum Input {
     /// `node` has lost its files and forgotten what it confirmed; it asks for
     /// our state (docs/02 §5). `start` names this start of it.
     Rebuild { node: NodeId, start: u64 },
+    /// A person has given up the nodes that do not answer: this one, if it
+    /// recovers, votes again without them, for no log older than `best` (the
+    /// best (term, index) of those that do answer).
+    GoOn { best: (Term, Index) },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

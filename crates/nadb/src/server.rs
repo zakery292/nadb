@@ -1063,6 +1063,21 @@ pub fn serve(opts: ServeOpts) -> ! {
                             node.term_of(at).unwrap_or(0)
                         ));
                     }
+                    Cmd::GoOn(a) => {
+                        let me = crate::goon::Line { id: node.id(), crashed: node.is_recovering(), start: crate::goon::start(), term: node.term(), last: (node.last_term(), node.last_index()) };
+                        let up: Vec<NodeId> = heard.iter().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(i, _)| *i).collect();
+                        let led = node.is_leader() || crate::mysql::LED.quiet() < crate::mysql::ALONE_AFTER;
+                        let _ = reply.send(match crate::goon::allowed(&a, &me, &members, led, &up) {
+                            Ok(best) => {
+                                if a.really {
+                                    crate::goon::log(&a, &members);
+                                    outs = node.step(now(), Input::GoOn { best });
+                                }
+                                "{\"ok\":true}".into()
+                            }
+                            Err(why) => format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)),
+                        });
+                    }
                     Cmd::Bad(why) => {
                         let _ = reply.send(format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&why)));
                     }
@@ -3749,6 +3764,8 @@ enum Cmd {
     Status,
     /// From a node without files (rebuild.rs).
     Rebuild { id: NodeId, start: u64 },
+    /// `nadb go-on` (goon.rs).
+    GoOn(crate::goon::Asked),
     Tables,
     Count(String),
     Checksum { table: String, cols: Vec<String> },
@@ -3814,6 +3831,7 @@ fn parse_command(line: &str) -> Cmd {
                 _ => Cmd::Bad("usage: REBUILD <node> <start>".into()),
             }
         }
+        "GOON" => crate::goon::read(line).map_or_else(|| Cmd::Bad("usage: GOON CHECK|DO <code> <nodes>".into()), Cmd::GoOn),
         "TABLES" => Cmd::Tables,
         // ROWS <database.table> <limit> <after-key hex or ->: one page of rows in key order.
         "ROWS" => {
@@ -3876,10 +3894,11 @@ fn status_json(n: &Node, store: &Store, client_addr: &BTreeMap<NodeId, String>, 
         .collect();
     let st = store.stats();
     format!(
-        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
+        "{{\"ok\":true,\"node\":{},\"kind\":\"{}\",\"role\":\"{}\",\"start\":{},\"term\":{},\"retained_files\":{retained_files},\"retained_bytes\":{retained_bytes},\"answer_bytes\":{answer_bytes},\"select_streams\":{select_streams},\"votes_in_ms\":{},{},\"lock_lapses\":{},\"leader\":{},\"leader_addr\":{},\"last\":{},\"last_term\":{},\"flushed\":{},\"commit\":{},\"applied\":{},\"tables\":{},\"table_bytes\":{},\"mem_bytes\":{},\"checkpoint\":{},\"horizon\":{},\"log_base\":{},\"http\":{},\"keys\":{},\"tls\":\"{}\",\"loop\":{{{}}},\"reads\":{},\"peers\":[{}],\"members\":[{}],\"sys\":{}}}",
         n.id(),
         if n.kind() == NodeKind::Data { "data" } else { "witness" },
         role_name(n),
+        crate::goon::start(),
         n.term(),
         // (After a start: no vote until the promise from before it has run.)
         n.start_wait_left() / 1000,
