@@ -632,6 +632,10 @@ pub fn insert_rows(ins: &ast::Insert, rows: &[Vec<Expr>], cat: &Catalog, rd: &dy
 /// `side`: what ON DUPLICATE KEY UPDATE reads of the SELECT's tables.
 #[allow(clippy::too_many_arguments)]
 fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Catalog, rd: &dyn Reader, ctx: &mut Ctx, s: &Session, batch: &mut Batch) -> Result<Outcome, String> {
+    // The server enters here directly for a VALUES insert.
+    let strict = !ins.ignore && crate::session::is_strict(s);
+    let _strict = StrictWrite::set(strict);
+    crate::query::COMPARED.with(|c| c.borrow_mut().take());
     ctx.more.session(s);
     let mut out = policy::enter(cat, rd, s, |cat, rd| {
         let _digits = crate::rare::Digits::of(s);
@@ -643,7 +647,7 @@ fn insert_beside(ins: &ast::Insert, rows: &[Vec<Expr>], mut side: Side, cat: &Ca
                 insert_rows_inner(ins, rows, &mut side, cat, rd, ctx, s, batch)
             })
         })
-    })?;
+    }).map_err(|e| if strict { compared_in_write(e) } else { e })?;
     ctx.rows_before += rows.len();
     out.said_id = ctx.more.last_id();
     Ok(out)
@@ -1141,6 +1145,7 @@ pub fn prepare_insert(ins: &ast::Insert, cat: &Catalog, s: &Session, now: &str, 
             .map(|(ci, rows)| {
                 let targets = &targets;
                 let prepare = move || -> ChunkOut {
+                    let _strict = StrictWrite::set(!ins.ignore && crate::session::is_strict(s));
                     let (_zone, _digits) = (crate::zone::Zone::new(s.offset), crate::rare::Digits::of(s));
                     let div0 = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let mut ctx = Ctx { now: now.to_string(), rng: 1, div0: Some(div0.clone()), row_salt: Some(salt), ..Ctx::default() };
@@ -2854,6 +2859,35 @@ let plan = |sql: &str| format!("{:?}", crate::query::explain::explain(&crate::pa
     fn rows_err(db: &Mem, sql: &str) -> String {
         let Stmt::Select(sel) = crate::parse_script(sql).unwrap().remove(0).stmt else { panic!("{}", sql) };
         crate::query::select(&sel, &Catalog::load(db).unwrap(), db, &mut Ctx::new(0, 1), &Session { database: "app".into(), ..Default::default() }).map(|_| String::new()).unwrap_or_else(|e| e)
+    }
+
+    #[test]
+    fn a_text_bound_in_a_check_uses_the_writing_session() {
+        let db = Mem::default();
+        run(&db, "CREATE TABLE r (id INT PRIMARY KEY, d DATE, s VARCHAR(20), CHECK(d BETWEEN s AND '2024-05-13'))").unwrap();
+        let cat = Catalog::load(&db).unwrap();
+        let values = (1..=300).map(|id| format!("({},'2024-01-01','x')", id)).collect::<Vec<_>>();
+        let sql = format!("INSERT INTO r VALUES {}", values.join(","));
+        let stmt = crate::parse_script(&sql).unwrap().remove(0).stmt;
+        let Stmt::Insert(ins) = &stmt else { unreachable!() };
+        for lax in [false, true, false] {
+            let s = Session { database: "app".into(), lax, ..Default::default() };
+            let mut ctx = Ctx::new(1_798_329_600_000_000, 42);
+            let statement = execute(&stmt, &sql, &cat, &db, &mut ctx, &s);
+            let chunks = insert_rows(ins, &ins.rows, &cat, &db, &mut ctx, &s, &mut Batch::default());
+            let parallel = prepare_insert(ins, &cat, &s, &ctx.now, 4, 7);
+            assert_eq!(statement.is_ok(), lax);
+            assert_eq!(chunks.is_ok(), lax);
+            if lax {
+                // The warning from the invalid bound requires serial reporting.
+                assert!(parallel.unwrap().is_none());
+            } else {
+                let message = statement.err().unwrap();
+                assert!(message.contains("Check constraint"), "{message}");
+                assert_eq!(chunks.err().as_ref(), Some(&message));
+                assert_eq!(parallel.err().as_ref(), Some(&message));
+            }
+        }
     }
 
     /// The Peacekeeper runs a long INSERT in pieces: the rows of a table

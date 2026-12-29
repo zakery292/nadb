@@ -768,15 +768,20 @@ the same with user variables, and a parameter may count the rows of `LIMIT`,
 The value before a parameter matters too. Beside a `YEAR`, a text can be
 read as a whole number and a DOUBLE can keep its fraction. A parameter in
 `NULLIF(tm, ?)` compares with a TIME, so the number 5 matches `00:00:05`.
+If a table change forces a new prepare with a number outside the TIME range,
+the following text is read as a number. For example, after 8400000, the text
+`'2024-01-01 10:00:00'` no longer matches `10:00:00` in that comparison.
 To compare the same sequence of values on two servers, prepare once on each
 and execute the values in the same order, including any intervening DDL.
 
 In a `BETWEEN` with a text column and a `DATE` or `DATETIME`, a third text
 or date calls for comparing all three as moments, to the microsecond. A date
 alone means midnight. A numeric third operand instead compares the digits of
-the date with the number that starts the text. This applies whichever of the
-three is a parameter. A date sent after a number can change a range parameter
-back to a date. When the table changes, a text that cannot be read as the
+the date with the number that starts the text. When a date column can store a
+numeric constant bound, MySQL uses the packed date value for that bound.
+A parameter sent as a number keeps its numeric type for that comparison.
+In a range without a numeric column or constant, a date sent after a number
+can change a range parameter back to a date. When the table changes, a text that cannot be read as the
 previous date can make the parameter a text again.
 
 **A kept statement keeps the types of its prepare when the table changes**, as in

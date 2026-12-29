@@ -1087,11 +1087,12 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
         Expr::Between { e, lo, hi, not } => {
             // A text column read as a moment, or as a number alongside the
             // digits of a date. The known endpoint can rule out the row.
-            let text_range = || {
+            let text_range = |missing: &Expr| {
                 let operands = [e.as_ref(), lo.as_ref(), hi.as_ref()];
                 let has = |name: &str| operands.iter().any(|x| matches!(x, Expr::Func(n, _) if n == name));
+                let converted = matches!(missing, Expr::Func(n, _) if matches!(n.as_str(), crate::dates::TIME_NUM | READ_AS_DOUBLE));
                 operands.iter().any(|x| matches!(x, Expr::Func(n, a) if n == crate::dates::FIT && matches!(a.first(), Some(Expr::Func(m, _)) if m == READ_AS_MOMENT)))
-                    || has(crate::dates::TIME_NUM) && has(READ_AS_DOUBLE)
+                    || converted && has(crate::dates::TIME_NUM) && has(READ_AS_DOUBLE)
             };
             let v = ev(e, ctx)?;
             if v.is_null() {
@@ -1131,7 +1132,8 @@ fn eval_here(e: &Expr, row: &dyn Fn(Option<&str>, &str) -> Option<Value>, ctx: &
                 (Some(a), Some(b)) => Some(a != Ordering::Less && b != Ordering::Greater),
                 (Some(Ordering::Less), None) if branch(hi, lo) => Some(false),
                 (None, Some(Ordering::Greater)) if branch(lo, hi) => Some(false),
-                (Some(Ordering::Less), _) | (_, Some(Ordering::Greater)) if text_range() => Some(false),
+                (Some(Ordering::Less), None) if text_range(hi) => Some(false),
+                (None, Some(Ordering::Greater)) if text_range(lo) => Some(false),
                 _ => None,
             };
             boolv(r.map(|r| r != *not))

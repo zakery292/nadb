@@ -170,7 +170,7 @@ pub(crate) fn check_some(t: &TableDef, checks: &[&CheckDef], vals: &[Value], ctx
         let before = std::mem::replace(&mut ctx.modes, modes.clone());
         let v = crate::eval::eval(e, &look, ctx);
         ctx.modes = before;
-        if crate::eval::truth(&v?) == Some(false) {
+        if v.as_ref().is_err_and(|e| e.starts_with("Incorrect DATETIME value")) || crate::eval::truth(&v?) == Some(false) {
             return Err(violated(&c.name));
         }
     }

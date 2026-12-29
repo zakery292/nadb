@@ -320,6 +320,9 @@ fn meet(args: &[&Expr], op: &str, at: &Around) -> Result<Option<Coll>, String> {
     for x in args {
         match collation(x, at) {
             Some(c) if c.level == 6 => none = Some((*x, c)),
+            // BETWEEN checks the two texts' collations before converting
+            // the range to moments. The date has numeric coercibility.
+            Some(c) if op == "between" && args.iter().any(|a| variable(a).is_some()) && matches!(super::date_kind(x, at.sources), Some(Kind::Date | Kind::DateTime { .. })) => colls.push((*x, c)),
             Some(c) if c.level != 5 && !is_json(x, at.sources) => colls.push((*x, c)),
             _ => return Ok(None),
         }

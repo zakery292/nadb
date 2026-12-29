@@ -1943,6 +1943,11 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
         x => num(x),
     };
     let is_num = |x: &Expr| members_of(x, sources).is_none() && num_kind(x, sources).is_some();
+    // In a numeric range or mixed numeric list the temporal NULLIF
+    // and every date it meets supply their own digits. Comparing one
+    // side as text would reduce a day to its year.
+    let temporal_nullif = |x: &Expr| matches!(x, Expr::Func(n, a) if n == whole::BOTH && matches!(&a[0], Expr::Func(f, _) if f == "nullif"));
+    let digits = |x: &Expr| moment_number(num(x), sources, crate::dates::TIME_NUM);
     match e {
         Expr::Binary(o, a, b) if matches!(o.as_str(), "|" | "&" | "^" | "<<" | ">>") => Expr::Binary(o.clone(), Box::new(integer(a)), Box::new(integer(b))),
         Expr::Unary("~", a) => Expr::Unary("~", Box::new(integer(a))),
@@ -1954,6 +1959,12 @@ fn members_in(e: &Expr, sources: &Sources) -> Expr {
             if wanted { Expr::Binary(o.clone(), Box::new(num(a)), Box::new(num(b))) } else { Expr::Binary(o.clone(), bx(a), bx(b)) }
         }
         Expr::Unary(o, a) => Expr::Unary(o, Box::new(num(a))),
+        Expr::In { e, list, not } if temporal_nullif(e) && list.iter().any(is_num) && list.iter().any(|x| date_kind(x, sources).is_some()) => {
+            Expr::In { e: Box::new(digits(e)), list: list.iter().map(digits).collect(), not: *not }
+        }
+        Expr::Between { e, lo, hi, not } if is_num(e) && (temporal_nullif(lo) || temporal_nullif(hi)) => {
+            Expr::Between { e: Box::new(digits(e)), lo: Box::new(digits(lo)), hi: Box::new(digits(hi)), not: *not }
+        }
         // Each of a list is compared by itself.
         Expr::In { e: x, list, not } if is_member(x, sources) && list.iter().any(is_num) || is_num(x) && list.iter().any(|v| is_member(v, sources)) => {
             let mut parts = list.iter().map(|v| on(&Expr::Binary("=".into(), x.clone(), Box::new(v.clone()))));
@@ -2479,6 +2490,7 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             let text = |x: &Expr| match x {
                 Expr::Lit(Lit::Str(_)) => true,
                 Expr::Col(..) => cell_of(x, sources).is_some_and(|(s, c)| matches!(sources[s].def.columns[c].kind, Kind::Text { members: None, .. })),
+                Expr::Func(n, a) if n == "if" => a.iter().skip(1).all(|x| matches!(x, Expr::Lit(Lit::Str(_) | Lit::Null))),
                 _ => false,
             };
             let operands = [&e, &lo, &hi];
@@ -2486,18 +2498,37 @@ fn dates_in(e: &Expr, sources: &Sources) -> Result<Expr, String> {
             if text_and_date && operands.iter().any(|x| kind(x).is_none() && num_kind(x, sources).is_some()) {
                 // When the third operand is numeric, compare the date's digits
                 // with the number at the start of the text.
-                let numeric = |x| if text(&x) { Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x]) } else { number(x) };
+                let column = matches!(e, Expr::Col(..)).then(|| kind(&e)).flatten();
+                let numeric = |x: Expr| {
+                    if text(&x) {
+                        return Expr::Func(crate::eval::READ_AS_DOUBLE.into(), vec![x]);
+                    }
+                    if let (Some(k), Expr::Lit(Lit::Num(n))) = (&column, &x) {
+                        if let Some(v) = crate::dates::packed_bound(n, !matches!(k, Kind::Date)) {
+                            return Expr::Lit(Lit::Num(v.to_string()));
+                        }
+                    }
+                    // For a numeric comparison take each branch's digits
+                    // before widening its DATE to a DATETIME.
+                    match x {
+                        Expr::Func(n, a) if matches!(n.as_str(), "coalesce" | "ifnull") => {
+                            Expr::Func(n, a.into_iter().map(|x| match x {
+                                Expr::Func(f, mut a) if f == crate::dates::MIDNIGHT => number(a.swap_remove(0)),
+                                x => number(x),
+                            }).collect())
+                        }
+                        x => number(x),
+                    }
+                };
                 (e, lo, hi) = (numeric(e), numeric(lo), numeric(hi));
             } else if text_and_date && operands.iter().all(|x| kind(x).is_some() || text(x) || matches!(x, Expr::Lit(Lit::Null))) {
                 let moment = |x: Expr| {
-                    if text(&x) {
-                        let how = if STRICT_WRITE.get() { Lit::Str(crate::dates::STRICT.into()) } else { Lit::Bool(true) };
-                        Ok(Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)]))
-                    } else {
-                        fit(x, &Kind::DateTime { fsp: 6 })
-                    }
+                    // A CHECK may be prepared once and evaluated in several
+                    // sessions. Read strictness and zero modes at evaluation.
+                    let how = Lit::Str(if text(&x) { crate::dates::RANGE_TEXT } else { crate::dates::RANGE_MOMENT }.into());
+                    Expr::Func(crate::dates::FIT.into(), vec![x, Expr::Lit(Lit::Num("6".into())), Expr::Lit(how)])
                 };
-                (e, lo, hi) = (moment(e)?, moment(lo)?, moment(hi)?);
+                (e, lo, hi) = (moment(e), moment(lo), moment(hi));
             } else if is_time(&e) || is_time(&lo) && is_time(&hi) {
                 if let Some(all) = as_times([&e, &lo, &hi].into_iter(), sources) {
                     [e, lo, hi] = all.try_into().expect("three");
@@ -2823,6 +2854,7 @@ fn time_pair(eq: bool, a: Expr, fsp: u8, b: Expr, kb: Option<Kind>, sources: &So
     }
     let number = match &b {
         Expr::Lit(Lit::Num(_)) => true,
+        Expr::Cast { ty, .. } => matches!(crate::eval::cast_kind(ty), Some(Kind::Int { .. } | Kind::Dec { .. } | Kind::Float { .. })),
         b if subkinds::is_number(b) => true,
         Expr::Binary(o, ..) => matches!(o.as_str(), "+" | "-" | "*" | "/" | "%" | "div" | "mod"),
         Expr::Unary(o, _) => *o == "-",
@@ -9228,6 +9260,28 @@ mod tests {
         assert_eq!(d.q("SELECT id FROM q WHERE i = 1 ORDER BY id"), "2, 7");
         d.ok("DELETE FROM k WHERE tm IN (SELECT s FROM q)");
         assert_eq!(d.q("SELECT id FROM k ORDER BY id"), "1, 3, 4, 5, 6");
+    }
+
+    #[test]
+    fn nullif_of_a_day_keeps_its_digits_in_a_numeric_range_or_list() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, k DATE, dt DATETIME)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','2024-05-13','2024-01-01'), (2,'2024-05-05','2001-03-02','2024-05-05 01:02:03')");
+        assert_eq!(db.q("SELECT id FROM r WHERE 20240101 BETWEEN d AND NULLIF(d,k)"), "1");
+        assert_eq!(db.q("SELECT id FROM r WHERE NULLIF(d,k) IN (dt, 20240505)"), "2");
+        assert_eq!(db.ok("DELETE FROM r WHERE NULLIF(d,k) IN (5,dt)").affected, 0);
+    }
+
+    #[test]
+    fn a_text_and_a_numeric_bound_use_the_digits_of_the_selected_day() {
+        let db = crate::testkit::Db::new();
+        db.ok("CREATE TABLE r(id INT PRIMARY KEY, d DATE, dt DATETIME, s VARCHAR(20), n INT)");
+        db.ok("INSERT INTO r VALUES(1,'2024-01-01','2024-01-01 10:11:12','2024-01-01',20240101)");
+        assert_eq!(db.q("SELECT dt BETWEEN s AND 20240101, COALESCE(d,dt) BETWEEN s AND n FROM r"), "1|1");
+        // Strict writes reject the numeric truncation of the text.
+        assert!(db.err("DELETE FROM r WHERE dt NOT BETWEEN s AND 20240101").contains("Truncated incorrect DOUBLE"));
+        db.ok("UPDATE r SET s='2024'");
+        assert_eq!(db.ok("DELETE FROM r WHERE dt NOT BETWEEN s AND 20240101").affected, 0);
     }
 
     #[test]

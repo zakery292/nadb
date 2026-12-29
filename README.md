@@ -22,6 +22,8 @@ could answer with old data; prepared statements could write other rows after a t
 **Still open, the ones to know before you try it:**
 
 - A `DELETE` or `UPDATE` that compares a date or a number with a text that is neither can take **more rows than in MySQL**.
+- `BETWEEN` and `IN` of a date with a time of day, a number or `NULL` often answer differently, also with valid values: about 3 in 10 of
+  the difficult conditions we tried. Compare dates with dates, written as `'2024-01-31'`.
 - In 0.1.0, mixed branches such as `IFNULL(name, 0) = 'x'` can delete rows with a NULL name. See [unreleased repairs](docs/known-faults.md#unreleased-repairs).
   Invalid dates and times in `NULLIF` and some prepared writes after a table change still need care.
 - At `default`, two crashes within moments can cost the last confirmed writes. In the runs that showed it all `instant` writes were kept.

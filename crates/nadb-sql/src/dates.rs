@@ -853,11 +853,24 @@ fn a_day(v: &Value) -> Option<i64> {
 
 /// The function `query::as_dates` puts around what is compared with a date.
 pub const FIT: &str = "as date";
-/// Its third argument: the day alone (no date: the zero date, or NULL); an
-/// error for what is no date.
+/// The third argument of FIT distinguishes a text bound from a stored date.
+pub const RANGE_TEXT: &str = "text in a range";
+pub const RANGE_MOMENT: &str = "range moment";
+/// Take the day alone (no date gives the zero date or NULL).
 pub const DAY_ONLY: &str = "day";
 pub const DAY_OR_NULL: &str = "day or null";
 pub const STRICT: &str = "strict";
+
+/// MySQL compares a converted range bound with the packed number of
+/// the stored date when a text column keeps the comparison numeric.
+pub(crate) fn packed_bound(n: &str, datetime: bool) -> Option<i64> {
+    let d = Dt::parse(&crate::value::parse_number(n)?)?;
+    d.days()?;
+    let day = (d.y * 13 + d.m) << 5 | d.d;
+    let sec = if datetime { d.t / 1_000_000 } else { 0 };
+    let clock = sec / 3600 << 12 | sec / 60 % 60 << 6 | sec % 60;
+    Some((day << 17 | clock) << 24 | if datetime { d.t % 1_000_000 } else { 0 })
+}
 
 /// Has a number the shape of a date (MySQL takes 20260231 here, not 5)?
 pub fn like_a_date(n: &str) -> bool {
@@ -967,7 +980,13 @@ pub fn func(name: &str, a: &[Value], now: &str, rare: &crate::rare::Rare) -> Opt
         let how = if let Value::Text(t) = arg(2) { t.as_str() } else { "" };
         let zero = !arg(0).is_null() && (!arg(2).is_null() && how != DAY_OR_NULL || !matches!(arg(0), Value::Text(_)));
         let mut d = fit(arg(0), fsp);
-        if let (true, None, Value::Text(t)) = (how == STRICT, &d, arg(0)) {
+        if d.is_none() && (how == RANGE_MOMENT || how == RANGE_TEXT && crate::rare::zeros() & crate::session::ZERO_IN_DATE != 0) {
+            // A partial day already present in a column retains its place
+            // in the range, even under a stricter connection mode.
+            d = Dt::parse(arg(0)).filter(|x| (x.m == 0 || x.d == 0) && x.m <= 12 && x.d <= 31)
+                .map(|x| Dt { timed: true, fsp: 6, ..x }.text());
+        }
+        if let (true, None, Value::Text(t)) = (how == STRICT || how == RANGE_TEXT && crate::query::STRICT_WRITE.get(), &d, arg(0)) {
             return Some(Err(format!("Incorrect {} value: '{}'", if fsp.is_some() { "DATETIME" } else { "DATE" }, t)));
         }
         if let (true, Some(d)) = (how == DAY_ONLY || how == DAY_OR_NULL, &mut d) {

@@ -41,7 +41,7 @@ pub enum At {
     Compare,
     /// Second operand of NULLIF with a date or time on its left.
     NullIfMoment,
-    /// A range infers a new type from the value after a table change.
+    /// A range without a numeric operand can acquire a temporal type.
     Range,
     /// One of COALESCE's or GREATEST's: of their common type.
     Among,
@@ -706,7 +706,10 @@ impl Infer<'_> {
                 if let [(a, Ty::Text), (b, Ty::Int | Ty::Dec | Ty::Double)] = known[..] {
                     at.swap(a, b);
                 }
-                let x = self.together(&at.map(|i| es[i]), Ty::Text, At::Range, of);
+                // With a numeric operand a later text is still compared as
+                // a number, even if an earlier value was a timestamp.
+                let place = if known.iter().any(|(_, t)| matches!(t, Ty::Int | Ty::Dec | Ty::Double)) { At::Compare } else { At::Range };
+                let x = self.together(&at.map(|i| es[i]), Ty::Text, place, of);
                 let x = at.map(|i| bx(x[i].clone()));
                 let [e, lo, hi] = x;
                 Expr::Between { e, lo, hi, not: *not }
@@ -916,8 +919,15 @@ pub fn write(params: &[Param], held: &mut Option<Vec<Ty>>, sent: &[Sent], lits: 
             }
             // A timestamp sent as the table is prepared again leaves a
             // DATETIME beside a TIME. Later values keep that comparison.
-            if again && params[i].at == At::NullIfMoment && params[i].ty == Ty::Time && crate::dates::has_clock(&vals[i]) {
-                *ty = Ty::DateTime;
+            if again && params[i].at == At::NullIfMoment && params[i].ty == Ty::Time && sent[i] != Sent::Null {
+                let v = &vals[i];
+                if crate::dates::has_clock(v) {
+                    *ty = Ty::DateTime;
+                } else if no_moment(Ty::Time, sent[i], v) || v.contains('-') && !v.contains(':') && crate::dates::cast_date(&Value::Text(v.to_string()), None) != Value::Null {
+                    // Reprepare with a value outside TIME leaves the value's
+                    // own type for subsequent executions, including text.
+                    *ty = natural(sent[i], *ty);
+                }
             }
             if sent[i] != Sent::Text {
                 // (COALESCE(date, 8) is a text.)
@@ -1094,7 +1104,7 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
             if ty == Ty::Time && text && v.contains('-') && !v.contains(':') && crate::dates::cast_date(&given, None) != Value::Null {
                 return format!("CAST(CAST({} AS SIGNED) AS TIME(6))", as_text(lit));
             }
-            if p.ty == Ty::Time && ty == Ty::DateTime && made.is_none() && crate::dates::store_time(&given, 6).is_ok() {
+            if p.ty == Ty::Time && ty == Ty::DateTime && made.is_none() && (!text || crate::dates::store_time(&given, 6).is_ok()) {
                 // A time without a date cannot equal today at that time.
                 return "CAST(NULL AS DATETIME(6))".into();
             }
@@ -1140,6 +1150,11 @@ fn literal(ty: Ty, p: &Param, sent: Sent, lit: &str, v: &str) -> String {
     }
     // (Compared as it is, so that an index is found.)
     if at == At::Compare && sent == Sent::Double {
+        // A sent number is already typed. A date column can convert a
+        // numeric SQL constant to its packed form, but not this parameter.
+        if p.at == At::Range && matches!(p.ty, Ty::Text | Ty::Date | Ty::DateTime) {
+            return format!("CAST({} AS DOUBLE)", lit);
+        }
         return lit.into();
     }
     // A text that is no number, or goes on after one: the statement warns of
@@ -1379,6 +1394,23 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_time_outside_the_range_at_reprepare() {
+        let db = db();
+        db.ok("INSERT INTO pt (id, tm) VALUES (1, '00:05:00'), (2, '10:00:00'), (3, NULL)");
+        let sql = "SELECT id FROM pt WHERE NULLIF(tm, ?) IS NULL ORDER BY id";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        for again in [false, true] {
+            let mut ask = |again, sent, value: &str| {
+                let arg = write(&params, &mut held, &[sent], &[value.into()], again).remove(0);
+                db.q(&sql.replace('?', &arg))
+            };
+            assert_eq!(ask(again, Sent::Double, "8400000"), "3");
+            assert_eq!(ask(false, Sent::Text, "'2024-01-01 10:00:00'"), if again { "3" } else { "2, 3" });
+        }
+    }
+
+    #[test]
     fn a_timestamp_on_reprepare_changes_the_next_time_comparison() {
         let db = db();
         db.ok("INSERT INTO pt (id, tm) VALUES (1, '10:00:00'), (2, '00:00:00')");
@@ -1556,6 +1588,19 @@ mod tests {
         }
         assert!(db.err("DELETE FROM pt WHERE '2024-02-10' BETWEEN s AND dt").contains("Incorrect datetime value"));
         assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "1, 2, 3, 4, 5");
+    }
+
+    #[test]
+    fn a_timestamp_does_not_turn_a_numeric_range_into_a_date_range() {
+        let db = db();
+        db.ok("INSERT INTO pt (id, d) VALUES (1, 0), (2, 10)");
+        let sql = "DELETE FROM pt WHERE NOT (? BETWEEN d AND 5)";
+        let params = told(&db.cat(), sql, &Temps::new()).unwrap();
+        let mut held = None;
+        write(&params, &mut held, &[Sent::DateTime], &["'2024-01-01 00:00:00'".into()], false);
+        let arg = write(&params, &mut held, &[Sent::Text], &["'2024-01-01'".into()], true).remove(0);
+        assert!(!db.err(&sql.replace('?', &arg)).is_empty());
+        assert_eq!(db.q("SELECT id FROM pt ORDER BY id"), "1, 2");
     }
 
     #[test]
