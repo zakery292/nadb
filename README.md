@@ -109,7 +109,7 @@ reads everything, passwords for the console included (docs/06, part 6).
   into their own type were equal in 310 of 312. All numbers: [compat/receipts/matrix.md](compat/receipts/matrix.md).
 - **"Identical" in the report of `nadb restore` means: nadb holds the rows of the file as nadb read it.** The MySQL server is
   not asked. Compare some rows of your own before you rely on it.
-- **32 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
+- **33 faults that we know are listed with their proof** in [compat/receipts](compat/receipts/README.md),
   beside MySQL's own answers. That list is as long as what we have asked so far, not as what there is.
 - **`FLOAT` columns differ from MySQL.** A plain `FLOAT` stores the same number but shows more digits,
   and made into text (`CONCAT`, `CAST AS CHAR`) 0.1 reads 0.10000000149011612. `FLOAT(10,3)` is stored

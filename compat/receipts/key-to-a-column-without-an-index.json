@@ -1,0 +1,78 @@
+{
+ "claim": "differs",
+ "nadb_built_from": "commit 9835317",
+ "mysql_version": "8.0.45",
+ "made": "2026-12-29T07:42Z",
+ "steps": [
+  [
+   "A",
+   "CREATE TABLE p (id INT PRIMARY KEY, s INT, t INT, KEY st (s, t))"
+  ],
+  [
+   "A",
+   "CREATE TABLE a (x INT, CONSTRAINT at FOREIGN KEY (x) REFERENCES p (t))"
+  ],
+  [
+   "A",
+   "CREATE TABLE b (x INT, CONSTRAINT bs FOREIGN KEY (x) REFERENCES p (s))"
+  ],
+  [
+   "A",
+   "SET foreign_key_checks = 0"
+  ],
+  [
+   "A",
+   "CREATE TABLE late (x INT, CONSTRAINT lt FOREIGN KEY (x) REFERENCES made_later (t))"
+  ],
+  [
+   "A",
+   "CREATE TABLE c (x INT, CONSTRAINT ct FOREIGN KEY (x) REFERENCES p (t))"
+  ],
+  [
+   "A",
+   "CREATE TABLE made_later (id INT PRIMARY KEY, t INT, KEY (t))"
+  ],
+  [
+   "A",
+   "DROP TABLE made_later"
+  ],
+  [
+   "A",
+   "CREATE TABLE made_later (id INT PRIMARY KEY, t INT)"
+  ],
+  [
+   "A",
+   "SET foreign_key_checks = 1"
+  ],
+  [
+   "A",
+   "SHOW TABLES"
+  ]
+ ],
+ "nadb": [
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "ok",
+  "a / b / c / late / made_later / p"
+ ],
+ "mysql": [
+  "ok",
+  "ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'at' in the referenced table 'p'",
+  "ok",
+  "ok",
+  "ok",
+  "ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'ct' in the referenced table 'p'",
+  "ok",
+  "ok",
+  "ERROR 1822: Failed to add the foreign key constraint. Missing index for constraint 'lt' in the referenced table 'made_later'",
+  "ok",
+  "b / late / p"
+ ]
+}
