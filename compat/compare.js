@@ -104,6 +104,7 @@ async function main() {
   if (opt.json) {
     fs.writeFileSync(opt.json, JSON.stringify({
       at: new Date().toISOString(), seed: run.seed, seconds: run.seconds, known: seen, open, new: fresh,
+      after: tallies.flatMap(t => t.after.map(x => ({ part: t.part.name, ...x }))),
       parts: tallies.map((t) => ({ part: t.part.name, statements: t.statements, refused_by_both: t.refusedByBoth, new: t.fresh.length, ms: t.ms })),
     }, null, 2));
   }

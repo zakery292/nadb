@@ -22,7 +22,7 @@
 // Form p keeps one statement for each SQL text through both modes.
 // GATE_FRESH=1 prepares afresh. MySQL always receives the entire list.
 //
-// A database gate_<port>_<pid> on all three, dropped at the end.
+// An isolated database w_gate_<pid>_<nonce> on all three, dropped at the end.
 // Exit code: 0 none, 1 some, 2 it could not be measured.
 //
 // A refused row or statement is `E` and the number; one refusal is as good
@@ -35,7 +35,7 @@ if (!MY) { console.error('not-worse.js OLD NEW MYSQL [EXPRESSIONS] [FORMS] [MODE
 /// (Lock timeout, deadlock, shutdown, no connection or memory left, disk full, read only, killed, too slow.)
 const TROUBLE = new Set([1021, 1030, 1037, 1038, 1040, 1041, 1053, 1114, 1158, 1159, 1160, 1161, 1180, 1203, 1205, 1213, 1226, 1290, 1317, 1461, 1792, 1836, 3024, 3572]);
 /// (Of its own for each run: several may ask one MySQL.)
-const DB = 'gate_' + (process.env.GATE_PORT || 17710) + '_' + process.pid;
+const DB = 'w_gate_' + process.pid + '_' + require('crypto').randomBytes(8).toString('hex');
 const COLS = 'id INT PRIMARY KEY, ts TIMESTAMP NULL, d DATE, d3 DATETIME(3), tm TIME, s VARCHAR(20), m DECIMAL(9,2), i INT, y YEAR, e VARCHAR(9), f DOUBLE, big DOUBLE, j JSON';
 const NAMES = 'id,ts,d,d3,tm,s,m,i,y,e,f,big,j';
 const ROWS = [
@@ -84,6 +84,8 @@ async function measure(port, wanted, say) {
   for (const expressions of groups(EX)) Object.assign(out, await batch(port, wanted, say, expressions));
   return out;
 }
+const { inserted, deleted } = require('./lib/after');
+let fixture;
 async function batch(port, wanted, say, expressions) {
   const c = await mysql.createConnection({ host: '127.0.0.1', port: +port, user: 'root', rowsAsArray: true, dateStrings: true, supportBigNumbers: true, bigNumberStrings: true, decimalNumbers: false });
   const out = {};
@@ -92,19 +94,32 @@ async function batch(port, wanted, say, expressions) {
     catch (e) { if (!e.errno || e.errno < 0 || e.fatal || TROUBLE.has(e.errno) || /\bbusy\b/i.test(e.message)) throw e; return 'E' + e.errno; }
   };
   const need = async s => { const r = await q(s); if (typeof r === 'string') throw new Error(r + ' ' + s); return r; };
-  await need('DROP DATABASE IF EXISTS ' + DB); await need('CREATE DATABASE ' + DB); await need('USE ' + DB);
+  await need('CREATE DATABASE ' + DB); await need('USE ' + DB);
   let n = 0;
   for (const mode of MODES.split(',')) {
     await need(`SET sql_mode=''`);
     await need('DROP TABLE IF EXISTS p'); await need(`CREATE TABLE p (${COLS})`);
     await need(`INSERT INTO p VALUES ${ROWS.join(',')}`);
+    const base = await need('SELECT * FROM p ORDER BY id');
+    const data = JSON.stringify(base);
+    fixture ??= data;
+    if (data !== fixture || base.length !== ROWS.length) throw new Error('different input rows on ' + say);
     if (mode === 'strict') await need('SET sql_mode=DEFAULT');
     const one = async (key, create, after) => {
       if (!wanted(key)) return;
       const t = await q(create);
       if (typeof t === 'string') { out[key] = ['CREATE ' + t]; return; }
-      const a = [];
-      for (const [i, r] of ROWS.entries()) { const x = await q(`INSERT INTO t (${NAMES}) VALUES ${r}`); a.push(typeof x === 'string' ? x : after ? await after(i + 1) : 'ok'); }
+      const a = [], expected = [];
+      for (const [i, r] of ROWS.entries()) {
+        const x = await q(`INSERT INTO t (${NAMES}) VALUES ${r}`);
+        const table = await need('SELECT * FROM t ORDER BY id');
+        const error = typeof x === 'string', added = table.find(row => row[0] === i + 1);
+        // g was measured when the row was added. Check that every later
+        // write preserves it too, even when the later insert fails.
+        if (!error) expected.push(after ? [...base[i], added?.at(-1)] : base[i]);
+        const state = inserted(expected, table);
+        a.push(state !== 'ok' ? state : error ? x : after ? text(added.at(-1)) : 'ok');
+      }
       if (!after) a.push(...await last(key));
       out[key] = a;
       await need('DROP TABLE t');
@@ -114,7 +129,7 @@ async function batch(port, wanted, say, expressions) {
     const last = async key => !key.startsWith(mode + '\tk') ? [] : [ids(await q(`SELECT id FROM t WHERE CAST((${e}) AS SIGNED) = 1 ORDER BY id`)), ids(await q(`SELECT id FROM t WHERE CAST((${e}) AS SIGNED) = 0 ORDER BY id`))];
     for (e of expressions) {
       const key = f => `${mode}\t${f}\t${e}`;
-      if (FORMS.includes('g')) await one(key('g'), `CREATE TABLE t (${COLS}, g VARCHAR(60) AS (${e}) STORED)`, async i => text((await need('SELECT g FROM t WHERE id = ' + i))[0][0]));
+      if (FORMS.includes('g')) await one(key('g'), `CREATE TABLE t (${COLS}, g VARCHAR(60) AS (${e}) STORED)`, true);
       if (FORMS.includes('c')) await one(key('c'), `CREATE TABLE t (${COLS}, CHECK (${e}))`);
       if (FORMS.includes('k')) await one(key('k'), `CREATE TABLE t (${COLS}, KEY kx ((CAST((${e}) AS SIGNED))))`);
       const list = r => typeof r === 'string' ? [r] : r.map(x => text(x[0]));
@@ -124,7 +139,9 @@ async function batch(port, wanted, say, expressions) {
       if (FORMS.includes('d') && wanted(key('d'))) {
         await need('BEGIN');
         const r = await q(`DELETE FROM p WHERE ${e}`);
-        out[key('d')] = [typeof r === 'string' ? r : 'left ' + (await need('SELECT id FROM p ORDER BY id')).map(x => x[0]).join(',')];
+        const left = deleted(base, await need('SELECT * FROM p ORDER BY id'), typeof r === 'string' ? r : undefined);
+        const [ids, damage] = left.split(/\|(.+)/);
+        out[key('d')] = [left.startsWith('E') ? left : 'left ' + [...ids].join(',') + (damage ? '|' + damage : '')];
         await need('ROLLBACK');
       }
       if (++n % 2000 === 0) console.error(`${say}: ${n} of ${expressions.length * MODES.split(',').length}`);

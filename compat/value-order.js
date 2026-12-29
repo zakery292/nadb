@@ -28,26 +28,42 @@ function histories(e) {
   if (!time.includes(e)) return Object.keys(V).map(a => [[a], Object.keys(V), V]);
   return Object.keys(T).flatMap(a => Object.keys(T).map(b => [[a, b], [a, b], T]));
 }
+const { deleted } = require('./lib/after');
 async function one([n, port], part, of) {
-  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z' }), q = async (s) => (await c.query(s))[0], db = `ord_${process.pid}_${part}`, out = {};
-  await q(`DROP DATABASE IF EXISTS ${db}`); await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
+  const c = await mysql.createConnection({ host: '127.0.0.1', port, user: 'root', timezone: 'Z', dateStrings: true, decimalNumbers: true, rowsAsArray: true }), q = async (s) => (await c.query(s))[0], db = `w_ord_${process.pid}_${part}_${require('crypto').randomBytes(8).toString('hex')}`, out = {};
+  await q(`CREATE DATABASE ${db}`); await q(`USE ${db}`);
   for (const mode of ['STRICT_TRANS_TABLES', '']) for (const [ei, e] of only.entries()) for (const [ai, [before, after, values]] of histories(e).entries()) {
     if ((ei + ai) % of !== part) continue;
     for (const ch of ['none', 'own', 'other']) {
     await q(`SET sql_mode='${mode}'`); await q('DROP TABLE IF EXISTS t'); await q('DROP TABLE IF EXISTS o');
     await q('CREATE TABLE t (id INT PRIMARY KEY, ' + Object.entries(COLS).map((x) => x.join(' ')).join(', ') + ')');
     await q('INSERT INTO t VALUES ' + ROWS.map((r) => '(' + r.map((v) => (v === null ? 'NULL' : typeof v === 'string' ? `'${v}'` : v)).join(',') + ')').join(','));
+    const read = () => q('SELECT * FROM t ORDER BY id');
+    const base = await read();
+    if (JSON.stringify(base) !== JSON.stringify(ROWS)) throw new Error('different input rows on ' + port);
     const st = await c.prepare(`DELETE FROM t WHERE ${e}`);
-    const run = async (v) => { await q('BEGIN'); let r; try { await st.execute([v]); r = (await q('SELECT id FROM t ORDER BY id')).map((o) => o.id).join(''); } catch (x) { if (!(x.errno > 0) || x.fatal || TROUBLE.has(x.errno) || /\bbusy\b/i.test(x.message)) throw x; r = 'E' + x.errno; } await q('ROLLBACK'); return r; };
-    for (const a of before) await run(values[a]);
-    if (ch === 'own') await q('ALTER TABLE t ADD COLUMN zz INT'); if (ch === 'other') await q('CREATE TABLE o (i INT)');
-    for (const [i, b] of after.entries()) out[[mode ? 'strict' : 'loose', e, before.join('>'), ch, before.length === 1 ? b : (i + 1) + ':' + b].join(' | ')] = await run(values[b]);
+    const run = async v => {
+      await q('BEGIN');
+      try {
+        let error;
+        try { await st.execute([v]); }
+        catch (x) {
+          if (!(x.errno > 0) || x.fatal || TROUBLE.has(x.errno) || /\bbusy\b/i.test(x.message)) throw x;
+          error = 'E' + x.errno;
+        }
+        return deleted(base, await read(), error);
+      } finally { await q('ROLLBACK'); }
+    };
+    const key = label => [mode ? 'strict' : 'loose', e, before.join('>'), ch, label].join(' | ');
+    for (const [i, a] of before.entries()) out[key('before ' + (i + 1))] = await run(values[a]);
+    if (ch === 'own') { await q('ALTER TABLE t ADD COLUMN zz INT'); for (const row of base) row.push(null); } if (ch === 'other') await q('CREATE TABLE o (i INT)');
+    for (const [i, b] of after.entries()) out[key(before.length === 1 ? b : (i + 1) + ':' + b)] = await run(values[b]);
     await st.close(); } }
   await q(`DROP DATABASE ${db}`); await c.end(); return out;
 }
 // Match the complete history and both answers. No exception can allow a new deletion.
 function verdict([p, n, m], allow, log = console.log) {
-  const gone = r => r.startsWith('E') ? [] : [...'1234567'].filter(i => !r.includes(i));
+  const gone = r => r.startsWith('E') ? [] : [...'1234567'].filter(i => !r.split('|')[0].includes(i));
   const c = { cases: 0, same: 0, bothWrong: 0, newTooMany: 0, publicTooMany: 0, bothTooMany: 0, newWorse: 0, newBetter: 0, allowed: 0 };
   const worse = [], by = {}, report = {};
   const { record, publish } = require('./absolute');
@@ -89,7 +105,7 @@ function verdict([p, n, m], allow, log = console.log) {
   return c.newTooMany || c.newWorse > c.allowed ? 1 : 0;
 }
 
-module.exports = { verdict, histories };
+module.exports = { verdict, histories, ROWS };
 if (require.main === module) (async () => {
   mysql = require('mysql2/promise');
   const list = process.env.VALUE_ORDER_ALLOW;
@@ -98,7 +114,7 @@ if (require.main === module) (async () => {
   if (allow && !allow.reason.trim()) throw new Error('missing reason for VALUE_ORDER_ALLOW');
   const [P, N, M] = process.argv.slice(2).map((x) => ['', Number(x)]), of = 4, all = [];
   for (const s of [P, N, M]) all.push(Object.assign({}, ...await Promise.all([...Array(of).keys()].map((k) => one(s, k, of)))));
-  const total = only.reduce((sum, e) => sum + histories(e).reduce((n, [, after]) => n + 6 * after.length, 0), 0);
+  const total = only.reduce((sum, e) => sum + histories(e).reduce((n, [before, after]) => n + 6 * (before.length + after.length), 0), 0);
   if (all.some(out => Object.keys(out).length !== total)) throw new Error('incomplete kept DELETE history');
   process.exitCode = verdict(all, allow);
 })().catch((e) => { console.error('NOT MEASURED:', e); process.exit(2); });

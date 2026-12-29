@@ -1,3 +1,4 @@
+const { write } = require('../lib/after');
 // What a prepared SET leaves in the session: each one named (PREPARE) and
 // binary, run after the session has changed since the prepare, and again after
 // it changed once more. Asked for afterwards: every setting that nadb has.
@@ -87,11 +88,15 @@ async function play(sql, vals, turn, after, before, way, at, named, opt) {
       out.push(['the prepare', st.errno ? { error: st.errno, message: st.message } : { done: 'ok' }]);
       run = () => (st.errno ? { done: 'was refused' } : c.run(st, vals));
     }
-    if (before) out.push(['the run before', await run()]);
+    const tables = write(sql) ? BOTH.slice(0, 2) : [];
+    if (before) {
+      out.push(['the run before', await run()]);
+      for (const q of tables) out.push(['before, then ' + q, await ask(q)]);
+    }
     for (const [i, now] of [turn[1], turn[2]].entries()) {
       for (const q of [now].flat()) await ask(q);
       out.push([`run ${i + 1}`, await run()]);
-      for (const q of after) out.push([`run ${i + 1}, then ${q.length > 200 ? 'the session' : q}`, await ask(q)]);
+      for (const q of new Set([...after, ...tables])) out.push([`run ${i + 1}, then ${q.length > 200 ? 'the session' : q}`, await ask(q)]);
     }
   } finally {
     await ask('DROP VIEW IF EXISTS {db}.pre_w');

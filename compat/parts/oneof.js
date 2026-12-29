@@ -71,22 +71,31 @@ module.exports = {
   name: 'oneof', about: 'one of several values of different kinds: compared, sorted, grouped and joined by the type of the whole', tables: ['oo', 'op'], next,
   async run({ tally, opt, random, open }) {
     const c = [await open('nadb'), await open('mysql')], both = (q, p) => Promise.all(c.map((x) => x.ask(q, p)));
-    for (const q of ['DROP TABLE IF EXISTS oo, op', make('oo'), make('op')]) await both(q);
-    for (const t of ['oo', 'op']) await both(`INSERT INTO ${t} VALUES ${[0, 1, 2, 3, 4, 5].map(row).join(', ')}`);
+    const need = async sql => {
+      for (const r of await both(sql)) if (r.error) throw new Error(sql + ': ' + r.error);
+    };
+    for (const q of ['DROP TABLE IF EXISTS oo, op', make('oo'), make('op')]) await need(q);
+    for (const t of ['oo', 'op']) await need(`INSERT INTO ${t} VALUES ${[0, 1, 2, 3, 4, 5].map(row).join(', ')}`);
+    // A release comparison must run the same rounds at either speed.
+    const rounds = process.env.ONEOF_ROUNDS === undefined ? null : Number(process.env.ONEOF_ROUNDS);
+    if (rounds !== null && (!Number.isSafeInteger(rounds) || rounds < 1)) throw new Error('bad ONEOF_ROUNDS');
     const end = Date.now() + opt.seconds * 1000;
     let was = null;
-    for (let n = opt.at ? opt.at[0] : 0; opt.at ? n === opt.at[0] : Date.now() < end; n++) {
+    for (let n = opt.at ? opt.at[0] : 0; opt.at ? n === opt.at[0] : rounds === null ? Date.now() < end : n < rounds; n++) {
       const r = random(opt.seed, 'oneof', n), q = next(r), p = r.chance(0.3) && marked(q.sql), mode = r.pick(['STRICT_TRANS_TABLES', '']);
-      if (mode !== was) await both(`SET sql_mode = '${was = mode}'`);
-      if (q.write) await both('BEGIN');
-      const asked = p || q, look = q.write ? ['SELECT id, o FROM oo ORDER BY id'] : [];
+      if (mode !== was) await need(`SET sql_mode = '${was = mode}'`);
+      if (q.write) await need('BEGIN');
+      const asked = p || q, look = q.write ? ['SELECT * FROM oo ORDER BY id'] : [];
+      let earlier = false;
       for (const [i, one] of [asked, ...look.map((sql) => ({ sql }))].entries()) {
         const [a, b] = await both(one.sql, one.params), about = `${mode ? 'strict' : 'lax'}: ${asked.sql}${p ? `   -- with ${JSON.stringify(p.params)}` : ''}${i ? `; ${one.sql}` : ''}`;
         if (opt.at) opt.log(`${about}\n  -- nadb:  ${JSON.stringify(a)}\n  -- mysql: ${JSON.stringify(b)}`);
         opt.each?.(q, about, a, b);
-        if (!await tally.judge(about, a, b, `${n}.${i}`, random(opt.seed, 'oneof', n, i))) break;
+        const good = await tally.judge(about, a, b, `${n}.${i}`, random(opt.seed, 'oneof', n, i));
+        if (i && !good) tally.after?.push({ where: `${n}.${i}`, sql: about, earlier });
+        earlier = !good;
       }
-      if (q.write) await both('ROLLBACK');
+      if (q.write) await need('ROLLBACK');
     }
     c.forEach((x) => x.close());
   },

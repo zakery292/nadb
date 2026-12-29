@@ -1,3 +1,4 @@
+const { target, write } = require('../lib/after');
 // What a prepared statement keeps of the session it was prepared in, and what
 // it takes from the one it runs in: sql_mode, the database, the character set
 // and the time zone, each changed between two executes. Every pair has
@@ -47,6 +48,9 @@ module.exports = {
         const sql = typeof step === 'string' ? step : step[0], at = i > back ? `${to} after the prepare, and back; ` : i > turn ? `${to} after the prepare; ` : '';
         if (opt.at) opt.log(`${sql}\n  -- nadb:  ${text(a[i])}\n  -- mysql: ${text(b[i])}`);
         await tally.judge(`${from}; ${at}${sql}`, a[i], b[i], `${s}.${i}`, random(opt.seed, 'modes', s, i));
+        for (const [look, x] of a[i].tables || []) {
+          await tally.judge(`${from}; ${at}${sql}; ${look}`, x, b[i].tables.get(look), `${s}.${i}`, random(opt.seed, 'modes', s, i, look));
+        }
       }
     }
   },
@@ -60,7 +64,20 @@ async function play(steps, at, named, open) {
     for (const d of ['{db}', '{db}_two']) for (const sql of [`DROP TABLE IF EXISTS ${d}.mod_d`, `CREATE TABLE ${d}.mod_d (id INT PRIMARY KEY, k VARCHAR(10), n INT, d DATE, t TIMESTAMP NULL)`,
       `INSERT INTO ${d}.mod_d VALUES (1, 'k', 1, '2024-01-01', '2024-01-01 02:00:00'), (2, '${d === '{db}' ? 'one' : 'two'}', 2, NULL, '2024-05-01 02:00:00')`, `DROP TABLE IF EXISTS ${d}.mod_t, ${d}.mod_o, ${d}.mod_i`, `CREATE TABLE ${d}.mod_i (id INT PRIMARY KEY AUTO_INCREMENT, n INT)`]) await ask(sql);
     await ask('CREATE TABLE {db}.mod_o (id INT PRIMARY KEY)'); await ask('CREATE TABLE {db}_two.mod_t (id INT PRIMARY KEY)');
-    for (const step of steps) out.push(typeof step === 'string' ? await ask(step) : await ask(...step));
+    for (const step of steps) {
+      const [sql, params] = typeof step === 'string' ? [step] : step;
+      const r = await ask(sql, params);
+      out.push(r);
+      // A prepare keeps its original database even after USE.
+      const table = sql.startsWith('EXECUTE p3 ') ? 'mod_d' : write(sql) && target(sql);
+      if (table) {
+        r.tables = new Map();
+        for (const db of ['{db}', '{db}_two']) {
+          const look = `SELECT * FROM ${db}.${table} ORDER BY id`;
+          r.tables.set(look, await ask(look));
+        }
+      }
+    }
   } finally { c.close(); }
   return out;
 }

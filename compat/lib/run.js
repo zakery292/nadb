@@ -12,6 +12,7 @@
 // {db} in any statement is the database; with `second` there is another one
 // beside it, {db}_two (or the name it gives: parts run at the same time).
 // Optional: tol (for doubles), names (compare column names too).
+const { write, inspect, target } = require('./after');
 const fs = require('fs');
 const path = require('path');
 const { Server, makeDatabase, dropDatabase } = require('./server');
@@ -35,7 +36,7 @@ const plans = (mysql, sql, params) => async () => {
 class Tally {
   constructor(part, opt) {
     this.part = part; this.opt = opt; this.statements = 0; this.refusedByBoth = 0;
-    this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
+    this.after = []; this.fresh = []; this.known = {}; this.open = {}; this.planted = 0; this.missed = []; this.excused = [];
   }
 
   /** Count one pair of answers; true when they are the same. */
@@ -150,13 +151,17 @@ async function runPart(part, opt) {
       for (const sql of part.setup(random(opt.seed, part.name, round, 'setup'))) {
         const [a, b] = await both(sql);
         say(sql);
-        if (!await tally.judge(sql, a, b, `${round}.0`, random('setup'))) return; // no use going on without the tables
+        const good = await tally.judge(sql, a, b, `${round}.0`, random('setup'));
+        if (write(sql)) {
+          await inspect([target(sql)], both, (look, x, y) => tally.judge(`${sql}; ${look}`, x, y, `${round}.0`, random('setup', look)));
+        }
+        if (!good) return; // no use going on without the tables
       }
       for (let i = 0; i < part.perRound && (opt.at ? i <= opt.at[1] : Date.now() < end); i++) {
         const r = random(opt.seed, part.name, round, i);
         const made = part.next(r, i), q = typeof made === 'string' ? { sql: made } : made;
         // A repeat of a read needs its tables only, not the reads before it.
-        if (opt.at && !q.after && i < opt.at[1]) continue;
+        if (opt.at && !q.after && !write(q.sql) && i < opt.at[1]) continue;
         const [a, b] = await both(q.sql, q.params);
         say(q.sql, a, b);
         const shown = q.params ? `${q.sql}   -- with ${JSON.stringify(q.params)}` : q.sql;
@@ -169,6 +174,19 @@ async function runPart(part, opt) {
         if (good && !/^\s*\(*\s*(SELECT|WITH|VALUES|TABLE|SHOW|SET)\b/i.test(q.sql)) {
           const look = 'SELECT LAST_INSERT_ID()', [x, y] = await both(look);
           if (!await tally.judge(`${shown}; ${look}`, x, y, `${round}.${i}`, r)) { good = false; say(look, x, y); }
+        }
+        // Read warnings and session counters first. A difference in
+        // any of those, or even an error, must not hide changed rows.
+        if (write(q.sql)) {
+          const tables = part.written || part.tables;
+          if (!tables?.length) throw new Error('No tables for ' + shown);
+          const same = await inspect(tables, both, async (look, x, y) => {
+            const where = `${round}.${i}`, sql = `${shown}; ${look}`;
+            const ok = await tally.judge(sql, x, y, where, random(opt.seed, part.name, round, i, look));
+            if (!ok) { tally.after.push({ where, sql, earlier: !good }); say(look, x, y); }
+            return ok;
+          });
+          if (!same) break;
         }
         if (a.error === 'no answer' && ++lost >= 3) return;
         if (a.error && q.ends) break;

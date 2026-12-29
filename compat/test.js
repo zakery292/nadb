@@ -160,7 +160,7 @@ test('value-order counts a repeated expression once and fails when only the new 
   // Run the CLI with a stand-in driver. No socket or database is needed.
   const result = require('child_process').spawnSync(process.execPath, ['-e', `
     require('mysql2/promise').createConnection = async ({ port }) => ({
-      query: async () => [[{ id: 1 }]],
+      query: async () => [${JSON.stringify(require('./value-order').ROWS)}],
       prepare: async () => ({
         execute: async () => { if (port === 24001) throw { errno: 1292 }; },
         close: async () => {},
@@ -173,7 +173,7 @@ test('value-order counts a repeated expression once and fails when only the new 
   assert.equal(result.status, 1, result.stderr);
   const counts = JSON.parse(result.stdout.split('\n')[0]);
   assert.equal(counts.newTooMany, 0);
-  assert.equal(counts.newWorse, 1176);
+  assert.equal(counts.newWorse, 1260);
 });
 
 test('TIME comparisons repeat both values across the change', () => {
@@ -194,7 +194,18 @@ function gate(t, fault, list = ['d + 1']) {
     "const owner = new Map(), fault = process.env.FAULT;",
     "require('mysql2/promise').createConnection = async ({port}) => {",
     "  const seen = new Set();",
-    "  return { query: async () => [[]], end: async () => {}, execute: async ({sql}, args) => {",
+    "  const base = Array.from({length:7}, (_, i) => [i+1]); let table, left;",
+    "  const query = async ({sql}) => {",
+    "    if (sql.startsWith('CREATE TABLE t')) table = [];",
+    "    if (sql.startsWith('INSERT INTO t')) {",
+    "      const id = table.length + 1, row = [port === 24001 && id === 1 ? 9 : id];",
+    "      if (fault === 'g') row.push('value'); table.push(row);",
+    "    }",
+    "    if (sql.startsWith('DELETE')) left = base.filter(([id]) => id !== (port === 24001 ? 1 : 2));",
+    "    if (sql === 'ROLLBACK') left = null;",
+    "    return [sql.startsWith('SELECT * FROM t') ? table : left || base];",
+    "  };",
+    "  return { query, end: async () => {}, execute: async ({sql}, args) => {",
     "    const key = port + sql;",
     "    if (owner.has(key) && owner.get(key) !== seen) throw Error('lost statement');",
     "    owner.set(key, seen); seen.add(sql);",
@@ -206,7 +217,7 @@ function gate(t, fault, list = ['d + 1']) {
     "    return [[args]];",
     "  } };",
     "};",
-    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, 'p');",
+    "process.argv.splice(1, 0, require.resolve('./not-worse'), '24000', '24001', '24002', process.env.FILE, ['g','k','c','d'].includes(fault) ? fault : 'p');",
     "require('module').runMain();",
   ].join('\n');
   return require('child_process').spawnSync(process.execPath, ['-e', driver], {
@@ -323,10 +334,109 @@ test('oneof checks unprojected columns after a write and before rollback', async
 test('gate inserts and deletes reveal an unexpected id, changed value or partial write', () => {
   const { inserted, deleted } = require('./lib/after');
   const base = [[1, 'a'], [2, 'b']];
-  assert.equal(inserted(base, [[1, 'a']], false), 'ok');
-  assert.notEqual(inserted(base, [[2, 'b']], false), 'ok');
-  assert.notEqual(inserted(base, [[1, 'b']], false), 'ok');
+  assert.equal(inserted(base.slice(0, 1), [[1, 'a']]), 'ok');
+  assert.notEqual(inserted(base.slice(0, 1), [[2, 'b']]), 'ok');
+  assert.notEqual(inserted(base.slice(0, 1), [[1, 'b']]), 'ok');
   assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[2, 'b']]));
   assert.notEqual(deleted(base, [[1, 'a']]), deleted(base, [[1, 'c']]));
   assert.notEqual(deleted(base, [[1, 'a']], 'E1292'), deleted(base, base, 'E1292'));
+});
+
+// Exercise the real parts and their transaction order. A packet alone
+// gives no indication which of two rows a server chose.
+test('a wrong row is seen by every ordinary write generator', async () => {
+  const { Server } = require('./lib/server');
+  const { runPart } = require('./lib/run');
+  const { write } = require('./lib/after');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  const tested = [];
+  try {
+    Server.prototype.open = async function () { return this; };
+    Server.prototype.ask = async function (sql) {
+      if (/^SELECT \* FROM /.test(sql)) return rows([[1, this.name === 'nadb' ? 0 : 1], [2, this.name === 'nadb' ? 1 : 0]]);
+      return { done: 'ok 1 changed 1 id 0' };
+    };
+    for (const part of fs.readdirSync(path.join(__dirname, 'parts')).sort().flatMap(f => require('./parts/' + f))) {
+      if (part.run || !part.next) continue;
+      let made;
+      for (let n = 0; n < 6 && !made; n++) {
+        part.setup(random(1234, part.name, n, 'setup'));
+        for (let i = 0; i < Math.min(part.perRound, 100); i++) {
+          const q = part.next(random(1234, part.name, n, i), i);
+          if (write(q.sql || q)) { made = q; break; }
+        }
+      }
+      if (!made) continue;
+      tested.push(part.name);
+      const p = { ...part, second: false, setup: () => [], next: () => made };
+      const t = await runPart(p, { db: 'sample', at: [0, 0], seed: '1234', log() {} });
+      assert.ok(t.after.length, part.name);
+    }
+    assert.deepEqual(tested, ['alters', 'chars', 'collations', 'ignore', 'insertids', 'joinwrites', 'jsondocs', 'lax',
+      'marks', 'members', 'names', 'params', 'upserts', 'variables', 'warnings', 'zones']);
+  } finally { Object.assign(Server.prototype, save); }
+});
+
+test('all four write forms of not-worse see a wrong row with unchanged count', t => {
+  for (const form of ['d', 'g', 'k', 'c']) {
+    const r = gate(t, form);
+    assert.equal(r.status, 1, form + ': ' + r.stderr + r.stdout.slice(0, 200));
+    assert.match(r.stdout, /2 worse/);
+  }
+});
+
+test('value-order notices a different survivor on the first execution only', () => {
+  const r = require('child_process').spawnSync(process.execPath, ['-e', `
+    const original = ${JSON.stringify(require('./value-order').ROWS)};
+    require('mysql2/promise').createConnection = async ({port}) => {
+      let data, run;
+      return {
+        query: async q => {
+          if (q.startsWith('INSERT')) { data = structuredClone(original); run = 0; }
+          if (q.startsWith('ALTER')) for (const row of data) row.push(null);
+          if (q === 'BEGIN') run++;
+          return [run ? data.filter(([id]) => id !== (run === 1 && port === 24001 ? 1 : 2)) : structuredClone(data)];
+        },
+        prepare: async () => ({ execute: async () => {}, close: async () => {} }), end: async () => {},
+      };
+    };
+    process.argv.splice(1, 0, require.resolve('./value-order'), '24000', '24001', '24002');
+    require('module').runMain();
+  `], { cwd: __dirname, env: { ...process.env, EXPR: 'y = ?', VALUE_ORDER_ALLOW: '' }, encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(JSON.parse(r.stdout.split('\n')[0]).newTooMany, 84);
+});
+
+// Scripted parts use their own connections, outside runPart's loop.
+// Only the added table read sees a fault. All write replies are equal.
+test('scripted writes check the rows on an equal packet', async () => {
+  const { Server } = require('./lib/server');
+  const save = { open: Server.prototype.open, ask: Server.prototype.ask };
+  try {
+    Server.prototype.open = async function () { return this; };
+    Server.prototype.ask = async function (q) {
+      if (/^SELECT CONNECTION_ID/.test(q)) return rows([[1]]);
+      if (/^SELECT \* FROM /.test(q)) return rows(this.name === 'nadb' ? [[1, 0], [2, 1]] : [[1, 1], [2, 0]]);
+      return { done: 'ok 1 changed 1 id 0' };
+    };
+    const open = async name => {
+      const c = new Server(name);
+      c.conn = { prepare: async () => ({ close() {} }) };
+      c.run = async () => ({ done: 'ok 1 changed 1 id 0' });
+      c.close = () => {};
+      return c;
+    };
+    for (const name of ['between', 'isolation', 'kept', 'modes', 'presets', 'locks']) {
+      const part = require('./parts/' + name);
+      const tally = new Tally(part, {});
+      const limit = name === 'presets' ? 600 : 8;
+      const seen = () => tally.fresh.some(x =>
+        /(?:UPDATE |INSERT |DELETE |EXECUTE p3 ).*; (?:before, then |run [12], then )?SELECT \* FROM /s.test(x.sql));
+      for (let n = 0; n < limit && !seen(); n++) {
+        const opt = { db: 'sample', at: [n, 0], log() {}, seed: '1234' };
+        await part.run({ tally, opt, random, open, named: q => q });
+      }
+      assert.ok(seen(), name);
+    }
+  } finally { Object.assign(Server.prototype, save); }
 });
