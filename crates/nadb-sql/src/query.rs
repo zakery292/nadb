@@ -10796,6 +10796,23 @@ mod tests {
         }
     }
 
+    /// WITH after a table's name is no alias: WITH ... CHECK OPTION.
+    #[test]
+    fn a_check_option_right_after_a_table() {
+        let mut db = Mem::default();
+        run(&mut db, "CREATE TABLE r (id INT PRIMARY KEY, x INT)").unwrap();
+        for (check, shown) in [("WITH CHECK OPTION", "CASCADED"), ("WITH CASCADED CHECK OPTION", "CASCADED"), ("WITH LOCAL CHECK OPTION", "LOCAL"), ("", "NONE")] {
+            for from in ["r", "r a", "r AS a"] {
+                run(&mut db, &format!("CREATE OR REPLACE VIEW v AS SELECT x FROM {} {}", from, check)).unwrap();
+                assert_eq!(q(&db, "SELECT CHECK_OPTION FROM information_schema.VIEWS")[0][0], shown, "{} {}", from, check);
+            }
+            // (And ALTER VIEW does not keep it.)
+            run(&mut db, "ALTER VIEW v AS SELECT x FROM r").unwrap();
+            assert_eq!(q(&db, "SELECT CHECK_OPTION FROM information_schema.VIEWS")[0][0], "NONE");
+        }
+        assert!(crate::parse_script("SELECT x FROM r WITH").is_err());
+    }
+
     #[test]
     fn a_column_in_a_view_stays_the_one_of_its_table() {
         let mut db = Mem::default();

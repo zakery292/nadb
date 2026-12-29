@@ -3751,7 +3751,7 @@ fn full_window(spec: &Expr, named: &[(String, Expr)], depth: usize) -> Result<Ex
 /// Words that end a select item or table name: never taken as a bare alias.
 fn is_clause_word(w: &str) -> bool {
     const W: &[&str] = &[
-        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW", "USE", "FORCE", "IGNORE", "LATERAL",
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "FOR", "LOCK", "INTO", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "OUTER", "STRAIGHT_JOIN", "ON", "USING", "SET", "AND", "OR", "NATURAL", "WINDOW", "USE", "FORCE", "IGNORE", "LATERAL", "WITH",
     ];
     W.iter().any(|k| k.eq_ignore_ascii_case(w))
 }
