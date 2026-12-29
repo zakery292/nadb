@@ -287,8 +287,10 @@ def went_back(d, how):
 
 # What an older one of each file must lead to, in a node that has tables and
 # whose log starts later, and in one without.
-AGED = {"hardstate": "stops", "logbase": "stops", "flushed": "runs", "node": "runs", "MANIFEST": "stops", "segment": "stops"}
-AGED_SMALL = AGED | {"logbase": "runs", "MANIFEST": "runs"}
+# (logbase: the log here is one file still, so from the older base on every
+# entry is there. Where the first files are gone it stops: start_tests.rs.)
+AGED = {"hardstate": "stops", "logbase": "runs", "flushed": "runs", "node": "runs", "MANIFEST": "stops", "segment": "stops"}
+AGED_SMALL = AGED | {"MANIFEST": "runs"}
 
 
 def case(kind, tmpl, rows, lost):
