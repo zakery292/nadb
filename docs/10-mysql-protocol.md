@@ -47,6 +47,7 @@ changes, like the CLI does. Code: `crates/nadb/src/mysql.rs`.
 | The insert id | Two values, as in MySQL (`compat/parts/insertids.js` asks for both after every kind of write). `LAST_INSERT_ID()`: the first id made for a row that was then inserted, not for one that updated another row or that IGNORE left out; without one it stays. The packet (a driver's `insertId`): the same id; without one what `LAST_INSERT_ID(n)` said; else, if any row changed, the id the last row of the statement has. Ids are set aside for a statement as InnoDB does it (`autoinc.rs`), so rows get the same ids and leave the same gaps |
 | `GROUPING`, `ANY_VALUE` | `GROUPING` in SELECT, HAVING and ORDER BY of a `WITH ROLLUP`; `ANY_VALUE` gives the first row's |
 | Dates | `DATE`, `TIME`, `TIMESTAMP`, the parts (`YEAR` ... `MICROSECOND`, `EXTRACT`), `DAYOFWEEK`, `WEEKDAY`, `DAYOFYEAR`, `WEEK`/`YEARWEEK` (all modes), `DAYNAME`, `MONTHNAME`, `LAST_DAY`, `DATE_ADD`/`DATE_SUB` and `+`/`- INTERVAL` (all units), `TIMESTAMPADD`, `TIMESTAMPDIFF`, `DATEDIFF`, `TIMEDIFF`, `ADDTIME`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `CONVERT_TZ` (offsets, and names once the zones are loaded: see "Named time zones"; NULL until then, as MySQL without its zone tables), `MAKEDATE`, `MAKETIME`, `TO_DAYS`, `FROM_DAYS`, `TO_SECONDS`, `SEC_TO_TIME`, `TIME_TO_SEC`, `TIME_FORMAT`, `GET_FORMAT`, `PERIOD_ADD`, `PERIOD_DIFF`. Their columns are typed DATE, TIME or DATETIME, so drivers give dates |
+| One of several values | `IFNULL`, `COALESCE`, `IF` and `CASE` take one result type from their alternatives. With a text and a number, `IFNULL(name, 0) = 'x'` compares texts even when the name is NULL. In arithmetic `IF` and `CASE` can supply the selected value as a number. `NULLIF` compares dates and times as for `=`. See [known faults](known-faults.md#open-sql-and-restore) for strict writes and invalid inputs. |
 | Comparing dates | What is compared with a date column is read as a date: `'2026-1-5'`, `'2026-01-05T10:00'`, `20260105`. An index still serves it. A text that is no date is refused (1525) by `=`, `<`, `IN` of one, `BETWEEN` a text and the same text, as in MySQL; so is `'0000-00-00'` with NO_ZERO_DATE. In a longer list or another range it fits nothing, but a strict UPDATE or DELETE fails with it (1292). The time zone is UTC |
 | `TIME` columns | Compared and sorted as times (`'9:30'`, negative, 100 hours and more); with a number as hhmmss; with a date as today at that time; with a text column as texts, `tm IN (SELECT s ...)` too. In a list of more than one, `tm IN (s, '10:0')`, and in `CASE tm WHEN`, each is read as a time, with a date in the list all as dates. `tm BETWEEN` with a bound that is no time or a column, and a UNION of different precisions differ from MySQL |
 | A date or time where a number is wanted | `d & 255`, `STDDEV(d)`, `BIT_OR(tm)`, `SIN(d)`, `WHERE tm`, `SUM(tm) OVER ()`, `LEFT(s, tm)`: the number is 20240101, 100000 or 20240101101112.678, as in MySQL, by the type of the expression; a text `'2024-01-01'` stays 2024. Where nadb and MySQL still differ: receipts `date-beside-a-number` and `year-zero-as-text` (ours), `minus-a-datetime`, `date-or-datetime-in-a-sum`, `base-of-a-constant-date` (MySQL's). |
@@ -763,6 +764,12 @@ a VARCHAR, a number changes nothing: the next text is one.) So `price * ?` given
 '2' answers a DOUBLE both times, as in MySQL. `EXECUTE ... USING` does
 the same with user variables, and a parameter may count the rows of `LIMIT`,
 `ROWS ? PRECEDING`, `NTILE` and `LAG`.
+
+The value before a parameter matters too. Beside a `YEAR`, a text can be
+read as a whole number and a DOUBLE can keep its fraction. A parameter in
+`NULLIF(tm, ?)` compares with a TIME, so the number 5 matches `00:00:05`.
+To compare the same sequence of values on two servers, prepare once on each
+and execute the values in the same order, including any intervening DDL.
 
 **A kept statement keeps the types of its prepare when the table changes**, as in
 MySQL. Prepared beside an INT, `v = ?` with the text '007' still finds both '7'

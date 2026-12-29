@@ -58,6 +58,41 @@ test('a known difference is excused only as it is described', () => {
   for (const k of known) assert.ok(k.kind && k.reason && (k.part || k.nadb || k.mysql || k.when), `${k.id} is too wide`);
 });
 
+test('a date or a parameter alone cannot excuse a different set of rows', () => {
+  const wrong = compare(rows([[1]]), rows([[2]]));
+  for (const sql of [
+    "strict: SELECT id FROM oo WHERE IFNULL(oo.t, 0) = 'x' ORDER BY id",
+    'lax: SELECT id FROM oo ORDER BY IFNULL(oo.d, oo.d), id',
+    'strict: SELECT id FROM oo WHERE IF(g = 1, ?, oo.i) = 7 ORDER BY id   -- with [7]',
+    'lax: SELECT COUNT(*) FROM (SELECT IFNULL(oo.i, 0) v FROM oo UNION SELECT t FROM oo) z',
+    'strict: SELECT id, CASE oo.i WHEN 1 THEN 1 WHEN 2 THEN 2 ELSE 3 END k FROM oo ORDER BY id',
+  ]) assert.equal(reason('oneof', sql, wrong), undefined, sql);
+  const order = 'strict: SELECT id FROM oo ORDER BY IF(g = 1, oo.d, oo.n), id';
+  const ids = (v) => ({ rows: v.map(n => [n]), names: ['id'], types: ['int'] });
+  const right = ids([1, 2, 3, 4, 5, 6]);
+  assert.equal(reason('oneof', order, compare(ids([2, 1, 3, 4, 5, 6]), right)).id, 'oneof-date-order');
+  for (const bad of [[1, 2, 3, 4, 5], [-1, 2, 3, 4, 5, 6]]) assert.equal(reason('oneof', order, compare(ids(bad), right)), undefined);
+  const sql = 'strict: DELETE FROM oo WHERE IFNULL(oo.t, 0) = 0';
+  const accepted = (error) => compare({ done: 'ok 1 changed 0 id 0' }, { error, message: "Truncated incorrect DOUBLE value: 'x'" });
+  assert.equal(reason('oneof', sql, accepted(1292)).id, 'oneof-strict-write');
+  assert.equal(reason('oneof', sql, accepted(1105)), undefined);
+});
+
+test('a kept parameter difference must have the observed type or value', () => {
+  const type = 'SELECT id, IF(g = 1, ?, i) v FROM ya WHERE i IN (?, ?) ORDER BY id   -- with ["7.5","5",0]';
+  const mismatch = { kind: 'type', nadb: 'v double', mysql: 'v decimal(30)' };
+  assert.equal(reason('params', type, mismatch).id, 'parameter-if-after-number');
+  assert.equal(reason('params', type, { ...mismatch, mysql: 'v decimal(2)' }), undefined);
+  const sql = 'SELECT id, JSON_ARRAY(?) v FROM ya WHERE i = ? ORDER BY id   -- with ["2024-05-11",1]';
+  const result = (value) => ({ rows: [[1, value]], names: ['id', 'v'], types: ['int', 'json'] });
+  const expected = result('JSON ["base64:type15:MjAyNC0wNS0xMQ=="]');
+  const actual = result('JSON [2024.0]');
+  assert.equal(reason('params', sql, compare(actual, expected)).id, 'parameter-json-date-after-number');
+  assert.equal(reason('params', sql, compare(result('JSON [2025.0]'), expected)), undefined);
+  assert.equal(reason('params', sql.replace('-11', '-12'), compare(actual, expected)), undefined);
+  assert.equal(reason('params', sql, compare(result('JSON [2024.0]'), result('JSON [0]'))), undefined);
+});
+
 test('a new, an open and a known difference are counted apart', async () => {
   const t = new Tally({ name: 'joinwrites' }, {});
   await t.judge('UPDATE wa SET x = 1', { done: 'ok 1 changed 1' }, { done: 'ok 2 changed 2' }, '0.0');

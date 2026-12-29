@@ -1,12 +1,13 @@
 # Known faults of nadb 0.1.0
 
-Everything we know to be wrong, with what to do about it. Entries leave the open lists only when the repair is in a release and a test
-holds it. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
+Everything we know to be wrong, with what to do about it. The section on unreleased repairs lists faults that still affect 0.1.0.
+Each repair has a test. The differences from MySQL with their proof are in [`receipts`](../compat/receipts).
 
 - [Open: the cluster](#open-the-cluster)
 - [Open: SQL and restore](#open-sql-and-restore)
 - [Limits, and what to know when running it](#limits)
 - [Upgrading](#upgrading)
+- [Unreleased repairs](#unreleased-repairs)
 - [Fixed in 0.1.0, but older versions have them](#fixed-in-010)
 
 ## Open: the cluster
@@ -53,29 +54,24 @@ attached to each release.
 
 ## Open: SQL and restore
 
-- **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
-  `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
-  MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that
-  is no number. With `<>` and `NOT IN` it takes too few rows. Until it is repaired give both the same type: `IFNULL(name, '0')`
-  or `COALESCE(name, CAST(i AS CHAR))` are right. With a parameter, `IF(g = 1, ?, i)`, it happens after a change of the table;
-  without one such an `IF` finds too little with `LIKE` and `REGEXP`. Found 29 December 2026, being fixed.
 - **A `DELETE` with a text that is no number or no date can delete rows where MySQL deletes none.** Two cases, both open:
   `DELETE FROM t WHERE IF(g = 1, 'b-7', i) = 0`, with `i` a number, takes the text as 0 and deletes; MySQL in strict mode,
   its default, refuses the statement (1292). And without strict mode a prepared `DELETE FROM t WHERE d <=> ?`, with `d` a
   date and a text that is no date, deletes the rows where `d` is NULL; MySQL deletes none. Found 29 December 2026.
-- **`NULLIF` of a date or time beside a number or a text, and a `YEAR` beside a parameter, can delete rows where MySQL deletes
-  none.** So in every version until now, and an `UPDATE` is hit in the same way. Without strict mode a prepared `DELETE FROM t WHERE
-  NULLIF(d, ?) = 2024`, given 20240101 and then `'NaN'`, takes every row whose `d` is in 2024; MySQL takes none. In strict mode too:
-  `NULLIF(d, 0) = 2024` written out does the same, and a prepared `NULLIF(tm, ?) IS NOT NULL` given 5 also takes the row with
-  `00:00:05`. The first value a statement is given can do it, and so can a value of another kind after others (a number,
-  then a text): with `NULLIF`, and with `COALESCE`, `IFNULL`, `LEAST`, `GREATEST`, `IF` or `+` of a `YEAR` and a parameter. Until it is
-  repaired write such a condition without them (`d <> 0 AND YEAR(d) = 2024`). Found 29 December 2026, next to be repaired.
+- **A strict write with an invalid date or time in `NULLIF` can still take extra rows.** For example, MySQL can
+  refuse `DELETE FROM t WHERE NULLIF(tm, 'x') IS NOT NULL` with 1292 where nadb deletes rows. Validate the time
+  before sending the statement. For prepared writes avoid mixing types between executions. After a table change
+  `IF(g = 1, ?, i) IN ('b-7','7x')` can still delete rows where MySQL refuses the conversion.
+  In the other direction, nadb can refuse a strict DELETE that MySQL runs. Examples include an empty text after a
+  number in `NULLIF(y, ?)` for a YEAR and a time text in `NULLIF(DATE(d3), ?)`.
 - **What a prepared statement works out from a parameter can be stored as another text than in MySQL.** Of 3,332
   prepared statements (`COALESCE`, `IF`, `CASE`, `LEAST`, `GREATEST`, `+` of a column of each kind and a parameter) 415
   answer or store something else; in 305 of them only zeros at the end differ. `UPDATE t SET o = n + ?`, a `DECIMAL` given
   `1.50`, puts `9.000000000000000000000000000000` into the text column `o`, MySQL `9.00`; in a number column it is
   right. The other 110 are other values, most of them with `TIME`: `WHERE IF(g = 1, ?, n) = '2024-05-06'` given
-  `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. Found 29 December 2026, next to be fixed.
+  `2024-5-6` finds a row in MySQL and none here. No change of a table is needed for it. These counts are from 0.1.0.
+  In a kept `JSON_ARRAY(?)`, a date text after a number can give just the year as a number. In a kept
+  `IF(g = 1, ?, i)` a decimal sent as text can give the right values with a DOUBLE column type instead of DECIMAL(30).
 - **A date or time column compared with what is no date or time can empty the table, at the default settings.** On a
   `DATE` or `DATETIME`, `DELETE FROM t WHERE d > -1`, `d <> -1`, `d <> 1.5`, `d <> TRUE` or `d > 20240231` deleted every
   row; on a `TIME`, `v < 'x'`, `v <> '25:61:00'`, `v < 8400000` or `v <> 6000` (there is no minute 60). MySQL refuses each
@@ -183,6 +179,20 @@ attached to each release.
   title too. When the right column is later renamed or dropped, such an old view can take the name from somewhere
   else, and a `DELETE` through it can delete other rows. nadb cannot repair them by itself: it no longer knows which
   table was meant.
+
+## Unreleased repairs
+
+These faults affect 0.1.0. Check rows already written or deleted. Upgrading cannot undo a write.
+
+- **Mixed text and numeric branches could take the wrong rows.** In 0.1.0, `DELETE FROM t WHERE IFNULL(name, 0) = 'x'`
+  also deletes rows with a NULL name. Use `IFNULL(name, '0')` in that release. The repair gives `IFNULL`,
+  `COALESCE`, `IF` and `CASE` one result type for text comparisons. The test
+  `one_of_several_values_is_of_the_type_of_all` checks equality, ranges, groups and joins.
+- **A date or time in `NULLIF` and a parameter beside a `YEAR` could select extra rows.** In 0.1.0,
+  `NULLIF(d, 0) = 2024` could match dates throughout 2024. A prepared `NULLIF(tm, ?) IS NOT NULL` given 5
+  could include `00:00:05`. The repair compares the operands as for equality and keeps the numeric or text
+  interpretation needed on the next execution. `kept_nullif_comparisons` checks the rows left after each
+  DELETE, including a text after a number in `IFNULL(NULLIF(y, 0), ?)`. Invalid inputs remain a risk as described above.
 
 ## Fixed in 0.1.0
 
