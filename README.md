@@ -65,6 +65,13 @@ reads everything, passwords for the console included (docs/06, part 6).
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
 - **Change no tables while the nodes run different versions.** A following node older than 29 December 2026 types a
   prepared statement by the columns before the change: `v = ?` with `007` also finds, updates and deletes the row with `7`.
+- **A change of any table can make a prepared statement write or delete other rows.** If some table is made, altered or
+  dropped between its prepare and its run, also one it does not name, a parameter inside `COALESCE`, `IF` or `LEAST` is
+  taken as it was sent and not in the type MySQL gives it. `DELETE ... WHERE COALESCE(d, ?) = '2024-05-06'` given
+  `2024-5-6` deleted nothing, MySQL 4 rows; `DELETE ... WHERE IF(g = 1, ?, i) = 0` given `b-7` deleted 4 rows, MySQL
+  refuses it. A parameter compared with a column directly (`s = ?`, `i < ?`, `s IN (?, ?)`) was right in our tests,
+  and so was every one with no change of a table in between. Until the fix is out, change no tables while programs with
+  prepared statements run. Found 29 December 2026; the fix is written and being tested.
 - **After a change of a column's type, a prepared statement can write other rows.** One that was prepared before
   through a view and failed in between, because the column was gone for a moment (error 1356), can run on another node by the old type:
   `DELETE ... WHERE v <> ?` with `'007'` also deleted the row with `7`. Shown only for a view, and only in this
