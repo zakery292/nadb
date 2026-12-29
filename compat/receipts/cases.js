@@ -71,6 +71,10 @@ module.exports = {
     steps: all('CREATE TABLE t (id INT PRIMARY KEY, v DATE, k DATE, KEY (k))', "INSERT INTO t VALUES (1, '2001-03-02', '2001-03-02'), (2, '2024-02-29', '2024-02-29'), (3, '2024-03-01', '2024-03-01'), (4, '2024-05-13', '2024-05-13'), (5, '2025-01-01', '2025-01-01')",
       "SELECT id FROM t WHERE v BETWEEN '2024-02-31' AND '2024-05-13' ORDER BY id", "SELECT id FROM t WHERE k BETWEEN '2024-02-31' AND '2024-05-13' ORDER BY id",
       "SELECT id FROM t WHERE NOT (v BETWEEN '2024-02-31' AND '2024-05-13') ORDER BY id", "SELECT id FROM t WHERE NOT (k BETWEEN '2024-02-31' AND '2024-05-13') ORDER BY id", "SELECT id FROM t WHERE IF(v BETWEEN '2024-02-31' AND '2024-05-13', 0, 1) ORDER BY id", "DELETE FROM t WHERE k BETWEEN '2024-02-31' AND '2024-05-13'") },
+  'time-in-a-list-with-null': { claim: 'differs', wrong: 'mysql', itself: [[3, 4], [5, 7]], title: "h IN (NULL, '10:11:12') beside a TIME: MySQL does not find 10:11:12",
+    why: "h IN (a, b) means h = a OR h = b, and written so MySQL finds the row too. With a NULL or an empty text in the list it compares texts, '10:11:12' with '10:11:12.000000' it seems, and finds none. nadb finds the time that is named, also for a DELETE. (At the default sql_mode MySQL refuses h = '' in a write, so step 7 asks without it.)",
+    steps: all('CREATE TABLE t (id INT PRIMARY KEY, h TIME)', "INSERT INTO t VALUES (1, '10:11:12'), (2, '20:00:00')",
+      "SELECT id FROM t WHERE h IN (NULL, '10:11:12')", "SELECT id FROM t WHERE h = NULL OR h = '10:11:12'", "SELECT id FROM t WHERE h IN ('', '10:11:12')", "SET sql_mode = ''", "SELECT id FROM t WHERE h = '' OR h = '10:11:12'") },
   'alter-view-keeps-its-definer': { claim: 'same', title: 'ALTER VIEW keeps the definer, the SQL SECURITY and the ALGORITHM it does not name',
     why: 'A view reads with the rights of its definer, or, with SQL SECURITY INVOKER, of who asks. Before the repair a plain ALTER VIEW made it one of whoever altered it, with SQL SECURITY DEFINER: after an administrator altered it, everyone who may read the view read with his rights. CREATE OR REPLACE VIEW does start anew, in both.',
     steps: (() => {
