@@ -352,6 +352,10 @@ What the tools compared before adding whole-table reads
 
 ## Unreleased repairs
 
+A separate sweep found 39,479 cases where both 0.1.0 and the repair
+removed rows that MySQL kept. See [DELETE comparison examples](delete-comparisons.md)
+for the causes, the surviving IDs and the effect of changing conversions.
+
 The table compares 0.1.0 (`e9e6f71`) and the repair (`b80289a`) with
 MySQL 8.0.45 on 26,214 conditions in strict and permissive modes. The
 prepared forms cover the conditions that accept parameters. Each of the
@@ -408,8 +412,8 @@ Check the keys and values after each write, even if both affected counts
 already differ from MySQL.
 
 These are the original `ONEOF=all` rounds by seed. The stable comparisons
-are in [mixed.sql](../compat/fixed/mixed.sql). The four exceptions below
-are covered by `unstable_bit_date_case_cannot_choose_rows`.
+are in [mixed.sql](../compat/fixed/mixed.sql). The exceptions below
+are covered by `unstable_temporal_case_cannot_choose_rows`.
 
 | Seed and rounds | How the comparison chooses its result |
 |---|---|
