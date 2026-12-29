@@ -208,7 +208,8 @@ pub fn serve(opts: ServeOpts) -> ! {
     } else {
         Node::restore(opts.id, members.clone(), config, now(), seed, hard.unwrap_or_default(), base, log)
     };
-    node.promised_before(wal::promise_at_start(&opts.dir, fresh, opts.election_ms * 1000));
+    let (before, on_disk) = wal::promise_at_start(&opts.dir, fresh);
+    node.promised_before(before, on_disk);
     eprintln!(
         "nadb: node {} ({:?}) peers on {}, clients on {}, data in {} — {}",
         me.id, me.kind, me.peer_addr(), me.client_addr(), opts.dir.display(),

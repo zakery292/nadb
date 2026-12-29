@@ -85,7 +85,7 @@ async function run(name, bins, body) {
     await c.end();
     begin();
     await wait(2000);
-    await body({ nodes, start, stop, lead, connect, log, wait });
+    await body({ nodes, start, stop, lead, connect, log, wait, dir });
   } finally {
     load.on = false;
     await loop;
@@ -106,6 +106,10 @@ const swap = async (t, i, bin) => { await t.stop(i); t.start(i, bin); await t.wa
     say(unproven(fs.readFileSync(t.log(0), 'utf8')) > 0, 'up: the new Peacekeeper with old voters says its reads have no proof');
     await swap(t, 1, NEW); await swap(t, 2, NEW);
     say(await t.lead() === 0, 'up: both voters new, no election (node 0 still leads)');
+    // (P473: an upgraded voter writes its promise before its first echo.
+    // The Peacekeeper promises nothing: it takes no Append.)
+    const files = [1, 2].map((i) => fs.existsSync(`${t.dir}/${i}/promise`));
+    say(files.every(Boolean), `up: both upgraded voters have their promise on disk: ${files.join(', ')}`);
     // Freeze, elect, write, thaw: the thawed one must not answer the old value.
     const k = await t.connect(0);
     const before = (await k.query('SELECT v FROM f.t WHERE id = 1'))[0][0].v;

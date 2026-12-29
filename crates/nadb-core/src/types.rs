@@ -233,6 +233,12 @@ pub enum Output {
     FetchSnapshot { from: NodeId, index: Index, term: Term },
 }
 
+/// The longest election timeout a node may have (--election-ms is refused
+/// past it), so the longest promise any node can have given: what a node
+/// that already has data waits out at a start when its promise is not on
+/// disk or cannot be read (doc nadb/read-lease, b).
+pub const MAX_ELECTION_TIMEOUT: Micros = 30_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub election_timeout: Micros,

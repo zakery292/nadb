@@ -460,19 +460,22 @@ pub fn load_promise(dir: &Path) -> io::Result<Option<u64>> {
 }
 
 /// The promise a node waits out at its start (doc nadb/read-lease, b): the
-/// one on disk; none for a new node; for one of an older version, which
-/// promised no more than its election timeout, that; if the file cannot be
-/// read, the longest one allowed.
-pub fn promise_at_start(dir: &Path, fresh: bool, election_timeout: u64) -> u64 {
-    match load_promise(dir) {
-        Ok(Some(us)) => us,
-        Ok(None) if fresh => 0,
-        Ok(None) => election_timeout,
-        Err(e) => {
-            eprintln!("nadb: {}: waiting the longest promise allowed (30 s) before this node votes", e);
-            30_000_000
-        }
-    }
+/// one on disk; none for a new node. A node with data and no readable
+/// promise may have given any (the file lost, or an election timeout
+/// longer then than now), so it waits the longest one allowed: the same
+/// rule for a first start after an upgrade from a version without it.
+///
+/// Gives (the promise to wait out, what the file holds: 0 for none).
+pub fn promise_at_start(dir: &Path, fresh: bool) -> (u64, u64) {
+    let most = nadb_core::MAX_ELECTION_TIMEOUT;
+    let why = match load_promise(dir) {
+        Ok(Some(us)) => return (us.min(most), us),
+        Ok(None) if fresh => return (0, 0),
+        Ok(None) => "no promise on disk (lost, or written by a version before it)".to_string(),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("nadb: {}: this node votes only after the longest promise allowed ({} s)", why, most / 1_000_000);
+    (most, 0)
 }
 
 // Two 512-byte slots, written alternately and overwritten in place with one
@@ -595,14 +598,19 @@ mod tests {
     fn the_promise_file() {
         let d = tmpdir("promise");
         fs::create_dir_all(&d).unwrap();
-        assert_eq!(promise_at_start(&d, true, 300_000), 0, "a new node promised nothing");
-        assert_eq!(promise_at_start(&d, false, 300_000), 300_000, "an older version promised its election timeout");
+        let most = nadb_core::MAX_ELECTION_TIMEOUT;
+        assert_eq!(promise_at_start(&d, true), (0, 0), "a new node promised nothing");
+        // (Not its election timeout now: it may have had a longer one, the
+        // file lost, or it was written by an older version.)
+        assert_eq!(promise_at_start(&d, false), (most, 0), "data and no promise: the longest allowed, and none on disk");
         save_promise(&d, 1_000_000).unwrap();
         assert_eq!(load_promise(&d).unwrap(), Some(1_000_000));
-        assert_eq!(promise_at_start(&d, false, 100_000), 1_000_000);
-        std::fs::write(d.join("promise"), b"broken").unwrap();
-        assert!(load_promise(&d).is_err());
-        assert_eq!(promise_at_start(&d, false, 100_000), 30_000_000, "unreadable: the longest allowed");
+        assert_eq!(promise_at_start(&d, false), (1_000_000, 1_000_000));
+        for bad in [&b"broken"[..], &b""[..], &[0u8; 15][..], &[0u8; 17][..]] {
+            std::fs::write(d.join("promise"), bad).unwrap();
+            assert!(load_promise(&d).is_err());
+            assert_eq!(promise_at_start(&d, false), (most, 0), "unreadable, empty or short: the longest allowed");
+        }
     }
 
     fn tmpdir(name: &str) -> PathBuf {

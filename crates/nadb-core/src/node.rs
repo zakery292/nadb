@@ -716,21 +716,24 @@ impl Node {
         std::mem::take(&mut self.out)
     }
 
-    /// What was on disk at the start: a promise made before it (`SavePromise`).
-    /// Called once, right after the node is made.
-    pub fn promised_before(&mut self, promise: Micros) {
-        (self.promise_before, self.promise_disk) = (promise, promise);
+    /// At the start: `before`, the longest promise that may have been made
+    /// before it (waited out from the start), and `on_disk`, what the
+    /// promise file holds (0: none). Called once, right after the node is made.
+    pub fn promised_before(&mut self, before: Micros, on_disk: Micros) {
+        (self.promise_before, self.promise_disk) = (before, on_disk);
     }
 
     /// Before a promise is made (an Append or Snapshot taken): the disk holds
-    /// at least its length. A smaller one is written only once the larger one
-    /// from before the start has run out, counted from the start: a time on
-    /// disk would be of another boot's clock.
+    /// at least every promise that may still run, so that a start after a
+    /// crash waits them out. While the one from before the start may run,
+    /// that is it or ours, whichever is longer; then ours. (Counted from the
+    /// start: a time on disk would be of another boot's clock.)
     fn keep_promise(&mut self) {
         let et = self.cfg.election_timeout;
-        if et > self.promise_disk || (et < self.promise_disk && self.now >= self.started + self.promise_disk) {
-            self.promise_disk = et;
-            self.out.push(Output::SavePromise(et));
+        let need = if self.now < self.started + self.promise_before { et.max(self.promise_before) } else { et };
+        if need != self.promise_disk {
+            self.promise_disk = need;
+            self.out.push(Output::SavePromise(need));
         }
     }
 

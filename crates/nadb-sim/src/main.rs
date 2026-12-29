@@ -4,7 +4,10 @@
 //!   nadb-sim --seed 42 --verbose [--mode chaos]
 //!   nadb-sim --seed 42 --fault-ms 3000 --trace run.jsonl   (timeline for viewer/index.html)
 //!   read lease: --clock-skew 20 (clocks at 0.8 and 1.2), --short-restarts,
-//!   and to see what breaks: --lease-percent 75, --no-promise-file
+//!   --mixed-timeouts (each node its own election timeout),
+//!   --lose-promise (some restarts find no promise file), and to see what
+//!   breaks: --lease-percent 75, --plant-promise-now (without the file,
+//!   only the election timeout of now is waited)
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +33,8 @@ fn main() {
 
     let lease_percent: u64 = get("--lease-percent").map(|s| s.parse().unwrap()).unwrap_or(50);
     let clock_skew: u64 = get("--clock-skew").map(|s| s.parse().unwrap()).unwrap_or(0);
-    let (short_restarts, no_promise_file) = (flag("--short-restarts"), flag("--no-promise-file"));
+    let mixed_timeouts = flag("--mixed-timeouts");
+    let (short_restarts, lose_promise, plant_promise_now) = (flag("--short-restarts"), flag("--lose-promise"), flag("--plant-promise-now"));
     let mk = move |seed: u64, verbose: bool| {
         let mut c = SimConfig::new(seed, mode, topology.clone());
         c.fault_time = fault_ms * 1_000;
@@ -40,7 +44,9 @@ fn main() {
         c.lease_percent = lease_percent;
         c.clock_skew_pct = clock_skew;
         c.short_restarts = short_restarts;
-        c.no_promise_file = no_promise_file;
+        c.lose_promise = lose_promise;
+        c.plant_promise_now = plant_promise_now;
+        c.mixed_timeouts = mixed_timeouts;
         c
     };
 

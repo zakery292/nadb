@@ -67,7 +67,7 @@ fn nothing_is_granted_for_an_election_timeout_after_a_start() {
 fn a_longer_promise_from_before_a_restart_is_waited_out() {
     // Promised 1000 ms before the stop, now runs with 100 ms.
     let mut n = Node::restore(2, members(), cfg(100_000), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
-    n.promised_before(1_000_000);
+    n.promised_before(1_000_000, 1_000_000);
     assert_eq!(vote(&mut n, 200_000, 2), Some((1, false)));
     assert_eq!(vote(&mut n, 999_000, 2), Some((1, false)));
     assert_eq!(vote(&mut n, 1_001_000, 2), Some((2, true)));
@@ -86,8 +86,32 @@ fn the_promise_is_on_disk_before_the_answer_and_is_lowered_only_after_the_old_on
     // written only once 1000 ms from the start have passed (a time on disk
     // would be of another boot's clock).
     let mut n = Node::restore(2, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
-    n.promised_before(1_000_000);
+    n.promised_before(1_000_000, 1_000_000);
     assert_eq!(saved(&heartbeat(&mut n, 500_000, 1)), None);
     assert_eq!(saved(&heartbeat(&mut n, 999_000, 1)), None);
     assert_eq!(saved(&heartbeat(&mut n, 1_000_000, 1)), Some(ET));
+}
+
+#[test]
+fn without_a_promise_on_disk_the_longest_is_waited_out_and_written_before_the_first_answer() {
+    // (The reviewer's replay: a witness promised 5 s, its file was lost, and
+    // it came back with 100 ms. The start finds no promise: it waits the
+    // longest one allowed, whatever its election timeout is now.)
+    let most = nadb_core::MAX_ELECTION_TIMEOUT;
+    let mut n = Node::restore(2, members(), cfg(100_000), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    n.promised_before(most, 0);
+    assert_eq!(vote(&mut n, 1_126_000, 2), Some((1, false)), "not at +1126 ms, when the new Peacekeeper wrote");
+    assert_eq!(vote(&mut n, 5_000_000, 2), Some((1, false)));
+    // Its first promise: the longest goes to disk first, so that a crash
+    // now and a start with the file waits it out again, not only 100 ms.
+    let outs = heartbeat(&mut n, 6_000_000, 1);
+    let save = outs.iter().position(|o| matches!(o, Output::SavePromise(p) if *p == most)).expect("the longest saved");
+    let answer = outs.iter().position(|o| matches!(o, Output::Send { msg: Message::AppendResp { .. }, .. })).expect("answered");
+    assert!(save < answer);
+    assert_eq!(saved(&heartbeat(&mut n, most - 1, 1)), None);
+    assert_eq!(saved(&heartbeat(&mut n, most, 1)), Some(100_000), "lowered once the longest has run out");
+    // A start after an upgrade: the same rule, no exception.
+    let mut u = Node::restore(2, members(), cfg(ET), 0, 7, HardState { term: 1, voted_for: None }, (0, 0), vec![]);
+    u.promised_before(most, 0);
+    assert_eq!(saved(&heartbeat(&mut u, 1_000, 1)), Some(most), "the file is there before the first echo");
 }

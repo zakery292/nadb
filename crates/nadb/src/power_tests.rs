@@ -409,7 +409,8 @@ impl Group {
             } else {
                 Node::restore(i as NodeId, members, cfg, now, seed, hard.unwrap_or_default(), base, log)
             };
-            node.promised_before(wal::promise_at_start(&m.dir, fresh, et));
+            let (before, on_disk) = wal::promise_at_start(&m.dir, fresh);
+            node.promised_before(before, on_disk);
             let store = Store::open(&m.dir.join("store"), opts)?;
             if m.kind == NodeKind::Data && store.checkpoint() < base.0 {
                 return Err(std::io::Error::other(format!("the store's checkpoint {} is behind the log base {}", store.checkpoint(), base.0)));

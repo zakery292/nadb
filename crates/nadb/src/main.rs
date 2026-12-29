@@ -444,7 +444,8 @@ fn cache_bytes(given: &str, memory: Option<usize>) -> Result<u64, String> {
 /// How long the other nodes wait for a silent Peacekeeper (`--election-ms`).
 fn election_ms(given: Option<String>) -> Result<u64, String> {
     let Some(g) = given else { return Ok(nadb_core::Config::default().election_timeout / 1000) };
-    g.parse().ok().filter(|ms| (100..=30_000).contains(ms)).ok_or_else(|| "--election-ms takes 100 to 30000 (milliseconds, the same on every node)".into())
+    let most = nadb_core::MAX_ELECTION_TIMEOUT / 1000;
+    g.parse().ok().filter(|ms| (100..=most).contains(ms)).ok_or_else(|| format!("--election-ms takes 100 to {} (milliseconds, the same on every node)", most))
 }
 
 fn request(addr: &str, line: &str) -> std::io::Result<String> {
