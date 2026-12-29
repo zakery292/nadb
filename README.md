@@ -39,12 +39,11 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A prepared statement after `USE` runs in the new database.** MySQL keeps the one it was
   prepared in. Only a program that changes its database and goes on with statements prepared
   before is hit, but its writes go to the wrong tables. The fix is written and being tested.
-- **After a column's type was changed, a prepared statement can hit the wrong rows.** Two ways, both
-  found on 28 December 2026, both without an error. (1) Through a view made before the change, always:
-  `v` was INT and is now text, `WHERE v = ?` with `007` also finds, updates and deletes the row
-  with `7`. Until it is fixed, make the view again after every change of a column's type. (2) On the
-  table itself, when the statement is prepared on the node that follows right after the change was
-  made through the other one. The fixes are being tested.
+- **Right after a column's type was changed, a prepared statement can hit the wrong rows,** without an
+  error: when it is prepared on the node that follows, moments after the change was made through the
+  other one. `v` was INT and is now text; `WHERE v = ?` with `007` also finds, updates and deletes
+  the row with `7`. Found on 28 December 2026, the fix is being tested. (The same through a view
+  is fixed.)
 - **Under many faults at once writes stop.** With fewer than two healthy nodes nadb refuses rather
   than guesses. In our Jepsen runs that lasted up to 70 seconds.
 
