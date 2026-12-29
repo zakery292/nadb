@@ -194,6 +194,24 @@ reads everything, passwords for the console included (docs/06, part 6).
 Jepsen's tests are run by us; this is not a review by the Jepsen company. The records will be
 attached to each release.
 
+## Trying to break it
+
+Please do. A fault that you can show helps more than praise.
+
+- **Which version:** the newest release, and name it (`nadb --version`). For `main` name the commit.
+- **How to run it:** `nadb try` for a look. For faults of the cluster use three nodes with files of their own ("Running" below),
+  so that you can kill, stop, cut off or empty one. `scripts/local-cluster.sh` starts three on one machine.
+- **What counts most:** a confirmed write that is gone; an old answer after a new one; rows too many or too few, above all in an
+  `UPDATE` or `DELETE`; somebody who reads or writes what they have no right to; a node that takes damaged files for good ones.
+  Then: standing still when it should go on, a crash, another answer than MySQL 8.0.
+- **What it promises:** `default` survives one failure, `instant` a power cut of all nodes, `fast` nothing (docs/02). With several
+  failures at once say which level you wrote with.
+- **What is known** is in "Known faults" above and, with proof on both servers, in [compat/receipts](compat/receipts/README.md).
+  Something worse than what we say there is new: tell us.
+- **Our own tests may be wrong too.** Planting a fault in the code and showing that no test sees it is a finding.
+- **How to report:** an issue on GitHub with the version, the statements or steps, what you expected and what came. If it lets somebody in,
+  please do not write the steps in public first: open an issue that says only that you have one.
+
 ## Install
 
 One file, no dependencies: server, commands and web console. From the releases
@@ -316,7 +334,11 @@ scans at the same index before and after.
 - Core: election, replication, the three durability levels, the witness (receives only entries already flushed on the Peacekeeper), and amnesia-safe recovery (a data node that crashed does not vote until it has caught up, or until f+1 healthy peers have set its voting bar; a witness and a node that was stopped cleanly vote at once).
 - Simulator: random faults plus targeted scenarios (cut off the Peacekeeper; amnesia: a follower lags, another crashes with memory-only acks, the Peacekeeper is cut off; and Raft figure 8). Protocol knobs (batch size, timeouts) vary per seed.
 - **32,000 seeds pass** with log compaction and snapshots on (6,000 single-fault + 2,000 chaos for each of 2d1w/3d/4d1w/2d) on a dedicated simulation box.
-- **Mutation check: every planted bug is caught.** At 100 seeds 7 of 9 are caught; the two 4d1w ones are rare (1–2 per 1,000 seeds, before and after pre-vote) — a known weak spot of the scenarios.
+- **Planted bugs: not all are caught.** The nine written by hand (`scripts/mutants.sh`) are, two of them only in 1–2 of 1,000 seeds.
+  Of 40 put in at random places of the core, the answer path and the log on 29 December 2026, 27 mattered: the tests of the
+  crates and the simulator caught 20 and missed 7. One of the seven would have lost a confirmed write when the Peacekeeper
+  changes. They were planted, they are not in nadb; the missing tests are being written. This says how much our tests see, and it
+  was measured without the tests on real servers.
 - Bugs found by the simulator, all fixed: duplicated refusals caused unbounded resends; Peacekeeper–witness empty-Append ping-pong; a checker false positive (a cut-off old Peacekeeper may still ack `fast` writes, which its level allows to be lost).
 - Log compaction and snapshot transfer (doc 07 §6): segmented log with a durable base; a wiped follower copies the Peacekeeper's state (2.1 GB in 3 minutes across machines, no elections) and catches up.
 - Since then: pre-vote, flow control, a stall fault in the simulator, the storage engine (doc 07), SQL tables and the reference application restore (doc 08: 113 of 113 dev tables restored on three machines, Peacekeeper killed mid-load without loss).
