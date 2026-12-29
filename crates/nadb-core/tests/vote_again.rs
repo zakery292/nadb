@@ -143,3 +143,12 @@ fn a_crash_ends_it() {
     let n = Node::restore_clean(1, data(3), Config::default(), 0, 7, hard, (0, 0), vec![Entry::new(1, 1, vec![])]);
     assert_eq!(n.led(), 0);
 }
+
+#[test]
+fn recovery_refuses_a_candidate_that_never_led_in_4d1w() {
+    let mut members = data(4);
+    members.push((4, NodeKind::Witness));
+    let hard = HardState { term: T, voted_for: None };
+    let mut n = Node::restore(1, members, Config::default(), 0, 7, hard, (0, 0), vec![]);
+    assert_eq!(votes(&mut n, T + 1, 0), (false, false));
+}

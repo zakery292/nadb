@@ -117,3 +117,25 @@ fn a_late_reply_cannot_lower_the_voting_bar() {
     assert!(n.went_on());
     assert!(n.below_vote_bar(), "late index 1 erased index 20");
 }
+
+/// The crashed node hears one healthy peer. A request for a copy from
+/// the third tells it nothing about what that peer may have confirmed.
+#[test]
+fn a_rebuild_request_is_not_a_healthy_reply() {
+    let members = (0..3).map(|i| (i, NodeKind::Data)).collect();
+    let mut n = Node::restore(1, members, Config::default(), 0, 7, HardState::default(), (0, 0), vec![]);
+    let probes = n.step(1, Input::Tick);
+    let nonce = probes.into_iter().find_map(|o| match o {
+        Output::Send { to: 0, msg: Message::RecoveryProbe { nonce, .. } } => Some(nonce),
+        _ => None,
+    }).unwrap();
+    let healthy = |from| Input::Receive { from, msg: Message::RecoveryResp {
+        term: 0, nonce, recovering: false, last_index: 0, last_term: 0,
+    }};
+    n.step(2, healthy(0));
+    n.step(3, Input::Rebuild { node: 2, start: 9 });
+    assert!(n.is_recovering(), "a wiped node counted as healthy");
+    // A healthy response in the same round would be enough.
+    n.step(4, healthy(2));
+    assert!(!n.is_recovering());
+}

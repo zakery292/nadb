@@ -28,7 +28,7 @@ environment before H is complete. Speed (P) is good enough for S and goes on bes
 
 | Id | What | Doc |
 |---|---|---|
-| ✅ B1 | Replication: elections with pre-vote, witness voters, three durability levels, log compaction, snapshot transfer; 32,000 simulator seeds, planted bugs caught | 02 |
+| ✅ B1 | Replication: elections with pre-vote, witness voters, three durability levels, log compaction, snapshot transfer; 32,000 simulator seeds. The simulator and core tests check planted faults, including stale recovery replies, forgotten log positions, silent peers and votes after a crash | 02 |
 | ✅ B2 | Storage engine: levels, compression, bloom filters, block cache, history reads | 07 |
 | ✅ B3 | Restore of a mysqldump with row counts and content checksums | 08 |
 | ✅ B4 | SQL: joins (also in brackets), subqueries, derived tables, UNION, grouping, foreign keys, collations, dates | 08, 10 |
