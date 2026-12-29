@@ -17,6 +17,12 @@ use nadb_core::{
     SmallRng, Term,
 };
 
+/// The longest election timeout a node of the simulator can have (with
+/// --mixed-timeouts: 100 ms to this, ten times apart as on a real cluster
+/// may be): what a node that finds no promise waits out
+/// (nadb_core::MAX_ELECTION_TIMEOUT in a real node).
+const SIM_MAX_ELECTION_TIMEOUT: u64 = 1_000_000;
+
 #[derive(Clone, Debug)]
 pub struct SimConfig {
     pub seed: u64,
@@ -31,6 +37,23 @@ pub struct SimConfig {
     /// Record a JSON-lines timeline for the viewer (viewer/index.html).
     /// Recording never draws randomness, so a traced run is the same run.
     pub trace: bool,
+    /// Read lease (P428): Config::lease_percent of every node.
+    pub lease_percent: u64,
+    /// Clocks run at 1 - skew or 1 + skew, in percent, one rate per node
+    /// for the whole run (their own random numbers: the run is otherwise
+    /// the same as without).
+    pub clock_skew_pct: u64,
+    /// Some restarts come with an election timeout a quarter as long.
+    pub short_restarts: bool,
+    /// Some restarts find no promise file: the node then waits the longest
+    /// election timeout this simulator gives (as a node waits
+    /// MAX_ELECTION_TIMEOUT).
+    pub lose_promise: bool,
+    /// A planted fault, to see that it is caught: without the file the node
+    /// waits only its election timeout of now (the rule of 701d594).
+    pub plant_promise_now: bool,
+    /// Every node its own election timeout.
+    pub mixed_timeouts: bool,
 }
 
 impl SimConfig {
@@ -44,6 +67,12 @@ impl SimConfig {
             heal_time: 5_000_000,
             verbose: false,
             trace: false,
+            lease_percent: 50,
+            clock_skew_pct: 0,
+            short_restarts: false,
+            lose_promise: false,
+            plant_promise_now: false,
+            mixed_timeouts: false,
         }
     }
 }
@@ -105,6 +134,9 @@ enum Event {
     Fig8Cut,
     Fig8End,
     Heal,
+    /// The promise scenario (--lose-promise): crash the voter, back at once
+    /// without its promise file and with a quarter of its election timeout.
+    PromiseCrash { node: NodeId },
 }
 
 impl Event {
@@ -124,6 +156,7 @@ impl Event {
             Event::Fig8End => 13,
             Event::Heal => 8,
             Event::SnapshotDone { node, .. } => 14 + 16 * *node as u64,
+            Event::PromiseCrash { node } => 15 + 16 * *node as u64,
         }
     }
 }
@@ -147,6 +180,12 @@ struct SimNode {
     /// A snapshot fetch is running; like the server, further offers are
     /// ignored until it ends.
     fetching: bool,
+    /// Its clock's rate, parts per million of the simulator's.
+    rate_ppm: u64,
+    /// Its election timeout (Config's, unless --mixed-timeouts).
+    et: u64,
+    /// Its next start finds no promise file and runs a quarter of `et`.
+    lose_next: bool,
 }
 
 /// Raft paper figure 8: an old-term entry copied to a majority by a later
@@ -179,6 +218,11 @@ const MAX_QUEUE: usize = 100_000;
 const CLIENT_TIMEOUT: Micros = 500_000;
 
 pub struct Sim {
+    /// The highest index a client was told is written for good, or that a
+    /// Peacekeeper committed, by the term of the one that said so (to find
+    /// a stale read).
+    acked_by_term: BTreeMap<Term, Index>,
+    restart_rng: SmallRng,
     cfg: SimConfig,
     core_cfg: Config,
     members: Vec<(NodeId, NodeKind)>,
@@ -221,13 +265,19 @@ impl Sim {
             // Tiny limits on some seeds so flow control and split batches are exercised.
             max_batch_bytes: [16, 64, 4 << 20][rng.below(3) as usize],
             max_inflight_bytes: [8, 128, 16 << 20][rng.below(3) as usize],
+            lease_percent: cfg.lease_percent,
         };
         // Log compaction: off on some seeds, rare or frequent on others.
         let compact_ppm = [0, 2_000, 30_000][rng.below(3) as usize];
+        // Each node its own election timeout (--election-ms may differ),
+        // from its own random numbers: the run is otherwise unchanged.
+        let mut timeouts = SmallRng::new(cfg.seed ^ 0x7469_6d65_6f75);
+        let et: Vec<u64> = members.iter().map(|_| if cfg.mixed_timeouts { timeouts.between(100_000, SIM_MAX_ELECTION_TIMEOUT) } else { core_cfg.election_timeout }).collect();
         let nodes = members
             .iter()
             .map(|(id, _)| SimNode {
-                node: Some(Node::new(*id, members.clone(), core_cfg.clone(), 0, rng.next_u64())),
+                et: et[*id as usize],
+                node: Some(Node::new(*id, members.clone(), Config { election_timeout: et[*id as usize], ..core_cfg.clone() }, 0, rng.next_u64())),
                 disk: SimDisk::default(),
                 inc: 0,
                 applied: Vec::new(),
@@ -236,11 +286,27 @@ impl Sim {
                 rejoin_at: 0,
                 clean: false,
                 fetching: false,
+                rate_ppm: 1_000_000,
+                lose_next: false,
             })
             .collect();
         let clients = (0..cfg.clients).map(|_| Client { busy: None, guess: None, counter: 0 }).collect();
         let mode = cfg.mode;
         let heal_at = cfg.fault_time;
+        // A start that finds no promise waits the longest one on purpose:
+        // the heal phase gives the group that much more (twice: a slow clock).
+        let mut cfg = cfg;
+        if cfg.lose_promise {
+            cfg.heal_time += 2 * SIM_MAX_ELECTION_TIMEOUT;
+        }
+        let cfg_seed = cfg.seed;
+        let mut nodes: Vec<SimNode> = nodes;
+        if cfg.clock_skew_pct > 0 {
+            let mut clocks = SmallRng::new(cfg.seed ^ 0x6c65_6173_6521);
+            for n in nodes.iter_mut() {
+                n.rate_ppm = if clocks.below(2) == 0 { 1_000_000 - cfg.clock_skew_pct * 10_000 } else { 1_000_000 + cfg.clock_skew_pct * 10_000 };
+            }
+        }
         let mut sim = Sim {
             cfg,
             core_cfg,
@@ -265,6 +331,8 @@ impl Sim {
             timeline: None,
             fig8: None,
             last_snap: Vec::new(),
+            acked_by_term: BTreeMap::new(),
+            restart_rng: SmallRng::new(cfg_seed ^ 0x7368_6f72_7421),
         };
         if sim.cfg.trace {
             sim.timeline = Some(RefCell::new(Vec::new()));
@@ -464,6 +532,13 @@ impl Sim {
                 }
             }
             Event::Restart { node } => self.restart(node),
+            Event::PromiseCrash { node } => {
+                if self.alive(node) {
+                    self.nodes[node as usize].lose_next = true;
+                    self.crash(node);
+                    self.schedule(self.now + 1_000, Event::Restart { node });
+                }
+            }
             Event::ClientGo { client } => self.client_go(client),
             Event::ClientTimeout { client, req } => {
                 if self.clients[client].busy.as_ref().map(|b| b.0) == Some(req) {
@@ -534,8 +609,13 @@ impl Sim {
         }
     }
 
+    /// Node `id`'s own clock.
+    fn local(&self, id: NodeId) -> Micros {
+        (self.now as u128 * self.nodes[id as usize].rate_ppm as u128 / 1_000_000) as Micros
+    }
+
     fn step(&mut self, id: NodeId, input: Input) {
-        let now = self.now;
+        let now = self.local(id);
         let outs = {
             let node = self.nodes[id as usize].node.as_mut().expect("step on a crashed node");
             node.step(now, input)
@@ -545,8 +625,22 @@ impl Sim {
         if let Some(n) = self.nodes[id as usize].node.as_ref() {
             if n.is_leader() {
                 let t = n.term();
-                self.checker.on_leader(now, id, t);
+                let lease = matches!(n.read_proof(now), nadb_core::ReadProof::Lease { .. });
+                // (What it has committed counts as confirmed: a client may be told of it.)
+                let committed = n.commit_index();
+                self.checker.on_leader(self.now, id, t);
                 self.fig8_on_leader(id, t);
+                let e = self.acked_by_term.entry(t).or_default();
+                *e = (*e).max(committed);
+                // A read on its own (a lease) sees its applied state: it
+                // must hold every write a later Peacekeeper confirmed.
+                if lease {
+                    let applied = self.nodes[id as usize].applied.len() as Index;
+                    if let Some((later, idx)) = self.acked_by_term.range(t + 1..).find(|(_, i)| **i > applied).map(|(a, b)| (*a, *b)) {
+                        let msg = format!("STALE READ: node {} reads under a lease of term {} at index {}, but term {} confirmed index {}", id, t, applied, later, idx);
+                        self.checker.fail(self.now, msg);
+                    }
+                }
             }
         }
     }
@@ -556,6 +650,7 @@ impl Sim {
             match out {
                 Output::Send { to, msg } => self.net_send(id, to, msg),
                 Output::SaveHardState(h) => self.nodes[id as usize].disk.hard = h,
+                Output::SavePromise(us) => self.nodes[id as usize].disk.promise = us,
                 Output::AppendLog { entries } => self.nodes[id as usize].disk.append(&entries),
                 Output::TruncateLog { from } => self.nodes[id as usize].disk.truncate(from),
                 Output::Flush { seq } => {
@@ -648,6 +743,7 @@ impl Sim {
             Message::RecoveryProbe { .. } => ("Probe", String::new()),
             Message::RecoveryResp { .. } => ("ProbeResp", String::new()),
             Message::Snapshot { index, .. } => ("Snapshot", format!(",\"si\":{}", index)),
+            Message::Release { .. } => ("Release", String::new()),
         };
         let r = match recv {
             Some(t) => format!("\"r\":{}", t),
@@ -714,6 +810,12 @@ impl Sim {
         let entry = self.nodes[node as usize].node.as_ref().and_then(|n| n.entry(index)).cloned();
         self.log(|| format!("ack req {} idx {} {:?} degraded={} from {}", req, index, level, degraded, node));
         self.checker.on_ack(self.now, req, index, level, degraded, &payload, entry.as_ref());
+        if self.checker.strict(level) {
+            if let Some(t) = self.nodes[node as usize].node.as_ref().map(|n| n.term()) {
+                let e = self.acked_by_term.entry(t).or_default();
+                *e = (*e).max(index);
+            }
+        }
         self.emit(format!(
             "{{\"t\":{},\"k\":\"ack\",\"req\":{},\"n\":{},\"idx\":{},\"lvl\":\"{:?}\",\"deg\":{}}}",
             self.now, req, node, index, level, degraded as u8));
@@ -779,12 +881,33 @@ impl Sim {
         // The engine restarts from its checkpoint (the log base) and replays the log after it.
         n.applied = rec.state;
         let start = if n.clean { Node::restore_clean } else { Node::restore };
-        let node = start(id, self.members.clone(), self.core_cfg.clone(), self.now, seed, rec.hard, rec.base, rec.log);
+        let mut cfg = Config { election_timeout: n.et, ..self.core_cfg.clone() };
+        let lose = std::mem::take(&mut n.lose_next);
+        if lose || self.cfg.short_restarts && self.restart_rng.below(2) == 0 {
+            cfg.election_timeout /= 4;
+            cfg.heartbeat = (cfg.heartbeat / 4).max(1);
+        }
+        // (before, on disk) as wal::promise_at_start gives them.
+        let (before, on_disk) = if lose || self.cfg.lose_promise && self.restart_rng.below(2) == 0 {
+            n.disk.promise = 0;
+            (if self.cfg.plant_promise_now { cfg.election_timeout } else { SIM_MAX_ELECTION_TIMEOUT }, 0)
+        } else {
+            (n.disk.promise, n.disk.promise)
+        };
+        let local = (self.now as u128 * n.rate_ppm as u128 / 1_000_000) as Micros;
+        let mut node = start(id, self.members.clone(), cfg, local, seed, rec.hard, rec.base, rec.log);
+        node.promised_before(before, on_disk);
         n.node = Some(node);
         let inc = n.inc;
         self.log(|| format!("RESTART node {}", id));
         self.snapshot(id);
         self.schedule(self.now + 1, Event::Tick { node: id, inc });
+        // Its links are new: what the old ones proved of it is forgotten.
+        for other in 0..self.nodes.len() as NodeId {
+            if other != id && self.nodes[other as usize].node.is_some() {
+                self.step(other, Input::LinkReset { peer: id });
+            }
+        }
     }
 
     /// Copy `from`'s engine state up to `index` into `node`, if `from` still has it.
@@ -856,6 +979,28 @@ impl Sim {
     fn inject_fault(&mut self) {
         if self.fig8.is_some() {
             return; // let the scenario play out undisturbed
+        }
+        // The promise scenario: the Peacekeeper cut off from the other data
+        // nodes keeps its lease through the voter that still echoes; that
+        // voter comes back at once without its promise and with a short
+        // timeout. (Its own random numbers: other runs stay the same.)
+        // (Two faults at once: chaos mode only.)
+        if self.cfg.lose_promise && self.cfg.mode == Mode::Chaos && self.restart_rng.chance(150_000) {
+            if let Some(l) = self.current_leader() {
+                let n = self.nodes.len() as NodeId;
+                let data: Vec<NodeId> = (0..n).filter(|i| *i != l && self.alive(*i) && self.members[*i as usize].1 == NodeKind::Data).collect();
+                let voters: Vec<NodeId> = (0..n).filter(|i| *i != l && self.alive(*i) && !data.contains(i)).collect();
+                if let (false, Some(&w)) = (data.is_empty(), voters.first()) {
+                    let wait = data.iter().map(|d| self.nodes[*d as usize].et).max().unwrap_or(0);
+                    for d in &data {
+                        self.blocked.insert((l, *d));
+                        self.blocked.insert((*d, l));
+                    }
+                    self.log(|| format!("SCENARIO promise: leader {} cut from data nodes {:?}, voter {} crashes in {} us", l, data, w, wait));
+                    self.schedule(self.now + wait, Event::PromiseCrash { node: w });
+                    return;
+                }
+            }
         }
         if self.rng.chance(100_000) {
             if let Some(a) = self.current_leader() {

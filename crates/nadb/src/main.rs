@@ -444,7 +444,8 @@ fn cache_bytes(given: &str, memory: Option<usize>) -> Result<u64, String> {
 /// How long the other nodes wait for a silent Peacekeeper (`--election-ms`).
 fn election_ms(given: Option<String>) -> Result<u64, String> {
     let Some(g) = given else { return Ok(nadb_core::Config::default().election_timeout / 1000) };
-    g.parse().ok().filter(|ms| (100..=30_000).contains(ms)).ok_or_else(|| "--election-ms takes 100 to 30000 (milliseconds, the same on every node)".into())
+    let most = nadb_core::MAX_ELECTION_TIMEOUT / 1000;
+    g.parse().ok().filter(|ms| (100..=most).contains(ms)).ok_or_else(|| format!("--election-ms takes 100 to {} (milliseconds, the same on every node)", most))
 }
 
 fn request(addr: &str, line: &str) -> std::io::Result<String> {
@@ -490,6 +491,47 @@ pub fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 /// All are asked at once: one that hangs held up every write by 12 s (P364).
 /// With one found, the others have a moment to name a later term.
 pub fn find_leader(c: &[Member]) -> Option<Member> {
+    find_leader_until(c, None)
+}
+
+/// How long a statement on a MySQL port may look for a Peacekeeper, in all:
+/// as long as a read waits for a majority (max(10 × election timeout, 3 s)),
+/// then the client hears that it did not run.
+pub static STATEMENT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3_000);
+
+/// The look of the statement this thread serves (a MySQL connection's):
+/// since when it has waited for a Peacekeeper without one answering. Every
+/// wait for one below the statement ends at that + STATEMENT_LIMIT_MS: the
+/// search, the retries, the accounts, the catalog. The time a statement runs
+/// on a Peacekeeper that answers is not counted (`answered` moves it on).
+pub mod look {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    thread_local!(static SINCE: Cell<Option<Instant>> = const { Cell::new(None) });
+    /// A statement begins (each of several in one COM_QUERY too).
+    pub fn begin() {
+        SINCE.with(|s| s.set(Some(Instant::now())));
+    }
+    /// A Peacekeeper answered: the look starts again from now.
+    pub fn answered() {
+        SINCE.with(|s| if s.get().is_some() { s.set(Some(Instant::now())) });
+    }
+    pub fn since() -> Option<Instant> {
+        SINCE.with(|s| s.get())
+    }
+    pub fn limit() -> Duration {
+        Duration::from_millis(super::STATEMENT_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    /// Until when a wait for a Peacekeeper may last, None: no statement.
+    pub fn until() -> Option<Instant> {
+        since().map(|s| s + limit())
+    }
+}
+
+/// As find_leader, giving up at `until`. (A paused node still takes the
+/// connection, and answers nothing.)
+pub fn find_leader_until(c: &[Member], until: Option<std::time::Instant>) -> Option<Member> {
+    let left = || until.map_or(Duration::from_secs(15), |u| u.saturating_duration_since(std::time::Instant::now()));
     let mut best: Option<(u64, Member)> = None;
     let (mut talks, mut wrong) = (false, None);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -502,7 +544,7 @@ pub fn find_leader(c: &[Member]) -> Option<Member> {
         .expect("start a thread");
     }
     drop(tx);
-    while let Ok((m, r)) = rx.recv_timeout(if best.is_some() { Duration::from_millis(100) } else { Duration::from_secs(15) }) {
+    while let Ok((m, r)) = rx.recv_timeout(if best.is_some() { Duration::from_millis(100).min(left()) } else { left().min(Duration::from_secs(15)) }) {
         talks |= r.is_ok();
         wrong = r.as_ref().err().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| format!("node {}: {}", m.id, e)).or(wrong);
         if let Ok(r) = r {
@@ -602,6 +644,11 @@ fn status(c: &[Member]) {
                 let lag = match (leader_last, field(&r, "applied").and_then(|v| v.parse::<u64>().ok())) {
                     (Some(l), Some(a)) if l > a && field(&r, "kind") == Some("data") => format!("  (behind by {})", l - a),
                     _ => String::new(),
+                };
+                // (An upgrade restarts the next node only once this is gone.)
+                let lag = match field(&r, "votes_in_ms").and_then(|v| v.parse::<u64>().ok()) {
+                    Some(ms) if ms > 0 => format!("{}  (votes in {:.1} s)", lag, ms as f64 / 1000.0),
+                    _ => lag,
                 };
                 println!("{:<5} {:<8} {:<12} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7}  {}{}", m.id, f("kind"), f("role"), f("term"), f("last"), f("flushed"), f("commit"), f("applied"), f("tables"), m.client_addr(), lag);
             }
@@ -870,6 +917,13 @@ pub struct SqlConn {
     spoilt: bool,
     /// So many looks (LOOK) without an answer are one too many.
     looks: u32,
+    /// While a statement looks for a Peacekeeper: until when (ask).
+    until: Option<std::time::Instant>,
+    /// The next request looks for a Peacekeeper only this long (a look at
+    /// the accounts it may do without, before its statement).
+    pub short: Option<Duration>,
+    /// How long this node may have no Peacekeeper while recv waits.
+    quiet_limit: Duration,
 }
 
 /// A node's link goes to the next client, if this one left nothing on it.
@@ -891,7 +945,7 @@ pub const LOCKS_LOST: &str = "the Peacekeeper changed: the locks this connection
 
 impl SqlConn {
     pub fn new(members: Vec<Member>) -> SqlConn {
-        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS }
+        SqlConn { members, conn: None, here: None, tx: None, begin: None, begun: false, nofk: false, typed_at: None, asks: false, opts: String::new(), due: None, who: String::new(), access: String::new(), temp: None, via: None, pinned: false, dropped: false, given: None, client: None, key: None, at: String::new(), again: false, seen: 0, spoilt: false, looks: LOOKS, until: None, short: None, quiet_limit: Duration::from_secs(3) }
     }
 
     /// For the clients of node `me`.
@@ -905,7 +959,7 @@ impl SqlConn {
     fn connect(&mut self, addr: Option<String>, ask: bool) {
         let seen = links::seen();
         let known = || (self.via.is_some() && !ask).then(|| links::leader(&self.members)).flatten();
-        let addr = addr.or_else(known).or_else(|| find_leader(&self.members).map(|m| m.client_addr()));
+        let addr = addr.or_else(known).or_else(|| find_leader_until(&self.members, self.until).map(|m| m.client_addr()));
         self.at = addr.clone().unwrap_or_default();
         self.seen = seen;
         self.spoilt = false;
@@ -915,7 +969,9 @@ impl SqlConn {
             return;
         }
         self.conn = addr.and_then(|a| {
-            let s = link::connect(&a, Role::Client, Duration::from_secs(if self.via.is_some() && !ask { 1 } else { 3 })).ok()?;
+            let most = Duration::from_secs(if self.via.is_some() && !ask { 1 } else { 3 });
+            let left = self.until.map_or(most, |u| u.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(50)));
+            let s = link::connect(&a, Role::Client, most.min(left)).ok()?;
             s.sock().set_read_timeout(Some(LOOK)).ok();
             Some((s.clone(), BufReader::new(s)))
         });
@@ -987,6 +1043,13 @@ impl SqlConn {
                     // (One that froze would be waited for until it thaws.)
                     if self.via.is_some() && links::moved(&self.members, &self.at, self.seen) {
                         return Err(std::io::Error::other("another node leads now"));
+                    }
+                    // (Nor one that this node has not heard from as long as a
+                    // statement may look for a Peacekeeper: paused, or cut off.)
+                    // (The look's own limit: a short look at the accounts
+                    // gives up as soon.)
+                    if self.via.is_some() && crate::mysql::LED.quiet() >= self.quiet_limit {
+                        return Err(std::io::Error::other("no Peacekeeper with a majority"));
                     }
                 }
                 Err(e) => return Err(e),
@@ -1070,6 +1133,17 @@ impl SqlConn {
         self.run(db, text)
     }
 
+    /// What tells, from another thread, that the link holding this
+    /// connection's named locks is gone (P505).
+    pub fn link_lost(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+        if let Some(d) = &self.here {
+            return Some(d.lost_check());
+        }
+        let (s, _) = self.conn.as_ref()?;
+        let link = s.tcp().try_clone().ok()?;
+        Some(Box::new(move || crate::locks::hung_up(&link)))
+    }
+
     /// Is the connection that holds named locks gone? Looked at before a
     /// statement that is answered without the Peacekeeper.
     pub fn lost_locks(&mut self) -> bool {
@@ -1096,8 +1170,34 @@ impl SqlConn {
     }
 
     fn ask(&mut self, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
-        let since = std::time::Instant::now();
-        for attempt in 0..40 {
+        // (Within the statement's look: what it waited before, for its
+        // accounts or its catalog, counts.)
+        let full = look::limit();
+        let short = self.short.take();
+        let now = std::time::Instant::now();
+        let (since, limit) = match (short, look::since()) {
+            (Some(s), _) => (now, s.min(full)),
+            (None, Some(t)) => (t, full),
+            (None, None) => (now, full),
+        };
+        self.until = Some(since + limit);
+        self.quiet_limit = limit;
+        let r = self.ask_within(since, limit, send);
+        self.until = None;
+        if !matches!(field(&r, "error"), Some("no_peacekeeper" | "not_leader" | "timeout" | "connection_lost")) {
+            look::answered();
+        }
+        r
+    }
+
+    fn ask_within(&mut self, since: std::time::Instant, limit: Duration, send: impl Fn(&mut Self) -> std::io::Result<String>) -> String {
+        for attempt in 0.. {
+            // One limit for the search, in all: then the client hears that
+            // the statement did not run (it was sent nowhere, or refused by
+            // a node that does not lead).
+            if attempt > 0 && since.elapsed() >= limit {
+                return format!("{{\"ok\":false,\"error\":\"no_peacekeeper\",\"detail\":\"no Peacekeeper with a majority answered within {} ms; the statement did not run\"}}", limit.as_millis());
+            }
             // (KILL, while there is no Peacekeeper to run it.)
             if attempt > 0 && self.key.as_ref().is_some_and(|k| k.1.load(std::sync::atomic::Ordering::Relaxed)) {
                 return format!("{{\"ok\":false,\"error\":\"statement\",\"detail\":\"{}\"}}", nadb_store::cpu::STOPPED);
@@ -1144,14 +1244,14 @@ impl SqlConn {
                     // It may have been received: retrying could apply it twice.
                     self.reset();
                     let gone = self.client.as_ref().is_some_and(|c| c.gone());
-                    if std::mem::take(&mut self.again) && !gone && since.elapsed() < Duration::from_secs(30) {
+                    if std::mem::take(&mut self.again) && !gone && since.elapsed() < limit {
                         continue;
                     }
                     return "{\"ok\":false,\"error\":\"connection_lost\",\"detail\":\"connection to the Peacekeeper dropped; the statement may or may not have run\"}".into();
                 }
             }
         }
-        "{\"ok\":false,\"error\":\"no_peacekeeper\",\"detail\":\"no Peacekeeper reachable\"}".into()
+        unreachable!()
     }
 }
 

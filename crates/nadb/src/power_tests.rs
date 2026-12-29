@@ -402,11 +402,14 @@ impl Group {
             let hard = wal::load_hard_state(&m.dir)?;
             let (wal, base, log) = Wal::open_with(&m.dir, seg)?;
             snapshot::settle(&m.dir, base)?;
-            let node = if hard.is_none() && log.is_empty() && base.0 == 0 {
+            let fresh = hard.is_none() && log.is_empty() && base.0 == 0;
+            let mut node = if fresh {
                 Node::new(i as NodeId, members, cfg, now, seed)
             } else {
                 Node::restore(i as NodeId, members, cfg, now, seed, hard.unwrap_or_default(), base, log)
             };
+            let (before, on_disk) = wal::promise_at_start(&m.dir, fresh);
+            node.promised_before(before, on_disk);
             let store = Store::open(&m.dir.join("store"), opts)?;
             if m.kind == NodeKind::Data && store.checkpoint() < base.0 {
                 return Err(std::io::Error::other(format!("the store's checkpoint {} is behind the log base {}", store.checkpoint(), base.0)));
@@ -484,6 +487,7 @@ impl Group {
                     }
                 }
                 Output::SaveHardState(h) => wal::save_hard_state(&dir, &h).map_err(|e| e.to_string())?,
+                Output::SavePromise(us) => wal::save_promise(&dir, us).map_err(|e| e.to_string())?,
                 Output::AppendLog { entries } => self.up(i).disk.push_back(DiskOp::Append(entries)),
                 Output::TruncateLog { from } => self.up(i).disk.push_back(DiskOp::Truncate(from)),
                 Output::Flush { seq } => self.up(i).disk.push_back(DiskOp::Flush(seq)),

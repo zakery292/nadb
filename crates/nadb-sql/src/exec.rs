@@ -2028,14 +2028,21 @@ mod tests {
         assert_eq!(first[5], Value::Text("2026-12-27 00:00:00".into()));
         assert!(matches!(&first[1], Value::Text(u) if u.len() == 36));
         run(&db, "DROP TABLE IF EXISTS `users`").unwrap();
-        // (Its rows are cleared after it, by the Peacekeeper: ddl::sweep.)
-        let (b, _) = crate::ddl::sweep(&db);
-        b.changes.into_iter().for_each(|(k, v)| {
-            match v {
-                Some(v) => db.0.borrow_mut().insert(k, v),
-                None => db.0.borrow_mut().remove(&k),
-            };
-        });
+        // (Its rows are cleared after it, by the Peacekeeper: ddl::sweep, in
+        // steps of at most 5 ms each, again until it is done. One step alone
+        // left 8 keys on a loaded machine: the test, not the sweep.)
+        for _ in 0..1_000 {
+            let (b, _) = crate::ddl::sweep(&db);
+            if b.changes.is_empty() {
+                break;
+            }
+            b.changes.into_iter().for_each(|(k, v)| {
+                match v {
+                    Some(v) => db.0.borrow_mut().insert(k, v),
+                    None => db.0.borrow_mut().remove(&k),
+                };
+            });
+        }
         assert_eq!(db.0.borrow().keys().filter(|k| k[..4] == t.id.to_be_bytes()).count(), 0);
     }
 

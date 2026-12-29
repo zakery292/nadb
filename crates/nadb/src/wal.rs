@@ -339,6 +339,7 @@ impl Wal {
 
     /// Make everything written so far durable.
     pub fn sync(&mut self) -> io::Result<()> {
+        slow_disk();
         self.file.flush()?;
         self.make_room();
         for f in self.unsynced.drain(..) {
@@ -428,6 +429,54 @@ fn sync_if_there(path: &Path) -> io::Result<()> {
 
 fn hard_state_path(dir: &Path) -> PathBuf {
     dir.join("hardstate")
+}
+
+/// The longest promise this node may have made to a Peacekeeper, in µs
+/// (doc nadb/read-lease): 8 bytes and their checksum, replaced whole.
+pub fn save_promise(dir: &Path, us: u64) -> io::Result<()> {
+    let mut b = us.to_le_bytes().to_vec();
+    b.extend_from_slice(&fnv64(&b).to_le_bytes());
+    let tmp = dir.join("promise.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&b)?;
+        f.sync_all()?;
+    }
+    disk::rename(&tmp, &dir.join("promise"))?;
+    disk::sync_dir(dir)
+}
+
+/// What `save_promise` wrote: None if there is no such file; an error if it
+/// cannot be read or is damaged.
+pub fn load_promise(dir: &Path) -> io::Result<Option<u64>> {
+    let b = match fs::read(dir.join("promise")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if b.len() != 16 || fnv64(&b[..8]).to_le_bytes() != b[8..] {
+        return Err(io::Error::other("the promise file is damaged"));
+    }
+    Ok(Some(u64::from_le_bytes(b[..8].try_into().unwrap())))
+}
+
+/// The promise a node waits out at its start (doc nadb/read-lease, b): the
+/// one on disk; none for a new node. A node with data and no readable
+/// promise may have given any (the file lost, or an election timeout
+/// longer then than now), so it waits the longest one allowed: the same
+/// rule for a first start after an upgrade from a version without it.
+///
+/// Gives (the promise to wait out, what the file holds: 0 for none).
+pub fn promise_at_start(dir: &Path, fresh: bool) -> (u64, u64) {
+    let most = nadb_core::MAX_ELECTION_TIMEOUT;
+    let why = match load_promise(dir) {
+        Ok(Some(us)) => return (us.min(most), us),
+        Ok(None) if fresh => return (0, 0),
+        Ok(None) => "no promise on disk (lost, or written by a version before it)".to_string(),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("nadb: {}: this node votes only after the longest promise allowed ({} s)", why, most / 1_000_000);
+    (most, 0)
 }
 
 // Two 512-byte slots, written alternately and overwritten in place with one
@@ -545,6 +594,25 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn the_promise_file() {
+        let d = tmpdir("promise");
+        fs::create_dir_all(&d).unwrap();
+        let most = nadb_core::MAX_ELECTION_TIMEOUT;
+        assert_eq!(promise_at_start(&d, true), (0, 0), "a new node promised nothing");
+        // (Not its election timeout now: it may have had a longer one, the
+        // file lost, or it was written by an older version.)
+        assert_eq!(promise_at_start(&d, false), (most, 0), "data and no promise: the longest allowed, and none on disk");
+        save_promise(&d, 1_000_000).unwrap();
+        assert_eq!(load_promise(&d).unwrap(), Some(1_000_000));
+        assert_eq!(promise_at_start(&d, false), (1_000_000, 1_000_000));
+        for bad in [&b"broken"[..], &b""[..], &[0u8; 15][..], &[0u8; 17][..]] {
+            std::fs::write(d.join("promise"), bad).unwrap();
+            assert!(load_promise(&d).is_err());
+            assert_eq!(promise_at_start(&d, false), (most, 0), "unreadable, empty or short: the longest allowed");
+        }
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nadb-test-{}-{}", name, std::process::id()));
@@ -848,5 +916,15 @@ mod tests {
         assert!(!take_clean(&d, (6, 2)).unwrap());
         assert!(!take_clean(&d, (7, 2)).unwrap());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// For tests only: NADB_TEST_SYNC_MS makes each sync of the log that much
+/// slower, a slow disk without root (scripts/limit-cases-test.js).
+fn slow_disk() {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("NADB_TEST_SYNC_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }

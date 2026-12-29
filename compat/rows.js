@@ -411,7 +411,12 @@ const col = async (c, q, v) => (await c.query({ sql: q, rowsAsArray: true }, v))
   // --- the HTTP API
   for (const web of (arg('--http') || '').split(',').filter(Boolean)) {
     const login = async (user) => (await (await fetch(`http://${web}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ user, password: 'p' }) })).json()).token;
-    const get = async (user, path) => { const r = await fetch(`http://${web}${path}`, { headers: { authorization: `Bearer ${await login(user)}` } }); return [r.status, await r.json()]; };
+    // (A console that does not lead says so; its own copy is asked for by name.)
+    const get = async (user, path) => {
+      const one = async (p) => { const r = await fetch(`http://${web}${p}`, { headers: { authorization: `Bearer ${await login(user)}` } }); return [r.status, await r.json()]; };
+      const [s, j] = await one(path);
+      return j.error === 'not_leader' ? one(path + (path.includes('?') ? '&' : '?') + 'local=1') : [s, j];
+    };
     const see = async (user, t, more = '') => { const [s, j] = await get(user, `/api/rows?table=${DB}.${t}${more}`); return j.rows || [s, j.error]; };
     const count = async (user, t) => { const [s, j] = await get(user, `/api/count?table=${DB}.${t}`); return j.rows ?? [s, j.error]; };
     await R('DROP USER IF EXISTS w_rs_web', 'DROP ROLE IF EXISTS w_rs_webr', "CREATE USER w_rs_web IDENTIFIED BY 'p'", 'CREATE ROLE w_rs_webr', `CREATE TABLE ${DB}.h (id INT PRIMARY KEY, owner VARCHAR(20), pay INT)`, `INSERT INTO ${DB}.h VALUES (1,'w_rs_web@%',10),(2,'bob',20),(3,'w_rs_web@%',30),(4,'bob',40)`,

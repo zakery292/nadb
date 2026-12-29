@@ -1458,6 +1458,9 @@ struct Conn {
     vars: HashMap<String, String>,
     /// Their share of the result memory.
     vars_held: nadb_sql::query::Charge,
+    /// While it holds named locks: its client is shut once the link that
+    /// holds them is gone, also while the client says nothing (P505).
+    lock_watch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The client asked for CLIENT_FOUND_ROWS: UPDATE reports rows matched.
     found_rows: bool,
     stmts: HashMap<u32, Prepared>,
@@ -1592,6 +1595,11 @@ impl Led {
     pub fn now(&self) {
         self.0.store(Self::clock(), Ordering::Relaxed);
     }
+    /// How long this node has had no Peacekeeper with a majority (it led
+    /// or heard from one within a second).
+    pub fn quiet(&self) -> Duration {
+        Duration::from_millis(Self::clock().saturating_sub(self.0.load(Ordering::Relaxed)))
+    }
     fn alone(&self) -> bool {
         Self::clock().saturating_sub(self.0.load(Ordering::Relaxed)) >= ALONE_AFTER.as_millis() as u64
     }
@@ -1709,6 +1717,7 @@ pub fn listen(l: TcpListener, members: Vec<Member>, me: nadb_core::NodeId) {
                     tx_read_only: false,
                     vars: HashMap::new(),
                     vars_held: Default::default(),
+                    lock_watch: None,
                     found_rows: false,
                     stmts: HashMap::new(),
                     next_stmt: 1,
@@ -2130,6 +2139,18 @@ impl Conn {
                 });
             }
             self.sql.pinned = f("held") != Some("0");
+            if self.sql.pinned && self.lock_watch.is_none() {
+                if let (Some(gone), Ok(client)) = (self.sql.link_lost(), self.io.w.tcp().try_clone()) {
+                    let on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let alive = on.clone();
+                    crate::locks::watch(client, Box::new(move || alive.load(std::sync::atomic::Ordering::Relaxed) && gone()));
+                    self.lock_watch = Some(on);
+                }
+            } else if !self.sql.pinned {
+                if let Some(w) = self.lock_watch.take() {
+                    w.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let v = f("value").unwrap_or("null").to_string();
             if op != "get" || v == "1" || end.is_some_and(|e| e <= std::time::Instant::now()) {
                 return Ok(v);
@@ -2352,7 +2373,7 @@ impl Conn {
         // Accounts (auth.rs): none defined = open, as before.
         let accounts = match self.accounts(true) {
             Ok(a) => a,
-            Err(e) => {
+            Err((_, e)) => {
                 // Not "access denied": the password was never checked, and a
                 // client would report wrong credentials for a leader change.
                 self.err(1105, "HY000", &format!("accounts cannot be read now ({}); try again", e));
@@ -2416,8 +2437,11 @@ impl Conn {
     /// A read: transient answers (an election, a dropped connection) are
     /// retried for up to 10 s, so a login during a leader change waits
     /// rather than being refused. (Not `wait`: asked once.)
-    fn accounts(&mut self, wait: bool) -> Result<Option<Vec<Named>>, String> {
-        let until = Instant::now() + Duration::from_secs(if wait { 10 } else { 0 });
+    /// Err: what it says, and its code as a statement's error.
+    fn accounts(&mut self, wait: bool) -> Result<Option<Vec<Named>>, (u16, String)> {
+        // (One statement's limit in all, not one per try: a login with no
+        // majority waited 10 s plus a round.)
+        let until = if wait { crate::look::until().unwrap_or_else(|| Instant::now() + crate::look::limit()) } else { Instant::now() };
         // Not in the connection's transaction, nor within the time its last
         // SELECT had (max_execution_time): one lost with its leader made
         // every later look fail, and COMMIT never said so (review of d7be548).
@@ -2436,13 +2460,14 @@ impl Conn {
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
         (self.sql.tx, self.sql.due) = (tx, due);
-        let j = parse_json(&ans).ok_or("unreadable answer")?;
+        let j = parse_json(&ans).ok_or((1105, "unreadable answer".to_string()))?;
         if j.get("ok") != Some(&J::Bool(true)) {
             let detail = j.get("detail").and_then(|d| d.str()).or_else(|| j.get("error").and_then(|d| d.str())).unwrap_or("").to_string();
             if detail.contains("does not exist") || detail.contains("no_table") {
                 return Ok(None);
             }
-            return Err(detail);
+            let kind = j.get("error").and_then(|e| e.str()).unwrap_or("");
+            return Err((error_code(kind, &detail.to_ascii_lowercase()).0, detail));
         }
         let mut out = Vec::new();
         if let Some(J::Arr(rows)) = j.get("rows") {
@@ -2704,6 +2729,7 @@ impl Conn {
         loop {
             let p = self.io.read()?;
             let Some((&cmd, body)) = p.split_first() else { continue };
+            crate::look::begin();
             // (Statements are asked for themselves (`one`), long data below;
             // to close one needs no account.)
             if !matches!(cmd, 0x01 | 0x03 | 0x17 | 0x18 | 0x19) && !self.still_in(false, true) {
@@ -2931,6 +2957,7 @@ impl Conn {
                 Ok(s) => s,
                 Err(e) => return self.err(1235, "42000", &e),
             };
+            crate::look::begin();
             if !self.one(&s, binary.is_some(), more) {
                 return; // an error ends a multi-statement batch
             }
@@ -2952,6 +2979,11 @@ impl Conn {
         // (With an account, what was so when this node was last told holds
         // on while there is no Peacekeeper: it can still ask for the time.)
         let holds = same && !self.open_login;
+        // (Then a short look: the statement has its own limit to find a
+        // Peacekeeper in, and one statement waits one limit, not two.)
+        if holds {
+            self.sql.short = Some(Duration::from_millis(crate::STATEMENT_LIMIT_MS.load(Ordering::Relaxed) / 10));
+        }
         let (code, text) = match self.accounts(!holds) {
             Ok(None) if self.open_login => {
                 self.looked = Some((Instant::now(), changes));
@@ -2977,7 +3009,11 @@ impl Conn {
                 self.looked = Some((Instant::now(), changes));
                 return true;
             }
-            Err(e) => (1105, format!("accounts cannot be read now ({}); try again", e)),
+            // (Before the statement was sent: it did not run, whatever
+            // happened to the look. 1205 says so, and that it may be tried
+            // again.)
+            Err((code, e)) if matches!(code, 1053 | 1205) => (1205, format!("the statement did not run: no Peacekeeper with a majority to read the accounts from ({})", e)),
+            Err((_, e)) => (1105, format!("accounts cannot be read now ({}); try again", e)),
         };
         if answer {
             self.err(code, state_of(code), &text);

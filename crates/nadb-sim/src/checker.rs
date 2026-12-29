@@ -70,7 +70,7 @@ impl Checker {
         }
     }
 
-    fn strict(&self, level: Durability) -> bool {
+    pub fn strict(&self, level: Durability) -> bool {
         match level {
             Durability::Instant => true,
             Durability::Default => self.mode == Mode::SingleFault,

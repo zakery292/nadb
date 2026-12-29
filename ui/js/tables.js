@@ -53,10 +53,10 @@ export function mountTables(root, cluster) {
     if (!node && cluster.round === 0) return; // first poll not back yet; onCluster() retries
     if (!node) { st.error = 'No data node is answering. The table list is read from a data node.'; renderList(); return; }
     st.loadingList = true; st.error = null; renderList();
-    const [r, a] = await Promise.all([getJson(node.base + '/api/tables', TABLES_TIMEOUT), user() ? getJson(node.base + '/api/access', TABLES_TIMEOUT) : {}]);
+    const [r, a] = await Promise.all([getJson(cluster.readUrl(node, '/api/tables'), TABLES_TIMEOUT), user() ? getJson(node.base + '/api/access', TABLES_TIMEOUT) : {}]);
     st.held = (a.me && a.me.held) || [];
     st.loadingList = false;
-    if (r.ok) { st.tables = r.tables; st.source = node.label; }
+    if (r.ok) { st.tables = r.tables; st.source = node.label + (r.local ? ' (its own copy: may be behind)' : ''); }
     else { st.error = `Could not read tables from ${node.label}: ${r.error}.`; st.errorAt = Date.now(); }
     renderList();
     renderDetail();
@@ -121,7 +121,7 @@ export function mountTables(root, cluster) {
       st.counts.set(name, c);
       if (!node) { st.counts.set(name, { state: 'error', error: 'no data node is answering' }); continue; }
       st.running++;
-      getJson(node.base + '/api/count?table=' + encodeURIComponent(name), COUNT_TIMEOUT).then((r) => {
+      getJson(cluster.readUrl(node, '/api/count?table=' + encodeURIComponent(name)), COUNT_TIMEOUT).then((r) => {
         st.running--;
         st.counts.set(name, r.ok ? { state: 'done', rows: r.rows, at: r.at, node: node.label, ms: r.ms, wall_ms: r.wall_ms } : { state: 'error', error: countError(r.error) });
         renderList(); renderDetail(); pump();
@@ -254,10 +254,10 @@ function makeBrowser(cluster, getPref, setPref) {
     st.loading = true; st.error = null; render();
     if (!node) { st.loading = false; st.error = 'No data node is answering.'; render(); return; }
     const after = st.cursors[st.page];
-    const url = `${node.base}/api/rows?table=${encodeURIComponent(st.table)}&limit=${st.limit}` + (after ? `&after=${after}` : '');
+    const url = cluster.readUrl(node, `/api/rows?table=${encodeURIComponent(st.table)}&limit=${st.limit}` + (after ? `&after=${after}` : ''));
     const r = await getJson(url, ROWS_TIMEOUT, ctl.signal);
     if (ctl !== st.ctl) return; // superseded
-    st.loading = false; st.node = node.label;
+    st.loading = false; st.node = node.label + (r.local ? ' (its own copy: may be behind)' : '');
     if (r.ok) st.data = r; else { st.error = `Could not read rows from ${node.label}: ${r.error}.`; }
     render();
   }
