@@ -1,3 +1,14 @@
+-- ONEOF=all, seed 1234. Each number is the round before the .0 answer.
+-- BIT as binary in DISTINCT or UNION
+-- 106 366 3694 5871 8397 8796 9391 10605 11318 13696 18680
+-- JSON text collation in ORDER BY and MIN or MAX
+-- 264 457 683 3380 3818 4831 5526 9379 9566 9759 11841 13392 14782 15560 17946 18390
+-- YEAR, JSON and temporal NULLIF comparisons
+-- 1592 4539 12152 16454 16495
+-- Common temporal type in UNION
+-- 15263 15547
+-- Native values of mixed branches in ranges, CASE and JSON comparisons
+-- 609 972 1226 3912 4282 6303 7967 9585 12397 13519 13562 13894 14932 18067
 -- Distinct numeric and text branches, empty dates and binary values.
 CREATE TABLE mix_a (id INT PRIMARY KEY, g INT, o INT, t VARCHAR(20), i INT, u BIGINT UNSIGNED, n DECIMAL(8,2), f DOUBLE, d DATE, m DATETIME, h TIME, j JSON, b BIT(8), e ENUM('x','0','abc'), y YEAR);
 INSERT INTO mix_a VALUES
@@ -215,3 +226,16 @@ BEGIN;
 UPDATE mix_a SET o = o + 1 WHERE IF(g = 1, y, e) BETWEEN i AND '';
 SELECT id, o FROM mix_a ORDER BY id;
 ROLLBACK;
+
+-- A numeric WHEN must not turn another WHEN into a numeric comparison.
+SET sql_mode='';
+SELECT id, CASE IFNULL(f, e) WHEN '' THEN 1 WHEN IF(g = 1, u, f) THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, CASE IF(g = 1, u, '0') WHEN 0 THEN 1 WHEN '7.0' THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id, CASE IF(g = 1, t, n) WHEN t THEN 1 WHEN u THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
+SET sql_mode='STRICT_TRANS_TABLES';
+SELECT id FROM mix_a WHERE IFNULL(i, f) NOT IN (t, e) ORDER BY id;
+-- A marker can take its type from another WHEN.
+SELECT id, CASE IF(g = 1, 7.00, e) WHEN 5e-1 THEN 1 WHEN ? THEN 2 ELSE 3 END k FROM mix_a ORDER BY id -- with ["7.0"];
+SELECT id, CASE IF(g = 1, 7.00, e) WHEN 5e-1 THEN 1 WHEN '7.0' THEN 2 ELSE 3 END k FROM mix_a ORDER BY id;
