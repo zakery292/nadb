@@ -32,6 +32,12 @@ the port then asks the new Peacekeeper.
   promises: no pre-vote and no real vote for anyone else, and no higher term
   taken from a RequestVote, until r + promise. The promise is its own election
   timeout. Its clock is CLOCK_BOOTTIME.
+- A higher term heard from any other message is taken. The promise stays, as it
+  goes by time alone, and an Append of the old term is refused and gets no echo.
+- Why this is enough, for any number of voters: a lease rests on a majority
+  that is promised (the Peacekeeper is one of them: it gives no vote while it
+  leads), a new Peacekeeper needs the votes of a majority, and two majorities
+  share a voter.
 - (a) While the promise runs, a RequestVote is answered "no" in the voter's
   current term, and its term is not taken. Otherwise a pre-vote at t, an echo,
   then the real vote would break the lease. The same for a request of just the
@@ -43,8 +49,9 @@ the port then asks the new Peacekeeper.
   vote or pre-vote, and takes no term from a RequestVote, until every promise
   it may have given before has run out. So a voter that promised 1000 ms and
   restarts with `--election-ms 100` still waits 1000 ms, before it stands for
-  election itself as well. `nadb status` shows
-  such a node with `(votes in N s)`.
+  election itself as well. This goes by time only: hearing the Peacekeeper
+  again does not end it, nor does a Release. `nadb status` shows such a node
+  with `(votes in N s)`.
 - On disk: the file `promise` in the data folder holds the longest promise
   that may still run (8 bytes and a checksum, replaced whole: written to a new
   file, synced, renamed, folder synced). It is written before the first
@@ -58,7 +65,7 @@ the port then asks the new Peacekeeper.
   after it. If the two differ, one of them is an older file (or the power went
   between the two writes): 30 s too.
 - A node that lost its files and got a copy has forgotten its promise like its
-  vote: it waits 30 s. `--new-cluster` is not believed while another node has a
+  vote: it waits 30 s, and cannot lead before that either. `--new-cluster` is not believed while another node has a
   log ([docs/02](02-write-path.md), part 5).
 - Clean stop: once its lease is given up, the Peacekeeper sends `Release`
   (term). A voter frees itself from its promise to that term on it, so a clean

@@ -29,6 +29,11 @@ reads everything, passwords for the console included (docs/06, part 6).
 - **A new cluster has to be called new.** A node that starts with an empty directory cannot know
   whether it lost its data. It waits for a copy from the others and does not vote before. Every node
   of a new cluster is therefore started once with `--new-cluster` (`nadb setup` and `nadb try` do it).
+  A node that got a copy does not vote and cannot lead for 30 s after its start; a new cluster waits for nothing.
+- **A data node that fell far behind can stay behind.** If it needs a whole copy, and its `term` in `nadb status` is higher
+  than that of the leading node, it gets no copy and its `applied` stands still. No write is lost and no answer is
+  wrong, but this node is no second copy meanwhile. Restarting the leading node ends it; a clean restart of the node
+  that is behind may not. Found in the simulator only (7 cases, each ended so); the repair comes with the next version.
 - **When two of three nodes fail at once and one of them has lost its files, the cluster waits and gives no answer,**
   also after all three run again. A write may have been confirmed by just those two, and no node can know. Nothing is
   thrown away: keep the directory of every node, and start each one with its own files if they are still there. There is
