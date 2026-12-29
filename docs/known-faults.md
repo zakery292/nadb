@@ -58,6 +58,74 @@ attached to each release.
 
 ## Open: SQL and restore
 
+### Which rows a write changes
+
+An equal affected count can hide a different choice of rows. On 0.1.0
+against MySQL 8.0.45, the extra table reads found **no previously
+invisible write** in these three samples of compare.js. They did show
+the state left by 1,632 writes for which an earlier answer already differed.
+These are observations, not additional entries in the allowed list.
+[All round ids by seed](write-cases.md) include the 42 cases where
+oneof got equal packets and different rows. The previous id and o check
+already found all 42, including 1234/4610, 1235/4893, 1235/17003 and
+1236/11061. A comparison between two builds can miss a fault both have.
+
+| Seed | oneof, equal packet | oneof, different packet | joinwrites, earlier difference | jsondocs, earlier difference |
+| --- | ---: | ---: | ---: | ---: |
+| 1234 | 13 | 537 | 6 | 0 |
+| 1235 | 15 | 553 | 4 | 1 |
+| 1236 | 14 | 522 | 8 | 1 |
+
+The three runs used 12 seconds per random part and 21,000 rounds
+of `ONEOF=all` per seed. Counts are distinct statements. A joined update
+can leave two tables wrong (30 table differences from 18 updates).
+The JSON cases already differed when reading the inserted document.
+Use a short database name for presets so that the generated database
+name fits in its 20-character column. Presets and locks were repeated
+separately, with short names and the final locking schedule.
+
+The separate value-order.js check previously discarded 12,096 calls
+before measuring the next execution. On 0.1.0, 2,601 of those calls
+differed from MySQL across 70 expressions. There were 144 cases of an
+extra deletion, 1,935 of too few deletions, 504 running where MySQL
+refused and 18 refusals where MySQL ran. These are calls, including
+repeated histories, not 2,601 separate causes.
+[History ids](write-cases.md#initial-executions-in-value-orderjs) identify
+all 867 differing calls repeated for the three planned schema changes.
+
+The 26,214-expression check in both modes measured 308,556 cases
+in six forms on 0.1.0 and the candidate. The added reads after inserts
+(generated columns, expression keys and CHECK) and DELETE revealed
+no further changes to the input fields or previously stored rows in
+this run. Many results already differed, including 4,056 direct DELETE
+cases on 0.1.0 that lost a row MySQL kept. A matching packet alone
+does not establish that the correct rows remain.
+
+What the tools compared before adding whole-table reads
+
+- In compare.js, members could finish a write with just the reply
+  and last insert id. The other ordinary generators checked follow-up
+  queries only after matching replies. Some read whole tables (for
+  example upserts and joinwrites), some projections or one row (marks,
+  jsondocs, variables), or warnings and session state. A difference
+  could stop the checks before the last table.
+- oneof and between read id and o. oneof skipped this on a different
+  reply. kept read kw and three columns of kp, stopping on the first
+  difference. modes and presets sampled session state and selected
+  tables at specified steps. isolation and locks relied on later reads,
+  sometimes after rollback. Scripted lock tests now read the writer's
+  view, or committed rows at each job commit where an extra scan could
+  take locks or observe another transaction's uncommitted change.
+- In not-worse.js, d read surviving ids on success. g read the generated
+  result, k and c compared insert success or refusal, with a later
+  lookup for k. s and p are reads. value-order.js compared ids after a
+  successful measured DELETE and skipped the initial calls that set
+  the parameter history. Both tools now check all stored fields and
+  read after errors too. They use fixed lists and histories, without
+  a random seed. Unchanged rows are represented by id only after
+  checking all fields against the common input.
+
+
 - **`IFNULL`, `COALESCE`, `IF` or `CASE` of a text and a number, compared with a text, can take the wrong rows, in a
   `DELETE` too.** `DELETE FROM t WHERE IFNULL(name, 0) = 'x'` also deletes the rows where `name` is NULL, at the default settings;
   MySQL keeps them. MySQL makes the whole expression a text, nadb compares row by row, and the number 0 equals any text that
