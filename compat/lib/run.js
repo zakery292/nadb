@@ -49,7 +49,9 @@ class Tally {
   /** Count one pair of answers; true when they are the same. */
   async judge(sql, a, b, where, r, again, read) {
     // Fail closed for older generators providing only the combined label.
-    read ||= /;\s*(SELECT \* FROM [^;]+)$/i.exec(sql)?.[1];
+    if (read === undefined && /(?:^|: )\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) {
+      read = /;\s*(SELECT \* FROM [^;]+)$/i.exec(sql)?.[1];
+    }
     const how = { tol: this.part.tol, names: this.part.names };
     this.statements++;
     let d = compare(a, b, how);

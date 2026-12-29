@@ -498,3 +498,11 @@ test('a planted ordinary answer reports the matching rule separately', async () 
   t.missed.push({ what: 'one cell' });
   assert.equal(exitCode([t], true), 1);
 });
+
+test('a SELECT after SET is an ordinary query, even when the label joins their text', async () => {
+  const t = new Tally({ name: 'modes' }, { json: true });
+  const q = "SET sql_mode = 'ANSI_QUOTES'; SELECT * FROM (SELECT 1 x) q";
+  await t.judge(q, rows([[0]]), rows([[1]]), '0.0');
+  assert.equal(t.fresh.length, 1);
+  assert.ok(!t.fresh[0].read);
+});
