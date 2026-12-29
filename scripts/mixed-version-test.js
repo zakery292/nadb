@@ -31,7 +31,13 @@ async function run(name, bins, body) {
   const dir = fs.mkdtempSync(path.join(fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir(), `nadb-mixed-${name}-`));
   const nodes = [];
   const log = (i) => `${dir}/${i}.log`;
+  // A node with data that starts without a promise on disk (the first
+  // start with a version that keeps one) votes only after the longest, 30 s:
+  // if the Peacekeeper is lost meanwhile, writes stop that long, plus an
+  // election. Only then may a statement wait so long; else 5 s.
+  let unpromised = -Infinity;
   const start = (i, bin) => {
+    if (fs.existsSync(`${dir}/${i}`) && !fs.existsSync(`${dir}/${i}/promise`)) unpromised = Date.now();
     nodes[i] = spawn(bin, ['serve', '--id', i, '--dir', `${dir}/${i}`, ...(i < 2 ? ['--mysql', `127.0.0.1:${mysqlPort(i)}`] : [])].map(String),
       { env, stdio: ['ignore', 'ignore', fs.openSync(log(i), 'a')] });
     nodes[i].bin = bin;
@@ -63,8 +69,9 @@ async function run(name, bins, body) {
         const l = leader();
         if (l == null || l === 2) { await wait(100); continue; }
         if (at !== l) { if (c) c.end().catch(() => {}); c = await connect(l); at = l; }
-        await within(c.query('UPDATE f.t SET v = v + 1 WHERE id = 2'), 5000); load.writes++;
-        await within(c.query('SELECT v FROM f.t WHERE id = 2'), 5000); load.reads++;
+        const bound = () => Math.max(5000, unpromised + 30000 + 3000 - Date.now());
+        await within(c.query('UPDATE f.t SET v = v + 1 WHERE id = 2'), bound()); load.writes++;
+        await within(c.query('SELECT v FROM f.t WHERE id = 2'), bound()); load.reads++;
       } catch (e) {
         if (!/not_leader|Peacekeeper|ECONNREFUSED|closed|ECONNRESET/i.test(String(e.message))) { load.lost++; if (load.notes.length < 5) load.notes.push(e.code || e.message); }
         if (c) c.end().catch(() => {}); c = null; at = null;

@@ -181,6 +181,11 @@ folder and nowhere else, and gets at most 80% of the machine's memory
   out (its election timeout; 30 s, the longest allowed, when it finds no promise
   on disk, as on the first start after an upgrade from a version without one).
   Restarted sooner, two nodes that do not vote yet can leave no majority.
+  The cost, once: on the **first** start with a version that keeps the promise
+  on disk, a node finds none and gives no vote for 30 s. If the Peacekeeper is
+  lost in those 30 s, writes stop for up to 30 s and an election. From then on
+  every node keeps its promise on disk, and a later restart waits only its own
+  election timeout.
   What to look at after an upgrade: doc 10, "ALTER TABLE", "Coming from a
   version before".
 - It refuses, and changes nothing, if the data folder holds something that is
